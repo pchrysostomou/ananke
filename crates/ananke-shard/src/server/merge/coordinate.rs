@@ -1,0 +1,751 @@
+//! What carries a merge out (SHARD.md §6): at each tick the leader of L goes on with the attempt that
+//! its range is in, and one task of the node asks the other range for it.
+//!
+//! **By level and not by event.** Nothing starts a [`Coordinator`] when an entry applies or when a
+//! leader takes office. The tick makes one for every range that this node leads and whose descriptor
+//! says `Merging`. So it finds an attempt too that applies long after its leader took office. It
+//! drops it with the office, or once the attempt has ended and nothing is left to do for it.
+//!
+//! **Who does what.** The tick reads what the node knows ([`View`]), asks the rules what comes next,
+//! and waits for nothing. What L has to do goes into L's log as any request of this node does. What R
+//! or its replicas are asked is sent by the task [`merge_sender`]. It has one request in flight for
+//! each attempt. The first request sets a deadline, and no later one moves it, as in the node's
+//! `meta` task (D-209). What comes back waits in [`Merges`] for the next tick.
+// D-NNN
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::num::NonZeroU64;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ananke_env::{Clock, Either, Environment, Instant, Network, RangeState, Socket, race};
+use ananke_raft::apply::{SplitRefusal, user_key_of};
+use ananke_raft::client::{Reply, Request};
+use ananke_raft::core::Role;
+use ananke_raft::queue::Queue;
+use ananke_raft::types::{Index, Term};
+use ananke_raft::{Command, Outcome, Raft, ServerId};
+use bytes::Bytes;
+
+use super::super::{Local, ServerHost, Target, lock, meta_client};
+use crate::client::{RangedRequest, RangedResponse};
+use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use crate::merge::{
+    self, Act, Coordinator, Entry, MergeBegin, Refusal, Rules, Standing, Status, Subsume, Unfreeze,
+    View,
+};
+use crate::range::RangeId;
+use crate::range_variant::RangeVariants;
+use crate::registry::{self, PeerLookup};
+use crate::round::Cores;
+use crate::system::META_RANGE;
+
+#[cfg(test)]
+mod tests;
+
+/// The client id under which a node asks for what a merge needs, of others and of itself. The answers
+/// are for its `merge` task alone.
+pub(in crate::server) fn merge_client(id: ServerId) -> u64 {
+    meta_client(id) ^ (1 << 59)
+}
+
+/// An index that no entry has. Asked with it, a range says how it stands while no attempt names it.
+const NO_ATTEMPT: Index = 0;
+
+/// Whether a coordinator completes an attempt. Nothing applies `Merge` yet. So an attempt that could be
+/// completed waits for its bound, and is given up then.
+const COMPLETES: bool = false;
+
+/// What a node knows of the merges that it carries out. The tick and the `merge` task share it.
+pub(in crate::server) struct Merges {
+    /// Where this node hears the answers to what it asks of its own ranges.
+    own: SocketAddr,
+    /// How many ticks a coordinator waits (D-191). A node that was given none begins no merge, and
+    /// gives up at once an attempt that it finds.
+    wait: Option<NonZeroU64>,
+    /// Wakes the `merge` task: there is something new to send.
+    wake: Queue<()>,
+    /// What the `merge` task's requests were answered, and by whom.
+    answers: Queue<(SocketAddr, RangedResponse)>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The node's ticks.
+    now: u64,
+    /// The number of the last request. The first is the run's own, as for the `meta` task (D-100).
+    seq: u64,
+    /// Whether the `merge` task runs. It starts with the first thing that it has to send, so a node
+    /// that merges nothing has none.
+    running: bool,
+    /// The attempts of the ranges that this node leads, by L and `h`. Beside one that is under way there
+    /// can be an older one of the same range, whose R is not freed yet.
+    attempts: BTreeMap<(RangeId, Index), Attempt>,
+    /// Operators' requests that wait for R's leader, by L, client and number.
+    requests: BTreeMap<(RangeId, u64, u64), Asked>,
+}
+
+/// An attempt in the hands of this node, which leads L in `term`.
+struct Attempt {
+    term: Term,
+    coordinator: Coordinator,
+    /// How R's leader has said that R stands. The next tick reads it.
+    stands: Vec<Status>,
+    /// How far each replica of R has said that it has applied.
+    applied: Vec<(ServerId, Index)>,
+    errand: Errand,
+    /// The last thing that the tick asked its own core to append, by the number of the request.
+    proposal: Option<(u64, Act)>,
+    /// R's leader has answered the `Unfreeze`, so that has applied.
+    freed: bool,
+}
+
+/// An operator's request for a merge, as long as the node does not know how R stands.
+struct Asked {
+    term: Term,
+    from: SocketAddr,
+    right: RangeId,
+    /// The tick at which it came.
+    since: u64,
+    stands: Option<Status>,
+    errand: Errand,
+}
+
+/// What a range that merges needs from another one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Want {
+    /// That R is frozen, and then its leader's word on how it stands.
+    Freeze(Subsume),
+    /// The descriptors that these replicas of R have applied.
+    Applied(Vec<ServerId>),
+    /// That R is free again.
+    Unfreeze(Unfreeze),
+    /// Its leader's word on how it stands.
+    Stands,
+}
+
+/// What an answer told the errand that asked.
+#[derive(Debug, PartialEq, Eq)]
+enum Told {
+    Stands(Status),
+    Applied(ServerId, Index),
+    Freed,
+}
+
+/// What the task asks for one attempt or for one request, and whom. It asks again after each deadline,
+/// until the tick wants something else.
+struct Errand {
+    want: Option<Want>,
+    /// The range that is asked.
+    right: RangeId,
+    /// A user's key in it, by which meta knows its voters, where this node was not told them.
+    key: Option<Bytes>,
+    /// Its voters, once they are known.
+    voters: Option<Vec<ServerId>>,
+    /// Whom the next request goes to, and the deadline.
+    target: Target,
+    /// The number of the request in flight. A request keeps it when it goes out again, and an answer
+    /// under another number is one to an earlier request, which counts for nothing.
+    number: Option<u64>,
+    /// There is something new to send, which waits for no deadline.
+    fresh: bool,
+    /// R's leader has applied the `Subsume`, so only the question is left.
+    frozen: bool,
+    /// How many deadlines have passed since a leader of that range answered.
+    silent: usize,
+}
+
+impl Errand {
+    fn new(right: RangeId, voters: Option<Vec<ServerId>>, key: Option<Bytes>) -> Self {
+        Self {
+            want: None,
+            right,
+            key,
+            voters,
+            target: Target::new(RangeVariants::correct()),
+            number: None,
+            fresh: false,
+            frozen: false,
+            silent: 0,
+        }
+    }
+
+    /// The tick wants this now. Gives back whether there is something new to send.
+    fn turn_to(&mut self, want: Option<Want>) -> bool {
+        if self.want == want {
+            return false;
+        }
+        // The replicas that are still behind have the question already.
+        let same_question = matches!(
+            (&self.want, &want),
+            (Some(Want::Applied(_)), Some(Want::Applied(_)))
+        );
+        self.want = want;
+        if same_question {
+            return false;
+        }
+        self.number = None;
+        self.frozen = false;
+        self.fresh = self.want.is_some();
+        if self.want.is_none() {
+            self.target.due = None;
+        }
+        self.fresh
+    }
+
+    /// What goes out at `now` for the attempt `begun` of `left`, and to whom. `meta` are the meta range's
+    /// voters.
+    fn sends(
+        &mut self,
+        (left, begun): (RangeId, Index),
+        meta: &[ServerId],
+        seq: &mut u64,
+        now: Instant,
+        resend: Duration,
+    ) -> Vec<(ServerId, RangeId, u64, Command)> {
+        let Some(want) = self.want.clone() else {
+            return Vec::new();
+        };
+        let late = self.target.due.is_some_and(|due| now >= due);
+        if !late && !self.fresh {
+            return Vec::new();
+        }
+        self.fresh = false;
+        if late && self.key.is_some() {
+            // Nobody of whom meta said that they have the range leads it. Meta may know better by now.
+            self.silent += 1;
+            if self
+                .voters
+                .as_ref()
+                .is_some_and(|voters| self.silent > voters.len())
+            {
+                self.look_up_again();
+            }
+        }
+        let voters = self.voters.as_deref().unwrap_or(meta);
+        if late {
+            self.target.tick(voters, now + resend);
+        } else {
+            self.target.begin(voters, now + resend);
+        }
+        let one: Vec<ServerId> = self.target.server(voters).into_iter().collect();
+        let status = Command::MergeStatus {
+            left: left.get(),
+            begun,
+        };
+        let (to, range, command) = match (&self.voters, &self.key, want) {
+            (None, Some(key), _) => (one, META_RANGE, Command::Lookup { key: key.clone() }),
+            (_, _, Want::Freeze(subsume)) if !self.frozen => {
+                (one, self.right, Entry::Subsume(subsume).command())
+            }
+            (_, _, Want::Freeze(_) | Want::Stands) => (one, self.right, status),
+            (_, _, Want::Applied(behind)) => (behind, self.right, Command::ProbeReplica),
+            (_, _, Want::Unfreeze(unfreeze)) => {
+                (one, self.right, Entry::Unfreeze(unfreeze).command())
+            }
+        };
+        let number = *self.number.get_or_insert_with(|| {
+            *seq = seq.wrapping_add(1);
+            *seq
+        });
+        to.into_iter()
+            .map(|to| (to, range, number, command.clone()))
+            .collect()
+    }
+
+    fn look_up_again(&mut self) {
+        let due = self.target.due;
+        self.voters = None;
+        self.target = Target::new(RangeVariants::correct());
+        self.target.due = due;
+        self.number = None;
+        self.silent = 0;
+    }
+
+    /// The answer to the request in flight. `sent_by` says whether it came from a server.
+    fn hear(&mut self, reply: &Reply, sent_by: impl Fn(ServerId) -> bool) -> Option<Told> {
+        if let Some(Want::Applied(behind)) = &self.want {
+            // Each replica speaks for itself here, whoever leads.
+            let server = behind.iter().copied().find(|server| sent_by(*server))?;
+            let Reply::Outcome(Outcome::Value(Some(bytes))) = reply else {
+                return None;
+            };
+            // The index is one of R's log. So a replica that is frozen for an older attempt still counts
+            // as behind, and nothing has to be asked about which attempt it is.
+            return match RangeDescriptor::decode(bytes.clone()).ok()?.state {
+                RangeState::Subsumed { index, .. } => Some(Told::Applied(server, index)),
+                _ => None,
+            };
+        }
+        self.target.hear(reply);
+        let Reply::Outcome(outcome) = reply else {
+            return None;
+        };
+        self.silent = 0;
+        // The next request is a new one. It waits for the deadline, but where this answer opens the way.
+        self.number = None;
+        let value = match outcome {
+            Outcome::Value(value) => value.clone(),
+            _ => None,
+        };
+        if self.voters.is_none() && self.key.is_some() {
+            let found = RangeDescriptor::decode(value?).ok()?;
+            if found.range == self.right {
+                self.voters = Some(found.voters);
+                let due = self.target.due;
+                self.target = Target::new(RangeVariants::correct());
+                self.target.due = due;
+                self.fresh = true;
+            }
+            return None;
+        }
+        match self.want.as_ref()? {
+            Want::Freeze(_) if !self.frozen => {
+                self.frozen = true;
+                self.fresh = true;
+                None
+            }
+            Want::Freeze(_) | Want::Stands => {
+                let status = Standing::decode(value?).ok()?.status;
+                // One that is not frozen has to be asked to freeze again, and not only how it stands.
+                self.frozen = status.frozen;
+                Some(Told::Stands(status))
+            }
+            Want::Unfreeze(_) => Some(Told::Freed),
+            Want::Applied(_) => None,
+        }
+    }
+}
+
+impl State {
+    /// The earliest deadline of a request in flight.
+    fn due(&self) -> Option<Instant> {
+        let attempts = self.attempts.values().map(|attempt| &attempt.errand);
+        let requests = self.requests.values().map(|asked| &asked.errand);
+        attempts
+            .chain(requests)
+            .filter_map(|errand| errand.target.due)
+            .min()
+    }
+
+    /// Everything that goes out at `now`.
+    fn sends(
+        &mut self,
+        meta: &[ServerId],
+        now: Instant,
+        resend: Duration,
+    ) -> Vec<(ServerId, RangeId, u64, Command)> {
+        let seq = &mut self.seq;
+        let mut sends = Vec::new();
+        for (name, attempt) in &mut self.attempts {
+            sends.extend(attempt.errand.sends(*name, meta, seq, now, resend));
+        }
+        for ((left, ..), asked) in &mut self.requests {
+            let name = (*left, NO_ATTEMPT);
+            sends.extend(asked.errand.sends(name, meta, seq, now, resend));
+        }
+        sends
+    }
+
+    /// An answer to one of the requests. Gives back the operator's request that can go on with it.
+    fn heard(
+        &mut self,
+        answer: &RangedResponse,
+        sent_by: impl Fn(ServerId) -> bool,
+    ) -> Option<Local> {
+        let (number, reply) = (Some(answer.response.seq), &answer.response.reply);
+        for attempt in self.attempts.values_mut() {
+            if attempt.errand.number == number {
+                match attempt.errand.hear(reply, &sent_by)? {
+                    Told::Stands(status) => attempt.stands.push(status),
+                    Told::Applied(server, index) => attempt.applied.push((server, index)),
+                    Told::Freed => attempt.freed = true,
+                }
+                return None;
+            }
+        }
+        for ((left, client, seq), asked) in &mut self.requests {
+            if asked.errand.number == number {
+                let Told::Stands(status) = asked.errand.hear(reply, &sent_by)? else {
+                    return None;
+                };
+                asked.stands = Some(status);
+                asked.errand.turn_to(None);
+                return Some(Local::Request {
+                    range: *left,
+                    from: asked.from,
+                    request: Request {
+                        client: *client,
+                        seq: *seq,
+                        command: Command::RequestMerge {
+                            right: asked.right.get(),
+                        },
+                    },
+                });
+            }
+        }
+        None
+    }
+}
+
+impl Merges {
+    pub(in crate::server) fn new(own: SocketAddr, wait: Option<NonZeroU64>) -> Arc<Self> {
+        Arc::new(Self {
+            own,
+            wait,
+            wake: Queue::new(),
+            answers: Queue::new(),
+            state: Mutex::default(),
+        })
+    }
+
+    /// Hands the `merge` task an answer. Before the task runs there is none that anybody waits for: the
+    /// tick reads from L's table what came of its own proposals.
+    pub(in crate::server) fn answered(&self, from: SocketAddr, answer: RangedResponse) {
+        if lock(&self.state).running {
+            self.answers.push((from, answer));
+        }
+    }
+
+    /// Whether the tick still wants the proposal that it asked of its own core under `seq`, with `range`
+    /// led in `term`. One from an earlier office is dropped, and so is one that a later tick has
+    /// asked for again.
+    pub(in crate::server) fn wants(&self, range: RangeId, term: Term, seq: u64) -> bool {
+        lock(&self.state)
+            .attempts
+            .iter()
+            .any(|((left, _), attempt)| {
+                *left == range
+                    && attempt.term == term
+                    && attempt
+                        .proposal
+                        .as_ref()
+                        .is_some_and(|(asked, _)| *asked == seq)
+            })
+    }
+
+    /// The core of `range` has appended what the tick asked for under `seq`. A coordinator goes by this
+    /// and not by what it asked for, since a core can refuse a proposal.
+    pub(in crate::server) fn proposed(&self, range: RangeId, term: Term, seq: u64) {
+        for ((left, _), attempt) in &mut lock(&self.state).attempts {
+            if *left == range
+                && attempt.term == term
+                && let Some((_, act)) = attempt.proposal.take_if(|(asked, _)| *asked == seq)
+            {
+                attempt.coordinator.proposed(&act);
+            }
+        }
+    }
+}
+
+impl<E: Environment> ServerHost<E> {
+    /// The `merge` task has something new to send.
+    fn wake_merges(&self, state: &mut State) {
+        if !state.running {
+            state.running = true;
+            state.seq = lock(&self.ids).run();
+            let resend = self
+                .raft
+                .tick_nanos
+                .saturating_mul(self.raft.election_ticks.0);
+            self.env.spawn(
+                "merge",
+                merge_sender(
+                    self.env.clone(),
+                    self.id,
+                    self.sock.clone(),
+                    self.addrs.clone(),
+                    self.peer_lookup.clone(),
+                    self.initial.clone(),
+                    self.merges.clone(),
+                    self.local.clone(),
+                    Duration::from_nanos(resend),
+                ),
+            );
+        }
+        self.merges.wake.push(());
+    }
+
+    /// What the leader of `range` says to an operator who asks it to take in `right` (SHARD.md §6):
+    /// the entry that begins the merge, a refusal, or nothing yet. How R stands comes from R's leader and
+    /// not from meta, which may lag. So the first call sends for it, and the request comes back here
+    /// with the answer. A copy that comes in between is dropped, since the first is answered. Once
+    /// the request is back it is forgotten, whatever comes of it, so nothing answers it twice.
+    ///
+    /// `begin` is [`super::super::Replica::begin`].
+    pub(in crate::server) fn merge_asked(
+        &self,
+        range: RangeId,
+        right: RangeId,
+        (core, begin): (&Raft, Option<(Index, Term)>),
+        (from, request): (SocketAddr, &Request),
+    ) -> Result<Option<MergeBegin>, Reply> {
+        let refused = |reason| Reply::Outcome(Outcome::Refused(reason));
+        let standing = |ranges: &[&RangeDescriptor]| Reply::RangeMismatch {
+            descriptors: ranges.iter().map(|own| own.encode()).collect(),
+        };
+        let name = (range, request.client, request.seq);
+        let mut state = lock(&self.merges.state);
+        let status = match state.requests.get(&name) {
+            Some(asked) if asked.stands.is_none() => return Ok(None),
+            _ => state.requests.remove(&name).and_then(|asked| asked.stands),
+        };
+        if range.is_system() || right.is_system() {
+            return Err(refused(SplitRefusal::SystemRange));
+        }
+        let Some(wait) = self.merges.wait else {
+            return Err(refused(SplitRefusal::NoMergeWait));
+        };
+        if core.changing() {
+            return Err(refused(SplitRefusal::ConfigurationChanging));
+        }
+        let Some(left) = lock(&self.descriptors).get(&range).cloned() else {
+            return Err(standing(&[]));
+        };
+        if !self.may_change(range, begin, core) {
+            return Err(standing(&[&left]));
+        }
+        let Some(status) = status else {
+            // The last range of the keyspace has none to its right.
+            let Some(end) = user_key_of(&left.end).map(Bytes::copy_from_slice) else {
+                return Err(standing(&[&left]));
+            };
+            let mut errand = Errand::new(right, None, Some(end));
+            errand.turn_to(Some(Want::Stands));
+            let asked = Asked {
+                term: core.term(),
+                from,
+                right,
+                since: state.now,
+                stands: None,
+                errand,
+            };
+            state.requests.insert(name, asked);
+            self.wake_merges(&mut state);
+            return Ok(None);
+        };
+        drop(state);
+        merge::request(
+            (&left, core.changing()),
+            (&status.right, status.changing),
+            Some(wait.get()),
+            Rules::ALL,
+        )
+        .map(Some)
+        .map_err(|refusal| match refusal {
+            Refusal::NoBound => refused(SplitRefusal::NoMergeWait),
+            Refusal::Changing => refused(SplitRefusal::ConfigurationChanging),
+            // Both ranges as they stand. They say which voters differ, so which replica to move (D-208).
+            Refusal::NotAdjacent | Refusal::NotLive | Refusal::Voters { .. } => {
+                standing(&[&left, &status.right])
+            }
+        })
+    }
+
+    /// One tick of the merges that this node carries out.
+    pub(in crate::server) fn coordinate(&self, cores: &Cores) {
+        let mut state = lock(&self.merges.state);
+        let state = &mut *state;
+        state.now += 1;
+        let led = |range: RangeId| cores.core(range).filter(|core| core.role() == Role::Leader);
+        let leads = |range, term| led(range).is_some_and(|core| core.term() == term);
+        state
+            .attempts
+            .retain(|(range, _), attempt| leads(*range, attempt.term));
+        state
+            .requests
+            .retain(|(range, ..), asked| leads(*range, asked.term));
+        self.give_up_requests(state);
+        for range in cores.ranges().filter(|range| !range.is_system()) {
+            let merging = lock(&self.descriptors)
+                .get(&range)
+                .and_then(|own| match own.state {
+                    RangeState::Merging { begun, .. } => Some(begun),
+                    _ => None,
+                });
+            if let (Some(begun), Some(core)) = (merging, led(range)) {
+                self.take_up(state, range, begun, core);
+            }
+        }
+        let names: Vec<(RangeId, Index)> = state.attempts.keys().copied().collect();
+        for name in names {
+            if let Some(core) = led(name.0) {
+                self.go_on(state, name, core);
+            }
+        }
+    }
+
+    /// The operators whose requests have waited as long as a coordinator does hear how L stands. They ask
+    /// again if they still want it.
+    fn give_up_requests(&self, state: &mut State) {
+        let (now, wait) = (state.now, self.merges.wait.map_or(0, NonZeroU64::get));
+        state.requests.retain(|&(range, client, seq), asked| {
+            let waits = now.saturating_sub(asked.since) < wait;
+            if !waits {
+                let own = lock(&self.descriptors)
+                    .get(&range)
+                    .map(RangeDescriptor::encode);
+                let reply = Reply::RangeMismatch {
+                    descriptors: own.into_iter().collect(),
+                };
+                self.answer_later(range, asked.from, client, seq, reply);
+            }
+            waits
+        });
+    }
+
+    /// Makes the coordinator of the attempt `begun` of `range`, which `core` leads, where there is none.
+    ///
+    /// Its wait counts from this tick, whether this leader began the attempt or found it. The rules
+    /// count the wait of one who began it from the first ask, and that is due in this tick too.
+    fn take_up(&self, state: &mut State, range: RangeId, begun: Index, core: &Raft) {
+        if state.attempts.contains_key(&(range, begun)) {
+            return;
+        }
+        let Some(left) = lock(&self.descriptors).get(&range).cloned() else {
+            return;
+        };
+        let RangeState::Merging { right, .. } = left.state else {
+            return;
+        };
+        if let Some(coordinator) = Coordinator::of(&left, true, state.now, Rules::ALL) {
+            let attempt = Attempt {
+                term: core.term(),
+                coordinator,
+                stands: Vec::new(),
+                applied: Vec::new(),
+                errand: Errand::new(RangeId(right), Some(left.voters), None),
+                proposal: None,
+                freed: false,
+            };
+            state.attempts.insert((range, begun), attempt);
+        }
+    }
+
+    /// What comes next for one attempt, by the rules.
+    fn go_on(&self, state: &mut State, name: (RangeId, Index), core: &Raft) {
+        let (range, now) = (name.0, state.now);
+        let left = lock(&self.descriptors).get(&range).cloned();
+        let records = self
+            .replica(range)
+            .map(|replica| lock(&replica).given_up.clone());
+        let (Some(left), Some(attempt)) = (left, state.attempts.get_mut(&name)) else {
+            return;
+        };
+        for status in std::mem::take(&mut attempt.stands) {
+            attempt.coordinator.heard(&status, &left, Rules::ALL);
+        }
+        let view = View {
+            left: &left,
+            records: &records.unwrap_or_default(),
+            own_term_applied: core.applied_own_term(),
+            changing: core.changing(),
+            applied: &attempt.applied,
+            now,
+            bound: self.merges.wait.map(NonZeroU64::get),
+        };
+        let acts = attempt.coordinator.next(&view, Rules::ALL);
+        let under_way = matches!(left.state, RangeState::Merging { begun, .. } if begun == name.1);
+        if !under_way && (attempt.freed || acts.is_empty()) {
+            state.attempts.remove(&name);
+            return;
+        }
+        let mut want = None;
+        for act in acts {
+            let proposal = match &act {
+                Act::Freeze(subsume) => {
+                    want = Some(Want::Freeze(subsume.clone()));
+                    None
+                }
+                Act::AskApplied(behind) => {
+                    want = Some(Want::Applied(behind.clone()));
+                    None
+                }
+                Act::Unfreeze(unfreeze) => {
+                    want = Some(Want::Unfreeze(unfreeze.clone()));
+                    None
+                }
+                Act::Merge(entry) => COMPLETES.then(|| Entry::Merge(entry.clone())),
+                Act::Abort(entry) => Some(Entry::Abort(entry.clone())),
+            };
+            if let Some(entry) = proposal {
+                state.seq = state.seq.wrapping_add(1);
+                attempt.proposal = Some((state.seq, act));
+                self.local.push(Local::Request {
+                    range,
+                    from: self.merges.own,
+                    request: Request {
+                        client: merge_client(self.id),
+                        seq: state.seq,
+                        command: entry.command(),
+                    },
+                });
+            }
+        }
+        if attempt.errand.turn_to(want) {
+            self.wake_merges(state);
+        }
+    }
+}
+
+/// The node's `merge` task: it sends what the attempts and the requests in [`Merges`] need from other
+/// ranges, and writes there what comes back.
+#[allow(clippy::too_many_arguments)]
+async fn merge_sender<E: Environment>(
+    env: E,
+    id: ServerId,
+    sock: Arc<<E::Net as Network>::Socket>,
+    addrs: BTreeMap<ServerId, SocketAddr>,
+    peer_lookup: Option<PeerLookup>,
+    meta: Vec<ServerId>,
+    merges: Arc<Merges>,
+    local: Queue<Local>,
+    resend: Duration,
+) {
+    loop {
+        let due = lock(&merges.state).due();
+        let event = {
+            let wake = pin!(merges.wake.pop());
+            let answer = pin!(merges.answers.pop());
+            let inner = pin!(race(&env, wake, answer));
+            let timer = pin!(async {
+                match due {
+                    None => std::future::pending::<()>().await,
+                    Some(due) => env.clock().sleep_until(due).await,
+                }
+            });
+            race(&env, inner, timer).await
+        };
+        let now = env.clock().now();
+        let route = |peer| registry::route(&addrs, peer_lookup.as_ref(), peer, now);
+        match event {
+            Either::Left(Either::Left(None) | Either::Right(None)) => return,
+            Either::Left(Either::Left(Some(()))) | Either::Right(()) => {}
+            Either::Left(Either::Right(Some((from, answer)))) => {
+                let sent_by = |peer| route(peer) == Some(from);
+                let goes_on = lock(&merges.state).heard(&answer, sent_by);
+                if let Some(request) = goes_on {
+                    local.push(request);
+                }
+            }
+        }
+        let sends = lock(&merges.state).sends(&meta, now, resend);
+        for (to, range, seq, command) in sends {
+            let request = RangedRequest {
+                range,
+                generation: FIRST_GENERATION,
+                request: Request {
+                    client: merge_client(id),
+                    seq,
+                    command,
+                },
+            };
+            if let Some(addr) = route(to) {
+                let _ = sock.send(addr, request.encode()).await;
+            }
+        }
+    }
+}
