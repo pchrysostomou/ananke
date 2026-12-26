@@ -710,6 +710,69 @@ fn a_merge_begin_of_an_earlier_term_holds_nothing_back() {
     assert!(host.may_change(live.range, None, &core));
 }
 
+/// A split that stands behind a `MergeBegin` in the log finds the range merging, and applies as
+/// nothing. A new leader can propose one before it has applied the entry. The merge goes on, and
+/// its abort still finds the attempt.
+#[test]
+fn a_split_of_a_merging_range_is_refused_at_its_apply() {
+    let split = || Command::Split {
+        key: Bytes::from_static(b"k3"),
+        right: 9,
+    };
+    let start = || Start::at(RangeState::Live);
+    let left = applied_commands(start(), vec![begin().command(), split()]);
+    assert_eq!(left.held, Some(here(merging(FIRST))));
+    assert_eq!(left.applied, FIRST + 1);
+    let left = applied_commands(
+        start(),
+        vec![begin().command(), split(), abort(FIRST).command()],
+    );
+    let effects: Vec<ApplyEffect> = left
+        .said
+        .iter()
+        .filter_map(|event| match event {
+            TraceEvent::RaftApply { effect, .. } => Some(*effect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        effects,
+        [ApplyEffect::Took, ApplyEffect::Refused, ApplyEffect::Took]
+    );
+    assert_eq!(left.held, Some(here(RangeState::Live)));
+    assert_eq!(left.records.len(), 1);
+}
+
+/// The copy of a write whose entry stands in the log, as that of a write which the freeze refused
+/// at its apply, hears nothing in the freeze and nothing after it.
+#[test]
+fn a_write_that_a_freeze_refused_at_its_apply_is_never_answered_again() {
+    let (_sim, host, core, live) = led_host();
+    let last = core.last_index();
+    let term = core.term_at(last).expect("the log's last entry");
+    let replica = lock(&host.replicas).get(&live.range).cloned();
+    let replica = replica.expect("the host's replica");
+    for (seq, state) in (0..).zip([frozen(FIRST), RangeState::Live]) {
+        let own = RangeDescriptor {
+            state,
+            ..live.clone()
+        };
+        lock(&host.descriptors).insert(own.range, own.clone());
+        lock(&replica)
+            .proposed
+            .insert((1, seq), crate::once::Places::of((last, term)));
+        let put = Command::Put {
+            key: Bytes::from_static(b"k3"),
+            value: Bytes::from_static(b"v"),
+        };
+        assert_eq!(
+            asked_of(&host, &core, own.range, seq, put),
+            (false, None),
+            "{own:?}"
+        );
+    }
+}
+
 /// A leader that waits for a new server to catch up has a change of its voters under way, and no
 /// entry in its log says so. It proposes no `MergeBegin` then. The other entries of a merge change
 /// no voters and ask for none.

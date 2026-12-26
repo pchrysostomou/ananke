@@ -94,8 +94,12 @@ impl Pair {
     /// Three nodes as they ship, each with [`WAIT`], and three clients at work.
     #[must_use]
     pub fn merging(seed: u64) -> Self {
-        let waits = |config: &mut ServerConfig| config.merge_wait = Some(WAIT);
-        Self::with_clients(Self::on(seed, super::FAULTS, waits))
+        let mut pair = Self::on(seed, super::FAULTS, |node| ServerConfig {
+            merge_wait: Some(WAIT),
+            ..fixture::config(node)
+        });
+        pair.clients_work();
+        pair
     }
 
     /// Runs until `found` finds something in a record from `from` on.
@@ -202,8 +206,9 @@ pub fn attempt(seed: u64, shape: Shape) -> Attempt {
     let mut pair = Pair::merging(seed);
     pair.run_for(Duration::from_millis(300));
     let from = pair.cluster.sim.trace_len();
-    let (begin, subsume) = (pair.begin_entry(), pair.subsume_entry());
+    let begin = pair.begins();
     let begun = pair.asks();
+    let subsume = pair.freezes(begun);
     let mut lost = None;
     if let Shape::Lost(range, at) = shape {
         lost = Some(pair.loses(from, begun, range, at));
@@ -227,7 +232,7 @@ pub fn attempt(seed: u64, shape: Shape) -> Attempt {
             if shape == Shape::LateSubsumeAfterStart {
                 pair.start_again();
             }
-            pair.repeats(RIGHT, &subsume(begun), from, |record| {
+            pair.repeats(RIGHT, &subsume, from, |record| {
                 takes(At::Frozen, &record.event, begun).then_some(())
             });
             pair.freed(from, begun, pair.cluster.nodes.len());

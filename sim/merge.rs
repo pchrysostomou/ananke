@@ -7,6 +7,9 @@
 //! only once the trace shows that the one before took effect on every replica. The network loses,
 //! repeats and delays messages, so the driver proposes an entry again until then. It also sends
 //! entries again that have taken effect, and asks for changes of voters that a merge forbids.
+//! In [`crash`] a node crashes at one of the entries, in [`fed`] a snapshot brings a replica the
+//! state that one of them left, and in [`window`] a change of voters is asked for before one of them
+//! applies.
 //!
 //! These nodes carry no attempt on by themselves ([`RangeVariant::MergesByHand`]). A coordinator would
 //! freeze the range again where it has not heard of the freeze yet, and free it when it likes, so the
@@ -39,7 +42,10 @@ use crate::ranges::{FIRST_RANGE, NODES};
 use crate::split::watch;
 
 pub mod coordinated;
-
+pub mod crash;
+pub mod fed;
+pub mod told;
+pub mod window;
 /// The range that would take its neighbour in.
 pub const LEFT: u64 = FIRST_RANGE;
 /// Its neighbour to the right, which is frozen for it.
@@ -74,41 +80,52 @@ impl Pair {
     /// ranges' sweep.
     #[must_use]
     pub fn new(seed: u64) -> Self {
-        Self::with_clients(Self::quiet(seed, FAULTS))
+        let mut pair = Self::quiet(seed, FAULTS);
+        pair.clients_work();
+        pair
     }
 
-    fn with_clients(mut pair: Self) -> Self {
+    /// Adds the three clients.
+    fn clients_work(&mut self) {
         for n in 1..=CLIENTS {
-            let at = pair.cluster.sim.add_node();
-            pair.client(at, n, raft::Cluster::Node.initial_cache(n), None);
+            let at = self.cluster.sim.add_node();
+            self.client(at, n, raft::Cluster::Node.initial_cache(n), None);
         }
-        pair
     }
 
     /// The nodes without a client, on a network that loses and repeats a message with chance
     /// `faults` each. They leave a merge to the driver.
     #[must_use]
     pub fn quiet(seed: u64, faults: f64) -> Self {
-        Self::on(seed, faults, |config| config.range_variants = BY_HAND)
+        Self::configured(seed, faults, fixture::config)
     }
 
-    /// The nodes on that network, each with the configuration of the ranges' sweep and what `sets`
-    /// changes in it.
-    fn on(seed: u64, faults: f64, sets: impl Fn(&mut ServerConfig)) -> Self {
-        let mut config = SimConfig::new(seed);
-        config.net.p_drop = faults;
-        config.net.p_duplicate = faults;
-        config.net.delay_min = Duration::from_millis(1);
-        config.net.delay_max = Duration::from_millis(10);
-        config.fs.latency_min = Duration::from_micros(100);
-        config.fs.latency_max = Duration::from_millis(2);
-        let nodes = (1..=NODES).map(|node| {
-            let mut config = fixture::config(node);
-            sets(&mut config);
+    /// As [`quiet`](Self::quiet), with each node as `config` has it.
+    fn configured(seed: u64, faults: f64, config: impl Fn(u64) -> ServerConfig) -> Self {
+        Self::on(seed, faults, |node| {
+            let mut config = config(node);
+            assert!(
+                config.range_variants.is_correct(),
+                "the driver's one setting"
+            );
+            config.range_variants = BY_HAND;
             config
-        });
+        })
+    }
+
+    /// The nodes on that network, each as `config` has it. Those that ship carry a merge on by
+    /// themselves.
+    fn on(seed: u64, faults: f64, config: impl Fn(u64) -> ServerConfig) -> Self {
+        let mut sim = SimConfig::new(seed);
+        sim.net.p_drop = faults;
+        sim.net.p_duplicate = faults;
+        sim.net.delay_min = Duration::from_millis(1);
+        sim.net.delay_max = Duration::from_millis(10);
+        sim.fs.latency_min = Duration::from_micros(100);
+        sim.fs.latency_max = Duration::from_millis(2);
+        let nodes = (1..=NODES).map(config);
         Self {
-            cluster: Cluster::with_sim(config, nodes, fixture::start),
+            cluster: Cluster::with_sim(sim, nodes, fixture::start),
             stats: SharedStats::default(),
             proposed: Vec::new(),
         }
@@ -140,32 +157,9 @@ impl Pair {
         self.cluster.sim.run_for(long);
     }
 
-    /// The entry that begins an attempt with [`RIGHT`] as it stands.
-    fn begin_entry(&self) -> Command {
-        let right = self.descriptor(RIGHT);
-        Command::MergeBegin {
-            right: RIGHT,
-            right_generation: right.generation,
-            boundary: right.start,
-            voters: right.voters.iter().map(|voter| voter.0).collect(),
-        }
-    }
-
-    /// The entry that freezes [`RIGHT`] as it stands, for the attempt that it is given.
-    fn subsume_entry(&self) -> impl Fn(u64) -> Command + use<> {
-        let (left, right) = (self.descriptor(LEFT), self.descriptor(RIGHT));
-        move |begun| Command::Subsume {
-            into: LEFT,
-            into_start: left.start.clone(),
-            begun,
-            right_generation: right.generation,
-            voters: right.voters.iter().map(|voter| voter.0).collect(),
-        }
-    }
-
     /// `MergeBegin` in [`LEFT`]'s log. Returns its index, which names the attempt.
     pub fn begin(&mut self) -> u64 {
-        let command = self.begin_entry();
+        let command = self.begins();
         self.takes_effect(LEFT, &command, |event| match event {
             TraceEvent::RangeDescriptor {
                 range: LEFT,
@@ -178,7 +172,7 @@ impl Pair {
 
     /// `Subsume` in [`RIGHT`]'s log, for the attempt `begun`. Returns its index.
     pub fn freeze(&mut self, begun: u64) -> u64 {
-        let command = self.subsume_entry()(begun);
+        let command = self.freezes(begun);
         self.takes_effect(RIGHT, &command, |event| match event {
             TraceEvent::RangeSubsumed {
                 range: RIGHT,
@@ -192,11 +186,7 @@ impl Pair {
 
     /// `MergeAbort` in [`LEFT`]'s log, which gives the attempt `begun` up.
     pub fn abort(&mut self, begun: u64) {
-        let command = Command::MergeAbort {
-            right: RIGHT,
-            begun,
-        };
-        self.takes_effect(LEFT, &command, |event| {
+        self.takes_effect(LEFT, &aborts(begun), |event| {
             matches!(event, TraceEvent::RangeMergeAborted { range: LEFT, begun: of, .. }
                 if *of == begun)
             .then_some(())
@@ -205,16 +195,34 @@ impl Pair {
 
     /// `Unfreeze` in [`RIGHT`]'s log, which ends the freeze at `index`.
     pub fn unfreeze(&mut self, begun: u64, index: u64) {
-        let command = Command::Unfreeze {
-            from: LEFT,
-            begun,
-            index,
-        };
-        self.takes_effect(RIGHT, &command, |event| {
+        self.takes_effect(RIGHT, &unfreezes(begun, index), |event| {
             matches!(event, TraceEvent::RangeUnfrozen { range: RIGHT, subsumed, .. }
                 if *subsumed == index)
             .then_some(())
         });
+    }
+
+    /// The `MergeBegin` that fits the two ranges as they stand.
+    fn begins(&self) -> Command {
+        let right = self.descriptor(RIGHT);
+        Command::MergeBegin {
+            right: RIGHT,
+            right_generation: right.generation,
+            boundary: right.start,
+            voters: right.voters.iter().map(|voter| voter.0).collect(),
+        }
+    }
+
+    /// The `Subsume` of the attempt `begun` that fits the two ranges as they stand.
+    fn freezes(&self, begun: u64) -> Command {
+        let right = self.descriptor(RIGHT);
+        Command::Subsume {
+            into: LEFT,
+            into_start: self.descriptor(LEFT).start,
+            begun,
+            right_generation: right.generation,
+            voters: right.voters.iter().map(|voter| voter.0).collect(),
+        }
     }
 
     /// Sends the entries that have taken effect and that `which` takes once more, each to the
@@ -234,6 +242,7 @@ impl Pair {
         self.send(range, Command::Change { voters });
     }
 
+    /// Sends `command` to `range`'s leader and waits for nothing.
     fn send(&mut self, range: u64, command: Command) {
         let leader = raft::leader_of_range(&self.cluster.sim, range);
         self.cluster
@@ -316,17 +325,32 @@ impl Pair {
         command: &Command,
         shown: impl Fn(&TraceEvent) -> Option<T>,
     ) -> T {
+        let every: Vec<u64> = (1..=NODES).collect();
+        self.takes_effect_on(&every, range, command, shown)
+    }
+
+    /// As [`takes_effect`](Self::takes_effect), with a record of each of `servers`.
+    fn takes_effect_on<T>(
+        &mut self,
+        servers: &[u64],
+        range: u64,
+        command: &Command,
+        shown: impl Fn(&TraceEvent) -> Option<T>,
+    ) -> T {
+        let on = |server: &u64| self.cluster.node(*server).0;
+        let on: Vec<NodeId> = servers.iter().map(on).collect();
         let from = self.cluster.sim.trace_len();
         let limit = self.cluster.sim.now() + STEP;
         while self.cluster.sim.now() < limit {
             self.send(range, command.clone());
             let mut nodes = Vec::new();
             let found = watch(&mut self.cluster.sim, from, AGAIN, SLICE, |record| {
+                let node = record.node.filter(|node| on.contains(node))?;
                 let found = shown(&record.event)?;
-                if !nodes.contains(&record.node) {
-                    nodes.push(record.node);
+                if !nodes.contains(&node) {
+                    nodes.push(node);
                 }
-                (nodes.len() == self.cluster.nodes.len()).then_some(found)
+                (nodes.len() == on.len()).then_some(found)
             });
             if let Some(found) = found {
                 self.proposed.push((range, command.clone()));
@@ -334,7 +358,7 @@ impl Pair {
             }
         }
         self.give_up(&format!(
-            "{command:?} did not take effect on every node within {STEP:?}"
+            "{command:?} did not take effect on every node of {servers:?} within {STEP:?}"
         ))
     }
 }
@@ -348,6 +372,23 @@ pub enum Freer {
     OwnLeader,
     /// The driver of the run.
     Driver,
+}
+
+/// The `MergeAbort` that gives the attempt `begun` up.
+fn aborts(begun: u64) -> Command {
+    Command::MergeAbort {
+        right: RIGHT,
+        begun,
+    }
+}
+
+/// The `Unfreeze` that ends the freeze at `index`.
+fn unfreezes(begun: u64, index: u64) -> Command {
+    Command::Unfreeze {
+        from: LEFT,
+        begun,
+        index,
+    }
 }
 
 /// What a run left.
@@ -680,6 +721,11 @@ pub fn doubled_write(seed: u64) -> Doubled {
     pair.returns(1);
     pair.client(others, 2, cache(), Some(vec![get(), put("v")]));
     pair.returns(3);
+    assert_eq!(
+        raft::leader_of_range(&pair.cluster.sim, RIGHT),
+        leader,
+        "seed {seed}: the copy comes to a server that leads no more"
+    );
     let from = pair.cluster.sim.trace_len();
     let released = pair.cluster.sim.release_frames(writer, server);
     assert_eq!(released, 1, "seed {seed}: no copy was kept");
@@ -747,6 +793,8 @@ mod tests {
         };
         assert_eq!(BY_HAND.to_string(), "MergesByHand");
         assert_eq!(sets(Pair::new(0)), [BY_HAND; 3]);
+        let configured = Pair::configured(0, 0.0, fixture::config);
+        assert_eq!(sets(configured), [BY_HAND; 3]);
         assert_eq!(sets(Pair::merging(0)), [RangeVariants::correct(); 3]);
         assert!(fixture::config(1).range_variants.is_correct());
         assert_eq!(

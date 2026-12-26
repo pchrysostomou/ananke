@@ -80,10 +80,14 @@ fn correct_by<T: Send>(
     let all_departed = std::sync::Mutex::new(Vec::new());
     // D-237: how long the nodes hold a core for an install.
     let install_holds = std::sync::Mutex::new(Vec::new());
+    // D-247: and for a deletion.
+    let deletion_holds = std::sync::Mutex::new(Vec::new());
     let (judged, held): (Vec<Judged>, Vec<T>) = swept(shape, RangeVariants::correct(), |report| {
         report.built()?;
         let of_the_run = raft::install_holds(&report.records);
         tally(&install_holds).extend(of_the_run.into_iter().map(|hold| (hold, report.seed)));
+        let of_the_run = raft::deletion_holds(&report.records, &report.run);
+        tally(&deletion_holds).extend(of_the_run.into_iter().map(|hold| (hold, report.seed)));
         let (voters, folds) = (check(report)?, invariants::judged(&report.records));
         *tally(&incoming) += voters;
         *tally(&ranges) += folds;
@@ -100,7 +104,21 @@ fn correct_by<T: Send>(
     println!("{}", departures(name, departed.iter()));
     let install_holds = install_holds.into_inner().unwrap();
     println!("{}", raft::holds_of_a_sweep(name, &install_holds));
+    let deletion_holds = deletion_holds.into_inner().unwrap();
+    println!("{}", raft::deletions_of_a_sweep(name, &deletion_holds));
     held
+}
+
+/// The seeds that `shape` runs: the share, and never fewer than a hundred of a crash inside the
+/// switch. That crash keeps the new name of `CURRENT` on 18 of 100 seeds (184 and 172 of 1,000 for
+/// the two shapes), which its test asks for. Twenty seeds have none about once in fifty times, as
+/// seeds 0 to 19 of one shape do, and a hundred about once in a billion.
+// D-251
+fn runs_of(shape: Shape) -> u64 {
+    match shape {
+        Shape::InTheSwitch(_) => share().max(100),
+        _ => share(),
+    }
 }
 
 /// `shape` over the share with `variants`: `holds` of every run, in seed order, and the trace of
@@ -123,7 +141,7 @@ fn swept_on<T: Send>(
 ) -> Vec<T> {
     let mut verdicts = Vec::new();
     let mut held = Vec::new();
-    for outcome in sweep(share(), |seed| {
+    for outcome in sweep(runs_of(shape), |seed| {
         let report = collection::run_on(seed, shape, variants, core_variants);
         let outcome = holds(&report);
         if outcome.is_err() {

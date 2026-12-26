@@ -72,11 +72,19 @@ pub struct MoveAttempt {
     // D-168
     awaiting_add: bool,
     endpoints: BTreeSet<SocketAddr>,
+    leader: SocketAddr,
     deadline: Instant,
     phase: RebalancePhase,
 }
 
 impl MoveAttempt {
+    /// The address of the range's leader, which the change was sent to.
+    // PROPOSED(D-253)
+    #[must_use]
+    pub fn leader(&self) -> SocketAddr {
+        self.leader
+    }
+
     fn record<E: Environment>(&mut self, env: &E, phase: RebalancePhase) {
         self.phase = phase;
         env.trace(TraceEvent::RebalanceMove {
@@ -421,6 +429,7 @@ impl<E: Environment> MoveDriver<E> {
             voters,
             awaiting_add,
             endpoints,
+            leader,
             deadline,
             phase: RebalancePhase::Began,
         };

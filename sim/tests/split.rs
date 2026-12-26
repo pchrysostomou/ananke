@@ -52,17 +52,23 @@
 // D-232: a leader that comes back with a split no node has traced.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::ServerId;
 use ananke_raft::apply::Command;
+use ananke_raft::core::{Variant, Variants};
 use ananke_shard::client::RangedRequest;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::shard::moves::placements;
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
+use ananke_sim::split::placeholder::{
+    AFTER_THE_LOSS, ANSWERED_WITHIN, Between, LEADER_WITHIN, LONG_STREAM, MOST_OFFICES,
+    MOST_OFFICES_LONG, Stood, run_long, run_lost_and_behind, run_two_candidates,
+};
 use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
     lin, r#move, raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace,
@@ -135,34 +141,79 @@ fn the_right_half_elects_at_once(report: &split::Report) -> Result<(), String> {
     ))
 }
 
-/// Shape (ii) on the correct system, every seed of the tier: the run passes its checks,
-/// the shape is built and a vote request of the right half reached `x` before `x`
+/// Shape (ii) on the correct system, every seed of the tier: `x`'s placeholder votes, since
+/// its engine has never held the right half. So the right half has a leader while the node that
+/// led it is down, and that leader brings `x` its replica.
+// D-251
+#[test]
+fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
+    vote_shape(RangeVariants::correct(), |report| {
+        let (Some(crash), Some((_, right))) = (report.healed, report.split) else {
+            return Err(format!("seed {}: no split or no heal", report.seed));
+        };
+        let back = report.records.iter().position(|record| {
+            record.at > crash && matches!(record.event, TraceEvent::RangesRestated { .. })
+        });
+        let led = report.records.iter().position(|record| {
+            record.at > crash
+                && matches!(&record.event, TraceEvent::RaftLeader { range, .. } if *range == right)
+        });
+        let granted = grants_by_x_before_its_creation(report);
+        let created = report.x_created_right_at();
+        let while_down = |at: Option<usize>| at.is_some_and(|at| back.is_none_or(|back| at < back));
+        if granted > 0 && while_down(led) && while_down(created) {
+            return Ok(());
+        }
+        Err(format!(
+            "seed {}: with one node of three down the right half has its leader at record {led:?} \
+             and node {} its replica at {created:?}, after {granted} grants of its placeholder; \
+             the crashed node was back at {back:?} (SHARD.md §5, Q22)",
+            report.seed, report.x
+        ))
+    });
+}
+
+/// Shape (ii) as it was before a placeholder voted, every seed of the tier: the run passes its
+/// checks, the shape is built and a vote request of the right half reached `x` before `x`
 /// created it, and `x` granted none of them. `x`'s right half comes once the crashed
 /// node is back and the right half elects without `x`, from that leader's stream to `x`'s
 /// placeholder: measured before it was asserted, on the first seeds, 2.1 to 2.6 s after
-/// the heal, past the ten maximum election timeouts the crashed node is down for. Before
-/// that the other two elect its first leader at once: over a thousand seeds this took 22 ms at
-/// the median and 35 ms at most, from when the second of them was made (D-215).
+/// the heal, past the ten maximum election timeouts the crashed node is down for.
+// D-251
 #[test]
-fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
+fn every_seed_of_the_vote_shape_waits_for_the_crashed_node_where_no_placeholder_votes() {
+    let silent = RangeVariants::of(&[RangeVariant::PlaceholderNeverVotes]);
+    vote_shape(silent, |report| {
+        match grants_by_x_before_its_creation(report) {
+            0 => Ok(()),
+            granted => Err(format!(
+                "seed {}: node {} granted the right half {granted} votes or pre-votes before it \
+                 created the right half, where its placeholder votes for nobody (SHARD.md §5, Q22)",
+                report.seed, report.x
+            )),
+        }
+    });
+}
+
+/// Shape (ii) under `variants`, every seed of the tier: the run passes its checks, the shape is
+/// built and `also` holds of it. Before the cut's end the other two elect the right half's first
+/// leader at once: over a thousand seeds this took 22 ms at the median and 35 ms at most, from
+/// when the second of them was made (D-215).
+fn vote_shape(variants: RangeVariants, also: impl Fn(&split::Report) -> Result<(), String> + Sync) {
     let seeds = seeds();
     // D-216: how often the checks that can have nothing to judge had something.
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
-        let report = split::run(seed, RangeVariants::correct());
+        let report = split::run(seed, variants);
         let had = invariants::judged(&report.records);
+        // D-251: a leader counts no answer that says more than its own log holds.
+        assert_eq!(
+            had.beyond, 0,
+            "seed {seed}: an answer said more than its leader's log holds"
+        );
         *tally(&judged) += had;
-        let outcome = report.check().and_then(|()| report.shape()).and_then(|()| {
-            match grants_by_x_before_its_creation(&report) {
-                0 => Ok(()),
-                granted => Err(format!(
-                    "seed {seed}: node {} granted the right half {granted} votes or pre-votes \
-                     before it created the right half, where a placeholder grants nothing \
-                     (SHARD.md §5, Q22)",
-                    report.x
-                )),
-            }
-        });
+        let shaped = report.check().and_then(|()| report.shape());
+        let outcome = shaped.and_then(|()| also(&report));
         let outcome = outcome.and_then(|()| the_right_half_elects_at_once(&report));
         if outcome.is_err() {
             write_trace(&format!("split-vote-{seed}"), &report.jsonl());
@@ -180,7 +231,7 @@ fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
     );
     let verdicts: Vec<Result<(), String>> =
         outcomes.into_iter().map(|(outcome, _)| outcome).collect();
-    verdict(&verdicts).expect("the correct node passes every seed of shape (ii)");
+    verdict(&verdicts).expect("every seed of shape (ii) passes");
 }
 
 /// Shape (ii) under `UninitialisedReplicaVotes`, every seed of the tier: the shape is
@@ -2890,7 +2941,7 @@ fn a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves() {
 /// Whether check 20 holds node 3's vote in the right half by its restatement and by nothing else:
 /// with every `RangesRestated` out of the trace the vote is one of a node that holds no replica.
 fn votes_by_its_restatement(run: &Restated, order: &Order) -> Result<(), String> {
-    let mut unstated = invariants::PlaceholderGrantsNothing::default();
+    let mut unstated = invariants::PlaceholderVotesOnce::default();
     for record in &run.records {
         if !matches!(record.event, TraceEvent::RangesRestated { .. }) {
             unstated.push(record);
@@ -2907,12 +2958,54 @@ fn votes_by_its_restatement(run: &Restated, order: &Order) -> Result<(), String>
     ))
 }
 
+/// Whether what the meta range named of either half before node 4 applied the split waited in
+/// check 16 until node 4 said how it came by that half, and agreed with it then. Node 3 leads the
+/// right half before that where node 4's placeholder votes for it, and tells the meta range so.
+/// How many descriptors of the right half waited.
+// D-251
+fn both_halves_wait(run: &Restated, order: &Order, of_p: usize) -> Result<usize, String> {
+    let (seed, records) = (run.seed, &run.records[..]);
+    let created = records.iter().position(|record| {
+        matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == order.right)
+    });
+    let created = created.ok_or_else(|| format!("seed {seed}: node 4 made no right half"))?;
+    let named = records[..order.traced]
+        .iter()
+        .flat_map(|record| match &record.event {
+            TraceEvent::MetaApplied { descriptors, .. } => &descriptors[..],
+            _ => &[],
+        });
+    let of_right = named.filter(|of| of.range == order.right).count();
+    let mut checker = invariants::folded(&records[..order.traced]);
+    let before = (checker.meta().waiting(), checker.meta().agreed());
+    checker.extend(&records[order.traced..=created]);
+    let after = (checker.meta().waiting(), checker.meta().agreed());
+    let all = of_p + of_right;
+    if created < order.traced || before != (all, 0) || after != (0, all) {
+        return Err(format!(
+            "seed {seed}: the meta range named P {of_p} times and the right half {of_right} times \
+             before node 4's apply, and check 16 stood at {before:?} then and at {after:?} after it"
+        ));
+    }
+    Ok(of_right)
+}
+
 /// Whether check 16 lets what the meta range names of P wait for the first apply of the split
 /// that a node traces, and no longer, and lets it wait for node 3's statement alone: with that
 /// out of the trace it fails at the record where the meta range names P. How many it let wait.
+///
+/// What the meta range names of the right half is no part of this, so it is taken out of the
+/// records first. [`both_halves_wait`] asks for it.
 // D-192
+// D-251: the right half can have a leader before the split is traced.
 fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, String> {
-    let (seed, records) = (run.seed, &run.records[..]);
+    let mut of_p = run.records.clone();
+    for record in &mut of_p {
+        if let TraceEvent::MetaApplied { descriptors, .. } = &mut record.event {
+            descriptors.retain(|of| of.range != order.right);
+        }
+    }
+    let (seed, records) = (run.seed, &of_p[..]);
     let split = |record: &TraceRecord| {
         matches!(record.event, TraceEvent::RangeDescriptor { range: split::PARENT, generation, .. }
             if generation == order.generation)
@@ -2988,24 +3081,43 @@ fn a_joiners_placeholder_comes_first(run: &Restated, order: &Order) -> Result<bo
 /// check 20 had one seed of the sharded sweep for it (9699), and check 16 had none.
 ///
 /// Node 4 holds nothing but what a move brought. Where it makes the right half's placeholder first,
-/// the sharded sweep's rule on that takes it for one in its place.
+/// the sharded sweep's rule on that takes it for one in its place. That placeholder votes, so the
+/// right half can be led, and named by the meta range, before the split is traced too
+/// ([`both_halves_wait`]).
 // D-232
 // D-239: the rule on what a node that joins may hold.
+// D-251: the right half's descriptors.
 #[test]
 fn a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_range() {
     let count = seeds();
-    let outcomes = sweep(count, |seed| -> Result<(usize, bool), String> {
+    let outcomes = sweep(count, |seed| -> Result<(usize, bool, usize), String> {
         let run = crash_before_the_trace(seed);
         run.check()?;
         let order = run.order()?;
         votes_by_its_restatement(&run, &order)?;
         let first = a_joiners_placeholder_comes_first(&run, &order)?;
-        Ok((waits_for_the_first_apply(&run, &order)?, first))
+        let of_p = waits_for_the_first_apply(&run, &order)?;
+        Ok((of_p, first, both_halves_wait(&run, &order, of_p)?))
     });
     let outcomes = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
     let outcomes = outcomes.unwrap_or_else(|why| panic!("{why}"));
-    let waited = || outcomes.iter().map(|(waited, _)| *waited);
-    let first = outcomes.iter().filter(|(_, first)| *first).count();
+    let waited = || outcomes.iter().map(|(waited, _, _)| *waited);
+    let first = outcomes.iter().filter(|(_, first, _)| *first).count();
+    let led = outcomes.iter().filter(|(_, _, of_right)| *of_right > 0);
+    let led = led.count();
+    println!(
+        "a restated split: the meta range named the right half before its first trace on {led} of \
+         {count} seeds"
+    );
+    // On 561 of seeds 0 to 999. It is a draw, so a small sweep prints it. On none of a thousand,
+    // `both_halves_wait` would ask nothing of the right half.
+    // D-251
+    if count >= 1000 {
+        assert!(
+            led > 0,
+            "the meta range named the right half before its first trace on none of {count} seeds"
+        );
+    }
     println!(
         "a restated split: {count} seeds; the meta range named the left half before its first \
          trace {} times, {} of the seeds more than once; on {first} the node that joined made the \
@@ -3101,4 +3213,226 @@ fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
         caught as u64 >= at_least,
         "{caught} of {count} crashes fell between the two batches, and {at_least} should (D-181)"
     );
+}
+
+/// ananke#220 on the correct node, at every tier: R's leader loses its store, another voter is
+/// behind the split, and the voter that is left leads R with the vote of the one that is behind.
+/// On every seed that vote is a placeholder's, R's first leader since the loss is the node that
+/// has R, and a client's write to R is answered, each within its bound.
+// D-251
+#[test]
+fn a_range_with_one_store_lost_and_another_node_behind_has_a_leader_again() {
+    let count = seeds();
+    let outcomes = sweep(count, |seed| -> Result<_, String> {
+        let run = run_lost_and_behind(seed, RangeVariants::correct());
+        run.check()?;
+        run.is_behind()?;
+        let (leaders, votes) = (run.leaders(), run.votes_of_x());
+        let led = leaders.first().filter(|led| led.0 == run.stays);
+        let voted = led.is_some_and(|led| votes.first() == Some(&(led.0, led.1, false)));
+        let (Some(led), true, Some(served)) = (led, voted, run.served()) else {
+            return Err(format!(
+                "seed {seed}: node {} lost its store, node {} was behind, and range {} had the \
+                 leaders {leaders:?} by the votes {votes:?}; its first write was answered after {:?}",
+                run.crashed,
+                run.x,
+                run.right,
+                run.served()
+            ));
+        };
+        Ok((led.2, served, run.offices()))
+    });
+    let took = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let took = took.unwrap_or_else(|why| panic!("{why}"));
+    let spread = |of: fn(&(Duration, Duration, usize)) -> Duration| {
+        let mut all: Vec<_> = took.iter().map(of).collect();
+        all.sort_unstable();
+        (all[all.len() / 2], all[all.len() - 1])
+    };
+    let offices = took.iter().map(|took| took.2).max().unwrap_or(0);
+    println!(
+        "one store lost and another node behind: {count} seeds; from the loss to a leader (median, \
+         most) {:?}, to the first answered write {:?}, with {offices} offices at most",
+        spread(|took| took.0),
+        spread(|took| took.1)
+    );
+    let most = (spread(|took| took.0).1, spread(|took| took.1).1);
+    assert!(
+        most.0 <= LEADER_WITHIN && most.1 <= ANSWERED_WITHIN && offices <= MOST_OFFICES,
+        "the longest from the loss to a leader and to an answered write are {most:?}, in {offices} \
+         offices, and they should be within {LEADER_WITHIN:?} and {ANSWERED_WITHIN:?}, in \
+         {MOST_OFFICES}"
+    );
+}
+
+/// The same with an R so long that its snapshot streams for [`LONG_STREAM`] at least. Until it is
+/// there no follower of R's leader has a replica, and what keeps the leader in office is that a
+/// chunk is acknowledged in each window (D-049). On every seed the stream that gave R its second
+/// replica went on in one office. What comes before its first chunk can still cost offices, and R
+/// answered a write after [`MOST_OFFICES_LONG`] at most.
+// D-251
+#[test]
+fn a_long_right_half_with_one_store_lost_loses_no_office_to_the_length_of_its_stream() {
+    let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
+        let run = run_long(seed, Variants::default());
+        run.check()?;
+        run.is_behind()?;
+        let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
+        match (copy, served) {
+            (Some((took, 0)), Some(served))
+                if took >= LONG_STREAM && offices <= MOST_OFFICES_LONG =>
+            {
+                Ok((took, served, offices))
+            }
+            _ => Err(format!(
+                "seed {seed}: range {}'s second replica took a stream of {copy:?} (how long, and \
+                 offices begun meanwhile), and its first write was answered after {served:?}, in \
+                 {offices} offices: {:?}",
+                run.right,
+                run.leaders()
+            )),
+        }
+    });
+    let took = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let took = took.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "a long right half: {} seeds; the stream took {:?} at least and {:?} at most, the first \
+         write was answered after {:?} at most, in {:?} offices at most",
+        took.len(),
+        took.iter().map(|took| took.0).min(),
+        took.iter().map(|took| took.0).max(),
+        took.iter().map(|took| took.1).max(),
+        took.iter().map(|took| took.2).max()
+    );
+}
+
+/// The same where an acknowledged chunk counts for nothing (`RefusedNeverCounts`): R's leader loses
+/// its office in every window, the next one begins the stream anew, and in all of
+/// [`AFTER_THE_LOSS`] R has no second replica and answers no write.
+// D-251
+#[test]
+fn a_long_right_half_never_comes_back_where_an_acknowledged_chunk_keeps_no_office() {
+    let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
+        let run = run_long(seed, Variants::from(Variant::RefusedNeverCounts));
+        run.check()?;
+        run.is_behind()?;
+        let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
+        if copy.is_some() || served.is_some() || offices <= MOST_OFFICES_LONG {
+            return Err(format!(
+                "seed {seed}: range {}'s second replica took a stream of {copy:?}, its first write \
+                 was answered after {served:?}, and it had {offices} offices",
+                run.right
+            ));
+        }
+        Ok(offices)
+    });
+    let offices = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let offices = offices.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "a long right half where no chunk counts: {} seeds, {:?} offices at least and {:?} at most",
+        offices.len(),
+        offices.iter().min(),
+        offices.iter().max()
+    );
+}
+
+/// The same under `PlaceholderNeverVotes`, as the node was before D-251: on every seed R has no
+/// leader again, for as long as the run lasts, and no check says so.
+// D-251
+#[test]
+fn a_range_with_one_store_lost_and_another_node_behind_was_lost_without_a_placeholders_vote() {
+    let never = RangeVariants::of(&[RangeVariant::PlaceholderNeverVotes]);
+    let outcomes = sweep(seeds(), |seed| -> Result<(), String> {
+        let run = run_lost_and_behind(seed, never);
+        run.check()?;
+        run.is_behind()?;
+        let (leaders, served) = (run.leaders(), run.served());
+        if !leaders.is_empty() || served.is_some() {
+            return Err(format!(
+                "seed {seed}: in {AFTER_THE_LOSS:?} range {} had the leaders {leaders:?} and \
+                 answered a write after {served:?}",
+                run.right
+            ));
+        }
+        Ok(())
+    });
+    verdict(&outcomes).unwrap_or_else(|why| panic!("{why}"));
+}
+
+/// Two candidates of R ask `x` for its vote in one term. `x`'s placeholder votes for the first, and
+/// then `x` starts again, or applies the split and has a replica of R. On every seed the second gets
+/// no vote of `x` in that term, and leads in a later one, or `x` does.
+// D-251
+#[test]
+fn a_placeholder_votes_once_in_a_term_over_a_restart_and_over_the_split() {
+    for between in [Between::Restart, Between::TheSplit] {
+        let outcomes = sweep(seeds(), |seed| -> Result<(), String> {
+            let run = run_two_candidates(seed, RangeVariants::correct(), between);
+            run.check()?;
+            voted_first_for_the_one_that_was_left(&run)?;
+            let (leaders, votes) = (run.leaders(), run.votes_of_x());
+            let of = votes[0].1;
+            let again = votes[1..].iter().any(|vote| vote.1 <= of);
+            if again || run.led_twice().is_some() || !leaders.iter().any(|led| led.1 > of) {
+                return Err(format!(
+                    "seed {seed}, {between:?}: node {} voted {votes:?}, and range {} had the \
+                     leaders {leaders:?}",
+                    run.x, run.right
+                ));
+            }
+            Ok(())
+        });
+        verdict(&outcomes).unwrap_or_else(|why| panic!("{why}"));
+    }
+}
+
+/// That `x` voted first as a placeholder and for the node that was left, which led in that term.
+fn voted_first_for_the_one_that_was_left(run: &Stood) -> Result<(), String> {
+    let (leaders, votes) = (run.leaders(), run.votes_of_x());
+    let first = votes.first().filter(|vote| vote.0 == run.stays && !vote.2);
+    if first.is_some_and(|vote| leaders.iter().any(|led| (led.0, led.1) == (vote.0, vote.1))) {
+        return Ok(());
+    }
+    Err(format!(
+        "seed {}: node {} voted {votes:?}, and range {} had the leaders {leaders:?}",
+        run.seed, run.x, run.right
+    ))
+}
+
+/// The same where the vote is lost: under `PlaceholderVoteNotDurable` at the restart, and under
+/// `ReplicaForgetsPromise` where the split makes the replica. On every seed two servers lead R in
+/// one term, and check 1 says so. The first of the two can have led before the crash: the split
+/// that made the replica of the node that was left forgot its placeholder's vote too.
+// D-251
+#[test]
+fn a_placeholders_vote_that_is_lost_elects_two_leaders_in_one_term() {
+    for (between, broken) in [
+        (Between::Restart, RangeVariant::PlaceholderVoteNotDurable),
+        (Between::TheSplit, RangeVariant::ReplicaForgetsPromise),
+    ] {
+        let outcomes = sweep(seeds(), |seed| -> Result<bool, String> {
+            let run = run_two_candidates(seed, RangeVariants::of(&[broken]), between);
+            voted_first_for_the_one_that_was_left(&run)?;
+            let said = run.check().err().unwrap_or_default();
+            match run.led_twice() {
+                Some((_, before)) if said.contains("election safety") => Ok(before),
+                twice => Err(format!(
+                    "seed {seed}, {broken:?}: range {} had the leaders {:?} by the votes {:?}, \
+                     two of them in one term: {twice:?}, and the checks say {said:?}",
+                    run.right,
+                    run.leaders(),
+                    run.votes_of_x()
+                )),
+            }
+        });
+        let told = outcomes.iter().filter(|told| told.is_ok()).count();
+        let before = outcomes.iter().filter(|told| **told == Ok(true)).count();
+        println!(
+            "two leaders in one term under {broken:?}: {told} of {} seeds, the first of them from \
+             before the crash on {before}",
+            outcomes.len()
+        );
+        let outcomes: Vec<_> = outcomes.into_iter().map(|told| told.map(drop)).collect();
+        verdict(&outcomes).unwrap_or_else(|why| panic!("{why}"));
+    }
 }
