@@ -2712,9 +2712,8 @@ impl<E: Environment> Host for ServerHost<E> {
                 if begins {
                     state.begin = Some((index, term));
                 }
-                if client == merge_client(self.id) {
-                    self.merges.proposed(range, term, seq);
-                }
+                let of_a_merge = client == merge_client(self.id);
+                let ends = of_a_merge.then(|| self.merges.proposed(range, core, seq));
                 self.env.trace_decided(
                     decided,
                     TraceEvent::RaftProposed {
@@ -2726,6 +2725,9 @@ impl<E: Environment> Host for ServerHost<E> {
                         term,
                     },
                 );
+                if let Some(ends) = ends.flatten() {
+                    self.env.trace_decided(decided, ends);
+                }
                 state.pending.insert(
                     index,
                     Waiting {

@@ -21,7 +21,7 @@ const META: [ServerId; 3] = [ServerId(4), ServerId(5), ServerId(6)];
 
 /// A host that leads L alone. L's descriptor names three voters.
 struct Led {
-    _sim: Sim,
+    sim: Sim,
     host: ServerHost<SimEnv>,
     core: Raft,
     left: RangeDescriptor,
@@ -34,7 +34,7 @@ fn led(wait: u64) -> Led {
     host.merges = Merges::new(client_addr(), NonZeroU64::new(wait));
     core.step(Input::Applied(core.last_index()));
     Led {
-        _sim: sim,
+        sim,
         host,
         core,
         left,
@@ -114,6 +114,13 @@ impl Led {
         };
         let command = request.command.clone();
         Some((local, command))
+    }
+
+    /// The records of the proposals that end an attempt.
+    fn ends(&self) -> Vec<TraceEvent> {
+        let records = self.sim.trace().into_iter().map(|record| record.event);
+        let ends = |event: &TraceEvent| matches!(event, TraceEvent::RangeMergeProposed { .. });
+        records.filter(ends).collect()
     }
 
     fn attempts(&self) -> Vec<Index> {
@@ -540,21 +547,60 @@ fn an_attempt_is_given_up_after_its_wait_and_then_the_right_range_is_freed() {
     assert_eq!(led.attempts(), []);
 }
 
+/// A leader that has applied no entry of its own term yet.
+fn just_elected() -> Raft {
+    let mut core = Raft::new(
+        ServerId(1),
+        Configuration::of(&[ServerId(1)]),
+        RaftConfig::default(),
+        7,
+    );
+    core.step(Input::Campaign);
+    assert!(core.role() == Role::Leader && !core.applied_own_term());
+    core
+}
+
+/// Every end of an attempt that the host proposes is in its trace: which attempt it is, where the
+/// entry stands, and whether the leader had applied an entry of its own term when the core took it.
+/// A proposal that the core did not take has no record.
+#[test]
+fn the_trace_says_which_attempt_a_proposal_ends() {
+    for own_term_applied in [true, false] {
+        let mut led = led(0);
+        led.merges(9);
+        led.tick();
+        let (late, _) = led.proposal().expect("the abort");
+        led.tick();
+        let (local, _) = led.proposal().expect("the abort, which is asked for again");
+        if !own_term_applied {
+            let early = just_elected();
+            assert_eq!(early.term(), led.core.term());
+            led.core = early;
+        }
+        assert!(!led.steps(late), "the tick has asked again since");
+        assert_eq!(led.ends(), []);
+        assert!(led.steps(local));
+        let expected = TraceEvent::RangeMergeProposed {
+            server: 1,
+            range: led.left.range.get(),
+            right: RIGHT.get(),
+            begun: 9,
+            end: MergeEnd::Abort,
+            index: led.core.last_index(),
+            term: led.core.term(),
+            own_term_applied,
+        };
+        assert_eq!(led.ends(), [expected]);
+    }
+}
+
 /// A node that was given no wait gives up at once the attempt that it finds, but not before it has
 /// applied an entry of its own term.
 #[test]
 fn a_leader_without_a_wait_gives_an_attempt_up_once_it_may_propose() {
     let mut led = led(0);
     led.merges(9);
-    let applied = led.core.clone();
-    led.core = Raft::new(
-        ServerId(1),
-        Configuration::of(&[ServerId(1)]),
-        RaftConfig::default(),
-        7,
-    );
-    led.core.step(Input::Campaign);
-    assert!(led.core.role() == Role::Leader && !led.core.applied_own_term());
+    let applied = std::mem::replace(&mut led.core, just_elected());
     led.tick();
     assert!(led.proposal().is_none());
     led.core = applied;

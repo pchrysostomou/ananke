@@ -20,7 +20,9 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::{Clock, Either, Environment, Instant, Network, RangeState, Socket, race};
+use ananke_env::{
+    Clock, Either, Environment, Instant, MergeEnd, Network, RangeState, Socket, TraceEvent, race,
+};
 use ananke_raft::apply::{SplitRefusal, user_key_of};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::Role;
@@ -496,8 +498,15 @@ impl Merges {
     }
 
     /// The core of `range` has appended what the tick asked for under `seq`. A coordinator goes by this
-    /// and not by what it asked for, since a core can refuse a proposal.
-    pub(in crate::server) fn proposed(&self, range: RangeId, term: Term, seq: u64) {
+    /// and not by what it asked for, since a core can refuse a proposal. Where the entry ends an
+    /// attempt, this gives back the record of that, for the trace.
+    pub(in crate::server) fn proposed(
+        &self,
+        range: RangeId,
+        core: &Raft,
+        seq: u64,
+    ) -> Option<TraceEvent> {
+        let (index, term) = (core.last_index(), core.term());
         let mut state = lock(&self.state);
         if let Some(thaw) = state.thaws.get_mut(&range)
             && thaw.term == term
@@ -505,14 +514,32 @@ impl Merges {
         {
             thaw.proposed = true;
         }
-        for ((left, _), attempt) in &mut state.attempts {
-            if *left == range
-                && attempt.term == term
-                && let Some((_, act)) = attempt.proposal.take_if(|(asked, _)| *asked == seq)
-            {
+        let (begun, act) = state
+            .attempts
+            .iter_mut()
+            .find_map(|((left, begun), attempt)| {
+                if *left != range || attempt.term != term {
+                    return None;
+                }
+                let (_, act) = attempt.proposal.take_if(|(asked, _)| *asked == seq)?;
                 attempt.coordinator.proposed(&act);
-            }
-        }
+                Some((*begun, act))
+            })?;
+        let (end, right) = match act {
+            Act::Merge(entry) => (MergeEnd::Merge, entry.right.range.get()),
+            Act::Abort(entry) => (MergeEnd::Abort, entry.right),
+            Act::Freeze(_) | Act::AskApplied(_) | Act::Unfreeze(_) => return None,
+        };
+        Some(TraceEvent::RangeMergeProposed {
+            server: core.id().0,
+            range: range.get(),
+            right,
+            begun,
+            end,
+            index,
+            term,
+            own_term_applied: core.applied_own_term(),
+        })
     }
 }
 
