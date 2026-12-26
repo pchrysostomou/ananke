@@ -254,7 +254,7 @@ pub(crate) fn refusal(core: &Raft, read: &CollectionRead) -> Option<CollectionRe
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mark {
     /// The generation of the answer that told the node it was out. No state of the range from
-    /// below it is taken again.
+    /// below it is taken again. At [`NEVER`] none is.
     pub(crate) excluded_at: u64,
     /// The last term that the replica stood in.
     pub(crate) term: Term,
@@ -262,7 +262,18 @@ pub(crate) struct Mark {
     pub(crate) vote: Option<ServerId>,
 }
 
+/// The generation of a mark that refuses every state: the range has ended, as one that a merge took
+/// in, and no node makes a replica of it again (SHARD.md §6).
+// D-NNN: one way to take a replica off a node.
+pub(crate) const NEVER: u64 = u64::MAX;
+
 impl Mark {
+    /// Whether the range has ended for good.
+    // D-NNN: one way to take a replica off a node.
+    pub(crate) fn never(self) -> bool {
+        self.excluded_at == NEVER
+    }
+
     /// What two marks of one range say together: the later removal, and the later term with the
     /// vote given in it. In one term a vote counts over none. Neither number goes down.
     // D-211
@@ -284,9 +295,11 @@ impl Mark {
 /// task writes them and asks them at an install, the `apply` task asks them at a split, and a
 /// start reads them back from the files' names. Nothing takes a mark away or lowers it.
 ///
-/// **They are asked where a replica is made**, and nowhere else. While the node holds a replica of
-/// the range, that replica is the later word.
+/// **They are asked where a replica is made**, and where a placeholder is asked for its vote, which
+/// it gives for no range that the node has left. While the node holds a replica of the range, that
+/// replica is the later word.
 // D-211
+// D-251: the placeholder's vote.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Marks(Arc<Mutex<BTreeMap<RangeId, Mark>>>);
 
