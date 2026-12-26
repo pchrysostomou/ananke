@@ -180,6 +180,8 @@ use bytes::Bytes;
 
 use crate::range::RangeId;
 
+pub mod merge;
+
 /// A descriptor as check 7 holds it: what a creation or a `RangeDescriptor` carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
@@ -4456,6 +4458,7 @@ mod tests {
     mod installed;
     mod moves;
     mod nonvoter;
+    mod readd;
     mod removal;
     mod restated;
     mod returning;
