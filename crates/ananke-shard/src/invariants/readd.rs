@@ -1,17 +1,16 @@
 //! The re-add window of SHARD.md §8. An answer can arrive before the first
 //! message to the new replica, so the window is opened at the leader.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use ananke_env::sim::TraceRecord;
 use ananke_env::{RangeRemovedCause, TraceEvent};
+use ananke_raft::steps::{Map, Set};
 
 type Replica = (u64, u64); // (range, node)
 
 #[derive(Clone, Debug)]
 struct Leader {
     term: u64,
-    admitted: BTreeSet<u64>,
+    admitted: Set<u64>,
 }
 
 /// A retired incarnation reached a leader which had opened fresh progress.
@@ -34,11 +33,11 @@ pub struct DelayedAnswer {
 /// The named re-add assertion, and the first delayed answer to pin in a sweep.
 #[derive(Clone, Debug, Default)]
 pub struct ReaddWindow {
-    retired: BTreeMap<Replica, BTreeSet<u64>>,
+    retired: Map<Replica, Set<u64>>,
     collections: u64,
     drawn_collections: u64,
-    configurations: BTreeMap<Replica, BTreeSet<u64>>,
-    leaders: BTreeMap<Replica, Leader>,
+    configurations: Map<Replica, Set<u64>>,
+    leaders: Map<Replica, Leader>,
     first_delayed: Option<DelayedAnswer>,
     violation: Option<String>,
 }
@@ -182,10 +181,9 @@ impl ReaddWindow {
             .entry((range, node))
             .or_default()
             .insert(incarnation);
-        for (&(group, _), leader) in &mut self.leaders {
-            if group == range {
-                leader.admitted.remove(&node);
-            }
+        // D-NNN: the range's own leaders, which stand side by side.
+        for (_, leader) in self.leaders.range_mut((range, 0)..=(range, u64::MAX)) {
+            leader.admitted.remove(&node);
         }
     }
 
