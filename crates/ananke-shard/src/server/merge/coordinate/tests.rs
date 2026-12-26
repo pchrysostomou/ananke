@@ -1,0 +1,564 @@
+//! The coordinator and what its task sends and hears, on one host and without a network.
+
+use ananke_env::sim::{Sim, SimEnv};
+use ananke_raft::Input;
+use ananke_raft::client::Response;
+use ananke_raft::core::RaftConfig;
+use ananke_raft::types::Configuration;
+
+use super::super::super::tests::{asked_of, client_addr, led_host};
+use super::*;
+use crate::merge::{AbortRecord, MergeAbort};
+use crate::node::Host;
+use crate::variant::NodeVariants;
+
+const WAIT: u64 = 20;
+const RESEND: Duration = Duration::from_millis(100);
+const RIGHT: RangeId = RangeId(3);
+const GENERATION: u64 = 7;
+const META: [ServerId; 3] = [ServerId(4), ServerId(5), ServerId(6)];
+
+/// A host that leads L alone. L's descriptor names three voters.
+struct Led {
+    _sim: Sim,
+    host: ServerHost<SimEnv>,
+    core: Raft,
+    left: RangeDescriptor,
+}
+
+fn led(wait: u64) -> Led {
+    let (sim, mut host, mut core, mut left) = led_host();
+    left.voters = vec![ServerId(1), ServerId(2), ServerId(3)];
+    lock(&host.descriptors).insert(left.range, left.clone());
+    host.merges = Merges::new(client_addr(), NonZeroU64::new(wait));
+    core.step(Input::Applied(core.last_index()));
+    Led {
+        _sim: sim,
+        host,
+        core,
+        left,
+    }
+}
+
+fn at(millis: u64) -> Instant {
+    Instant::from_nanos(millis * 1_000_000)
+}
+
+impl Led {
+    fn becomes(&mut self, state: RangeState) {
+        self.left.state = state;
+        lock(&self.host.descriptors).insert(self.left.range, self.left.clone());
+    }
+
+    fn merges(&mut self, begun: Index) {
+        self.becomes(RangeState::Merging {
+            right: RIGHT.get(),
+            right_generation: GENERATION,
+            begun,
+        });
+    }
+
+    fn tick(&self) {
+        let mut cores = Cores::new(NodeVariants::correct());
+        cores.insert(self.left.range, self.core.clone());
+        self.host.ticked(&cores);
+    }
+
+    /// What the task would send at `millis`.
+    fn sent(&self, millis: u64) -> Vec<(u64, RangeId, u64, Command)> {
+        let sends = lock(&self.host.merges.state).sends(&META, at(millis), RESEND);
+        let short = |(to, range, seq, command): (ServerId, RangeId, u64, Command)| {
+            (to.0, range, seq, command)
+        };
+        sends.into_iter().map(short).collect()
+    }
+
+    /// The one request that the task would send at `millis`: to whom, about which range, its number.
+    fn one(&self, millis: u64, command: &Command) -> (u64, RangeId, u64) {
+        let sent = self.sent(millis);
+        assert_eq!(sent.len(), 1, "one request in flight: {sent:?}");
+        assert_eq!(&sent[0].3, command);
+        (sent[0].0, sent[0].1, sent[0].2)
+    }
+
+    fn answers(&self, server: u64, seq: u64, reply: Reply) -> Option<Local> {
+        let answer = RangedResponse {
+            range: RIGHT,
+            response: Response {
+                client: merge_client(self.host.id),
+                seq,
+                reply,
+            },
+        };
+        lock(&self.host.merges.state).heard(&answer, |peer| peer == ServerId(server))
+    }
+
+    /// Hands the core what the tick asked of it, as the node does. Whether it took it.
+    fn steps(&mut self, local: Local) -> bool {
+        let last = self.core.last_index();
+        if let Some(input) = self.host.local_input(local, &self.core) {
+            self.core.step(input);
+            let decision = self.host.env.decision();
+            self.host
+                .local_stepped(self.left.range, &self.core, decision);
+        }
+        self.core.last_index() > last
+    }
+
+    /// What the tick asked its own core to append.
+    fn proposal(&self) -> Option<(Local, Command)> {
+        let local = self.host.local.remove_first(|_| true)?;
+        let Local::Request { request, .. } = &local else {
+            panic!("only a request is handed to the core");
+        };
+        let command = request.command.clone();
+        Some((local, command))
+    }
+
+    fn attempts(&self) -> Vec<Index> {
+        let state = lock(&self.host.merges.state);
+        state.attempts.keys().map(|(_, begun)| *begun).collect()
+    }
+
+    fn subsume(&self, begun: Index) -> Subsume {
+        Subsume {
+            into: self.left.range.get(),
+            into_start: self.left.start.clone(),
+            begun,
+            right_generation: GENERATION,
+            voters: self.left.voters.clone(),
+        }
+    }
+
+    fn status(&self, begun: Index) -> Command {
+        Command::MergeStatus {
+            left: self.left.range.get(),
+            begun,
+        }
+    }
+
+    fn right(&self, state: RangeState) -> RangeDescriptor {
+        RangeDescriptor {
+            range: RIGHT,
+            start: self.left.end.clone(),
+            end: ananke_raft::apply::user_key(b"zz"),
+            generation: GENERATION,
+            voters: self.left.voters.clone(),
+            state,
+        }
+    }
+
+    fn frozen(&self, begun: Index, index: Index) -> RangeDescriptor {
+        self.right(RangeState::Subsumed {
+            into: self.left.range.get(),
+            into_start: self.left.start.clone(),
+            begun,
+            index,
+        })
+    }
+}
+
+fn value(bytes: Bytes) -> Reply {
+    Reply::Outcome(Outcome::Value(Some(bytes)))
+}
+
+fn stands(right: &RangeDescriptor, changing: bool) -> Reply {
+    let status = Status {
+        frozen: right.state.is_subsumed(),
+        changing,
+        right: right.clone(),
+    };
+    value(
+        Standing {
+            status,
+            given_up: false,
+        }
+        .encode(),
+    )
+}
+
+const DONE: Reply = Reply::Outcome(Outcome::Swapped(true));
+
+/// An operator hears at once that no merge begins: of or with a system range, on a node that was given no
+/// wait, during a change of L's voters, and where L does not stand still. Nobody is asked about R then.
+#[test]
+fn a_request_is_refused_where_no_merge_can_begin() {
+    let mut led = led(WAIT);
+    let request = Command::RequestMerge { right: RIGHT.get() };
+    let refused = |reason| (false, Some(Reply::Outcome(Outcome::Refused(reason))));
+    let ask = |led: &Led, core: &Raft, command: &Command| {
+        let answer = asked_of(&led.host, core, led.left.range, 1, command.clone());
+        assert!(led.sent(0).is_empty(), "nobody is asked");
+        answer
+    };
+    let system = Command::RequestMerge {
+        right: META_RANGE.get(),
+    };
+    assert_eq!(
+        ask(&led, &led.core, &system),
+        refused(SplitRefusal::SystemRange)
+    );
+    let mut changing = led.core.clone();
+    changing.step(Input::Change(vec![ServerId(1), ServerId(2)]));
+    assert!(changing.changing());
+    let busy = refused(SplitRefusal::ConfigurationChanging);
+    assert_eq!(ask(&led, &changing, &request), busy);
+    let follower = Raft::new(
+        ServerId(1),
+        Configuration::of(&[ServerId(1)]),
+        RaftConfig::default(),
+        7,
+    );
+    let handed = asked_of(&led.host, &follower, led.left.range, 2, request.clone());
+    assert_eq!(handed, (true, None), "the core says who leads");
+    led.merges(9);
+    let own = Reply::RangeMismatch {
+        descriptors: vec![led.left.encode()],
+    };
+    assert_eq!(ask(&led, &led.core, &request), (false, Some(own)));
+    led.becomes(RangeState::Live);
+    led.host.merges = Merges::new(client_addr(), None);
+    let none = refused(SplitRefusal::NoMergeWait);
+    assert_eq!(ask(&led, &led.core, &request), none);
+}
+
+/// The node finds R's voters in meta and R's leader among them. What R's leader says goes into
+/// `MergeBegin`, and not what meta says. A second copy of the request asks nothing more.
+#[test]
+fn a_request_reads_the_right_range_from_its_leader() {
+    let mut led = led(WAIT);
+    let request = Command::RequestMerge { right: RIGHT.get() };
+    for _ in 0..2 {
+        let asked = asked_of(&led.host, &led.core, led.left.range, 1, request.clone());
+        assert_eq!(asked, (false, None));
+    }
+    let look = Command::Lookup {
+        key: Bytes::from_static(b"kz"),
+    };
+    let (to, range, seq) = led.one(0, &look);
+    assert_eq!((to, range), (4, META_RANGE));
+    assert!(led.sent(1).is_empty(), "one request until the deadline");
+    let old = RangeDescriptor {
+        generation: 1,
+        voters: vec![ServerId(7), ServerId(8)],
+        ..led.right(RangeState::Live)
+    };
+    assert!(led.answers(4, seq, value(old.encode())).is_none());
+    let question = led.status(NO_ATTEMPT);
+    let (to, range, asked) = led.one(2, &question);
+    assert_eq!((to, range), (7, RIGHT));
+    assert_ne!(asked, seq, "a new question has a number of its own");
+    let elsewhere = Reply::NotLeader {
+        leader: Some(ServerId(2)),
+    };
+    assert!(led.answers(7, asked, elsewhere).is_none());
+    assert!(led.sent(99).is_empty(), "no answer sends at once");
+    assert_eq!(
+        led.one(100, &question).0,
+        2,
+        "the deadline of the first request"
+    );
+    let right = led.right(RangeState::Live);
+    assert!(
+        led.answers(4, seq, value(old.encode())).is_none(),
+        "a late answer"
+    );
+    let again = led
+        .answers(2, asked, stands(&right, false))
+        .expect("it goes on");
+    assert!(led.steps(again), "MergeBegin is in the log");
+    let begin = MergeBegin {
+        right: RIGHT.get(),
+        right_generation: GENERATION,
+        boundary: led.left.end.clone(),
+        voters: led.left.voters.clone(),
+    };
+    let entry = led.core.log().last().expect("an entry");
+    assert_eq!(
+        format!("{:?}", entry.payload),
+        format!(
+            "{:?}",
+            ananke_raft::types::Payload::Command(Entry::Begin(begin).command().encode())
+        )
+    );
+    let begun = (led.core.last_index(), led.core.term());
+    let replica = led.host.replica(led.left.range).expect("L is here");
+    assert_eq!(lock(&replica).begin, Some(begun));
+    assert!(led.sent(1000).is_empty());
+    let copy = asked_of(&led.host, &led.core, led.left.range, 1, request.clone());
+    assert_eq!(copy, (false, None), "the entry answers when it applies");
+    let second = asked_of(&led.host, &led.core, led.left.range, 2, request);
+    let own = Reply::RangeMismatch {
+        descriptors: vec![led.left.encode()],
+    };
+    assert_eq!(second, (false, Some(own)), "one merge at a time");
+}
+
+/// While R's leader is asked, L can change. The request hears that when it comes back, once, and the node
+/// keeps nothing of it.
+#[test]
+fn a_request_hears_what_has_changed_while_the_right_range_was_asked() {
+    let led = led(3);
+    let request = Command::RequestMerge { right: RIGHT.get() };
+    asked_of(&led.host, &led.core, led.left.range, 1, request.clone());
+    let look = Command::Lookup {
+        key: Bytes::from_static(b"kz"),
+    };
+    let live = led.right(RangeState::Live);
+    let (to, _, seq) = led.one(0, &look);
+    led.answers(to, seq, value(live.encode()));
+    let (to, _, seq) = led.one(1, &led.status(NO_ATTEMPT));
+    assert!(led.answers(to, seq, stands(&live, false)).is_some());
+    let mut changing = led.core.clone();
+    changing.step(Input::Change(vec![ServerId(1), ServerId(2)]));
+    let refused = Reply::Outcome(Outcome::Refused(SplitRefusal::ConfigurationChanging));
+    let answer = asked_of(&led.host, &changing, led.left.range, 1, request);
+    assert_eq!(answer, (false, Some(refused)));
+    for _ in 0..4 {
+        led.tick();
+        assert!(led.host.answers.is_empty(), "it was answered");
+    }
+}
+
+/// The node asks meta again for R's voters once all whom it knew have been silent for a deadline each: R can have
+/// moved since.
+#[test]
+fn a_right_range_of_which_nobody_answers_is_looked_up_again() {
+    let led = led(WAIT);
+    let request = Command::RequestMerge { right: RIGHT.get() };
+    asked_of(&led.host, &led.core, led.left.range, 1, request);
+    let look = Command::Lookup {
+        key: Bytes::from_static(b"kz"),
+    };
+    let (to, _, seq) = led.one(0, &look);
+    led.answers(to, seq, value(led.right(RangeState::Live).encode()));
+    let status = led.status(NO_ATTEMPT);
+    let asked: Vec<u64> = [1, 100, 200, 300]
+        .iter()
+        .map(|at| led.one(*at, &status).0)
+        .collect();
+    assert_eq!(asked, [1, 2, 3, 1], "each of the three in its turn");
+    assert_eq!(led.one(400, &look).1, META_RANGE);
+}
+
+/// An R that is not frozen is asked to freeze again: another leader of it can have lost the `Subsume`.
+#[test]
+fn a_right_range_that_is_not_frozen_is_frozen_again() {
+    let mut led = led(WAIT);
+    led.merges(9);
+    led.tick();
+    let subsume = Entry::Subsume(led.subsume(9)).command();
+    let (to, _, seq) = led.one(0, &subsume);
+    led.answers(to, seq, DONE);
+    let (to, _, seq) = led.one(1, &led.status(9));
+    led.answers(to, seq, stands(&led.right(RangeState::Live), false));
+    led.tick();
+    assert!(led.sent(99).is_empty());
+    led.one(100, &subsume);
+}
+
+/// What R's leader said can refuse the merge. The operator sees both ranges as they stand.
+#[test]
+fn how_the_right_range_stands_can_refuse_a_request() {
+    let led = led(WAIT);
+    let live = led.right(RangeState::Live);
+    let apart = RangeDescriptor {
+        start: ananke_raft::apply::user_key(b"m0"),
+        ..live.clone()
+    };
+    let moved = RangeDescriptor {
+        voters: vec![ServerId(1), ServerId(2), ServerId(8)],
+        ..live.clone()
+    };
+    let both = |right: &RangeDescriptor| Reply::RangeMismatch {
+        descriptors: vec![led.left.encode(), right.encode()],
+    };
+    let changing = Reply::Outcome(Outcome::Refused(SplitRefusal::ConfigurationChanging));
+    let frozen = led.frozen(4, 5);
+    let cases = [
+        (&apart, false, both(&apart)),
+        (&moved, false, both(&moved)),
+        (&frozen, false, both(&frozen)),
+        (&live, true, changing),
+    ];
+    for (seq, (right, change, expected)) in (1..).zip(cases) {
+        let request = Command::RequestMerge { right: RIGHT.get() };
+        asked_of(&led.host, &led.core, led.left.range, seq, request.clone());
+        let (_, _, look) = led.one(
+            seq * 1000,
+            &Command::Lookup {
+                key: Bytes::from_static(b"kz"),
+            },
+        );
+        led.answers(4, look, value(live.encode()));
+        let (to, _, number) = led.one(seq * 1000 + 1, &led.status(NO_ATTEMPT));
+        assert!(led.answers(to, number, stands(right, change)).is_some());
+        let answer = asked_of(&led.host, &led.core, led.left.range, seq, request);
+        assert_eq!(answer, (false, Some(expected)), "{right:?} {change}");
+    }
+}
+
+/// An operator whose request finds no leader of R hears it after the coordinator's wait, and one whose
+/// node has lost its office is forgotten with it.
+#[test]
+fn a_request_ends_with_the_wait_or_the_office() {
+    let led = led(3);
+    let request = Command::RequestMerge { right: RIGHT.get() };
+    asked_of(&led.host, &led.core, led.left.range, 1, request.clone());
+    for _ in 0..2 {
+        led.tick();
+        assert!(led.host.answers.is_empty());
+    }
+    led.tick();
+    let (_, bytes) = led.host.answers.remove_first(|_| true).expect("an answer");
+    let answer = RangedResponse::decode(bytes).expect("it decodes");
+    let own = Reply::RangeMismatch {
+        descriptors: vec![led.left.encode()],
+    };
+    assert_eq!((answer.response.seq, answer.response.reply), (1, own));
+    asked_of(&led.host, &led.core, led.left.range, 2, request);
+    for asked in lock(&led.host.merges.state).requests.values_mut() {
+        asked.term -= 1;
+    }
+    led.tick();
+    assert!(led.host.answers.is_empty());
+    assert!(lock(&led.host.merges.state).requests.is_empty());
+}
+
+/// Nothing tells the node to begin a coordinator: an attempt that applies after its leader took office has
+/// one at the next tick, each attempt has one, and a leader of a new term has a new one.
+#[test]
+fn every_tick_looks_for_attempts() {
+    let mut led = led(WAIT);
+    led.tick();
+    assert_eq!(led.attempts(), []);
+    led.merges(9);
+    led.tick();
+    assert_eq!(led.attempts(), [9]);
+    let subsume = Entry::Subsume(led.subsume(9)).command();
+    let (to, range, seq) = led.one(0, &subsume);
+    assert_eq!((to, range), (1, RIGHT));
+    // In a new term it knows nothing of what the old one had heard.
+    led.answers(1, seq, DONE);
+    for attempt in lock(&led.host.merges.state).attempts.values_mut() {
+        attempt.term -= 1;
+    }
+    led.tick();
+    assert_eq!(led.attempts(), [9]);
+    assert_eq!(led.one(1, &subsume).1, RIGHT, "it begins again");
+    let follower = Raft::new(
+        ServerId(1),
+        Configuration::of(&[ServerId(1)]),
+        RaftConfig::default(),
+        7,
+    );
+    led.core = follower;
+    led.tick();
+    assert_eq!(led.attempts(), [], "the office is over");
+}
+
+/// An attempt from its freeze to its end. R is frozen, then its leader says how it stands, then each
+/// replica is asked. Nothing is proposed before the wait is over, then the abort, once. R is freed
+/// only after L's table has the abort, and the coordinator ends when R's leader has answered.
+#[test]
+fn an_attempt_is_given_up_after_its_wait_and_then_the_right_range_is_freed() {
+    let mut led = led(WAIT);
+    led.merges(9);
+    let replica = led.host.replica(led.left.range).expect("L is here");
+    led.tick();
+    let (to, _, seq) = led.one(0, &Entry::Subsume(led.subsume(9)).command());
+    led.answers(to, seq, DONE);
+    let status = led.status(9);
+    let (to, _, seq) = led.one(1, &status);
+    // R's leader still has a change under way: it is asked again at the deadline, and R stays frozen.
+    led.answers(to, seq, stands(&led.frozen(9, 5), true));
+    led.tick();
+    assert!(led.sent(99).is_empty());
+    let (to, _, seq) = led.one(100, &status);
+    // An answer of an earlier attempt under an old number, and one under this number.
+    led.answers(to, seq + 1, stands(&led.frozen(4, 3), false));
+    led.answers(to, seq, stands(&led.frozen(9, 5), false));
+    led.tick();
+    let sent = led.sent(101);
+    assert_eq!(
+        sent.iter().map(|sent| sent.0).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert!(sent.iter().all(|sent| sent.3 == Command::ProbeReplica));
+    let seq = sent[0].2;
+    led.answers(1, seq, value(led.frozen(9, 5).encode()));
+    led.answers(2, seq, value(led.right(RangeState::Live).encode()));
+    led.answers(3, seq, value(led.frozen(4, 3).encode()));
+    led.tick();
+    assert!(led.sent(102).is_empty(), "the others have the question");
+    let left: Vec<u64> = led.sent(200).iter().map(|sent| sent.0).collect();
+    assert_eq!(left, [2, 3]);
+    led.answers(2, seq, value(led.frozen(9, 5).encode()));
+    led.answers(3, seq, value(led.frozen(9, 5).encode()));
+    // Four ticks are gone, and the first ask was at the first.
+    for _ in 4..WAIT {
+        led.tick();
+        assert!(led.proposal().is_none(), "nothing before the bound");
+        assert!(led.sent(10_000).is_empty(), "every replica has R frozen");
+    }
+    led.tick();
+    let (local, command) = led.proposal().expect("the abort");
+    let abort = MergeAbort {
+        right: RIGHT.get(),
+        begun: 9,
+    };
+    assert_eq!(command, Entry::Abort(abort).command());
+    // The core had no time for it before the next tick, which asks again. Only that one counts.
+    led.tick();
+    let (again, _) = led.proposal().expect("the core has not taken it");
+    assert!(!led.steps(local), "a later tick has asked again");
+    assert!(led.steps(again));
+    led.tick();
+    assert!(led.proposal().is_none(), "once in a term");
+    assert!(
+        led.sent(20_000).is_empty(),
+        "R stays frozen until the abort has applied"
+    );
+    lock(&replica).given_up.push(AbortRecord {
+        left: led.left.range.get(),
+        left_start: led.left.start.clone(),
+        begun: 9,
+    });
+    led.becomes(RangeState::Live);
+    led.tick();
+    let unfreeze = Unfreeze {
+        from: led.left.range.get(),
+        begun: 9,
+        index: 5,
+    };
+    let (_, _, seq) = led.one(20_001, &Entry::Unfreeze(unfreeze).command());
+    led.tick();
+    assert_eq!(led.attempts(), [9], "until R's leader has answered");
+    led.answers(1, seq, DONE);
+    led.tick();
+    assert_eq!(led.attempts(), []);
+}
+
+/// A node that was given no wait gives up at once the attempt that it finds, but not before it has
+/// applied an entry of its own term.
+#[test]
+fn a_leader_without_a_wait_gives_an_attempt_up_once_it_may_propose() {
+    let mut led = led(0);
+    led.merges(9);
+    let applied = led.core.clone();
+    led.core = Raft::new(
+        ServerId(1),
+        Configuration::of(&[ServerId(1)]),
+        RaftConfig::default(),
+        7,
+    );
+    led.core.step(Input::Campaign);
+    assert!(led.core.role() == Role::Leader && !led.core.applied_own_term());
+    led.tick();
+    assert!(led.proposal().is_none());
+    led.core = applied;
+    led.tick();
+    let (_, command) = led.proposal().expect("the abort");
+    assert!(matches!(command, Command::MergeAbort { begun: 9, .. }));
+    assert!(led.sent(0).is_empty(), "R is not frozen for it");
+}
