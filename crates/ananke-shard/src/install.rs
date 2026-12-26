@@ -5901,6 +5901,50 @@ pub(crate) mod tests {
         assert_eq!(resent, 1, "and only that one is resent");
     }
 
+    /// The core's order to stop a stream ends it, and ends the wait to stream to that follower
+    /// again. Once the chunk under way is overdue it is not sent again, and once the wait is over
+    /// the core is not told that it may stream. Without the order both happen.
+    // D-NNN: a change whose new server is silent is given up.
+    #[test]
+    fn a_stream_that_the_core_stops_sends_nothing_more() {
+        let after = |stop: bool| {
+            let ((streams, told), trace) = on_a_node(move |env| async move {
+                let held = described(R2, "k0", "k2", 1);
+                let (mut task, _store, local, _follower) =
+                    task_on(&env, R2, std::slice::from_ref(&held)).await;
+                let version = PathBuf::from("/n1/snap-r2-30-1");
+                checkpoint_of(&env, R2, 30, Some(&held), &version).await;
+                ananke_raft::format::write_checkpoint_record(&env, &version)
+                    .await
+                    .expect("the version's format record");
+                task.open(R2, FOLLOWER, 30, 2).await;
+                let now = env.clock().now();
+                task.sending
+                    .get_mut(&(R2, FOLLOWER))
+                    .expect("the stream opens")
+                    .deadline = now;
+                task.overlapped
+                    .insert((R2, FOLLOWER), Overlapped { due: now, version });
+                if stop {
+                    task.job(SnapJob::Stop {
+                        range: R2,
+                        to: FOLLOWER,
+                    })
+                    .await;
+                }
+                task.due().await;
+                (task.sending.len(), local.len())
+            });
+            let resent = trace
+                .iter()
+                .filter(|record| matches!(record.event, TraceEvent::RaftSnapshotResumed { .. }))
+                .count();
+            (streams, told, resent)
+        };
+        assert_eq!(after(false), (1, 1, 1), "without the order");
+        assert_eq!(after(true), (0, 0, 0), "the streams, the words, the chunks");
+    }
+
     /// A core's ask for a stream to a follower whose overlap refusal's wait is still
     /// running is dropped (#180's review, N1): the wait stands whoever asks, and its end
     /// lets the core ask again. Planted away (`&& false` on the drop), (i) stayed green
