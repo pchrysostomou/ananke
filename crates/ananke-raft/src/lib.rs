@@ -11,7 +11,8 @@
 //! rather than misread (D-059). [`message`] is the wire
 //! form and the studio's view of it, and [`client`] the requests and responses that
 //! share the servers' socket. [`invariants`] are the four log properties of Figure 3
-//! and three folds of the rules behind them, over trace events. [`node`] runs a core
+//! and three folds of the rules behind them, over trace events, which keep their state in
+//! the counting maps of [`steps`]. [`node`] runs a core
 //! under the `Environment` as the `raft`, `net` and `apply` tasks, joined by
 //! [`queue`]s, and [`ticker`] says when such a server steps its ticks; the sweep and the
 //! linearizability checker live in `sim/`.
@@ -31,6 +32,7 @@ pub mod message;
 pub mod node;
 pub mod queue;
 pub mod snapshot;
+pub mod steps;
 pub mod store;
 pub mod ticker;
 pub mod types;
