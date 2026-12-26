@@ -464,8 +464,8 @@ impl Run {
     /// two merges with the right one. The right one is frozen for each, and each is given up.
     // D-NNN
     pub fn attempts(mut self) -> Vec<(Option<u64>, TraceEvent)> {
-        for pair in self.begun().chunks_exact(2) {
-            self.given_up_twice(pair[0], pair[1]);
+        for &[range, right] in self.begun().as_chunks::<2>().0 {
+            self.given_up_twice(range, right);
         }
         self.records
     }
@@ -475,8 +475,7 @@ impl Run {
     // D-NNN
     pub fn merges(mut self) -> Vec<(Option<u64>, TraceEvent)> {
         let begun = self.entries + 5;
-        for pair in self.begun().chunks_exact(2) {
-            let (range, right) = (pair[0], pair[1]);
+        for &[range, right] in self.begun().as_chunks::<2>().0 {
             self.given_up_twice(range, right);
             self.frozen(range, right, begun);
             let merged = TraceEvent::RangeMerged {
