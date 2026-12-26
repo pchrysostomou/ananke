@@ -1140,14 +1140,14 @@ mod tests {
         }
         fn propose(&mut self, n: usize, r: u64) {
             let Some(rep) = self.nodes[n].1.get(&r).cloned() else { return };
-            let above = &self.logs[&r][rep.applied as usize..];
+            let begins_above = self.logs[&r][rep.applied as usize..].iter().any(|e| matches!(e, E::Begin(..)));
             if self.fault == 2 && rep.held.state != RangeState::Live && self.roll(4) == 0 {
                 self.wrong += 1; self.out.extend(accepts(n as u64 + 1, r, rep.core)); return;
             }
             match &rep.held.state {
                 RangeState::Live => match self.roll(6) {
                     0 | 1 => if let Some((right, o)) = self.nodes[n].1.iter().find(|(_, o)| o.held.start == rep.held.end && o.held.state == RangeState::Live && o.held.voters == rep.held.voters) { let e = E::Begin(*right, o.held.generation, o.held.start[0]); self.append(r, e); },
-                    2 => if !above.iter().any(|e| matches!(e, E::Begin(..))) {
+                    2 => if !begins_above {
                         self.out.extend(accepts(n as u64 + 1, r, rep.core)); self.counts[5] += 1;
                         if self.roll(2) == 0 { self.logs.get_mut(&r).expect("log").push(E::Change); }
                     },
