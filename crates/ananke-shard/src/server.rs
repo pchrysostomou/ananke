@@ -10858,27 +10858,31 @@ mod tests {
         }
     }
 
-    /// Nothing applies `Merge` yet or acts on an operator's request, so a leader proposes
-    /// neither. The asker is told at receipt that the command
-    /// did not take effect, with the range as the replica has it. Without the refusal the leader
-    /// would append the entry, apply it as nothing and answer that it was done.
+    /// Nothing applies `Merge` yet, and this node was given no wait for a merge, so a leader
+    /// proposes neither that nor what an operator asks. The asker is told at receipt that the
+    /// command did not take effect: with the range as the replica has it, or with the reason.
+    /// Without the refusal the leader would append the entry, apply it as nothing and answer that it
+    /// was done.
     // D-240
+    // D-NNN
     #[test]
     fn a_leader_refuses_at_receipt_what_nothing_does_for_a_merge_yet() {
         let (_sim, host, core, own) = led_host();
+        let merge = Command::Merge {
+            right: own.encode(),
+            begun: 4,
+            right_index: 5,
+        };
+        let as_it_stands = Reply::RangeMismatch {
+            descriptors: vec![own.encode()],
+        };
+        let no_wait = Reply::Outcome(Outcome::Refused(SplitRefusal::NoMergeWait));
         let commands = [
-            Command::Merge {
-                right: own.encode(),
-                begun: 4,
-                right_index: 5,
-            },
-            Command::RequestMerge { right: 3 },
+            (merge, as_it_stands),
+            (Command::RequestMerge { right: 3 }, no_wait),
         ];
-        for (seq, command) in (0..).zip(commands) {
+        for (seq, (command, refused)) in (0..).zip(commands) {
             let what = format!("{command:?}");
-            let refused = Reply::RangeMismatch {
-                descriptors: vec![own.encode()],
-            };
             assert_eq!(
                 asked_of(&host, &core, own.range, seq, command),
                 (false, Some(refused)),
