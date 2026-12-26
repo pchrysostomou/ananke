@@ -775,6 +775,7 @@ apply is (RAFT.md §3); a crash after it restarts both replicas from their keys.
 | proposals remembered (node.rs:952-957, 2031) | P's; entries above `s` for right-half keys apply as nothing (§3) | none |
 | pending reads | right-half keys refused at serving | none |
 | store incarnation (D-042), quarantine (D-035) | P's replica's | an incarnation drawn fresh; no quarantine, P's replica's not being copied (Q26), except that a replica of R made on a quarantined replica of P takes its quarantine (D-130) |
+| abort records of merges (§6) | those whose L starts below `key` | those whose L starts at `key` or above, in the split's batch (D-243) |
 | meta record | P's until the leader's update | none until then; P's record still names R's span at generation g, so meta has no gap (§1) |
 
 The quarantine is not copied (Q26), except where P's replica is quarantined (D-130). A
@@ -1038,7 +1039,9 @@ R's leader how R stands, by the read `MergeStatus { left: L, begun: h }`. It goe
 that answer and not by the answer to its `Subsume`, since a copy of `Subsume` applies as
 nothing where the first took effect. R's leader looks first at whether R is frozen for
 this attempt and whether its core has a change in flight. After that it reads R's
-descriptor as it stands, by a linearizable read, and answers with all three.
+descriptor as it stands, by a linearizable read, and answers with all three. It takes
+all three looks in one term of its office. One that lost its office in between begins
+again.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a
@@ -1150,9 +1153,11 @@ returns to `Live`, the batch writes an abort record under L's tenant-0 keys, and
 node traces `RangeMergeAborted`. The record names the attempt by L's id and `h`. It
 needs both: `h` is an index of L's log, and an heir of L has attempts of its own in a
 log of its own. The record is kept while L lives. It follows L's start key when L is
-merged into another range, and when the range that holds it splits. How it does is
-settled with the merge's model (D-208). Otherwise the attempt has already ended and it
-applies as nothing. The same holds for a `Merge` whose shared checks fail.
+merged into another range, and when the range that holds it splits. So it holds that key.
+The batch of a merge writes the records of the range that ends under the keys of the one
+that takes it in, and the batch of a split writes each record into the half that holds
+its key (D-243). If L is not `Merging` with `begun: h`, the attempt has already ended and
+`MergeAbort` applies as nothing. The same holds for a `Merge` whose shared checks fail.
 
 **When a coordinator may propose.** It proposes `Merge` or `MergeAbort` only once it has
 applied an entry of its own term, as a leader accepts a `Change` (D-158). And one that has
@@ -1379,15 +1384,22 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
 6. The rebalancer learns completion by reading X's descriptor from X's leader. `Change`
    is answered `Done` on accept and its completion shows only as configuration entries
    (node.rs:848-856, 902-915; D-029). A leadership change before the joint entry
-   abandons the change (D-032); a rebalancer that still finds the old voters at the old
+   abandons the change (D-032), and so does the leader itself once the new server has
+   answered nothing for ten maximum election timeouts (D-245); a rebalancer that still finds the old voters at the old
    generation after a bound traces the move `abandoned` and may begin it again. `abandoned`
    says only that the operator stopped waiting. The change can still be under way in a leader
-   that goes on leading, and can complete later (#317). To begin again is an ordinary begin.
+   that goes on leading, and can complete later, for as long as the new server answers. Until
+   it has completed or is given up, the leader refuses every other change of X's voters and
+   every split of X. To begin again is an ordinary begin. A replica that the new server was
+   given is refused its question until then, and collected by step 5 after it. An operator that hears no
+   leader of X within its patience reads X's descriptor again from meta and asks the voters that it
+   names too: an earlier move that it gave up may have completed, and the leader may be on a node
+   that it does not know (D-245).
    `d` may hold a replica of X from the first attempt. Then the move is refused until `d` has
    deleted it by step 5, and the operator is told that waiting helps. If X's leader has
    another descriptor by then, the operator is told to read it again (D-234). And a
-   request for the voters already under way or in force is answered `Done` and proposes
-   nothing (DECISIONS.md:1099-1104).
+   request for the voters of the change under way or, with none under way, the voters in force
+   is answered `Done` and proposes nothing (D-029).
 
 The rebalancer traces each decision as `RebalanceMove { range, from, to, phase }`, with
 phases `begun`, `done` and `abandoned` (§8).
@@ -1629,12 +1641,18 @@ only when its consequence lands.
     that lacks R, a learner or not, is caught by the last clause if it merges at all.
     Cheap, exact.
 12. **A freeze ends only by its merge or an abort that took effect.** Fold
-    `RangeSubsumed`, `RangeMerged`, `RangeMergeAborted` and `RangeUnfrozen`, in record
-    order, by first apply across replicas. Per attempt `h` of L on R, and per subsume of
-    it at `f`: a `RangeUnfrozen { range: R, begun: h, subsumed: f }` not preceded by
-    a `RangeMergeAborted { range: L, begun: h }` is a violation; a `RangeMerged` of `h`
-    and a `RangeUnfrozen` of `h` at `f` are a violation whichever comes first; so are a
-    `RangeMerged` and a `RangeMergeAborted` of one `h`. The first clause sees an unfreeze
+    `RangeSubsumed`, `RangeMerged`, `RangeMergeAborted`, `RangeUnfrozen` and
+    `RangeDescriptor`, in record order, by first apply across replicas. An attempt is
+    known by L and `h`, a freeze by R and `f`. A `RangeUnfrozen { range: R, from: L,
+    begun: h, subsumed: f }` is a violation unless one of two records stands before it: a
+    `RangeMergeAborted { range: L, right: R, begun: h }`, or a start's statement of L that
+    only an abort of `h` leaves. That one is at an applied index above `h`, is `Live`, and
+    is otherwise the descriptor that L last had while it was `Merging` with `h`; a merge
+    raises the generation and moves the end. A crash between the abort's batch and its
+    record leaves no other trace of it. A merge and an unfreeze of one freeze or of one
+    attempt are a violation whichever comes first; so are a merge and an abort of one
+    attempt. Where a crash cut the record of a freeze, a merge or an unfreeze, the next
+    descriptor that shows it counts (D-244). The first clause sees an unfreeze
     whose apply lands before any abort of its attempt took effect; the proposal itself is
     not traced, so an unfreeze proposed early whose apply happens to follow the abort is
     seen only if the merge wins. Cheap.
@@ -1753,10 +1771,12 @@ only when its consequence lands.
     here, nor by check 14 or the re-add window below. Checks 8 and 23 read it from the next
     start (D-167). Cheap, exact.
 22. **Changes are accepted only on a live range, by a leader that has applied its term's
-    first entry** (a rule fold, §6). Fold `RaftChangeAccepted` with check 7's map,
-    `RaftLeader`, and each leader's `RaftApply`s. A `RaftChangeAccepted` whose range's
-    descriptor at its `applied` is `Merging` or `Subsumed`, or whose leader has traced no
-    `RaftApply` of an entry of its own term, is a violation. Cheap, exact.
+    first entry** (a rule fold, §6). Fold `RaftChangeAccepted` with every descriptor that
+    the trace has shown, those that a start states included, `RaftLeader`, and each
+    leader's `RaftApply`s. Two things are violations: a `RaftChangeAccepted` where the
+    range is `Merging` or `Subsumed` at the later of its `applied` and the last index at
+    which the accepting node has shown its own replica (D-244), and one whose leader has
+    traced no `RaftApply` of an entry of its own term. Cheap, exact.
 23. **A range comes back to a node no older than it left** (a rule fold, D-211). Fold
     `RangeCollectionAnswered`, `RangeRemoved`, `RangesRestated`, `RangeCreated`,
     `RangeDescriptor`, `RaftRefused`, and each replica's `RaftTerm`, `RaftVote` and
@@ -1876,8 +1896,9 @@ of them up and able to vote, and with `d` where `d` may lead them. A replica in
 quarantine, on a refused store or removed by its node is not able to vote. Nor is a voter
 that holds no replica yet, with a placeholder or without one, and this bound alone asks
 that of a voter (#220, D-239). An operator that begins a move of a range has said how its
-last one there ended (D-234); a subsumed range is merged or unfrozen within a bound (each
-bound measured on the correct system before it is asserted, Q39).
+last one there ended (D-234); a subsumed range is merged or unfrozen within a bound, asked
+of each freeze by itself and counted from the later of its first record and the last heal
+(each bound measured on the correct system before it is asserted, Q39).
 
 In the balance scenario, the balance check judges in windows (D-242). One follows the add
 and one the removal. A window opens one bound after the later of its change and the end of
