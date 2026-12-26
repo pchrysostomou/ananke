@@ -653,6 +653,12 @@ struct Accepted {
 /// nobody: as the joint entry is traced, the new voter's own log holds the round's target. The
 /// two share the round. A correct learner can have lost its log by then, so a scenario in which
 /// one can leaves the second question out ([`Checker::learners_can_lose_their_logs`]).
+///
+/// **A change that is given up.** The leader can give a change up before its joint entry
+/// (`RaftChangeGivenUp`, D-NNN). The check holds the leader to its word. The change that it
+/// gives up is the one it accepted and has open. No round of it counts for a later joint entry,
+/// which needs an acceptance of its own. And the leader takes no answer of the silent server
+/// any more, until it accepts a change that names it again.
 // D-164
 // D-216: the log is the learner's under that leader, since the change began. The question of
 // D-164, which is the strict one, is asked beside it.
@@ -665,6 +671,9 @@ struct IncomingVoters {
     /// Per leader.
     // D-216
     changes: BTreeMap<(Group, u64), Accepted>,
+    /// Per leader, the term it leads in and the servers whose silence ended a change of it.
+    // D-NNN: a change whose new server is silent is given up.
+    dropped: BTreeMap<(Group, u64), (Term, BTreeSet<u64>)>,
     /// Per replica.
     // D-216
     took: BTreeMap<(Group, u64), Took>,
@@ -755,6 +764,9 @@ impl IncomingVoters {
     /// taken anything that an answer to it can speak of.
     // D-216
     fn accepted(&mut self, group: Group, leader: u64, term: Term, voters: &[u64]) {
+        if let Some((_, dropped)) = self.dropped.get_mut(&(group, leader)) {
+            dropped.retain(|server| !voters.contains(server));
+        }
         let change = self.changes.get(&(group, leader));
         if change.is_some_and(|change| change.term == term && change.voters == voters) {
             return;
@@ -767,6 +779,54 @@ impl IncomingVoters {
         self.changes.insert((group, leader), change);
         for (_, took) in self.took.range_mut((group, 0)..=(group, u64::MAX)) {
             took.forget(term);
+        }
+    }
+
+    /// `leader` gives up the change to `voters` in `term`, for the silence of `silent`.
+    // D-NNN: a change whose new server is silent is given up.
+    fn given_up(
+        &mut self,
+        (group, leader): (Group, u64),
+        term: Term,
+        voters: &[u64],
+        silent: u64,
+    ) -> Result<(), String> {
+        let open = self.changes.remove(&(group, leader));
+        if !open.is_some_and(|change| change.term == term && change.voters == voters) {
+            return Err(format!(
+                "incoming voters: leader {leader} gave up a change of group {group} to {voters:?} in term {term} that it had not accepted"
+            ));
+        }
+        let (of, dropped) = self.dropped.entry((group, leader)).or_default();
+        if *of != term {
+            *of = term;
+            dropped.clear();
+        }
+        dropped.insert(silent);
+        Ok(())
+    }
+
+    /// The leader that traced the record took an answer of `follower`.
+    // D-NNN: a change whose new server is silent is given up.
+    fn answered(
+        &self,
+        (group, leader): (Group, Option<u64>),
+        follower: u64,
+        leaders: &BTreeMap<(Group, u64), Term>,
+    ) -> Result<(), String> {
+        let Some(key) = leader.map(|leader| (group, leader)) else {
+            return Ok(());
+        };
+        match self.dropped.get(&key) {
+            Some((term, dropped))
+                if leaders.get(&key) == Some(term) && dropped.contains(&follower) =>
+            {
+                Err(format!(
+                    "incoming voters: leader {} took an answer of {follower} in group {group} in term {term} after it had given up the change that was to add it",
+                    key.1
+                ))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -789,7 +849,34 @@ impl IncomingVoters {
         logs: &Logs,
     ) -> Result<(), String> {
         self.follow(traced);
+        if let TraceEvent::RaftMatchStarted {
+            range, follower, ..
+        }
+        | TraceEvent::RaftProgressReset {
+            range, follower, ..
+        }
+        | TraceEvent::RaftFenced {
+            range, follower, ..
+        }
+        | TraceEvent::RaftLearnerRound {
+            range,
+            learner: follower,
+            ..
+        } = traced.event
+        {
+            self.answered((*range, traced.node), *follower, leaders)?;
+        }
         match traced.event {
+            TraceEvent::RaftChangeGivenUp {
+                range,
+                voters,
+                silent,
+                term,
+            } => {
+                if let Some(leader) = traced.node {
+                    self.given_up((*range, leader), *term, voters, *silent)?;
+                }
+            }
             TraceEvent::RaftChangeAccepted {
                 range,
                 voters,

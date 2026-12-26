@@ -289,10 +289,27 @@ fn the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal() 
     ));
     let expected: Vec<_> = final_descriptor.voters.iter().map(|v| v.0).collect();
     let original: Vec<_> = initial.voters.iter().map(|v| v.0).collect();
-    // The old voter, still holding its replica, cannot be chosen for a return move.
-    let readd = start_move(&mut cluster, final_descriptor, 4, leader);
-    cluster.sim.run_for(Duration::from_millis(250));
-    assert_eq!(*readd.lock().unwrap(), Some(MoveResult::Ineligible));
+    // The old voter, still holding its replica, cannot be chosen for a return move yet. An operator
+    // that still has the old descriptor is told to read it again: the same move is over (D-234).
+    let mut refused = |initial: RangeDescriptor, from, to| {
+        let told = start_move(&mut cluster, initial, from, to);
+        cluster.sim.run_for(Duration::from_millis(250));
+        *told.lock().unwrap()
+    };
+    let mut older = final_descriptor.clone();
+    older.generation = initial.generation;
+    let back = refused(final_descriptor, 4, leader);
+    assert_eq!(back, Some(MoveResult::Occupied));
+    // A split leaves a range's voters as they are, so they alone do not say that a descriptor is new.
+    assert_eq!(refused(older, 4, leader), Some(MoveResult::Changed));
+    assert_eq!(
+        refused(initial.clone(), leader, 4),
+        Some(MoveResult::Changed)
+    );
+    assert_eq!(
+        refused(initial.clone(), 4, leader),
+        Some(MoveResult::Ineligible)
+    );
     let trace = cluster.sim.trace();
     raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
     // D-168: the operator changes voters, so check 15 is asked.
