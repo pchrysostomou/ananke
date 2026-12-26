@@ -181,21 +181,25 @@ fn arms(
     arms
 }
 
-/// The cores' variants that the Raft checks catch.
-const CORES: [Variant; 4] = [
+/// The cores' variants that the Raft checks catch on some seed of the raft sweep.
+const CORES: [Variant; 6] = [
     Variant::SendBeforePersist,
     Variant::ApplyBeforeCommit,
     Variant::CountOlderTermForCommit,
     Variant::TruncateOnEveryAppend,
+    Variant::SnapshotWithoutCurrentLast,
+    Variant::AdoptionAsBuilt,
 ];
 
 #[test]
 fn the_raft_checks_say_what_they_said_on_the_raft_sweep() {
     let run = |seed, core, _, _| raft::run(seed, core).records;
+    // Each of these is violated on nearly half of the seeds of one variant or on more.
     let seen = [
-        "leader completeness",
+        "commit majority",
         "commit by current term",
         "committed entries stay",
+        "state machine safety",
     ];
     compare("raft", raft::SERVERS, &arms(run, &CORES, &[], &[]), &seen);
 }
