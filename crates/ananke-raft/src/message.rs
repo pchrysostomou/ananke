@@ -170,6 +170,12 @@ pub enum Message {
         /// files, and other contents under one name.
         // D-226: a stream is known by its take as well.
         take: u32,
+        /// What the layer above says of the state that the files hold, which this crate does not
+        /// read: the range layer names the splits here whose right halves may not be on a
+        /// majority yet (SHARD.md §5). It stands with the first byte of each file, for an assembly
+        /// can begin at any of them, and it is empty elsewhere and where there is nothing to say.
+        // D-NNN
+        open: Bytes,
         /// The name of the file this chunk belongs to.
         file: Bytes,
         /// Where in the file the data starts.
@@ -365,6 +371,8 @@ impl Message {
             Message::AppendEntries { settled: true, .. } => 10,
             Message::AppendEntriesResponse { .. } => 6,
             Message::TimeoutNow { .. } => 7,
+            // D-NNN: the body of kind 8, and what the layer above says behind it.
+            Message::InstallSnapshot { open, .. } if !open.is_empty() => 11,
             Message::InstallSnapshot { .. } => 8,
             Message::InstallSnapshotResponse { .. } => 9,
         }
@@ -624,6 +632,7 @@ impl Frame {
                 last_index,
                 last_term,
                 take,
+                open,
                 file,
                 offset,
                 total,
@@ -640,6 +649,10 @@ impl Frame {
                 out.put_u8(u8::from(*done));
                 out.put_u32_le(u32::try_from(data.len()).expect("chunk fits u32"));
                 out.put_slice(data);
+                if !open.is_empty() {
+                    out.put_u32_le(u32::try_from(open.len()).expect("the names fit u32"));
+                    out.put_slice(open);
+                }
             }
             Message::InstallSnapshotResponse {
                 last_index,
@@ -774,7 +787,7 @@ impl Frame {
                     reseeded,
                 }
             }
-            8 => {
+            8 | 11 => {
                 let last_index = u64_field(&mut bytes)?;
                 let last_term = u64_field(&mut bytes)?;
                 let file = bytes_field(&mut bytes)?;
@@ -789,11 +802,21 @@ impl Frame {
                     _ => return Err(bad("frame malformed")),
                 };
                 let data = bytes_field(&mut bytes)?;
+                // D-NNN: kind 11 says something, so an empty field is not what a sender writes.
+                let open = if tag == 11 {
+                    bytes_field(&mut bytes)?
+                } else {
+                    Bytes::new()
+                };
+                if tag == 11 && open.is_empty() {
+                    return Err(bad("frame malformed"));
+                }
                 Message::InstallSnapshot {
                     term,
                     last_index,
                     last_term,
                     take,
+                    open,
                     file,
                     offset,
                     total,
@@ -1128,6 +1151,7 @@ mod tests {
                 last_index: 40,
                 last_term: 2,
                 take: 0,
+                open: Bytes::new(),
                 file: Bytes::from_static(b"000001.sst"),
                 offset: 4096,
                 total: 9000,
@@ -1403,6 +1427,46 @@ mod tests {
         }
     }
 
+    /// A chunk that names something is of kind 11, with the names behind what a chunk of kind 8
+    /// has; one that names nothing is what it was, byte for byte. Kind 11 with nothing behind it,
+    /// or with a name cut short, is malformed.
+    // D-NNN
+    #[test]
+    fn a_chunk_that_names_something_is_of_a_kind_of_its_own() {
+        let [plain, _] = of_a_take(1);
+        let names = Bytes::from_static(b"what the layer above says");
+        let mut naming = plain.clone();
+        let Message::InstallSnapshot { open, .. } = &mut naming else {
+            panic!("a chunk");
+        };
+        *open = names.clone();
+        let frame = |message| Frame {
+            from: ServerId(2),
+            incarnation: 1,
+            message,
+        };
+        let (without, with) = (frame(plain).encode(), frame(naming.clone()).encode());
+        let kind = without
+            .iter()
+            .zip(&with)
+            .position(|(without, with)| without != with)
+            .expect("the two differ");
+        assert_eq!((without[kind], with[kind]), (8, 11), "the kinds");
+        assert_eq!(with[kind + 1..without.len()], without[kind + 1..]);
+        assert_eq!(with.len(), without.len() + 4 + names.len());
+        assert_eq!(
+            Frame::decode(with.clone()).expect("a frame").message,
+            naming
+        );
+        for end in without.len()..with.len() {
+            Frame::decode(with.slice(..end)).expect_err("the names are cut short");
+        }
+        let mut empty = without.to_vec();
+        empty[kind] = 11;
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        Frame::decode(Bytes::from(empty)).expect_err("kind 11 says something");
+    }
+
     /// A chunk and an answer of a stream of the take marked `take`, with the largest size
     /// and the largest place that a frame can name.
     fn of_a_take(take: u32) -> [Message; 2] {
@@ -1413,6 +1477,7 @@ mod tests {
                 last_index: 40,
                 last_term: 2,
                 take,
+                open: Bytes::new(),
                 file: file.clone(),
                 offset: 4096,
                 total: SIZE_LIMIT - 1,

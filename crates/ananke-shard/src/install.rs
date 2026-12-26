@@ -1165,6 +1165,10 @@ struct Inbound {
     /// install's answer is that chunk's, and it waits until the install is durable.
     // D-230: an answer without a route goes back to its request's sender.
     pending: Option<(Box<Install>, SocketAddr)>,
+    /// The splits of the range that the stream named as open with the chunk that this assembly
+    /// began with (SHARD.md §5). The install puts them on record here.
+    // D-NNN
+    open: Vec<OpenSplit>,
 }
 
 /// In which staging directories something may lie. Those an assembly empties before it begins,
@@ -1588,6 +1592,28 @@ impl<E: Environment> Task<E> {
         Ok(true)
     }
 
+    /// The splits of `range` that the stream from `from` named as open, but for those that this node
+    /// knows to be closed: what an install of the stream puts on record here, and what the
+    /// table has from then on. `None` where no split is named.
+    // D-NNN
+    fn named(&self, range: RangeId, from: ServerId) -> Option<Vec<OpenSplit>> {
+        let unnamed = RangeVariant::OpenSplitsUnnamed;
+        (!self.range_variants.contains(unnamed)).then(|| {
+            let inbound = self.receiving.get(&(range, from));
+            let mut named = inbound.map_or_else(Vec::new, |inbound| inbound.open.clone());
+            open_splits::retain_open(&mut named, &self.stores, &self.marks);
+            named
+        })
+    }
+
+    /// The replica of `range` here is at the entry `installed`. Where a split made `range` and this
+    /// node has that split open, an entry past it closes it. A write that fails here says nothing:
+    /// the engine takes no other after it, and the next one that asks for its answer ends the node.
+    // D-NNN
+    async fn closes(&self, range: RangeId, installed: Index) {
+        let _ = open_splits::close(&self.switching, &self.stores, range, installed).await;
+    }
+
     /// The deletion of [`RangeVariant::RemovalNotDurable`]: a tombstone for each key that
     /// `spans` hold, all in one batch of `store`'s engine, which is not synced. `removed` is
     /// traced as soon as the batch can be read.
@@ -1812,7 +1838,11 @@ impl<E: Environment> Task<E> {
             return self.give_up(range, to);
         }
         let sender = match Sender::open(&self.env, &dir, to, index, term, at.term).await {
-            Ok(sender) => sender.of_take(take),
+            // D-NNN: and it says which splits behind the snapshot may not be on a majority yet, as
+            // this node has them now.
+            Ok(sender) => sender.of_take(take).naming(open_splits::encode(
+                &self.switching.open.up_to(range, index),
+            )),
             Err(_) => {
                 self.plan.sent(range, to);
                 return self.retake(range, to);
@@ -1898,6 +1928,7 @@ impl<E: Environment> Task<E> {
             last_index,
             last_term,
             take,
+            open,
             file,
             offset,
             total,
@@ -2008,8 +2039,12 @@ impl<E: Environment> Task<E> {
             None
         };
         if let Some(dir) = into {
+            // D-NNN: the chunk that an assembly begins with names the open splits.
+            let open = open_splits::decode(open);
             let refused = if offset != 0 {
                 Some(StartOver::Identity)
+            } else if open.is_err() {
+                Some(StartOver::Unusable)
             } else if self.stagings.may_hold(dir) && self.empty(dir).await.is_err() {
                 Some(StartOver::Unusable)
             } else {
@@ -2021,7 +2056,11 @@ impl<E: Environment> Task<E> {
                     .start_over(range, asker, reason, held_term(), echoed)
                     .await;
             }
-            self.receiving.insert((range, from), Inbound::default());
+            let began = Inbound {
+                open: open.unwrap_or_default(),
+                ..Inbound::default()
+            };
+            self.receiving.insert((range, from), began);
         }
         match landing {
             Landing::Waiting { .. } => {
@@ -2444,7 +2483,7 @@ impl<E: Environment> Task<E> {
             &streamed,
             self.variants,
         );
-        let batch = snapshot::repair_writes(
+        let mut batch = snapshot::repair_writes(
             store.prefix(),
             &repair,
             install.at.last_index,
@@ -2455,6 +2494,13 @@ impl<E: Environment> Task<E> {
             // the repair's tail is all that goes back (D-083).
             &BTreeSet::new(),
         );
+        // What the stream named is this node's record from here on, and the sender's own, which the
+        // files can hold, goes.
+        // D-NNN
+        let named = self.named(range, from);
+        if let Some(named) = &named {
+            open_splits::record_into(store.prefix(), named, &mut batch);
+        }
         // Phase 2's `SnapshotWithoutCurrentLast` on the node's install path, by its own
         // bit (Q37). RAFT.md:694 has it break "the staged `CURRENT` written last, after
         // the repair"; on the node the commit point of an install is this manifest
@@ -2577,6 +2623,9 @@ impl<E: Environment> Task<E> {
         if !keeps_the_store {
             store.installed_at(install.at.last_index);
         }
+        if let Some(named) = named {
+            self.switching.open.set(range, named);
+        }
         if let Ok(mut applied) = self.applied.lock() {
             let kept = applied
                 .get(&range)
@@ -2609,6 +2658,7 @@ impl<E: Environment> Task<E> {
         inside.until_switched(had.clone());
         // D-217: what this install replaced is from before it.
         self.installed.insert(range, install.at.last_index);
+        self.closes(range, install.at.last_index).await;
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
@@ -2903,7 +2953,7 @@ impl<E: Environment> Task<E> {
             settled: false,
             incarnation,
         };
-        let batch = snapshot::repair_writes(
+        let mut batch = snapshot::repair_writes(
             &prefix,
             &repair,
             at.last_index,
@@ -2911,6 +2961,11 @@ impl<E: Environment> Task<E> {
             &config,
             &BTreeSet::new(),
         );
+        // D-NNN
+        let named = self.named(range, from);
+        if let Some(named) = &named {
+            open_splits::record_into(&prefix, named, &mut batch);
+        }
         let spans = vec![
             prefix.span(),
             descriptor.start.clone()..descriptor.end.clone(),
@@ -2961,6 +3016,9 @@ impl<E: Environment> Task<E> {
         lock(&self.descriptors).insert(range, descriptor.clone());
         // D-251
         self.switching.kept(range);
+        if let Some(named) = named {
+            self.switching.open.set(range, named);
+        }
         // A split that waited, of the range's parent or of a range before it, finds the range
         // here now (D-214).
         drop(inside);
@@ -3021,6 +3079,7 @@ impl<E: Environment> Task<E> {
         }
         // D-217: a clean-up of a replica that this node removed can wait in the queue still.
         self.installed.insert(range, at.last_index);
+        self.closes(range, at.last_index).await;
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
@@ -5599,6 +5658,7 @@ pub(crate) mod tests {
             last_index: 30,
             last_term: 2,
             take: TAKE,
+            open: Bytes::new(),
             file: Bytes::from_static(b"CURRENT"),
             offset: 0,
             total: 16,
@@ -5759,6 +5819,7 @@ pub(crate) mod tests {
                     last_index: 30,
                     last_term: 2,
                     take: TAKE,
+                    open: Bytes::new(),
                     file: Bytes::from_static(b"CURRENT"),
                     offset: 0,
                     total: 16,
@@ -5927,6 +5988,7 @@ pub(crate) mod tests {
                     last_index: 30,
                     last_term: 2,
                     take,
+                    open: Bytes::new(),
                     file: Bytes::from_static(b"CURRENT"),
                     offset,
                     total: 16,
@@ -5977,6 +6039,7 @@ pub(crate) mod tests {
                     last_index: 30,
                     last_term: 2,
                     take,
+                    open: Bytes::new(),
                     file: Bytes::from_static(file),
                     offset: 0,
                     total: 16,

@@ -26,6 +26,7 @@ use ananke_raft::{Index, Term};
 use ananke_storage::WriteBatch;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+use crate::collection::Marks;
 use crate::install::SwitchOrSplit;
 use crate::range::RangeId;
 use crate::server::lock;
@@ -152,6 +153,19 @@ impl OpenSplits {
                 })
         })
     }
+}
+
+/// Leaves in `splits` those that this node does not know to be closed: it has not left the right
+/// half, and it holds no replica of it past the split's own entry.
+pub(crate) fn retain_open<E: Environment>(
+    splits: &mut Vec<OpenSplit>,
+    stores: &Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>,
+    marks: &Marks,
+) {
+    splits.retain(|split| {
+        let past = |right: &Arc<RaftStore<E>>| right.applied() > split.index;
+        marks.of(split.right).is_none() && !lock(stores).get(&split.right).is_some_and(past)
+    });
 }
 
 /// Closes the split that made `right` where this node has it open: the node knows now that `right`

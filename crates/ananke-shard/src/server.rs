@@ -5594,10 +5594,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // knows: its replica of the right half has the entry, or it has left the right half.
     // D-NNN
     for (range, mut splits) in open {
-        splits.retain(|split| {
-            let past = |right: &Arc<RaftStore<E>>| right.applied() > split.index;
-            marks.of(split.right).is_none() && !lock(&stores).get(&split.right).is_some_and(past)
-        });
+        open_splits::retain_open(&mut splits, &stores, &marks);
         switching.open.set(range, splits);
     }
     let votes = (!range_variants.contains(RangeVariant::PlaceholderNeverVotes))
