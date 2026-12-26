@@ -1,174 +1,35 @@
-name: Nightly sweep
-# A scheduled run keeps the title every run had before D-154, the workflow's name; a
-# dispatched one gives its tier and ref.
-run-name: "${{ github.event_name == 'workflow_dispatch' && format('tier={0} on {1}', inputs.tier || 'nightly', github.ref_name) || github.workflow }}"
-
-# The full sweep: every simulation scenario over 10 000 seeds, in the sweep profile
-# (D-197), the only place ten thousand run (D-040: the gate runs 20, CI 100, the premerge
-# 1000 here or in scripts/premerge.sh). Seeds run in parallel within each sweep, and every
-# sweep's catch rates are printed into the job log (`--nocapture`). A failing seed
-# leaves its trace in sim/out, which is uploaded so it can be opened in the moirae
-# studio (sim/lib.rs).
-#
-# Every simulation test runs whole at the full seed count (D-064), in one of the shards of
-# scripts/nightly-shards.txt, which divides the tests by their measured time at 10 000 seeds
-# (D-206). These shards and the workspace's `rest` all run at once.
+name: D-206 measurement
+# Trial only, on a branch that never merges (D-206): every simulation test alone, timed.
+run-name: "D-206: new rows weighed at 1 000 seeds"
 on:
-  schedule:
-    - cron: "17 3 * * *"
-  # A dispatch picks the tier (D-154). Every tier runs in the jobs below, each job on the
-  # whole tests of its shard, so the jobs together run scripts/premerge.sh's tests:
-  # - `nightly`, the default and what the schedule runs: the sweep above.
-  # - `premerge`: scripts/premerge.sh's tier in its environment: 1000 seeds, the released
-  #   phases' sweeps at 100 (D-094), and no deep-levels sweep. Each new main gets it.
-  # - `both`: the premerge and then, only if it passed, the nightly, in each job on the
-  #   same checkout and build. A pull request's head gets it before its merge:
-  #
-  #   gh workflow run nightly.yml -R pchrysostomou/ananke --ref <branch> -f tier=both
-  #
-  # A scheduled run has no inputs, so every expression reads the tier as
-  # `inputs.tier || 'nightly'`.
   workflow_dispatch:
     inputs:
       tier:
-        description: "nightly: 10 000 seeds. premerge: scripts/premerge.sh's 1 000, the released phases' 100. both: the premerge, then the nightly, in each job (D-154)."
+        description: "Unused: the plan names the seed counts."
         type: choice
         options:
           - nightly
           - premerge
           - both
-        default: nightly
-
+        default: premerge
 permissions:
   contents: read
-
-# No concurrency group, on purpose (D-154): no run cancels another or waits for it, so a
-# `both` run on a pull request's head and the scheduled night on main both finish. They
-# share only the account's runners.
-
-# The nightly tier's environment. The premerge tier's step sets its own counts.
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   RUSTFLAGS: -D warnings
-  ANANKE_SEEDS: 10000
-  # The deep-levels engine sweep (sim/tests/engine.rs) runs only here.
-  ANANKE_DEEP_SEEDS: 1000
-
 jobs:
-  sweep:
-    # The scheduled night's jobs keep their names; the other tiers name theirs.
-    name: ${{ (inputs.tier || 'nightly') == 'premerge' && 'premerge, 1 000 seeds' || (inputs.tier || 'nightly') == 'both' && 'premerge 1 000, then 10 000 seeds' || '10 000 seeds' }} (${{ matrix.shard }})
+  measure:
+    name: measure ${{ matrix.part }}
     runs-on: ubuntu-latest
-    # A shard's tests took 27 to 39 minutes on the first sharded run (D-064); the limit is
-    # there so a hung run fails the night instead of holding a runner for five hours.
-    # Under `both` the premerge step adds at most its own 60 minutes, so the nightly half
-    # never has less time than a scheduled night (D-154).
-    timeout-minutes: ${{ (inputs.tier || 'nightly') == 'both' && 210 || 150 }}
+    timeout-minutes: 50
     strategy:
-      # A failing shard does not cancel the others: the night's result is every
-      # sweep's verdict, not the first one.
       fail-fast: false
+      max-parallel: 3
       matrix:
-        # Every shard of the table, and `rest`. On one line, because
-        # scripts/check-nightly-shards.sh reads it and holds it to the table (D-206).
-        shard: ["rest", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24"]
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
-      # A run counts for a head only if every one of its jobs names that head's commit and
-      # tree (D-152, D-154). The tier reaches the shell through the environment alone.
-      - name: Record the tier, commit and tree
-        env:
-          TIER: ${{ inputs.tier || 'nightly' }}
-        run: |
-          case "$TIER" in
-            nightly | premerge | both) ;;
-            *) echo "nightly.yml: the tier is nightly, premerge or both, not '$TIER'" >&2; exit 2 ;;
-          esac
-          echo "tier $TIER on $GITHUB_REF, $(uname -srm), $(nproc) cores"
-          git rev-parse HEAD 'HEAD^{tree}'
+      - run: git rev-parse HEAD 'HEAD^{tree}'
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # One cache for every shard, since they build the same target/sweep (D-197); one
-          # job saves it, so the jobs do not race to write the same key. Every tier
-          # builds that target too: the seed counts are read at run time (sim/lib.rs).
-          shared-key: nightly-sweep
-          save-if: ${{ matrix.shard == 'rest' }}
-      - name: Premerge tier, shard ${{ matrix.shard }}
-        # scripts/premerge.sh's environment on this shard's whole tests, so the jobs together
-        # run the script's tests (D-154). ANANKE_SEEDS here replaces the workflow's, and
-        # the shell removes its ANANKE_DEEP_SEEDS. stdout and stderr each go to a file of
-        # their own as well as to the log, and are kept with the exit status, to compare
-        # with a local run of the script. nightly.sh's last line names the tier `nightly`,
-        # with this step's seed count.
-        if: (inputs.tier || 'nightly') == 'premerge' || (inputs.tier || 'nightly') == 'both'
-        timeout-minutes: 60
-        env:
-          SHARD: ${{ matrix.shard }}
-          ANANKE_SEEDS: 1000
-          ANANKE_RELEASED_SEEDS: 100
-        run: |
-          unset ANANKE_DEEP_SEEDS
-          # The settings line gives RUSTFLAGS only as the tier's own `-D warnings`, and any
-          # other value as `<unexpected>`, never the value: the artifact is public (D-154).
-          rustflags="<unexpected>"
-          if [ "${RUSTFLAGS-}" = "-D warnings" ]; then rustflags="'-D warnings'"; fi
-          settings="ANANKE_SEEDS=$ANANKE_SEEDS ANANKE_RELEASED_SEEDS=$ANANKE_RELEASED_SEEDS ANANKE_DEEP_SEEDS=${ANANKE_DEEP_SEEDS-unset} RUSTFLAGS=$rustflags"
-          echo "premerge tier, shard $SHARD: $settings"
-          streams="$RUNNER_TEMP/streams-premerge"
-          pipes="$RUNNER_TEMP/pipes-premerge"
-          mkdir -p "$streams" "$pipes"
-          # settings.txt holds the shard, the commit and tree, and the settings line.
-          # env.txt is scripts/premerge-env.sh's record of the environment cargo runs in,
-          # which scripts/nightly.sh takes itself, after its own export, into the file
-          # PREMERGE_ENV_RECORD names, as scripts/premerge.sh takes the local run's (D-154).
-          # It gives values only from a fixed vocabulary, and names alone for the rest,
-          # since the artifact is public and AGENTS.md §3 keeps environment dumps and
-          # tokens off GitHub. A record that cannot be taken or written fails nightly.sh.
-          { echo "shard $SHARD"; git rev-parse HEAD 'HEAD^{tree}'; echo "$settings"; } > "$streams/settings.txt"
-          # Each stream reaches its file and the log through a copy of its own, and the
-          # step waits for both copies to finish before it records the exit status.
-          mkfifo "$pipes/stdout" "$pipes/stderr"
-          tee "$streams/stdout.txt" < "$pipes/stdout" &
-          stdout_copy=$!
-          tee "$streams/stderr.txt" < "$pipes/stderr" >&2 &
-          stderr_copy=$!
-          status=0
-          PREMERGE_ENV_RECORD="$streams/env.txt" scripts/nightly.sh "$SHARD" > "$pipes/stdout" 2> "$pipes/stderr" || status=$?
-          wait "$stdout_copy"
-          wait "$stderr_copy"
-          echo "$status" > "$streams/status.txt"
-          echo "premerge tier, shard $SHARD: exit $status"
-          exit "$status"
-      - name: Nightly tier, shard ${{ matrix.shard }}
-        # Under `both`, only if the premerge step passed: a step's `if` holds only after
-        # success() unless it names another status.
-        if: (inputs.tier || 'nightly') != 'premerge'
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          # RUSTFLAGS prints as the premerge step prints it: any other value as `<unexpected>`.
-          rustflags="<unexpected>"
-          if [ "${RUSTFLAGS-}" = "-D warnings" ]; then rustflags="'-D warnings'"; fi
-          echo "nightly tier, shard $SHARD: ANANKE_SEEDS=$ANANKE_SEEDS ANANKE_RELEASED_SEEDS=${ANANKE_RELEASED_SEEDS-unset} ANANKE_DEEP_SEEDS=${ANANKE_DEEP_SEEDS-unset} RUSTFLAGS=$rustflags"
-          scripts/nightly.sh "$SHARD"
-      - name: Upload the traces of failing seeds
-        # A job that reaches its limit is cancelled, not failed; its traces still upload.
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
-        with:
-          name: failing-traces-${{ matrix.shard }}
-          path: sim/out/*.jsonl
-          if-no-files-found: ignore
-      - name: Upload the premerge tier's streams
-        # stdout.txt, stderr.txt, status.txt with the exit status, settings.txt with the
-        # shard, commit, tree and seed settings, and env.txt with the environment record.
-        # A re-run of the job replaces its earlier attempt's upload rather than failing on
-        # the name.
-        if: always() && ((inputs.tier || 'nightly') == 'premerge' || (inputs.tier || 'nightly') == 'both')
-        uses: actions/upload-artifact@v4
-        with:
-          name: streams-premerge-${{ matrix.shard }}
-          path: ${{ runner.temp }}/streams-premerge
-          if-no-files-found: warn
-          overwrite: true
+      - run: cargo test --profile sweep -p ananke-sim --all-features --no-run
+      - run: python3 -I scripts/d206-measure.py ${{ matrix.part }}

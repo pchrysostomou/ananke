@@ -78,10 +78,14 @@ fn correct_by<T: Send>(
     let all_departed = std::sync::Mutex::new(Vec::new());
     // D-237: how long the nodes hold a core for an install.
     let install_holds = std::sync::Mutex::new(Vec::new());
+    // D-NNN: and for a deletion.
+    let deletion_holds = std::sync::Mutex::new(Vec::new());
     let (judged, held): (Vec<Judged>, Vec<T>) = swept(shape, RangeVariants::correct(), |report| {
         report.built()?;
         let of_the_run = raft::install_holds(&report.records);
         tally(&install_holds).extend(of_the_run.into_iter().map(|hold| (hold, report.seed)));
+        let of_the_run = raft::deletion_holds(&report.records, &report.run);
+        tally(&deletion_holds).extend(of_the_run.into_iter().map(|hold| (hold, report.seed)));
         let (voters, folds) = (check(report)?, invariants::judged(&report.records));
         *tally(&incoming) += voters;
         *tally(&ranges) += folds;
@@ -98,6 +102,8 @@ fn correct_by<T: Send>(
     println!("{}", departures(name, departed.iter()));
     let install_holds = install_holds.into_inner().unwrap();
     println!("{}", raft::holds_of_a_sweep(name, &install_holds));
+    let deletion_holds = deletion_holds.into_inner().unwrap();
+    println!("{}", raft::deletions_of_a_sweep(name, &deletion_holds));
     held
 }
 
