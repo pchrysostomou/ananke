@@ -3,7 +3,7 @@
 //!
 //! Nodes 1 and 2 take range 6, and node 4 installs it, unless a case is about another one.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::invariants::installed::InstalledStates;
 
