@@ -159,17 +159,16 @@ fn a_voter_that_went_on_is_judged_by_the_log_it_had_under_the_leader_that_names_
         let of_the_next = term[usize::try_from(next).expect("small")];
         assert!(led < by_then && by_then <= of_the_next, "seed {seed}");
 
-        let mut raft = Checker::for_membership(
+        let raft = Checker::for_membership(
             usize::try_from(NODES).expect("small"),
             config(1).raft.election_ticks.0,
         );
-        raft.extend(crate::traced(&records));
+        let raft = crate::answers::judged(raft, &records);
         assert_eq!(raft.verdict(), Ok(()), "seed {seed}");
-        let judged = IncomingJudged {
-            voters: 3,
-            gone_on: 1,
-        };
-        assert_eq!(raft.incoming_judged(), judged, "seed {seed}");
+        let IncomingJudged {
+            voters, gone_on, ..
+        } = raft.incoming_judged();
+        assert_eq!((voters, gone_on), (3, 1), "seed {seed}");
         ananke_shard::invariants::all_for_moves(&records).expect("the range layer's checks");
         raft::payload_is_well_formed(&records, &raft::Cluster::Node.hosted())
             .expect("every payload is the node's");
