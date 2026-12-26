@@ -62,7 +62,6 @@
 //! | `RangeDescriptorRead` / `RangeCollectionAnswered` / `RangeCollectionRefused` | `log` `ananke.range.descriptor-read` / `.collection-answered` / `.collection-refused` |
 //! | `RangeCollectionHeld` / `RangeCollectionReleased` | `log` `ananke.range.collection-held` / `.collection-released` |
 //! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
-//! | `FrameUnrouted`                          | `log` `ananke.range.frame-unrouted`           |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
@@ -1613,21 +1612,6 @@ fn convert(
                 ("range", int(*range)),
                 ("term", int(*term)),
                 ("prev_index", int(*prev_index)),
-            ])),
-        ),
-        // D-223
-        TraceEvent::FrameUnrouted {
-            server,
-            range,
-            to,
-            answer,
-        } => log(
-            "ananke.range.frame-unrouted",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("to", int(*to)),
-                ("answer", Json::Bool(*answer)),
             ])),
         ),
         TraceEvent::RangeSplit {
