@@ -94,7 +94,7 @@ pub enum SnapJob {
     // D-NNN: and the staging directories, which a range that was merged away has for good.
     SweepRetired(RangeId),
     /// A merge has taken this range in, and its replica has left the node: its batch is durable and
-    /// [`leave_the_tables`] has run, both in the `apply` task, which does not wait for this. What
+    /// `leave_the_tables` has run, both in the `apply` task, which does not wait for this. What
     /// the `snapshot` task alone keeps of the range goes now. Then the word goes to the `raft`
     /// task, which has held the range's core until here.
     // D-NNN: one way to take a replica off a node.
