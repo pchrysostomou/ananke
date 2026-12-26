@@ -13,6 +13,7 @@ use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 use ananke_sim::r#move::collecting::{Leaves, crash_collecting};
+use ananke_sim::r#move::superseded;
 use ananke_sim::raft::Cluster;
 use ananke_sim::ranges::held::{self, Case};
 use ananke_sim::ranges::left::{self, Back};
@@ -175,11 +176,11 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
         format!("{:?}", run.records)
     });
     same_inside_the_driver("a voter lost while range 0 has no leader", |seed| {
-        let run = placeholder::lost_voter(seed, node).expect("the voter is lost");
+        let run = placeholder::lost_voter(seed, node, range).expect("the voter is lost");
         format!("{:?}", run.records)
     });
     same_inside_the_driver("three streams at two receive slots", |seed| {
-        let run = placeholder::three_streams(seed, node, Third::NamesAnother)
+        let run = placeholder::three_streams(seed, node, range, Third::NamesAnother)
             .expect("the streams are opened");
         format!("{:?}", run.records)
     });
@@ -313,6 +314,10 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     // D-168: a move with a stayer down.
     same_inside_the_driver("the move's hold", |seed| {
         format!("{:?}", r#move::crash_stayer(seed, range).records)
+    });
+    // D-229: a move whose outgoing node leads, and is cut off with an entry that is replaced.
+    same_inside_the_driver("the move's leader cut off", |seed| {
+        format!("{:?}", superseded::cut_off_leader(seed, range).records)
     });
     // D-167: a move whose outgoing node crashes at its collection, by both ways to its proof.
     for leaves in Leaves::ALL {
