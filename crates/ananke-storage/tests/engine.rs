@@ -12,7 +12,9 @@ use ananke_env::{
     Clock, Environment, File, FileSystem, OpenOptions, RangeRemovedCause, TraceEvent,
 };
 use ananke_storage::engine::{self, Variant};
-use ananke_storage::{Engine, EngineConfig, EngineRecovery, Value, wal};
+use ananke_storage::manifest::{current_path, sst_path};
+use ananke_storage::sst::{BLOCK_BYTES, SstWriter};
+use ananke_storage::{Engine, EngineConfig, EngineRecovery, Rejected, Value, wal};
 use bytes::Bytes;
 
 fn config(memtable_bytes: u64) -> EngineConfig {
@@ -2539,4 +2541,262 @@ fn a_range_delete_of_two_spans_takes_them_out_in_one_switch() {
         })
     });
     assert_eq!(reopened, want);
+}
+
+// D-233: a table is compared with its entry in the manifest. The sweeps' faults were not seen
+// to put an intact table in the place of another, so these tests do it by hand.
+
+const FIRST_KEY: &str = "first key differs from the manifest";
+
+/// Puts `bytes` in the place of whatever the file at `path` holds.
+async fn replace_file(env: &SimEnv, path: &Path, bytes: Bytes) {
+    let options = OpenOptions::new().write(true).create(true).truncate(true);
+    let file = env.fs().open(path, options).await.unwrap();
+    file.write_at(0, bytes).await.unwrap();
+    file.sync().await.unwrap();
+}
+
+async fn whole_file(env: &SimEnv, path: &Path) -> Bytes {
+    let file = env.fs().open(path, OpenOptions::new().read(true)).await;
+    file.unwrap().read_at(0, 1 << 20).await.unwrap()
+}
+
+/// Opens the store in `/db` with `variant` and leaves the disk as it is. Returns the tables
+/// that the open dropped, each with the reason that the trace gives, whether the recovery
+/// says that writes were lost, and what the engine then answers for `key`.
+fn opened(
+    sim: &mut Sim,
+    node: ananke_env::NodeId,
+    variant: Variant,
+    key: &'static str,
+) -> (Vec<(u64, &'static str)>, bool, Option<Bytes>) {
+    let from = sim.trace().len();
+    let (dropped, lost, answer) = on_node(sim, node, move |env| {
+        Box::pin(async move {
+            let config = EngineConfig {
+                variant,
+                quiesce_on_loss: true,
+                ..config(200)
+            };
+            let (db, recovery) = Engine::open(env, config).await.unwrap();
+            let dropped: Vec<u64> = recovery.dropped.iter().map(|t| t.number).collect();
+            let answer = db.get(key.as_bytes()).await.unwrap();
+            (dropped, recovery.lost_writes(), answer)
+        })
+    });
+    let said: Vec<(u64, &'static str)> = sim.trace()[from..]
+        .iter()
+        .filter_map(|r| match &r.event {
+            TraceEvent::SstDropped { number, reason, .. } => Some((*number, *reason)),
+            _ => None,
+        })
+        .collect();
+    let numbers: Vec<u64> = said.iter().map(|(number, _)| *number).collect();
+    assert_eq!(numbers, dropped, "the trace and the recovery name the same");
+    (said, lost, answer)
+}
+
+/// A store of two tables at level 0 whose files have each other's names. Table 1 has `a`
+/// and an old value of `k`, table 2 has `b` and the value that replaced it.
+fn two_tables_with_their_names_exchanged() -> (Sim, ananke_env::NodeId) {
+    let mut sim = Sim::new(SimConfig::new(383));
+    let node = sim.add_node();
+    on_node_for(&mut sim, node, Duration::from_millis(50), |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(200)).await.unwrap();
+            for (key, fill) in [("a", b'1'), ("k", b'1'), ("b", b'2'), ("k", b'2')] {
+                let value = Bytes::from(vec![fill; 60]);
+                db.put(b(key), value).await.unwrap();
+            }
+            env.clock().sleep(Duration::from_millis(5)).await;
+            let listed: Vec<(u64, u64, u64)> = db
+                .manifest()
+                .ssts
+                .iter()
+                .map(|t| (t.number, t.first_seq, t.max_seq))
+                .collect();
+            assert_eq!(listed, vec![(1, 1, 2), (2, 3, 4)], "a table for two writes");
+            drop(db);
+            env.clock().sleep(Duration::from_millis(5)).await;
+            let (dir, aside) = (Path::new("/db"), Path::new("/db/aside"));
+            let (one, two) = (sst_path(dir, 1), sst_path(dir, 2));
+            let fs = env.fs();
+            fs.rename(&one, aside).await.unwrap();
+            fs.rename(&two, &one).await.unwrap();
+            fs.rename(aside, &two).await.unwrap();
+            fs.sync_dir(dir).await.unwrap();
+        })
+    });
+    (sim, node)
+}
+
+/// Two intact tables under each other's names (#383). Each passes every check of its own,
+/// and neither is the one that the manifest lists. The open names both and calls it a loss.
+/// Without the comparison the store opens as whole and answers with the value that a later
+/// acknowledged write had replaced.
+#[test]
+fn two_tables_under_each_others_names_are_dropped() {
+    let (mut sim, node) = two_tables_with_their_names_exchanged();
+    assert_eq!(
+        opened(&mut sim, node, Variant::Correct, "k"),
+        (vec![(1, FIRST_KEY), (2, FIRST_KEY)], true, None)
+    );
+    let old = Bytes::from(vec![b'1'; 60]);
+    assert_eq!(
+        opened(&mut sim, node, Variant::OpenIgnoresEntry, "k"),
+        (vec![], false, Some(old)),
+        "the variant takes both for the tables listed"
+    );
+}
+
+/// One intact table for each field of the entry, which differs from the entry in that field
+/// alone: the open drops it and names the field. The table that the engine wrote is taken
+/// when it is written again byte for byte, so nothing but the difference is refused.
+#[test]
+fn a_table_that_differs_from_its_entry_in_one_field_is_dropped_for_that_field() {
+    type Writes = Vec<(&'static str, u64, usize)>;
+    let listed = [("b", 1, 40), ("d", 2, 40), ("f", 3, 40)];
+    let table = |writes: &[(&str, u64, usize)]| {
+        let mut writer = SstWriter::new();
+        for &(key, seq, len) in writes {
+            let value = Value::Live(Bytes::from(vec![b'v'; len]));
+            writer.add(key.as_bytes(), seq, &value);
+        }
+        writer.finish()
+    };
+    // An entry of a block is its header of 8 bytes, the internal key of 11 and the value, so
+    // the first value takes up the room of a write that is left out.
+    let one_write = 8 + 11 + 40;
+    let cases: [(Writes, Option<&'static str>); 8] = [
+        (listed.to_vec(), None),
+        (
+            vec![("b", 1, 40), ("d", 2, 40 + BLOCK_BYTES), ("f", 3, 40)],
+            Some("size differs from the manifest"),
+        ),
+        (
+            vec![("b", 1, 40 + one_write), ("f", 3, 40)],
+            Some("number of writes differs from the manifest"),
+        ),
+        (
+            vec![("a", 1, 40), ("d", 2, 40), ("f", 3, 40)],
+            Some(FIRST_KEY),
+        ),
+        (
+            vec![("b", 1, 40), ("d", 2, 40), ("g", 3, 40)],
+            Some("last key differs from the manifest"),
+        ),
+        (
+            vec![("b", 2, 40), ("d", 2, 40), ("f", 3, 40)],
+            Some("lowest sequence number differs from the manifest"),
+        ),
+        (
+            vec![("b", 1, 40), ("d", 2, 40), ("f", 4, 40)],
+            Some("highest sequence number differs from the manifest"),
+        ),
+        (
+            vec![("b", 11, 40), ("d", 12, 40), ("f", 13, 40)],
+            Some("lowest sequence number differs from the manifest"),
+        ),
+    ];
+    for (writes, reason) in cases {
+        let mut sim = Sim::new(SimConfig::new(383));
+        let node = sim.add_node();
+        let (engines, other) = (table(&listed), table(&writes));
+        on_node_for(&mut sim, node, Duration::from_millis(50), |env| {
+            Box::pin(async move {
+                let (db, _) = Engine::open(env.clone(), config(200)).await.unwrap();
+                for key in ["b", "d", "f"] {
+                    let value = Bytes::from(vec![b'v'; 40]);
+                    db.put(b(key), value).await.unwrap();
+                }
+                env.clock().sleep(Duration::from_millis(5)).await;
+                drop(db);
+                env.clock().sleep(Duration::from_millis(5)).await;
+                let path = sst_path(Path::new("/db"), 1);
+                assert_eq!(whole_file(&env, &path).await, engines);
+                replace_file(&env, &path, other).await;
+            })
+        });
+        let dropped: Vec<(u64, &str)> = reason.iter().map(|&reason| (1, reason)).collect();
+        let value = Bytes::from(vec![b'v'; 40]);
+        assert_eq!(
+            opened(&mut sim, node, Variant::Correct, "f"),
+            (dropped, reason.is_some(), reason.is_none().then_some(value)),
+            "{writes:?}"
+        );
+        let (dropped, lost, _) = opened(&mut sim, node, Variant::OpenIgnoresEntry, "f");
+        assert_eq!((dropped, lost), (vec![], false), "the variant: {writes:?}");
+    }
+}
+
+/// A span's checkpoint that has the table of an earlier checkpoint in the place of its own,
+/// which is how files of two snapshots end in one directory (#381). The engine refuses it
+/// as a source and names the table. Without the comparison it installs, and the value that
+/// a later acknowledged write had put there is gone.
+#[test]
+fn a_source_with_an_earlier_checkpoints_table_is_refused() {
+    let installed = |variant: Variant| {
+        let mut sim = Sim::new(SimConfig::new(383));
+        let node = sim.add_node();
+        on_node_for(&mut sim, node, Duration::from_millis(50), move |env| {
+            Box::pin(async move {
+                let config = EngineConfig {
+                    variant,
+                    ..config(1 << 20)
+                };
+                let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+                let span = b("a")..b("z");
+                let (one, two) = (Path::new("/stage/one"), Path::new("/stage/two"));
+                db.put(b("a"), b("1")).await.unwrap();
+                db.put(b("k"), b("old")).await.unwrap();
+                db.checkpoint_span(b"a"..b"z", one).await.unwrap();
+                db.put(b("k"), b("new")).await.unwrap();
+                db.checkpoint_span(b"a"..b"z", two).await.unwrap();
+                let earlier = whole_file(&env, &sst_path(one, 1)).await;
+                replace_file(&env, &sst_path(two, 1), earlier).await;
+                match db.open_span_source(two).await {
+                    Ok(source) => {
+                        db.install_span(span, source).await.unwrap();
+                        Ok(db.get(b"k").await.unwrap())
+                    }
+                    Err(error) => Err(engine::InstallRefused::from_io(&error).unwrap()),
+                }
+            })
+        })
+    };
+    let refused = "/stage/two's table 1 is missing, damaged or not the one its manifest describes";
+    assert_eq!(
+        installed(Variant::Correct),
+        Err(engine::InstallRefused::SourceDamaged(refused.into()))
+    );
+    assert_eq!(installed(Variant::OpenIgnoresEntry), Ok(Some(b("old"))));
+}
+
+/// A fallback takes the newest older manifest whose every table is there (D-022). One whose
+/// table is intact and is not the one it lists is passed over like one with a damaged table.
+#[test]
+fn a_fallback_passes_over_a_manifest_whose_table_is_not_the_one_listed() {
+    let fell_back = |variant: Variant| {
+        let (mut sim, node) = two_tables_with_their_names_exchanged();
+        on_node_for(&mut sim, node, Duration::from_millis(50), move |env| {
+            Box::pin(async move {
+                replace_file(&env, &current_path(Path::new("/db")), b("not a name")).await;
+                let config = EngineConfig {
+                    variant,
+                    allow_manifest_fallback: true,
+                    allow_head_gap: true,
+                    ..config(200)
+                };
+                let (_db, recovery) = Engine::open(env, config).await.unwrap();
+                (recovery.manifest, recovery.rejected)
+            })
+        })
+    };
+    let damaged = Rejected::TableDamaged(1);
+    assert_eq!(
+        fell_back(Variant::Correct),
+        (1, vec![(3, damaged.clone()), (2, damaged)]),
+        "the first manifest lists no table"
+    );
+    assert_eq!(fell_back(Variant::OpenIgnoresEntry), (3, vec![]));
 }
