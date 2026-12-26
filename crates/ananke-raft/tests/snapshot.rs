@@ -2409,6 +2409,7 @@ fn a_take_that_was_under_way_does_not_cut_the_log_past_a_stream() {
     while feeding.leader().first_index() == FIRST_SNAPSHOT + 1 {
         let last = feeding.leader().last_index();
         longest = last - FIRST_SNAPSHOT;
+        assert!(longest <= STREAM_ROOM * FED_THRESHOLD, "past the bound");
         if feeding.takes() > done {
             feeding.taken();
             done += 1;
