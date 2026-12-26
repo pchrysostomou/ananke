@@ -36389,6 +36389,9 @@ are.
 installs of other ranges that the node ended in the hold, and after the take that it had begun
 before the hold. The whole hold may be no longer than an install's (D-237).
 
+**Amended by D-254.** A replica that stands in the way of a new one is asked about after one
+timeout, and not after ten.
+
 ---
 
 ## D-214 — A split's apply leaves what its node already holds of the right half, and an install into a placeholder asks the overlap rule once more before its switch (SHARD.md §5, §8; #248, window 1; amends D-107, D-109, D-116, D-138, D-141 and D-142; decided under the owner's delegation)
@@ -37438,9 +37441,6 @@ votes, and must come back under another id (#43).
 Replay with `cargo test --profile sweep -p ananke-sim --test collection --test returning --test ranges`,
 `cargo test -p ananke-shard --lib -- collection::tests install::tests server::tests invariants::tests` and
 `cargo test -p ananke-raft --test paper --test membership`.
-
-**Amended by D-254:** a replica that stands in the way of a new one is asked about after one timeout, and not
-after ten.
 
 ---
 
@@ -48624,6 +48624,11 @@ a majority of the old voters too, of which the node was none. The sweep asserts 
 deleted is counted, and none was on 1,000 seeds with
 the harder moves drawn and 1,000 with the plain one ([run](https://github.com/pchrysostomou/ananke/actions/runs/51979731579)).
 
+**The timer check** (RAFT.md §2) excuses one hold in a silence and never two, since a node asked for a proof once in
+two seconds (D-166). Now two questions can be two longest election timeouts apart, and one after a usual question. A
+replica that may campaign does so within one, and the ticks of a hold count. So a sign of life still lies between two
+holds, but where the hold after a usual question was let go and the next answer came faster than that one.
+
 ### What was measured
 
 **The sweeps**, 1,000 seeds each: (a) the sharded sweep with its harder moves drawn, (b) the same with the plain move
@@ -48699,6 +48704,15 @@ No leader of X is heard there, so the first and the last change nothing, and a w
 
 - **A lost question about a replica in nobody's way** still costs ten timeouts more. No range waits for it there.
 - **An answer that takes longer than ten timeouts** proves nothing, as before.
+- **Several questions lost in a row.** Each waits twice as long as the one before. The third goes out 1.4 s after the
+  last word of a leader at the earliest, and the fourth 3 s after it. A question needs four packets to arrive, and the
+  sharded sweep loses one in twenty, so about one question in five is lost. With two answers lost the new replica came
+  1,705 ms after the first refusal in the middle of 100 seeds and 1,997 ms at most, and where the new range needs the
+  node 1,995 ms and 2,440 ms ([run](https://github.com/pchrysostomou/ananke/actions/runs/51989955812)). So such a
+  range can still commit nothing for 2 s, and the sweep's bound on a write would name it.
+- **A cut that lasts.** Where the node hears the new range's leader and cannot reach the old one's or the meta
+  range's, its wait is back at ten timeouts after 3 s. The first question after the cut can then come up to 2 s after
+  its end. Only a leader's word starts the waits over.
 - A snapshot that is refused for a replica that the node holds asks nobody (point 4). If what lies in the way there is
   a replica that the node has left, it goes after ten timeouts. The refusals in the
   table above hold both kinds, and nothing tells them apart.
