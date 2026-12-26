@@ -2172,11 +2172,11 @@ impl<E: Environment> Host for ServerHost<E> {
                 {
                     return None;
                 }
-                if core.role() != Role::Leader {
-                    // Not this node's to propose: the core answers as it answers any
-                    // proposal a follower is handed, with the leader it knows, and no
-                    // id is taken for a split that will not be appended (SHARD.md §5;
-                    // D-100).
+                if core.role() != Role::Leader || core.hands_over_to().is_some() {
+                    // Not this node's to propose, or not while it hands over (D-NNN): the
+                    // core answers as it answers any proposal a follower is handed, with
+                    // the leader it knows, and no id is taken for a split that will not be
+                    // appended (SHARD.md §5; D-100).
                     state.in_flight = Some(InFlight::Propose {
                         from,
                         client: request.client,
