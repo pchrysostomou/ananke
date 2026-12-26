@@ -10330,6 +10330,7 @@ pub fn node_server_config(
         refill_at: crate::ranges::REFILL_AT,
         node,
         range_variants,
+        rebalance: None,
     }
 }
 

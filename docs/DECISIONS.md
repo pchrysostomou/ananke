@@ -46113,11 +46113,9 @@ schedules, and both on which the correct leader was blamed, are in
 [this run](https://github.com/pchrysostomou/ananke/actions/runs/51940885706). The run that is linked above
 has 100 seeds and shows one of the two. Before the repair the check named the leader that ignores a new
 store on ten of the 60,000: the nine, and 51940, one of the two. A third false blame is gone too, schedule
-56465 of five voters under the leader before D-212
-([before and after](https://github.com/pchrysostomou/ananke/actions/runs/51943494939), the jobs
-`often-before` and `often-after`). One more harness did not say which store a server runs on,
-`Group::with_config` in the tests of the Raft crate. No store is lost in the one test that this could have
-misled. It says it now.
+56465 of five voters under the leader before D-212. One more harness did not say which store a server runs
+on, `Group::with_config` in the tests of the Raft crate. No store is lost in the one test that this could
+have misled. It says it now.
 
 ---
 
@@ -47166,10 +47164,9 @@ range meanwhile (#317), and a server that it had fed kept a replica that nobody 
    been silent for ten maximum election timeouts. The time runs for each of those servers by itself, in the
    leader's own ticks, from the moment the change is accepted. An answer to an append starts it over,
    whatever the answer says, and so does word that the snapshot streamed to the server has got further than
-   before. So a server that is slow but answers is cut off in two cases only. Its answers to appends are lost
-   while a stream that started over covers the same ground for ten timeouts. Or it takes longer than that to
-   switch to a snapshot that it has whole. The time is the one after which a replica asks whether its range
-   has left it (D-166).
+   before. So a server that is slow is never cut off, unless its answers to appends are lost as well while a
+   stream that started over covers the same ground for ten timeouts. The time is the one after which a
+   replica asks whether its range has left it (D-166).
 2. **Only silence ends a change.** A server that answers and never catches up keeps it (#382), and so does a
    voter in force that is silent. A collector's question is no answer, though it shows that the node is up:
    it says nothing of the log.
@@ -47181,12 +47178,7 @@ range meanwhile (#317), and a server that it had fed kept a replica that nobody 
    server). The checks that follow a change from its acceptance end it there, and each still sees what it
    saw. Check 13 names a leader that gives up a change it has not open, that brings in a joint entry of it
    without a new acceptance, or that counts an answer of the silent server later in its term. Check 14 names
-   one that gives up a change it has not open, and goes on to ask the configuration in force. The sharded
-   sweep excuses a split that is refused while a change is under way (D-237). That excuse ends there too, so
-   the time after a give-up counts against the bound of the retry. On 1,000 seeds no split of that sweep
-   comes to a leader which goes on to refuse
-   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51965167985)). The directed run names such a
-   leader on every seed ([run](https://github.com/pchrysostomou/ananke/actions/runs/51964885876)).
+   one that gives up a change it has not open, and goes on to ask the configuration in force.
 5. **An operator that hears no leader within its patience** reads the range's descriptor again from meta and
    asks the voters that it names, beside those it had (#399). An earlier move that it gave up can complete
    after all, and then the range is led from a node that it does not know. If no leader answers then either
@@ -47256,26 +47248,12 @@ record by record.
   thousand seeds, on two machines and beside the reference test (D-206; run 51937468536), and two more in the
   same way (run 51947885557). All rows are divided again, and each of the 24 shards goes from 8,016 to 8,398 CPU
   seconds.
-- **The first ten thousand seeds** (run 51967569430, on 3a00cac8) were red in three of these tests, by two mistakes
-  of the tests themselves. What the servers did was right. A directed test takes a tenth of a tier, so its seeds
-  100 to 999 ran there for the first time.
-  - *Seed 861* of the two runs in which node 4 falls silent. Their driver has the network keep node 4's first answer.
-    It looked for that answer in the microsecond before the last byte was written, when nothing is under way yet. It
-    lets one look pass first now, as `sim/lease.rs` does.
-  - *Seeds 101, 507 and 655* of the leader that is deaf to its placeholder's rejections (D-180). The network brought
-    the request for the change twice. The leader accepts the second one too, since it asks for what is under way, and
-    it gives the change up ten timeouts after the first. The test counted from the second one, 1.985 to 1.987 s, where
-    1.99 s is the least. It counts from the first now, which makes 1.9905 to 1.9912 s. A library test holds that, and
-    is red where the count begins again.
-
-  The 30 tests of `sim/tests/collection.rs` and the test of the deaf leader ran again on all thousand seeds of the
-  night and are green (runs 51972988801 and 51974356062).
 
 ### What holds it
 
-Each of these twenty-six mistakes was made by hand and turned a test red for the reason that the test is
-there for (runs 51936846579, 51937435052, 51937675216, 51938034955, 51938453457, 51947868068 and
-51963629864). The same tests without a mistake are green:
+Each of these twenty-three mistakes was made by hand and turned a test red for the reason that the test is
+there for (runs 51936846579, 51937435052, 51937675216, 51938034955, 51938453457 and 51947868068). The same
+tests without a mistake are green:
 
 - in the core (10): an answer to an append, a chunk taken or an install that starts no silence over; nine
   timeouts or eleven in place of ten; a stream that goes on; what the leader knew of the server kept; a
@@ -47287,9 +47265,6 @@ there for (runs 51936846579, 51937435052, 51937675216, 51938034955, 51938453457,
   ends a move which is done, and its word that ends one although nothing has happened to the range since;
 - in the check on a replica that comes back (1): a leader that still follows the server of a change that it
   gave up;
-- in what follows a change through the trace (3): the sharded sweep's excuse that goes on after the give-up,
-  the same excuse ended by a give-up on another node, and answers from the change that was given up that count
-  for the next one;
 - in the rebuilt runs of `sim/collection.rs` (3): the answer that is held back and never comes, and two of
   the runs without the half of the time by which they bring the question forward. To bring it forward by the
   whole of the time is no mistake: the question then meets the change just accepted, and nothing turned red.
@@ -47375,16 +47350,15 @@ alone. Two words are new. `NodeView::silent` is a node that did not answer. The 
 such a node for no place to move to or from. `Pending::HandOver` is a hand-over whose target the rebalancer does not
 know.
 
-**The directed run** (`sim/move/asked.rs`, 20 seeds, no faults but the driver's) asks every node every 100 ms and puts
-each answer beside the trace. Each replica, its term and its flags have to be what the trace says at one instant between
-the question's coming and the answer's going. X's leader gives up a change whose new server is cut off (D-245), X splits
-and moves, range 0's leader hands over to a voter that is behind, node 3 loses its engine and starts twice on the one it
-built, and a leader restarts. All 13 462 answers agree, and so does the view that is made of the last ones. Asked every
-millisecond, 1 345 021 answers agree, with three windows that the design has: a removed replica is still named for up to
-4.98 ms after `RangeRemoved`, while the engine ends the deletion, and the right half of a split is not named for up to
-1.66 ms after `RangeCreated`, until its core is there. A replica that an install makes is not named until the node has
-read it back and opened its store. That took up to 79 ms on 200 seeds, and takes longer for a larger range. Whoever asks
-should know three things more.
+**The directed run** (`sim/move/asked.rs`, 20 seeds, no faults but the driver's) asks every node every 100 ms and puts each
+answer beside the trace. Each replica, its term and its flags have to be what the trace says at one instant between the
+question's coming and the answer's going. X splits and moves, range 0's leader hands over to a voter that is behind,
+node 3 loses its engine and starts twice on the one it built, and a leader restarts. All 11 540 answers agree, and so does
+the view that is made of the last ones. Asked every millisecond, 1 153 064 answers agree, with three windows that the design has: a
+removed replica is still named for up to 4.98 ms after `RangeRemoved`, while the engine ends the deletion, and the right half
+of a split is not named for up to 1.66 ms after `RangeCreated`, until its core is there. A replica that an install makes is
+not named until the node has read it back and opened its store. That took up to 79 ms on 200 seeds, and takes longer for a
+larger range. Whoever asks should know three things more.
 
 - A node that starts answers once it has opened its stores: a question waited up to 459 ms for that, with this run's disk. It
   waits for no peer. Node 3, cut off from every server as its start ends, answers each question at the instant it comes.
@@ -47506,133 +47480,129 @@ its seed, where the timer check names the replica (runs [51947094897](https://gi
 
 ---
 
-## D-248 — What a record costs the checks no longer grows with the number of ranges (`crates/ananke-raft/src/invariants.rs`, `crates/ananke-raft/src/steps.rs`, `crates/ananke-shard/src/invariants.rs`; SHARD.md §8, §12; D-046, D-208 point 8; decided 2026-12-26)
+## D-NNN — The node that leads range 0 has the leaders spread out evenly over the nodes (SHARD.md §7, Q29, Q42; Stage E, R4; decided under the owner's delegation)
+
+**Question.** D-241 has a policy that says which leader goes where, and D-246 a question that each node answers from
+memory. Nothing uses them: a leader stays where a split, an election or an operator put it. Which node runs the
+policy, what does it ask before it acts, and what does it do when a hand-over comes to nothing or a node does not
+answer?
 
 **Decided 2026-12-26** under the owner's delegation of 2026-12-10
-([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). A server has a new
+setting, `rebalance`. With it the node runs a task, the rebalancer, which works while the node's replica of range 0
+leads. That lead is its *office*. Without the setting nothing is started, asked or traced. No program of the tree sets
+it yet, only the simulation.
 
-**In short.** The database cuts its keys into *ranges*, and several nodes hold a copy of each range, a *replica*. The
-tests run whole clusters in a simulator and then judge the *trace* of a run, the list of everything that its nodes
-said they did. Each check is a *fold*: it reads the records one after the other and keeps what it needs to know. Some
-folds walked over every replica of every range at each record. With four ranges nobody notices. With the thousand
-ranges that Stage E ends with, a run would spend its time in the checks. They now look only at the range that a record
-is about. No check says anything else than before, in any word.
+**A round** begins every 500 ms by the node's clock. The task reads the register of nodes from its own replica of
+range 0 and the ranges from its own replica of range 1, both as they are applied there and perhaps old. It asks every
+registered node which replicas it holds, and waits until all have answered, but never longer than the shortest
+election timeout (100 ms in the simulation). From this it makes the policy's view, and asks one leader at most to hand
+over. The request names the generation of meta's record, but no server compares it for a hand-over: the leader looks
+only whether it leads and whether the chosen node votes.
 
-**What a check may cost.** A lookup in a fold's memory is one *step*, and so is each entry that a walk hands out. The
-dearest record of a kind takes as many steps in a run of 1,000 ranges as in one of ten. Three kinds are about all
-ranges of one node, and may cost as much more as there are more ranges: a crash, the refusal of a store that has lost
-something, and the record in which a node that starts names its ranges. A node writes each once for a start.
+**What it never does.** It writes nothing, and reads nothing through a Raft log. It moves no replica: it gives the
+policy no slot for a move. It hands over neither range 0 nor range 1 (Q9), nor a range that is merging or frozen
+(D-208).
 
-**What was slow** (steps of the dearest record of a kind, at 10, 100 and 1,000 ranges; both columns on the same written
-runs, [51945235314](https://github.com/pchrysostomou/ananke/actions/runs/51945235314))
+| Point | Why |
+|---|---|
+| The task runs on every node that has the setting, and works where range 0 leads | Any bootstrap node can come to lead it |
+| The host writes the term of the office into a cell at every tick. The task reads it before each question, after the answers, and before the request to a leader | A node that has lost range 0 asks for nothing more once it knows. The cell is one tick old at most while the node's loop keeps its ticks, as in these runs. A loop that waits for its disk writes nothing for as long, and the task goes on in the old office |
+| What the task remembers ends with the office | The next one hears from the nodes themselves where a hand-over is under way |
+| `wait`: the first round begins 500 ms after the node's start | A cluster that starts elects its leaders one after the other. A rebalancer that acts meanwhile moves leaders that are still settling, and moves them twice |
+| A node that has not answered in time is *silent* for this round. No leader goes to it and none is taken from it | It can be down, or wait for its snapshots, and what it leads is not known. An answer with no value (D-246) counts as silence |
+| The policy still empties a silent node that is to go. This waits for the moves, since a drain is made of them | An operator takes a dead node out in this way (Q8) |
+| A hand-over counts as under way for two of the shortest election timeouts after it was asked for, or after the task first saw the leader's word of it | The word stays on until the leader's term ends, and nothing tells the leader that nobody took over (D-246) |
+| Its range is then left alone for five rounds. After that the word of that term counts for nothing | A round asks for one hand-over, and the policy takes the lowest range first. One that never works would take every round |
+| The answer to the request is not waited for, a refusal neither | The next round's answers say who leads, and the limit ends the rest |
+| Two events: `RebalancerOffice` as the task learns that its office began or ended, `LeaderTransferDecided` before each request | The checks count and time what was decided, not only what came of it |
 
-| checks of | record | before | now |
-| --- | --- | --- | --- |
-| Raft | an append | 143, 1,223, 12,023 | 37 at each |
-| Raft | a commit | 1,282, 11,002, 108,202 | 248 at each |
-| Raft | a snapshot taken | 60, 600, 6,000 | 7 at each |
-| Raft | a snapshot installed | 65, 605, 6,005 | 11 at each |
-| Raft | a replica made | 67, 607, 6,007 | 12 at each |
-| the ranges | a descriptor, which says what keys a range holds | 222, 1,662, 16,062 | 143 at each |
-| the ranges | a replica made | 163, 1,063, 10,063 | 155 at each |
-| the ranges | a replica removed | 75, 435, 4,035 | 41 at each |
-| the ranges | a split | 100, 820, 8,020 | 27 at each |
-| the ranges | an apply | 120, 840, 8,040 | 46 at each |
-| the ranges | the switch to an installed snapshot | 44, 404, 4,004 | 8 at each |
-| the ranges | a start names its ranges | 585, 23,715, 2,037,015 | 416, 4,016, 40,016 |
+**Two at once.** A node that has lost range 0 and does not know it runs a second rebalancer for a while. That costs
+attempts and never safety: a node that does not lead the range refuses the request, and the one that does looks again
+before it hands over (Q29).
 
-**What was mended.** The numbers are those of the checks in SHARD.md §8. The last column names a test that turns red
-when the mend is broken. *The lists* are records written by hand, each about a place where a check now looks at less
-than everything, with the words that it must say (two tests in `sim/tests/steps.rs`, `..._miss_nothing_where_they_look_at_little`).
+**A hand-over that comes to nothing costs more than the attempt.** A leader that has sent `TimeoutNow` has no lease
+for the rest of its term (D-215), so every read of the range needs a round of messages until the range has a new term.
+The task asks for the same range again only if its turn comes while the nodes are still uneven. With 1 % of the
+messages lost, 3 of 20 runs of Calm ended with such a leader, and with 5 % 4 of 20 (51977586471).
 
-| check | what it walked | what it keeps or asks now | test |
-| --- | --- | --- | --- |
-| Raft: which servers show an entry | the logs of all ranges, at each append, committed entry and snapshot | the range's own part of the map (`replicas_of`) | the lists |
-| Raft: a new leader holds what was committed | the leader's whole log, at each commit | how far that log has been put down (`put_down`); an append at or below takes the mark back | the lists |
-| Raft: a log that is cut | every entry of it | the entries that go | the lists |
-| 19, the ranges cover all keys | the spans of all ranges, at each descriptor, and at each record while a gap waited | the spans in order (`placed`), and where a gap begins (`bare`) | the lists |
-| 8, no two spans of a node overlap | all spans of the node | the spans in the order of their starts (`Spans`) | the lists |
-| 8, what a node owes after a split | all splits | what it owes and lacks (`absent`), and the open waits (`open_waits`) | the lists |
-| 8, starts before a split was known | every start of every node, at each split | the starts that stated the parent past the split (`stated_to`) or had lost its right half (`lost_in`) | `the_right_halfs_clause_fails_exactly_where_a_start_lost_a_right_half` |
-| 7, one descriptor for a range and index | all statements of the range, at each new one and each new value | a new statement alone; for a value, those that it lies under and those that waited for its generation (`touched`) | `of_two_statements_that_a_value_makes_wrong_the_first_traced_is_named` |
-| 18, a new range's id comes from a granted block | all blocks | the last block that starts at the id or before, for no two share an id | the lists |
-| a move ends in time; a replica comes back as a new one | all replicas, at each one made or removed | the one replica; the range's own leaders | `the_time_stands_still_while_too_few_can_vote`, `election_uses_the_configuration_in_force_and_each_collection_closes_old_admissions` |
-| the load is even (D-242) | the leader of every range, at each change | what each node leads, kept by the node (`leads`) | `the_check_agrees_with_the_second_reading_on_any_records` |
+**The simulated cluster** (`sim/balance.rs`). Three nodes have 58 user ranges and the two system ranges, each with a
+replica on every node, so the sixty leaders are twenty for each node, and the balance check allows 19 to 21. Rounds
+begin every 100 ms. The driver has all user ranges handed over to one node while the rebalancers wait. Then nobody but
+them hands anything over. Six shapes say what else happens. On 1,000 seeds of each (51965745125) a range had a new
+leader for the last time so long after the driver's last act, in milliseconds:
 
-**What was compared.** The folds as they were stood beside the new ones until this was proved, and are not in the tree
-now. Both read every record, and all verdicts were compared after each one, word for word. No word differs:
+| Shape | What happens | Median | Longest |
+|---|---|---|---|
+| Calm | nothing | 3 878 | 3 996 |
+| Crash | range 0's leader crashes after ten hand-overs and starts again two seconds later | 2 363 | 2 469 |
+| Cut | it is cut off instead, and does not know at first that another node leads range 0 | 1 836 | 3 306 |
+| HandedOver | it hands range 0 over while its rebalancer waits for an answer | 2 763 | 2 788 |
+| Silent | a node is away for five seconds from the start on: crashed on the even seeds, cut off on the odd | 2 157 | 2 488 |
+| Heir | the node that is to lead a range crashes just as the range's leader is asked | 2 361 | 2 488 |
 
-- on the raft, node, sharded and membership sweeps, 200 seeds of the correct system, and 50 of each of 37 broken
-  cores, 63 broken nodes and 37 broken ranges ([51937859211](https://github.com/pchrysostomou/ananke/actions/runs/51937859211));
-- after the last mend, on every variant once more: 7,050 runs of the sharded sweep with 991 verdicts that name a fault, and
-  4,100 runs that move a replica with 746 ([51945255897](https://github.com/pchrysostomou/ananke/actions/runs/51945255897));
-- on written runs with 0, 1 and 7 starts of a node, and 200,000 short runs drawn at random, of which 128,444 break check
-  7 (51945235314); for the balance check, on 7,138 written runs, 2,592 of them wrong
-  ([51947349862](https://github.com/pchrysostomou/ananke/actions/runs/51947349862));
-- with D-245 joined, see there.
+In Calm that is the pace of the rounds: 38 or 39 hand-overs for 38 to 40 leaders above the share, one in 100 ms, and
+none came to nothing. **The bound is 6 s**, half as long again as the longest. In Heir the range is decided on again
+after 721 to 945 ms, and **the bound is 1.4 s**, again about half more. Five to seven other ranges come in between,
+and at least five are asserted. That number has no margin, because it is the rule's own: each of the five rounds
+counts only once the leader has answered, and always finds another range.
 
-The new folds were broken in 39 ways, each once, and each has turned a test red: 7 in the Raft checks
-([51930325066](https://github.com/pchrysostomou/ananke/actions/runs/51930325066)), 13 in checks 8, 18 and 19 (51937859211), 6 in the starts and the
-gaps ([51943332465](https://github.com/pchrysostomou/ananke/actions/runs/51943332465)), 5 in check 7, 2 in the balance check, 3 in what D-245 added,
-and 3 where one replica is looked up ([51956113747](https://github.com/pchrysostomou/ananke/actions/runs/51956113747)). No test saw two of check 7's at first. Two were written for them, and see them
-([51946491815](https://github.com/pchrysostomou/ananke/actions/runs/51946491815)). Three of the 39 put an old walk back; the tests of the cost name them. One more
-break changes no word: a removed replica that stays among the held ones, for the removed ones are asked first.
+The longest of Cut is seed 834. After the heal node 1 stood still for longer than an election timeout and lost the
+quorum of ten of its ranges at once, so half of the work was done again. No second rebalancer had a part in it. Why
+the node stood still was not looked for.
 
-**D-245 came in meanwhile.** By it a leader gives up a change of voters whose new server is silent, and check 13 remembers
-whom a leader gave up. Changed by hand: that memory (`dropped`, `answered`) now stands in the counting maps. An answer of a server
-costs two or three look-ups. In the written runs that move a replica each range now gives a change up first. The folds as
-they are in D-245 were compared with the new ones again:
+**What each run asserts:** every check of the range layer and of Raft; the balance check of D-242, in a window that
+opens one bound after the last fault and has to be there; no hand-over from then on; each hand-over in the office that
+it names, or one tick after it; no system range; nothing to or from a node that is away. Where no node goes away,
+there are no more hand-overs than leaders above the share and those that came to nothing. Where one does, its leaders
+are elected elsewhere, and what was above the share at first says nothing.
 
-- on 200,000 short runs drawn at random, of which 198,452 break check 13, and on runs with silent servers
-  ([51954983943](https://github.com/pchrysostomou/ananke/actions/runs/51954983943));
-- on every variant: 7,100 runs of the sharded sweep with 1,104 verdicts that name a fault, 4,100 that move a replica with 746,
-  and 5,200 with silent servers with 136 ([51955485105](https://github.com/pchrysostomou/ananke/actions/runs/51955485105)).
+**Five nodes** (`sim/balance/five.rs`, 20 seeds, 51965285487). Nodes 4 and 5 are registered later, and four user
+ranges take all five nodes for voters. Each of the two then leads one range on every seed, after three or four
+hand-overs, the last within 0.35 s. The balance check cannot hold so few: six leaders on five nodes are 1.2 each, and
+no whole number is within 10 % of that. The run asserts what the policy calls rest, a difference of one at most.
 
-The costs stay those of the table. Three breaks turned the right test red; for one of them no test had stood before, and
-`what_a_leader_gave_up_in_an_older_term_is_forgotten_in_a_later_one` was written ([51954969795](https://github.com/pchrysostomou/ananke/actions/runs/51954969795)).
+**The breaks**, 20 seeds of each shape (51964782156):
 
-**What holds the cost.** The folds keep their state in the maps of `ananke_raft::steps`, which count, and give out no map
-that does not. `sim/tests/steps.rs` writes legal runs in which ranges split, start again and move, and compares the
-steps at 10, 100 and 1,000 ranges, after 1, 100 and 1,000 starts of a node, and in logs of 10, 100 and 1,000 entries.
-Its nine tests have their rows in the shard list. Each ran alone at 1,000 seeds beside the reference test, on two machines:
-0.1 to 0.3 CPU seconds, the same at any number of seeds ([51950503690](https://github.com/pchrysostomou/ananke/actions/runs/51950503690)).
+| Break | What names it |
+|---|---|
+| The office is not looked at once the round has begun | HandedOver, 20 of 20: a decision in an office that has ended |
+| No limit for a hand-over | Heir, 20 of 20: the range never comes again |
+| The range is not left alone after the limit | Heir, 19 of 20: three others in between, not five |
+| A silent node is a place to go to | Silent, Heir, Crash and Cut, 20 of 20 each: a node that is away is named |
+| Ranges 0 and 1 are handed over too | the same four, 20 of 20 each, and Calm on 7 |
+| `RebalancerIgnoresLeaders` (§10), a test of the tree | the balance check, 20 of 20: a node with too few or too many leaders |
 
-**What still walks, and why it stays.**
+All five turn the same tests red with the bounds and the run on five nodes in the tree (51969358898).
 
-- The three records about a whole node. At 1,000 ranges a crash takes 7,000 steps in the Raft checks and 12,010 in those
-  of the ranges (8,009 before), a refusal 51,667 and 42,006, a start 40,016. The start writes several records for each range anyway.
-- The first commit of a new leader asks a majority of every entry under it, once for each leader.
-- While two spans overlap and the check waits for the record that parts them (D-224), a change of a span asks all. A
-  record that finds an overlap, or a gap behind an applied range command, asks the statements of every range once.
-- The readers in `sim/raft.rs` (`Report::ranges`, the timer check, the majority rule) walk the whole trace once for each range.
-  They were not measured here: the piece on the cost of a long run (L4) measures them first.
-- D-244's folds of a merge are asked by no checker yet. By reading, three places walk there: a merge asks every freeze
-  that was lifted, a lifted freeze asks every merge, and both go over all freezes. Whoever has the checker ask them mends that.
+**The night.** Each shape takes a tenth of a tier's seeds, and at the gate all twenty, as the other directed runs do. So
+the night has the thousand on which the bounds were measured. Each of the eight tests ran alone on a thousand seeds
+beside the reference test, on two machines (51969403339), and they cost 3.5 to 543.5 CPU seconds of a night.
 
-**What is not measured.** A merge, a re-seed, a blocked link and a partition stand in none of the written runs. Lists of
-what waits for a later record are not counted (`waiting` in checks 8, 9, 10 and 18, the open moves, the excuses); no run
-has shown a long one. A lookup counts as one step whatever the size of its map. A walk over a `Vec`, a comparison of two
-maps and a map that is dropped count as none. So no test holds that check 8 asks only the open waits (`open_waits`): the
-walk that this replaced went over a `Vec`.
+**As found is the base.** With nobody configured, 15 600 runs of 78 families, 200 seeds each, have the base's trace
+record for record (51967025226, 51967915103). A seed of Calm has 94 132 records and took 0.40 s (51964114142).
 
-**By the clock** (medians in milliseconds; both trees by turns on one machine, each twice, before D-245 came in,
-[51951289133](https://github.com/pchrysostomou/ananke/actions/runs/51951289133))
+**Open.**
 
-| run | records | runs behind a median | Raft, before | now | the ranges, before | now |
-| --- | --- | --- | --- | --- | --- | --- |
-| the sharded sweep, 7 ranges on average | 127,166 | 200 | 7.8, 7.9 | 7.7, 7.7 | 10.6, 10.7 | 11.4, 11.6 |
-| written, 6 ranges | 1,015 | 200 | 0.32, 0.32 | 0.32, 0.32 | 0.44, 0.44 | 0.56, 0.57 |
-| written, 100 ranges | 16,807 | 10 | 21.2, 21.3 | 7.4, 7.5 | 15.7, 15.8 | 11.5, 11.9 |
-| written, 1,000 ranges | 168,007 | 3 | 1,640, 1,642 | 82, 83 | 921, 929 | 140, 149 |
+- The moves (R5), the way off for quarantined replicas (R6) and the drain (R7) come on this task. They need what D-245
+  repaired for #317: a change of voters whose new server is silent is given up. Until then the leaders of a node that
+  is to go stay on it.
+- The policy counts leaders and not their load: a range with many writes weighs as much as an idle one. No client
+  writes in these runs, so what a hand-over costs a write is not measured here.
+- No run has a merge beside the task. The policy leaves a merging or frozen range alone, by its unit tests and the
+  leader's word.
+- The runs have 60 ranges on three nodes and a tick of 10 ms. §4's thousand ranges on ten nodes come with the moves.
+- A leader whose hand-over came to nothing has no lease until its range has a new term. Nothing gives it back sooner,
+  and the task does not look for it.
+- What the task remembers of a hand-over ends with the leader's term. A range whose new leader loses it again at once
+  is asked for again in every round, as the lowest one. That is one change of leader in a round at most, but nothing
+  ends it.
+- No run had two rebalancers that both decided. Twenty runs with a slow disk under the old office did not come to it
+  (51977586471).
 
-With few ranges the checks of the ranges got slower: from 10.6 to 11.5 ms, in a run that takes 270 ms with its watch. Four whole
-tests at 1,000 seeds take as long as before (seconds, twice each): the sharded sweep 144.4, 146.9 and now 144.8, 147.0; the
-node under the Raft sweep's arms 211.5, 201.2 and 212.4, 208.3; the membership runs 83.4, 84.7 and 83.1, 85.4; the server
-59.9, 59.2 and 59.0, 57.9. The simulator has run no cluster of 100 or 1,000 ranges: those two rows are written runs.
-
-**What was not chosen.** A time limit in a test: a clock says something else on every machine. A map for each range
-in place of one map with the range first in its key: it touches every fold, and the tree finds a range's part in a logarithm.
+**SHARD.md.** §7 has the round, the two times and what silence means; §8 the two events; Q29 what the task remembers;
+§10 says what `sim/balance.rs` has so far.
 
 ---
 
-_Next entry: D-249. Add one before implementing anything not covered above._
+_Next entry: D-248. Add one before implementing anything not covered above._

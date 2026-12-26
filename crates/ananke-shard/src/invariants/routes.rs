@@ -13,16 +13,17 @@
 //! voter, and range 0 has still to say where it is. The fold counts those and does not judge
 //! them.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
-use ananke_raft::steps::{Map, Set};
 
 /// The fold of check 25.
 // D-223: a configuration carries its voters' addresses.
 #[derive(Clone, Debug, Default)]
 pub struct Routes {
     /// By node and range, the voters of the configuration in force there, of both sets.
-    voters: Map<(u64, u64), Set<u64>>,
+    voters: BTreeMap<(u64, u64), BTreeSet<u64>>,
     /// Requests without a route that were not for a voter.
     to_others: u64,
     violation: Option<String>,
