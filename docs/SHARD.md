@@ -1851,10 +1851,11 @@ done or abandoned within a bound: the operator's patience and ten maximum electi
 timeouts. It runs from the last fault that came or went at a voter, at `d` or at the
 operator, and only while the operator is in contact with a majority of the voters, each
 of them up and able to vote, and with `d` where `d` may lead them. A replica in
-quarantine, on a refused store or removed by its node is not able to vote. An operator
-that begins a move of a range has said how its last one there ended (D-234); a subsumed
-range is merged or unfrozen within a bound (each bound measured on the correct system
-before it is asserted, Q39).
+quarantine, on a refused store or removed by its node is not able to vote. Nor is a voter
+that holds no replica yet, with a placeholder or without one, and this bound alone asks
+that of a voter (#220, D-NNN). An operator that begins a move of a range has said how its
+last one there ended (D-234); a subsumed range is merged or unfrozen within a bound (each
+bound measured on the correct system before it is asserted, Q39).
 
 In the balance scenario, after the last `NodeAdded` or `NodeRemoved` plus a bound set
 from the worst gap measured on the correct system plus margin (Q30), every node's
