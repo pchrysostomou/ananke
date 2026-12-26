@@ -1757,6 +1757,11 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     let verdicts = sweep(seeds, |seed| {
         let report = correct(seed);
         let had = invariants::judged(&report.records);
+        // D-251: a leader counts no answer that says more than its own log holds.
+        assert_eq!(
+            had.beyond, 0,
+            "seed {seed}: an answer said more than its leader's log holds"
+        );
         *tally(&judged) += had;
         // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the
         // correct node beside the checker's verdict.
@@ -4170,7 +4175,7 @@ fn a_placeholder_that_grants_votes_is_caught_by_check_20() {
     for outcome in &outcomes {
         if let Some(why) = outcome.outcome.violation() {
             assert!(
-                why.contains("placeholder grants nothing"),
+                why.contains("placeholder votes once"),
                 "seed {}: UninitialisedReplicaVotes was caught by something other than check \
                  20: {why}",
                 outcome.seed
@@ -5701,7 +5706,7 @@ fn mechanism(violation: &str) -> &'static str {
         ("owners' generations", "owners' generations"),
         ("client refreshes", "client refreshes"),
         // D-109: check 20.
-        ("placeholder grants nothing", "placeholder grants nothing"),
+        ("placeholder votes once", "placeholder votes once"),
         // D-216: check 24.
         ("installed state:", "installed state"),
         ("liveness", "liveness"),
@@ -6692,13 +6697,13 @@ fn rebuilt_store_group(verdict: &str) -> Option<u64> {
 }
 
 /// The range a check 20 verdict names when the grant is from a node that holds no replica
-/// of it, read off the words `PlaceholderGrantsNothing` writes — "placeholder grants
-/// nothing: node {node} granted range {range}'s {what} in term {term} to node {candidate}
+/// of it, read off the words `PlaceholderVotesOnce` writes — "placeholder votes
+/// once: node {node} granted range {range}'s {what} in term {term} to node {candidate}
 /// from a node that holds no replica of it, ..." — or `None` for any other verdict,
 /// a placeholder's grant among them.
 // PROPOSED(D-136): check 20 off group 0 is the fourth witness of the one bug.
 fn unheld_grant_range(verdict: &str) -> Option<u64> {
-    let (_, after) = verdict.split_once(": placeholder grants nothing: node ")?;
+    let (_, after) = verdict.split_once(": placeholder votes once: node ")?;
     let (_, after) = after.split_once(" granted range ")?;
     let (range, after) = after.split_once("'s ")?;
     if !after.contains(" from a node that holds no replica of it,") {
@@ -6759,16 +6764,27 @@ fn leader_completeness_group(verdict: &str) -> Option<u64> {
 // D-221: the numbers since D-209 and D-212.
 #[test]
 fn seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_the_entry() {
-    let seed = 2994u64;
-    let (group, index, candidate, term) = (2u64, 9u64, 1u64, 2u64);
     let report = quorum::node_run(
-        seed,
+        2994,
         Variants::default(),
         NodeVariants::of(&[NodeVariant::RefuseOneRangeOnly]),
     );
+    an_empty_replicas_vote_elects_a_leader_that_holds_the_entry(2994, &report, (2, 9, 1, 2));
+}
+
+/// The mechanism of seed 2994's pin on `report`, its run under `RefuseOneRangeOnly`: the victim's
+/// empty replica of `group` alone elects `candidate` in `term`, which holds `index`, the entry that
+/// the victim held when it was committed.
+// D-101
+// D-252: a function, so that a search can ask it of any vote.
+fn an_empty_replicas_vote_elects_a_leader_that_holds_the_entry(
+    seed: u64,
+    report: &quorum::NodeReport,
+    (group, index, candidate, term): (u64, u64, u64, u64),
+) {
     let violation = report
         .check()
-        .expect_err("seed 2994 is no longer caught under RefuseOneRangeOnly");
+        .expect_err("the seed is no longer caught under RefuseOneRangeOnly");
     assert_eq!(
         violation,
         format!(
@@ -7934,17 +7950,38 @@ fn seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tai
 // D-235
 #[test]
 fn seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal() {
-    const RANGE: u64 = 4;
+    let reads = is_asked_for_its_first_write_past_the_bound(&correct(4377), 4);
+    assert_eq!(reads, 15, "seed 4377");
+}
+
+/// The mechanism of seed 4377's pin: `range` is asked for no write until past the bound of the last
+/// heal, answers all it is asked for until then, and that one write at once. Says how many reads.
+// D-235
+// D-252: a function, for the seeds that stand beside the first.
+fn is_asked_for_its_first_write_past_the_bound(report: &raft::Report, range: u64) -> usize {
+    let seed = report.seed;
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
-    let report = correct(4377);
-    report
-        .check()
-        .expect("the correct node passes seed 4377, whose range 4 is asked for no write in time");
-    let took = report.writes_after_heal_by_starting_range()[&RANGE]
-        .expect("range 4 completes a write after the last heal");
-    assert!(took > bound, "{took:?} after the heal, within {bound:?}");
-    assert_eq!(report.first_writes_asked_late(), [(RANGE, took)]);
-    // What the clients asked range 4 for from the heal until then, and when it answered.
+    report.check().unwrap_or_else(|violation| {
+        panic!("the correct node fails seed {seed}, whose range {range} is asked for no write in time: {violation}")
+    });
+    let took = report
+        .writes_after_heal_by_starting_range()
+        .get(&range)
+        .copied()
+        .flatten()
+        .unwrap_or_else(|| {
+            panic!("seed {seed}: range {range} completes no write after the last heal")
+        });
+    assert!(
+        took > bound,
+        "seed {seed}: {took:?} after the heal, within {bound:?}"
+    );
+    assert_eq!(
+        report.first_writes_asked_late(),
+        [(range, took)],
+        "seed {seed}"
+    );
+    // What the clients asked the range for from the heal until then, and when it answered.
     let mut calls: BTreeMap<(u64, u64), (ananke_env::Instant, bool)> = BTreeMap::new();
     let mut answers: BTreeMap<(u64, u64), ananke_env::Instant> = BTreeMap::new();
     for record in &report.records {
@@ -7953,7 +7990,7 @@ fn seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal() {
         }
         match &record.event {
             TraceEvent::ClientInvoke { client, seq, op }
-                if (report.key_range)(op.key()) == RANGE =>
+                if (report.key_range)(op.key()) == range =>
             {
                 calls.insert((*client, *seq), (record.at, op.is_write()));
             }
@@ -7969,17 +8006,23 @@ fn seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal() {
         .collect();
     assert!(
         unanswered.is_empty(),
-        "range 4 answers all it is asked for: {unanswered:?}"
+        "seed {seed}: range {range} answers all it is asked for: {unanswered:?}"
     );
     let writes: Vec<_> = calls.iter().filter(|(_, (_, write))| *write).collect();
-    assert_eq!((writes.len(), calls.len()), (1, 16), "one write, 15 reads");
+    assert_eq!(
+        writes.len(),
+        1,
+        "seed {seed}: one write, of {} calls",
+        calls.len()
+    );
     let (operation, (call, _)) = writes[0];
     assert!(
         *call > report.last_heal + bound,
-        "the write is asked for {:?} after the heal, within {bound:?}",
+        "seed {seed}: the write is asked for {:?} after the heal, within {bound:?}",
         call.duration_since(report.last_heal)
     );
     assert!(answers[operation].duration_since(*call) < Duration::from_millis(50));
+    calls.len() - writes.len()
 }
 
 /// Seed 2809 of the correct node's sweep on fdc5fc0, which the exemption's range
@@ -11354,12 +11397,16 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     let judged = std::sync::Mutex::new(Judged::default());
     // D-237: how long the nodes hold a core for an install.
     let install_holds = std::sync::Mutex::new(Vec::new());
+    // D-247: and for a deletion.
+    let deletion_holds = std::sync::Mutex::new(Vec::new());
     let verdicts = sweep(seeds(), |seed| {
         let report = membership_node(seed, Variants::default());
         let had = invariants::judged(&report.records);
         *tally(&judged) += had;
         let of_the_run = raft::install_holds(&report.records);
         tally(&install_holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
+        let of_the_run = raft::deletion_holds(&report.records, &report.run);
+        tally(&deletion_holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
         let mut mine = NodeMembershipCoverage::default();
         mine.add(&report);
         // The timer check and the majority rule, which this scenario's report does not have.
@@ -11393,6 +11440,11 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     eprintln!(
         "{}",
         raft::holds_of_a_sweep("node membership", &install_holds)
+    );
+    let deletion_holds = deletion_holds.into_inner().unwrap();
+    eprintln!(
+        "{}",
+        raft::deletions_of_a_sweep("node membership", &deletion_holds)
     );
     if let Err(violation) = verdict(&verdicts) {
         panic!("{violation}");
@@ -11604,13 +11656,21 @@ fn caught_first(system: &str, run: &HeldMove, check: u8, caught: &str) -> Result
     }
 }
 
+/// What `fold` says of the run, where it names one.
+// D-251
+fn said_by(records: &[TraceRecord], fold: Fold) -> Option<String> {
+    invariants::folded_for_moves(records).verdict_of(fold).err()
+}
+
 /// The node that a move put X on restarts, and its start states X (`sim/move.rs`). The correct
 /// node passes every check. Under `RestartDropsRightHalves` the start leaves X out, and check
-/// 23's fourth clause says so on every seed. It is the only check that does: node 4 is a
-/// voter of no split's parent, so the right half's clause asks nothing of it, and what follows
-/// is a replica put there again. The range layer's folds are compared one by one too, on
+/// 23's fourth clause says so on every seed. The right half's clause asks nothing of node 4,
+/// which is a voter of no split's parent. What follows is a replica put there again. Before it comes
+/// a placeholder, which says what it has promised for X beside the replica that the node still
+/// holds, so check 20 names the node too. The range layer's folds are compared one by one, on
 /// [`range_folds_compared`]'s seeds.
 // D-216
+// D-251: check 20's fifth clause.
 #[test]
 fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
     let seeds = seeds();
@@ -11618,6 +11678,10 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
     let left_out = format!(
         "return after removal: node 4 had a replica of range {FIRST_RANGE} at generation 2, and \
          its start neither holds it nor says that the node left the range then or since"
+    );
+    let beside_it = format!(
+        " for range {FIRST_RANGE}, and it holds a replica of the range (SHARD.md §5, §8, check 20; \
+         Q22)"
     );
     // D-237: how long the nodes hold a core for an install.
     let holds = std::sync::Mutex::new(Vec::new());
@@ -11658,13 +11722,18 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
         let drops = RangeVariants::of(&[RangeVariant::RestartDropsRightHalves]);
         let run = r#move::restart_receiver(seed, drops);
         let system = "RestartDropsRightHalves";
-        folds(
-            &run,
-            system,
-            &[(Fold::ReturnAfterRemoval, left_out.as_str())],
-        )?;
+        let beside = match said_by(&run.records, Fold::PlaceholderGrants) {
+            Some(words) if words.ends_with(&beside_it) => words,
+            other => return Err(format!("seed {seed}: {system}: check 20 said {other:?}")),
+        };
+        let named = [
+            (Fold::PlaceholderGrants, beside.as_str()),
+            (Fold::ReturnAfterRemoval, left_out.as_str()),
+        ];
+        folds(&run, system, &named)?;
+        // A run's one verdict asks check 20 before check 23.
         let (stated, said) = (run.stated()?, run.check());
-        if !stated.is_empty() || said != Err(format!("seed {seed}: {left_out}")) {
+        if !stated.is_empty() || said != Err(format!("seed {seed}: {beside}")) {
             return Err(format!(
                 "seed {seed}: {system}: node 4's start stated {stated:?}, and the run's checks \
                  said {said:?}"
@@ -11686,7 +11755,7 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
     }
     println!(
         "move, the receiver's restart: {seeds} seeds, RestartDropsRightHalves caught by check \
-         23's fourth clause alone on every one; the correct node: {judged}"
+         23's fourth clause and by check 20's fifth on every one; the correct node: {judged}"
     );
     let holds = holds.into_inner().unwrap();
     println!(
@@ -12604,4 +12673,660 @@ fn a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8() {
         panic!("{violation}");
     }
     println!("move, the replayed split: {seeds} seeds, the variant caught by check 8 on every one");
+}
+
+// --- Trial only, never merged: the searches of the audit of the pins (group B).
+
+fn pins_number(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |n| n.parse().expect("a number"))
+}
+
+fn pins_cut(text: &str, most: usize) -> String {
+    text.chars()
+        .take(most)
+        .collect::<String>()
+        .replace('\n', " ")
+}
+
+/// Nothing where `what` runs to its end, and what it said where it panics.
+fn pins_fails(what: impl FnOnce()) -> Option<String> {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(what)).err()?;
+    let said = caught
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| caught.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    Some(pins_cut(&said, 260))
+}
+
+fn pins_search(what: &str, count: u64, run: impl Fn(u64) -> Vec<String> + Sync + Send) {
+    let from = pins_number("FROM", 0);
+    std::panic::set_hook(Box::new(|_| {}));
+    let found = sweep(count, |n| (from + n, run(from + n)));
+    for (seed, said) in &found {
+        for line in said {
+            println!("PIN|{what}|{seed}|{line}");
+        }
+    }
+    println!("PIN|{what}|runs {} from {from}", found.len());
+}
+
+/// The first record that differs, with the one before it.
+fn pins_first(what: &str, seed: u64, before: &[TraceRecord], now: &[TraceRecord]) {
+    let show = |r: Option<&TraceRecord>| {
+        r.map_or("the end".to_owned(), |r| {
+            format!(
+                "{:?} {:?} {}",
+                r.at,
+                r.node,
+                pins_cut(&format!("{:?}", r.event), 170)
+            )
+        })
+    };
+    match before.iter().zip(now).position(|(a, b)| a != b) {
+        None => println!(
+            "PIN|first|{what} {seed}|the same run, {} and {} records",
+            before.len(),
+            now.len()
+        ),
+        Some(at) => println!(
+            "PIN|first|{what} {seed}|record {at} of {} and {}; both had {}; BEFORE {}; NOW {}",
+            before.len(),
+            now.len(),
+            show(at.checked_sub(1).and_then(|at| before.get(at))),
+            show(before.get(at)),
+            show(now.get(at))
+        ),
+    }
+}
+
+fn pins_off() -> String {
+    std::env::var("OFF").unwrap_or_default()
+}
+
+fn pins_cores(cores: impl Into<Variants>, off: &str) -> Variants {
+    let set = cores.into();
+    if !off.contains("250") {
+        return set;
+    }
+    set.with(Variant::TakesWhileItStreams)
+        .with(Variant::WritesDuringAHandOver)
+}
+
+fn pins_ranges(mut set: RangeVariants, off: &str) -> RangeVariants {
+    if off.contains("249") {
+        set = set
+            .with(RangeVariant::ClientTakesAnyRefusal)
+            .with(RangeVariant::SpanBeforeRecord);
+    }
+    if off.contains("251") {
+        set = set.with(RangeVariant::PlaceholderNeverVotes);
+    }
+    set
+}
+
+fn pins_run(
+    seed: u64,
+    cores: impl Into<Variants>,
+    node: NodeVariants,
+    ranges: RangeVariants,
+    off: &str,
+) -> raft::Report {
+    raft::run_on_the_node(seed, pins_cores(cores, off), node, pins_ranges(ranges, off))
+}
+
+fn pins_right(seed: u64, off: &str) -> raft::Report {
+    pins_run(
+        seed,
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+        off,
+    )
+}
+
+fn pins_older(seed: u64, off: &str) -> raft::Report {
+    raft::run_on_engine(
+        |_| EngineVariant::OpenIgnoresEntry,
+        Cluster::Node,
+        seed,
+        raft::Schedule::draw_on_the_node(seed),
+        pins_cores(Variant::SharedSnapshotDir, off),
+        NodeVariants::of(&[NodeVariant::StreamOfNoTake]),
+        pins_ranges(RangeVariants::correct(), off),
+    )
+}
+
+fn pins_splits(records: &[TraceRecord]) -> BTreeSet<(u64, u64, u64)> {
+    records
+        .iter()
+        .filter_map(|r| match r.event {
+            TraceEvent::RangeSplit {
+                range,
+                right,
+                index,
+                ..
+            } => Some((range, right, index)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pins_said_of_a_correct(report: &raft::Report) -> Vec<String> {
+    let mut said = Vec::new();
+    let seed = report.seed;
+    if let Err(why) = checked(report) {
+        said.push(format!("FAILS {}", pins_cut(&why, 300)));
+    }
+    let checker = invariants::folded(&report.records);
+    for voter in checker.owners().installed_voters() {
+        let node = u32::try_from(voter.node).expect("small");
+        let pin: RightHalfPin = (seed, node, voter.parent, voter.index, voter.right);
+        match pins_fails(|| gets_its_right_half_through_its_placeholder(pin, report)) {
+            None => {
+                let planted =
+                    without_the_right_half(&report.records, node, voter.parent, voter.right);
+                let words = invariants::folded(&planted).verdict_of(Fold::RightHalf);
+                said.push(format!(
+                    "RIGHT {pin:?}, planted as pinned: {}",
+                    words == Err(right_half_pinned_words(pin))
+                ));
+            }
+            Some(why) => said.push(format!("RIGHT-NOT {pin:?} {why}")),
+        }
+    }
+    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
+    let cut: BTreeSet<u64> = pins_splits(&report.records)
+        .into_iter()
+        .flat_map(|(range, right, _)| [range, right])
+        .collect();
+    for range in cut {
+        let first = report
+            .history
+            .ops
+            .iter()
+            .filter(|op| {
+                op.op.is_write()
+                    && op.call >= report.last_heal
+                    && report.final_range_of(op.op.key()) == range
+            })
+            .filter_map(|op| op.ret)
+            .min();
+        let late = first.is_some_and(|first| first.duration_since(report.last_heal) > bound);
+        if !late || !report.uniform() {
+            continue;
+        }
+        let mut why = None;
+        for lost in 0..3 {
+            why = pins_fails(|| is_a_half_past_the_bound_of_the_heal(report, range, lost));
+            if why.is_none() {
+                said.push(format!("IDLE range {range} lost {lost}"));
+                break;
+            }
+        }
+        if let Some(why) = why {
+            said.push(format!("IDLE-NOT range {range} {why}"));
+        }
+    }
+    let held = report.timer_gaps_held_by_a_live_install();
+    if !held.is_empty() {
+        let why = pins_fails(|| is_a_live_installs_hold(report));
+        said.push(format!(
+            "{} {} held, server {} range {} since {:?} at {:?} {}",
+            if why.is_none() { "HOLD" } else { "HOLD-NOT" },
+            held.len(),
+            held[0].server,
+            held[0].range,
+            held[0].since,
+            held[0].at,
+            why.unwrap_or_default()
+        ));
+    }
+    for (range, took) in report.first_writes_asked_late() {
+        let mut reads = 0;
+        let why = pins_fails(|| reads = is_asked_for_its_first_write_past_the_bound(report, range));
+        said.push(format!(
+            "{} range {range} took {took:?} reads {reads} {}",
+            if why.is_none() { "LATE" } else { "LATE-NOT" },
+            why.unwrap_or_default()
+        ));
+    }
+    for (node, right) in refused_beside_a_split(report) {
+        for after in [false, true] {
+            let mut found = None;
+            let why =
+                pins_fails(|| found = Some(made_once_beside_a_refusal(report, node, right, after)));
+            if let (None, Some((at, index))) = (why, found) {
+                said.push(format!(
+                    "REFUSED node {node} range {right} {} its split at {index}, at {at:?}",
+                    if after { "after" } else { "before" }
+                ));
+            }
+        }
+    }
+    said
+}
+
+fn pins_said_of_a_shared(report: &raft::Report, all: bool) -> Vec<String> {
+    let mut said = Vec::new();
+    if let Err(why) = invariants::folded(&report.records).verdict_of(Fold::InstalledState) {
+        said.push(format!("CHECK24 {}", pins_cut(&why, 300)));
+    }
+    let tails = keys_with_only_a_tail(report);
+    let mut by_range: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+    for key in &tails {
+        let range = report.final_range_of(&bytes::Bytes::from(key.clone().into_bytes()));
+        by_range.entry(range).or_default().push(key);
+    }
+    if all {
+        said.push(format!(
+            "TAILS {by_range:?} uniform {} wedged {} splits {:?} verdict {}",
+            report.uniform(),
+            wedged(report),
+            pins_splits(&report.records),
+            pins_cut(&format!("{:?}", report.check()), 200)
+        ));
+    }
+    if !report.uniform() || tails.is_empty() || !wedged(report) {
+        return said;
+    }
+    for (range, keys) in &by_range {
+        if pins_fails(|| is_a_wedge_the_true_end_alone_would_excuse(report, keys, *range)).is_some()
+        {
+            continue;
+        }
+        if pins_fails(|| the_read_bound_reports_the_wedge_of_a_whole_range(report, *range))
+            .is_none()
+        {
+            said.push(format!("WHOLE range {range} keys {keys:?}"));
+        }
+        for at in splits_of(report, *range) {
+            if pins_fails(|| a_live_sibling_would_have_excused_the_wedge(report, *range, &at))
+                .is_none()
+            {
+                said.push(format!("HALF range {range} at {at} keys {keys:?}"));
+            }
+        }
+    }
+    said
+}
+
+fn pins_number_after(words: &str, after: &str) -> Option<u64> {
+    let (_, rest) = words.split_once(after)?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+const LOADED: [u64; 1] = [1684];
+
+fn pins_said_of_an_older(mut report: raft::Report) -> Vec<String> {
+    let Some(shape) = older_table(&report) else {
+        return Vec::new();
+    };
+    let words = invariants::folded(&report.records)
+        .verdict_of(Fold::InstalledState)
+        .expect_err("the shape has a verdict");
+    let (term, keys) = (
+        pins_number_after(&words, " of term ").unwrap_or(0),
+        pins_number_after(&words, " and holds ").unwrap_or(0),
+    );
+    let seed = report.seed;
+    let why = pins_fails(|| {
+        let pin = (shape.older, shape.takes.len());
+        let load = report.check().is_err() && LOADED.contains(&seed);
+        check_24_names_an_older_table(&mut report, shape.install, pin, (term, keys), load);
+    });
+    let stands = correct(seed);
+    vec![format!(
+        "OLDER {:?} older {} takes {:?} term {term} keys {keys} holds {why:?}, the correct node {:?} with {} installs compared; {}",
+        shape.install,
+        shape.older,
+        shape.takes.len(),
+        stands.check().err().map(|why| pins_cut(&why, 100)),
+        invariants::installs_compared(&stands.records).len(),
+        pins_cut(&words, 200)
+    )]
+}
+
+fn pins_said_of_the_last(report: &raft::Report) -> Vec<String> {
+    let Err(words) = checked(report) else {
+        return Vec::new();
+    };
+    if mechanism(&words) != "state machine safety"
+        || !words.contains("recovered an applied index")
+        || !words.contains("its log does not hold")
+    {
+        return vec![format!("OTHER {}", pins_cut(&words, 200))];
+    }
+    let number = |after: &str| pins_number_after(&words, after).unwrap_or(0);
+    let (server, applied) = (number("server "), number("applied index of "));
+    let (range, unheld) = (number("in group "), number("does not hold index "));
+    let recovered = |records: &[TraceRecord]| {
+        records.iter().rev().find_map(|record| match record.event {
+            TraceEvent::RaftRecovered {
+                server: s,
+                range: g,
+                applied,
+                last_index,
+                ..
+            } if (s, g) == (server, range) => Some((applied, last_index)),
+            _ => None,
+        })
+    };
+    let Some(crash) = report.records.iter().rposition(|record| {
+        matches!(record.event, TraceEvent::NodeCrashed { node } if u64::from(node.get()) == server)
+    }) else {
+        return vec![format!("LAST-NOT no crash {}", pins_cut(&words, 200))];
+    };
+    let (before, after) = (
+        recovered(&report.records[..crash]).unwrap_or((0, 0)),
+        recovered(&report.records[crash..]).unwrap_or((0, 0)),
+    );
+    let mut others: BTreeMap<u64, (u64, bool)> = BTreeMap::new();
+    for record in &report.records[crash..] {
+        if let TraceEvent::RaftSnapshot {
+            server: s,
+            range: g,
+            last_index,
+            taken,
+            ..
+        } = record.event
+            && s == server
+            && g != range
+        {
+            others.entry(g).or_insert((last_index, taken));
+        }
+    }
+    let crashed = report.records[crash].at.as_nanos();
+    let crashed = u64::try_from(crashed).expect("a run is short");
+    let pin = SwitchWithoutRepair {
+        server,
+        range,
+        crashed,
+        before,
+        after,
+        unheld,
+        others: &[],
+    };
+    let why = pins_fails(|| restarts_onto_a_switch_without_its_repair(report, pin));
+    vec![format!(
+        "LAST {pin:?} others {others:?} applied {applied} aimed {} holds {why:?}",
+        report.aimed_installs
+    )]
+}
+
+#[test]
+fn pins_correct_search() {
+    pins_search("correct", pins_number("COUNT", 1000), |seed| {
+        pins_said_of_a_correct(&pins_right(seed, &pins_off()))
+    });
+}
+
+#[test]
+fn pins_shared_search() {
+    pins_search("shared", pins_number("COUNT", 1000), |seed| {
+        pins_said_of_a_shared(
+            &pins_run(
+                seed,
+                Variant::SharedSnapshotDir,
+                NodeVariants::correct(),
+                RangeVariants::correct(),
+                &pins_off(),
+            ),
+            false,
+        )
+    });
+}
+
+#[test]
+fn pins_older_search() {
+    pins_search("older", pins_number("COUNT", 1000), |seed| {
+        pins_said_of_an_older(pins_older(seed, &pins_off()))
+    });
+}
+
+#[test]
+fn pins_meta_search() {
+    pins_search("meta", pins_number("COUNT", 1000), |seed| {
+        let taken = RangeVariants::of(&[RangeVariant::MetaOverwritesByArrival]);
+        let records = pins_run(
+            seed,
+            Variants::default(),
+            NodeVariants::correct(),
+            taken,
+            &pins_off(),
+        )
+        .records;
+        let words = invariants::folded(&records).verdict_of(Fold::MetaNeverGoesBack);
+        words
+            .err()
+            .map(|why| format!("CHECK16 {}", pins_cut(&why, 260)))
+            .into_iter()
+            .collect()
+    });
+}
+
+#[test]
+fn pins_last_search() {
+    pins_search("last", pins_number("COUNT", 1000), |seed| {
+        pins_said_of_the_last(&pins_run(
+            seed,
+            Variant::SnapshotWithoutCurrentLast,
+            NodeVariants::correct(),
+            RangeVariants::correct(),
+            &pins_off(),
+        ))
+    });
+}
+
+/// Seed 145's stall, by the test's own function.
+fn pins_said_of_a_stall(seed: u64, off: &str) -> Vec<String> {
+    let variant = NodeVariants::correct().with(NodeVariant::ApplyWaitsForEveryRange);
+    let (cores, ranges) = (
+        pins_cores(Variants::default(), off),
+        pins_ranges(RangeVariants::correct(), off),
+    );
+    let report = raft::run_on_the_node(seed, cores, variant, ranges);
+    let keys = excused_by_older_evidence(&report);
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let why = pins_fails(|| {
+        is_a_stall_of_k1_that_older_evidence_would_excuse(seed, cores, variant, ranges)
+    });
+    vec![format!("STALL keys {keys:?} holds {why:?}")]
+}
+
+#[test]
+fn pins_stall_search() {
+    pins_search("stall", pins_number("COUNT", 1000), |seed| {
+        pins_said_of_a_stall(seed, &pins_off())
+    });
+}
+
+/// Every vote of seed 2994's kind in its run, with the largest index that the test's function takes.
+fn pins_said_of_a_quorum(seed: u64) -> Vec<String> {
+    let report = quorum::node_run(
+        seed,
+        Variants::default(),
+        NodeVariants::of(&[NodeVariant::RefuseOneRangeOnly]),
+    );
+    let mut said = vec![format!(
+        "VERDICT {:?}",
+        report.check().err().map(|why| pins_cut(&why, 200))
+    )];
+    let Some(cast) = report.cast.as_ref() else {
+        return said;
+    };
+    let victim = cast.victim;
+    let Some(refusal) = report.records.iter().position(
+        |r| matches!(r.event, TraceEvent::RaftRefused { server, .. } if server == victim),
+    ) else {
+        return said;
+    };
+    let mut held: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for r in &report.records[..refusal] {
+        if let TraceEvent::RaftAppend {
+            server,
+            range,
+            index,
+            entry_term: 1,
+            ..
+        } = r.event
+            && server == victim
+        {
+            held.entry(range).or_default().insert(index);
+        }
+    }
+    for r in &report.records[refusal..] {
+        let TraceEvent::RaftLeader {
+            server,
+            range,
+            term,
+            last_index,
+            ..
+        } = r.event
+        else {
+            continue;
+        };
+        let Some(indexes) = held.get(&range) else {
+            continue;
+        };
+        for index in indexes.iter().rev() {
+            let why = pins_fails(|| {
+                an_empty_replicas_vote_elects_a_leader_that_holds_the_entry(
+                    seed,
+                    &report,
+                    (range, *index, server, term),
+                )
+            });
+            let harm = why
+                .as_ref()
+                .is_some_and(|why| why.contains("amnesiac vote's harm is back"));
+            if why.is_none() || harm {
+                said.push(format!("VOTE{} group {range} index {index} candidate {server} term {term} last {last_index} victim {victim}", if harm { "-HARM" } else { "" }));
+                break;
+            }
+        }
+    }
+    said
+}
+
+#[test]
+fn pins_quorum_search() {
+    pins_search("quorum", pins_number("COUNT", 1000), |seed| {
+        let said = pins_said_of_a_quorum(seed);
+        let has = |word: &str| said.iter().any(|line| line.starts_with(word));
+        let kind = if has("VOTE-HARM") {
+            "HARM"
+        } else if has("VOTE ") {
+            "VOTES"
+        } else {
+            "NONE"
+        };
+        vec![format!(
+            "{kind} {}",
+            if kind == "HARM" || kind == "NONE" {
+                format!("{said:?}")
+            } else {
+                String::new()
+            }
+        )]
+    });
+}
+
+/// What the pins' seeds do now, with each of the three rules off alone, and with all three off.
+#[test]
+fn pins_old_node10() {
+    std::panic::set_hook(Box::new(|_| {}));
+    const OFFS: [&str; 5] = ["", "249", "250", "251", "249 250 251"];
+    let shared = Variant::SharedSnapshotDir;
+    let (node, ranges) = (NodeVariants::correct(), RangeVariants::correct());
+    let cut = |said: Vec<String>| {
+        said.iter()
+            .map(|line| pins_cut(line, 420))
+            .collect::<Vec<_>>()
+    };
+    for seed in [
+        2388, 538, 263, 799, 32, 300, 468, 612, 44, 8, 47, 568, 1889, 3, 89, 394, 604, 1320, 4377,
+    ] {
+        for off in OFFS {
+            println!(
+                "PIN|old correct|{seed}|off [{off}] {:?}",
+                cut(pins_said_of_a_correct(&pins_right(seed, off)))
+            );
+        }
+        pins_first(
+            "correct",
+            seed,
+            &pins_right(seed, OFFS[4]).records,
+            &pins_right(seed, "").records,
+        );
+    }
+    for seed in [32, 4, 76, 12, 8, 204, 20, 52] {
+        for off in OFFS {
+            println!(
+                "PIN|old shared|{seed}|off [{off}] {:?}",
+                cut(pins_said_of_a_shared(
+                    &pins_run(seed, shared, node, ranges, off),
+                    true
+                ))
+            );
+        }
+    }
+    for seed in [1684, 1314, 3478] {
+        for off in OFFS {
+            println!(
+                "PIN|old older|{seed}|off [{off}] {:?}",
+                cut(pins_said_of_an_older(pins_older(seed, off)))
+            );
+        }
+    }
+    for seed in [53, 238, 12, 30, 20, 15, 327] {
+        for off in OFFS {
+            let report = pins_run(
+                seed,
+                Variants::default(),
+                node,
+                RangeVariants::of(&[RangeVariant::MetaOverwritesByArrival]),
+                off,
+            );
+            println!(
+                "PIN|old meta|{seed}|off [{off}] splits {:?} {}",
+                pins_splits(&report.records),
+                pins_cut(
+                    &format!(
+                        "{:?}",
+                        invariants::folded(&report.records).verdict_of(Fold::MetaNeverGoesBack)
+                    ),
+                    260
+                )
+            );
+        }
+    }
+    for seed in [12] {
+        for off in OFFS {
+            println!(
+                "PIN|old last|{seed}|off [{off}] {:?}",
+                pins_said_of_the_last(&pins_run(
+                    seed,
+                    Variant::SnapshotWithoutCurrentLast,
+                    node,
+                    ranges,
+                    off
+                ))
+            );
+        }
+    }
+    for seed in [145, 9] {
+        for off in OFFS {
+            println!(
+                "PIN|old stall|{seed}|off [{off}] {:?}",
+                pins_said_of_a_stall(seed, off)
+            );
+        }
+    }
+    println!("PIN|old quorum|2994|{:?}", pins_said_of_a_quorum(2994));
 }
