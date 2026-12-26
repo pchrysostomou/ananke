@@ -554,6 +554,9 @@ impl<E: Environment> Rebalancer<E> {
             let Some(record) = nodes.get(&leader) else {
                 continue;
             };
+            if self.in_office() != Some(term) {
+                return Some(None);
+            }
             let command = Command::DescribeRange;
             let number = self
                 .send(record.address, range, generation, command)
