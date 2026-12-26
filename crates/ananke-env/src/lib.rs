@@ -51,6 +51,6 @@ pub use task::{TaskHandle, TaskId};
 pub use time::{Instant, WallTime, WallTimeOutOfRange};
 pub use trace::{
     ApplyEffect, ClientOp, ClientResult, CollectionRefusal, Decision, DirEntryOp, DropReason,
-    MessageId, MetaDescriptor, MismatchAt, RangeCause, RangeRemovedCause, RangeState,
+    MergeEnd, MessageId, MetaDescriptor, MismatchAt, RangeCause, RangeRemovedCause, RangeState,
     RebalancePhase, RecoveredAs, RemovalKept, StartOver, TraceEvent, WalStop, WalStopReason,
 };
