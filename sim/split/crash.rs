@@ -1,9 +1,15 @@
 //! **Shape (iii) of the directed splits** (SHARD.md §10), a crash at a split's apply. P moves from
 //! node 1 to node 4 first, so node 4 holds a replica of P and of no other range, and its log is
 //! written for P alone. The writes to P stop, and P splits. [`Fault::CrashSplitting`] crashes
-//! node 4 at the first sync of its log after its commit of the split, and node 4 starts again on
-//! the disk that is left. That sync is the split's apply: one batch with P's applied index, both
-//! halves' descriptors and R's Raft state (SHARD.md §5).
+//! node 4 at the first sync of its log after its commit of the split that is no vote's, and node 4
+//! starts again on the disk that is left. That sync is the split's apply: one batch with P's
+//! applied index, both halves' descriptors and R's Raft state (SHARD.md §5).
+//!
+//! **A vote is a sync of that log too.** The other two replicas of P apply the split first, and one
+//! of them may ask node 4 for its vote in R before node 4 has R. Node 4 holds a placeholder of R
+//! then, which writes its vote before it answers (D-NNN). It says so in `RangePromised` at the
+//! instant of that sync, and `of_the_apply` tells the two apart by it. Without that the crash
+//! came before the apply on 32 of seeds 0 to 199, and node 4 came back with P unsplit.
 //!
 //! **Three clients.** The first writes a key of each half before the split. Once node 4 is back it
 //! is given P's lead. The second client still has the route from before the split, P at node 4,
@@ -16,12 +22,14 @@
 //! **What is asserted per seed** ([`SplitCrash::window`]): node 4 held P with voters 2 to 4 and
 //! nothing else, and had applied every entry before the split a heartbeat before it was asked for;
 //! its log had the split's entry before it committed it; the crash came within [`LOOK`] of the
-//! first sync after that commit; and the sync covered one record, the one after its last. That
+//! first sync after that commit that is no vote's; and the sync covered one record, the one after
+//! its last. That
 //! this record was the split's apply shows at the restart: P is stated with the split applied
 //! ([`SplitCrash::recovered`]). [`SplitCrash::check`] is the verdict, every check of the whole
 //! run, and [`SplitCrash::lost`] says whether the third client missed the second one's write.
 // D-179
 // D-181: the clients, and the state that `SplitNotAtomicWithDescriptor` leaves.
+// D-NNN: a placeholder's vote is a sync too, and not the one that the crash falls at.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -144,6 +152,30 @@ fn on_victim(record: &TraceRecord) -> bool {
     record.node.map(|node| u64::from(node.get())) == Some(VICTIM)
 }
 
+/// The place in `records` of node 4's first sync of its log that is no vote's. `records` begin
+/// after its commit of the split, and nothing else of node 4 writes then, so the sync is its
+/// apply's. A vote's is the one at whose instant node 4 says in `RangePromised` whom its
+/// placeholder has voted for: it says that once the vote is on its disk, and before it does
+/// anything else.
+// D-NNN
+fn of_the_apply(records: &[TraceRecord]) -> Option<usize> {
+    let mut syncs = records.iter().enumerate().filter(|(_, record)| {
+        on_victim(record) && matches!(record.event, TraceEvent::WalSynced { .. })
+    });
+    let of_a_vote = |at: usize| {
+        let with_it = records[at..].iter();
+        let mut with_it = with_it.take_while(|record| record.at == records[at].at);
+        with_it.any(|record| {
+            on_victim(record)
+                && matches!(
+                    record.event,
+                    TraceEvent::RangePromised { vote: Some(_), .. }
+                )
+        })
+    };
+    syncs.find(|(at, _)| !of_a_vote(*at)).map(|(at, _)| at)
+}
+
 impl SplitCrash {
     /// Every check of the run: those of a run that moves a replica, to its end (`checked` of
     /// `sim/move.rs`), and that the clients' history has an order.
@@ -222,16 +254,15 @@ impl SplitCrash {
         if !appended {
             return Err(self.lost_its_shape("node 4 committed the split before it appended it"));
         }
-        // The first sync after the commit, of the one record after the last, and the crash.
+        // The first sync after the commit that is no vote's, of the one record after the last, and
+        // the crash.
         let synced = |record: &TraceRecord| match record.event {
             TraceEvent::WalSynced { up_to, .. } if on_victim(record) => Some(up_to),
             _ => None,
         };
-        let sync = self.first(
-            committed,
-            "node 4 synced nothing after its commit",
-            |record| synced(record).is_some(),
-        )?;
+        let sync = of_the_apply(&self.records[committed..])
+            .map(|at| committed + at)
+            .ok_or_else(|| self.lost_its_shape("node 4 synced nothing after its commit"))?;
         let crash = self.first(committed, "node 4 did not crash", |record| {
             matches!(record.event, TraceEvent::NodeCrashed { node } if u64::from(node.get()) == VICTIM)
         })?;
@@ -241,12 +272,12 @@ impl SplitCrash {
                 "node 4 crashed at {crashed:?}, and its first sync after the commit was at {at:?}"
             )));
         }
-        let last = self.records[..committed].iter().rev().find_map(synced);
+        let last = self.records[..sync].iter().rev().find_map(synced);
         let first = synced(&self.records[sync]);
         if first != last.map(|up_to| up_to + 1) {
             return Err(self.lost_its_shape(&format!(
-                "node 4's log was synced up to {last:?} before the commit and to {first:?} by the \
-                 first sync after it"
+                "node 4's log was synced up to {last:?} before its apply of the split and to \
+                 {first:?} by it"
             )));
         }
         let right = split_of(&self.records).filter(|(index, _)| *index == split);
@@ -586,7 +617,8 @@ fn run_client(
 }
 
 /// Crashes node 4 at the first sync of its log after its commit of the split that the operator
-/// asks P's leader for, and starts it again. The number of the operator's request.
+/// asks P's leader for, a vote's sync apart (`of_the_apply`), and starts it again. The number of
+/// the operator's request.
 fn crash_at_the_sync(cluster: &mut Cluster, seed: u64) -> u64 {
     let Fault::CrashSplitting { first, down } = Fault::drawn(seed);
     let (victim, config) = cluster.node(VICTIM);
@@ -614,11 +646,14 @@ fn crash_at_the_sync(cluster: &mut Cluster, seed: u64) -> u64 {
             server: VICTIM, range: PARENT, index, ..
         } if index >= at)
     });
-    seen = committed + 1;
-    let what = "node 4 synced nothing after its commit of the split";
-    run_until(cluster, pace, &mut seen, what, |record| {
-        on_victim(record) && matches!(record.event, TraceEvent::WalSynced { .. })
-    });
+    let give_up = cluster.sim.now() + STEP;
+    while of_the_apply(&cluster.sim.trace_from(committed + 1)).is_none() {
+        assert!(
+            cluster.sim.now() < give_up,
+            "seed {seed}: node 4 synced nothing after its commit of the split"
+        );
+        cluster.sim.run_for(LOOK);
+    }
     cluster.sim.crash(victim);
     cluster.sim.run_for(down);
     cluster.sim.restart(victim);
@@ -953,6 +988,51 @@ mod tests {
             *up_to += 1;
         }
         assert!(run.window().is_ok_and(|window| window.again));
+    }
+
+    /// On seed 0 node 4's placeholder of the right half votes between node 4's commit of the split
+    /// and its apply. That sync is passed over for the promise that node 4 says at its instant:
+    /// one of another node, or at another instant, tells nothing.
+    // D-NNN
+    #[test]
+    fn a_votes_sync_before_the_apply_is_not_the_one_that_node_4_crashes_at() {
+        let run = correct();
+        let crash = places(&run).end;
+        let split = run.window().expect("the run is of its shape").split;
+        let committed = run.records.iter().position(|record| {
+            matches!(record.event, TraceEvent::RaftCommit { server: VICTIM, range: PARENT, index, .. }
+                if index >= split)
+        });
+        let after = committed.expect("node 4 committed the split") + 1;
+        let window = &run.records[after..crash];
+        let syncs =
+            (0..window.len()).filter(|at| on_victim(&window[*at]) && is_sync(&window[*at].event));
+        let syncs: Vec<_> = syncs.collect();
+        assert_eq!(syncs.len(), 2, "a vote's sync and the apply's");
+        assert_eq!(of_the_apply(window), Some(syncs[1]));
+        let of_a_vote = |record: &TraceRecord| {
+            on_victim(record)
+                && matches!(
+                    record.event,
+                    TraceEvent::RangePromised { vote: Some(_), .. }
+                )
+        };
+        let changes: [fn(&mut TraceRecord); 3] = [
+            |record| record.at += Duration::from_nanos(1),
+            |record| record.node = None,
+            |record| {
+                if let TraceEvent::RangePromised { vote, .. } = &mut record.event {
+                    *vote = None;
+                }
+            },
+        ];
+        for change in changes {
+            let mut told = window.to_vec();
+            told.iter_mut()
+                .filter(|record| of_a_vote(record))
+                .for_each(change);
+            assert_eq!(of_the_apply(&told), Some(syncs[0]));
+        }
     }
 
     /// Node 4 came back with both halves, or with P as it was before the split. With one part of
