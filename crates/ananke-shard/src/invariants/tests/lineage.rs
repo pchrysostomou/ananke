@@ -17,6 +17,7 @@ type Shape = (&'static [u8], &'static [u8], u64);
 const WHOLE: Shape = (b"a", b"z", 1);
 
 const SPLIT: &str = "descriptor lineage: range 2's value at its split's index 8";
+const NOT_LIVE: &str = "descriptor lineage: range 2 split at index 8 while it was ";
 const VOTERS: &str = "descriptor lineage: range 2's final configuration at index 8";
 const MERGE: &str = "descriptor lineage: range 2's value at its merge's index 6";
 const ATTEMPT: &str = "descriptor lineage: range 2 took range 3 in at index 6";
@@ -189,7 +190,7 @@ fn a_split_or_new_voters_above_a_cut_abort_or_unfreeze_wait_for_it() {
 }
 
 #[test]
-fn an_installed_replica_waits_only_above_a_value_that_is_not_live() {
+fn a_split_by_an_installed_replica_is_judged_at_once_above_a_live_value_alone() {
     let split = |generation| split_records(3, 2, 8, 3, b"m", b"a", b"z", generation, 20);
     // The replica was made at 7, so the change that it did not name can lie there too.
     let rest = [traced(&LIVE), vec![nothing(2, 2, 7)]].concat();
@@ -203,6 +204,68 @@ fn an_installed_replica_waits_only_above_a_value_that_is_not_live() {
     }
     lineage(&[installed(&LIVE), split(1)].concat(), None);
     lineage(&[installed(&LIVE), split(2)].concat(), Some(SPLIT));
+}
+
+#[test]
+fn a_split_takes_a_live_range_alone() {
+    let split = |node, right, left: &RangeState| {
+        let mut records = split_records(node, 2, 8, 3, b"m", b"a", b"z", 1, right);
+        if let TraceEvent::RangeDescriptor { state, .. } = &mut records[1].event {
+            *state = left.clone();
+        }
+        records
+    };
+    let unchanged: Vec<_> = (5..=7).map(|index| nothing(2, 2, index)).collect();
+    for state in [merging(4), frozen(4)] {
+        // The trace has the state, whatever the split leaves.
+        for left in [&state, &LIVE] {
+            let records = [from_4(&state), split(2, 6, left)].concat();
+            lineage(&records, Some(NOT_LIVE));
+        }
+        // Behind an install it could have ended, and it did not.
+        let records = [installed(&state), split(3, 20, &state), unchanged.clone()];
+        lineage(&records.concat(), Some(NOT_LIVE));
+    }
+    for state in [merging(6), frozen(6)] {
+        // The replica of the split had stated the state, and a crash had cut the entry.
+        let mut records = [cut(&LIVE, &state), split(1, 6, &state)].concat();
+        lineage(&records, None);
+        ends(&records, Err(NOT_LIVE));
+        records.extend(traced(&state));
+        lineage(&records, Some(NOT_LIVE));
+        // An install said no state, and the entries below it are traced after the split.
+        let mut records = [installed(&LIVE), split(3, 20, &LIVE)].concat();
+        waits(records.clone(), Ok(1), unchanged.clone());
+        records.extend(traced(&state));
+        waits(records.clone(), Ok(1), changes(2, 2, 7, WHOLE, &LIVE));
+        records.push(nothing(2, 2, 7));
+        lineage(&records, Some(NOT_LIVE));
+    }
+}
+
+#[test]
+fn a_split_above_a_cut_split_waits_for_it_and_then_for_the_state() {
+    let mut leads_again = leads(3, 7);
+    if let TraceEvent::RaftLeader { term, .. } = &mut leads_again.event {
+        *term = 4;
+    }
+    let mut records = from_4(&LIVE);
+    records.extend([
+        leads(1, 4),
+        leased(1, 3, run_of(3), 20, 29, 2),
+        installed_as_created(3, 2, 7, b"a", b"m", 2),
+        restated(3, &[2]),
+        leads_again,
+    ]);
+    records.extend(split_records(3, 2, 8, 4, b"g", b"a", b"m", 2, 20));
+    lineage(&records, None);
+    ends(&records, Err("descriptor lineage: "));
+    records.extend(split_records(2, 2, 5, 3, b"m", b"a", b"z", 1, 6));
+    let unchanged = vec![nothing(2, 2, 6), nothing(2, 2, 7)];
+    waits(records.clone(), Ok(1), unchanged);
+    records.extend(changes(2, 2, 6, (b"a", b"m", 2), &merging(6)));
+    records.push(nothing(2, 2, 7));
+    lineage(&records, Some(NOT_LIVE));
 }
 
 #[test]

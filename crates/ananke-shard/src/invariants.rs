@@ -2896,13 +2896,15 @@ impl IdsUnique {
 /// **A merge** of R into L (§6), at its first apply, leaves L live from its own start to R's end
 /// at the freeze, with L's voters, one generation above the higher of the two. L was in the attempt
 /// that the merge names. **Any other entry** that leaves its range a new value moves the state
-/// alone: from live to merging or frozen by that entry, or back to live.
+/// alone: from live to merging or frozen by that entry, or back to live. **A split** takes a live
+/// range alone: only the merge's own entries take effect in the other two states.
 ///
 /// These wait as well, and all of them wait for a change of the state too, which keeps the
 /// generation. An installed replica has stated no state, so it can lack one that nobody has
 /// traced. A split or new voters wait for that only where the map's value is not live, for only a
-/// live range takes them (`Change::of`). A merge waits until the map has R at the generation that
-/// its record names.
+/// live range takes them (`Change::of`). Above a live value a split is judged at once and its state
+/// is asked again, once every entry that the installed replica had not told of has been traced. A
+/// merge waits until the map has R at the generation that its record names.
 // D-100
 // D-106: check 18's configuration history keyed on the configuration in force.
 // D-224: a change that waits for the one before it.
@@ -2961,6 +2963,9 @@ struct Change {
     /// What the replica had stated of itself below `index`, where the map had not come to it.
     // D-224, D-NNN
     stated: Option<Ahead>,
+    /// The same of a split whose replica an install made: it had not said the state.
+    // D-NNN
+    installed: Option<Own>,
     what: ChangeOf,
     /// The violation that it was by the trace when it began to wait.
     at_once: Option<String>,
@@ -2971,7 +2976,9 @@ impl Change {
     ///
     /// The record of a creation by an install does not say the range's state. Only a live range
     /// takes a split or a change of voters, and neither moves the state. So above a live value
-    /// such a replica can have missed no change of the state that these two start from.
+    /// such a replica can have missed no change of the state that these two start from, and they
+    /// are judged at once. Whether the split was right to take the range is asked again
+    /// ([`SplitLineage::judge_known`]).
     // D-NNN
     fn of(
         node: Option<u64>,
@@ -2983,13 +2990,17 @@ impl Change {
         let below = index.saturating_sub(1);
         let of_a_live_range = matches!(what, ChangeOf::Split { .. } | ChangeOf::Configuration(_))
             && (descriptors.at(range, below)).is_some_and(|value| value.state == RangeState::Live);
-        let stated = descriptors
-            .ahead_of_the_map(node, range, below)
-            .filter(|ahead| ahead.later || ahead.own.names_state || !of_a_live_range);
+        let ahead = descriptors.ahead_of_the_map(node, range, below);
+        let is_split = matches!(what, ChangeOf::Split { .. });
+        let installed = (ahead.as_ref())
+            .filter(|ahead| is_split && !ahead.own.names_state)
+            .map(|ahead| ahead.own.clone());
+        let stated = ahead.filter(|ahead| ahead.later || ahead.own.names_state || !of_a_live_range);
         Self {
             range,
             index,
             stated,
+            installed,
             what,
             at_once: None,
         }
@@ -3040,6 +3051,10 @@ enum ChangeOf {
         key: Bytes,
     },
     Configuration(Candidate),
+    /// The state that a split found its range in, where nobody had told of it when the rest of the
+    /// split was judged.
+    // D-NNN
+    SplitFrom,
     // D-NNN
     Merge(Merged),
     /// Any other entry that leaves the range a new value: a begin, a freeze, an abort or an
@@ -3109,7 +3124,7 @@ impl SplitLineage {
     // D-224
     fn judge_or_wait(&mut self, mut change: Change, descriptors: &Descriptors) {
         if self.known_below(&change, descriptors) {
-            self.judge(&change, descriptors);
+            self.judge_known(change, descriptors);
         } else {
             let mut now = self.clone();
             now.judge(&change, descriptors);
@@ -3119,9 +3134,29 @@ impl SplitLineage {
         }
     }
 
+    /// Judges a change whose start the trace says. The one thing that can still be unknown is the
+    /// state that a split found, where an install made its replica: a begin or a freeze that no
+    /// replica has traced can lie between the map's value and the install. So a split that passes
+    /// waits for these entries, and its state is asked again.
+    // D-NNN
+    fn judge_known(&mut self, mut change: Change, descriptors: &Descriptors) {
+        self.judge(&change, descriptors);
+        let range = change.range;
+        let is_unknown = |own: &Own| !descriptors.has_come_to(range, own.index, own);
+        if let Some(own) = change.installed.take().filter(is_unknown) {
+            change.stated = Some(Ahead { own, later: false });
+            change.what = ChangeOf::SplitFrom;
+            self.waiting.push(change);
+            self.waited += 1;
+        }
+    }
+
     fn judge(&mut self, change: &Change, descriptors: &Descriptors) {
         let (range, index) = (change.range, change.index);
         match &change.what {
+            ChangeOf::SplitFrom => {
+                self.split_a_live_range(range, index, descriptors);
+            }
             ChangeOf::Split { right, key } => {
                 self.check_values(range, index, *right, key, descriptors);
             }
@@ -3142,7 +3177,8 @@ impl SplitLineage {
     }
 
     /// Whether the latest configuration below `change` has been applied somewhere. For a merge the
-    /// map also has the right range at the generation that the merge found it at.
+    /// map also has the right range at the generation that the merge found it at. The state that a
+    /// split found has nothing to do with either.
     // D-224, D-NNN
     fn rest_is_known(&self, change: &Change, descriptors: &Descriptors) -> bool {
         if let ChangeOf::Merge(of) = &change.what
@@ -3150,7 +3186,8 @@ impl SplitLineage {
         {
             return false;
         }
-        (self.history).applied_to(change.range, change.index.saturating_sub(1))
+        matches!(change.what, ChangeOf::SplitFrom)
+            || (self.history).applied_to(change.range, change.index.saturating_sub(1))
     }
 
     /// What the replica of a waiting `change` had stated, where the change waits for that alone and
@@ -3179,8 +3216,8 @@ impl SplitLineage {
             .into_iter()
             .partition(|change| change.reads(range) && self.known_below(change, descriptors));
         self.waiting = waiting;
-        for change in &landed {
-            self.judge(change, descriptors);
+        for change in landed {
+            self.judge_known(change, descriptors);
         }
     }
 
@@ -3408,6 +3445,20 @@ impl SplitLineage {
         }
     }
 
+    /// Whether the split of `range` at `index` found it live. The descriptor before it says so.
+    // D-NNN
+    fn split_a_live_range(&mut self, range: u64, index: u64, descriptors: &Descriptors) -> bool {
+        let found = descriptors.before(range, index).map(|before| &before.state);
+        let Some(state) = found.filter(|state| **state != RangeState::Live) else {
+            return true;
+        };
+        self.fail(format!(
+            "range {range} split at index {index} while it was {state:?}: only the merge's own \
+             entries take effect in a merging or frozen range (SHARD.md §6)"
+        ));
+        false
+    }
+
     /// The values a split leaves, checked at its first apply (SHARD.md §8, check 18), or
     /// once the change below it is traced (D-224).
     fn check_values(
@@ -3424,6 +3475,9 @@ impl SplitLineage {
             ));
             return;
         };
+        if !self.split_a_live_range(parent, index, descriptors) {
+            return;
+        }
         let Some(left) = descriptors.at(parent, index).cloned() else {
             self.fail(format!(
                 "range {parent} split at index {index} and traced no descriptor of its own \
@@ -5193,9 +5247,9 @@ impl Checker {
     }
 
     /// How many statements of a replica (check 7) and changes of a range (check 18) wait for a
-    /// change of the range's state that no replica has traced. A run may end with some, for a crash
-    /// can have cut the trace of every replica that applied the change. So a run that is to
-    /// end quietly asks that there are none.
+    /// change of the range's state that no replica has traced, or for the entries in which one can
+    /// lie. A run may end with some, for a crash can have cut the trace of every replica that
+    /// applied the change. So a run that is to end quietly asks that there are none.
     // D-NNN
     #[must_use]
     pub fn cut_states(&self) -> usize {
