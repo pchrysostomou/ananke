@@ -1436,15 +1436,31 @@ fn streams_without_a_route_are_answered_and_leave_their_receive_slots() {
     slots("the correct node", &held);
 }
 
-/// The same at a receive cap of one. A stream without a route holds the only slot first, and
-/// another waits for it. All three are fed, so it gives the slot back when it ends. On every seed.
+/// The same at a receive cap of one. A stream without a route holds the only slot first, and node 5
+/// never takes in two at once. All three are fed, so that one gives the slot back when it ends. On
+/// every seed.
+///
+/// On a seed in a thousand or so each stream comes only when the one before it is whole. It waits
+/// for that one's install then, and not for the slot. On all the others one waits for the slot.
 // D-230
 #[test]
 fn a_stream_without_a_route_gives_its_receive_slot_back_when_it_ends() {
-    let held = each(share(), |seed| {
+    let (held, waited): (Vec<_>, Vec<_>) = each(share(), |seed| {
         placeholder::three_streams_at_one_slot(seed)?.one_after_the_other()
-    });
+    })
+    .into_iter()
+    .unzip();
     slots("the correct node at one slot", &held);
+    let alone = waited.iter().filter(|waited| !**waited).count() as u64;
+    println!(
+        "ranges: no stream waited for the only slot on {alone} seeds of {}",
+        share()
+    );
+    assert!(
+        alone <= 1 + share() / 200,
+        "no stream waited for the only slot on {alone} seeds of {}",
+        share()
+    );
 }
 
 /// The pair, `UnroutedAnswerDropped`, the node before D-230: no answer to a chunk of the two leaves,

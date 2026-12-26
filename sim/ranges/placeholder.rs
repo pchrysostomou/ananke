@@ -1795,16 +1795,17 @@ impl ThreeStreams {
         Ok(slots)
     }
 
-    /// The verdict on the run at one slot: [`check`](Self::check)'s, and some stream was told to
-    /// wait for the slot. The first to be fed is one of node 4's, by answers that all went back,
-    /// so it held the slot with no route to its sender. The two after it are fed too. So it gave
-    /// the slot back when it ended, since a slot that is kept would leave both empty.
+    /// The verdict on the run at one slot: [`check`](Self::check)'s, and whether a stream was told
+    /// to wait for the slot. Node 5 takes in one stream at a time, so each gets the slot from the
+    /// one before it. The first to be fed is one of node 4's, by answers that all went back, so it
+    /// held the slot with no route to its sender. The two after it are fed too. So it gave the slot
+    /// back when it ended, since a slot that is kept would leave both empty.
     ///
     /// # Errors
     ///
     /// Every clause that does not hold, with the seed.
     // D-230
-    pub fn one_after_the_other(&self) -> Result<Slots, String> {
+    pub fn one_after_the_other(&self) -> Result<(Slots, bool), String> {
         let slots = self.check()?;
         let waited = self.records[self.from..].iter().any(|record| {
             matches!(
@@ -1819,14 +1820,55 @@ impl ThreeStreams {
         let records = &self.records[self.from..];
         let of_the_two = UNROUTED.map(|range| installed(records, range));
         let first = installed(records, ROUTED) > of_the_two[0].min(of_the_two[1]);
-        if !waited || !first {
+        let at_once = self.two_at_once();
+        if at_once || !first {
             return Err(format!(
-                "seed {}: a stream waited for the slot: {waited}; one of node 4's was fed first: \
-                 {first}: {slots:?}",
+                "seed {}: node 5 took in two streams at once: {at_once}; one of node 4's was fed \
+                 first: {first}: {slots:?}",
                 self.seed
             ));
         }
-        Ok(slots)
+        Ok((slots, waited))
+    }
+
+    /// Whether node 5 took a chunk of a range that it did not have yet, while it was still taking
+    /// in the snapshot of another. It says `More` to a chunk that it takes. A stream that finds
+    /// the only slot taken, or an install under way, is told to wait.
+    // D-230
+    fn two_at_once(&self) -> bool {
+        let mut taking = BTreeSet::new();
+        let mut had = BTreeSet::new();
+        for record in &self.records[self.from..] {
+            match &record.event {
+                TraceEvent::MessageSent { from, payload, .. } if *from == server_addr(HOLDER) => {
+                    taking.extend(messages_of(payload).into_iter().filter_map(
+                        |(range, message)| {
+                            let took = matches!(
+                                message,
+                                Message::InstallSnapshotResponse {
+                                    status: SnapshotStatus::More,
+                                    ..
+                                }
+                            );
+                            (took && !had.contains(&range)).then_some(range)
+                        },
+                    ));
+                }
+                TraceEvent::RangeCreated {
+                    range,
+                    cause: RangeCause::Snapshot,
+                    ..
+                } if on(record, HOLDER) => {
+                    taking.remove(range);
+                    had.insert(*range);
+                }
+                _ => {}
+            }
+            if taking.len() > 1 {
+                return true;
+            }
+        }
+        false
     }
 
     /// The verdict on [`RangeVariant::UnroutedAnswerDropped`]'s run, `Ok` where it is caught:

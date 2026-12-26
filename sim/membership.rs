@@ -821,6 +821,20 @@ impl Report {
         snapshot_fed_joiners_of(&self.records, self.grow)
     }
 
+    /// The servers joining the configuration that the leader's log was outrunning when the
+    /// driver stopped driving the grow (#382). Each had been fed at least two snapshots, the
+    /// last less than a second before, and by the time it had installed either of the last two,
+    /// the leader had compacted its log past that snapshot. So the next entry it needed was gone,
+    /// and the leader gave it another snapshot.
+    ///
+    /// Nothing holds a server up there but the pace of the log, which the clients set. A joiner
+    /// that is given nothing, or that nobody hears, is not among these.
+    // D-236
+    #[must_use]
+    pub fn outrun_joiners(&self) -> Vec<u64> {
+        outrun_joiners_of(&self.records, self.grow)
+    }
+
     /// The ranges this run's cluster holds.
     // PROPOSED(D-084): the membership scenario on the node, four ranges on every node.
     #[must_use]
@@ -1728,6 +1742,58 @@ fn snapshot_fed_joiners_of(
     joiners
 }
 
+/// How long before the end of the grow a joiner's last install may have ended for the leader's
+/// log to be outrunning it. A stream and its install take about 0.3 s in this scenario.
+// D-236
+const FED_LATELY: Duration = Duration::from_secs(1);
+
+/// [`Report::outrun_joiners`] over a trace's records and the window the grow was driven in, so
+/// that it can be asked of records built by hand.
+// D-236
+fn outrun_joiners_of(records: &[TraceRecord], grow: Option<(Instant, Instant)>) -> Vec<u64> {
+    let Some((from, grow_end)) = grow else {
+        return Vec::new();
+    };
+    let mut leader = None;
+    let mut compacted: BTreeMap<u64, u64> = BTreeMap::new();
+    // For each joiner its installs: when, of which index, and whether the leader's log began
+    // past it by then.
+    let mut fed: BTreeMap<u64, Vec<(Instant, u64, bool)>> = BTreeMap::new();
+    for record in records.iter().take_while(|record| record.at <= grow_end) {
+        match record.event {
+            TraceEvent::RaftLeader { server, .. } => leader = Some(server),
+            TraceEvent::RaftCompacted {
+                server, through, ..
+            } => {
+                compacted.insert(server, through);
+            }
+            TraceEvent::RaftSnapshot {
+                server,
+                last_index,
+                taken: false,
+                ..
+            } if server > INITIAL_VOTERS && record.at >= from => {
+                let past = leader.and_then(|leader| compacted.get(&leader));
+                let outrun = past.is_some_and(|through| *through > last_index);
+                let installs = fed.entry(server).or_default();
+                // The adoption after an install states the same snapshot again.
+                if installs.last().is_none_or(|last| last.1 != last_index) {
+                    installs.push((record.at, last_index, outrun));
+                }
+            }
+            _ => {}
+        }
+    }
+    let outrun = |installs: &[(Instant, u64, bool)]| {
+        matches!(installs, [.., before, last]
+            if before.2 && last.2 && grow_end.duration_since(last.0) < FED_LATELY)
+    };
+    fed.into_iter()
+        .filter(|(_, installs)| outrun(installs))
+        .map(|(joiner, _)| joiner)
+        .collect()
+}
+
 /// What the sliced advance watches for, as the sweep's does.
 struct Watch {
     slices: u32,
@@ -2432,6 +2498,63 @@ mod tests {
             snapshot_fed_joiners_of(&records, None).is_empty(),
             "a run whose grow was never asked for feeds no joiner"
         );
+    }
+
+    /// A joiner is outrun by the leader's log only while it is fed one snapshot after another
+    /// and each is behind that log once it is installed. Each case takes one part of that away.
+    // D-236
+    #[test]
+    fn a_joiner_is_outrun_only_while_each_snapshot_it_gets_is_behind_the_log() {
+        let leads = |millis, server| {
+            let event = TraceEvent::RaftLeader {
+                server,
+                range: SINGLE_GROUP,
+                term: 1,
+                last_index: 1,
+            };
+            record(millis, event)
+        };
+        let compacts = |millis, server, through| {
+            let event = TraceEvent::RaftCompacted {
+                server,
+                range: SINGLE_GROUP,
+                through,
+            };
+            record(millis, event)
+        };
+        let until = |millis| Some((at(100), at(millis)));
+        let outrun = |records: &[TraceRecord]| outrun_joiners_of(records, until(3_000));
+        // Two snapshots, each behind the log by the time it is installed.
+        let run = vec![
+            leads(50, 1),
+            compacts(1_900, 1, 20),
+            installed(2_000, 4, 10),
+            compacts(2_300, 1, 30),
+            installed(2_400, 4, 20),
+        ];
+        assert_eq!(outrun(&run), [4]);
+        assert!(outrun_joiners_of(&run, None).is_empty(), "no grow");
+        let late = outrun_joiners_of(&run, until(3_400));
+        assert!(late.is_empty(), "fed nothing in the last second");
+        // The leader's log still has what follows the third.
+        let caught = [&run[..], &[installed(2_700, 4, 30)]].concat();
+        assert!(outrun(&caught).is_empty(), "the last is as new as the log");
+        // One snapshot, stated again when it is adopted, is not two.
+        let once = [&run[..3], &[installed(2_100, 4, 10)]].concat();
+        assert!(outrun(&once).is_empty(), "one snapshot");
+        // Server 1 compacted its log, and server 2 leads: that one has every entry.
+        let another = [&run[..1], &[leads(1_800, 2)], &run[1..]].concat();
+        assert!(outrun(&another).is_empty(), "not the leader's log");
+        // An initial voter joins nothing.
+        let voter = INITIAL_VOTERS;
+        let of_a_voter = [
+            run[0].clone(),
+            run[1].clone(),
+            installed(2_000, voter, 10),
+            run[3].clone(),
+            installed(2_400, voter, 20),
+        ];
+        assert!(outrun(&of_a_voter).is_empty(), "no joiner");
     }
 
     /// A store refused for anything but lost state fails the run (D-058): no crash is
