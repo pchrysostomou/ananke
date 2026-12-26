@@ -6227,8 +6227,14 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
 /// end node 4 goes on registering reads, and stops with one more than its bound allows. Seed 833 had
 /// both on the tree on which D-180 was found, and the schedule moved.
 ///
-/// Of seeds 0 to 9999 this is the only one with all of it. The bound alone is `lost_voter`'s, in
+/// Of seeds 0 to 9999 this was the only one with all of it. The bound alone is `lost_voter`'s, in
 /// `sim/ranges/placeholder.rs`, on every seed.
+///
+/// **D-249, D-250 and D-251 each move the seed**: node 1's placeholder sends node 4 no rejection of
+/// range 28 there now, which is asserted, so the pin runs the seed as it was found ([`before_d249`]).
+/// Of the first thousand seeds with one plain move, 2 have all but the node that stops itself, as many
+/// as with the three decisions taken out, and the lower of them, seed 647, stands beside it on the node
+/// as it stands: node 2, a leader on node 5, range 51 (D-252).
 // D-180: what it asserts, point by point.
 // D-239: the seed, and that check 25 comes before the bound (D-223, D-230).
 #[test]
@@ -6256,13 +6262,15 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         )
     };
 
+    // D-252: the seed as it was found.
+    let (cores, ranges) = before_d249();
     let run = |node| {
         shard::run_with(
             SEED,
             shard::Schedule::moving_plainly(SEED),
-            Variants::default(),
+            cores,
             node,
-            RangeVariants::correct(),
+            ranges,
         )
     };
     let report = run(NodeVariants::correct());
@@ -6356,9 +6364,9 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
     let whole = shard::run_to_the_end_with(
         SEED,
         shard::Schedule::moving_plainly(SEED),
-        Variants::default(),
+        cores,
         node,
-        RangeVariants::correct(),
+        ranges,
     );
     let whole = whole.records();
     let dropped_at = first(whole, 0, &unrouted).expect("the same run");
@@ -6377,6 +6385,101 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         most(whole),
         whole[failed].at
     );
+    // D-252: the situation, absent from the correct node's run as it stands.
+    let now = moved_plainly(SEED, NodeVariants::correct());
+    now.check().unwrap();
+    let returned = |event: &TraceEvent| {
+        matches!(
+            event,
+            TraceEvent::PlaceholderRefusalReturned {
+                server: HOLDER,
+                leader: LEADER,
+                range: RANGE,
+                ..
+            }
+        )
+    };
+    assert!(
+        first(now.records(), 0, &returned).is_none(),
+        "node 1's placeholder sends node 4 a rejection of range 28 again: run the pin there (CLAUDE.md)"
+    );
+    a_rejection_sent_back_ends_the_reads_that_wait(647, 2, 5, 51);
+}
+
+/// The node as it stands with this node set, on the schedule whose only move is the plain one.
+// D-252
+fn moved_plainly(seed: u64, node: NodeVariants) -> shard::Report {
+    shard::run_with(
+        seed,
+        shard::Schedule::moving_plainly(seed),
+        Variants::default(),
+        node,
+        RangeVariants::correct(),
+    )
+}
+
+/// The first half of seed 7745's pin on the node as it stands: `holder`'s placeholder sends a rejection
+/// back to `leader`, which drops the reads of `range` that wait, confirms none after that and refuses
+/// the ones that come. Where the node drops the rejection, check 25 names it.
+// D-180, D-252
+fn a_rejection_sent_back_ends_the_reads_that_wait(seed: u64, holder: u64, leader: u64, range: u64) {
+    let report = moved_plainly(seed, NodeVariants::correct());
+    report.check().unwrap();
+    let records = report.records();
+    let returned = records
+        .iter()
+        .position(|record| {
+            matches!(record.event, TraceEvent::PlaceholderRefusalReturned { server, leader: to, range: of, .. }
+                if (server, to, of) == (holder, leader, range))
+        })
+        .unwrap_or_else(|| panic!("seed {seed}: node {holder}'s placeholder sent no rejection back"));
+    let (told, dropped) = records[returned..]
+        .iter()
+        .enumerate()
+        .find_map(|(at, record)| match record.event {
+            TraceEvent::RaftReadsConfirmable {
+                server,
+                range: of,
+                follower,
+                confirmable: false,
+                dropped,
+                ..
+            } if (server, of, follower) == (leader, range, holder) => {
+                Some((returned + at, dropped))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("seed {seed}: node {leader} was not told"));
+    assert!(
+        dropped > 0,
+        "seed {seed}: no read had waited on node {holder}"
+    );
+    let later = |want: &dyn Fn(&TraceEvent) -> bool| {
+        records[told..]
+            .iter()
+            .filter(|record| want(&record.event))
+            .count()
+    };
+    let refused = later(
+        &|event| matches!(event, TraceEvent::RaftReadRefused { range: of, .. } if *of == range),
+    );
+    let confirmed =
+        later(&|event| matches!(event, TraceEvent::RaftRead { range: of, .. } if *of == range));
+    assert!(
+        refused > 0 && confirmed == 0,
+        "seed {seed}: {refused}, {confirmed}"
+    );
+    let why = moved_plainly(
+        seed,
+        NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]),
+    )
+    .check()
+    .unwrap_err();
+    let named = format!(
+        "server {holder} has no address of server {leader}, which asked it about range {range}: it \
+         dropped the answer"
+    );
+    assert!(why.contains(&named), "{why}");
 }
 
 fn node_id(node: u64) -> Option<NodeId> {
