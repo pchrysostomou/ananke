@@ -76,6 +76,7 @@ use bytes::Bytes;
 
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
+use crate::promise::Promise;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::server::lock;
@@ -835,10 +836,17 @@ struct Holds {
     until_switched: BTreeSet<RangeId>,
     // D-214, D-167, D-220
     spans: BTreeMap<RangeId, KeyRange<Bytes>>,
+    /// What the node has promised of the ranges that it holds nothing of yet, as the engine has
+    /// it (SHARD.md §5, Q22).
+    // D-NNN: a placeholder votes where its engine has never held the range.
+    promises: BTreeMap<RangeId, Promise>,
 }
 
 impl SwitchOrSplit {
-    fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
+    /// Holds `range` if no one does. A placeholder's vote is given and written under this hold:
+    /// the `raft` task waits for nobody, so where another has the range it stays silent.
+    // D-NNN
+    pub(crate) fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
         lock(&self.state).held.insert(range).then(|| Inside {
             owner: Some(self.clone()),
             range,
@@ -926,6 +934,48 @@ impl SwitchOrSplit {
             state.held.remove(&range);
             state.spans.remove(&range);
         }
+    }
+
+    /// What the node has promised of `range`, of which it holds nothing (SHARD.md §5, Q22).
+    /// It stands still for whoever holds the range.
+    // D-NNN
+    pub(crate) fn promise(&self, range: RangeId) -> Promise {
+        let state = lock(&self.state);
+        state.promises.get(&range).copied().unwrap_or_default()
+    }
+
+    /// `promise` is on the disk. The start says so of what it found there, and a placeholder's
+    /// vote once it is written, under its hold.
+    // D-NNN
+    pub(crate) fn promised(&self, range: RangeId, promise: Promise) {
+        lock(&self.state).promises.insert(range, promise);
+    }
+
+    /// The term and the vote that a replica of `range` starts with, where whoever makes it, under
+    /// the hold of the range, would write `hard`: the later term, and the promise's own vote with
+    /// the promise's term ([`Promise::replica`]). `ReplicaForgetsPromise` writes `hard`.
+    // D-NNN
+    pub(crate) fn hard_state(
+        &self,
+        range: RangeId,
+        hard: (Term, Option<ServerId>),
+        variants: RangeVariants,
+    ) -> (Term, Option<ServerId>) {
+        if variants.contains(RangeVariant::ReplicaForgetsPromise) {
+            return hard;
+        }
+        let (term, vote) = self.promise(range).replica(hard.0);
+        if (term, vote) == (hard.0, None) {
+            hard
+        } else {
+            (term, vote)
+        }
+    }
+
+    /// The replica of `range` is made, and its own hard state holds the promise from here on.
+    // D-NNN
+    pub(crate) fn kept(&self, range: RangeId) {
+        lock(&self.state).promises.remove(&range);
     }
 
     /// Whether anyone holds `range` now: what a directed test waits on.
@@ -2741,7 +2791,11 @@ impl<E: Environment> Task<E> {
         let incarnation = self.range_variants.new_incarnation(&self.env, range.get());
         // The term and the vote go on from the replica that this node collected, if it did.
         // D-211
-        let (term, vote) = self.marks.hard_state(range, at.term, self.range_variants);
+        let hard = self.marks.hard_state(range, at.term, self.range_variants);
+        // Or from what its placeholder has promised here. The two never stand side by side, since
+        // a node that has left the range promises nothing of it.
+        // D-NNN
+        let (term, vote) = self.switching.hard_state(range, hard, self.range_variants);
         let repair = Repair {
             term,
             vote,
@@ -2807,6 +2861,8 @@ impl<E: Environment> Task<E> {
         // host's receipt check reads from here on.
         // D-109
         lock(&self.descriptors).insert(range, descriptor.clone());
+        // D-NNN
+        self.switching.kept(range);
         // A split that waited, of the range's parent or of a range before it, finds the range
         // here now (D-214).
         drop(inside);
