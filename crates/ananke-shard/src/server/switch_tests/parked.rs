@@ -46,8 +46,10 @@ enum Other {
     InstallOfR,
     /// An install of R whose files are not there, so that it is given up.
     InstallOfRGivenUp,
-    /// An install of L to a snapshot at this index, and one of R queued behind it.
-    InstallsOfLAndR(Index),
+    /// An install of L to a snapshot at this index, and one of R queued behind it. Where the flag
+    /// is set, R begins to write an entry of its log right before, so that its install waits for
+    /// that write and L's does not.
+    InstallsOfLAndR(Index, bool),
     /// A collection of R.
     CollectionOfR,
 }
@@ -225,8 +227,8 @@ async fn both_come(env: &SimEnv, other: Other, after: Duration) -> (Index, Optio
             comes.push(ready(R, SNAPSHOT_OF_R));
         }
         Other::CollectionOfR => comes.push(Local::RemovalVerified(proof)),
-        Other::InstallOfR | Other::InstallsOfLAndR(_) => {
-            if let Other::InstallsOfLAndR(at) = other {
+        Other::InstallOfR | Other::InstallsOfLAndR(..) => {
+            if let Other::InstallsOfLAndR(at, _) = other {
                 comes.push(streamed(env, &mut task, &left(), 2, at).await);
                 floor_of_l = at;
             }
@@ -246,11 +248,17 @@ async fn both_come(env: &SimEnv, other: Other, after: Duration) -> (Index, Optio
         let (env, inbox, local) = (env.clone(), inbox.clone(), local.clone());
         async move {
             env.clock().sleep(OTHER).await;
-            comes.into_iter().for_each(|input| local.push(input));
-            if other == Other::PersistOfR {
+            // What R writes beside its install is not committed, so the snapshot is still ahead.
+            let written = match other {
+                Other::PersistOfR => Some(BEFORE + 1),
+                Other::InstallsOfLAndR(_, true) => Some(BEFORE),
+                _ => None,
+            };
+            if let Some(commit) = written {
                 let one = log(R, BEFORE, BEFORE + 1);
-                let _ = inbox.admit(append(&env, R, BEFORE, one, BEFORE + 1));
+                let _ = inbox.admit(append(&env, R, BEFORE, one, commit));
             }
+            comes.into_iter().for_each(|input| local.push(input));
         }
     });
     let applied = {
@@ -385,18 +393,25 @@ fn a_merge_that_meets_an_install_of_r_comes_before_it_or_after_it() {
     assert_eq!(given_up, [vec!["held", "merge", "let go"]].into());
 }
 
-/// Installs of L and then of R are queued when the `Merge` comes. If the `apply` task waited for R's
-/// core with L in hand, L's install would wait for the `apply` task and R's for L's. A snapshot of L
-/// that has the entry takes it out of the parking. One from below it comes before the entry or not
-/// at all, since L is past it then.
+/// Installs of L and then of R are queued when the `Merge` comes. A snapshot of L that has the entry
+/// takes it out of the parking. One from below it comes before the entry or not at all, since L is
+/// past it then.
+///
+/// If the `apply` task waited for R's core with L in hand, the node could stand still. L's install
+/// would wait for the `apply` task, R's for L's, and the `apply` task for R's. For that the `Merge`
+/// is handed over before L's core is held, and R's core is held for its install before the question
+/// for it is stepped. It takes a write of R that is under way when all of them come: R's install and
+/// then the question wait for it in their order, and L's install does not.
 #[test]
 fn a_merge_that_meets_installs_of_l_and_of_r_holds_up_neither() {
-    let below = orders(Other::InstallsOfLAndR(MERGE - 1));
+    let below = orders(Other::InstallsOfLAndR(MERGE - 1, false));
     assert!(some(&below, "L in", "held") && some(&below, "R in", "held"));
     assert!(some(&below, "let go", "R in") && !some(&below, "merge", "L in"));
     assert!(below.iter().all(|order| order.contains(&"merge")));
+    let behind_a_write = orders(Other::InstallsOfLAndR(MERGE - 1, true));
+    assert!(some(&behind_a_write, "L in", "R in") && some(&behind_a_write, "R in", "held"));
     for at in [MERGE, MERGE + 1] {
-        let met = orders(Other::InstallsOfLAndR(at));
+        let met = orders(Other::InstallsOfLAndR(at, false));
         let passed_over = |order: &Vec<_>| order.contains(&"L in") && !order.contains(&"merge");
         assert!(met.iter().any(passed_over), "the snapshot has the merge");
         assert!(met.iter().any(|order| order.contains(&"merge")));
@@ -414,8 +429,10 @@ fn a_merge_that_meets_a_collection_of_r_goes_on_with_its_core_or_without_one() {
 
 /// Every check of this `Merge` passes: L is in the attempt that the entry names, and the entry has
 /// R's descriptor as the freeze left it. No node can take R in yet, so this one stops and says why.
-/// Where it holds R's core for the entry, the word that ends the hold carries the error, and the
-/// `raft` task ends with it. Where it has no R nobody waits for a word, and the trace has the error.
+/// Where it holds R's core for the entry, the word that ends the hold carries the error. The `raft`
+/// task traces it and ends with it, as it does after a collection that failed. Where it has no R
+/// nobody waits for a word, and the `apply` task traces the error. Either way the trace has it once.
+/// It has no apply of the entry, and R's core is neither let go nor removed.
 // D-NNN: the entry applies, but for its body.
 #[test]
 fn a_merge_that_would_take_r_in_stops_the_node() {
@@ -490,15 +507,26 @@ fn a_merge_that_would_take_r_in_stops_the_node() {
         };
         let ((ended, applied), trace) = crate::install::tests::on_a_node_with_a_disk(run);
         let why = |text: &str| text.contains("takes in range 3");
-        let traced = trace.iter().any(|record| {
+        let traced = trace.iter().filter(|record| {
             matches!(&record.event, TraceEvent::RaftServerFailed { reason, .. } if why(reason))
         });
+        let applies = trace.iter().any(|record| {
+            matches!(record.event, TraceEvent::RaftApply { range, index, .. }
+                if range == L.get() && index > BEFORE)
+        });
         assert_eq!(applied, BEFORE, "nothing of the entry is written");
+        assert!(!applies, "and nothing says that it applied");
         assert_eq!(
             ended.is_err_and(|error| why(&error)),
             has_r,
             "the raft task"
         );
-        assert_eq!(traced, !has_r, "the trace");
+        assert_eq!(
+            traced.count(),
+            1,
+            "the trace says why, with R here: {has_r}"
+        );
+        let of_r = if has_r { vec!["held"] } else { Vec::new() };
+        assert_eq!(told(&trace), of_r, "what became of R's core");
     }
 }
