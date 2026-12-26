@@ -1984,16 +1984,16 @@ fn a_leader_whose_clock_all_but_stands_still_tells_no_voter_that_it_is_out() {
 /// answer is lost.
 ///
 /// **The bound** is on the time from the first refusal to the new replica. The question goes out at
-/// the next tick, and its proof took 69 ms at most. Then the new range's next stream has to come: its
-/// leader begins one a minimum election timeout after the refused one ended. Where the first answer
-/// is lost, the node asks again at the first refusal two timeouts later. On 1,000 seeds an arm that
-/// took 546 ms at most, and 1,052 ms with the answer lost. The bounds are 1 s and 2 s.
+/// the next tick, and its proof took 69 ms at most. Then the new range's next stream has to come:
+/// its leader begins one a minimum election timeout after the refused one ended. Where the first
+/// answer is lost, the node asks again at the first refusal two timeouts later. On 1,000 seeds an
+/// arm that took 546 ms at most, and 1,052 ms with the answer lost. The bounds are 1 s and 2 s.
 ///
 /// **Where the new range needs the node for its majority**, a refused stream costs it more. Its
 /// leader hears no majority, gives up its office, and the next one begins the stream anew (#410).
 /// That took 879 ms at most, and 1,646 ms with the answer lost. The bounds are 1.3 s and 2.5 s. On
-/// the slowest seed, 300, the leaders of five terms each began a stream, and the node took the fifth.
-/// It had also asked 23 ms before the cut ended, so the first refusal did not ask.
+/// the slowest seed, 300, the leaders of five terms each began a stream, and the node took the
+/// fifth. It had also asked 23 ms before the cut ended, so the first refusal did not ask.
 ///
 /// The node that waits (`ReplicaInTheWayWaits`) has only the question of every ten timeouts. It
 /// missed the four bounds on 504, 992, 402 and 796 of the 1,000 seeds. The test asks for one seed in
