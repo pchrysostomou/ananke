@@ -89,8 +89,9 @@ pub enum SnapJob {
     /// Sweep what a crash after a durable removal left of a range in the engine's directory: the
     /// versions of its checkpoint, and what its streams staged where the range has ended for good
     /// (`Task::sweep_gone`). A start pushes it for every marked range that it does not host, before
-    /// it spawns the node's tasks, and the `snapshot` task takes its jobs in their order. So it is
-    /// over before the first chunk of a later stream can come to the same staging directory.
+    /// it spawns the task that takes them. The `net` task runs before that and may have queued a
+    /// chunk. It can be staged only for a placeholder, and nothing of a range that has ended is
+    /// installed.
     // D-NNN: and the staging directories of a range that was merged away.
     SweepRetired(RangeId),
     /// A merge has taken this range in, and its replica has left the node: its batch is durable and
@@ -1231,7 +1232,8 @@ impl Stagings {
 ///    which cause its record names;
 /// 3. the batch is durable, and `RangeRemoved` traced with it;
 /// 4. this, and then the `snapshot` task lets go of what it alone keeps of the range
-///    (`Task::forget`) and says the word that ends the hold of the core.
+///    (`Task::forget`) and says the word that ends the hold of the core. A collection does both in
+///    its own job. For a merge it is [`SnapJob::TakenIn`], which the caller pushes.
 // D-NNN: one way to take a replica off a node.
 pub(crate) fn leave_the_tables<E: Environment>(
     range: RangeId,
@@ -1467,6 +1469,14 @@ impl<E: Environment> Task<E> {
                 }
             }
             SnapJob::TakenIn(range) => {
+                debug_assert!(
+                    self.marks.ended(range),
+                    "a range taken in is marked for good"
+                );
+                debug_assert!(
+                    !lock(&self.stores).contains_key(&range),
+                    "a range taken in has left the tables"
+                );
                 self.forget(range).await;
                 let result = Ok(true);
                 self.local
@@ -2003,6 +2013,12 @@ impl<E: Environment> Task<E> {
         let creating = store.is_none() && lock(&self.descriptors).contains_key(&range);
         let placeholder = store.is_none() && !creating && lock(&self.placeholders).contains(&range);
         if store.is_none() && !placeholder {
+            return;
+        }
+        // The host makes no placeholder of a range that has ended for good. Should there be one, a
+        // stream to it could never be installed.
+        // D-NNN: one way to take a replica off a node.
+        if placeholder && self.marks.ended(range) {
             return;
         }
         self.host_as(range, placeholder);
@@ -5905,6 +5921,22 @@ pub(crate) mod tests {
             ));
             assert_eq!(left, 0, "what the stream staged was gone before the word");
             assert!(task.receiving.is_empty() && task.stagings.of(R2).is_empty());
+
+            // R's leader, where the merge has not applied, writes again. No placeholder is made for
+            // it (`ServerHost::unheld`), and one that were there would stage nothing.
+            for by_hand in [false, true] {
+                if by_hand {
+                    lock(&task.placeholders).insert(R2);
+                }
+                task.chunk(R2, asker(FOLLOWER), chunk(TAKE + 2)).await;
+                assert_eq!(
+                    answered(&env, &follower).await,
+                    None,
+                    "a chunk after the word"
+                );
+                assert_eq!(staged(env.clone()).await, 0, "it staged nothing");
+                assert!(task.receiving.is_empty(), "and began no stream");
+            }
         });
     }
 

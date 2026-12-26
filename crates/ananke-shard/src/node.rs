@@ -351,8 +351,21 @@ pub enum ApplyWork {
         entry: Entry,
         /// The range that it takes in, R.
         right: RangeId,
-        /// Whether the node had a core of R, which is held for this job. The job's end lets it go.
+        /// Whether a core of R is held for this job. The job's end lets it go. `false` says that no
+        /// core is held, and not that the node has no R: an install into a placeholder can make one
+        /// between the answer and this job. The body takes nothing in then, whatever the tables say
+        /// of R.
         held: bool,
+    },
+    /// Everything of the range before its `Merge` at `at` has applied, so the core of `right` is
+    /// asked for now. No sooner: a split of the range that stands before the entry may be what
+    /// makes `right` here, and the core stands still for the entry alone.
+    // D-NNN: a merge gets the core of R from the `raft` task.
+    AsksForRight {
+        /// The range that the entry takes in, R.
+        right: RangeId,
+        /// The entry's index.
+        at: Index,
     },
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
     ///
@@ -1728,6 +1741,7 @@ mod tests {
                     Job::Entries(entries.iter().map(|entry| entry.index).collect())
                 }
                 ApplyWork::Merge { entry, .. } => Job::Entries(vec![entry.index]),
+                ApplyWork::AsksForRight { .. } => Job::Entries(Vec::new()),
                 ApplyWork::Take => Job::Take,
                 ApplyWork::Record => Job::Record,
             }

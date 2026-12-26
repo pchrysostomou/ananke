@@ -962,6 +962,10 @@ pub struct ServerHost<E: Environment> {
     /// alone looks here.
     // D-NNN: a merge gets the core of R from the `raft` task.
     parked: Mutex<BTreeMap<RangeId, parked::Parked>>,
+    /// What this node keeps of the ranges that it has left. One that has ended for good gets no
+    /// placeholder.
+    // D-NNN: one way to take a replica off a node.
+    marks: Marks,
     jobs: Queue<ApplyJob>,
     /// The answers the `raft` task owes clients, sent by the node's `answers` task.
     ///
@@ -1975,6 +1979,13 @@ impl<E: Environment> Host for ServerHost<E> {
     // D-251: and it votes where its engine has never held the range.
     fn unheld(&self, unheld: Unheld) -> Answer {
         let (range, from) = (unheld.range, unheld.from);
+        // A range that has ended for good gets no placeholder, which would ask for a snapshot that
+        // this node may never install. Nobody waits for the answer: the leader that writes goes on
+        // without this node, and ends when it applies the merge itself.
+        // D-NNN: one way to take a replica off a node.
+        if self.marks.ended(range) {
+            return Answer::default();
+        }
         let mut outputs = Vec::new();
         let reseeded = self.on_a_reseed && !self.variants.contains(Variant::ReseededCountsAtOnce);
         // A range the node holds a descriptor or a store of is initialised here already
@@ -3224,6 +3235,9 @@ struct ServerApplier<E: Environment> {
     /// variant a split's apply reads it on a user range that the re-seed made without one.
     // D-225
     configured: Arc<BTreeMap<RangeId, RangeDescriptor>>,
+    /// The ranges whose `Merge` failed here, each with the entry's index. Only this task looks here.
+    // D-NNN: the entry applies, but for its body.
+    failed_merges: Mutex<BTreeMap<RangeId, Index>>,
 }
 
 impl<E: Environment> ServerApplier<E> {
@@ -4028,7 +4042,18 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     self.snaps.push(SnapJob::Collect(order));
                     return;
                 }
+                // D-NNN: a merge gets the core of R from the `raft` task.
+                (_, ApplyWork::AsksForRight { right, at }) => {
+                    let left = range;
+                    self.local.push(Local::MergeAsks { right, left, at });
+                    return;
+                }
                 (None, _) => return,
+                (Some(store), ApplyWork::Entries(_) | ApplyWork::Merge { .. })
+                    if self.stands_at_a_merge(range, &store) =>
+                {
+                    return;
+                }
                 (Some(store), ApplyWork::Entries(entries)) => (store, entries),
                 (Some(store), ApplyWork::Merge { entry, .. }) => (store, vec![entry]),
                 // A take and a follower's compaction record run **here**, between two
@@ -4274,6 +4299,9 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         // that ends the hold, and the error goes with it.
                         // D-NNN
                         Err(error) => {
+                            if matches!(entry_of_merge, crate::merge::Entry::Merge(_)) {
+                                lock(&self.failed_merges).insert(range, entry.index);
+                            }
                             if let Some(owed) = owed.take() {
                                 owed.failed(error);
                                 return;
@@ -5725,6 +5753,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         cores.share_addresses(named, read_those_held);
     }
     let host = ServerHost {
+        marks: marks.clone(),
         env: env.clone(),
         id,
         sock: sock.clone(),
@@ -5832,6 +5861,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let jobs = host.jobs.clone();
     env.spawn("apply", {
         let applier = ServerApplier {
+            failed_merges: Mutex::default(),
             env: env.clone(),
             id,
             id_block,
@@ -6563,6 +6593,7 @@ pub(crate) async fn split_tried<E: Environment>(
         .expect("a bind");
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
+        failed_merges: Mutex::default(),
         env: env.clone(),
         id: by.id,
         sock: Arc::new(sock),
@@ -6618,6 +6649,7 @@ pub(crate) async fn take_made<E: Environment>(
 ) {
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
+        failed_merges: Mutex::default(),
         env,
         id: ServerId(1),
         sock,
@@ -6908,6 +6940,7 @@ mod tests {
                     .expect("a bind");
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
+                    failed_merges: Mutex::default(),
                     env: env.clone(),
                     id,
                     sock: Arc::new(sock),
@@ -7498,6 +7531,7 @@ mod tests {
             .await
             .expect("a bind");
         ServerHost {
+            marks: Marks::default(),
             env: env.clone(),
             id: ServerId(1),
             sock: Arc::new(sock),
@@ -8088,6 +8122,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A range that has ended for good gets no placeholder and no answer, whatever comes for it. One
+    /// that this node has only left gets both.
+    // D-NNN: one way to take a replica off a node.
+    #[test]
+    fn a_range_that_has_ended_for_good_gets_no_placeholder() {
+        crate::install::tests::on_a_node_with_a_disk(|env| async move {
+            for (excluded_at, made) in [(crate::collection::NEVER, false), (7, true)] {
+                let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+                let left = crate::collection::Mark {
+                    excluded_at,
+                    term: 3,
+                    vote: None,
+                };
+                host.marks = Marks::as_left(&[(R9, left)]);
+                let append = Message::AppendEntries {
+                    term: 3,
+                    prev_index: 11,
+                    prev_term: 2,
+                    entries: Vec::new(),
+                    commit: 11,
+                    sent: 0,
+                    settled: false,
+                };
+                let asks = Message::PreVote {
+                    term: 4,
+                    last_index: 11,
+                    last_term: 3,
+                };
+                for message in [append, asks] {
+                    let answer = host.unheld(for_r9(&env, ServerId(2), message));
+                    let silent = answer.early.is_empty() && answer.persist.is_none();
+                    assert!(made || silent, "nothing is answered");
+                }
+                assert_eq!(lock(&host.placeholders).contains(&R9), made);
+            }
+        });
     }
 
     /// What a placeholder says of the loss. On a node whose engine a re-seed built its answer
@@ -9398,6 +9470,7 @@ mod tests {
             state: RangeState::Live,
         };
         let host = ServerHost {
+            marks: Marks::default(),
             env: env.clone(),
             id: ServerId(4),
             sock: Arc::new(sock),
@@ -9621,6 +9694,7 @@ mod tests {
             state: RangeState::Live,
         };
         let host = ServerHost {
+            marks: Marks::default(),
             env: env.clone(),
             id: ServerId(1),
             sock: Arc::new(sock),
@@ -10127,6 +10201,7 @@ mod tests {
                     .expect("a bind");
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
+                    failed_merges: Mutex::default(),
                     env: env.clone(),
                     id: ServerId(1),
                     sock: Arc::new(sock),
@@ -10487,6 +10562,7 @@ mod tests {
                     .await
                     .expect("a bind");
                 let applier = ServerApplier {
+                    failed_merges: Mutex::default(),
                     env: env.clone(),
                     id,
                     sock: Arc::new(sock),

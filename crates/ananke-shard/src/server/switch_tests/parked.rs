@@ -427,106 +427,223 @@ fn a_merge_that_meets_a_collection_of_r_goes_on_with_its_core_or_without_one() {
     assert!(met.iter().all(|order| order.contains(&"merge")));
 }
 
-/// Every check of this `Merge` passes: L is in the attempt that the entry names, and the entry has
-/// R's descriptor as the freeze left it. No node can take R in yet, so this one stops and says why.
-/// Where it holds R's core for the entry, the word that ends the hold carries the error. The `raft`
-/// task traces it and ends with it, as it does after a collection that failed. Where it has no R
-/// nobody waits for a word, and the `apply` task traces the error. Either way the trace has it once.
-/// It has no apply of the entry, and R's core is neither let go nor removed.
-// D-NNN: the entry applies, but for its body.
-#[test]
-fn a_merge_that_would_take_r_in_stops_the_node() {
-    const BEGUN: Index = 2;
-    let l_start = || first_descriptor(&left()).start;
-    let entry = move || {
-        let mut taken = first_descriptor(&right());
-        taken.state = RangeState::Subsumed {
-            into: L.get(),
-            into_start: l_start(),
-            begun: BEGUN,
-            index: BEFORE,
-        };
-        let command = Command::Merge {
-            right: taken.encode(),
-            begun: BEGUN,
-            right_index: BEFORE,
-        };
-        Entry {
-            term: TERM,
-            index: BEFORE + 1,
-            payload: Payload::Command(command.encode()),
-        }
-    };
-    for has_r in [true, false] {
-        let run = move |env: SimEnv| async move {
-            let local = Queue::new();
-            let (host, applier) = holding_both(&env, &local).await;
-            let mut merging = first_descriptor(&left());
-            merging.state = RangeState::Merging {
+/// The attempt that a `Merge` of the tests below names.
+const BEGUN: Index = 2;
+
+/// What a node did with the commands that L's log has from [`BEFORE`] on.
+struct Did {
+    /// Whose core was held, let go or removed, what applied of L, and why the node failed.
+    told: Vec<String>,
+    /// How far L is.
+    applied: Index,
+    /// The error that the `raft` task ended with.
+    error: Option<String>,
+}
+
+/// A node with L and R, or with L alone, gets `jobs` of L, one after the other. Where `merging` is
+/// set, L is in the attempt [`BEGUN`] to take in R.
+fn did(merging: bool, has_r: bool, jobs: fn() -> Vec<Vec<Command>>) -> Did {
+    let run = move |env: SimEnv| async move {
+        let local = Queue::new();
+        let (host, applier) = holding_both(&env, &local).await;
+        let of_l = lock(&host.stores)[&L].clone();
+        if merging {
+            let mut own = first_descriptor(&left());
+            own.state = RangeState::Merging {
                 right: R.get(),
                 right_generation: FIRST_GENERATION,
                 begun: BEGUN,
             };
-            let of_l = lock(&host.stores)[&L].clone();
             let mut state = WriteBatch::new();
-            state.put(of_l.prefix().descriptor_key(), merging.encode());
+            state.put(of_l.prefix().descriptor_key(), own.encode());
             let written = of_l.engine().write(state, true).await;
             written.expect("a write");
-            let mut cores = Cores::new(host.node);
-            cores.insert(L, core(L));
-            if has_r {
-                cores.insert(R, core(R));
-            } else {
-                lock(&host.stores).remove(&R);
+        }
+        let mut cores = Cores::new(host.node);
+        cores.insert(L, core(L));
+        if has_r {
+            cores.insert(R, core(R));
+        } else {
+            lock(&host.stores).remove(&R);
+        }
+        let queue = host.jobs.clone();
+        env.clone().spawn("apply", async move {
+            apply(&queue, &applier, NodeVariants::correct()).await;
+        });
+        env.clone().spawn("the end", {
+            let (env, local) = (env.clone(), local.clone());
+            async move {
+                env.clock().sleep(Duration::from_secs(1)).await;
+                local.close();
             }
-            let jobs = host.jobs.clone();
-            env.clone().spawn("apply", async move {
-                apply(&jobs, &applier, NodeVariants::correct()).await;
-            });
-            env.clone().spawn("the end", {
-                let (env, local) = (env.clone(), local.clone());
-                async move {
-                    env.clock().sleep(Duration::from_secs(1)).await;
-                    local.close();
-                }
-            });
+        });
+        let mut index = BEFORE;
+        for commands in jobs() {
+            let mut entries = Vec::new();
+            for command in commands {
+                index += 1;
+                entries.push(Entry {
+                    term: TERM,
+                    index,
+                    payload: Payload::Command(command.encode()),
+                });
+            }
             host.hand_over(ApplyJob {
                 range: L,
-                work: ApplyWork::Entries(vec![entry()]),
+                work: ApplyWork::Entries(entries),
             });
-            let task = TaskConfig {
-                id: host.id,
-                tick: Duration::from_secs(60),
-                variants: host.node,
-                cores: ananke_raft::core::Variants::correct(),
-                ranges: RangeVariants::correct(),
-            };
-            let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
-            let ended = node.raft(&Inbox::new(1 << 20), &local).await;
-            (ended.map_err(|error| error.to_string()), of_l.applied())
+        }
+        let task = TaskConfig {
+            id: host.id,
+            tick: Duration::from_secs(60),
+            variants: host.node,
+            cores: ananke_raft::core::Variants::correct(),
+            ranges: RangeVariants::correct(),
         };
-        let ((ended, applied), trace) = crate::install::tests::on_a_node_with_a_disk(run);
-        let why = |text: &str| text.contains("takes in range 3");
-        let traced = trace.iter().filter(|record| {
-            matches!(&record.event, TraceEvent::RaftServerFailed { reason, .. } if why(reason))
-        });
-        let applies = trace.iter().any(|record| {
-            matches!(record.event, TraceEvent::RaftApply { range, index, .. }
-                if range == L.get() && index > BEFORE)
-        });
-        assert_eq!(applied, BEFORE, "nothing of the entry is written");
-        assert!(!applies, "and nothing says that it applied");
-        assert_eq!(
-            ended.is_err_and(|error| why(&error)),
-            has_r,
-            "the raft task"
-        );
-        assert_eq!(
-            traced.count(),
-            1,
-            "the trace says why, with R here: {has_r}"
-        );
-        let of_r = if has_r { vec!["held"] } else { Vec::new() };
-        assert_eq!(told(&trace), of_r, "what became of R's core");
+        let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
+        let ended = node.raft(&Inbox::new(1 << 20), &local).await;
+        (of_l.applied(), ended.err().map(|error| error.to_string()))
+    };
+    let ((applied, error), trace) = crate::install::tests::on_a_node_with_a_disk(run);
+    let told = trace.iter().filter_map(|record| match &record.event {
+        TraceEvent::RangeCollectionHeld { range, .. } => Some(format!("held {range}")),
+        TraceEvent::RangeCollectionReleased { range, .. } => Some(format!("let go {range}")),
+        TraceEvent::RangeRemoved { range, .. } => Some(format!("removed {range}")),
+        TraceEvent::RaftApply { range, index, .. } if *range == L.get() && *index > BEFORE => {
+            Some(format!("applied {index}"))
+        }
+        TraceEvent::RaftServerFailed { reason, .. } => Some(format!("failed: {reason}")),
+        _ => None,
+    });
+    Did {
+        told: told.collect(),
+        applied,
+        error,
     }
+}
+
+fn put() -> Command {
+    Command::Put {
+        key: Bytes::from_static(b"k1"),
+        value: Bytes::from_static(b"v"),
+    }
+}
+
+/// A `Merge` that takes in `right`.
+fn merge_of(right: &RangeDescriptor) -> Command {
+    Command::Merge {
+        right: right.encode(),
+        begun: BEGUN,
+        right_index: BEFORE,
+    }
+}
+
+/// Whether `told` has all of `what` in this order.
+fn in_order(told: &[String], what: &[&str]) -> bool {
+    let mut told = told.iter();
+    what.iter().all(|one| told.any(|other| other == one))
+}
+
+/// Every check of this `Merge` passes: L is in the attempt that the entry names, and the entry has
+/// R's descriptor as the freeze left it. No node can take R in yet, so this one stops at the entry
+/// and says why, once, whatever stands behind it in L's log. Where it holds R's core for the entry,
+/// the word that ends the hold carries the error, and the `raft` task ends with it, as it does
+/// after a collection that failed. Where it has no R the `apply` task traces the error and nothing
+/// ends: L stands still before the entry. Nothing of L applies any more, and R's core is neither
+/// let go nor removed.
+// D-NNN: the entry applies, but for its body.
+#[test]
+fn a_merge_that_would_take_r_in_stops_the_node() {
+    for has_r in [true, false] {
+        let Did {
+            told,
+            applied,
+            error,
+        } = did(true, has_r, || {
+            let mut taken = first_descriptor(&right());
+            taken.state = RangeState::Subsumed {
+                into: L.get(),
+                into_start: first_descriptor(&left()).start,
+                begun: BEGUN,
+                index: BEFORE,
+            };
+            vec![vec![merge_of(&taken)], vec![put()], vec![put()]]
+        });
+        let why = |text: &String| text.contains("takes in range 3");
+        assert_eq!(applied, BEFORE, "nothing of L is written: {told:?}");
+        assert_eq!(error.as_ref().is_some_and(why), has_r, "the raft task");
+        let (reason, before) = told.split_last().expect("the trace says why");
+        assert!(reason.starts_with("failed: ") && why(reason), "{told:?}");
+        let of_r = if has_r { vec!["held 3"] } else { Vec::new() };
+        assert_eq!(before, of_r, "it says so once, and nothing else");
+    }
+}
+
+/// What stands behind a `Merge` that failed applies once the store is past the entry, as an install
+/// of a snapshot that has it leaves it.
+// D-NNN: the entry applies, but for its body.
+#[test]
+fn a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it() {
+    crate::install::tests::on_a_node_with_a_disk(|env| async move {
+        let (host, applier) = holding_both(&env, &Queue::new()).await;
+        let store = lock(&host.stores)[&L].clone();
+        let at = BEFORE + 1;
+        lock(&applier.failed_merges).insert(L, at);
+        applier.run(job(L, BEFORE, at)).await;
+        assert_eq!(store.applied(), BEFORE, "it stands still");
+        let snapshot = store.apply(at, WriteBatch::new()).await;
+        snapshot.expect("the store moves on");
+        applier.run(job(L, BEFORE, at + 1)).await;
+        assert_eq!(store.applied(), at + 1, "it goes on");
+    });
+}
+
+/// A split of L stands right before the `Merge` and makes the range that the entry takes in. R's
+/// core is asked for when the split has applied. So it is held, and for the entry alone.
+// D-NNN: a merge gets the core of R from the `raft` task.
+#[test]
+fn a_split_right_before_a_merge_makes_the_range_whose_core_is_held() {
+    let Did { told, applied, .. } = did(false, true, || {
+        let made = Range {
+            id: RangeId(4),
+            start: Bytes::from_static(b"k3"),
+            end: Bytes::from_static(b"k5"),
+        };
+        let split = Command::Split {
+            key: Bytes::from_static(b"k3"),
+            right: 4,
+        };
+        vec![vec![split, merge_of(&first_descriptor(&made)), put()]]
+    });
+    assert_eq!(applied, BEFORE + 3, "L goes on: {told:?}");
+    let order = ["applied 4", "held 4", "applied 5", "let go 4"];
+    assert!(in_order(&told, &order), "{told:?}");
+    assert!(told.contains(&"applied 6".to_owned()), "{told:?}");
+}
+
+/// Two merges in one batch have the core one after the other, each for its own entry. What stands
+/// between them applies before the core is asked for again.
+// D-NNN: a merge gets the core of R from the `raft` task.
+#[test]
+fn two_merges_of_one_batch_have_the_core_one_after_the_other() {
+    let Did { told, applied, .. } = did(false, true, || {
+        let merge = || merge_of(&first_descriptor(&right()));
+        vec![vec![merge(), put(), merge(), put()]]
+    });
+    assert_eq!(applied, BEFORE + 4, "L goes on: {told:?}");
+    let first = [
+        "held 3",
+        "applied 4",
+        "let go 3",
+        "held 3",
+        "applied 6",
+        "let go 3",
+    ];
+    assert!(in_order(&told, &first), "{told:?}");
+    assert!(in_order(
+        &told,
+        &["applied 4", "applied 5", "held 3", "applied 6"]
+    ));
+    let holds = told.iter().filter(|one| *one == "held 3");
+    assert_eq!(holds.count(), 2, "{told:?}");
 }

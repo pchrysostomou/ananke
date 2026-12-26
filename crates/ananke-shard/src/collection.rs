@@ -309,6 +309,14 @@ impl Marks {
         lock(&self.0).get(&range).copied()
     }
 
+    /// Whether `range` has ended for good on this node, as one that a merge took in. No message of
+    /// it is answered and no chunk of it is staged. Where the merge has not applied yet its leader
+    /// goes on, and still writes to this node.
+    // D-NNN: one way to take a replica off a node.
+    pub(crate) fn ended(&self, range: RangeId) -> bool {
+        self.of(range).is_some_and(Mark::never)
+    }
+
     /// Every marked range with the generation of its mark, in order of the ranges: what a start
     /// states of them ([`TraceEvent::RangesRestated`](ananke_env::TraceEvent)).
     pub(crate) fn departed(&self) -> Vec<(u64, u64)> {

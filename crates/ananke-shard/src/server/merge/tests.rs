@@ -194,6 +194,7 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
         config: start.at,
     };
     let applier = ServerApplier {
+        failed_merges: Mutex::default(),
         env: env.clone(),
         id: ServerId(1),
         sock: Arc::new(sock),

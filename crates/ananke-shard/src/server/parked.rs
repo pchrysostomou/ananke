@@ -6,12 +6,18 @@
 //! install waits behind it, with R's core held since it was asked for.
 //!
 //! So the `raft` task gets R's core **before** it hands the entry over. The entry and every later
-//! job of L are *parked* here, in their order. R's core is asked for in its own queue of inputs
-//! ([`Local::MergeAsks`]), as a collection asks for it. There the question waits behind a persist,
-//! an install and a removal of R, and nothing else waits for it. When the question is stepped, the
-//! core is held and L's jobs go to the `apply` task, the `Merge` first.
+//! job of L are *parked* here, in their order. What stands before the entry goes to the `apply`
+//! task at once, and a marker behind it ([`ApplyWork::AsksForRight`]). When the task comes to the
+//! marker, all of that has applied, and only then R's core is asked for: a split of L that stands
+//! before the entry has made R by now, and the core stands still for the entry alone.
 //!
-//! The parking ends in every case:
+//! The question goes to R's core in its own queue of inputs ([`Local::MergeAsks`]), as a
+//! collection asks for it. There it waits behind a persist, an install and a removal of R, and
+//! nothing else waits for it. When it is stepped, the core is held and L's jobs go to the `apply`
+//! task, the `Merge` first.
+//!
+//! The marker asks whatever has become of L since. So the parking ends in every case, whether the
+//! marker is still in the queue then or the question is out:
 //!
 //! - this node holds no R, or R's core has gone by the time the question comes to it. The question
 //!   is then an input for a range that is not held, and the jobs go on without a core;
@@ -58,7 +64,8 @@ fn takes_in(entry: &Entry) -> Option<RangeId> {
 
 impl<E: Environment> ServerHost<E> {
     /// Hands `job` to the `apply` task, or parks it where a `Merge` of its range waits already or
-    /// is among its entries. What stands before the `Merge` goes at once.
+    /// is among its entries. What stands before the `Merge` goes at once, and behind it the marker
+    /// at which the `apply` task asks for R's core.
     pub(super) fn hand_over(&self, mut job: ApplyJob) {
         let left = job.range;
         let mut parked = lock(&self.parked);
@@ -103,7 +110,10 @@ impl<E: Environment> ServerHost<E> {
             },
         );
         drop(parked);
-        self.local.push(Local::MergeAsks { right, left, at });
+        self.jobs.push(ApplyJob {
+            range: left,
+            work: ApplyWork::AsksForRight { right, at },
+        });
     }
 
     /// The question for R's core has come to R's core: whether the `Merge` at `at` in the log of
@@ -128,7 +138,7 @@ impl<E: Environment> ServerHost<E> {
         }
     }
 
-    fn waits(&self, left: RangeId, at: Index) -> bool {
+    pub(super) fn waits(&self, left: RangeId, at: Index) -> bool {
         let parked = lock(&self.parked);
         parked
             .get(&left)
@@ -186,6 +196,11 @@ impl<E: Environment> ServerHost<E> {
 /// What the job of a `Merge` owes R's core, which the `raft` task held for it: the word that ends
 /// the hold. It is said when this is dropped, so every way out of the job says it, also where the
 /// replica of L has gone or an install of L went past the entry.
+///
+/// Both ends of today leave R on the node: the entry took nothing in, or it failed. One that takes
+/// R in needs a third, which is not here yet. It has to consume this without a word and to push
+/// [`install::SnapJob::TakenIn`], whose job says the word after `Task::forget`. Said when this is
+/// dropped, the word would let R's core go with its streams and files still there.
 pub(super) struct Owed {
     local: Queue<Local>,
     right: RangeId,

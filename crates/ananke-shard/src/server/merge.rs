@@ -281,6 +281,20 @@ impl<E: Environment> ServerHost<E> {
 }
 
 impl<E: Environment> ServerApplier<E> {
+    /// Whether `range` stands still at a `Merge` that failed here. The `apply` task takes none of
+    /// its entries then: each would only say once more that the one before it is missing. A
+    /// snapshot that has the `Merge` ends that. A take, a compaction record and a collection go on:
+    /// they apply nothing, and somebody waits for each.
+    // D-NNN: the entry applies, but for its body.
+    pub(super) fn stands_at_a_merge(&self, range: RangeId, store: &RaftStore<E>) -> bool {
+        let mut failed = lock(&self.failed_merges);
+        let stands = failed.get(&range).is_some_and(|at| store.applied() < *at);
+        if !stands {
+            failed.remove(&range);
+        }
+        stands
+    }
+
     /// Applies an entry of a merge on this replica of `range`, at `index`. The rule decides by
     /// what every replica of the range shares: the descriptor before the entry and the
     /// configuration at its index. The descriptor after it, and the record of an abort, go in one
