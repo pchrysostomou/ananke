@@ -151,7 +151,14 @@ impl Attempt {
     /// here if the answer is another than the state that `entry` at `index` left asks for: that the
     /// command is done if the range `serves` it, and else a refusal that names the range in that
     /// state.
-    fn answers(&mut self, entry: Entry, index: u64, away: u64, asked: &Command, serves: bool) {
+    pub(super) fn answers(
+        &mut self,
+        entry: Entry,
+        index: u64,
+        away: u64,
+        asked: &Command,
+        serves: bool,
+    ) {
         let limit = self.pair.cluster.sim.now() + STEP;
         let mut got = None;
         while got.is_none() && self.pair.cluster.sim.now() < limit {
@@ -175,8 +182,8 @@ impl Attempt {
         };
         if !right {
             self.pair.give_up(&format!(
-                "server {away}, which a snapshot brought over {entry:?} at {index}, answered \
-                 {asked:?} with {got:?}"
+                "server {away}, back after {entry:?} at {index}, answered {asked:?} as the leader \
+                 with {got:?}"
             ));
         }
     }

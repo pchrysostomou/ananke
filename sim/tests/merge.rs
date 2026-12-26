@@ -31,11 +31,11 @@ const FROZE: Duration = Duration::from_secs(1);
 const SERVES: Duration = Duration::from_millis(800);
 
 /// The longest that a freeze may last once a node that crashed at one of the four entries is back.
-/// The most of 4,000 runs was 494 ms. The bound leaves room for five more proposals that the network
+/// The most of 4,000 runs was 446 ms. The bound leaves room for five more proposals that the network
 /// loses, 100 ms each.
 const FROZE_ONCE_BACK: Duration = Duration::from_secs(1);
 /// The longest that a range may take to serve again after the thaw of such a run. The node can be
-/// down still, and its ranges without a leader. The most of 4,000 runs was 587 ms. The bound leaves
+/// down still, and its ranges without a leader. The most of 4,000 runs was 586 ms. The bound leaves
 /// room for two more gets that find no answer and are given up after 250 ms each.
 const SERVES_ONCE_BACK: Duration = Duration::from_millis(1_100);
 
@@ -160,7 +160,7 @@ fn a_write_that_the_network_doubles_around_a_freeze_takes_effect_once() {
 /// What a run with a crash showed.
 struct Recovered {
     moment: Moment,
-    /// How long the freeze lasted after the node was back.
+    /// How long the freeze lasted after the node was back, over the time that the driver held it.
     froze: Duration,
     /// How long after the thaw an operation returned, on each range.
     serves: [Option<Duration>; 2],
@@ -182,7 +182,7 @@ fn recovered(seed: u64, entry: Entry) -> Result<Recovered, String> {
     after.healed = crashed.again;
     Ok(Recovered {
         moment: crashed.crash.moment,
-        froze: freeze.lasted(after),
+        froze: freeze.lasted(after).saturating_sub(crashed.held),
         serves: [LEFT, RIGHT].map(|range| run.serves_after(range, ended)),
     })
 }
@@ -232,15 +232,17 @@ fn a_crash_at(entry: Entry) {
 
 /// **A node crashes at `MergeBegin`**, on every seed: before the entry's batch is on its disk,
 /// between the batch and its record, or after that. It is the leader of either range, or the node
-/// that leads neither. It comes back with the state that its disk holds, the attempt goes on and is
-/// given up. The freeze ends within [`FROZE_ONCE_BACK`] of the node's start, and each range serves
-/// again within [`SERVES_ONCE_BACK`] of the thaw. Every check of the case without a crash is asked.
+/// that leads neither. It comes back with the state that its disk holds, and as L's leader it refuses
+/// a change of voters. The attempt goes on and is given up. The freeze ends within
+/// [`FROZE_ONCE_BACK`] of the node's start, over the time that the driver holds it, and each range
+/// serves again within [`SERVES_ONCE_BACK`] of the thaw. Every check of the case without a crash is
+/// asked.
 #[test]
 fn a_node_that_crashes_as_a_merge_begins_comes_back_with_what_it_wrote() {
     a_crash_at(Entry::Begin);
 }
 
-/// **A node crashes at `Subsume`**, as at `MergeBegin`.
+/// **A node crashes at `Subsume`**, as at `MergeBegin`. It refuses the change as R's leader.
 #[test]
 fn a_node_that_crashes_as_a_range_is_frozen_comes_back_with_what_it_wrote() {
     a_crash_at(Entry::Freeze);

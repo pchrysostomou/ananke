@@ -393,17 +393,20 @@ or meta names another. It goes to another voter because a replica refuses by its
 descriptor whether it leads or not: one that is cut off from the others stays frozen when
 the freeze has ended.
 
-So a read goes. A write does not, because a frozen range's refusal is not final: a freeze
-can end, and the server keeps no record of the write that it refused. The network can bring
-a copy of the request after the freeze, and the server would propose it, beside the write
-under a new number. So a new number needs a final refusal: the range's own descriptor in it
-is at least as new as the one that the request named and does not hold the key, or another
-range in it holds the key at a newer generation. And as before, every send of the number
-went to the server that refuses. Until then the write keeps its number and the range, waits
-as above, and goes back to the server that refused it. After a completed merge that server
-gives the final refusal, or none if a copy was proposed there between two freezes. An
-operation ends at its deadline and is sent nowhere after it. A write that is still waiting
-then is abandoned as pending, and the client's next operation on the range asks meta first.
+So a read goes. A write does not, because a frozen range's refusal is not final: a
+freeze can end, and the server keeps no record of the write that it refused. The network
+can bring a copy of the request after the freeze, and the server would propose it,
+beside the write under a new number. So a new number needs a final refusal: the range's
+own descriptor in it is at least as new as the one that the request named and does not
+hold the key, or another range in it holds the key at a newer generation. And as before,
+every send of the number went to the server that refuses. Until then the write keeps its
+number and the range, waits as above, and goes back to the server that refused it. After
+a completed merge that server gives the final refusal, or none if it has proposed the
+write itself: between two freezes, or before the freeze, which then made the entry
+nothing at its apply. Such a write is refused once and hears nothing after that, so its
+client abandons it as pending. An operation ends at its deadline and is sent nowhere
+after it. A write that is still waiting then is abandoned as pending, and the client's
+next operation on the range asks meta first.
 
 ## 4. Multi-raft: one ticker, batched frames, and what breaks at 1 000 and 10 000 ranges
 
@@ -1773,13 +1776,15 @@ only when its consequence lands.
     begun: h }`, or a start's statement of L that only an abort of `h` leaves. That one is
     at an applied index above `h`, is `Live`, and is otherwise the last descriptor shown of
     L below that index, which was `Merging` with `h`; a merge raises the generation and
-    moves the end. A crash between the abort's batch and its record leaves no other trace
-    of it. A merge and an unfreeze of one freeze or of one attempt are a violation
-    whichever comes first; so are a merge and an abort of one attempt. Where a crash cut
-    the record of a freeze, a merge or an unfreeze, the next descriptor that shows it
-    counts (D-244). The first clause sees an unfreeze whose apply lands before any abort of
-    its attempt took effect; the proposal itself is not traced, so an unfreeze proposed
-    early whose apply happens to follow the abort is seen only if the merge wins. Cheap.
+    moves the end. A crash between the abort's batch and its record leaves no other trace of
+    it. An unfreeze whose L and `h` are not those of the freeze at `f`, where the trace has
+    shown that freeze, is a violation too. A merge and an unfreeze of one freeze or of one
+    attempt are a violation whichever comes first; so are a merge and an abort of one
+    attempt. Where a crash cut the record of a freeze, a merge or an unfreeze, the next
+    descriptor that shows it counts (D-244). The first clause sees an unfreeze whose apply
+    lands before any abort of its attempt took effect; the proposal itself is not traced, so
+    an unfreeze proposed early whose apply happens to follow the abort is seen only if the
+    merge wins. Cheap.
 13. **Incoming voters are caught up** (a rule fold, D-029). Fold `RaftChangeAccepted`,
     `RaftLearnerRound`, the leader's `RaftProgressReset` and `RaftConfig`, and what each
     learner takes into its log, by its terms. At a leader's `RaftConfig` that is joint and adds

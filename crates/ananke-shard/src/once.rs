@@ -153,6 +153,10 @@ pub fn counts(reply: &Reply, from_target: bool, names_range: bool) -> bool {
 /// Where the same answer names the range that took this one in, the freeze ends no more, and it is
 /// final. Neither is the refusal of a replica that lags behind the descriptor that the client went
 /// by: it holds the key once it has caught up.
+///
+/// **This holds while no merge applies.** One that gives a range a key back which it had lost by a
+/// split ends it for the requests from before that split, so the range has to refuse those from
+/// then on. That comes with the merge itself.
 // D-NNN
 #[must_use]
 pub fn is_final(refusal: &[RangeDescriptor], range: RangeId, generation: u64, key: &[u8]) -> bool {

@@ -31,7 +31,8 @@ type Freeze = (u64, u64);
 /// The clauses of check 12. Each keeps its own first violation (D-191).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FreezeClause {
-    /// A range is unfrozen only after an abort of the attempt that froze it.
+    /// A range is unfrozen only after an abort of the attempt that froze it, and in the name of that
+    /// attempt.
     AbortBeforeUnfreeze,
     /// One freeze does not end by a merge and by an unfreeze.
     MergeOrUnfreeze,
@@ -280,6 +281,14 @@ impl Merges {
     }
 
     fn unfreeze(&mut self, freeze: Freeze, attempt: Attempt, at: Instant) {
+        let shown = self.freezes.get(&freeze);
+        let froze = shown.map_or(attempt, |frozen| (frozen.into, frozen.begun));
+        if froze != attempt {
+            self.fail(
+                FreezeClause::AbortBeforeUnfreeze,
+                unfrozen_for_another(freeze, attempt, froze),
+            );
+        }
         if self.aborted.get(&attempt) != Some(&freeze.0) {
             self.fail(
                 FreezeClause::AbortBeforeUnfreeze,
@@ -439,6 +448,14 @@ fn both_ends(attempt: Attempt, right: u64) -> String {
         "one end of an attempt: the attempt at {} of range {} on range {right} was merged and \
          aborted",
         attempt.1, attempt.0
+    )
+}
+
+fn unfrozen_for_another(freeze: Freeze, attempt: Attempt, froze: Attempt) -> String {
+    format!(
+        "a freeze ends by its merge or its abort: range {} was unfrozen from its freeze at {} for \
+         the attempt at {} of range {}, and the one at {} of range {} had frozen it",
+        freeze.0, freeze.1, attempt.1, attempt.0, froze.1, froze.0
     )
 }
 
@@ -757,6 +774,27 @@ mod tests {
         assert_eq!(steps(late.clone()), [AbortBeforeUnfreeze]);
         late.pop();
         assert_eq!(steps(late), []);
+    }
+
+    #[test]
+    fn an_unfreeze_names_the_attempt_that_froze_the_range() {
+        // Both attempts were given up, so either has its abort.
+        let after = |named: u64| {
+            let first = [begins(1, 10), freezes(2, 10, 20), aborts(1, 10, 12)];
+            let second = [unfreezes(2, 10, 20, 22), begins(1, 30), freezes(2, 30, 40)];
+            let end = [aborts(1, 30, 32), unfreezes(2, named, 40, 42)];
+            fold(first.into_iter().chain(second).chain(end))
+        };
+        assert_eq!(broken(&after(30)), []);
+        let other = after(10);
+        assert_eq!(broken(&other), [AbortBeforeUnfreeze]);
+        let said = other
+            .verdict()
+            .expect_err("a thaw in another attempt's name");
+        assert!(
+            said.contains("the one at 30 of range 4 had frozen it"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -1194,6 +1232,13 @@ mod tests {
         }
 
         fn unfreeze(&mut self, freeze: Freeze, attempt: Attempt, at: Instant) {
+            let all = self.said.freezes.values();
+            let shown = all.filter(|frozen| (frozen.range, frozen.index) == freeze);
+            let froze = shown.map(|frozen| (frozen.into, frozen.begun)).next();
+            if let Some(froze) = froze.filter(|froze| *froze != attempt) {
+                let what = unfrozen_for_another(freeze, attempt, froze);
+                self.said.fail(AbortBeforeUnfreeze, what);
+            }
             if self.said.aborted.get(&attempt) != Some(&freeze.0) {
                 let what = format!(
                     "a freeze ends by its merge or its abort: range {} was unfrozen from its \

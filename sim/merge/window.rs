@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, NodeId, RangeState, TraceEvent};
+use ananke_env::{ApplyEffect, Instant, NodeId, RangeState, TraceEvent};
 use ananke_raft::apply::{Command, Outcome, user_key_of};
 use ananke_raft::client::Reply;
 use ananke_shard::descriptor::RangeDescriptor;
@@ -120,6 +120,10 @@ pub fn split_in_the_window(seed: u64) -> Asked {
         "the split at {at} came before the freeze at {frozen}"
     );
     attempt.take(Entry::Freeze);
+    assert_eq!(
+        attempt.frozen, frozen,
+        "the split at {at} stood behind another freeze"
+    );
     attempt.is_not_cut(at, from);
     attempt.take(Entry::Abort);
     attempt.take(Entry::Unfreeze);
@@ -217,8 +221,8 @@ impl Attempt {
         (leader, index, answer)
     }
 
-    /// The split at `at` has applied on every server, and R is whole and frozen as before it. `from` is
-    /// a record from before R's freeze.
+    /// The split at `at` has applied as nothing on every server, and R is whole and frozen as before
+    /// it. `from` is a record from before R's freeze.
     fn is_not_cut(&mut self, at: u64, from: usize) {
         let mut applied = BTreeMap::new();
         let all = watch(&mut self.pair.cluster.sim, from, STEP, SLICE, |record| {
@@ -226,10 +230,16 @@ impl Attempt {
                 server,
                 range: RIGHT,
                 index,
+                effect,
                 ..
             } = &record.event
                 && *index == at
             {
+                assert_eq!(
+                    *effect,
+                    ApplyEffect::Refused,
+                    "R's entry at {at} applied as a split on server {server}"
+                );
                 applied.insert(*server, record.at);
             }
             (applied.len() == self.pair.cluster.nodes.len()).then_some(())

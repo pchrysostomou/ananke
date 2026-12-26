@@ -585,6 +585,11 @@ pub fn doubled_write(seed: u64) -> Doubled {
     pair.returns(1);
     pair.client(others, 2, cache(), Some(vec![get(), put("v")]));
     pair.returns(3);
+    assert_eq!(
+        raft::leader_of_range(&pair.cluster.sim, RIGHT),
+        leader,
+        "seed {seed}: the copy comes to a server that leads no more"
+    );
     let from = pair.cluster.sim.trace_len();
     let released = pair.cluster.sim.release_frames(writer, server);
     assert_eq!(released, 1, "seed {seed}: no copy was kept");

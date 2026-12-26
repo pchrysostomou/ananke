@@ -406,16 +406,23 @@ pub struct Crashed {
     pub crash: Crash,
     /// When the node started again.
     pub again: Instant,
+    /// How long the driver kept [`RIGHT`] frozen to ask the node for a change of its voters.
+    pub held: Duration,
 }
 
 /// One attempt at a merge that is given up while the clients work, and a node that crashes at
 /// `entry` as [`Crash::drawn`] says. The attempt goes on once every node has the entry, and the run
 /// ends two seconds after its last entry.
 ///
+/// Where `entry` leaves its range merging or frozen, the node leads the range next and is asked for
+/// a change of its voters. A leader takes or refuses one by the descriptor that it has in memory,
+/// and what it states in the trace says nothing of that.
+///
 /// # Panics
 ///
-/// If the node comes back with another state than its disk had at that moment, or if an entry does
-/// not take effect on every node.
+/// If the node comes back with another state than its disk had at that moment, if it answers the
+/// change with anything but a refusal that names that state, or if an entry does not take effect on
+/// every node.
 #[must_use]
 pub fn crash_at(seed: u64, entry: Entry) -> Crashed {
     let crash = Crash::drawn(seed, entry);
@@ -435,9 +442,16 @@ pub fn crash_at(seed: u64, entry: Entry) -> Crashed {
     attempt.pair.run_for(crash.down);
     let again = attempt.comes_back(crash, victim, index);
     attempt.settles(entry, index, from, victim, crashed);
+    let settled = attempt.pair.cluster.sim.now();
+    if matches!(entry, Entry::Begin | Entry::Freeze) {
+        let change = Command::Change { voters: vec![1, 2] };
+        attempt.answers(entry, index, victim, &change, false);
+    }
+    let asked = attempt.pair.cluster.sim.now().duration_since(settled);
+    let mut held = Duration::ZERO;
     match entry {
         Entry::Begin => attempt.begun = index,
-        Entry::Freeze => attempt.frozen = index,
+        Entry::Freeze => (attempt.frozen, held) = (index, asked),
         Entry::Abort | Entry::Unfreeze => {}
     }
     for after in Entry::ALL.into_iter().filter(|after| *after > entry) {
@@ -448,5 +462,6 @@ pub fn crash_at(seed: u64, entry: Entry) -> Crashed {
         run: attempt.pair.end(),
         crash,
         again,
+        held,
     }
 }
