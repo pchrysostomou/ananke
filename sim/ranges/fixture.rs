@@ -16,7 +16,7 @@ use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::Variants;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
-use ananke_shard::movement::{MoveDriver, MoveStart};
+use ananke_shard::movement::{MoveDriver, MoveStart, PATIENCE};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
@@ -30,7 +30,7 @@ use crate::raft::{self, server_addr};
 pub(crate) struct Cluster {
     pub(crate) sim: Sim,
     pub(crate) nodes: Vec<(NodeId, ServerConfig)>,
-    operator: NodeId,
+    pub(crate) operator: NodeId,
     seq: u64,
 }
 
@@ -202,6 +202,12 @@ pub(crate) fn add(node: u64, address: impl ToString) -> Command {
 pub(crate) enum MoveResult {
     Finished(RebalancePhase),
     Ineligible,
+    /// The destination still holds a replica.
+    // D-234
+    Occupied,
+    /// The range's leader has another descriptor.
+    // D-234
+    Changed,
 }
 
 /// Runs the operator's move on a socket of its own, and hands back where its result will
@@ -249,13 +255,14 @@ async fn drive_move<E: Environment>(
     )
     .await?
     .with_variants(variants);
-    let bound = Duration::from_secs(2);
     let mut attempt = match driver
-        .begin(initial, ServerId(from), ServerId(to), bound)
+        .begin(initial, ServerId(from), ServerId(to), PATIENCE)
         .await?
     {
         MoveStart::Started(attempt) => attempt,
         MoveStart::Ineligible => return Ok(MoveResult::Ineligible),
+        MoveStart::Occupied => return Ok(MoveResult::Occupied),
+        MoveStart::Changed => return Ok(MoveResult::Changed),
         MoveStart::Unavailable => {
             return Err(io::Error::other(
                 "the operator could not reach the range or destination",
