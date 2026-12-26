@@ -47797,6 +47797,9 @@ last of them, under the same bound. No commit waits for any of this.
   The leader took such a server for one that is gone, and would have fed it the same snapshot again.
 - A stream that was given up holds nothing back, nor does the next one to the same server until something has come from it. A server
   that is gone would otherwise hold the log at its bound for ever, since the leader begins a new stream at once.
+- A stream that fails because the leader has no usable checkpoint asks for a new one at once, also while another stream goes on. The
+  log is still not dropped past the snapshot of that other stream. With `SharedSnapshotDir` a take empties the directory that a stream
+  at the same index reads. The stream fails and asks for one more take, and on seed 680 a leader takes several times in a row by this.
 
 **Not chosen.** Way 1 of the issue, to keep taking snapshots and only keep the entries: it writes checkpoints that nobody uses.
 Way 3, to count a learner's rounds and give up: it names the problem and does not repair it.
@@ -47841,6 +47844,8 @@ whether the other one was still behind or was not elected, and takes writes agai
 - A second request for the same server does not lengthen the time. One for another server begins a hand-over of its own.
 - A split that is refused for this takes no range id.
 - The trace has two new events, `RaftHandOver` when it begins and `RaftHandOverEnded` when the leader was not replaced.
+- What a node says of its replicas (D-246) follows this. A leader whose time ended before `TimeoutNow` left says no longer that it
+  hands over. The run that lays these answers beside the trace reads the two events, and asks its leader several times now.
 
 **Figures.** 1,000 seeds of each of five sweeps ([run](https://github.com/pchrysostomou/ananke/actions/runs/51938457784)):
 
@@ -48322,11 +48327,13 @@ seconds at 10,000 seeds, by D-206's recipe on three machines
   given. On its seed 129, which draws (d), range 2 splits twice, at entries 61 and 139 of its log, and both right halves
   get the id 19 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51960508466)). Then a follower of the first
   one acknowledges more than the second one's leader has. `last - progress.matched` in `crates/ananke-raft/src/core.rs`
-  went below zero, and the run ended in a panic before check 18 could read it. Such a follower is not behind, so the
-  difference stops at zero now. No correct node gives an id twice, and none goes through this. The seed is caught by
+  went below zero, and the run ended in a panic before check 18 could read it. Here the difference was first made to
+  stop at zero. D-251 goes further, and the server has its rule alone: the leader leaves such an answer out, so the
+  difference cannot go below zero, and the line in the core is as it was. What follows was measured with the
+  difference that stops at zero. No correct node gives an id twice, and none goes through this. The seed is caught by
   check 18 like the others ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962088176); its page is red
   for a third case that never ran, since its patch did not apply), and
-  `an_answer_that_says_more_than_the_log_holds_stops_no_leader` holds the core: with the difference as it was it is red
+  `an_answer_that_says_more_than_the_log_holds_stops_no_leader` holds the core: with neither of the two it is red
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962187785)). A follower that acknowledges all that it
   has, and not only what it was sent, comes to that line too. With one, the old line panics on six seeds of the first
   1,000 of the membership sweep. The new one lets the run go on, and the check on a commit's majority names eleven,
