@@ -47256,6 +47256,20 @@ record by record.
   thousand seeds, on two machines and beside the reference test (D-206; run 51937468536), and two more in the
   same way (run 51947885557). All rows are divided again, and each of the 24 shards goes from 8,016 to 8,398 CPU
   seconds.
+- **The first ten thousand seeds** (run 51967569430, on 3a00cac8) were red in three of these tests, by two mistakes
+  of the tests themselves. What the servers did was right. A directed test takes a tenth of a tier, so its seeds
+  100 to 999 ran there for the first time.
+  - *Seed 861* of the two runs in which node 4 falls silent. Their driver has the network keep node 4's first answer.
+    It looked for that answer in the microsecond before the last byte was written, when nothing is under way yet. It
+    lets one look pass first now, as `sim/lease.rs` does.
+  - *Seeds 101, 507 and 655* of the leader that is deaf to its placeholder's rejections (D-180). The network brought
+    the request for the change twice. The leader accepts the second one too, since it asks for what is under way, and
+    it gives the change up ten timeouts after the first. The test counted from the second one, 1.985 to 1.987 s, where
+    1.99 s is the least. It counts from the first now, which makes 1.9905 to 1.9912 s. A library test holds that, and
+    is red where the count begins again.
+
+  The 30 tests of `sim/tests/collection.rs` and the test of the deaf leader ran again on all thousand seeds of the
+  night and are green (runs 51972988801 and 51974356062).
 
 ### What holds it
 

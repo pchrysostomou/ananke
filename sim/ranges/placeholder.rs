@@ -945,8 +945,9 @@ impl Cut {
         let mut routed = self.arm.has_a_route().then(Instant::default);
         let mut may_have_a_route = routed.is_some();
         let mut heard = false;
-        // Since when the leader has waited for a word of node 5.
-        let mut waits: Option<Instant> = None;
+        // The term in which the leader took the change that adds node 5, and since when it has
+        // waited for a word of node 5.
+        let mut waits: Option<(u64, Instant)> = None;
         for (i, record) in self.records.iter().enumerate() {
             // A frame may be sent before the restart and arrive after it.
             if let TraceEvent::MessageSent {
@@ -1086,22 +1087,28 @@ impl Cut {
                     heard |= refusals > 0;
                     let messages = frames.get(id).into_iter().flatten();
                     if messages.filter(|(range, _)| *range == JOINED).count() > 0 {
-                        waits = waits.map(|_| record.at);
+                        waits = waits.map(|(term, _)| (term, record.at));
                     }
                 }
+                // The network can bring the request twice. The leader accepts the second one too,
+                // since it asks for what is under way, and has waited since the first.
                 TraceEvent::RaftChangeAccepted {
                     range: JOINED,
                     voters,
+                    term,
                     ..
-                } if on(record, LEADER) && voters.contains(&HOLDER) => {
-                    waits = Some(record.decided);
+                } if on(record, LEADER)
+                    && voters.contains(&HOLDER)
+                    && waits.is_none_or(|(of, _)| of != *term) =>
+                {
+                    waits = Some((*term, record.decided));
                 }
                 TraceEvent::RaftChangeGivenUp {
                     range: JOINED,
                     silent,
                     ..
                 } => {
-                    let (Some(since), None, HOLDER, true) =
+                    let (Some((_, since)), None, HOLDER, true) =
                         (waits, traffic.gave_up_after, *silent, on(record, LEADER))
                     else {
                         return Err(format!("a change that nobody waits for: {record:?}"));
@@ -2153,5 +2160,33 @@ mod tests {
             run.check().expect_err("nobody was compared"),
             "seed 0: check 13 compared the logs of 0 incoming voters, and the run took on 4"
         );
+    }
+
+    /// The network can bring the request for a change twice, and the leader accepts the second one
+    /// too: it asks for what is under way. The time after which the leader gives the change up runs
+    /// from the first. Seed 0's leader is given the second one here three ticks after the first,
+    /// and has waited as long as before.
+    // D-245
+    #[test]
+    fn a_change_that_is_asked_for_twice_waits_since_the_first_time() {
+        let mut run = cut(0, Arm::Dropped).expect("the cut is built");
+        let once = run.check().expect("the run passes").gave_up_after;
+        assert!(once.is_some(), "node 4 gives the change up");
+        let accepted = |record: &&TraceRecord| {
+            matches!(
+                &record.event,
+                TraceEvent::RaftChangeAccepted { range: JOINED, voters, .. }
+                    if voters.contains(&HOLDER)
+            )
+        };
+        assert_eq!(run.records.iter().filter(accepted).count(), 1);
+        let mut second = run.records.iter().find(accepted).expect("one").clone();
+        second.at += 3 * TICK;
+        second.decided = second.at;
+        let to = run.records.partition_point(|record| record.at < second.at);
+        assert!(run.inside.contains(&to), "node 5 is cut off by then");
+        run.records.insert(to, second);
+        run.inside.end += 1;
+        assert_eq!(run.check().expect("the run passes").gave_up_after, once);
     }
 }
