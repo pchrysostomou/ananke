@@ -135,18 +135,21 @@ impl MoveBound {
                 self.quarantined.insert((*range, *server));
             }
             TraceEvent::RangeCreated { range, .. } => {
-                self.made.extend(here(range));
-                self.removed.retain(|replica| here(range) != Some(*replica));
+                if let Some(replica) = here(range) {
+                    self.made.insert(replica);
+                    self.removed.remove(&replica);
+                }
             }
             // The node holds it, whatever became of its `RangeCreated`: a crash can cut that record.
             TraceEvent::RaftRecovered { server, range, .. } => {
                 self.removed.remove(&(*range, *server));
             }
             TraceEvent::RangeRemoved { range, .. } => {
-                self.made.retain(|replica| here(range) != Some(*replica));
-                self.quarantined
-                    .retain(|replica| here(range) != Some(*replica));
-                self.removed.extend(here(range));
+                if let Some(replica) = here(range) {
+                    self.made.remove(&replica);
+                    self.quarantined.remove(&replica);
+                    self.removed.insert(replica);
+                }
             }
             _ => return,
         }

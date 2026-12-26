@@ -181,10 +181,9 @@ impl ReaddWindow {
             .entry((range, node))
             .or_default()
             .insert(incarnation);
-        for (&(group, _), leader) in &mut self.leaders {
-            if group == range {
-                leader.admitted.remove(&node);
-            }
+        // D-NNN: the range's own leaders, which stand side by side.
+        for (_, leader) in self.leaders.range_mut((range, 0)..=(range, u64::MAX)) {
+            leader.admitted.remove(&node);
         }
     }
 

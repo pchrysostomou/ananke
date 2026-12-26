@@ -895,12 +895,26 @@ fn recorded(records: Vec<(Option<u64>, TraceEvent)>) -> Vec<TraceRecord> {
 /// refusal speak of every replica of a node.
 const ABOUT_A_NODE: [&str; 2] = ["NodeCrashed", "RaftRefused"];
 
-/// A record costs the Raft checks the same steps at 10, 100 and 1,000 ranges.
+/// The records of a run that a test's generator writes.
+type Written = fn(legal::Run) -> Vec<(Option<u64>, TraceEvent)>;
+
+/// A record costs the Raft checks the same steps at 10, 100 and 1,000 ranges, of a run in which
+/// ranges split and nodes start again.
 #[test]
 fn a_record_costs_the_raft_checks_the_same_at_a_thousand_ranges_as_at_ten() {
+    the_raft_checks_cost_the_same(legal::Run::records);
+}
+
+/// The same of a run in which every range moves a replica.
+#[test]
+fn a_record_of_a_move_costs_the_raft_checks_the_same_at_a_thousand_ranges_as_at_ten() {
+    the_raft_checks_cost_the_same(legal::Run::moves);
+}
+
+fn the_raft_checks_cost_the_same(run: Written) {
     let mut now = Vec::new();
     for ranges in [10, 100, 1000] {
-        let records = legal::Run::new(ranges, 8).records();
+        let records = run(legal::Run::new(ranges, 8));
         let mut checker = Checker::for_membership(3, 10);
         now.push(cost_of_raft(&records, |record| checker.push(record)));
         assert_eq!(checker.verdict(), Ok(()), "{ranges} ranges");
@@ -931,9 +945,19 @@ const ABOUT_ITS_RANGES: [&str; 3] = ["NodeCrashed", "RaftRefused", "RangesRestat
 /// The same of the checks of the range layer.
 #[test]
 fn a_record_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
+    the_range_checks_cost_the_same(legal::Run::records);
+}
+
+/// The same of a run in which every range moves a replica.
+#[test]
+fn a_record_of_a_move_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
+    the_range_checks_cost_the_same(legal::Run::moves);
+}
+
+fn the_range_checks_cost_the_same(run: Written) {
     let mut now = Vec::new();
     for ranges in [10, 100, 1000] {
-        let records = recorded(legal::Run::new(ranges, 8).records());
+        let records = recorded(run(legal::Run::new(ranges, 8)));
         let mut checker = range_checks::Checker::new(true);
         now.push(cost(
             &records,

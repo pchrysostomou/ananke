@@ -1,10 +1,11 @@
 //! A small generator of legal records: what three nodes trace that hold every range between
 //! them, for `sim/tests/steps.rs`. It writes what the checks of the Raft layer and of the range
-//! layer read of ranges that elect, commit, serve, split and start again, and leaves out
-//! everything else.
+//! layer read of ranges that elect, commit, serve, split, start again and move a replica, and
+//! leaves out everything else.
 
 use ananke_env::{
-    ApplyEffect, ClientOp, MetaDescriptor, NodeId, RangeCause, RangeState, RecoveredAs, TraceEvent,
+    ApplyEffect, ClientOp, MetaDescriptor, NodeId, RangeCause, RangeRemovedCause, RangeState,
+    RebalancePhase, RecoveredAs, RemovalKept, TraceEvent,
 };
 use ananke_raft::apply::user_key;
 use ananke_raft::store::KeyPrefix;
@@ -38,6 +39,10 @@ fn key_of(range: u64) -> Bytes {
 
 /// The nodes. Each holds a replica of every range.
 const NODES: [u64; 3] = [1, 2, 3];
+/// The node that joins with nothing, and to which a range moves a replica.
+const JOINS: u64 = 4;
+/// The node whose operator asks for the moves.
+const OPERATOR: u64 = 5;
 
 /// What kind of record `event` is: its name, and for a snapshot whether the replica took it or
 /// was given it.
@@ -166,22 +171,23 @@ impl Run {
         );
     }
 
-    /// The three replicas of the meta range apply an entry that names `ranges`.
-    fn named(&mut self, index: u64, generation: u64, ranges: &[u64]) {
-        let named = |range: &u64| {
-            let (start, end) = Self::span(*range, generation > 1);
-            MetaDescriptor {
-                range: *range,
-                won: vec![(start.clone(), end.clone())],
-                start,
-                end,
-                generation,
-                voters: NODES.to_vec(),
-            }
-        };
-        let descriptors: Vec<_> = ranges.iter().map(named).collect();
+    /// What the meta range holds of `range`.
+    fn meta(range: u64, generation: u64, split: bool, voters: &[u64]) -> MetaDescriptor {
+        let (start, end) = Self::span(range, split);
+        MetaDescriptor {
+            range,
+            won: vec![(start.clone(), end.clone())],
+            start,
+            end,
+            generation,
+            voters: voters.to_vec(),
+        }
+    }
+
+    /// The three replicas of the meta range apply an entry that writes `descriptors`.
+    fn named(&mut self, index: u64, descriptors: &[MetaDescriptor]) {
         for node in NODES {
-            let descriptors = descriptors.clone();
+            let descriptors = descriptors.to_vec();
             self.say(node, TraceEvent::MetaApplied { index, descriptors });
         }
     }
@@ -276,7 +282,8 @@ impl Run {
             };
             self.say(server, apply);
         }
-        self.named(self.ranges + range, 2, &[range, right]);
+        let both = [range, right].map(|range| Self::meta(range, 2, true, &NODES));
+        self.named(self.ranges + range, &both);
     }
 
     fn recovered(&mut self, node: u64, range: u64, incarnation: u64, last: (u64, u64)) {
@@ -386,6 +393,272 @@ impl Run {
         }
     }
 
+    /// Every replica is made and every range elects a leader, which commits its entries, one range
+    /// after the other at each index. Gives back the ranges.
+    fn begun(&mut self) -> Vec<u64> {
+        let ranges: Vec<u64> = (1..=self.ranges).collect();
+        for node in NODES {
+            for &range in &ranges {
+                self.created(node, range, 1, (0, 0));
+            }
+            self.restated(node, 1, ranges.clone());
+        }
+        for &range in &ranges {
+            let [leader, voter, _] = Self::cast(range);
+            self.elected(range, 1, leader, voter, 0);
+            self.named(range, &[Self::meta(range, 1, false, &NODES)]);
+        }
+        for index in 1..=self.entries {
+            for &range in &ranges {
+                self.committed(range, 1, Self::cast(range)[0], index);
+            }
+        }
+        ranges
+    }
+
+    /// The records of a run in which node 4 starts with nothing and every range, one after the
+    /// other, moves the replica there of the node that leads it never.
+    pub fn moves(mut self) -> Vec<(Option<u64>, TraceEvent)> {
+        let ranges = self.begun();
+        self.restated(JOINS, 1, Vec::new());
+        for range in ranges {
+            self.moved(range);
+        }
+        self.records
+    }
+
+    /// `range` moves a replica to node 4, in the order in which `sim/move.rs` has a move happen:
+    /// the operator asks, the leader takes the change and has no route yet, node 4 makes a
+    /// placeholder and is given a snapshot, follows the log and has caught up, and the joint
+    /// configuration and the last one commit. Then the node that was left asks the leader and
+    /// removes its replica. Frames to node 4 are held once, and it is paused once.
+    fn moved(&mut self, range: u64) {
+        let last = self.entries;
+        let [leader, voter, from] = Self::cast(range);
+        let mut voters = vec![leader, voter, JOINS];
+        voters.sort_unstable();
+        let phase = |phase| TraceEvent::RebalanceMove {
+            range,
+            from,
+            to: JOINS,
+            phase,
+        };
+        let node = |id: u64| NodeId::new(u32::try_from(id).expect("small"));
+        let state = |server, log_keys| TraceEvent::RaftSnapshotState {
+            server,
+            range,
+            last_index: last,
+            last_term: 1,
+            applied: last,
+            user_keys: 1,
+            user_digest: range,
+            log_keys,
+        };
+        let snapshot = |server, taken| TraceEvent::RaftSnapshot {
+            server,
+            range,
+            last_index: last,
+            last_term: 1,
+            taken,
+        };
+        self.say(OPERATOR, phase(RebalancePhase::Began));
+        let change = TraceEvent::RaftChangeAccepted {
+            range,
+            voters: voters.clone(),
+            applied: last,
+            term: 1,
+        };
+        self.say(leader, change);
+        let unrouted = TraceEvent::FrameUnrouted {
+            server: leader,
+            range,
+            to: JOINS,
+            answer: false,
+        };
+        self.say(leader, unrouted);
+        self.say(JOINS, TraceEvent::RangeReplicaCreated { range });
+        self.say(leader, snapshot(leader, true));
+        self.say(leader, state(leader, 3));
+        self.committed(range, 1, leader, last + 1);
+
+        let (start, end) = Self::span(range, false);
+        let log = KeyPrefix::group(range).span();
+        let switch = TraceEvent::SpanInstalled {
+            manifest: range,
+            spans: vec![(log.start, log.end), (start.clone(), end.clone())],
+            seq: range,
+            removed: Vec::new(),
+            rewritten: Vec::new(),
+            added: vec![(range, start.clone(), end.clone())],
+            repair: None,
+        };
+        self.say(JOINS, switch);
+        let incarnation = 1_000_000_000 + range * 10 + JOINS;
+        let created = TraceEvent::RangeCreated {
+            range,
+            cause: RangeCause::Snapshot,
+            parent: None,
+            start: start.clone(),
+            end: end.clone(),
+            generation: 1,
+            voters: NODES.to_vec(),
+            floor_index: last,
+            floor_term: 1,
+            incarnation,
+        };
+        self.say(JOINS, created);
+        self.say(JOINS, snapshot(JOINS, false));
+        self.say(JOINS, state(JOINS, 0));
+        self.recovered(JOINS, range, incarnation, (last, 1));
+
+        let (from_leader, to_joining) = (node(leader), node(JOINS));
+        let (held, released) = (
+            TraceEvent::FramesHeld {
+                from: from_leader,
+                to: to_joining,
+                frames: 1,
+            },
+            TraceEvent::FramesReleased {
+                from: from_leader,
+                to: to_joining,
+                frames: 1,
+            },
+        );
+        self.say(leader, held);
+        self.say(leader, released);
+        self.say(JOINS, TraceEvent::NodePaused { node: to_joining });
+        self.say(JOINS, TraceEvent::NodeResumed { node: to_joining });
+
+        let reset = TraceEvent::RaftProgressReset {
+            server: leader,
+            range,
+            follower: JOINS,
+            incarnation,
+        };
+        self.say(leader, reset);
+        let started = TraceEvent::RaftMatchStarted {
+            range,
+            follower: JOINS,
+            incarnation,
+            matched: last,
+        };
+        self.say(leader, started);
+        self.append(JOINS, range, last + 1, 1);
+        self.applied(JOINS, range, last + 1, Some(key_of(range)));
+        let round = TraceEvent::RaftLearnerRound {
+            range,
+            learner: JOINS,
+            from_index: last + 1,
+            to_index: last + 1,
+            ticks: 2,
+            caught_up: true,
+        };
+        self.say(leader, round);
+
+        let all = [leader, voter, from, JOINS];
+        let joint = (NODES.to_vec(), voters.clone(), true);
+        for (index, (old, new, joint)) in [
+            (last + 2, joint),
+            (last + 3, (voters.clone(), Vec::new(), false)),
+        ] {
+            for server in all {
+                self.append(server, range, index, 1);
+                let config = TraceEvent::RaftConfig {
+                    server,
+                    range,
+                    index,
+                    old: old.clone(),
+                    new: new.clone(),
+                    joint,
+                    learners: Vec::new(),
+                };
+                self.say(server, config);
+            }
+            // The leader sends the node that the last configuration leaves out nothing more.
+            for server in all.into_iter().filter(|node| joint || *node != from) {
+                self.commit(server, range, index, 1);
+                if !joint {
+                    let descriptor = TraceEvent::RangeDescriptor {
+                        range,
+                        index,
+                        applied: index,
+                        start: start.clone(),
+                        end: end.clone(),
+                        generation: 2,
+                        voters: voters.clone(),
+                        state: RangeState::Live,
+                    };
+                    self.say(server, descriptor);
+                }
+                self.apply(server, range, index, None);
+            }
+        }
+        self.named(self.ranges + range, &[Self::meta(range, 2, false, &voters)]);
+        self.say(OPERATOR, phase(RebalancePhase::Done));
+
+        // A run's reads are numbered from the nonce that its start states.
+        let seq = 10 + from + range;
+        let answered = TraceEvent::RangeCollectionAnswered {
+            server: leader,
+            range,
+            asker: from,
+            seq,
+            index: last + 3,
+            lease: false,
+            applied: last + 3,
+            generation: Some(2),
+            voters,
+        };
+        self.say(leader, answered);
+        let removed = TraceEvent::RangeRemoved {
+            range,
+            generation: 1,
+            incarnation: 1_000_000_000 + range * 10 + from,
+            cause: RangeRemovedCause::Collected,
+            kept: Some(RemovalKept {
+                seq,
+                excluded_at: 2,
+                term: 1,
+                vote: None,
+            }),
+        };
+        self.say(from, removed);
+    }
+
+    /// `server` commits `index` of `range`, an entry of `term`.
+    fn commit(&mut self, server: u64, range: u64, index: u64, term: u64) {
+        let commit = TraceEvent::RaftCommit {
+            server,
+            range,
+            term,
+            index,
+        };
+        self.say(server, commit);
+    }
+
+    /// `server` commits and applies `index` of `range` in term 1.
+    fn applied(&mut self, server: u64, range: u64, index: u64, key: Option<Bytes>) {
+        self.commit(server, range, index, 1);
+        self.apply(server, range, index, key);
+    }
+
+    /// `server` applies `index` of `range`, an entry of term 1 that writes `key` or none.
+    fn apply(&mut self, server: u64, range: u64, index: u64, key: Option<Bytes>) {
+        let effect = key
+            .as_ref()
+            .map_or(ApplyEffect::None, |_| ApplyEffect::Applied);
+        let apply = TraceEvent::RaftApply {
+            server,
+            range,
+            index,
+            entry_term: 1,
+            hash: range * 1_000_003 + index * 101 + 1,
+            key,
+            effect,
+        };
+        self.say(server, apply);
+    }
+
     /// The records. Every replica is made and every range elects a leader, which commits its
     /// entries, one range after the other at each index, and serves a read. One replica of each
     /// range takes a snapshot. The leader appends an entry that nobody else has, another node
@@ -394,24 +667,8 @@ impl Run {
     /// is given a snapshot of every range.
     pub fn records(mut self) -> Vec<(Option<u64>, TraceEvent)> {
         let last = self.entries;
-        let first: Vec<u64> = (1..=self.ranges).collect();
+        let first = self.begun();
         let split: Vec<u64> = first.iter().map(|&range| right_of(range)).collect();
-        for node in NODES {
-            for &range in &first {
-                self.created(node, range, 1, (0, 0));
-            }
-            self.restated(node, 1, first.clone());
-        }
-        for &range in &first {
-            let [leader, voter, _] = Self::cast(range);
-            self.elected(range, 1, leader, voter, 0);
-            self.named(range, 1, &[range]);
-        }
-        for index in 1..=last {
-            for &range in &first {
-                self.committed(range, 1, Self::cast(range)[0], index);
-            }
-        }
         for &range in &first {
             let [first, second, third] = Self::cast(range);
             self.asked(range, first, last);
