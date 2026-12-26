@@ -1388,6 +1388,19 @@ pub enum TraceEvent {
         /// The range the placeholder stands for.
         range: u64,
     },
+    /// What the placeholder of a range has promised on its node, as the node's disk has it: the
+    /// term that it voted in and for whom (SHARD.md §5, Q22). A placeholder that may vote says it
+    /// when it is made, before it answers anybody, and again after each vote's write, before the
+    /// vote. One that may not vote says nothing.
+    // D-NNN: a placeholder votes where its engine has never held the range.
+    RangePromised {
+        /// The range the placeholder stands for.
+        range: u64,
+        /// The highest term in which the node gave its vote, 0 where it gave none.
+        term: u64,
+        /// Whom it voted for in that term.
+        vote: Option<u64>,
+    },
     /// A placeholder's rejection of an AppendEntries went back to the transport sender of
     /// the frame that carried it, because the node holds no route to the leader it
     /// answers: no address in configuration, and none range 0 registered that the node

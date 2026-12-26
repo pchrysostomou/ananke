@@ -26,7 +26,7 @@ use ananke_storage::WriteBatch;
 use super::{ServerHost, lock};
 use crate::collection::Marks;
 use crate::node::Answer;
-use crate::promise::Past;
+use crate::promise::{Past, Promise};
 use crate::range::RangeId;
 use crate::range_variant::RangeVariant;
 
@@ -66,7 +66,33 @@ impl<E: Environment> Votes<E> {
     }
 }
 
+/// The record that the disk has `promise` for the placeholder of `range`.
+fn promised(range: RangeId, promise: Promise) -> TraceEvent {
+    TraceEvent::RangePromised {
+        range: range.get(),
+        term: promise.term,
+        vote: promise.vote.map(|vote| vote.0),
+    }
+}
+
 impl<E: Environment> ServerHost<E> {
+    /// What the node says as it makes the placeholder of `range`: what it has promised so far,
+    /// which a start has read back from the disk. A placeholder that may not vote, or that keeps
+    /// nothing of its votes, says nothing (check 20).
+    pub(super) fn placeholder_made(&self, range: RangeId) -> Option<Output> {
+        let votes = self.votes.as_ref()?;
+        let past = Past {
+            rebuilt: self.on_a_reseed,
+            left: votes.marks.of(range).is_some(),
+            held: false,
+        };
+        let keeps = !self
+            .range_variants
+            .contains(RangeVariant::UninitialisedReplicaVotes);
+        (past.may_vote() && keeps)
+            .then(|| Output::Trace(promised(range, self.switching.promise(range))))
+    }
+
     /// The term in which a placeholder refuses a leader's append of `term`: that one, or the later
     /// one that the node has promised, as any server refuses it. An append that is not from an
     /// earlier term is a leader heard. The promise takes nothing from it.
@@ -142,11 +168,14 @@ impl<E: Environment> ServerHost<E> {
         let forgets = self
             .range_variants
             .contains(RangeVariant::PlaceholderVoteNotDurable);
-        if granted && forgets {
-            self.switching.promised(range, next);
-        }
-        if !granted || forgets || next == promise {
+        if !granted || next == promise {
             return Answer::early(vec![Output::Trace(vote(granted)), answer]);
+        }
+        if forgets {
+            // It says and does all that the correct node does, but for the write.
+            self.switching.promised(range, next);
+            let said = Output::Trace(promised(range, next));
+            return Answer::early(vec![said, Output::Trace(vote(true)), answer]);
         }
         let mut batch = WriteBatch::new();
         let prefix = KeyPrefix::group(range.get());
@@ -160,6 +189,7 @@ impl<E: Environment> ServerHost<E> {
             persist: Some(Box::pin(async move {
                 engine.write(batch, true).await?;
                 // Traced once it is durable, and before a maker of the replica can go on.
+                env.trace(promised(range, next));
                 env.trace_decided(decided, vote(true));
                 switching.promised(range, next);
                 drop(hold);

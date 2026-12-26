@@ -133,34 +133,74 @@ fn the_right_half_elects_at_once(report: &split::Report) -> Result<(), String> {
     ))
 }
 
-/// Shape (ii) on the correct system, every seed of the tier: the run passes its checks,
-/// the shape is built and a vote request of the right half reached `x` before `x`
+/// Shape (ii) on the correct system, every seed of the tier: `x`'s placeholder votes, since
+/// its engine has never held the right half. So the right half has a leader while the node that
+/// led it is down, and that leader brings `x` its replica.
+// D-NNN
+#[test]
+fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
+    vote_shape(RangeVariants::correct(), |report| {
+        let (Some(crash), Some((_, right))) = (report.healed, report.split) else {
+            return Err(format!("seed {}: no split or no heal", report.seed));
+        };
+        let back = report.records.iter().position(|record| {
+            record.at > crash && matches!(record.event, TraceEvent::RangesRestated { .. })
+        });
+        let led = report.records.iter().position(|record| {
+            record.at > crash
+                && matches!(&record.event, TraceEvent::RaftLeader { range, .. } if *range == right)
+        });
+        let granted = grants_by_x_before_its_creation(report);
+        let created = report.x_created_right_at();
+        let while_down = |at: Option<usize>| at.is_some_and(|at| back.is_none_or(|back| at < back));
+        if granted > 0 && while_down(led) && while_down(created) {
+            return Ok(());
+        }
+        Err(format!(
+            "seed {}: with one node of three down the right half has its leader at record {led:?} \
+             and node {} its replica at {created:?}, after {granted} grants of its placeholder; \
+             the crashed node was back at {back:?} (SHARD.md §5, Q22)",
+            report.seed, report.x
+        ))
+    });
+}
+
+/// Shape (ii) as it was before a placeholder voted, every seed of the tier: the run passes its
+/// checks, the shape is built and a vote request of the right half reached `x` before `x`
 /// created it, and `x` granted none of them. `x`'s right half comes once the crashed
 /// node is back and the right half elects without `x`, from that leader's stream to `x`'s
 /// placeholder: measured before it was asserted, on the first seeds, 2.1 to 2.6 s after
-/// the heal, past the ten maximum election timeouts the crashed node is down for. Before
-/// that the other two elect its first leader at once: over a thousand seeds this took 22 ms at
-/// the median and 35 ms at most, from when the second of them was made (D-215).
+/// the heal, past the ten maximum election timeouts the crashed node is down for.
+// D-NNN
 #[test]
-fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
+fn every_seed_of_the_vote_shape_waits_for_the_crashed_node_where_no_placeholder_votes() {
+    let silent = RangeVariants::of(&[RangeVariant::PlaceholderNeverVotes]);
+    vote_shape(silent, |report| {
+        match grants_by_x_before_its_creation(report) {
+            0 => Ok(()),
+            granted => Err(format!(
+                "seed {}: node {} granted the right half {granted} votes or pre-votes before it \
+                 created the right half, where its placeholder votes for nobody (SHARD.md §5, Q22)",
+                report.seed, report.x
+            )),
+        }
+    });
+}
+
+/// Shape (ii) under `variants`, every seed of the tier: the run passes its checks, the shape is
+/// built and `also` holds of it. Before the cut's end the other two elect the right half's first
+/// leader at once: over a thousand seeds this took 22 ms at the median and 35 ms at most, from
+/// when the second of them was made (D-215).
+fn vote_shape(variants: RangeVariants, also: impl Fn(&split::Report) -> Result<(), String> + Sync) {
     let seeds = seeds();
     // D-216: how often the checks that can have nothing to judge had something.
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
-        let report = split::run(seed, RangeVariants::correct());
+        let report = split::run(seed, variants);
         let had = invariants::judged(&report.records);
         *tally(&judged) += had;
-        let outcome = report.check().and_then(|()| report.shape()).and_then(|()| {
-            match grants_by_x_before_its_creation(&report) {
-                0 => Ok(()),
-                granted => Err(format!(
-                    "seed {seed}: node {} granted the right half {granted} votes or pre-votes \
-                     before it created the right half, where a placeholder grants nothing \
-                     (SHARD.md §5, Q22)",
-                    report.x
-                )),
-            }
-        });
+        let shaped = report.check().and_then(|()| report.shape());
+        let outcome = shaped.and_then(|()| also(&report));
         let outcome = outcome.and_then(|()| the_right_half_elects_at_once(&report));
         if outcome.is_err() {
             write_trace(&format!("split-vote-{seed}"), &report.jsonl());
@@ -178,7 +218,7 @@ fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
     );
     let verdicts: Vec<Result<(), String>> =
         outcomes.into_iter().map(|(outcome, _)| outcome).collect();
-    verdict(&verdicts).expect("the correct node passes every seed of shape (ii)");
+    verdict(&verdicts).expect("every seed of shape (ii) passes");
 }
 
 /// Shape (ii) under `UninitialisedReplicaVotes`, every seed of the tier: the shape is
@@ -2675,7 +2715,7 @@ fn a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves() {
 /// Whether check 20 holds node 3's vote in the right half by its restatement and by nothing else:
 /// with every `RangesRestated` out of the trace the vote is one of a node that holds no replica.
 fn votes_by_its_restatement(run: &Restated, order: &Order) -> Result<(), String> {
-    let mut unstated = invariants::PlaceholderGrantsNothing::default();
+    let mut unstated = invariants::PlaceholderVotesOnce::default();
     for record in &run.records {
         if !matches!(record.event, TraceEvent::RangesRestated { .. }) {
             unstated.push(record);

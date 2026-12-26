@@ -30,7 +30,6 @@ const NODES: usize = 4;
 /// R is born in term 1, and its leaders have the terms 2, 3 and 4.
 const TERMS: usize = 3;
 const LOG: usize = 6;
-const NONE: u8 = u8::MAX;
 /// The voters at the split, a bit for each.
 const FIRST: u8 = 0b0111;
 const NEW: usize = 3;
@@ -292,6 +291,9 @@ struct State {
     restarts: u8,
 }
 
+/// What a step does to a state, and the harm that it does at once.
+type Change<'a> = dyn Fn(&mut State) -> Option<Harm> + 'a;
+
 fn place(term: u8) -> usize {
     usize::from(term) - 2
 }
@@ -404,7 +406,7 @@ impl State {
     ) {
         let out = setting.out.unwrap_or(NEW);
         let node = self.nodes[at];
-        let mut step = |step: Step, change: &dyn Fn(&mut Self) -> Option<Harm>| {
+        let mut step = |step: Step, change: &Change<'_>| {
             let mut after = *self;
             let harm = change(&mut after);
             steps.push((step, harm.map_or(Ok(after), Err)));
@@ -582,7 +584,7 @@ impl State {
         at: usize,
         setting: &Setting,
         without: Without,
-        step: &mut dyn FnMut(Step, &dyn Fn(&mut Self) -> Option<Harm>),
+        step: &mut dyn FnMut(Step, &Change<'_>),
     ) {
         let node = self.nodes[at];
         let Role::Leader {
@@ -947,20 +949,20 @@ fn a_range_with_placeholders_that_vote_is_safe_and_can_be_led_in_every_order() {
 /// Each rule has an order of events that needs it.
 #[test]
 fn each_rule_of_a_placeholders_vote_is_needed() {
-    let unsafe_ = |harm: Harm| harm != Harm::Wedged;
-    let wedged = |harm: Harm| harm == Harm::Wedged;
-    let cases: [(Without, Setting, &dyn Fn(Harm) -> bool); 11] = [
-        (Without::TheVote, LATE, &wedged),
-        (Without::TheVote, LOST, &wedged),
-        (Without::TheVoteBesideAPart, LOST, &wedged),
-        (Without::TheSilenceAfterALoss, LOST, &unsafe_),
-        (Without::TheSilenceAfterLeaving, CHANGED, &unsafe_),
-        (Without::TheSilenceWhileMade, LATE, &unsafe_),
-        (Without::TheDisk, LATE, &unsafe_),
-        (Without::ThePromiseAtASplit, LATE, &unsafe_),
-        (Without::ThePromiseAtAnInstall, LATE, &unsafe_),
-        (Without::TheRefusal, LATE, &unsafe_),
-        (Without::TheFence, LOST, &unsafe_),
+    // Whether the harm is a range that nobody can lead, or a broken promise of Raft's.
+    let (wedged, unsafe_) = (true, false);
+    let cases = [
+        (Without::TheVote, LATE, wedged),
+        (Without::TheVote, LOST, wedged),
+        (Without::TheVoteBesideAPart, LOST, wedged),
+        (Without::TheSilenceAfterALoss, LOST, unsafe_),
+        (Without::TheSilenceAfterLeaving, CHANGED, unsafe_),
+        (Without::TheSilenceWhileMade, LATE, unsafe_),
+        (Without::TheDisk, LATE, unsafe_),
+        (Without::ThePromiseAtASplit, LATE, unsafe_),
+        (Without::ThePromiseAtAnInstall, LATE, unsafe_),
+        (Without::TheRefusal, LATE, unsafe_),
+        (Without::TheFence, LOST, unsafe_),
     ];
     for (without, setting, expected) in cases {
         let found = search(&setting, without);
@@ -968,6 +970,10 @@ fn each_rule_of_a_placeholders_vote_is_needed() {
         let (harm, steps) = found
             .harm
             .unwrap_or_else(|| panic!("{without:?} does no harm"));
-        assert!(expected(harm), "{without:?}: {harm:?} after {steps:?}");
+        assert_eq!(
+            harm == Harm::Wedged,
+            expected,
+            "{without:?}: {harm:?} after {steps:?}"
+        );
     }
 }

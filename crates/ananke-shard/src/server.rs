@@ -1769,12 +1769,13 @@ impl<E: Environment> Host for ServerHost<E> {
     /// sends the rejection back to the append's own sender (D-180).
     ///
     /// It answers a vote or a pre-vote request by the rules of a server with an empty log, if
-    /// the node's engine has never held the range ([`candidate_asks`](Self::candidate_asks)).
+    /// the node's engine has never held the range (`candidate_asks`).
     /// Its vote is on the disk before the answer leaves, and goes on in the replica that takes
     /// its place. Everywhere else, and to a `TimeoutNow` and every response, it is silent, as a
     /// refused server is (Q22). `PlaceholderNeverVotes` is silent to every candidate.
     /// `UninitialisedReplicaVotes` is the hole: it grants every
-    /// vote and pre-vote request, keeping nothing, and traces each grant.
+    /// vote and pre-vote request, keeping nothing, and traces each grant, with no
+    /// `RangePromised` before it.
     /// `PlaceholderAcknowledges` is the other: it acknowledges every append (D-170).
     ///
     /// On a node that runs on an engine a re-seed built, the answer carries the re-seeded
@@ -1806,6 +1807,7 @@ impl<E: Environment> Host for ServerHost<E> {
             outputs.push(Output::Trace(TraceEvent::RangeReplicaCreated {
                 range: range.get(),
             }));
+            outputs.extend(self.placeholder_made(range));
         }
         // D-170: the append's entries acknowledged, with nothing here to hold them.
         if let Message::AppendEntries {
