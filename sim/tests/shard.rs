@@ -77,6 +77,13 @@ struct Seen {
     /// Those of them only D-214's reading excuses: a voter whose split's apply made no replica of
     /// the right half beside a part of it, counted as one that cannot vote.
     meta_excused_beside_a_part: Vec<(u64, shard::MetaLag)>,
+    /// Those of them only D-211's reading excuses: a voter whose split's apply made no replica of
+    /// the right half, since its node had left it, counted as one that cannot vote.
+    meta_excused_after_leaving: Vec<(u64, shard::MetaLag)>,
+    /// The ranges that the majority rule calls live at the run's end and that nobody can lead, each
+    /// with how many writes were called on its keys since the last heal (#220).
+    // D-239
+    nobody_leads: BTreeMap<u64, usize>,
     /// Whether every key the fixed map would ask is asked by the write bound.
     keys_asked: Result<(), String>,
     slowest_write: Option<Duration>,
@@ -382,6 +389,12 @@ fn seen_of(seed: u64) -> Seen {
             .into_iter()
             .map(|lag| (seed, lag))
             .collect(),
+        meta_excused_after_leaving: report
+            .meta_lags_excused_after_leaving()
+            .into_iter()
+            .map(|lag| (seed, lag))
+            .collect(),
+        nobody_leads: report.ranges_nobody_can_lead(),
         keys_asked: every_key_still_asked(&report),
         slowest_write,
         recovery_from_heal: from_heal,
@@ -564,11 +577,10 @@ fn print_moves(seen: &[Seen]) {
         sum(|m| m.abandoned),
         sum(|m| m.again),
     );
-    let (installed, split, collected, returned): (usize, usize, usize, usize) = (
+    let (installed, split, collected): (usize, usize, usize) = (
         sum(|m| m.joiners_installed),
         sum(|m| m.joiners_split),
         sum(|m| m.collected),
-        sum(|m| m.returned),
     );
     println!(
         "shard moves: {begun} begun over {} seeds, {done} done, {abandoned} given up, {again} of \
@@ -581,9 +593,27 @@ fn print_moves(seen: &[Seen]) {
     );
     println!(
         "shard moves: {installed} replicas of nodes 4 and 5 made by a snapshot and {split} by a \
-         split, {collected} replicas removed, {returned} answers sent back for want of a route; \
-         ranges without a majority up, by the reasons of their voters: {reasons:?}"
+         split, {collected} replicas removed; ranges without a majority up, by the reasons of \
+         their voters: {reasons:?}"
     );
+    // D-230 and D-180: a node that has no route to a server that asked it answers all the same.
+    let back = |of: fn(&shard::moves::Figures) -> usize| -> (usize, Vec<u64>) {
+        let on = seen.iter().filter(|s| of(&s.moves) > 0).map(|s| s.seed);
+        (sum(of), on.collect())
+    };
+    let below = |of: &[u64]| [20, 100, 1000].map(|tier| of.iter().filter(|s| **s < tier).count());
+    let (answers, answered_on) = back(|m| m.returned);
+    let (rejections, rejected_on) = back(|m| m.refusals_returned);
+    println!(
+        "shard moves: sent back to where the request came from, for want of a route: {answers} \
+         answers on {} seeds (D-230; below seeds 20, 100, 1000: {:?}) and {rejections} rejections \
+         of placeholders on {} (D-180; {:?})",
+        answered_on.len(),
+        below(&answered_on),
+        rejected_on.len(),
+        below(&rejected_on),
+    );
+    print_nobody_leads(seen);
     println!(
         "shard moves: the drawn moves without an end when their run was over, by the reason: \
          {unended:?}"
@@ -611,6 +641,30 @@ fn print_moves(seen: &[Seen]) {
             assert!(times > 0, "{what}");
         }
     }
+}
+
+/// Prints the ranges that nobody can lead when their run is over, though the majority rule calls
+/// them live: #220's wedge, which no check of a run names. A later repair of #220 is measured
+/// against this figure, so it is printed and not asserted.
+// D-239
+fn print_nobody_leads(seen: &[Seen]) {
+    let ranges: usize = seen.iter().map(|s| s.nobody_leads.len()).sum();
+    let on = seen.iter().filter(|s| !s.nobody_leads.is_empty()).count();
+    let written: Vec<(u64, u64, usize)> = seen
+        .iter()
+        .filter(|s| s.uniform)
+        .flat_map(|s| s.nobody_leads.iter().map(|(range, n)| (s.seed, *range, *n)))
+        .filter(|(.., writes)| *writes > 0)
+        .collect();
+    let uniform: BTreeSet<u64> = written.iter().map(|(seed, ..)| *seed).collect();
+    println!(
+        "shard moves: {ranges} ranges on {on} of {} seeds end with nobody who can lead them, though \
+         the majority rule calls them live (#220); {} of them on {} uniform seeds had writes called \
+         on their keys after the heal, as (seed, range, writes): {written:?}",
+        seen.len(),
+        written.len(),
+        uniform.len(),
+    );
 }
 
 /// The correct system, under every check, at every tier. Seeds 3870 and 5303, the two the nightly
@@ -810,6 +864,16 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
          generation): {:?}",
         seen.iter()
             .flat_map(|s| &s.meta_excused_beside_a_part)
+            .map(|(seed, lag)| (*seed, lag.range, lag.generation))
+            .collect::<Vec<_>>(),
+    );
+    // D-211: and what a voter whose node had left the range adds to it.
+    println!(
+        "shard: of those, excused only because a voter whose split's apply made no replica on a node \
+         that had left the range counts as one that cannot vote (D-211), as (seed, range, \
+         generation): {:?}",
+        seen.iter()
+            .flat_map(|s| &s.meta_excused_after_leaving)
             .map(|(seed, lag)| (*seed, lag.range, lag.generation))
             .collect::<Vec<_>>(),
     );
