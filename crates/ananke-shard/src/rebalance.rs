@@ -1122,25 +1122,40 @@ mod tests {
 
     /// The ten nodes and the thousand ranges of SPEC §4's second exit criterion, with moves that
     /// all go well: what an added and a removed node cost.
+    ///
+    /// Node 5 has 273 replicas when it is to go. With two moves for a node one move more is begun:
+    /// range 2 goes from node 1 to node 9. The order in which the ranges leave is why, and the move
+    /// is needed. The last seven on node 5 vote on node 9 too, so none of them can go there, and
+    /// it would rest with two replicas fewer than others. The cap alone costs such a move as well,
+    /// but for another node: 275 moves where node 8 goes with 274. What a node costs beyond its
+    /// replicas is two moves at most, for each of nodes 4 to 11 and with one to four for a node.
     #[test]
     fn a_thousand_ranges_with_moves_that_all_go_well() {
-        let mut run = Run::new(as_splits_leave_it(10, 1000), Settings::default(), IDEAL, 0);
-        let phase = |run: &mut Run, what: &str| {
-            let before = run.begun;
-            let ticks = run.rest();
-            let cost = (run.begun.0 - before.0, run.begun.1 - before.1);
-            println!(
-                "{what}: {} moves, {} transfers, {ticks} steps",
-                cost.0, cost.1
-            );
-            cost
+        let two = Settings::default();
+        let cap_alone = Settings {
+            per_node: two.moves,
+            ..two
         };
-        phase(&mut run, "ten nodes from three");
-        run.add();
-        assert_eq!(phase(&mut run, "an eleventh node").0, 273);
-        run.remove(5);
-        assert_eq!(phase(&mut run, "node 5 is to go").0, 273);
-        assert_eq!(loads(&run.view)[&N5], (0, 0));
+        for (settings, to_go) in [(cap_alone, 273), (two, 274)] {
+            let mut run = Run::new(as_splits_leave_it(10, 1000), settings, IDEAL, 0);
+            let phase = |run: &mut Run, what: &str| {
+                let before = run.begun;
+                let ticks = run.rest();
+                let cost = (run.begun.0 - before.0, run.begun.1 - before.1);
+                println!(
+                    "{what}, {} for a node: {} moves, {} transfers, {ticks} steps",
+                    settings.per_node, cost.0, cost.1
+                );
+                cost
+            };
+            phase(&mut run, "ten nodes from three");
+            run.add();
+            assert_eq!(phase(&mut run, "an eleventh node").0, 273);
+            assert_eq!(loads(&run.view)[&N5].0, 273);
+            run.remove(5);
+            assert_eq!(phase(&mut run, "node 5 is to go").0, to_go);
+            assert_eq!(loads(&run.view)[&N5], (0, 0));
+        }
     }
 
     /// The same with moves that last, fail and are given up, and a node that crashes on the way:
