@@ -24,10 +24,15 @@
 //! together (18,959,811 states), three elections (9,011,835), four sends with two elections
 //! (2,489,860), and another client's write with two (28,919,634), with the same verdict. Not in it:
 //! time, a merge, a second split, and a record trimmed for its size.
+//!
+//! **What waits for the night.** A debug build takes about 10 µs for a state. So a change runs the
+//! searches that together have 1.8 million states, and a tier of a thousand seeds or more runs all
+//! of them, 12.1 million ([`at_night`]). Every test asks its question at both. Each says what it
+//! leaves to the night.
 
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use ananke_raft::apply::Outcome;
 
@@ -250,7 +255,7 @@ impl fmt::Display for Step {
 }
 
 /// The harms, by what lets each happen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Harm {
     /// The write took effect under two numbers: what #327 is about.
     TwoNumbers,
@@ -662,7 +667,7 @@ type Order = Vec<(State, Step)>;
 /// events that leads to it.
 struct Found {
     states: usize,
-    harms: HashMap<Harm, Order>,
+    harms: BTreeMap<Harm, Order>,
 }
 
 impl Found {
@@ -723,6 +728,77 @@ fn hole(order: &Order) -> Hole {
     }
 }
 
+/// A state that a search has met, the place in the list of the one that it came from, and the step.
+type Met = (State, u32, Option<Step>);
+
+/// Finds a state among those that a search has met. The maps of the standard library are not used
+/// here (D-014), and [`ananke_env::DetHashMap`] is slow without optimization. Nothing walks this
+/// table, so no order of it shows anywhere.
+struct Known {
+    /// A place in the search's list and one more, or zero where there is none.
+    places: Vec<u32>,
+}
+
+impl Known {
+    /// How many bits of a state's hash name a place. [`MOST`] states fill a third of the table.
+    const BITS: u32 = 23;
+
+    fn new() -> Self {
+        Known {
+            places: vec![0; 1 << Self::BITS],
+        }
+    }
+
+    /// Whether `state` is not in `met` yet. Then its place is the next one there.
+    fn is_new(&mut self, state: &State, met: &[Met]) -> bool {
+        let mut hash = Folded(0);
+        state.hash(&mut hash);
+        let mut at = (hash.finish() >> (u64::BITS - Self::BITS)) as usize;
+        while self.places[at] != 0 {
+            if met[self.places[at] as usize - 1].0 == *state {
+                return false;
+            }
+            at = (at + 1) % self.places.len();
+        }
+        self.places[at] = met.len() as u32 + 1;
+        true
+    }
+}
+
+/// A quick hash: each word is mixed in by a multiplication, whose high bits hang on all of them.
+struct Folded(u64);
+
+impl Hasher for Folded {
+    fn write(&mut self, bytes: &[u8]) {
+        for bytes in bytes.chunks(8) {
+            let word = bytes
+                .iter()
+                .fold(0, |word, byte| (word << 8) | u64::from(*byte));
+            self.write_u64(word);
+        }
+    }
+
+    fn write_u8(&mut self, byte: u8) {
+        self.write_u64(byte.into());
+    }
+
+    fn write_u64(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_usize(&mut self, word: usize) {
+        self.write_u64(word as u64);
+    }
+
+    fn write_isize(&mut self, word: isize) {
+        self.write_u64(word as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// One search: every state that `rules` and `left` allow, breadth first.
 #[derive(Clone, Copy, Debug)]
 struct Search {
@@ -754,16 +830,17 @@ impl Search {
     }
 
     fn run(self, what: &str) -> Found {
-        let mut known: HashMap<State, u32> = HashMap::new();
-        let mut states: Vec<(State, u32, Option<Step>)> = Vec::new();
+        let mut known = Known::new();
+        let mut states: Vec<Met> = Vec::new();
         let mut queue = VecDeque::new();
         for first in self.first {
             let state = State::start(*first, self.left);
-            known.insert(state, states.len() as u32);
-            queue.push_back(states.len() as u32);
-            states.push((state, u32::MAX, None));
+            if known.is_new(&state, &states) {
+                queue.push_back(states.len() as u32);
+                states.push((state, u32::MAX, None));
+            }
         }
-        let mut harms = HashMap::new();
+        let mut harms = BTreeMap::new();
         while let Some(at) = queue.pop_front() {
             let state = states[at as usize].0;
             if let Some(harm) = state.harm() {
@@ -785,9 +862,8 @@ impl Search {
                 if self.forgets {
                     next.forget();
                 }
-                if let Entry::Vacant(place) = known.entry(next) {
+                if known.is_new(&next, &states) {
                     assert!(states.len() < MOST, "more than {MOST} states: {self:?}");
-                    place.insert(states.len() as u32);
                     queue.push_back(states.len() as u32);
                     states.push((next, at, Some(step)));
                 }
@@ -803,7 +879,7 @@ impl Search {
 }
 
 /// The events that lead to the state `at`.
-fn order(states: &[(State, u32, Option<Step>)], mut at: u32) -> Order {
+fn order(states: &[Met], mut at: u32) -> Order {
     let mut steps = Vec::new();
     while let (_, before, Some(step)) = states[at as usize] {
         steps.push((states[before as usize].0, step));
@@ -811,6 +887,13 @@ fn order(states: &[(State, u32, Option<Step>)], mut at: u32) -> Order {
     }
     steps.reverse();
     steps
+}
+
+/// Whether this tier has a thousand seeds or more. The nightly has, in both of its tiers, and
+/// builds its tests optimized.
+fn at_night() -> bool {
+    std::env::var("ANANKE_SEEDS")
+        .is_ok_and(|seeds| seeds.parse().is_ok_and(|seeds: u64| seeds >= 1_000))
 }
 
 /// Two changes of leader, and nothing else that goes wrong.
@@ -830,6 +913,12 @@ const TROUBLES: Budget = Budget {
 const SMALL: Budget = Budget {
     elections: 1,
     ..ELECTIONS
+};
+
+/// Every trouble of [`TROUBLES`] for a client that sends twice.
+const TWO_SENDS: Budget = Budget {
+    sends: 2,
+    ..TROUBLES
 };
 
 /// Without the server's rule, the client's second and its third.
@@ -855,15 +944,25 @@ const OLD_CLIENT: Rules = Rules {
 /// "done" has its write, in every order of events without a restart. What is left is a second effect
 /// under one number: a server that has no record of the write proposes a late copy of it, or is sent
 /// it by a late answer (#21). It needs no split.
+///
+/// With every change: one election and three sends, and two sends with every trouble. At night also
+/// three sends with every trouble, and with two elections.
 #[test]
 fn no_order_of_events_writes_twice_under_two_numbers() {
-    for (what, left) in [
+    let settings = [
+        ("all rules, an election", SMALL),
+        (
+            "all rules, two sends, an election, a compaction and a range given up",
+            TWO_SENDS,
+        ),
         ("all rules, two elections", ELECTIONS),
         (
             "all rules, an election, a compaction and a range given up",
             TROUBLES,
         ),
-    ] {
+    ];
+    let of_this_tier = if at_night() { settings.len() } else { 2 };
+    for (what, left) in settings.into_iter().take(of_this_tier) {
         let found = Search::of(ALL, left).run(what);
         assert!(!found.finds(Harm::TwoNumbers), "{what}: two numbers");
         assert!(!found.finds(Harm::NotThere), "{what}: done, and nowhere");
@@ -883,6 +982,10 @@ fn no_order_of_events_writes_twice_under_two_numbers() {
 /// says that an earlier send went there, so the third rule ends the write as unknown. The second
 /// spares the client that end: the server that has the last send can still do the write, or name
 /// another one. Without both, the shortest order goes through the second rule's hole.
+///
+/// With every change a search ends at the first write under two numbers, which is one of the
+/// shortest. Only at night does it go on to the end. Then it shows as well that no write is done and
+/// nowhere, and that the third rule covers the second, for which nothing is to be found.
 #[test]
 fn each_rule_closes_a_hole_of_its_own() {
     for (what, rules, through) in [
@@ -898,24 +1001,30 @@ fn each_rule_closes_a_hole_of_its_own() {
             Hole::NotTheTarget,
         ),
     ] {
-        let found = Search::of(rules, SMALL).run(what);
+        let search = Search {
+            until: (!at_night()).then_some(Harm::TwoNumbers),
+            ..Search::of(rules, SMALL)
+        };
+        let found = search.run(what);
         let order = found.harms.get(&Harm::TwoNumbers);
         assert_eq!(order.map(hole), Some(through), "{what}");
         assert!(!found.finds(Harm::NotThere), "{what}: done, and nowhere");
     }
-    let found = Search::of(ANY_SERVER, SMALL).run("without the last target alone");
-    assert!(!found.finds(Harm::TwoNumbers), "the third rule covers it");
+    if at_night() {
+        let found = Search::of(ANY_SERVER, SMALL).run("without the last target alone");
+        assert!(!found.finds(Harm::TwoNumbers), "the third rule covers it");
+    }
 }
 
 /// The record has to outlive the replica, too. Without it a node that gave the range up answers a
 /// copy of a write that it proposed as a node that never had the range, and the client goes on to
 /// another server under the number that it has. The write is sent to the proposer first, so nothing
-/// else can lead to a second effect.
+/// else can lead to a second effect. The client sends twice, and at night three times.
 #[test]
 fn a_node_that_gave_the_range_up_still_knows_what_it_proposed() {
     let left = Budget {
         compactions: 0,
-        ..TROUBLES
+        ..if at_night() { TROUBLES } else { TWO_SENDS }
     };
     let from_the_leader = |rules| Search {
         first: &[0],
@@ -942,19 +1051,28 @@ fn the_old_number_at_the_right_half_writes_twice() {
         old_number: true,
         ..OPEN_SENDS
     };
-    let found = Search::of(rules, SMALL).run("the old number at the right half");
+    let search = Search {
+        until: Some(Harm::BothHalves),
+        ..Search::of(rules, SMALL)
+    };
+    let found = search.run("the old number at the right half");
     assert!(found.finds(Harm::BothHalves));
 }
 
 /// What stays open: a restart loses the record, and with it what the first rule stands on. The
-/// order is printed, and the decision's entry has it.
+/// order is printed, and the decision's entry has it. The rest of the search, in which no write is
+/// done and nowhere, waits for the night.
 #[test]
 fn a_restart_loses_the_record_and_leaves_one_order_open() {
     let left = Budget {
         restarts: 1,
         ..SMALL
     };
-    let found = Search::of(ALL, left).run("all rules and a restart");
+    let search = Search {
+        until: (!at_night()).then_some(Harm::TwoNumbers),
+        ..Search::of(ALL, left)
+    };
+    let found = search.run("all rules and a restart");
     assert!(
         found.harms[&Harm::TwoNumbers]
             .iter()
@@ -965,18 +1083,20 @@ fn a_restart_loses_the_record_and_leaves_one_order_open() {
 }
 
 /// Another client's write can stand between the two effects, so a reader sees the first one come
-/// back: the harm is not only a count.
+/// back: the harm is not only a count. One rule shows it with every change, and all of them at night.
 #[test]
 fn another_clients_write_can_stand_between_the_two_effects() {
     let left = Budget { others: 1, ..SMALL };
-    for (what, rules) in [
+    let settings = [
         ("seen, without the record before the span", NO_RECORD),
         ("seen, without the open sends", OPEN_SENDS),
         (
             "seen, without the last target and the open sends",
             OLD_CLIENT,
         ),
-    ] {
+    ];
+    let of_this_tier = if at_night() { settings.len() } else { 1 };
+    for (what, rules) in settings.into_iter().take(of_this_tier) {
         let search = Search {
             seen: true,
             until: Some(Harm::TwoNumbers),
@@ -992,15 +1112,25 @@ fn another_clients_write_can_stand_between_the_two_effects() {
 
 /// The search makes two savings: it drops what no later step reads, and it does not follow a client
 /// that has ended the write under its first number. Neither changes a verdict or a shortest order.
+///
+/// With every change that is seen for a client that sends twice and a server without the first rule,
+/// where a write takes effect twice under one number and under two. The other rules wait for the
+/// night: the harms that the client's two prevent need a third send.
 #[test]
 fn the_two_savings_change_no_verdict() {
-    for (what, rules) in [
-        ("all rules", ALL),
+    let settings = [
         ("without the record before the span", NO_RECORD),
+        ("all rules", ALL),
         ("without the open sends", OPEN_SENDS),
         ("without the last target and the open sends", OLD_CLIENT),
-    ] {
-        let short = Search::of(rules, SMALL);
+    ];
+    let (of_this_tier, sends) = if at_night() {
+        (settings.len(), SMALL.sends)
+    } else {
+        (1, TWO_SENDS.sends)
+    };
+    for (what, rules) in settings.into_iter().take(of_this_tier) {
+        let short = Search::of(rules, Budget { sends, ..SMALL });
         let whole = Search {
             past_the_end: true,
             forgets: false,
