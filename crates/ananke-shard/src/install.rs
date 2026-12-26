@@ -100,6 +100,15 @@ pub enum SnapJob {
         /// That entry's term.
         term: Term,
     },
+    /// The core has given up the change that brought `to` in ([`SnapshotAction::Stop`]): the
+    /// stream to it ends, and so does a wait to stream to it again.
+    // D-NNN: a change whose new server is silent is given up.
+    Stop {
+        /// The range.
+        range: RangeId,
+        /// The follower that is fed no more.
+        to: ServerId,
+    },
     /// An `InstallSnapshot` chunk, diverted by the `net` task before the inbox.
     Chunk {
         /// The range the frame tagged it with.
@@ -1289,6 +1298,11 @@ impl<E: Environment> Task<E> {
                 index,
                 term,
             } => self.open(range, to, index, term).await,
+            SnapJob::Stop { range, to } => {
+                self.sending.remove(&(range, to));
+                self.overlapped.remove(&(range, to));
+                self.plan.sent(range, to);
+            }
             SnapJob::Chunk {
                 range,
                 from,
@@ -3590,6 +3604,7 @@ pub fn job_of(range: RangeId, action: SnapshotAction) -> Option<SnapJob> {
             index,
             term,
         }),
+        SnapshotAction::Stop { to } => Some(SnapJob::Stop { range, to }),
         SnapshotAction::Take | SnapshotAction::Record => None,
     }
 }

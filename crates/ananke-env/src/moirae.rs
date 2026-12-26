@@ -54,6 +54,7 @@
 //! | `RaftSnapshotOverlapped` / `RaftSnapshotRestream` | `log` `ananke.raft.snapshot-overlapped` / `.snapshot-restream` |
 //! | `RaftSnapshotGaveUp`                     | `log` `ananke.raft.snapshot-gave-up`          |
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
+//! | `RaftChangeGivenUp`                      | `log` `ananke.raft.change-given-up`           |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
@@ -1517,6 +1518,20 @@ fn convert(
                 ("range", int(*range)),
                 ("voters", ids(voters)),
                 ("applied", int(*applied)),
+                ("term", int(*term)),
+            ])),
+        ),
+        TraceEvent::RaftChangeGivenUp {
+            range,
+            voters,
+            silent,
+            term,
+        } => log(
+            "ananke.raft.change-given-up",
+            Some(Json::obj(vec![
+                ("range", int(*range)),
+                ("voters", ids(voters)),
+                ("silent", int(*silent)),
                 ("term", int(*term)),
             ])),
         ),

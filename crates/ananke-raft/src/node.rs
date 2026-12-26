@@ -2008,6 +2008,14 @@ async fn snapshot_task<E: Environment>(
                 }
                 streamer.open(&mut streams, to, index, term).await;
             }
+            // D-NNN: a change whose new server is silent is given up.
+            Snap::Action(SnapshotAction::Stop { to }) => {
+                streams.backlog.retain(|(server, _, _)| *server != to);
+                if streams.outbound.contains_key(&to) {
+                    streams.end(to);
+                    streamer.ended(&mut streams).await;
+                }
+            }
             Snap::Chunk {
                 from,
                 message:
