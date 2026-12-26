@@ -4,8 +4,7 @@
 //! begin now. It keeps nothing between two calls, reads no clock and draws nothing, so one
 //! view has one answer. [`View::of`] makes a view of meta's records and of what the nodes
 //! answer. The rebalancer's task on the node that leads range 0 asks for these every round, and
-//! asks the ranges' leaders for the hand-overs that the policy names. It begins no move yet: it
-//! gives the policy no move slot (D-256).
+//! asks the ranges' leaders for the hand-overs and the moves that the policy names (D-256, D-NNN).
 //!
 //! A step counts what is under way as done. It fills the free move slots in this order: ranges
 //! with two quarantined replicas, ranges with one, nodes that are to go, and then replicas from
@@ -183,6 +182,17 @@ impl View {
             }
         }
         view
+    }
+
+    /// Whether a replica of `range` may go to `node`: it has said in this round that it holds
+    /// nothing of the range, and it is not to go itself.
+    // PROPOSED(D-NNN)
+    pub(crate) fn takes(&self, range: RangeId, node: ServerId) -> bool {
+        self.nodes.get(&node).is_some_and(|known| known.usable())
+            && self
+                .ranges
+                .get(&range)
+                .is_some_and(|seen| !holds(seen, node))
     }
 }
 

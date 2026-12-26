@@ -1,4 +1,5 @@
-//! The rebalancer's task: it asks, decides and has leaders handed over (SHARD.md §7; Q29, Q31).
+//! The rebalancer's task: it asks, decides, and has leaders handed over and replicas moved
+//! (SHARD.md §7; Q29 to Q31).
 //!
 //! It runs on every node that is configured with it ([`RebalanceConfig`]) and works on the one
 //! whose replica of range 0 leads. That lead is its office. The host writes the term of it into an
@@ -13,8 +14,8 @@
 //! perhaps old. It asks every registered node which replicas it holds (D-246), and waits until all
 //! have answered or one minimum election timeout has passed. A node that has not answered by then
 //! is silent for this round. Nothing is read through a Raft log, and nothing is written. Then the
-//! policy ([`crate::rebalance::step`]) names at most one hand-over. It gets no move slot, so it
-//! names no move.
+//! policy ([`crate::rebalance::step`]) names at most one hand-over, and as many moves as there are
+//! free slots ([`RebalanceConfig::moves`]). What became of the moves is in [`moves`].
 //!
 //! **A hand-over that came to nothing.** The leader's word that it hands over stays until its term
 //! ends (D-246), and nothing tells the leader that nobody took over. So the task has a limit of its
@@ -25,6 +26,9 @@
 //!
 //! What the task remembers ends with the office.
 // D-256
+// PROPOSED(D-NNN): the moves.
+
+mod moves;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -34,7 +38,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::{
-    Clock, Either, Environment, Instant, Network, RangeState, Socket, TraceEvent, race,
+    Clock, Either, Environment, Instant, Network, RangeState, RebalancePhase, Socket, TraceEvent,
+    race,
 };
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
@@ -42,7 +47,9 @@ use ananke_raft::queue::Queue;
 use ananke_raft::store::RaftStore;
 use ananke_raft::types::{ServerId, Term};
 use ananke_storage::Engine;
+use bytes::Bytes;
 
+use self::moves::{Moves, Next};
 use super::{ServerHost, lock, meta_client};
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::RangeDescriptor;
@@ -54,7 +61,7 @@ use crate::registry::NodeRecord;
 use crate::summary::NodeSummary;
 use crate::system::{self, ROOT_RANGE};
 
-/// How many rounds a range is left alone after a hand-over of it that came to nothing.
+/// How many rounds a range is left alone after a hand-over or a move of it that came to nothing.
 const PASSED_OVER: u32 = 5;
 
 /// What a node's rebalancer is configured with. A node without this runs none.
@@ -66,12 +73,20 @@ pub struct RebalanceConfig {
     /// How long after the node's start its first round begins. A cluster that starts elects its
     /// leaders one after the other, and evening them out before that ends would move them twice.
     pub wait: Duration,
+    /// How many moves of replicas may be in flight at once, across the cluster (Q30). With none
+    /// the rebalancer hands leaders over and moves nothing.
+    // PROPOSED(D-NNN)
+    pub moves: usize,
 }
 
 impl Default for RebalanceConfig {
     fn default() -> Self {
         let every = Duration::from_millis(500);
-        Self { every, wait: every }
+        Self {
+            every,
+            wait: every,
+            moves: Settings::default().moves,
+        }
     }
 }
 
@@ -116,6 +131,7 @@ struct HandOver {
 struct Memory {
     term: Term,
     hand_overs: BTreeMap<RangeId, HandOver>,
+    moves: Moves,
 }
 
 impl Memory {
@@ -257,6 +273,8 @@ pub(super) struct Rebalancer<E: Environment> {
     /// is a hand-over taken to be under way.
     timeout: Duration,
     settings: Settings,
+    /// SHARD.md §10's `MoveNeverRetried`: a move that came to nothing is waited for without end.
+    never_retried: bool,
     /// The number of the last request. It begins at the run's nonce, so that no answer to a
     /// request of an earlier run is taken for one of this run's.
     seq: u64,
@@ -285,12 +303,12 @@ impl<E: Environment> Rebalancer<E> {
             answers,
             config,
             timeout,
-            // No move slot: moves are not carried out yet, so the policy is to name none.
             settings: Settings {
-                moves: 0,
+                moves: config.moves,
                 leaders,
                 ..Settings::default()
             },
+            never_retried: host.range_variants.contains(RangeVariant::MoveNeverRetried),
             seq: nonce,
             memory: None,
         }
@@ -358,54 +376,199 @@ impl<E: Environment> Rebalancer<E> {
             return Some(());
         };
         // An error of the engine is the node's end, and the task that writes to it says so.
-        let Ok(tables) = Tables::read(store.engine(), root).await else {
+        let Ok(mut tables) = Tables::read(store.engine(), root).await else {
             return Some(());
         };
         let Some(answers) = self.ask(term, &tables.nodes).await? else {
             return Some(());
         };
-        let mut view = View::of(&tables.nodes, &tables.ranges, &answers);
+        let quiet = self.memory.as_ref().map(|held| held.moves.quiet(&answers));
+        let Some(described) = self
+            .describe(term, &tables.nodes, quiet.unwrap_or_default())
+            .await?
+        else {
+            return Some(());
+        };
         let now = self.env.clock().now();
-        let limit = self.timeout * 2;
-        if let Some(memory) = &mut self.memory {
-            memory.settle(&mut view, &answers, now, limit);
+        let (limit, never) = (self.timeout * 2, self.never_retried);
+        let Some(memory) = &mut self.memory else {
+            return Some(());
+        };
+        memory.moves.correct(&mut tables.ranges, &described);
+        let mut view = View::of(&tables.nodes, &tables.ranges, &answers);
+        memory.settle(&mut view, &answers, now, limit);
+        let due = memory
+            .moves
+            .settle(&mut view, &answers, &described, now, never);
+        for next in due {
+            self.carry_on(term, &tables.nodes, next).await?;
         }
         for action in step(&view, &self.settings) {
-            let Action::Transfer { range, from, to } = action else {
-                continue;
-            };
             if self.in_office() != Some(term) {
                 return Some(());
             }
-            let described = tables.ranges.iter().find(|held| held.range == range);
-            let (Some(address), Some(described), Some(led)) = (
-                tables.nodes.get(&from).map(|record| record.address),
-                described,
-                term_of(&answers, from, range),
-            ) else {
-                continue;
-            };
-            self.env.trace(TraceEvent::LeaderTransferDecided {
-                range: range.0,
-                from: from.0,
-                to: to.0,
-                term,
-            });
-            if let Some(memory) = &mut self.memory {
-                let hand_over = HandOver {
-                    leader: from,
-                    term: led,
-                    to: Some(to),
-                    since: self.env.clock().now(),
-                    left_alone: None,
-                };
-                memory.asked(range, hand_over);
+            match action {
+                Action::Transfer { range, from, to } => {
+                    self.hand_over(term, &tables, &answers, (range, from, to))
+                        .await?;
+                }
+                Action::Move { range, from, to } => {
+                    let leader = view.ranges.get(&range).and_then(|seen| seen.leader);
+                    self.begin(&tables, leader, (range, from, to)).await?;
+                }
             }
-            let command = Command::Transfer { to: to.0 };
-            self.send(address, range, described.generation, command)
-                .await?;
         }
         Some(())
+    }
+
+    /// Asks the leader of `range` to hand over from `from`, which leads it, to `to`.
+    async fn hand_over(
+        &mut self,
+        term: Term,
+        tables: &Tables,
+        answers: &BTreeMap<ServerId, NodeSummary>,
+        (range, from, to): (RangeId, ServerId, ServerId),
+    ) -> Option<()> {
+        let described = tables.ranges.iter().find(|held| held.range == range);
+        let (Some(address), Some(described), Some(led)) = (
+            tables.nodes.get(&from).map(|record| record.address),
+            described,
+            term_of(answers, from, range),
+        ) else {
+            return Some(());
+        };
+        self.env.trace(TraceEvent::LeaderTransferDecided {
+            range: range.0,
+            from: from.0,
+            to: to.0,
+            term,
+        });
+        if let Some(memory) = &mut self.memory {
+            let hand_over = HandOver {
+                leader: from,
+                term: led,
+                to: Some(to),
+                since: self.env.clock().now(),
+                left_alone: None,
+            };
+            memory.asked(range, hand_over);
+        }
+        let command = Command::Transfer { to: to.0 };
+        self.send(address, range, described.generation, command)
+            .await
+            .map(|_| ())
+    }
+
+    /// Asks the `leader` of `range` for the first time to move a replica from `from` to `to`.
+    async fn begin(
+        &mut self,
+        tables: &Tables,
+        leader: Option<ServerId>,
+        (range, from, to): (RangeId, ServerId, ServerId),
+    ) -> Option<()> {
+        let described = tables.ranges.iter().find(|held| held.range == range);
+        let address = leader.and_then(|leader| tables.nodes.get(&leader));
+        let (Some(address), Some(described)) = (address.map(|record| record.address), described)
+        else {
+            return Some(());
+        };
+        self.said(range, from, to, RebalancePhase::Began);
+        if let Some(memory) = &mut self.memory {
+            let now = self.env.clock().now();
+            memory.moves.ask(described, from, to, now);
+        }
+        self.ask_to_move(address, range, described.generation, from, to)
+            .await
+    }
+
+    /// Says how a move ended, or asks for it again.
+    async fn carry_on(
+        &mut self,
+        term: Term,
+        nodes: &BTreeMap<ServerId, NodeRecord>,
+        next: Next,
+    ) -> Option<()> {
+        match next {
+            Next::Ended {
+                range,
+                from,
+                to,
+                phase,
+            } => {
+                self.said(range, from, to, phase);
+                Some(())
+            }
+            Next::Again {
+                range,
+                leader,
+                generation,
+                from,
+                to,
+            } => {
+                let address = nodes.get(&leader).map(|record| record.address);
+                let Some(address) = address.filter(|_| self.in_office() == Some(term)) else {
+                    return Some(());
+                };
+                self.ask_to_move(address, range, generation, from, to).await
+            }
+        }
+    }
+
+    fn said(&self, range: RangeId, from: ServerId, to: ServerId, phase: RebalancePhase) {
+        self.env.trace(TraceEvent::RebalanceMove {
+            range: range.0,
+            from: from.0,
+            to: to.0,
+            phase,
+        });
+    }
+
+    async fn ask_to_move(
+        &mut self,
+        leader: SocketAddr,
+        range: RangeId,
+        generation: u64,
+        from: ServerId,
+        to: ServerId,
+    ) -> Option<()> {
+        let command = Command::MoveReplica {
+            generation,
+            from: from.0,
+            to: to.0,
+        };
+        let sent = self.send(leader, range, generation, command).await;
+        sent.map(|_| ())
+    }
+
+    /// Asks each of the leaders in `quiet` for its range's descriptor, as an operator does, and
+    /// gives those that came in time. The two `None` are those of [`Self::ask`].
+    async fn describe(
+        &mut self,
+        term: Term,
+        nodes: &BTreeMap<ServerId, NodeRecord>,
+        quiet: Vec<(RangeId, u64, ServerId)>,
+    ) -> Option<Option<BTreeMap<RangeId, RangeDescriptor>>> {
+        let deadline = self.env.clock().now() + self.timeout;
+        let mut asked = BTreeMap::new();
+        for (range, generation, leader) in quiet {
+            let Some(record) = nodes.get(&leader) else {
+                continue;
+            };
+            let command = Command::DescribeRange;
+            let number = self
+                .send(record.address, range, generation, command)
+                .await?;
+            asked.insert(number, range);
+        }
+        let mut described = BTreeMap::new();
+        for (range, bytes) in self.collect(asked, deadline).await? {
+            if let Ok(held) = RangeDescriptor::decode(bytes)
+                && held.range == range
+            {
+                described.insert(range, held);
+            }
+        }
+        Some((self.in_office() == Some(term)).then_some(described))
     }
 
     /// Asks every node in `nodes` which replicas it holds, and gives what those said that answered
@@ -428,6 +591,22 @@ impl<E: Environment> Rebalancer<E> {
             asked.insert(number, *node);
         }
         let mut answers = BTreeMap::new();
+        for (node, bytes) in self.collect(asked, deadline).await? {
+            if let Ok(summary) = NodeSummary::decode(bytes) {
+                answers.insert(node, summary);
+            }
+        }
+        Some((self.in_office() == Some(term)).then_some(answers))
+    }
+
+    /// Waits until `deadline` for the answers to the requests in `asked`, and gives the values that
+    /// came, by what was asked. `None` if the node has stopped.
+    async fn collect<K: Ord>(
+        &mut self,
+        mut asked: BTreeMap<u64, K>,
+        deadline: Instant,
+    ) -> Option<BTreeMap<K, Bytes>> {
+        let mut values = BTreeMap::new();
         while !asked.is_empty() {
             let answer = {
                 let answer = pin!(self.answers.pop());
@@ -438,17 +617,15 @@ impl<E: Environment> Rebalancer<E> {
                 }
             };
             // An answer to an earlier round has another number.
-            let Some(node) = asked.remove(&answer.response.seq) else {
+            let Some(of) = asked.remove(&answer.response.seq) else {
                 continue;
             };
-            // Anything but the list is no answer: the node is silent.
-            if let Reply::Outcome(Outcome::Value(Some(bytes))) = answer.response.reply
-                && let Ok(summary) = NodeSummary::decode(bytes)
-            {
-                answers.insert(node, summary);
+            // Anything but a value is no answer: who was asked is silent.
+            if let Reply::Outcome(Outcome::Value(Some(bytes))) = answer.response.reply {
+                values.insert(of, bytes);
             }
         }
-        Some((self.in_office() == Some(term)).then_some(answers))
+        Some(values)
     }
 
     /// Sends `command` to the node at `to` and gives its number. `None` if the node has stopped.

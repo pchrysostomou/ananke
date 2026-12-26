@@ -50,6 +50,7 @@ pub fn run(seed: u64, afterwards: Duration) -> Five {
         config.rebalance = Some(RebalanceConfig {
             every: EVERY,
             wait: WAIT,
+            moves: 0,
         });
         config
     });

@@ -335,6 +335,7 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         config.rebalance = Some(RebalanceConfig {
             every: EVERY,
             wait: WAIT,
+            moves: 0,
         });
         config
     });
