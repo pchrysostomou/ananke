@@ -624,8 +624,15 @@ fn a_record_of_a_merge_given_up_costs_the_range_checks_the_same_at_a_thousand_ra
     the_range_checks_cost_the_same(legal::Run::attempts);
 }
 
-/// The same of the folds of a merge alone, on that run with a merge of each two ranges. Check 8
-/// takes a range and the one that took it in for an overlap as long as it knows of no merge.
+/// The same of that run with a merge of each two ranges.
+// D-NNN
+#[test]
+fn a_record_of_a_merge_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
+    the_range_checks_cost_the_same(legal::Run::merges);
+}
+
+/// The same of the folds of a merge alone, where no other check hides what they cost, and each
+/// freeze of that run has its end.
 // D-NNN
 #[test]
 fn a_record_of_a_merge_costs_its_folds_the_same_at_a_thousand_ranges_as_at_ten() {

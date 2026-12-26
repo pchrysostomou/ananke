@@ -471,11 +471,14 @@ impl Run {
     }
 
     /// The same run, but that the left range of each pair then begins again and takes the right
-    /// one in, before the next pair begins.
+    /// one in, before the next pair begins. The entry that merges removes the right one's replica
+    /// on each node. At the end node 3 starts again, with its marks of the ranges that are gone.
     // D-NNN
     pub fn merges(mut self) -> Vec<(Option<u64>, TraceEvent)> {
         let begun = self.entries + 5;
-        for &[range, right] in self.begun().as_chunks::<2>().0 {
+        let ranges = self.begun();
+        let pairs = ranges.as_chunks::<2>().0;
+        for &[range, right] in pairs {
             self.given_up_twice(range, right);
             self.frozen(range, right, begun);
             let merged = TraceEvent::RangeMerged {
@@ -490,6 +493,18 @@ impl Run {
             let grown = (right + 1, 2, RangeState::Live);
             self.took(range, begun + 1, Some(merged), &grown);
         }
+        let node = NodeId::new(3);
+        self.say(3, TraceEvent::NodeCrashed { node });
+        for &[range, right] in pairs {
+            self.recovered(3, range, 2_000_000_000 + range * 10 + 3, (begun + 1, 1));
+            self.holds(3, range, begun + 1, &(right + 1, 2, RangeState::Live));
+        }
+        let started = TraceEvent::RangesRestated {
+            ranges: pairs.iter().map(|[range, _]| *range).collect(),
+            run: 23,
+            departed: pairs.iter().map(|[_, right]| (*right, u64::MAX)).collect(),
+        };
+        self.say(3, started);
         self.records
     }
 
@@ -556,14 +571,36 @@ impl Run {
         );
     }
 
-    /// Every replica of `range` applies the entry at `index`, says `of` it, and has the range up to
-    /// the first key of another one, at a generation and in a state.
+    /// `node` says that it has `range`, by the entry at `index`, up to the first key of another
+    /// one, at a generation and in a state.
+    fn holds(
+        &mut self,
+        node: u64,
+        range: u64,
+        index: u64,
+        (end, generation, state): &(u64, u64, RangeState),
+    ) {
+        let descriptor = TraceEvent::RangeDescriptor {
+            range,
+            index,
+            applied: index,
+            start: user_key(&key_of(range)),
+            end: user_key(&key_of(*end)),
+            generation: *generation,
+            voters: NODES.to_vec(),
+            state: state.clone(),
+        };
+        self.say(node, descriptor);
+    }
+
+    /// Every replica of `range` applies the entry at `index`, says `of` it, and has the range as
+    /// `held` says. If the entry merges, its node gives up its replica of the right range first.
     fn took(
         &mut self,
         range: u64,
         index: u64,
         of: Option<TraceEvent>,
-        (end, generation, state): &(u64, u64, RangeState),
+        held: &(u64, u64, RangeState),
     ) {
         for server in Self::cast(range) {
             self.append(server, range, index, 1);
@@ -573,17 +610,17 @@ impl Run {
             if let Some(of) = &of {
                 self.say(server, of.clone());
             }
-            let descriptor = TraceEvent::RangeDescriptor {
-                range,
-                index,
-                applied: index,
-                start: user_key(&key_of(range)),
-                end: user_key(&key_of(*end)),
-                generation: *generation,
-                voters: NODES.to_vec(),
-                state: state.clone(),
-            };
-            self.say(server, descriptor);
+            if let Some(TraceEvent::RangeMerged { right, .. }) = of {
+                let removed = TraceEvent::RangeRemoved {
+                    range: right,
+                    generation: 1,
+                    incarnation: 1_000_000_000 + right * 10 + server,
+                    cause: RangeRemovedCause::Merged,
+                    kept: None,
+                };
+                self.say(server, removed);
+            }
+            self.holds(server, range, index, held);
             let apply = TraceEvent::RaftApply {
                 server,
                 range,
