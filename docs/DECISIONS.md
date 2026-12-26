@@ -45637,8 +45637,8 @@ settled as in D-221, with what it needs of these three:
   lowest one but in three tests: 594 has the wider of two windows, 1596 passes its bound by the most,
   and 1972 is the first from the old seed on.
 
-No bound is wider, no assertion is gone without one in its place, and no sweep has fewer seeds. The
-correct server fails no check in any of these runs.
+Of the pins no bound is wider, no assertion is gone without one in its place, and no sweep has fewer
+seeds. The correct server fails no check in any of these runs.
 
 ### One group of servers
 
@@ -45704,14 +45704,14 @@ has confirmed at once, so reads move, and the runs with them. With D-231's three
 holds as it was found. No check failed on the correct system in any of the fifteen, and each situation
 is still reached: the lowest seed that shows it on the system as it stands stands in the test now
 ([search](https://github.com/pchrysostomou/ananke/actions/runs/51850501748); it calls the tests' own functions, so a seed that it names passes the test as written). One
-is the exception: the older table of seed 1684 needs `StreamOfNoTake` on, as before (D-226), and seed
-1314 shows it so. The old seeds stay in the tests: as they were found where the pin runs so, and
-asserted without the situation on the system as it stands.
+is the exception: the older table of seed 1684 needs `StreamOfNoTake` and `OpenIgnoresEntry` on, as
+before (D-226, D-233), and seed 1314 shows it so. The old seeds stay in the tests: as they were
+found where the pin runs so, and asserted without the situation on the system as it stands.
 
 | Test | Seed | Pinned for | What the run does now | What the test asserts now | Seeds with the situation, of 0 to 999: before / now |
 |---|---|---|---|---|---|
 | `seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it` | 12 | One range's switch without its repair, with live ranges beside it, named by state machine safety at the restart (D-118). | It has the shape again: node 1, range 3, a switch to index 61. | The mechanism on seed 12 as found, and with its own numbers on the node as it stands, where its absence was asserted. | 1 / 1 |
-| `seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it` | 1684 | An install puts down an older snapshot's table, and check 24 names it (D-216, D-226). | No install holds an older table, with `StreamOfNoTake` alone. | 1684 as found; seed 1314 with `StreamOfNoTake` on the cores as they stand, 70 takes into one directory where 1684 has 2, and no other check fails that run; the absence on 1684 there, and on 1684, 1314 and 3478 on the node as it stands. | 0 / 0; of 0 to 4999, 2 / 4 |
+| `seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it` | 1684 | An install puts down an older snapshot's table, and check 24 names it (D-216, D-226). | No install holds an older table, with `StreamOfNoTake` and `OpenIgnoresEntry` alone. | 1684 as found; seed 1314 with those two on the cores as they stand, 70 takes into one directory where 1684 has 2, and no other check fails that run; the absence on 1684 there, and on 1684, 1314 and 3478 on the node as it stands. | 0 / 0; of 0 to 4999, 2 / 4 |
 | `seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder` | 2388, 538 | A voter that is installed past a split gets the right half by its placeholder (D-107, D-109). | No voter is installed past a split on 538. | 2388 as found, and seed 263; no voter installed past a split on 2388 and 538. | 2 / 2 |
 | `the_range_layers_folds_agree_one_by_one_on_the_correct_node` | 2388, 538 | The same half, taken out of the trace as a plant for check 8. | As above. | The plant on 2388 as found and on 263. | 2 / 2 |
 | `seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is` | 32, 612 | A half of a split that is asked for no write until long after the heal, and is not slow (D-121). | No half of 612 answers past the bound. | 32 as found, and seed 44; the absence on 32, 300, 468 and 612. | 1 / 5 |
@@ -45727,37 +45727,38 @@ asserted without the situation on the system as it stands.
 | `seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split` | 313 | A quarantine that a right half took at its split survives a restart (D-130). | Node 3 does not apply that split after its refusal. | 313 as found, and seed 423; no right half made quarantined on 313. | 3 / 3 |
 
 All of `sim/tests/node.rs` and `sim/tests/shard.rs` ran at 20 and at 1,000 seeds with these pins
-([51858609258](https://github.com/pchrysostomou/ananke/actions/runs/51858609258)). One test was red, seed 1684's. It asked seed 3478 for installs to compare too, and D-231 has
-left that seed none. It says so now, and runs 3478 without D-231's rules as well ([51861134576](https://github.com/pchrysostomou/ananke/actions/runs/51861134576)).
-Both files pass over 1,000 seeds on the joined tree ([51862675071](https://github.com/pchrysostomou/ananke/actions/runs/51862675071)).
+([51858609258](https://github.com/pchrysostomou/ananke/actions/runs/51858609258)). One test was red, seed 1684's. It asked seed 3478 for installs to compare too, and
+D-231 has left that seed none. It says so now, and runs 3478 without D-231's rules as well
+([51861134576](https://github.com/pchrysostomou/ananke/actions/runs/51861134576)). Both files pass over 1,000 seeds on the joined tree ([51862675071](https://github.com/pchrysostomou/ananke/actions/runs/51862675071)).
 
 ### Three claims of the sweeps that one run in thousands does not meet
 
-The first night of 10,000 seeds on the joined tree had 40 red tests ([51857741646](https://github.com/pchrysostomou/ananke/actions/runs/51857741646)): the 35 pins, two tests on
-seed 4377 (D-235), and three sweeps. Each of the three asserted something of every seed that the scenario
-brings about nearly always. The first run shows a weakness of the leader that was known, and that loses
-nothing (#382). The other two show how the scenario's own steps fell. The three claims ask less than before in
-exactly these cases:
+The first night of 10,000 seeds on the joined tree had 40 red tests ([51857741646](https://github.com/pchrysostomou/ananke/actions/runs/51857741646)): the 35 pins,
+two tests on seed 4377 (D-235), and three sweeps. Each of the three asserted something of every seed
+that the scenario brings about nearly always. The first two show a weakness of the leader that was
+known, and that loses nothing (#382). The third shows how the scenario's own steps fell. The three
+claims ask less than before in exactly these cases:
 
 | Sweep | What it asked of every seed, and which seeds do not have it | Why | What it asks now |
 |---|---|---|---|
-| `the_correct_server_passes_the_membership_scenario_on_every_seed` | a learner's catch-up round, and a follower's compaction that swallows the configuration in force. Not on seed 9678 | The step from three servers to five did not finish before the driver stopped. The leader compacted its log past each snapshot that it was streaming. So each time a new server had installed one, the entry after it was gone (#382) | both, of every seed on which that step finished. It may not have finished on at most `1 + seeds / 2_500` seeds, and only while the log outruns a new server: its last two snapshots were each behind the leader's log once they were installed, and the last of them came less than a second before the end |
-| `on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count` | that a leader which counts a refused follower's rejections (`RefusedCountsForQuorum`) leaves no follower out when it loses its office. Not on seed 2840 | The follower stood behind a fence that had not committed. A leader counts nobody there, under either rule (D-212). The scenario waits 500 ms for that commit. It needed the third server, and that one was still being fed a snapshot itself | the same of the followers that no open fence keeps out. From 1,000 seeds on, the correct leader has to leave such a one out, or the test would no longer tell the two rules apart. It did on 298 of 10,000 |
+| `the_correct_server_passes_the_membership_scenario_on_every_seed` | a learner's catch-up round, and a follower's compaction that swallows the configuration in force. Not on seed 9678 | The step from three servers to five did not finish before the driver stopped. The leader compacted its log past each snapshot that it was streaming. So each time a new server had installed one, the entry after it was gone (#382) | both, of every seed on which that step finished. It may not have finished on at most `1 + seeds / 2_500` seeds, and only while the log outruns a new server: its last two snapshots were each behind the leader's log once they were installed, and the last of them came less than a second before the end. On a uniformly scheduled seed the run's own check fails an unfinished step as before. Seed 36588 is one, and a night that has such a seed among its own is red for #382 |
+| `on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count` | that a leader which counts a refused follower's rejections (`RefusedCountsForQuorum`) leaves no follower out when it loses its office. Not on seed 2840 | The follower stood behind a fence that had not committed. A leader counts nobody there, under either rule (D-212). The scenario waits 500 ms for that commit. It needed the third server. The leader had compacted its log past the snapshot that it was feeding this one (#382), so this one was still being fed a second | the same of the followers that no open fence keeps out. An open fence may keep one out on at most `1 + seeds / 2_500` seeds. From 1,000 seeds on, the correct leader has to leave such a one out, or the test would no longer tell the two rules apart. It did on 298 of 10,000 |
 | `a_stream_without_a_route_gives_its_receive_slot_back_when_it_ends` | that one of three streams to a node with one receive slot is told to wait. Not on seeds 521 and 567 | Each stream came only when the one before it was whole. So it waited for that one's install, as every chunk does (D-127), and not for the slot | that the node never takes in two streams at once, of every seed. No stream may have waited on at most `1 + seeds / 200` seeds |
 
-- **D-231 makes no step to five servers slower.** Over seeds 0 to 49,999 it took 6 s or longer, or did not
-  finish, on 626 with D-231's rules and on 646 without. It did not finish on three with them (9678, 31111 and
-  36588) and on none without. That is too few to tell a cause from chance.
-- **The claim comes back with #382.** A leader that keeps its log from the snapshot on that it streams would
-  finish the step on every seed. It moves the runs of every sweep with snapshots, so it does not belong in
-  here.
-- **Each claim still fails where its reason is taken away:** when the check finds no new server outrun, when
-  it asks for no fence, and with three slots in the place of one. Two tests hold the first two readings on
-  records written by hand, `a_joiner_is_outrun_only_while_each_snapshot_it_gets_is_behind_the_log` and
+- **D-231 makes no step to five servers slower.** Over seeds 0 to 49,999 it took 6 s or longer, or
+  did not finish, on 626 with D-231's rules and on 646 without. It did not finish on three with them
+  (9678, 31111 and 36588) and on none without. That is too few to tell a cause from chance.
+- **The claim comes back with #382.** A leader that keeps its log from the snapshot on that it
+  streams should finish the step on every seed. It moves the runs of every sweep with snapshots, so
+  it does not belong in here.
+- **Each claim still fails where its reason is taken away:** when the check finds no new server
+  outrun, when it asks for no fence, and with three slots in the place of one. Two tests hold the
+  first two readings on records written by hand,
+  `a_joiner_is_outrun_only_while_each_snapshot_it_gets_is_behind_the_log` and
   `only_a_follower_whose_fence_is_open_is_taken_from_the_uncounted`, with five breaks and three
-  ([51918616394](https://github.com/pchrysostomou/ananke/actions/runs/51918616394), [51921851258](https://github.com/pchrysostomou/ananke/actions/runs/51921851258)). Two jobs of the first page are red. The membership sweep had a second claim that
-  seed 9678 does not meet, the one on the compaction. And the first reading of the slot took a late copy of a
-  chunk, of a stream that was installed already, for a stream that asks.
+  ([51918616394](https://github.com/pchrysostomou/ananke/actions/runs/51918616394), [51921851258](https://github.com/pchrysostomou/ananke/actions/runs/51921851258)). Two jobs of the first page are red. The membership sweep had a
+  second claim that seed 9678 does not meet, the one on the compaction. And the first reading of the
+  slot took a late copy of a chunk, of a stream that was installed already, for a stream that asks.
 
 ---
 

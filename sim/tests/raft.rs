@@ -5532,9 +5532,10 @@ fn a_leader_that_counts_a_reseeded_follower_at_once_stays_through_the_early_cut(
 /// A follower whose fence is not committed yet is named under either rule (D-212), so the
 /// assertion is on the others. The scenario makes its cut without that commit where the third
 /// server, still being fed a snapshot itself, does not give it within `FENCE_WAIT`: on two of
-/// 20,000 seeds. From a thousand seeds the correct leader has to name one that is behind no
-/// open fence, so the question still tells the two rules apart.
-// D-231: a follower behind an open fence is named under either rule.
+/// 20,000 seeds. More than `1 + seeds / 2_500` such seeds fail the test. From a thousand seeds
+/// the correct leader has to name one that is behind no open fence, so the question still tells
+/// the two rules apart.
+// D-231, D-236: a follower behind an open fence is named under either rule.
 #[test]
 fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count() {
     for variant in [Variant::RefusedCountsForQuorum, Variant::Correct] {
@@ -5582,6 +5583,13 @@ fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count(
                 past, 0,
                 "the leader as built named an uncounted follower that no open fence keeps from \
                  counting: the variant was not injected"
+            );
+            // D-236: and few of them stand behind one, since the scenario waits for its commit.
+            assert!(
+                named as u64 <= 1 + released_seeds() / 2_500,
+                "the leader as built left out a follower behind an open fence on {named} seeds of \
+                 {}: the fence is committed late",
+                released_seeds()
             );
             if released_seeds() >= 100 {
                 assert!(
