@@ -26,13 +26,14 @@ use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, NodeId, RangeCause, RecoveredAs, TraceEvent};
 use ananke_raft::apply::SplitRefusal;
 use ananke_raft::core::{Variant, Variants};
-use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::client::RangedRequest;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
+use ananke_sim::shard::moves::Kind;
+use ananke_sim::shard::reached::{Phase, Reached};
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
@@ -48,13 +49,17 @@ struct Seen {
     // D-239
     moves: shard::moves::Figures,
     fates: Vec<shard::moves::Fate>,
+    /// What the run reached of the harder situations of SHARD.md §12, and how the change stood for
+    /// each split that was refused for one.
+    reached: (Reached, Vec<Phase>),
+    /// What the seed's drawn move is, if it drew one.
+    kind: Option<shard::moves::Kind>,
+    /// The first answer of a collected replica to a leader that had the node back (§8, Q26).
+    delayed: Option<ananke_shard::invariants::DelayedAnswer>,
     /// Why the moves without an end have none.
     unended: Vec<shard::moves::Unended>,
     /// Whether a move passes only because a voter without a replica votes for nobody.
     let_go: bool,
-    /// The new voters that check 13 had to judge, and by how many answers.
-    // D-239
-    new_voters: IncomingJudged,
     /// The ranges that the checks about time ask nothing of, with the reasons.
     excused: BTreeMap<u64, BTreeMap<u64, &'static str>>,
     verdict: Result<(), String>,
@@ -108,6 +113,8 @@ struct Seen {
     retries_answered: Vec<(&'static str, bool, bool)>,
     /// The holds of a core for an install (D-237).
     install_holds: Vec<raft::InstallHold>,
+    // D-NNN: and for a deletion.
+    deletion_holds: Vec<raft::DeletionHold>,
     /// The first install whose hold has no record where it began (D-237).
     install_unstarted: Option<String>,
     /// The askers refused `NoRangeId` that stopped with no answer, asked of or not (D-143).
@@ -292,11 +299,9 @@ fn seen_of(seed: u64) -> Seen {
     // to a server that had refused it.
     // D-215: and no replica votes while a lease can count on its promise.
     let back = report.checked.sends_back_to_a_refuser();
-    // D-239: and how many new voters check 13 had to judge.
-    let checked = report.check_counting();
-    let new_voters = checked.as_ref().copied().unwrap_or_default();
-    let verdict = checked
-        .and_then(|_| report.checked.right_half_held())
+    let verdict = report
+        .check()
+        .and_then(|()| report.checked.right_half_held())
         .and_then(|()| report.checked.writes_keep_their_seq())
         .and_then(|()| back.as_ref().map(|_| ()).map_err(Clone::clone))
         .and_then(|()| {
@@ -422,6 +427,7 @@ fn seen_of(seed: u64) -> Seen {
             .filter(|(_, changing, refused)| !changing.is_zero() || *refused > 0)
             .collect(),
         install_holds: report.checked.install_holds(),
+        deletion_holds: raft::deletion_holds(&report.checked.records, &report.checked.run),
         install_unstarted: report.checked.install_holds_have_their_start().err(),
         retries_unanswered: report
             .driver
@@ -508,9 +514,11 @@ fn seen_of(seed: u64) -> Seen {
         waits: SwitchWaits::of(&checked.records),
         moves: shard::moves::Figures::of(&checked.records),
         fates: report.driver.moves.clone(),
+        reached: report.reached(),
+        kind: report.schedule.moves.first().map(|drawn| drawn.kind),
+        delayed: folded.readd_window().first_delayed(),
         unended: report.moves_without_an_end().unwrap_or_default(),
         let_go: verdict.is_ok() && report.moves_let_go() == Ok(true),
-        new_voters,
         excused: checked.ranges_excused(),
         seed,
         verdict,
@@ -627,9 +635,6 @@ fn print_moves(seen: &[Seen]) {
     );
     let let_go: Vec<u64> = seen.iter().filter(|s| s.let_go).map(|s| s.seed).collect();
     few_moves_are_let_go("the correct system", seen.len(), &let_go);
-    let mut new_voters = IncomingJudged::default();
-    seen.iter().for_each(|s| new_voters += s.new_voters);
-    println!("shard moves: {new_voters}");
     // Of seeds 0 to 999 a move was seen done on 739, was begun again on 109, gave nodes 4 or 5 a
     // right half on 247 and had a node remove its replica on 532. An answer went back for want of a
     // route on 70, 10 of them among the first hundred. The rarest of these is missing from a
@@ -652,14 +657,137 @@ fn print_moves(seen: &[Seen]) {
                 "no answer went back to where its request came from for want of a route (D-230)",
                 answers,
             ),
-            ("check 13 had no new voter to judge", new_voters.voters),
-            (
-                "check 13 was given no answer that had reached a leader (D-237)",
-                new_voters.answers,
-            ),
         ] {
             assert!(times > 0, "{what}");
         }
+    }
+}
+
+/// Prints which of the harder situations of SHARD.md §12 the sweep reached, and on how many seeds.
+fn print_reached(seen: &[Seen]) {
+    for s in seen {
+        let (reached, refused) = &s.reached;
+        if !(reached.on_non_voters.is_empty()
+            && reached.leaders_lost.is_empty()
+            && reached.refused_under_joint.is_empty()
+            && reached.readds.is_empty()
+            && refused.is_empty())
+        {
+            println!(
+                "shard reached: seed {}: applied by non-voters {:?}, leaders lost {:?}, refused \
+                 under a joint configuration {:?}, given back {:?}, delayed {:?}, refused while {refused:?}",
+                s.seed,
+                reached.on_non_voters,
+                reached.leaders_lost,
+                reached.refused_under_joint,
+                reached.readds,
+                s.delayed
+            );
+        }
+    }
+    let count = |what: &str, of: &dyn Fn(&Seen) -> usize| {
+        let on: Vec<u64> = seen.iter().filter(|s| of(s) > 0).map(|s| s.seed).collect();
+        let below = [20, 100, 1000].map(|tier| on.iter().filter(|s| **s < tier).count());
+        println!(
+            "shard reached: {what}: {} on {} of {} seeds, below seeds 20, 100, 1000: {below:?}",
+            seen.iter().map(of).sum::<usize>(),
+            on.len(),
+            seen.len()
+        );
+    };
+    count("a split applied by a non-voter", &|s| {
+        s.reached.0.on_non_voters.len()
+    });
+    count("a leader lost while its learner caught up", &|s| {
+        s.reached.0.leaders_lost.len()
+    });
+    count("of those, the move begun again", &|s| {
+        s.reached.0.leaders_lost.iter().filter(|l| l.again).count()
+    });
+    // What each harder move is drawn for, and on how many of its seeds the run came to that.
+    type Of<T> = fn(&Seen) -> T;
+    let drawn: [(&str, Of<bool>, Of<usize>); 3] = [
+        (
+            "a move just after its range split",
+            |s| matches!(s.kind, Some(Kind::AfterSplit(_))),
+            |s| s.reached.0.on_non_voters.len(),
+        ),
+        (
+            "a move back to the node that the range left",
+            |s| matches!(s.kind, Some(Kind::Back(_))),
+            |s| s.reached.0.readds.len(),
+        ),
+        (
+            "a crash of the leader that brings the new server up to date",
+            |s| matches!(s.kind, Some(Kind::LeaderLost)),
+            |s| s.reached.0.leaders_lost.len(),
+        ),
+    ];
+    for (what, drew, came) in drawn {
+        let drew: Vec<&Seen> = seen.iter().filter(|s| drew(s)).collect();
+        let reached = drew.iter().filter(|s| came(s) > 0).count();
+        println!(
+            "shard reached: {what}: drawn on {} seeds, reached on {reached} of them",
+            drew.len(),
+        );
+        // The plain move comes to each of the three on 37 to 62 of 1,000 seeds, so the sum over all
+        // seeds says nothing of the draw. This does.
+        assert!(
+            seen.len() < 100 || reached > 0,
+            "{what} came to nothing on each of the {} seeds that drew it",
+            drew.len()
+        );
+    }
+    let refused = |phase: Phase| -> usize {
+        let of = |s: &Seen| s.reached.1.iter().filter(|p| **p == phase).count();
+        seen.iter().map(of).sum()
+    };
+    // Q23: on 104 of 1,000 seeds with a plain move alone, so a hundred seeds miss it once in 58,000.
+    assert!(
+        seen.len() < 100 || refused(Phase::CatchingUp) > 0,
+        "no split was refused while a new server caught up"
+    );
+    // The leader refuses a split while its range's voters change and appends no other, so no
+    // replica finds a joint configuration in force where it applies one (D-146 section 3).
+    for s in seen {
+        assert!(
+            s.reached.0.refused_under_joint.is_empty(),
+            "seed {}: a split applied as nothing under a joint configuration: {:?}",
+            s.seed,
+            s.reached.0.refused_under_joint
+        );
+    }
+    for phase in [Phase::CatchingUp, Phase::Joint, Phase::Left, Phase::Unknown] {
+        count(&format!("a split refused, {phase:?}"), &|s| {
+            s.reached.1.iter().filter(|p| **p == phase).count()
+        });
+    }
+    count(
+        "a split applied as nothing under a joint configuration",
+        &|s| s.reached.0.refused_under_joint.len(),
+    );
+    count("a collected replica's node given the range again", &|s| {
+        s.reached.0.readds.len()
+    });
+    count("a collected replica's answer after that", &|s| {
+        usize::from(s.delayed.is_some())
+    });
+    for (what, of) in [
+        (
+            "a catch-up",
+            (|r: &Reached| r.catch_ups.clone()) as fn(&Reached) -> Vec<Duration>,
+        ),
+        ("a joint configuration", |r| r.joints.clone()),
+    ] {
+        let mut all: Vec<Duration> = seen.iter().flat_map(|s| of(&s.reached.0)).collect();
+        all.sort_unstable();
+        let at = |part: usize| all.get(all.len() * part / 100);
+        println!(
+            "shard reached: {what} takes {:?} at the median, {:?} on 90 of 100, {} of them",
+            at(50),
+            at(90),
+            all.len()
+        );
     }
 }
 
@@ -706,6 +834,7 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         }
     }
     print_moves(&seen);
+    print_reached(&seen);
     let count = seen.len();
     let splits: usize = seen.iter().map(|s| s.splits).sum();
     let halves: usize = seen.iter().map(|s| s.splits_of_halves).sum();
@@ -935,6 +1064,11 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         .flat_map(|(seed, s)| s.install_holds.iter().map(move |hold| (*hold, seed)))
         .collect();
     println!("{}", raft::holds_of_a_sweep("shard", &holds));
+    let holds: Vec<(raft::DeletionHold, u64)> = (0u64..)
+        .zip(&seen)
+        .flat_map(|(seed, s)| s.deletion_holds.iter().map(move |hold| (*hold, seed)))
+        .collect();
+    println!("{}", raft::deletions_of_a_sweep("shard", &holds));
     let unstarted: Vec<&String> = seen
         .iter()
         .filter_map(|s| s.install_unstarted.as_ref())
@@ -5827,7 +5961,16 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         )
     };
 
-    let report = shard::run(SEED);
+    let run = |node| {
+        shard::run_with(
+            SEED,
+            shard::Schedule::moving_plainly(SEED),
+            Variants::default(),
+            node,
+            RangeVariants::correct(),
+        )
+    };
+    let report = run(NodeVariants::correct());
     let records = report.records();
     let returned = first(records, 0, &|event| {
         matches!(
@@ -5898,7 +6041,7 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
 
     // 5: the node that drops it.
     let node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
-    let named = shard::run_of(SEED, Variants::default(), node, RangeVariants::correct());
+    let named = run(node);
     let why = named.check().unwrap_err();
     assert!(
         why.contains(
@@ -5915,7 +6058,13 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         records[returned].decided,
         "check 25 did not name the first rejection that was dropped"
     );
-    let whole = shard::run_to_the_end(SEED, Variants::default(), node, RangeVariants::correct());
+    let whole = shard::run_to_the_end_with(
+        SEED,
+        shard::Schedule::moving_plainly(SEED),
+        Variants::default(),
+        node,
+        RangeVariants::correct(),
+    );
     let whole = whole.records();
     let dropped_at = first(whole, 0, &unrouted).expect("the same run");
     let failed = first(whole, dropped_at, &|event| {
