@@ -3213,7 +3213,7 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   Before these comes the ordinary move (D-239): on each seed that draws a shape, a voter of
   one user range gives its place to a node that has none, at an instant in the faults' span.
   Such a run goes on until the move's operator has finished. Nodes 4 and 5 hold only what a
-  move brought, a move with no end needs a reason, and check 13 is asked of the whole run.
+  move brought, and a move that has no end when the run is over needs a reason for that.
 - `sim/move.rs` (a), (b) and (c), with `Fault::CrashCollecting` on stream `collect-crash`,
   the replayed split, and the move begun again (§10).
 - `sim/split.rs` (iii), with `Fault::CrashSplitting` on stream `split-crash`, which first

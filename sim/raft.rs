@@ -2738,6 +2738,8 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RangeCollectionReleased { server, .. }
         | TraceEvent::RaftLeaseRevoked { server, .. }
         | TraceEvent::RaftTransfer { server, .. }
+        | TraceEvent::RaftHandOver { server, .. }
+        | TraceEvent::RaftHandOverEnded { server, .. }
         | TraceEvent::RaftQuorumLost { server, .. }
         | TraceEvent::RaftProposed { server, .. }
         | TraceEvent::RaftRefused { server, .. }
@@ -3534,6 +3536,8 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RangeCollectionReleased { range, .. }
         | TraceEvent::RaftLeaseRevoked { range, .. }
         | TraceEvent::RaftTransfer { range, .. }
+        | TraceEvent::RaftHandOver { range, .. }
+        | TraceEvent::RaftHandOverEnded { range, .. }
         | TraceEvent::RaftQuorumLost { range, .. }
         | TraceEvent::RaftRecovered { range, .. }
         | TraceEvent::RaftProposed { range, .. }
