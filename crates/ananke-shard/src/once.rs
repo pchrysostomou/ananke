@@ -1,0 +1,281 @@
+//! What keeps a client's write from taking effect twice around a split (SHARD.md §3; #327).
+//!
+//! The network can bring a request late, or twice. So a write that was sent once can reach a
+//! replica again after its range has been split. That replica no longer serves the key, and a
+//! refusal is true of the copy and says nothing of the delivery before it. A client that believes
+//! the refusal writes again under a new number, and the write takes effect in both halves.
+//!
+//! Three rules close this, and each is a function here. The server and the simulator's client call
+//! them, and the module's `model` runs them against every order of events:
+//!
+//! 1. [`may_stand`], the server's: a replica reads its own record of a write before its span. A
+//!    copy of a write that it proposed gets the original's one answer or none, and no refusal.
+//! 2. [`counts`], the client's: a refusal counts only if it comes from the server that the
+//!    request's last send went to, and is about the range that this send named.
+//! 3. [`Sends::all_went_to`], the client's: a write takes a new number only if every send of the
+//!    old one went to the server that refused it. Another server can still have the write.
+//!
+//! What they leave open is what a record in one server's memory cannot tell another server, or the
+//! same one after a restart. The decision's entry has the orders of events, and a record of the
+//! clients' writes that travels with the range would close them (#21).
+// D-249
+
+use ananke_raft::apply::Command;
+use ananke_raft::client::Reply;
+use ananke_raft::types::{Index, Term};
+
+#[cfg(test)]
+mod model;
+
+/// Whether `command` is a client's write of a key, whose copies [`may_stand`] is asked about. The
+/// commands of an operator and of a node are not: whoever sends one asks again until the range says
+/// that it is done, and a refusal of its copy costs a question and no second effect.
+#[must_use]
+pub fn is_write(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Put { .. } | Command::Delete { .. } | Command::Cas { .. }
+    )
+}
+
+/// Whether the entry that a replica proposed for a write, at `index` in `term`, may have taken
+/// effect or may do so yet, for a replica whose range no longer has the write's key. `found` is the
+/// term of the entry that its log holds at `index`, and `first` is the first index that the log
+/// still holds.
+///
+/// - The log holds that entry: it has been applied, or may be.
+/// - The log holds another entry there: a later leader has replaced it. A replica that has applied
+///   a split knows that the split's entry is committed, and with it every entry before. So the entry
+///   is gone for good, or it stood after the split, where it applies as nothing.
+/// - The log starts after `index`: the entry was applied and dropped, or another was. The replica
+///   cannot tell which, so the answer is yes.
+/// - The log ends before `index`: a later leader has cut it off, as in the second case.
+///
+/// Both "no" need the split. Without one an entry above the commit can come back: a server that
+/// still has it in its log can lead later, and commit it. [`is_gone`] is the question for that case.
+/// In a range that has the key the "no" means only that a copy may be proposed again, which writes
+/// nothing twice: an entry and the one that replaced it are never both committed.
+#[must_use]
+pub fn may_stand((index, term): (Index, Term), found: Option<Term>, first: Index) -> bool {
+    match found {
+        Some(found) => found == term,
+        None => index < first,
+    }
+}
+
+/// Whether the entry that a replica proposed for a write can never take effect, whatever the range
+/// does next. That is known only at or below the replica's `commit`: what its log holds there is
+/// what every log will hold. `found` and `first` are [`may_stand`]'s.
+#[must_use]
+pub fn is_gone(place: (Index, Term), found: Option<Term>, first: Index, commit: Index) -> bool {
+    place.0 <= commit && !may_stand(place, found, first)
+}
+
+/// Where the entries are that one server proposed for one write: as a rule one entry. A copy is
+/// proposed again once the log has another entry in the first one's place. But the first one can
+/// commit after all, at a server that still has it, and the second is cut off then. So the server
+/// remembers both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Places {
+    last: (Index, Term),
+    before: Vec<(Index, Term)>,
+}
+
+impl Places {
+    /// The place of a first proposal.
+    #[must_use]
+    pub const fn of(place: (Index, Term)) -> Self {
+        Self {
+            last: place,
+            before: Vec::new(),
+        }
+    }
+
+    /// The place of the last proposal.
+    #[must_use]
+    pub const fn last(&self) -> (Index, Term) {
+        self.last
+    }
+
+    /// Notes that the write was proposed again, at `place`, by a replica that has committed up to
+    /// `commit`. An older place at or below that is settled, and is forgotten.
+    pub fn again(&mut self, place: (Index, Term), commit: Index) {
+        self.before.push(self.last);
+        self.before.retain(|old| old.0 > commit);
+        self.last = place;
+    }
+
+    /// Whether `is` holds of one of the places.
+    #[must_use]
+    pub fn any(&self, is: impl Fn((Index, Term)) -> bool) -> bool {
+        is(self.last) || self.before.iter().any(|place| is(*place))
+    }
+
+    /// Forgets the places that `gone` names. False if none is left.
+    pub fn forget(&mut self, gone: impl Fn((Index, Term)) -> bool) -> bool {
+        self.before.retain(|place| !gone(*place));
+        if !gone(self.last) {
+            return true;
+        }
+        let Some(place) = self.before.pop() else {
+            return false;
+        };
+        self.last = place;
+        true
+    }
+}
+
+/// Whether a client takes `reply` for an answer to its request. An outcome counts from any server,
+/// since a number names one request to one range. A refusal, or a "not the leader", counts only from
+/// the server that the last send went to (`from_target`) and for the range that this send named
+/// (`names_range`). From another server it speaks of an earlier send, or of a copy of one, and the
+/// server that has the last send may be about to do the write.
+#[must_use]
+pub fn counts(reply: &Reply, from_target: bool, names_range: bool) -> bool {
+    matches!(reply, Reply::Outcome(_)) || (from_target && names_range)
+}
+
+/// The servers that a request has been sent to under its current number.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Sends {
+    number: u64,
+    to: Vec<u64>,
+}
+
+impl Sends {
+    /// Notes a send to `server` under `number`. A new number starts the list again.
+    pub fn sent(&mut self, number: u64, server: u64) {
+        if self.number != number {
+            self.number = number;
+            self.to.clear();
+        }
+        if !self.to.contains(&server) {
+            self.to.push(server);
+        }
+    }
+
+    /// Whether every send of the current number went to `server`.
+    ///
+    /// It is asked when `server` has refused the write because its range no longer has the key. That
+    /// closes every send that went there: the server has no record of having proposed the write
+    /// ([`may_stand`]), and what it proposes from now on stands after the split and applies as
+    /// nothing. It closes no send that went elsewhere. A server that answered "not the leader" can
+    /// have come to lead before the split, and have proposed a late copy of its send then.
+    #[must_use]
+    pub fn all_went_to(&self, server: u64) -> bool {
+        self.to.iter().all(|to| *to == server)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ananke_raft::apply::Outcome;
+    use bytes::Bytes;
+
+    #[test]
+    fn a_record_stands_unless_the_log_shows_that_its_entry_was_replaced() {
+        let record = (5, 2);
+        // The entry itself is in the log, or its index is the snapshot's last.
+        assert!(may_stand(record, Some(2), 1));
+        assert!(may_stand(record, Some(2), 6));
+        // Another leader's entry is there, of a later term or an earlier one.
+        assert!(!may_stand(record, Some(3), 1));
+        assert!(!may_stand(record, Some(1), 1));
+        // Below the log nobody can say, and past its end the entry was cut off.
+        assert!(may_stand(record, None, 7));
+        assert!(!may_stand(record, None, 3));
+    }
+
+    #[test]
+    fn an_entry_is_gone_only_where_the_log_is_committed() {
+        let record = (5, 2);
+        // Another entry is there, or the log ends before it, and the replica has not committed so far.
+        assert!(!is_gone(record, Some(3), 1, 4));
+        assert!(!is_gone(record, None, 1, 4));
+        assert!(is_gone(record, Some(3), 1, 5));
+        // The entry itself, committed or not, and one below a log that starts later.
+        assert!(!is_gone(record, Some(2), 1, 4));
+        assert!(!is_gone(record, Some(2), 1, 9));
+        assert!(!is_gone(record, None, 7, 9));
+    }
+
+    #[test]
+    fn a_write_that_is_proposed_again_keeps_the_places_that_can_still_commit() {
+        let has = |places: &Places, place| places.any(|own| own == place);
+        let mut places = Places::of((2, 1));
+        // Committed up to 1, so what was at 2 can come back.
+        places.again((4, 3), 1);
+        assert_eq!(places.last(), (4, 3));
+        assert!(has(&places, (2, 1)) && has(&places, (4, 3)));
+        // Committed up to 2 now: whatever is there is settled.
+        places.again((6, 5), 2);
+        assert_eq!(places.last(), (6, 5));
+        assert!(!has(&places, (2, 1)) && has(&places, (4, 3)));
+
+        // The older one is left where the last is gone, and nothing where both are.
+        let mut one = places.clone();
+        assert!(one.forget(|place| place == (6, 5)));
+        assert_eq!(one, Places::of((4, 3)));
+        assert!(places.clone().forget(|place| place == (4, 3)));
+        assert!(!places.forget(|_| true));
+    }
+
+    /// Of all commands these three write a client's key. A copy of one that is refused can write
+    /// twice, whichever it is.
+    #[test]
+    fn a_put_a_delete_and_a_swap_are_writes_and_no_other_command_is() {
+        let key = Bytes::from_static(b"k");
+        let put = Command::Put {
+            key: key.clone(),
+            value: key.clone(),
+        };
+        let delete = Command::Delete { key: key.clone() };
+        let swap = Command::Cas {
+            key: key.clone(),
+            expect: None,
+            value: key.clone(),
+        };
+        for write in [put, delete, swap] {
+            assert!(is_write(&write), "{write:?}");
+        }
+        let split = Command::Split {
+            key: key.clone(),
+            right: 7,
+        };
+        for other in [Command::Get { key }, Command::DescribeRange, split] {
+            assert!(!is_write(&other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_counts_only_from_the_last_target_and_for_its_range() {
+        let refusals = [
+            Reply::NotLeader { leader: None },
+            Reply::RangeMismatch {
+                descriptors: Vec::new(),
+            },
+        ];
+        for refusal in &refusals {
+            assert!(counts(refusal, true, true));
+            assert!(!counts(refusal, false, true));
+            assert!(!counts(refusal, true, false));
+        }
+        assert!(counts(&Reply::Outcome(Outcome::Done), false, false));
+    }
+
+    #[test]
+    fn a_new_number_starts_the_list_of_servers_again() {
+        let mut sends = Sends::default();
+        assert!(sends.all_went_to(3));
+        sends.sent(7, 3);
+        sends.sent(7, 3);
+        assert!(sends.all_went_to(3));
+        assert!(!sends.all_went_to(1));
+        sends.sent(7, 1);
+        assert!(!sends.all_went_to(3));
+        assert!(!sends.all_went_to(1));
+        sends.sent(8, 1);
+        assert!(sends.all_went_to(1));
+    }
+}
