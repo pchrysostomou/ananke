@@ -2126,7 +2126,7 @@ fn zz_a_write_whose_entries_are_gone_for_good_meets_silence_at_a_leader_with_its
             decided: env.decision(),
         });
         let (core, _) = host.local_insert(&switched).expect("the install creates X");
-        let core = elected(core, &[2, 3]);
+        let core = elected(*core, &[2, 3]);
         assert_eq!((core.role(), core.commit(), core.term_at(4)), (Role::Leader, 4, Some(4)));
         println!("the record: {}", zz_places(&host));
         assert!(host.local_input(put_again(1), &core).is_none(), "not proposed");
