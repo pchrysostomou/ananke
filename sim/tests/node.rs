@@ -1757,6 +1757,11 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     let verdicts = sweep(seeds, |seed| {
         let report = correct(seed);
         let had = invariants::judged(&report.records);
+        // D-NNN: a leader counts no answer that says more than its own log holds.
+        assert_eq!(
+            had.beyond, 0,
+            "seed {seed}: an answer said more than its leader's log holds"
+        );
         *tally(&judged) += had;
         // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the
         // correct node beside the checker's verdict.
@@ -4170,7 +4175,7 @@ fn a_placeholder_that_grants_votes_is_caught_by_check_20() {
     for outcome in &outcomes {
         if let Some(why) = outcome.outcome.violation() {
             assert!(
-                why.contains("placeholder grants nothing"),
+                why.contains("placeholder votes once"),
                 "seed {}: UninitialisedReplicaVotes was caught by something other than check \
                  20: {why}",
                 outcome.seed
@@ -5701,7 +5706,7 @@ fn mechanism(violation: &str) -> &'static str {
         ("owners' generations", "owners' generations"),
         ("client refreshes", "client refreshes"),
         // D-109: check 20.
-        ("placeholder grants nothing", "placeholder grants nothing"),
+        ("placeholder votes once", "placeholder votes once"),
         // D-216: check 24.
         ("installed state:", "installed state"),
         ("liveness", "liveness"),
@@ -6692,13 +6697,13 @@ fn rebuilt_store_group(verdict: &str) -> Option<u64> {
 }
 
 /// The range a check 20 verdict names when the grant is from a node that holds no replica
-/// of it, read off the words `PlaceholderGrantsNothing` writes — "placeholder grants
-/// nothing: node {node} granted range {range}'s {what} in term {term} to node {candidate}
+/// of it, read off the words `PlaceholderVotesOnce` writes — "placeholder votes
+/// once: node {node} granted range {range}'s {what} in term {term} to node {candidate}
 /// from a node that holds no replica of it, ..." — or `None` for any other verdict,
 /// a placeholder's grant among them.
 // PROPOSED(D-136): check 20 off group 0 is the fourth witness of the one bug.
 fn unheld_grant_range(verdict: &str) -> Option<u64> {
-    let (_, after) = verdict.split_once(": placeholder grants nothing: node ")?;
+    let (_, after) = verdict.split_once(": placeholder votes once: node ")?;
     let (_, after) = after.split_once(" granted range ")?;
     let (range, after) = after.split_once("'s ")?;
     if !after.contains(" from a node that holds no replica of it,") {
