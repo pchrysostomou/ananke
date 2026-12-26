@@ -52,16 +52,17 @@
 //! §10's. It is the directed run for an install onto an empty replica that holds a
 //! descriptor, which creates nothing (D-116 §4).
 //!
-//! **Q10's late copy** ([`run_late_copy`]) is no shape of §10's either. It is the directed
-//! run for SHARD.md §3's "Why a resend takes a fresh `seq`" as far as a split reaches it: a
-//! write W proposed by P's leader `L` above P's split, so refused at apply, resent under a
-//! fresh `seq` and applied in R, and then exact copies of W's bytes delivered to `L` with
-//! W's entry still in its log, to `L` past its compaction, to P's next leader and to node 4,
-//! which holds no P. On the correct node every copy that reaches a replica of P is refused
-//! at receipt, before the leader's record of W is read, and node 4, holding no core of P,
-//! answers its copy at receipt as a node with no replica does, `RangeMismatch` carrying
-//! nothing (D-195; before it, the node dropped the copy unanswered); the record shows
-//! only with the receipt check off (`TrustStaleDescriptor`). The hole Q10 names, a copy
+//! **Q10's late copy** ([`run_late_copy`]) is no shape of §10's either. It is the directed run
+//! for SHARD.md §3's "Why a resend takes a fresh `seq`" as far as a split reaches it: a write W
+//! proposed by P's leader `L` above P's split, so refused at apply, resent under a fresh `seq`
+//! and applied in R, and then exact copies of W's bytes delivered to `L` with W's entry still in
+//! its log, to `L` past its compaction, to P's next leader and to node 4, which holds no P. On
+//! the correct node `L`, which proposed W, meets its copies with silence, since it reads its
+//! record of W before its span (#327); P's next leader has no such record and refuses its copy at
+//! receipt; and node 4, holding no core of P, answers its copy at receipt as a node with no
+//! replica does, `RangeMismatch` carrying nothing (D-195; before it, the node dropped the copy
+//! unanswered). Under `SpanBeforeRecord` `L` refuses its copies at receipt too, and the record
+//! shows only with the receipt check off (`TrustStaleDescriptor`). The hole Q10 names, a copy
 //! after R merges back into P, is Stage E's.
 //!
 //! **D-195's directed clients** ([`run_unheld_client`]) put the sweeps' client on the same
@@ -84,6 +85,7 @@
 
 pub mod crash;
 pub mod restated;
+pub mod twice;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -105,6 +107,7 @@ use ananke_raft::invariants;
 use ananke_raft::message::Message;
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::once;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
@@ -253,6 +256,7 @@ pub fn server_config_with(
         snapshot_cap: SNAPSHOT_CAP,
         id_block: ID_BLOCK,
         refill_at: REFILL_AT,
+        merge_wait: None,
         node,
         range_variants,
     }
@@ -1431,7 +1435,7 @@ pub enum CopyTo {
     /// the window the leader's record of W deduplicates in (D-026; D-104's note on D-097).
     LeaderInWindow,
     /// (ii) `L` again, still P's leader, after it compacted its log past W's entry: past
-    /// that window.
+    /// that window under `SpanBeforeRecord`. The correct server's record has no such end (#327).
     LeaderPastCompaction,
     /// (iii) P's next leader `F`, after a transfer, which never proposed W and holds no
     /// record of it.
@@ -1453,6 +1457,13 @@ impl CopyTo {
             CopyTo::NextLeader => "(iii) to P's next leader",
             CopyTo::NoReplica => "(iv) to node 4",
         }
+    }
+
+    /// Whether the copy goes to `L`, the server that proposed W.
+    // D-249
+    #[must_use]
+    pub fn is_to_the_proposer(self) -> bool {
+        matches!(self, CopyTo::LeaderInWindow | CopyTo::LeaderPastCompaction)
     }
 }
 
@@ -2299,7 +2310,8 @@ async fn late_copy_client<E: Environment>(env: E, shared: SharedClient, step: St
 }
 
 /// One operation of the late-copy client, or of the client that `shared` names, to `first` if
-/// given and otherwise where its cache says, until it returns.
+/// given and otherwise where its cache says, until it returns. It takes a refusal, and a write's
+/// new number, by the rules of [`once`], under every variant set.
 async fn operate<E: Environment>(
     env: &E,
     sock: &<E::Net as Network>::Socket,
@@ -2334,8 +2346,10 @@ async fn operate<E: Environment>(
         op: op.clone(),
     });
     let deadline = env.clock().now() + OPERATION_BUDGET;
+    let mut sends = once::Sends::default();
     loop {
         let seq = lock(shared).seq;
+        sends.sent(seq, target);
         env.trace(TraceEvent::ClientSend {
             client,
             seq,
@@ -2368,16 +2382,30 @@ async fn operate<E: Environment>(
         } else {
             deadline.min(env.clock().now() + crate::raft::TRY_TIMEOUT)
         };
+        // Whether the write was refused while another server can have it: from then on no refusal
+        // counts, and the write sends nothing more.
+        let mut open = false;
         let reply = loop {
             let recv = pin!(sock.recv());
             let timer = pin!(env.clock().sleep_until(try_deadline));
             match race(env, recv, timer).await {
-                Either::Left(Ok((_, bytes))) => {
+                Either::Left(Ok((from, bytes))) => {
                     if let Ok(answer) = RangedResponse::decode(bytes)
                         && answer.response.client == client
                         && answer.response.seq == seq
+                        && once::counts(
+                            &answer.response.reply,
+                            !open && from == server_addr(target),
+                            answer.range.get() == range,
+                        )
                     {
-                        break Some(answer.response.reply);
+                        let reply = answer.response.reply;
+                        open = op.is_write()
+                            && matches!(reply, Reply::RangeMismatch { .. })
+                            && !sends.all_went_to(target);
+                        if !open {
+                            break Some(reply);
+                        }
                     }
                 }
                 Either::Left(Err(error)) => return Err(format!("recv failed: {error}")),
@@ -2982,6 +3010,9 @@ pub enum ClientCase {
         /// The server the write is first sent to.
         first: u64,
     },
+    /// [`twice::run`]: a copy of the write comes after the split, to the server that is named.
+    // D-249
+    Twice(twice::Refuser),
 }
 
 /// The range K4's exhaustion case names in the clients' cache: one no server holds, as a
@@ -3301,6 +3332,9 @@ pub fn run_unheld_client(
         ClientCase::LateDuplicateAtFollower { first } => {
             return run_unheld_copy_at_follower(seed, (range_variants, node), first);
         }
+        ClientCase::Twice(refuser) => {
+            return twice::run(seed, (range_variants, node), refuser);
+        }
         _ => {}
     }
     let DirectedNodes {
@@ -3405,8 +3439,9 @@ pub fn run_unheld_client(
         }
         ClientCase::CopyToLeader
         | ClientCase::LateDuplicate
-        | ClientCase::LateDuplicateAtFollower { .. } => {
-            unreachable!("T5, T6 and T7 are their own runs")
+        | ClientCase::LateDuplicateAtFollower { .. }
+        | ClientCase::Twice(_) => {
+            unreachable!("T5, T6, T7 and the late copies after a split are their own runs")
         }
     };
     let stats: [crate::raft::SharedStats; 2] = Default::default();
@@ -3440,6 +3475,7 @@ pub fn run_unheld_client(
                     count: 1,
                     name: |_| Bytes::from_static(LEFT_KEY.as_bytes()),
                     fallback: crate::ranges::range_of_key,
+                    write: crate::raft::WRITE_TIMEOUT,
                 },
                 cache.clone(),
                 Some(script.into_iter().map(crate::raft::Scripted::op).collect()),
@@ -3475,6 +3511,7 @@ fn spawn_unheld_writer(
                 count: 1,
                 name: |_| Bytes::from_static(LEFT_KEY.as_bytes()),
                 fallback: crate::ranges::range_of_key,
+                write: crate::raft::WRITE_TIMEOUT,
             },
             Cache::seeded(&crate::raft::node_descriptors()),
             Some(vec![crate::raft::Scripted {
