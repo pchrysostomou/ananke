@@ -15,6 +15,7 @@
 
 mod support;
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,7 +34,7 @@ use ananke_raft::format::{Verdict, check_format, record_format};
 use ananke_raft::message::{Frame, Message, SIZE_LIMIT, SnapshotStatus};
 use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::snapshot::{
-    self, Assembler, Feed, Repair, Sender, adopt_staged, parse_version, take_version,
+    self, Assembler, Feed, Repair, Sender, adopt_staged, parse_version, staging_dir, take_version,
 };
 use ananke_raft::store::{KeyPrefix, RaftStore, mark_store_lost};
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
@@ -241,9 +242,8 @@ impl Receiver {
         self.assembler = Assembler::new(env.clone(), &self.dir, variants, prefix());
     }
 
-    /// Feeds it one chunk, as the `snapshot` task does; a stream that is whole and sound
-    /// is installed at once.
-    async fn take(&mut self, env: &SimEnv, chunk: Message) -> Fed {
+    /// What its assembler says to one chunk.
+    async fn on_chunk(&mut self, chunk: Message) -> io::Result<Feed> {
         let Message::InstallSnapshot {
             term,
             last_index,
@@ -258,8 +258,7 @@ impl Receiver {
         else {
             unreachable!("a sender's message is a chunk")
         };
-        let fed = self
-            .assembler
+        self.assembler
             .on_chunk(
                 ServerId(1),
                 term,
@@ -272,8 +271,23 @@ impl Receiver {
                 done,
                 data,
             )
-            .await;
-        match fed {
+            .await
+    }
+
+    /// The names in its staging directory. None where it has not made the directory.
+    async fn staged(&self, env: &SimEnv) -> Vec<PathBuf> {
+        let staging = staging_dir(&self.dir);
+        match env.fs().read_dir(&staging).await {
+            Ok(names) => names,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("{}: {error}", staging.display()),
+        }
+    }
+
+    /// Feeds it one chunk, as the `snapshot` task does; a stream that is whole and sound
+    /// is installed at once.
+    async fn take(&mut self, env: &SimEnv, chunk: Message) -> Fed {
+        match self.on_chunk(chunk).await {
             Ok(Feed::Ack { file, offset }) => Fed::Wants(file, offset),
             Ok(Feed::Staged(staged)) => {
                 let repair = Repair {
@@ -612,6 +626,88 @@ impl Leader {
     }
 }
 
+/// What a receiver without a stream makes of one chunk of a stream.
+#[derive(Clone, Debug)]
+struct Opening {
+    /// Which chunk of the stream it is, from 0, and the byte of its file that it starts at.
+    at: usize,
+    offset: u64,
+    /// Whether the receiver asked for the whole stream and holds nothing of this one.
+    over: bool,
+    case: String,
+}
+
+/// Feeds each chunk of a stream, by itself, to a receiver that has no part of that stream: to
+/// one that never held any, and to one that holds a part of an older take's.
+fn every_opening(variants: Variants) -> Vec<Opening> {
+    let mut sim = Sim::new(SimConfig::new(381));
+    let node = sim.add_node();
+    on_node(&mut sim, node, move |env| async move {
+        let [older, dir] = takes_around_a_compaction(&env, Path::new("/leader"), 3).await;
+        let older = chunks(&env, &older, variants).await;
+        let mut openings = Vec::new();
+        for bytes in SIZES {
+            let all = chunks_of(&env, &dir, variants, bytes).await;
+            for (at, chunk) in all.iter().enumerate() {
+                for held in [0, 2] {
+                    let own = format!("/follower-{bytes}-{at}-{held}");
+                    let mut to = Receiver::new(&env, own, variants).await;
+                    for chunk in &older[..held] {
+                        to.on_chunk(chunk.clone()).await.unwrap();
+                    }
+                    assert_eq!(to.staged(&env).await.len(), held, "a file for each chunk");
+                    let Message::InstallSnapshot { file, offset, .. } = chunk else {
+                        unreachable!("a sender's message is a chunk")
+                    };
+                    let answer = to.on_chunk(chunk.clone()).await;
+                    let staged = to.staged(&env).await;
+                    let says = match &answer {
+                        Ok(Feed::Restart) => "asks for the whole stream".to_owned(),
+                        Ok(Feed::Ack { file, offset }) => format!("wants {file:?} from {offset}"),
+                        Ok(Feed::Staged(_)) => "has the whole stream".to_owned(),
+                        Err(error) => format!("refuses the stream: {error}"),
+                    };
+                    openings.push(Opening {
+                        at,
+                        offset: *offset,
+                        over: matches!(answer, Ok(Feed::Restart)) && staged.is_empty(),
+                        case: format!(
+                            "chunk {at} of {}, {bytes} bytes each, {file:?} from {offset}, to a \
+                             receiver with {held} files of an older take: it {says}, and has \
+                             staged {staged:?}",
+                            all.len()
+                        ),
+                    });
+                }
+            }
+        }
+        openings
+    })
+}
+
+/// A receiver without a stream begins one only with the stream's first chunk. At every other it
+/// asks for the whole stream and stages nothing. The receiver as built begins one with the first
+/// byte of any file, and so goes on without the files before it.
+///
+/// The two tests below ask for the end of a stream, and the order between two files brings that
+/// about by itself: a stream that began with a late file ends too, a pass later. So they do not
+/// see whether this rule stands, and this one asks for it alone.
+// D-254: a snapshot stream begins with its first file and goes on in one order.
+#[test]
+fn a_receiver_without_a_stream_begins_one_only_with_the_first_chunk() {
+    for opening in every_opening(Variants::correct()) {
+        assert_eq!(opening.over, opening.at != 0, "{}", opening.case);
+    }
+    let buggy = every_opening(Variant::StreamBeginsAnywhere.into());
+    for opening in &buggy {
+        assert_eq!(opening.over, opening.offset != 0, "{}", opening.case);
+    }
+    let begun = |opening: &&Opening| !opening.over && opening.at != 0;
+    let begun = buggy.iter().filter(begun).count();
+    println!("as built {begun} of {} begin a stream", buggy.len());
+    assert!(begun > 0, "as built only the first chunk begins a stream");
+}
+
 /// A leader has started its stream over, and one chunk from before that is still on its way.
 /// Each chunk of the stream, at every place of the pass that is sent anew, the place before its
 /// first chunk included; once the leader hears the answer to it, and once that answer is lost.
@@ -683,11 +779,19 @@ enum Carried {
 
 /// How many steps of a draw the wire is bad for.
 const BAD: usize = 60;
+/// How many messages the wire carries at once. One more is lost. With no such limit most of a
+/// draw's time goes to many copies of one exchange, each of which goes on to the stream's end.
+const CARRIES: usize = 6;
 /// The draws over a bad wire.
 const DRAWS: usize = 1_000;
+/// How many of them share a simulation. Its file system looks at every file that it holds when it
+/// lists one directory, so the followers of all the draws in one of them would make each other slow.
+const TOGETHER: usize = 100;
 /// More messages than any draw of the correct receiver takes to its end once the wire is sound.
-const SOUND: usize = 2_000;
-/// A draw that goes on for so many never ends.
+/// The longest takes 788, and this is twice as many.
+const SOUND: usize = 1_600;
+/// A draw that goes on for so many never ends. With either receiver the longest one that ends
+/// takes a fifth of it.
 const ENDLESS: usize = 4_000;
 
 /// One draw, and what came of it.
@@ -712,6 +816,14 @@ async fn damage(env: &SimEnv, dir: &Path) {
     byte[0] ^= 1;
     file.write_at(0, Bytes::from(byte)).await.unwrap();
     file.sync().await.unwrap();
+}
+
+/// Puts a message on the wire, or loses it where the wire is full. A sound wire loses none: each
+/// message that it brings makes room for the one that it causes.
+fn send(wire: &mut Vec<Carried>, message: Carried) {
+    if wire.len() < CARRIES {
+        wire.push(message);
+    }
 }
 
 /// Draw `at`: a leader feeds a receiver over a wire that holds back, doubles and loses what it
@@ -753,7 +865,7 @@ async fn draw(env: &SimEnv, takes: &[PathBuf; 2], variants: Variants, at: usize)
                 // Nobody answers. The leader opens the stream of the same take once more.
                 leader = begin(given_up).await;
             }
-            wire.push(Carried::Chunk(leader.chunk(env).await));
+            send(&mut wire, Carried::Chunk(leader.chunk(env).await));
             continue;
         }
         if what >= 95 {
@@ -776,7 +888,7 @@ async fn draw(env: &SimEnv, takes: &[PathBuf; 2], variants: Variants, at: usize)
                 };
                 match to.take(env, chunk).await {
                     Fed::Done(end) => break end,
-                    answer => wire.push(Carried::Answer(take, answer)),
+                    answer => send(&mut wire, Carried::Answer(take, answer)),
                 }
             }
             // An answer to another take says nothing of this stream (D-226).
@@ -787,7 +899,7 @@ async fn draw(env: &SimEnv, takes: &[PathBuf; 2], variants: Variants, at: usize)
                     leader = begin(given_up).await;
                 }
                 if !leader.sender.at_end() {
-                    wire.push(Carried::Chunk(leader.chunk(env).await));
+                    send(&mut wire, Carried::Chunk(leader.chunk(env).await));
                 }
             }
         }
@@ -800,19 +912,23 @@ async fn draw(env: &SimEnv, takes: &[PathBuf; 2], variants: Variants, at: usize)
     }
 }
 
-/// [`DRAWS`] draws, all on one node.
+/// [`DRAWS`] draws, [`TOGETHER`] of them on one node.
 fn over_a_bad_wire(variants: Variants) -> Vec<Drawn> {
-    let mut sim = Sim::new(SimConfig::new(381));
-    let node = sim.add_node();
-    let drawn = on_node(&mut sim, node, move |env| async move {
-        let takes = takes_around_a_compaction(&env, Path::new("/leader"), 3).await;
-        damage(&env, &takes[0]).await;
-        let mut drawn = Vec::new();
-        for at in 0..DRAWS {
-            drawn.push(draw(&env, &takes, variants, at).await);
-        }
-        drawn
-    });
+    let mut drawn = Vec::new();
+    for seed in (381..).take(DRAWS / TOGETHER) {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let node = sim.add_node();
+        drawn.extend(on_node(&mut sim, node, move |env| async move {
+            let takes = takes_around_a_compaction(&env, Path::new("/leader"), 3).await;
+            damage(&env, &takes[0]).await;
+            let mut drawn = Vec::new();
+            for at in 0..TOGETHER {
+                drawn.push(draw(&env, &takes, variants, at).await);
+            }
+            drawn
+        }));
+    }
+    assert_eq!(drawn.len(), DRAWS, "every draw");
     let count = |is: &dyn Fn(&Drawn) -> bool| drawn.iter().filter(|draw| is(draw)).count();
     println!(
         "a bad wire, {variants:?}: {} draws, {} with a damaged checkpoint; {} never ended; {} \
