@@ -1384,15 +1384,22 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
 6. The rebalancer learns completion by reading X's descriptor from X's leader. `Change`
    is answered `Done` on accept and its completion shows only as configuration entries
    (node.rs:848-856, 902-915; D-029). A leadership change before the joint entry
-   abandons the change (D-032); a rebalancer that still finds the old voters at the old
+   abandons the change (D-032), and so does the leader itself once the new server has
+   answered nothing for ten maximum election timeouts (D-245); a rebalancer that still finds the old voters at the old
    generation after a bound traces the move `abandoned` and may begin it again. `abandoned`
    says only that the operator stopped waiting. The change can still be under way in a leader
-   that goes on leading, and can complete later (#317). To begin again is an ordinary begin.
+   that goes on leading, and can complete later, for as long as the new server answers. Until
+   it has completed or is given up, the leader refuses every other change of X's voters and
+   every split of X. To begin again is an ordinary begin. A replica that the new server was
+   given is refused its question until then, and collected by step 5 after it. An operator that hears no
+   leader of X within its patience reads X's descriptor again from meta and asks the voters that it
+   names too: an earlier move that it gave up may have completed, and the leader may be on a node
+   that it does not know (D-245).
    `d` may hold a replica of X from the first attempt. Then the move is refused until `d` has
    deleted it by step 5, and the operator is told that waiting helps. If X's leader has
    another descriptor by then, the operator is told to read it again (D-234). And a
-   request for the voters already under way or in force is answered `Done` and proposes
-   nothing (DECISIONS.md:1099-1104).
+   request for the voters of the change under way or, with none under way, the voters in force
+   is answered `Done` and proposes nothing (D-029).
 
 The rebalancer traces each decision as `RebalanceMove { range, from, to, phase }`, with
 phases `begun`, `done` and `abandoned` (§8).

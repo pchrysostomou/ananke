@@ -4458,6 +4458,7 @@ mod tests {
     mod installed;
     mod moves;
     mod nonvoter;
+    mod readd;
     mod removal;
     mod restated;
     mod returning;

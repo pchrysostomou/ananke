@@ -47143,4 +47143,153 @@ No older entry changes.
 
 ---
 
-_Next entry: D-245. Add one before implementing anything not covered above._
+## D-245 — A change of voters whose new server is silent is given up, and an operator that hears no leader asks meta who has the range now (`crates/ananke-raft/src/core.rs`, `crates/ananke-shard/src/movement.rs`, `sim/collection.rs`, #316, #317, #399)
+
+A change of voters begins with a phase that is not in the log. The leader takes the request, and feeds the
+servers that it is to add as learners, which follow the log and count for nothing. When they have caught
+up it appends the joint entry, the first entry of the change itself. Only the leader's memory knows of the
+change until then. Raft's thesis says in §4.2.1 that a leader gives a change up whose new server is
+unavailable. This core did not. A new server that crashed right after the request was accepted held the
+change open for as long as its leader led. The leader refused every other change and every split of the
+range meanwhile (#317), and a server that it had fed kept a replica that nobody would ever admit (#316).
+
+**Decided under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):**
+
+1. **The leader gives a change up** if its joint entry is not in the log and a server that it is to add has
+   been silent for ten maximum election timeouts. The time runs for each of those servers by itself, in the
+   leader's own ticks, from the moment the change is accepted. An answer to an append starts it over,
+   whatever the answer says, and so does word that the snapshot streamed to the server has got further than
+   before. So a server that is slow is never cut off, unless its answers to appends are lost as well while a
+   stream that started over covers the same ground for ten timeouts. The time is the one after which a
+   replica asks whether its range has left it (D-166).
+2. **Only silence ends a change.** A server that answers and never catches up keeps it (#382), and so does a
+   voter in force that is silent. A collector's question is no answer, though it shows that the node is up:
+   it says nothing of the log.
+3. **What giving up does.** The leader takes other changes and splits again. It forgets what it knew of the
+   servers that it was to add, unless they are members. It sends them nothing more, a stream to one of them
+   ends (`SnapshotAction::Stop`), and a late answer counts for nothing. The no-op that the change put into
+   the log stays, and the configuration in force is what it was.
+4. **The trace says so** (`RaftChangeGivenUp`: the range, the term, the voters asked for and the silent
+   server). The checks that follow a change from its acceptance end it there, and each still sees what it
+   saw. Check 13 names a leader that gives up a change it has not open, that brings in a joint entry of it
+   without a new acceptance, or that counts an answer of the silent server later in its term. Check 14 names
+   one that gives up a change it has not open, and goes on to ask the configuration in force.
+5. **An operator that hears no leader within its patience** reads the range's descriptor again from meta and
+   asks the voters that it names, beside those it had (#399). An earlier move that it gave up can complete
+   after all, and then the range is led from a node that it does not know. If no leader answers then either
+   and the descriptor is past the generation of the move, with other voters, the move is `abandoned` as after
+   a leader's word (D-234). The range takes its request no more.
+
+**The two times may be equal.** A leader refuses the question of a node that it is adding, since its own
+descriptor still leaves that node out, and the answer would have the node delete its replica (D-166,
+check 14). Ten timeouts is also what a replica waits before it asks. So a node whose silence began before the
+change was accepted asks while the change is open, and is refused. One that is still silent when the leader
+has given the change up asks again after another ten, is told that it is out, and deletes the replica. Six
+directed runs of `sim/collection.rs` show the refusal, and were built on a change that stayed open for ever.
+They now have the question come about a second before the leader would give the change up, and each test
+measures that from the trace. One more shape shows the other side. The way to the node stays closed, the
+leader gives the change up, the node collects the replica that the move left there, and the same move is
+made again and done. #316 is closed by this.
+
+**Not chosen.**
+- *To count a collector's question as an answer.* It would keep the change open for a node whose way back to
+  the leader is cut, for as long as it is cut, and #317 would be back.
+- *A second time for the change, longer than the replica's.* The refusal does not need it, as said above.
+- *To end the change in the log.* Nothing of it is there but a no-op.
+
+### What the runs show
+
+- **#317's order** (`sim/tests/silent.rs`, two runs). Range X is to move to node 4, and node 4 crashes after
+  the leader has accepted the change and before the joint entry. The leader gives the change up and goes on
+  leading. The operator says `abandoned`, a split of X is accepted, and a move of X to node 5 is done, on
+  every seed. Under `SilentServerHoldsTheChange`, the leader as it was, neither happens on any.
+- **#399's order** (two runs). The first change completes after all and node 4 leads. The operator of the
+  second move hears nobody that it knows, learns from meta who has X now, and ends. One that cannot reach
+  the leader even then ends on meta's word alone.
+- **Where meta's word is not enough** (two runs). X is on nodes 1, 2 and 4, node 3 leads meta, and once X's
+  leader has taken a move to node 5 the operator reaches node 3 alone. In one run the move completes
+  meanwhile. In the other node 5 is cut off as well, and X's descriptor stays as it was until node 5 is back.
+  Past its patience the operator reads meta twice and more, hears no voter of X, and waits on. It says
+  `done` once it reaches X's leader, on each of a thousand seeds (run 51947868068).
+- **A server that is slow and not silent** (one run). The network loses the answers of node 4 to appends for
+  as long as it is fed, so that only its word on the chunks can keep the change. It is fed in 9.58 to 9.73 s
+  by 1,152 chunks, and for 9.22 to 9.36 s of that its leader hears no answer to an append, more than four
+  times the two seconds after which it gives a change up. It never waits more than 27 ms for a word on a
+  chunk, and admits the node on each of 20 seeds.
+- **#316** (`sim/tests/collection.rs`). On 100 runs of 100 the node whose change was given up is told that
+  it is out, deletes the replica that the move had left there, and the same move is made again and done.
+  Under the leader as it was the node asked 249 times on the 100 runs and was refused each time.
+- **The core alone** (`crates/ananke-raft/tests/silent.rs`): each clause of points 1 to 3 by itself, and
+  check 13 beside it. **The two servers that send a stream**: the one-group server and the node each end it
+  where it stands. The first also deletes the checkpoint that only this stream still read.
+
+### What was measured
+
+A thousand seeds of each sweep before this entry and with it (runs 51932101638 and 51932117503), compared
+record by record.
+
+- **One group.** Every trace of the sweep and of the membership scenario is what it was. The scenario's
+  leaders accept 3,181 changes and give none up.
+- **The node.** Every trace of the sweep and of its membership scenario is what it was. The scenario's
+  leaders accept 13,205 changes and give none up.
+- **The sharded sweep.** Of 918 changes that its leaders accept one is given up, on seed 933. 65 runs of the
+  thousand are not what they were: that one, from the record of the give-up on, and 64 by the operator's
+  question to meta. With this question taken out of the new code seed 933 alone differs (run 51935094653).
+  Its operators begin 929 moves and bring 738 to their end, where it was 931 and 739; 178 are given up after
+  a leader's word and 107 begun again, where it was 179 and 109.
+- **The broken variants.** `MoveNeverRetried` fails 153 of the thousand seeds, and it was 156. Every other
+  variant that a sweep counts is caught as often as before.
+- **The night.** Eight new tests of the simulation and the five whose runs were rebuilt were weighed alone at a
+  thousand seeds, on two machines and beside the reference test (D-206; run 51937468536), and two more in the
+  same way (run 51947885557). All rows are divided again, and each of the 24 shards goes from 8,016 to 8,398 CPU
+  seconds.
+
+### What holds it
+
+Each of these twenty-three mistakes was made by hand and turned a test red for the reason that the test is
+there for (runs 51936846579, 51937435052, 51937675216, 51938034955, 51938453457 and 51947868068). The same
+tests without a mistake are green:
+
+- in the core (10): an answer to an append, a chunk taken or an install that starts no silence over; nine
+  timeouts or eleven in place of ten; a stream that goes on; what the leader knew of the server kept; a
+  member forgotten; only the first of two new servers asked; and an address still to come that keeps the
+  change open;
+- in the servers (4): the order to stop a stream ignored by the node or by the one-group server, the node's
+  wait for the stream left behind, and the one-group server's checkpoint left behind;
+- in the operator (5): meta not asked again, its word that ends no move, its voters not asked, its word that
+  ends a move which is done, and its word that ends one although nothing has happened to the range since;
+- in the check on a replica that comes back (1): a leader that still follows the server of a change that it
+  gave up;
+- in the rebuilt runs of `sim/collection.rs` (3): the answer that is held back and never comes, and two of
+  the runs without the half of the time by which they bring the question forward. To bring it forward by the
+  whole of the time is no mistake: the question then meets the change just accepted, and nothing turned red.
+
+**No check over a trace holds the rule in the sweeps.** One was written: it asks of each leader whether it
+held a change for longer than the ten timeouts after the last word of the new server. It could judge 480 of
+the 887 changes that it saw in the sharded sweep, and under the leader as it was it could name one seed of a
+thousand, the one with the give-up. It also has to read each node's clock from the seed. On seed 95 the
+leader's clock runs at 0.29 of the true rate, so that its two seconds are 6.9 s. It is left out, and the
+directed runs above hold the rule. A new server that stands still in the middle of its move is a draw for
+the sweep, and belongs to the harder moves that are to come there.
+
+### What is not covered
+
+- With `joint_before_caught_up` (the mistake of D-169) a change has no learners and the rule does not touch
+  it.
+- **A leader that stood still.** A process that was stopped for a while steps the ticks that it owes in one
+  go, and they count as silence. Check quorum takes the office of a leader that hears nobody for two of its
+  windows of ten ticks, so at most 20 of the 200 ticks can be lost in this way. A leader that is a majority
+  alone has no such check and can lose all 200. It costs a move that is begun again.
+- **A switch that lasts longer than the leader waits.** While a node switches to the snapshot that it has
+  taken whole, the range's core there answers no append, and the stream's answer is that it waits, which is
+  not further than before. The switch takes tens of milliseconds in the simulator. On a real disk, with a
+  large range, one of more than two seconds can end the change after everything was sent. This was reasoned
+  and not run.
+- **`SharedSnapshotDir`** sends one stream at a time and queues the rest. The one-group server takes a
+  server whose change was given up out of that queue. No run of the variant gives a change up, so none shows
+  that line.
+
+---
+
+_Next entry: D-246. Add one before implementing anything not covered above._
