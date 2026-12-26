@@ -51,6 +51,8 @@
 // D-181: shape (iii) under `SplitNotAtomicWithDescriptor`.
 // D-232: a leader that comes back with a split no node has traced.
 
+use std::collections::BTreeSet;
+
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::ServerId;
@@ -2401,6 +2403,105 @@ fn a_follower_proposes_the_late_copy_of_a_write_its_leader_applied_until_session
         .map(|runs| runs.into_iter().collect())
         .collect();
     verdict(&verdicts).unwrap_or_else(|why| panic!("T7: {why}"));
+}
+
+/// Runs `split::twice::run` about `refuser` on every seed, with the rules of `once` and with
+/// `without`, the behaviour before them.
+///
+/// With the rules the copy reaches the refuser after the split, the write has one effect and one
+/// number, and its client hears nothing, since the one answer was lost: it ends as unknown. Without
+/// them the client writes again in the right half, over the second client's value, and no order of
+/// one write explains what that client reads.
+// D-NNN
+fn the_late_copy_after_a_split(
+    refuser: split::twice::Refuser,
+    without: RangeVariant,
+    heard: impl Fn(&split::UnheldClient) -> bool + Sync,
+) {
+    let run = |seed, set| {
+        let report = split::twice::run(seed, (set, NodeVariants::correct()), refuser);
+        report.built().and_then(|()| {
+            if !report.copied {
+                return Err(format!("seed {seed}: no copy came after the split"));
+            }
+            Ok(report)
+        })
+    };
+    let with = |seed| {
+        let report: split::UnheldClient = run(seed, RangeVariants::correct())?;
+        let write = report.operation(split::UNHELD_WRITER);
+        let numbers: BTreeSet<u64> = write.sends.iter().map(|send| send.3).collect();
+        let judged = report.check().and_then(|()| report.linearizable());
+        if judged.is_err()
+            || write.took_effect != 1
+            || write.returned_after.is_some()
+            || numbers != BTreeSet::from([0])
+            || !heard(&report)
+        {
+            write_trace(&format!("split-twice-{refuser:?}-{seed}"), &report.jsonl());
+            return Err(format!(
+                "seed {seed}, {refuser:?}: {judged:?}; {write:?}; {:?}",
+                report.stats[0]
+            ));
+        }
+        Ok(())
+    };
+    let before = |seed| {
+        let report: split::UnheldClient = run(seed, RangeVariants::of(&[without]))?;
+        let write = report.operation(split::UNHELD_WRITER);
+        if report.linearizable().is_ok() || write.took_effect != 2 {
+            write_trace(
+                &format!("split-twice-{refuser:?}-before-{seed}"),
+                &report.jsonl(),
+            );
+            return Err(format!(
+                "seed {seed}, {refuser:?}: {without:?} is not found out; {write:?}; {:?}",
+                report.stats[0]
+            ));
+        }
+        Ok(())
+    };
+    let verdicts: Vec<Result<(), String>> =
+        sweep(seeds(), |seed| with(seed).and_then(|()| before(seed)));
+    verdict(&verdicts).unwrap_or_else(|why| panic!("{refuser:?}: {why}"));
+}
+
+/// **The server that proposed a write refuses no copy of it after a split** (`once::may_stand`;
+/// #327): the copy meets silence. `SpanBeforeRecord`, the server before that, refuses it.
+// D-NNN
+#[test]
+fn a_late_copy_at_the_proposer_after_a_split_writes_once() {
+    the_late_copy_after_a_split(
+        split::twice::Refuser::Proposer,
+        RangeVariant::SpanBeforeRecord,
+        |report| report.stats[0].mismatched == 0,
+    );
+}
+
+/// **A refusal from a server that the last send did not go to is no answer** (`once::counts`;
+/// #327): the client drops the follower's. `ClientTakesAnyRefusal`, the client before that, does
+/// not.
+// D-NNN
+#[test]
+fn a_late_copy_at_a_follower_after_a_split_writes_once() {
+    the_late_copy_after_a_split(
+        split::twice::Refuser::Follower,
+        RangeVariant::ClientTakesAnyRefusal,
+        |report| report.stats[0].mismatched == 0 && report.stats[0].unattributed > 0,
+    );
+}
+
+/// **A write is not sent under a new number while an earlier send is open**
+/// (`once::Sends::all_went_to`; #327): its last target refuses it, the follower that it went to
+/// first has done it, and the client ends it as unknown. `ClientTakesAnyRefusal` writes again.
+// D-NNN
+#[test]
+fn a_late_send_after_a_split_with_an_earlier_one_open_writes_once() {
+    the_late_copy_after_a_split(
+        split::twice::Refuser::LastTarget,
+        RangeVariant::ClientTakesAnyRefusal,
+        |report| report.stats[0].refused_with_a_send_open == 1,
+    );
 }
 
 /// The `RangeUnheldAnswered` node `node` traced for `client`'s process under `range`.

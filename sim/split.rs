@@ -84,6 +84,7 @@
 
 pub mod crash;
 pub mod restated;
+pub mod twice;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -2982,6 +2983,9 @@ pub enum ClientCase {
         /// The server the write is first sent to.
         first: u64,
     },
+    /// [`twice::run`]: a copy of the write comes after the split, to the server that is named.
+    // D-NNN
+    Twice(twice::Refuser),
 }
 
 /// The range K4's exhaustion case names in the clients' cache: one no server holds, as a
@@ -3301,6 +3305,9 @@ pub fn run_unheld_client(
         ClientCase::LateDuplicateAtFollower { first } => {
             return run_unheld_copy_at_follower(seed, (range_variants, node), first);
         }
+        ClientCase::Twice(refuser) => {
+            return twice::run(seed, (range_variants, node), refuser);
+        }
         _ => {}
     }
     let DirectedNodes {
@@ -3405,8 +3412,9 @@ pub fn run_unheld_client(
         }
         ClientCase::CopyToLeader
         | ClientCase::LateDuplicate
-        | ClientCase::LateDuplicateAtFollower { .. } => {
-            unreachable!("T5, T6 and T7 are their own runs")
+        | ClientCase::LateDuplicateAtFollower { .. }
+        | ClientCase::Twice(_) => {
+            unreachable!("T5, T6, T7 and the late copies after a split are their own runs")
         }
     };
     let stats: [crate::raft::SharedStats; 2] = Default::default();
