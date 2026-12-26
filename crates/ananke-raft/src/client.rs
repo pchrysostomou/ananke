@@ -306,7 +306,15 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
             Command::LookupNode { .. } => "lookup-node",
             Command::DescribeRange => "describe-range",
             Command::ProbeReplica => "probe-replica",
+            Command::NodeSummary => "node-summary",
             Command::MoveReplica { .. } => "move-replica",
+            Command::MergeBegin { .. } => "merge-begin",
+            Command::Subsume { .. } => "subsume",
+            Command::Merge { .. } => "merge",
+            Command::MergeAbort { .. } => "merge-abort",
+            Command::Unfreeze { .. } => "unfreeze",
+            Command::RequestMerge { .. } => "request-merge",
+            Command::MergeStatus { .. } => "merge-status",
         };
         let mut fields = vec![
             ("type", Json::str("client.request")),
@@ -331,6 +339,40 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
                 ]);
             }
             Command::LookupNode { node } => fields.push(("node", int(*node))),
+            // A merge's packet names its attempt, by the names of the trace's records.
+            Command::MergeBegin {
+                right,
+                right_generation,
+                ..
+            } => fields.extend([
+                ("right", int(*right)),
+                ("rightGeneration", int(*right_generation)),
+            ]),
+            Command::Subsume {
+                into,
+                begun,
+                right_generation,
+                ..
+            } => fields.extend([
+                ("into", int(*into)),
+                ("begun", int(*begun)),
+                ("rightGeneration", int(*right_generation)),
+            ]),
+            Command::Merge {
+                begun, right_index, ..
+            } => fields.extend([("begun", int(*begun)), ("rightIndex", int(*right_index))]),
+            Command::MergeAbort { right, begun } => {
+                fields.extend([("right", int(*right)), ("begun", int(*begun))]);
+            }
+            Command::Unfreeze { from, begun, index } => fields.extend([
+                ("from", int(*from)),
+                ("begun", int(*begun)),
+                ("subsumed", int(*index)),
+            ]),
+            Command::RequestMerge { right } => fields.push(("right", int(*right))),
+            Command::MergeStatus { left, begun } => {
+                fields.extend([("left", int(*left)), ("begun", int(*begun))]);
+            }
             Command::Transfer { to } => fields.push(("to", int(*to))),
             Command::MetaUpdate { descriptors } => {
                 fields.push(("descriptors", int(descriptors.len() as u64)));
@@ -439,6 +481,67 @@ mod tests {
             }
         }
         assert!(Request::decode(Bytes::from_static(b"\x01garbage")).is_err());
+    }
+
+    /// Each command of a merge has a name of its own in the studio, and its line names the
+    /// attempt as far as the packet does.
+    // D-240
+    #[test]
+    fn the_studio_names_each_command_of_a_merge_and_its_attempt() {
+        let key = || Bytes::from_static(b"k");
+        let seen = [
+            Command::MergeBegin {
+                right: 3,
+                right_generation: 6,
+                boundary: key(),
+                voters: vec![1, 2, 3],
+            },
+            Command::Subsume {
+                into: 2,
+                into_start: key(),
+                begun: 40,
+                right_generation: 6,
+                voters: vec![1, 2, 3],
+            },
+            Command::Merge {
+                right: key(),
+                begun: 40,
+                right_index: 17,
+            },
+            Command::MergeAbort {
+                right: 3,
+                begun: 40,
+            },
+            Command::Unfreeze {
+                from: 2,
+                begun: 40,
+                index: 17,
+            },
+            Command::RequestMerge { right: 3 },
+            Command::MergeStatus { left: 2, begun: 40 },
+        ]
+        .map(|command| {
+            let request = Request {
+                client: 1,
+                seq: 2,
+                command,
+            };
+            let json = studio(&request.encode()).unwrap().to_json().unwrap();
+            let (_, own) = json.split_once("\"seq\":2,").expect("the packet's fields");
+            own.to_owned()
+        });
+        assert_eq!(
+            seen,
+            [
+                r#""op":"merge-begin","right":3,"rightGeneration":6}"#,
+                r#""op":"subsume","into":2,"begun":40,"rightGeneration":6}"#,
+                r#""op":"merge","begun":40,"rightIndex":17}"#,
+                r#""op":"merge-abort","right":3,"begun":40}"#,
+                r#""op":"unfreeze","from":2,"begun":40,"subsumed":17}"#,
+                r#""op":"request-merge","right":3}"#,
+                r#""op":"merge-status","left":2,"begun":40}"#,
+            ]
+        );
     }
 
     #[test]
