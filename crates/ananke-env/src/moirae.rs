@@ -2669,6 +2669,12 @@ mod tests {
         env.trace(removed(RangeRemovedCause::Merged, None));
         env.trace(removed(RangeRemovedCause::Collected, kept(Some(3))));
         env.trace(removed(RangeRemovedCause::Collected, kept(None)));
+        env.trace(removed(RangeRemovedCause::Replaced, None));
+        let never = kept(None).map(|kept| RemovalKept {
+            excluded_at: u64::MAX,
+            ..kept
+        });
+        env.trace(removed(RangeRemovedCause::Ended, never));
         for departed in [Vec::new(), vec![(2, 5), (7, 1)]] {
             env.trace(TraceEvent::RangesRestated {
                 ranges: vec![0, 1],
@@ -2690,6 +2696,8 @@ mod tests {
                 "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"merged\"}}",
                 "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"collected\",\"answer\":18,\"excludedAt\":5,\"term\":7,\"vote\":3}}",
                 "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"collected\",\"answer\":18,\"excludedAt\":5,\"term\":7,\"vote\":null}}",
+                "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"replaced\"}}",
+                "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"ended\",\"answer\":18,\"excludedAt\":\"18446744073709551615\",\"term\":7,\"vote\":null}}",
                 "restated\",\"data\":{\"ranges\":[0,1],\"run\":6}}",
                 "restated\",\"data\":{\"ranges\":[0,1],\"run\":6,\"departed\":[{\"range\":2,\"generation\":5},{\"range\":7,\"generation\":1}]}}",
             ]

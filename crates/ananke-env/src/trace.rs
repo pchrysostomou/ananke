@@ -1377,7 +1377,8 @@ pub enum TraceEvent {
         /// at which it was told that it is out: the marks that the start read back (SHARD.md
         /// §7). No replica of the range is made on the node from a state below that. The
         /// deletion that a mark was written for may not have happened, and the node may hold
-        /// the range again since. Then it is in `ranges` too.
+        /// the range again since. Then it is in `ranges` too. A range that has ended has its
+        /// mark at `u64::MAX`, which stands for *never* ([`RemovalKept::excluded_at`]).
         // D-211
         departed: Vec<(u64, u64)>,
     },
@@ -1549,8 +1550,10 @@ pub enum TraceEvent {
         incarnation: u64,
         /// Why it went.
         cause: RangeRemovedCause,
-        /// What the node keeps of a collected replica, durable before this. A replica that a
-        /// merge ends leaves nothing.
+        /// What the node keeps of a collected replica, durable before this. One that is collected
+        /// because its range has ended ([`RangeRemovedCause::Ended`]) names the answer of the
+        /// other range here, and keeps a mark at *never*. A replica that a merge or an install
+        /// ends leaves nothing.
         // D-211
         kept: Option<RemovalKept>,
     },
@@ -2005,6 +2008,14 @@ pub enum RangeRemovedCause {
     /// The replica was collected, once its range's leader answered with a committed descriptor
     /// that leaves the node out (D-033, D-166).
     Collected,
+    /// The range was merged away, and a snapshot of the range that took it in, or of an heir of
+    /// that one, has replaced the replica (SHARD.md §6, the two exceptions to the overlap rule).
+    // D-NNN: no node writes it before a server merges.
+    Replaced,
+    /// The range was merged away, and the node has collected its replica on the word of the range
+    /// that holds its first key now (SHARD.md §6, the second proof of D-208).
+    // D-NNN: no node writes it before a server merges.
+    Ended,
 }
 
 impl RangeRemovedCause {
@@ -2014,6 +2025,8 @@ impl RangeRemovedCause {
         match self {
             RangeRemovedCause::Merged => "merged",
             RangeRemovedCause::Collected => "collected",
+            RangeRemovedCause::Replaced => "replaced",
+            RangeRemovedCause::Ended => "ended",
         }
     }
 }
@@ -2027,7 +2040,9 @@ pub struct RemovalKept {
     /// [`TraceEvent::RangeCollectionAnswered`] that a leader traced for this node.
     pub seq: u64,
     /// The generation of the descriptor in that answer. The node makes no replica of the range
-    /// from a state below it.
+    /// from a state below it. It is `u64::MAX`, which stands for *never*, where the range has
+    /// ended. A generation grows by one at a time and does not come there.
+    // D-NNN: never.
     pub excluded_at: u64,
     /// The last term that the replica stood in. The next one starts in no lower term.
     pub term: u64,

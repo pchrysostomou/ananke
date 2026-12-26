@@ -150,6 +150,7 @@ pub mod balance;
 mod configurations;
 use configurations::{Candidate, Configurations};
 mod durable;
+mod ended;
 mod factor;
 mod installed;
 mod judged;
