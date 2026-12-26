@@ -349,6 +349,9 @@ pub enum SplitRefusal {
     /// The range is a system range, which neither splits nor merges in Phase 3
     /// (SHARD.md §1).
     SystemRange,
+    /// The node was told no wait for a merge's coordinator, so it begins none (D-191).
+    // D-NNN
+    NoMergeWait,
 }
 
 impl SplitRefusal {
@@ -361,6 +364,7 @@ impl SplitRefusal {
             SplitRefusal::ConfigurationChanging => 3,
             SplitRefusal::NoRangeId => 4,
             SplitRefusal::SystemRange => 5,
+            SplitRefusal::NoMergeWait => 6,
         }
     }
 
@@ -373,6 +377,7 @@ impl SplitRefusal {
             3 => Some(SplitRefusal::ConfigurationChanging),
             4 => Some(SplitRefusal::NoRangeId),
             5 => Some(SplitRefusal::SystemRange),
+            6 => Some(SplitRefusal::NoMergeWait),
             _ => None,
         }
     }
@@ -386,6 +391,7 @@ impl SplitRefusal {
             SplitRefusal::ConfigurationChanging => "configuration-changing",
             SplitRefusal::NoRangeId => "no-range-id",
             SplitRefusal::SystemRange => "system-range",
+            SplitRefusal::NoMergeWait => "no-merge-wait",
         }
     }
 }
@@ -796,7 +802,8 @@ pub async fn apply_command<E: Environment>(
         | Some(Command::DescribeRange)
         | Some(Command::ProbeReplica)
         | Some(Command::MoveReplica { .. })
-        // No server proposes a merge's command yet, so none is in a log (D-240).
+        // The range layer applies a merge's entries itself, and no server proposes `Merge` yet
+        // (D-240, D-NNN). This is the one-group server's, which refuses them all.
         | Some(Command::MergeBegin { .. })
         | Some(Command::Subsume { .. })
         | Some(Command::Merge { .. })
