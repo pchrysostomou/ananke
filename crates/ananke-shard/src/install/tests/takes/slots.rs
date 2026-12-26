@@ -24,7 +24,7 @@ async fn capped_with<E: Environment>(
     cap: usize,
     variants: NodeVariants,
 ) -> (Task<E>, Follower<E>) {
-    let (mut receiver, _, _, answered) = receiver_at(env, 7000, has).await;
+    let (mut receiver, _, _, answered) = receiver_at(env, EngineVariant::Correct, 7000, has).await;
     lock(&receiver.placeholders).extend(OTHERS);
     receiver.variants = variants;
     receiver.plan = Snapshots::new("/n1", ServerId(1), cap, variants);

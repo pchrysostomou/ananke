@@ -1388,7 +1388,7 @@ async fn installed<E: Environment>(receiver: &Task<E>) -> Option<(Index, usize)>
 fn a_stream_whose_last_chunk_cannot_be_written_is_not_installed_before_it_is_sent_again() {
     on_a_node(|env| async move {
         let (mut receiver, _store, _local, answered) =
-            receiver_at(&env, 7000, Has::Placeholder).await;
+            receiver_at(&env, EngineVariant::Correct, 7000, Has::Placeholder).await;
         let mut fed = Fed::open(&env).await;
         let mut steps = fed
             .go_on_to_its_last_chunk(&env, (&mut receiver, &answered), true)
