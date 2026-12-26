@@ -45602,16 +45602,17 @@ move: its operator waits for as long as the range has no leader (#317).
   rule of point 3 read it so. Their time begins at the record with which enough voters hold one.
 - **Nothing else reads it so.** The majority rule of the checks about time (D-113, D-186) and the
   exception of the meta bound (D-142) stay as they are. The owner's ruling on #220 is about the meta
-  bound, and the plain form of it, that a placeholder is not up, hid a planted fault: the bound tripped on
-  34 seeds and not on 74 (D-113, section 6).
+  bound, and the plain form of it, that a placeholder is not up, hid a planted fault: the meta bound
+  tripped on 34 seeds and not on 74 (D-113, section 6).
 - **The node that is to come is asked for no replica.** It is no voter before it has caught up, and until
   then the voters that the range has answer the operator.
 - **What keeps this from hiding a fault.** The sweep prints the seeds on which a move passes for this
   reason alone, and allows two, and one more for each thousand seeds. Of seeds 0 to 9999 it is 3234
-  alone, and all ten thousand pass every check (run 51921858069). At that rate a thousand seeds have more
-  than three about four times in a million. The other checks say nothing against seed 3234. The write
-  bound is asked of no run that was not scheduled uniformly, and no client called on the range's keys
-  after the heal.
+  alone, and all ten thousand pass `Report::check` (run 51921858069). At that rate a thousand seeds have
+  more than three about four times in a million. The other checks say nothing against seed 3234. The
+  write bound is asked of uniform runs alone, which this one is not. On a uniform run it would not speak
+  either: nobody proposed the 42 writes that were called on the range's keys after the heal, and such a
+  write leaves the history (run 51925808295).
 - `MoveNeverRetried` is caught as often as before: on 33 of seeds 0 to 199, 27 by the bound and 6 by the
   rule (run 51921807163), and on 156 of 1,000, 137 and 19, with no move let go (run 51923991340).
 
@@ -45669,6 +45670,12 @@ The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-sha
   node catches up, a split under a joint configuration, and a move back onto a node that had the range.
   `Kind` in `sim/shard/moves.rs` is where they go.
 - A move of a wedged range has no end while the wedge lasts, and nothing ends the wedge (#220, #317).
+- A range that is wedged like that of seed 3234 is named by no check of a run. The majority rule counts
+  a voter that has a placeholder, so it calls the range live. The meta bound excuses it, by the ruling
+  on #220. The write bound passes it, since a write that no leader proposed leaves the history (D-113,
+  section 5). Of seeds 0 to 999 eight have such a range on a uniform run, with 12 to 30 writes called on
+  its keys after the heal, and all eight pass (run 51925808295). It was so before the sweep moved
+  anything.
 - An operator that never says an end is not named on a range whose leader is still in office while two
   of its voters are in quarantine.
 - A seed moves one replica, and none of ranges 0 and 1.
