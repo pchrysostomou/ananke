@@ -28,6 +28,86 @@ fn a_state_lost_above_the_last_index_that_shows_it_is_named() {
     assert!(said.is_err(), "nobody names the lost state: {said:?}");
 }
 
+fn final_at_7(state: &RangeState) -> [TraceRecord; 2] {
+    let mut shown = stated(1, 2, 7, b"a", b"k", 2);
+    if let TraceEvent::RangeDescriptor {
+        state: of, voters, ..
+    } = &mut shown.event
+    {
+        (*of, *voters) = (state.clone(), vec![1, 2, 4]);
+    }
+    let apply = a_committed_configuration(7, 77, &[1, 2, 4], &[], false).remove(2);
+    [shown, apply]
+}
+
+/// Node 1 has the final configuration at 7 on its disk when it crashes, and traces its append
+/// at the restart: as the last entry, or with one after it.
+fn a_final_configuration_stated_at_a_start(with_another: bool) -> Vec<TraceRecord> {
+    let live = RangeState::Live;
+    let mut records = range_2_on_three_nodes();
+    records.extend(five_entries(&[1], &live));
+    records.extend(a_committed_configuration(
+        6,
+        66,
+        &[1, 2, 3],
+        &[1, 2, 4],
+        true,
+    ));
+    records.push(crashed(1));
+    records.push(a_committed_configuration(6, 66, &[1, 2, 3], &[1, 2, 4], true).remove(0));
+    let of_7 = a_committed_configuration(7, 77, &[1, 2, 4], &[], false);
+    records.push(of_7[0].clone());
+    if with_another {
+        records.push(a_committed_configuration(8, 88, &[1, 2, 4], &[], false).remove(0));
+    }
+    records.push(of_7[1].clone());
+    records.extend([recovered(1, 2, 6), shows(1, 6, &live), restated(1, &[2])]);
+    records.extend(final_at_7(&live));
+    records
+}
+
+#[test]
+fn a_final_configuration_restated_as_the_last_entry_is_known() {
+    let checker = folded(&a_final_configuration_stated_at_a_start(false));
+    assert_eq!(checker.verdict_of(Fold::SplitLineage), Ok(()));
+}
+
+#[test]
+fn a_final_configuration_restated_below_another_entry_is_a_configuration() {
+    let checker = folded(&a_final_configuration_stated_at_a_start(true));
+    assert_eq!(checker.verdict_of(Fold::SplitLineage), Ok(()));
+}
+
+/// SHARD.md §6: a joint entry can come above the freeze. The freeze at 5 is cut.
+#[test]
+fn a_frozen_range_whose_voters_changed_above_its_cut_freeze_passes() {
+    let state = frozen(5);
+    let mut records = range_2_on_three_nodes();
+    records.extend((1..=4).map(|index| puts(1, index, &RangeState::Live)));
+    records.extend(restarts(1, 5, &state));
+    records.extend(a_committed_configuration(
+        6,
+        66,
+        &[1, 2, 3],
+        &[1, 2, 4],
+        true,
+    ));
+    records.extend(a_committed_configuration(7, 77, &[1, 2, 4], &[], false).drain(..2));
+    records.extend(final_at_7(&state));
+    for cut in [false, true] {
+        if !cut {
+            records.extend(restarts(2, 6, &state));
+        } else {
+            records.extend(changes(3, 5, &state));
+        }
+        let checker = folded(&records);
+        for fold in [Fold::DescriptorAgreement, Fold::SplitLineage] {
+            assert_eq!(checker.verdict_of(fold), Ok(()), "{cut}");
+            assert_eq!(checker.ended_of(fold), Ok(()), "{cut}");
+        }
+    }
+}
+
 fn draw(seed: &mut u64, of: u64) -> u64 {
     *seed ^= *seed << 13;
     *seed ^= *seed >> 7;
