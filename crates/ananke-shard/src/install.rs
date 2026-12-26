@@ -1214,7 +1214,7 @@ impl Stagings {
     fn of(&self, range: RangeId) -> Vec<PathBuf> {
         let its = |dir: &Path| {
             let name = dir.file_name().map(|name| name.to_string_lossy());
-            name.is_some_and(|name| snapshot::stages(&name, range))
+            name.is_some_and(|name| crate::snapshot::stages(&name, range))
         };
         let known = self.known.iter();
         let holding = known.filter(|(dir, holds)| **holds && its(dir));

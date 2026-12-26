@@ -2084,6 +2084,8 @@ async fn files_of_x(env: SimEnv) -> Vec<PathBuf> {
 // D-NNN: the staging directories too.
 #[test]
 fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
+    use ananke_env::File as _;
+
     let config = || ServerConfig {
         id: ServerId(1),
         listen: at(1),
