@@ -384,6 +384,27 @@ the range answers with what it holds, and the client moves to another replica (D
 `NotLeader` hints reach the new ones, and `RangeMismatch` with the new voters corrects
 the cache.
 
+**A frozen range holds the key and serves nothing** (§6), so its refusal names the range
+itself, and a client that only routed again would come straight back. The client waits for
+20 ms, as after the refusal of a replica that lags: a merge that goes well ends in a few
+round trips. Then it asks meta where the key is, and goes on to another voter of the range
+that it knows then. It does the same after each such refusal, until the range serves again
+or meta names another. It goes to another voter because a replica refuses by its own
+descriptor whether it leads or not: one that is cut off from the others stays frozen when
+the freeze has ended.
+
+So a read goes. A write does not, because a frozen range's refusal is not final: a freeze
+can end, and the server keeps no record of the write that it refused. The network can bring
+a copy of the request after the freeze, and the server would propose it, beside the write
+under a new number. So a new number needs a final refusal: the range's own descriptor in it
+is at least as new as the one that the request named and does not hold the key, or another
+range in it holds the key at a newer generation. And as before, every send of the number
+went to the server that refuses. Until then the write keeps its number and the range, waits
+as above, and goes back to the server that refused it. After a completed merge that server
+gives the final refusal, or none if a copy was proposed there between two freezes. An
+operation ends at its deadline and is sent nowhere after it. A write that is still waiting
+then is abandoned as pending, and the client's next operation on the range asks meta first.
+
 ## 4. Multi-raft: one ticker, batched frames, and what breaks at 1 000 and 10 000 ranges
 
 Phase 3 builds batching per peer and proves it at 1 000 ranges. 10 000 ranges is an

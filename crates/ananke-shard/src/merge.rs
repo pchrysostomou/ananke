@@ -726,6 +726,55 @@ pub struct Status {
     pub right: RangeDescriptor,
 }
 
+/// A range's whole answer to `MergeStatus`. The range cannot tell whether it is asked as R, or as the one
+/// that holds L's records, since the read names the attempt alone. So it says both.
+// D-NNN
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Standing {
+    /// How the range stands as R.
+    pub status: Status,
+    /// Whether its table holds the record that the attempt was given up ([`AbortRecord`]).
+    pub given_up: bool,
+}
+
+impl Standing {
+    /// The answer's bytes: one for the three facts, and the descriptor.
+    #[must_use]
+    pub fn encode(&self) -> Bytes {
+        let facts = [self.status.frozen, self.status.changing, self.given_up];
+        let facts = facts
+            .iter()
+            .rev()
+            .fold(0, |byte, fact| (byte << 1) | u8::from(*fact));
+        let mut bytes = vec![facts];
+        bytes.extend_from_slice(&self.status.right.encode());
+        bytes.into()
+    }
+
+    /// The answer in `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidData` where the bytes are no answer of this kind.
+    pub fn decode(mut bytes: Bytes) -> io::Result<Self> {
+        let facts = match bytes.first() {
+            Some(&facts) if facts < 8 => facts,
+            _ => {
+                let what = "no answer to how a range stands in a merge";
+                return Err(io::Error::new(io::ErrorKind::InvalidData, what));
+            }
+        };
+        Ok(Self {
+            status: Status {
+                frozen: facts & 1 != 0,
+                changing: facts & 2 != 0,
+                right: RangeDescriptor::decode(bytes.split_off(1))?,
+            },
+            given_up: facts & 4 != 0,
+        })
+    }
+}
+
 /// What a coordinator does next. It repeats a command until it reads the effect. A copy applies as
 /// nothing, since every entry names its attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
