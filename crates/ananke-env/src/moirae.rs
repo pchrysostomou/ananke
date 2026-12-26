@@ -49,10 +49,12 @@
 //! | `RaftSnapshotDeleted` / `RaftSnapshotReused` / `RaftSnapshotStreams` | `log` `ananke.raft.snapshot-deleted` / `.snapshot-reused` / `.snapshot-streams` |
 //! | `RaftSnapshotStartOver` / `RaftSnapshotState` | `log` `ananke.raft.snapshot-start-over` / `.snapshot-state` |
 //! | `RaftSnapshotLeft`                       | `log` `ananke.raft.snapshot-left`             |
+//! | `RaftSnapshotHeld`                       | `log` `ananke.raft.snapshot-held`             |
 //! | `RaftSnapshotReleased`                   | `log` `ananke.raft.snapshot-released`         |
 //! | `RaftSwitchWaited`                       | `log` `ananke.raft.switch-waited`             |
 //! | `RaftSnapshotOverlapped` / `RaftSnapshotRestream` | `log` `ananke.raft.snapshot-overlapped` / `.snapshot-restream` |
 //! | `RaftSnapshotGaveUp`                     | `log` `ananke.raft.snapshot-gave-up`          |
+//! | `RaftSnapshotSlotPassed`                 | `log` `ananke.raft.snapshot-slot-passed`      |
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
@@ -1368,6 +1370,14 @@ fn convert(
                 ),
             ])),
         ),
+        // D-237: where an install takes its hold.
+        TraceEvent::RaftSnapshotHeld { server, range } => log(
+            "ananke.raft.snapshot-held",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+            ])),
+        ),
         // PROPOSED(D-134): a hold let go with no switch is traced.
         TraceEvent::RaftSnapshotReleased { server, range } => log(
             "ananke.raft.snapshot-released",
@@ -1417,6 +1427,23 @@ fn convert(
                 ("range", int(*range)),
                 ("to", int(*to)),
                 ("retake", Json::Bool(*retake)),
+            ])),
+        ),
+        // D-238: a slot whose stream stands still goes to one that asks.
+        TraceEvent::RaftSnapshotSlotPassed {
+            server,
+            range,
+            from,
+            by_range,
+            by,
+        } => log(
+            "ananke.raft.snapshot-slot-passed",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("from", int(*from)),
+                ("by_range", int(*by_range)),
+                ("by", int(*by)),
             ])),
         ),
         TraceEvent::RaftSnapshotStreams {
@@ -2504,7 +2531,14 @@ mod tests {
         let (server, range) = (3, 2);
         env.trace(TraceEvent::RangeCollectionHeld { server, range });
         env.trace(TraceEvent::RangeCollectionReleased { server, range });
+        env.trace(TraceEvent::RaftSnapshotHeld { server, range });
         let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
+        assert!(
+            jsonl.contains(
+                "\"event\":\"ananke.raft.snapshot-held\",\"data\":{\"server\":3,\"range\":2}}"
+            ),
+            "{jsonl}"
+        );
         let lines: Vec<&str> = jsonl
             .lines()
             .filter_map(|line| {

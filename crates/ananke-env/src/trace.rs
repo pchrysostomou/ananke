@@ -1035,6 +1035,22 @@ pub enum TraceEvent {
         /// Those whose write is numbered after that.
         newer: Vec<Bytes>,
     },
+    /// A node holds the core of its own replica for a live install of the range (D-066): the
+    /// stream is whole, and the core takes no tick, no message and no request until the hold ends.
+    /// It ends at the switch, with the restored replica's `RaftRecovered`, or with no switch, at a
+    /// [`TraceEvent::RaftSnapshotReleased`]. A crash ends it with neither record, and so does the
+    /// run's end.
+    ///
+    /// Traced by the node's `raft` task in the step that takes the hold. The records at the two
+    /// ends are dated back to that step, so they say as much of a hold that ends in one of them.
+    /// Of one that a crash cuts, or that the node never ends, this is the only record.
+    // D-237
+    RaftSnapshotHeld {
+        /// The server.
+        server: u64,
+        /// The range whose replica it holds.
+        range: u64,
+    },
     /// A range's live install let the range's hold go with no replica restored
     /// (D-066): the install was abandoned (the staged bytes unusable, the snapshot
     /// overlapping, the store caught up, the stream gone) or its switch rebuilt no
@@ -1048,7 +1064,8 @@ pub enum TraceEvent {
     /// in a switch says the same with two records, the switch's completion
     /// (`RaftSnapshot`, decided at the hold) and the restored replica's
     /// `RaftRecovered`. Without this record a hold that ended with no switch could not
-    /// be told from a core that was running.
+    /// be told from a core that was running. Where the hold begins has a record of its own
+    /// since D-237, [`TraceEvent::RaftSnapshotHeld`].
     // PROPOSED(D-134): a hold let go with no switch is traced.
     RaftSnapshotReleased {
         /// The server.
@@ -1214,6 +1231,22 @@ pub enum TraceEvent {
         to: u64,
         /// Whether the next stream is from a fresh take.
         retake: bool,
+    },
+    /// A node gave the receive slot of one snapshot stream to another: every slot was taken,
+    /// `by`'s stream asked for one, and `from`'s had got no further for longer than a leader
+    /// goes on with a chunk that nobody answers, and as long again (RAFT.md §1).
+    // D-238: a slot whose stream stands still goes to one that asks.
+    RaftSnapshotSlotPassed {
+        /// The receiving node.
+        server: u64,
+        /// The range whose stream lost the slot.
+        range: u64,
+        /// The sender of that stream.
+        from: u64,
+        /// The range whose stream has the slot now.
+        by_range: u64,
+        /// The sender of that one.
+        by: u64,
     },
     /// A leader's `matched` for a follower rose for the first time under the store
     /// incarnation the follower's answer carried: the first rise after the leader
