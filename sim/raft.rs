@@ -12950,6 +12950,230 @@ pub(crate) fn advance_with(
 
 #[cfg(test)]
 mod tests {
+    #[allow(clippy::all, clippy::pedantic, missing_docs, dead_code)]
+    mod last4 {
+    use super::*;
+    // ---- Trial only, never merged: random traces of three replicas, judged one millisecond at a time.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum K { Held, LetGo, Gone, Crash, Fol, Cand, Lead, Leader, Vote, App, Created, In, Out, Commit, Names, Place, Recov, Switch, Staged, Aband, Reseed, Quiet }
+    use K::*;
+    const REST: [K; 18] = [Crash, Fol, Fol, Cand, Lead, Leader, Vote, App, Created, In, Out, Commit, Names, Place, Recov, Switch, Staged, Aband];
+    #[derive(Clone, Copy, Debug)]
+    struct Step { k: K, range: u64, server: u64, at: u64, dec: u64 }
+    const G: u64 = SINGLE_GROUP;
+    fn recs(steps: &[Step]) -> Vec<TraceRecord> {
+        let mut out = Vec::new();
+        for (n, &Step { k, range, server, at, dec }) in steps.iter().enumerate() {
+            let one = |e| record(ms(at), ms(dec), Some(server), e);
+            let role = |role| one(TraceEvent::RaftTerm { server, range, term: 1, role, received: None });
+            let cfg = |old: &[u64]| one(TraceEvent::RaftConfig { server, range, index: 1, old: old.to_vec(), new: vec![], joint: false, learners: vec![] });
+            let installed = || { let mut all = live_install(ms(dec), ms(at), server, range); for r in &mut all { if matches!(r.event, TraceEvent::RaftRecovered { .. }) { r.decided = r.at; } } all };
+            match k {
+                Held => out.push(one(TraceEvent::RangeCollectionHeld { server, range })),
+                LetGo => out.push(one(TraceEvent::RangeCollectionReleased { server, range })),
+                Gone => out.push(one(range_removed(range))),
+                Crash => out.push(one(TraceEvent::NodeCrashed { node: NodeId::new(server as u32) })),
+                Fol => out.push(role("follower")), Cand => out.push(role("candidate")), Lead => out.push(role("leader")),
+                Leader => out.push(one(TraceEvent::RaftLeader { server, range, term: 1, last_index: 0 })),
+                Vote => out.push(one(TraceEvent::RaftVote { server, range, term: 1, candidate: 3, granted: true, pre: false })),
+                App => {
+                    let id = ananke_env::MessageId::new(n as u64 + 1);
+                    let (from, to) = (server_addr(3), server_addr(server));
+                    let message = Message::AppendEntries { term: 1, prev_index: 0, prev_term: 0, entries: Vec::new(), commit: 0, sent: 0, settled: false };
+                    let payload = Frame { from: ServerId(3), message }.encode();
+                    out.push(record(ms(at), ms(at), Some(3), TraceEvent::MessageSent { id, from, to, payload }));
+                    out.push(record(ms(at), ms(at), Some(server), TraceEvent::MessageDelivered { id, from, to, len: 1, dup: false }));
+                }
+                Created => out.push(one(range_created(range, 0))),
+                In => out.push(cfg(&[1, 2, 3])), Out => out.push(cfg(&[3])),
+                Commit => out.push(one(TraceEvent::RaftCommit { server, range, term: 1, index: 1 })),
+                Names => out.push(one(TraceEvent::RangesRestated { ranges: vec![range], run: 1, departed: vec![] })),
+                Place => out.push(one(TraceEvent::RangeReplicaCreated { range })),
+                Recov => out.push(installed().pop().expect("three")),
+                Switch => out.extend(installed()),
+                Staged => { let mut r = snapshot(ms(at), server, false); r.decided = ms(dec); if let TraceEvent::RaftSnapshot { range: g, .. } = &mut r.event { *g = range; } out.push(r) }
+                Aband => out.push(released(ms(dec), ms(at), server, range)),
+                Reseed => out.push(one(TraceEvent::RaftReseeded { server, range })),
+                Quiet => out.push(silence(ms(at))),
+            }
+        }
+        out
+    }
+    fn draw(x: &mut u64, n: u64) -> u64 { *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17; (*x >> 11) % n }
+    /// `late`: a node may write a record down up to 420 ms after it decided it, in any order.
+    fn trace(x: &mut u64, late: bool) -> Vec<Step> {
+        let who = |x: &mut u64| [(G, 1), (G, 1), (G, 1), (G, 1), (G + 1, 1), (G, 2), (G + 2, 1)][draw(x, 7) as usize];
+        let mut steps = vec![(G, 1), (G + 1, 1), (G, 2)].into_iter().map(|(range, server)| Step { k: Fol, range, server, at: 0, dec: 0 }).collect::<Vec<_>>();
+        steps.truncate(1 + draw(x, 3) as usize);
+        let mut at = 0;
+        if draw(x, 4) == 0 {
+            // A queue: the hold, and one job after another before the deletion.
+            steps.push(Step { k: Held, range: G, server: 1, at: 0, dec: 0 });
+            for n in 0..2 + draw(x, 9) {
+                at += [150, 230, 299, 300, 301, 400][draw(x, 6) as usize];
+                let k = [Switch, Staged, Gone, Quiet][draw(x, 4) as usize];
+                steps.push(Step { k, range: G + 1 + n % 2, server: 1, at, dec: if matches!(k, Switch | Staged) { at - 30 } else { at } });
+            }
+        }
+        for _ in 0..3 + draw(x, 9) {
+            at += [0, 1, 20, 50, 99, 100, 101, 170, 230, 299, 300, 301, 399, 400, 401][draw(x, 15) as usize];
+            let (range, server) = who(x);
+            let k = if range > G && draw(x, 3) > 0 { [Switch, Staged, Gone][draw(x, 3) as usize] } else { match draw(x, 20) { 0..=4 => Held, 5..=8 => LetGo, 9 => Gone, 10..=12 => Quiet, 13 if draw(x, 6) == 0 => Reseed, _ => REST[draw(x, 18) as usize] } };
+            let range = if k == App { G } else { range };
+            let back = [0, 0, 0, 30, 99, 150, 260, 420][draw(x, 8) as usize].min(at);
+            let dec = if (late && !matches!(k, App | Quiet)) || matches!(k, Switch | Staged | Aband) { at - back } else { at };
+            steps.push(Step { k, range, server, at, dec });
+        }
+        steps
+    }
+    /// Each hold of a replica: taken, over, and how long it was as its end was written down, in milliseconds.
+    type Hold = (u64, Option<u64>, Option<(u64, u64)>, u64);
+    fn holds(steps: &[Step], range: u64, server: u64) -> Vec<Hold> {
+        let own = |s: &Step| s.server == server && (s.k == Crash || (s.range == range && matches!(s.k, Held | LetGo | Gone)));
+        let job = |s: &&Step| s.server == server && s.range != range && (s.k == Gone || (matches!(s.k, Switch | Staged) && s.dec < s.at));
+        steps.iter().enumerate().filter(|(_, s)| s.k == Held && s.server == server && s.range == range).map(|(i, s)| {
+            let len = steps[i + 1..].iter().position(own);
+            let inside = &steps[i + 1..len.map_or(steps.len(), |n| i + 1 + n)];
+            let turn = inside.iter().filter(job).last().map_or(s.dec, |j| j.at);
+            match len.map(|n| &steps[i + 1 + n]) {
+                None => (s.dec, None, None, turn),
+                Some(e) => (s.dec, Some(e.dec), matches!(e.k, LetGo | Gone).then(|| (e.at - s.dec, e.at.saturating_sub(turn))), turn),
+            }
+        }).collect()
+    }
+    /// The milliseconds of the silence that no lone short hold covers, counted one by one.
+    fn counted(holds: &[Hold], since: u64, at: u64, rate: u64) -> u64 {
+        let within: Vec<&Hold> = holds.iter().filter(|h| h.0 <= at && h.1.is_none_or(|over| over > since)).collect();
+        let short = match within[..] { [one] if one.2.is_some_and(|l| l.0 * rate <= 2_000_000_000 && l.1 * rate <= 300_000_000) => Some(one), _ => None };
+        (since..at).filter(|t| !short.is_some_and(|h| h.0 <= *t && *t < h.1.unwrap())).count() as u64
+    }
+    fn whole(t: Instant) -> u64 { assert_eq!(t.as_nanos() % 1_000_000, 0); t.as_nanos() / 1_000_000 }
+    #[derive(Default, Clone, Debug)]
+    struct Seen { traces: u64, asked: u64, main: u64, check: u64, less: u64, held: u64, longest_more: u64, removals: u64, both_reasons: u64, wrong: u64, no_reason_with: u64, no_reason_without: u64, same_gap: u64 }
+    fn judge(run: &mut Report, steps: &[Step], time: RecordTime, seen: &mut Seen) -> Option<&'static str> {
+        run.records = recs(steps);
+        let rates: Vec<u64> = run.schedule.drifts.iter().map(|d| (1_000_000 + d) as u64).collect();
+        seen.traces += 1;
+        ASKED.set(Some(Vec::new()));
+        let without = run.timer_gaps_by(TimerResets::WITHOUT_COLLECTION_HOLD, time);
+        let asked = ASKED.replace(Some(Vec::new())).unwrap();
+        let all = run.timer_gaps_by(TimerResets::ALL, time);
+        let asked_all = ASKED.replace(None).unwrap();
+        if asked != asked_all { return Some("the two forms ask different questions"); }
+        seen.asked += asked.len() as u64;
+        let (mut main, mut check) = (Vec::new(), Vec::new());
+        for &(index, range, server, since, at) in &asked {
+            let (s, t, rate) = (whole(since), whole(at), rates[server as usize - 1]);
+            if (t - s) * rate <= 400_000_000 { continue; }
+            if !main.iter().any(|m: &(u64, u64, Instant, usize)| (m.0, m.1, m.2) == (range, server, since)) { main.push((range, server, since, index)); }
+            let rest = counted(&holds(steps, range, server), s, t, rate);
+            if rest * rate > 400_000_000 {
+                if !check.iter().any(|m: &(u64, u64, Instant, usize)| (m.0, m.1, m.2) == (range, server, since)) { check.push((range, server, since, index)); }
+            } else {
+                seen.less += 1;
+                // No silence that passes is longer by more than one short hold.
+                if (t - s) * rate > 2_400_000_000 { return Some("a silence of more than the bound and a hold passes"); }
+                seen.longest_more = seen.longest_more.max((t - s) * rate / 1_000_000);
+            }
+        }
+        let said = |gaps: &[TimerGap], held| gaps.iter().filter(|g| g.held == held).map(|g| (g.range, g.server, g.since, g.record)).collect::<Vec<_>>();
+        seen.main += u64::from(!main.is_empty()); seen.check += u64::from(!check.is_empty());
+        if said(&without, true) != vec![] || said(&without, false) != main { return Some("main's gaps are not its silences past the bound"); }
+        if said(&all, false) != check { return Some("the check's gaps are not the silences less one short hold"); }
+        // The holds that nothing ends: the first record past the bound, and none after the cut.
+        let mut kept = BTreeSet::new();
+        for (range, server) in [(G, 1), (G + 1, 1), (G, 2), (G + 2, 1)] {
+            for (from, over, ended, turn) in holds(steps, range, server) {
+                if ended.is_some() { continue; }
+                let mut later: Vec<(u64, usize)> = run.records.iter().enumerate().map(|(i, r)| (whole(time.of(r)), i)).filter(|&(t, _)| t >= from && (t.saturating_sub(turn) * rates[server as usize - 1] > 400_000_000 || (t - from) * rates[server as usize - 1] > 2_000_000_000) && over.is_none_or(|o| t <= o)).collect();
+                later.sort();
+                if let Some(&(_, i)) = later.first() { kept.insert((range, server, ms(from), i)); }
+            }
+        }
+        seen.held += kept.len() as u64;
+        if said(&all, true).into_iter().collect::<BTreeSet<_>>() != kept { return Some("the gaps of the holds that nothing ends"); }
+        None
+    }
+    /// The reasons of a catch that only the reading by the trace's times makes, under both forms.
+    fn reasons(run: &mut Report, steps: &[Step], seen: &mut Seen) -> Option<&'static str> {
+        run.records = recs(steps);
+        let why = |form: TimerResets| {
+            if !run.timer_gaps(form).is_empty() { return None; }
+            let gap = *run.timer_gaps_by(form, RecordTime::Durable).first()?;
+            if gap.held { return None; }
+            FORM.set(Some(form));
+            let said = run.timer_removal(&gap);
+            FORM.set(None);
+            Some(((gap.record, gap.since), said))
+        };
+        let (with, without) = (why(TimerResets::ALL), why(TimerResets::WITHOUT_COLLECTION_HOLD));
+        seen.removals += u64::from(with.is_some());
+        seen.no_reason_with += u64::from(with.as_ref().is_some_and(|w| w.1.is_err()));
+        seen.no_reason_without += u64::from(without.as_ref().is_some_and(|w| w.1.is_err()));
+        let holds = steps.iter().any(|s| s.k == Held);
+        match (with, without) {
+            (Some((a, Ok(with))), Some((b, Ok(main)))) if a == b => { seen.same_gap += 1; if main.iter().any(|m| !with.contains(m)) { return Some("REASON lost: main's form gives one more"); } if with != main { return Some("REASON more than main's form gives"); } None }
+            (Some((a, Err(_))), Some((b, Ok(_)))) if a == b => Some("REASON lost: main's form has one, the check none"),
+            (Some((_, Err(_))), Some((_, Err(_)))) => Some("REASON none in either form"),
+            (Some((_, Err(_))), _) if holds => Some("REASON none in the check, main's form is not asked the same"),
+            (Some((_, Err(_))), _) => Some("REASON none, and no hold in the trace"),
+            _ => None,
+        }
+    }
+    #[test]
+    fn last4_random() {
+        for (name, late, time) in [("in time", false, RecordTime::Decided), ("late, decided", true, RecordTime::Decided), ("late, traced", true, RecordTime::Durable)] {
+            let found = std::sync::Mutex::new(BTreeMap::<(&'static str, Vec<K>), (u64, Vec<Step>)>::new());
+            let total = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for lane in 0..4u64 {
+                    let (found, total) = (&found, &total);
+                    scope.spawn(move || {
+                        let mut x = 0x1234_5678_9ABC_DEF1u64 ^ (lane + 11).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(late) << 41 ^ (time as u64) << 52;
+                        let mut run = report(Vec::new(), Vec::new());
+                        let mut seen = Seen::default();
+                        for n in 0..1_000_000u64 {
+                            let drift = [0, 0, 200_000, -200_000][draw(&mut x, 4) as usize];
+                            run.schedule.drifts = vec![drift, -drift, 0];
+                            let mut steps = trace(&mut x, late);
+                            for part in 0..2 {
+                                if part == 1 && !(late && time == RecordTime::Durable) { continue; }
+                                let ask = |run: &mut Report, steps: &[Step], seen: &mut Seen| if part == 0 { judge(run, steps, time, seen) } else { reasons(run, steps, seen) };
+                                let Some(what) = ask(&mut run, &steps, &mut seen) else { continue };
+                                seen.wrong += u64::from(part == 0);
+                                let known = found.lock().unwrap().iter().filter(|(k, _)| k.0 == what).map(|(_, v)| v.0).sum::<u64>();
+                                if known > 400 { continue; }
+                                let mut again = true;
+                                while again {
+                                    again = false;
+                                    for i in (0..steps.len()).rev() {
+                                        let mut less = steps.clone();
+                                        less.remove(i);
+                                        if ask(&mut run, &less, &mut Seen::default()) == Some(what) { steps = less; again = true; }
+                                    }
+                                }
+                                let key = (what, steps.iter().map(|s| s.k).collect());
+                                found.lock().unwrap().entry(key).or_insert((0, steps.clone())).0 += 1;
+                            }
+                            let _ = n;
+                        }
+                        total.lock().unwrap().push(seen);
+                    });
+                }
+            });
+            for seen in total.into_inner().unwrap() { println!("L4|{name}|{seen:?}"); }
+            let found = found.into_inner().unwrap();
+            let mut per = BTreeMap::new();
+            let mut rows: Vec<_> = found.iter().collect();
+            rows.sort_by_key(|(k, v)| (k.0, k.1.len(), std::cmp::Reverse(v.0)));
+            for ((what, _), (n, steps)) in rows {
+                let c: &mut u32 = per.entry(*what).or_default();
+                *c += 1;
+                if *c <= 7 { println!("L4|{name}|{what}|{n}|{}", steps.iter().map(|s| format!("{:?} {}.{} at {} dec {}", s.k, s.range, s.server, s.at, s.dec)).collect::<Vec<_>>().join("; ")); }
+            }
+        }
+    }
+    }
     //! The checks' reasoning on records written by hand: each shape a removal can
     //! take, and the "every" in D-050's excuse.
 
@@ -22051,229 +22275,5 @@ mod refusers {
             );
             assert_eq!((counted.completed, counted.lookups), (2, 0), "{counted:?}");
         }
-    }
-    #[allow(clippy::all, clippy::pedantic, missing_docs, dead_code)]
-    mod last4 {
-    use super::*;
-    // ---- Trial only, never merged: random traces of three replicas, judged one millisecond at a time.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    enum K { Held, LetGo, Gone, Crash, Fol, Cand, Lead, Leader, Vote, App, Created, In, Out, Commit, Names, Place, Recov, Switch, Staged, Aband, Reseed, Quiet }
-    use K::*;
-    const REST: [K; 18] = [Crash, Fol, Fol, Cand, Lead, Leader, Vote, App, Created, In, Out, Commit, Names, Place, Recov, Switch, Staged, Aband];
-    #[derive(Clone, Copy, Debug)]
-    struct Step { k: K, range: u64, server: u64, at: u64, dec: u64 }
-    const G: u64 = SINGLE_GROUP;
-    fn recs(steps: &[Step]) -> Vec<TraceRecord> {
-        let mut out = Vec::new();
-        for (n, &Step { k, range, server, at, dec }) in steps.iter().enumerate() {
-            let one = |e| record(ms(at), ms(dec), Some(server), e);
-            let role = |role| one(TraceEvent::RaftTerm { server, range, term: 1, role, received: None });
-            let cfg = |old: &[u64]| one(TraceEvent::RaftConfig { server, range, index: 1, old: old.to_vec(), new: vec![], joint: false, learners: vec![] });
-            let installed = || { let mut all = live_install(ms(dec), ms(at), server, range); for r in &mut all { if matches!(r.event, TraceEvent::RaftRecovered { .. }) { r.decided = r.at; } } all };
-            match k {
-                Held => out.push(one(TraceEvent::RangeCollectionHeld { server, range })),
-                LetGo => out.push(one(TraceEvent::RangeCollectionReleased { server, range })),
-                Gone => out.push(one(range_removed(range))),
-                Crash => out.push(one(TraceEvent::NodeCrashed { node: NodeId::new(server as u32) })),
-                Fol => out.push(role("follower")), Cand => out.push(role("candidate")), Lead => out.push(role("leader")),
-                Leader => out.push(one(TraceEvent::RaftLeader { server, range, term: 1, last_index: 0 })),
-                Vote => out.push(one(TraceEvent::RaftVote { server, range, term: 1, candidate: 3, granted: true, pre: false })),
-                App => {
-                    let id = ananke_env::MessageId::new(n as u64 + 1);
-                    let (from, to) = (server_addr(3), server_addr(server));
-                    let message = Message::AppendEntries { term: 1, prev_index: 0, prev_term: 0, entries: Vec::new(), commit: 0, sent: 0, settled: false };
-                    let payload = Frame { from: ServerId(3), message }.encode();
-                    out.push(record(ms(at), ms(at), Some(3), TraceEvent::MessageSent { id, from, to, payload }));
-                    out.push(record(ms(at), ms(at), Some(server), TraceEvent::MessageDelivered { id, from, to, len: 1, dup: false }));
-                }
-                Created => out.push(one(range_created(range, 0))),
-                In => out.push(cfg(&[1, 2, 3])), Out => out.push(cfg(&[3])),
-                Commit => out.push(one(TraceEvent::RaftCommit { server, range, term: 1, index: 1 })),
-                Names => out.push(one(TraceEvent::RangesRestated { ranges: vec![range], run: 1, departed: vec![] })),
-                Place => out.push(one(TraceEvent::RangeReplicaCreated { range })),
-                Recov => out.push(installed().pop().expect("three")),
-                Switch => out.extend(installed()),
-                Staged => { let mut r = snapshot(ms(at), server, false); r.decided = ms(dec); if let TraceEvent::RaftSnapshot { range: g, .. } = &mut r.event { *g = range; } out.push(r) }
-                Aband => out.push(released(ms(dec), ms(at), server, range)),
-                Reseed => out.push(one(TraceEvent::RaftReseeded { server, range })),
-                Quiet => out.push(silence(ms(at))),
-            }
-        }
-        out
-    }
-    fn draw(x: &mut u64, n: u64) -> u64 { *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17; (*x >> 11) % n }
-    /// `late`: a node may write a record down up to 420 ms after it decided it, in any order.
-    fn trace(x: &mut u64, late: bool) -> Vec<Step> {
-        let who = |x: &mut u64| [(G, 1), (G, 1), (G, 1), (G, 1), (G + 1, 1), (G, 2), (G + 2, 1)][draw(x, 7) as usize];
-        let mut steps = vec![(G, 1), (G + 1, 1), (G, 2)].into_iter().map(|(range, server)| Step { k: Fol, range, server, at: 0, dec: 0 }).collect::<Vec<_>>();
-        steps.truncate(1 + draw(x, 3) as usize);
-        let mut at = 0;
-        if draw(x, 4) == 0 {
-            // A queue: the hold, and one job after another before the deletion.
-            steps.push(Step { k: Held, range: G, server: 1, at: 0, dec: 0 });
-            for n in 0..2 + draw(x, 9) {
-                at += [150, 230, 299, 300, 301, 400][draw(x, 6) as usize];
-                let k = [Switch, Staged, Gone, Quiet][draw(x, 4) as usize];
-                steps.push(Step { k, range: G + 1 + n % 2, server: 1, at, dec: if matches!(k, Switch | Staged) { at - 30 } else { at } });
-            }
-        }
-        for _ in 0..3 + draw(x, 9) {
-            at += [0, 1, 20, 50, 99, 100, 101, 170, 230, 299, 300, 301, 399, 400, 401][draw(x, 15) as usize];
-            let (range, server) = who(x);
-            let k = if range > G && draw(x, 3) > 0 { [Switch, Staged, Gone][draw(x, 3) as usize] } else { match draw(x, 20) { 0..=4 => Held, 5..=8 => LetGo, 9 => Gone, 10..=12 => Quiet, 13 if draw(x, 6) == 0 => Reseed, _ => REST[draw(x, 18) as usize] } };
-            let range = if k == App { G } else { range };
-            let back = [0, 0, 0, 30, 99, 150, 260, 420][draw(x, 8) as usize].min(at);
-            let dec = if (late && !matches!(k, App | Quiet)) || matches!(k, Switch | Staged | Aband) { at - back } else { at };
-            steps.push(Step { k, range, server, at, dec });
-        }
-        steps
-    }
-    /// Each hold of a replica: taken, over, and how long it was as its end was written down, in milliseconds.
-    type Hold = (u64, Option<u64>, Option<(u64, u64)>, u64);
-    fn holds(steps: &[Step], range: u64, server: u64) -> Vec<Hold> {
-        let own = |s: &Step| s.server == server && (s.k == Crash || (s.range == range && matches!(s.k, Held | LetGo | Gone)));
-        let job = |s: &&Step| s.server == server && s.range != range && (s.k == Gone || (matches!(s.k, Switch | Staged) && s.dec < s.at));
-        steps.iter().enumerate().filter(|(_, s)| s.k == Held && s.server == server && s.range == range).map(|(i, s)| {
-            let len = steps[i + 1..].iter().position(own);
-            let inside = &steps[i + 1..len.map_or(steps.len(), |n| i + 1 + n)];
-            let turn = inside.iter().filter(job).last().map_or(s.dec, |j| j.at);
-            match len.map(|n| &steps[i + 1 + n]) {
-                None => (s.dec, None, None, turn),
-                Some(e) => (s.dec, Some(e.dec), matches!(e.k, LetGo | Gone).then(|| (e.at - s.dec, e.at.saturating_sub(turn))), turn),
-            }
-        }).collect()
-    }
-    /// The milliseconds of the silence that no lone short hold covers, counted one by one.
-    fn counted(holds: &[Hold], since: u64, at: u64, rate: u64) -> u64 {
-        let within: Vec<&Hold> = holds.iter().filter(|h| h.0 <= at && h.1.is_none_or(|over| over > since)).collect();
-        let short = match within[..] { [one] if one.2.is_some_and(|l| l.0 * rate <= 2_000_000_000 && l.1 * rate <= 300_000_000) => Some(one), _ => None };
-        (since..at).filter(|t| !short.is_some_and(|h| h.0 <= *t && *t < h.1.unwrap())).count() as u64
-    }
-    fn whole(t: Instant) -> u64 { assert_eq!(t.as_nanos() % 1_000_000, 0); t.as_nanos() / 1_000_000 }
-    #[derive(Default, Clone, Debug)]
-    struct Seen { traces: u64, asked: u64, main: u64, check: u64, less: u64, held: u64, longest_more: u64, removals: u64, both_reasons: u64, wrong: u64, no_reason_with: u64, no_reason_without: u64, same_gap: u64 }
-    fn judge(run: &mut Report, steps: &[Step], time: RecordTime, seen: &mut Seen) -> Option<&'static str> {
-        run.records = recs(steps);
-        let rates: Vec<u64> = run.schedule.drifts.iter().map(|d| (1_000_000 + d) as u64).collect();
-        seen.traces += 1;
-        ASKED.set(Some(Vec::new()));
-        let without = run.timer_gaps_by(TimerResets::WITHOUT_COLLECTION_HOLD, time);
-        let asked = ASKED.replace(Some(Vec::new())).unwrap();
-        let all = run.timer_gaps_by(TimerResets::ALL, time);
-        let asked_all = ASKED.replace(None).unwrap();
-        if asked != asked_all { return Some("the two forms ask different questions"); }
-        seen.asked += asked.len() as u64;
-        let (mut main, mut check) = (Vec::new(), Vec::new());
-        for &(index, range, server, since, at) in &asked {
-            let (s, t, rate) = (whole(since), whole(at), rates[server as usize - 1]);
-            if (t - s) * rate <= 400_000_000 { continue; }
-            if !main.iter().any(|m: &(u64, u64, Instant, usize)| (m.0, m.1, m.2) == (range, server, since)) { main.push((range, server, since, index)); }
-            let rest = counted(&holds(steps, range, server), s, t, rate);
-            if rest * rate > 400_000_000 {
-                if !check.iter().any(|m: &(u64, u64, Instant, usize)| (m.0, m.1, m.2) == (range, server, since)) { check.push((range, server, since, index)); }
-            } else {
-                seen.less += 1;
-                // No silence that passes is longer by more than one short hold.
-                if (t - s) * rate > 2_400_000_000 { return Some("a silence of more than the bound and a hold passes"); }
-                seen.longest_more = seen.longest_more.max((t - s) * rate / 1_000_000);
-            }
-        }
-        let said = |gaps: &[TimerGap], held| gaps.iter().filter(|g| g.held == held).map(|g| (g.range, g.server, g.since, g.record)).collect::<Vec<_>>();
-        seen.main += u64::from(!main.is_empty()); seen.check += u64::from(!check.is_empty());
-        if said(&without, true) != vec![] || said(&without, false) != main { return Some("main's gaps are not its silences past the bound"); }
-        if said(&all, false) != check { return Some("the check's gaps are not the silences less one short hold"); }
-        // The holds that nothing ends: the first record past the bound, and none after the cut.
-        let mut kept = BTreeSet::new();
-        for (range, server) in [(G, 1), (G + 1, 1), (G, 2), (G + 2, 1)] {
-            for (from, over, ended, turn) in holds(steps, range, server) {
-                if ended.is_some() { continue; }
-                let mut later: Vec<(u64, usize)> = run.records.iter().enumerate().map(|(i, r)| (whole(time.of(r)), i)).filter(|&(t, _)| t >= from && (t.saturating_sub(turn) * rates[server as usize - 1] > 400_000_000 || (t - from) * rates[server as usize - 1] > 2_000_000_000) && over.is_none_or(|o| t <= o)).collect();
-                later.sort();
-                if let Some(&(_, i)) = later.first() { kept.insert((range, server, ms(from), i)); }
-            }
-        }
-        seen.held += kept.len() as u64;
-        if said(&all, true).into_iter().collect::<BTreeSet<_>>() != kept { return Some("the gaps of the holds that nothing ends"); }
-        None
-    }
-    /// The reasons of a catch that only the reading by the trace's times makes, under both forms.
-    fn reasons(run: &mut Report, steps: &[Step], seen: &mut Seen) -> Option<&'static str> {
-        run.records = recs(steps);
-        let why = |form: TimerResets| {
-            if !run.timer_gaps(form).is_empty() { return None; }
-            let gap = *run.timer_gaps_by(form, RecordTime::Durable).first()?;
-            if gap.held { return None; }
-            FORM.set(Some(form));
-            let said = run.timer_removal(&gap);
-            FORM.set(None);
-            Some(((gap.record, gap.since), said))
-        };
-        let (with, without) = (why(TimerResets::ALL), why(TimerResets::WITHOUT_COLLECTION_HOLD));
-        seen.removals += u64::from(with.is_some());
-        seen.no_reason_with += u64::from(with.as_ref().is_some_and(|w| w.1.is_err()));
-        seen.no_reason_without += u64::from(without.as_ref().is_some_and(|w| w.1.is_err()));
-        let holds = steps.iter().any(|s| s.k == Held);
-        match (with, without) {
-            (Some((a, Ok(with))), Some((b, Ok(main)))) if a == b => { seen.same_gap += 1; if main.iter().any(|m| !with.contains(m)) { return Some("REASON lost: main's form gives one more"); } if with != main { return Some("REASON more than main's form gives"); } None }
-            (Some((a, Err(_))), Some((b, Ok(_)))) if a == b => Some("REASON lost: main's form has one, the check none"),
-            (Some((_, Err(_))), Some((_, Err(_)))) => Some("REASON none in either form"),
-            (Some((_, Err(_))), _) if holds => Some("REASON none in the check, main's form is not asked the same"),
-            (Some((_, Err(_))), _) => Some("REASON none, and no hold in the trace"),
-            _ => None,
-        }
-    }
-    #[test]
-    fn last4_random() {
-        for (name, late, time) in [("in time", false, RecordTime::Decided), ("late, decided", true, RecordTime::Decided), ("late, traced", true, RecordTime::Durable)] {
-            let found = std::sync::Mutex::new(BTreeMap::<(&'static str, Vec<K>), (u64, Vec<Step>)>::new());
-            let total = std::sync::Mutex::new(Vec::new());
-            std::thread::scope(|scope| {
-                for lane in 0..4u64 {
-                    let (found, total) = (&found, &total);
-                    scope.spawn(move || {
-                        let mut x = 0x1234_5678_9ABC_DEF1u64 ^ (lane + 11).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(late) << 41 ^ (time as u64) << 52;
-                        let mut run = report(Vec::new(), Vec::new());
-                        let mut seen = Seen::default();
-                        for n in 0..1_000_000u64 {
-                            let drift = [0, 0, 200_000, -200_000][draw(&mut x, 4) as usize];
-                            run.schedule.drifts = vec![drift, -drift, 0];
-                            let mut steps = trace(&mut x, late);
-                            for part in 0..2 {
-                                if part == 1 && !(late && time == RecordTime::Durable) { continue; }
-                                let ask = |run: &mut Report, steps: &[Step], seen: &mut Seen| if part == 0 { judge(run, steps, time, seen) } else { reasons(run, steps, seen) };
-                                let Some(what) = ask(&mut run, &steps, &mut seen) else { continue };
-                                seen.wrong += u64::from(part == 0);
-                                let known = found.lock().unwrap().iter().filter(|(k, _)| k.0 == what).map(|(_, v)| v.0).sum::<u64>();
-                                if known > 400 { continue; }
-                                let mut again = true;
-                                while again {
-                                    again = false;
-                                    for i in (0..steps.len()).rev() {
-                                        let mut less = steps.clone();
-                                        less.remove(i);
-                                        if ask(&mut run, &less, &mut Seen::default()) == Some(what) { steps = less; again = true; }
-                                    }
-                                }
-                                let key = (what, steps.iter().map(|s| s.k).collect());
-                                found.lock().unwrap().entry(key).or_insert((0, steps.clone())).0 += 1;
-                            }
-                            let _ = n;
-                        }
-                        total.lock().unwrap().push(seen);
-                    });
-                }
-            });
-            for seen in total.into_inner().unwrap() { println!("L4|{name}|{seen:?}"); }
-            let found = found.into_inner().unwrap();
-            let mut per = BTreeMap::new();
-            let mut rows: Vec<_> = found.iter().collect();
-            rows.sort_by_key(|(k, v)| (k.0, k.1.len(), std::cmp::Reverse(v.0)));
-            for ((what, _), (n, steps)) in rows {
-                let c: &mut u32 = per.entry(*what).or_default();
-                *c += 1;
-                if *c <= 7 { println!("L4|{name}|{what}|{n}|{}", steps.iter().map(|s| format!("{:?} {}.{} at {} dec {}", s.k, s.range, s.server, s.at, s.dec)).collect::<Vec<_>>().join("; ")); }
-            }
-        }
-    }
     }
 }
