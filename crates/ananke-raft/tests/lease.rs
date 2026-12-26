@@ -588,10 +588,11 @@ fn a_promise_made_after_a_hand_over_brings_no_lease_back() {
 }
 
 /// A leader that is the only voter needs no promise, so it has a lease after a hand-over too.
-/// Here `TimeoutNow` is lost, and then the voters change to server 1 alone. A round would never
-/// end there, since nobody is left to answer it. The lease is gone for as long as anyone else
-/// votes: until the change is committed, and again when the others are back in the same term.
-// D-215
+/// Here `TimeoutNow` is lost, and then the voters change to server 1 alone, once the time in
+/// which a leader that hands over takes no change is up. A round would never end there, since
+/// nobody is left to answer it. The lease is gone for as long as anyone else votes: until the
+/// change is committed, and again when the others are back in the same term.
+// D-215, D-NNN
 #[test]
 fn a_leader_that_is_the_only_voter_keeps_its_lease() {
     let all = [1, 2, 3];
@@ -604,6 +605,8 @@ fn a_leader_that_is_the_only_voter_keeps_its_lease() {
     let mut group = led_by_one(&all, Variant::Correct);
     group.step(1, Input::Transfer(ServerId(2)));
     assert_eq!(group.take(|_, _, _| true).len(), 1, "TimeoutNow");
+    group.pass(&all, &[], PROMISE);
+    assert_eq!(group.core(1).hands_over_to(), None);
     group.step(1, Input::Change(ids(&[1])));
     assert_eq!(group.core(1).membership().members(), ids(&all));
     assert_eq!(group.core(1).lease_end(), 0, "the old voters count too");
@@ -631,9 +634,11 @@ fn a_leader_that_is_the_only_voter_keeps_its_lease() {
     assert_eq!(group.verdict(), Ok(()));
 }
 
-/// Server 1 hands over to server 2, and is asked at once to change the voters to itself alone.
-/// `TimeoutNow` is late, or it `arrives` and server 2's vote requests are. What is late comes
-/// beside the group.
+/// Server 1 hands over to server 2, and is asked to change the voters to itself alone as soon as
+/// it takes a change again, after one minimum election timeout. `TimeoutNow` is late for longer
+/// than that, or it `arrives` and server 2's vote requests are. What is late comes beside the
+/// group. Server 2 hears nothing else in that time, and server 3 follows.
+// D-215, D-NNN
 fn a_change_after_a_hand_over(arrives: bool) -> (Group, Vec<(u64, u64, Message)>) {
     let mut group = led_by_one(&[1, 2, 3], Variant::Correct);
     group.step(1, Input::Transfer(ServerId(2)));
@@ -641,6 +646,8 @@ fn a_change_after_a_hand_over(arrives: bool) -> (Group, Vec<(u64, u64, Message)>
         group.settle(|_, _, message| matches!(message, Message::TimeoutNow { .. }));
     }
     let late = group.take(|_, _, _| true);
+    group.pass(&[1, 3], &[], PROMISE);
+    group.lose_all();
     group.step(1, Input::Change(ids(&[1])));
     (group, late)
 }
@@ -697,9 +704,10 @@ fn nobody_is_elected_beside_the_only_voter() {
     }
 }
 
-/// Server 1 hands over to server 3, and `TimeoutNow` is late. Then server 4 takes the place of
-/// server 3 among the voters. Server 3 has the joint entry, and the others do not have the last
-/// one yet when it is asked at last: both of them vote for it.
+/// Server 1 hands over to server 3, and `TimeoutNow` is late. Server 1 takes a change again after
+/// one minimum election timeout (D-NNN), and then server 4 takes the place of server 3 among the
+/// voters. Server 3 has the joint entry, and the others do not have the last one yet when it is
+/// asked at last: both of them vote for it.
 fn the_asked_server_is_replaced(variants: impl Into<Variants>) -> Group {
     let config = RaftConfig {
         election_ticks: (PROMISE, 2 * PROMISE),
@@ -715,6 +723,7 @@ fn the_asked_server_is_replaced(variants: impl Into<Variants>) -> Group {
     group.step(1, Input::Transfer(ServerId(3)));
     let late = group.take(|_, _, message| matches!(message, Message::TimeoutNow { .. }));
     assert_eq!(late.len(), 1);
+    group.pass(&all, &[], PROMISE);
     group.step(1, Input::Change(ids(&[1, 2, 4])));
     let last = |message: &Message| {
         matches!(message, Message::AppendEntries { entries, .. }
@@ -1831,8 +1840,9 @@ fn random_schedule(
                 format!("server {leader} is asked to hand over to {any}")
             }
             (16..=17, Some(leader)) if world.shrinks => {
-                // As often as not it hands over just before, and half of that comes to nothing.
-                // Mostly it stays, and as often as not it is alone then.
+                // As often as not it hands over before, and half of that comes to nothing. It takes
+                // no change while it hands over (D-NNN), so half of these changes wait until that
+                // time is up. Mostly it stays, and as often as not it is alone then.
                 let mut others = group.core(leader).membership().members();
                 others.retain(|id| id.0 != leader);
                 let successor = dice.one_of(&others).filter(|_| dice.one_in(2));
@@ -1840,6 +1850,9 @@ fn random_schedule(
                     group.step(leader, Input::Transfer(to));
                     if dice.one_in(2) {
                         group.take(|_, _, message| matches!(message, Message::TimeoutNow { .. }));
+                    }
+                    if dice.one_in(2) {
+                        group.pass(&all, &[], PROMISE);
                     }
                 }
                 let stays = (!dice.one_in(4)).then_some(leader);
