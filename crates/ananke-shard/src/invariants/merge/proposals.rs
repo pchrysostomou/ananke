@@ -15,10 +15,9 @@
 //! so that merge applies as nothing.
 // D-NNN
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use ananke_env::sim::TraceRecord;
 use ananke_env::{MergeEnd, TraceEvent};
+use ananke_raft::steps::{Map, Set};
 
 /// The two rules. Each keeps its own first violation (D-191).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,10 +33,10 @@ pub enum ProposalClause {
 pub struct Proposals {
     /// Each proposed `Merge`: L, the attempt's index in L's log, and the term. A term of L has one
     /// leader, so the three name one coordinator too.
-    merges: BTreeSet<(u64, u64, u64)>,
+    merges: Set<(u64, u64, u64)>,
     seen: usize,
     first: Option<String>,
-    broken: BTreeMap<ProposalClause, String>,
+    broken: Map<ProposalClause, String>,
 }
 
 impl Proposals {

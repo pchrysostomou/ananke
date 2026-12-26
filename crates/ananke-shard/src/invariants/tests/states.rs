@@ -408,7 +408,7 @@ fn a_use_stands_at_the_end_once_the_generation_has_been_traced() {
 }
 
 #[test]
-fn the_checker_asks_what_ended_a_freeze_and_whether_a_frozen_range_took_new_voters() {
+fn the_checker_asks_what_ends_a_freeze_and_whether_a_frozen_range_took_new_voters() {
     let mut begin = vec![created(2, 2, b"a", b"k", 1, &[1, 2, 3]), restated(2, &[2])];
     begin.extend(five_entries(&[2], &frozen(4)));
     let unfrozen = [begin.clone(), changes(2, 6, &RangeState::Live)].concat();
@@ -420,12 +420,24 @@ fn the_checker_asks_what_ended_a_freeze_and_whether_a_frozen_range_took_new_vote
         term: 1,
     };
     let voters = [begin, vec![record(2, change)]].concat();
+    let ends = TraceEvent::RangeMergeProposed {
+        server: 1,
+        range: 1,
+        right: 2,
+        begun: 3,
+        end: ananke_env::MergeEnd::Abort,
+        index: 9,
+        term: 2,
+        own_term_applied: false,
+    };
+    let early = [unfrozen.clone(), vec![record(1, ends)]].concat();
     let mut unasked = unfrozen;
     let abort = unasked.remove(2);
     assert!(matches!(abort.event, TraceEvent::RangeMergeAborted { .. }));
     for (fold, records) in [
         (Fold::FreezeEnds, unasked),
         (Fold::ChangeWhileMerging, voters),
+        (Fold::AttemptEnds, early),
     ] {
         let checker = folded(&records);
         assert_eq!(checker.merges().freezes().count(), 1);
