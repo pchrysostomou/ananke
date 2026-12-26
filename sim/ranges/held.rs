@@ -644,7 +644,7 @@ mod tests {
                     end: user_key(b"zzzzz"),
                     generation: last.generation + 1,
                     voters: last.voters.clone(),
-                    state: last.state,
+                    state: last.state.clone(),
                 };
                 let mut read = wrong.clone();
                 read.event = TraceEvent::RaftRead {
