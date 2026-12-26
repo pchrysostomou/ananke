@@ -932,6 +932,57 @@ mod tests {
         }
     }
 
+    /// A node's store is refused while another voter is down, and that voter comes back. The
+    /// refusal names no range, and it is still what the majority that comes back is dated from.
+    // D-NNN
+    #[test]
+    fn a_refused_store_ends_the_majority_that_a_voter_later_gives_back() {
+        let mut report = run(0);
+        report.driver.moves.clear();
+        report.schedule.moves.clear();
+        report.checked.records = moved_with(&[1, 2, 3]);
+        let events = [
+            (
+                500,
+                1,
+                TraceEvent::RaftReplicaRefused {
+                    server: 1,
+                    range: 2,
+                },
+            ),
+            (
+                600,
+                2,
+                TraceEvent::RaftRefused {
+                    server: 2,
+                    reason: String::new(),
+                },
+            ),
+        ];
+        let events = events.map(|(ms, node, event)| record(ms, node, event));
+        report.checked.records.extend(events);
+        report.checked.ended = Instant::from_nanos(20_000_000_000);
+        // The other checks about time go on counting node 2, whose replica the bootstrap made.
+        let why = Ok(vec![Unended::Placeholders]);
+        assert_eq!(report.moves_without_an_end(), why);
+        let recovered = TraceEvent::RaftRecovered {
+            server: 1,
+            range: 2,
+            term: 1,
+            applied: 0,
+            last_index: 0,
+            incarnation: 1,
+            state: ananke_env::RecoveredAs::Neither,
+        };
+        let recovered = record(3_000, 1, recovered);
+        let back = recovered.at + MOVE_BOUND;
+        report.checked.records.push(recovered);
+        report.checked.ended = back;
+        assert_eq!(report.moves_without_an_end(), why);
+        report.checked.ended = back + Duration::from_nanos(1);
+        assert!(report.moves_without_an_end().is_err());
+    }
+
     /// A joiner's address is in no node's configuration on a schedule that moves.
     #[test]
     fn no_configuration_names_a_joiner_where_the_schedule_moves() {
