@@ -820,8 +820,9 @@ impl<E: Environment> ServerHost<E> {
     /// L had the same voters, so most often this node has the record itself. It looks first at the aborts
     /// that it has applied since it started. It takes that list and not L's table, since a record is in
     /// the list only once it is in the trace (D-244). The table can be ahead of the trace here: this
-    /// node may follow in L, and a snapshot fills a follower's table before its descriptor is stated.
-    /// What came before the start, or by a snapshot, it asks for as it does where it has no L.
+    /// node may follow in L, and an install and a start both fill what a replica has applied before
+    /// they state its descriptor. So the list lacks what came by a snapshot or before the start. That
+    /// costs one ask through meta, as where the node has no L, and it can answer nothing wrong.
     fn thaw(&self, state: &mut State, own: &RangeDescriptor, core: &Raft) {
         let RangeState::Subsumed { into, .. } = own.state else {
             return;
