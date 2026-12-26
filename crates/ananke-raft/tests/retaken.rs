@@ -779,11 +779,19 @@ enum Carried {
 
 /// How many steps of a draw the wire is bad for.
 const BAD: usize = 60;
+/// How many messages the wire carries at once. One more is lost. With no such limit most of a
+/// draw's time goes to many copies of one exchange, each of which goes on to the stream's end.
+const CARRIES: usize = 6;
 /// The draws over a bad wire.
 const DRAWS: usize = 1_000;
+/// How many of them share a simulation. Its file system looks at every file that it holds when it
+/// lists one directory, so the followers of all the draws in one of them would make each other slow.
+const TOGETHER: usize = 100;
 /// More messages than any draw of the correct receiver takes to its end once the wire is sound.
-const SOUND: usize = 2_000;
-/// A draw that goes on for so many never ends.
+/// The longest takes 788, and this is twice as many.
+const SOUND: usize = 1_600;
+/// A draw that goes on for so many never ends. With either receiver the longest one that ends
+/// takes a fifth of it.
 const ENDLESS: usize = 4_000;
 
 /// One draw, and what came of it.
@@ -808,6 +816,14 @@ async fn damage(env: &SimEnv, dir: &Path) {
     byte[0] ^= 1;
     file.write_at(0, Bytes::from(byte)).await.unwrap();
     file.sync().await.unwrap();
+}
+
+/// Puts a message on the wire, or loses it where the wire is full. A sound wire loses none: each
+/// message that it brings makes room for the one that it causes.
+fn send(wire: &mut Vec<Carried>, message: Carried) {
+    if wire.len() < CARRIES {
+        wire.push(message);
+    }
 }
 
 /// Draw `at`: a leader feeds a receiver over a wire that holds back, doubles and loses what it
@@ -849,7 +865,7 @@ async fn draw(env: &SimEnv, takes: &[PathBuf; 2], variants: Variants, at: usize)
                 // Nobody answers. The leader opens the stream of the same take once more.
                 leader = begin(given_up).await;
             }
-            wire.push(Carried::Chunk(leader.chunk(env).await));
+            send(&mut wire, Carried::Chunk(leader.chunk(env).await));
             continue;
         }
         if what >= 95 {
@@ -872,7 +888,7 @@ async fn draw(env: &SimEnv, takes: &[PathBuf; 2], variants: Variants, at: usize)
                 };
                 match to.take(env, chunk).await {
                     Fed::Done(end) => break end,
-                    answer => wire.push(Carried::Answer(take, answer)),
+                    answer => send(&mut wire, Carried::Answer(take, answer)),
                 }
             }
             // An answer to another take says nothing of this stream (D-226).
@@ -883,7 +899,7 @@ async fn draw(env: &SimEnv, takes: &[PathBuf; 2], variants: Variants, at: usize)
                     leader = begin(given_up).await;
                 }
                 if !leader.sender.at_end() {
-                    wire.push(Carried::Chunk(leader.chunk(env).await));
+                    send(&mut wire, Carried::Chunk(leader.chunk(env).await));
                 }
             }
         }
@@ -896,19 +912,23 @@ async fn draw(env: &SimEnv, takes: &[PathBuf; 2], variants: Variants, at: usize)
     }
 }
 
-/// [`DRAWS`] draws, all on one node.
+/// [`DRAWS`] draws, [`TOGETHER`] of them on one node.
 fn over_a_bad_wire(variants: Variants) -> Vec<Drawn> {
-    let mut sim = Sim::new(SimConfig::new(381));
-    let node = sim.add_node();
-    let drawn = on_node(&mut sim, node, move |env| async move {
-        let takes = takes_around_a_compaction(&env, Path::new("/leader"), 3).await;
-        damage(&env, &takes[0]).await;
-        let mut drawn = Vec::new();
-        for at in 0..DRAWS {
-            drawn.push(draw(&env, &takes, variants, at).await);
-        }
-        drawn
-    });
+    let mut drawn = Vec::new();
+    for seed in (381..).take(DRAWS / TOGETHER) {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let node = sim.add_node();
+        drawn.extend(on_node(&mut sim, node, move |env| async move {
+            let takes = takes_around_a_compaction(&env, Path::new("/leader"), 3).await;
+            damage(&env, &takes[0]).await;
+            let mut drawn = Vec::new();
+            for at in 0..TOGETHER {
+                drawn.push(draw(&env, &takes, variants, at).await);
+            }
+            drawn
+        }));
+    }
+    assert_eq!(drawn.len(), DRAWS, "every draw");
     let count = |is: &dyn Fn(&Drawn) -> bool| drawn.iter().filter(|draw| is(draw)).count();
     println!(
         "a bad wire, {variants:?}: {} draws, {} with a damaged checkpoint; {} never ended; {} \
