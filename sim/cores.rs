@@ -11,18 +11,21 @@
 //! streamed: the scenarios with servers have those.
 //!
 //! A run is asked whether two entries were committed at one index, whether a read missed a
-//! commit that came before it, what every scenario's trace is asked, and whether a joint entry
-//! brought in a server whose loss was not settled, or that did not know so (`Group::verdict`).
+//! commit that came before it or waited although it was confirmed, what every scenario's trace
+//! is asked, whether a joint entry went in beside an open fence or brought in a server that had
+//! not been told of its fence, and check 13: whether each server that a joint entry brought in
+//! had caught up (`Group::verdict`).
 //!
 //! The directed schedules are this module's tests. [`schedules`] draws schedules from a
 //! number, and `sim/tests/cores.rs` sweeps them.
 // D-212: a re-seeded follower counts behind a fence.
+// D-231: what the moves of a replica ask of the core.
 
 use std::collections::BTreeMap;
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::{Input, Output, Persist, Raft, RaftConfig, Role, SnapshotAction, Variants};
-use ananke_raft::invariants;
+use ananke_raft::invariants::{self, Answer};
 use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use bytes::Bytes;
@@ -93,6 +96,19 @@ struct Served {
     lease: bool,
 }
 
+/// A read that a leader has not answered yet.
+#[derive(Clone, Debug)]
+struct Waiting {
+    server: u64,
+    read: u64,
+    /// The leader's term when it was asked. A leader of a later term knows nothing of it.
+    term: Term,
+    /// When it was asked. An answer to an append that was sent then or later confirms it.
+    at: u64,
+    /// The servers whose answers have confirmed it.
+    acks: Vec<ServerId>,
+}
+
 /// The servers of one group and what is under way between them.
 struct Group {
     variants: Variants,
@@ -103,6 +119,12 @@ struct Group {
     /// Sent and not arrived: from whom, to whom, and what.
     wire: Vec<(u64, u64, Message)>,
     events: Vec<TraceEvent>,
+    /// The server that traced each of them.
+    tracers: Vec<u64>,
+    /// The answers that were delivered: before which event, to whom, and what they say. A core
+    /// steps with the delivery.
+    // D-237
+    answers: Vec<(usize, u64, Answer)>,
     /// The entry at each index that a server learned first to be committed, with the server.
     committed: BTreeMap<Index, (u64, Entry)>,
     /// The first index at which another server learned of another entry.
@@ -113,11 +135,14 @@ struct Group {
     /// was asked.
     asked: Vec<Index>,
     served: Vec<Served>,
+    waiting: Vec<Waiting>,
+    /// The first read that a leader left waiting after the answer that confirmed it.
+    kept_waiting: Option<String>,
     /// For a leader, its term and a server: the last store of that server whose answer with
     /// the re-seeded mark the leader has had in that term.
     marked: BTreeMap<(u64, Term, u64), u64>,
-    /// The first joint entry by which a leader brought in a server whose loss it had heard
-    /// of, and whose fence was not committed or had not been told of.
+    /// The first joint entry that a leader appended beside an open fence of its own, or by which
+    /// it brought in a server that had given it the mark and had not been told since.
     hasty: Option<String>,
     clock: u64,
     /// Counts the starts and the rebuilt stores, which gives each a number of its own.
@@ -137,11 +162,15 @@ impl Group {
             stores: BTreeMap::new(),
             wire: Vec::new(),
             events: Vec::new(),
+            tracers: Vec::new(),
+            answers: Vec::new(),
             committed: BTreeMap::new(),
             twice: None,
             compared: BTreeMap::new(),
             asked: Vec::new(),
             served: Vec::new(),
+            waiting: Vec::new(),
+            kept_waiting: None,
             marked: BTreeMap::new(),
             hasty: None,
             clock: 1_000_000_000,
@@ -210,22 +239,33 @@ impl Group {
         );
         self.restart(id);
         let range = self.core(id).config().range;
-        self.events.push(TraceEvent::RaftRefused {
-            server: id,
-            reason: "the store lost its state".to_owned(),
-        });
+        self.trace(
+            id,
+            TraceEvent::RaftRefused {
+                server: id,
+                reason: "the store lost its state".to_owned(),
+            },
+        );
         self.emptied(id);
-        self.events
-            .push(TraceEvent::RaftReseeded { server: id, range });
+        self.trace(id, TraceEvent::RaftReseeded { server: id, range });
+    }
+
+    fn trace(&mut self, id: u64, event: TraceEvent) {
+        self.events.push(event);
+        self.tracers.push(id);
     }
 
     /// What the trace says of a log that is gone.
     fn emptied(&mut self, id: u64) {
-        self.events.push(TraceEvent::RaftTruncate {
-            server: id,
-            range: self.core(id).config().range,
-            from_index: 1,
-        });
+        let range = self.core(id).config().range;
+        self.trace(
+            id,
+            TraceEvent::RaftTruncate {
+                server: id,
+                range,
+                from_index: 1,
+            },
+        );
     }
 
     fn core(&self, id: u64) -> &Raft {
@@ -238,6 +278,10 @@ impl Group {
 
     /// One step of `id`'s core and what its server does with the outputs, in their order.
     fn step(&mut self, id: u64, input: Input) {
+        let asks = match &input {
+            Input::Read { id: read, .. } => Some(*read),
+            _ => None,
+        };
         let outputs = self.cores.get_mut(&id).expect("a server").step(input);
         let persists = |output: &Output| matches!(output, Output::Persist(_));
         if self.crashes == Some(id) && outputs.iter().any(persists) {
@@ -259,7 +303,7 @@ impl Group {
                 }
                 Output::Trace(event) => {
                     self.look_at_a_joint_entry(id, &event);
-                    self.events.push(event);
+                    self.trace(id, event);
                 }
                 Output::Snapshot(SnapshotAction::Take | SnapshotAction::Record) => {}
                 Output::Snapshot(SnapshotAction::Install { .. }) => {
@@ -269,13 +313,21 @@ impl Group {
                     id: read,
                     index,
                     lease,
-                } => self.served.push(Served {
-                    server: id,
-                    read,
-                    index,
-                    lease,
-                }),
-                Output::ReadDropped { .. } | Output::Rejected { .. } => {}
+                } => {
+                    self.waiting.retain(|waiting| waiting.read != read);
+                    self.served.push(Served {
+                        server: id,
+                        read,
+                        index,
+                        lease,
+                    });
+                }
+                Output::ReadDropped { id: read } => {
+                    self.waiting.retain(|waiting| waiting.read != read);
+                }
+                Output::Rejected { .. } => {
+                    self.waiting.retain(|waiting| Some(waiting.read) != asks);
+                }
             }
         }
         for through in applied {
@@ -319,9 +371,9 @@ impl Group {
         *compared = (*compared).max(through);
     }
 
-    /// The joint entry that a leader appends brings in no server whose fence is not committed:
-    /// from then on that fence would need a majority of the new voters too (RAFT.md §1). Nor
-    /// does it bring in a store that gave this leader the mark and has not been told since: a
+    /// A leader appends no joint entry while a fence of its own is not committed: from then on
+    /// that fence would need a majority of the new voters too (RAFT.md §1, D-231). Nor does the
+    /// entry bring in a store that gave this leader the mark and has not been told since: a
     /// later leader would need a fence of its own for that one.
     fn look_at_a_joint_entry(&mut self, id: u64, event: &TraceEvent) {
         let TraceEvent::RaftConfig {
@@ -337,25 +389,19 @@ impl Group {
         if core.role() != Role::Leader || self.hasty.is_some() {
             return;
         }
-        let open = |arriving: u64| {
-            self.events.iter().find_map(|event| match event {
-                TraceEvent::RaftFenced {
-                    server,
-                    term,
-                    follower,
-                    index,
-                    ..
-                } if (*server, *term, *follower) == (id, core.term(), arriving)
-                    && *index > core.commit() =>
-                {
-                    Some(format!(
-                        "a hasty joint entry: server {id} brings in server {arriving} in term \
-                         {term}, and its fence at {index} is not committed"
-                    ))
-                }
-                _ => None,
-            })
-        };
+        let open = self.events.iter().find_map(|event| match event {
+            TraceEvent::RaftFenced {
+                server,
+                term,
+                follower,
+                index,
+                ..
+            } if (*server, *term) == (id, core.term()) && *index > core.commit() => Some(format!(
+                "a hasty joint entry: server {id} takes the voters from {old:?} to {new:?} in \
+                 term {term}, and its fence behind server {follower} at {index} is not committed"
+            )),
+            _ => None,
+        });
         let untold = |arriving: u64| {
             let store = &self.stores[&arriving];
             let term = core.term();
@@ -367,11 +413,35 @@ impl Group {
                 )
             })
         };
-        let hasty = new
-            .iter()
-            .filter(|server| !old.contains(server))
-            .find_map(|&arriving| open(arriving).or_else(|| untold(arriving)));
+        let mut arriving = new.iter().filter(|server| !old.contains(server));
+        let hasty = open.or_else(|| arriving.find_map(|&server| untold(server)));
         self.hasty = hasty;
+    }
+
+    /// The answer of `from` that `to` has just taken, to an append of `echo`, confirms the reads
+    /// that leader `to` was asked before the append was sent. The leader serves each read that a
+    /// majority has confirmed on that step, whatever the answer says of the log (RAFT.md §1).
+    /// Everything that is committed is applied here at once, so no read waits for its state once
+    /// the leader has committed an entry of its term.
+    // D-231: a leader serves the reads that a rejection has confirmed.
+    fn look_at_the_reads(&mut self, from: u64, to: u64, echo: u64) {
+        let core = &self.cores[&to];
+        let term = core.term();
+        let of_its_term = core.term_at(core.commit()) == Some(term);
+        for waiting in &mut self.waiting {
+            if (waiting.server, waiting.term) != (to, term) || echo < waiting.at || echo == 0 {
+                continue;
+            }
+            waiting.acks.push(ServerId(from));
+            let on = [&waiting.acks[..], &[ServerId(to)]].concat();
+            if of_its_term && core.membership().has_majority(&on) && self.kept_waiting.is_none() {
+                self.kept_waiting = Some(format!(
+                    "a confirmed read waits: server {to} was asked for read {} in term {term}, \
+                     and has not served it on the answer of server {from}, which confirms it",
+                    waiting.read
+                ));
+            }
+        }
     }
 
     fn deliver(&mut self, from: u64, to: u64, message: Message) {
@@ -391,6 +461,20 @@ impl Group {
             let last = self.marked.entry((to, term, from)).or_default();
             *last = (*last).max(incarnation);
         }
+        let echo = match &message {
+            Message::AppendEntriesResponse { term, echo, .. }
+                if !message.answers_an_earlier_term()
+                    && self.leads(to)
+                    && self.core(to).term() == *term =>
+            {
+                Some(*echo)
+            }
+            _ => None,
+        };
+        let answer = Answer::of(self.core(to).config().range, from, &message);
+        let before = self.events.len();
+        self.answers
+            .extend(answer.map(|answer| (before, to, answer)));
         let now = self.clock;
         self.step(
             to,
@@ -400,6 +484,11 @@ impl Group {
                 now,
             },
         );
+        if let Some(echo) = echo
+            && self.leads(to)
+        {
+            self.look_at_the_reads(from, to, echo);
+        }
     }
 
     fn tick(&mut self, id: u64, ticks: u64) {
@@ -418,6 +507,15 @@ impl Group {
         self.asked
             .push(self.committed.keys().next_back().copied().unwrap_or(0));
         let now = self.clock;
+        if self.leads(id) {
+            self.waiting.push(Waiting {
+                server: id,
+                read,
+                term: self.core(id).term(),
+                at: now,
+                acks: Vec::new(),
+            });
+        }
         self.step(
             id,
             Input::Read {
@@ -428,10 +526,29 @@ impl Group {
         );
     }
 
+    /// What check 13 says of the run: no joint entry brings in a server whose log its leader
+    /// knows to be short of the round's target (SHARD.md §8, D-216). It goes by the answers that
+    /// were delivered (D-237). Stores are lost here, so a loss that no leader has heard of is not
+    /// held against it.
+    fn check_13(&self) -> Result<(), String> {
+        let minimum = self.cores.values().next().expect("a server");
+        let minimum = minimum.config().election_ticks.0;
+        let mut checker =
+            invariants::Checker::for_membership(self.voters, minimum).with_deliveries();
+        let mut answers = self.answers.iter().peekable();
+        for (at, (&id, event)) in self.tracers.iter().zip(&self.events).enumerate() {
+            while let Some((_, to, answer)) = answers.next_if(|(before, ..)| *before <= at) {
+                checker.delivered(*to, *answer);
+            }
+            checker.push(invariants::Traced::new(Some(id), event));
+        }
+        checker.incoming_voters()
+    }
+
     /// The first thing that is wrong with the run: two entries committed at one index, a read
-    /// served without a commit that came before it, a violation of a check that every
-    /// scenario's trace is asked, or a joint entry that came too early for a server that it
-    /// brought in.
+    /// served without a commit that came before it, one that waited although it was confirmed,
+    /// a violation of a check that every scenario's trace is asked, a joint entry that came too
+    /// early, or one that brought in a server which had not caught up.
     fn verdict(&self) -> Result<(), String> {
         if let Some(twice) = &self.twice {
             return Err(twice.clone());
@@ -450,7 +567,10 @@ impl Group {
         invariants::commit_majority(&self.events, self.voters)?;
         invariants::settled_once(&self.events)?;
         invariants::no_vote_after_a_loss(&self.events)?;
-        self.hasty.clone().map_or(Ok(()), Err)
+        if let Some(wrong) = self.kept_waiting.as_ref().or(self.hasty.as_ref()) {
+            return Err(wrong.clone());
+        }
+        self.check_13()
     }
 
     /// How many fences the leaders raised.
