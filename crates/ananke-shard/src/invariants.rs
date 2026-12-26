@@ -152,7 +152,7 @@ mod factor;
 mod installed;
 mod judged;
 mod moves;
-pub use moves::MOVE_BOUND;
+pub use moves::{MOVE_BOUND, move_bound_counting_placeholders};
 mod nonvoter;
 use nonvoter::NonVoters;
 mod readd;
