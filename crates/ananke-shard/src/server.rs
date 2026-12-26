@@ -5503,13 +5503,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         {
             lock(&descriptors).insert(id_of, RangeDescriptor::decode(bytes)?);
         }
-        if !range_variants.contains(RangeVariant::OpenSplitsUnnamed)
-            && let Some(bytes) = store
-                .engine()
-                .get(&open_splits::record_key(store.prefix()))
-                .await?
-        {
-            open.push((id_of, open_splits::decode(bytes)?));
+        if !range_variants.contains(RangeVariant::OpenSplitsUnnamed) {
+            open.push((id_of, open_splits::recorded(&store).await?));
         }
         // Q13, D-057: each core seeded from `n{id}/r{range}/protocol`, so two ranges
         // on one node draw different election timeouts — and so that range r's
@@ -5648,13 +5643,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     for (range, promise) in promises {
         switching.promised(range, promise);
     }
-    // What closed a split was written without a sync, so a record can say more than the node
-    // knows: its replica of the right half has the entry, or it has left the right half.
     // D-NNN
-    for (range, mut splits) in open {
-        open_splits::retain_open(&mut splits, &stores, &marks);
-        switching.open.set(range, splits);
-    }
+    open_splits::start(&switching.open, open, &stores, &marks);
     let votes = (!range_variants.contains(RangeVariant::PlaceholderNeverVotes))
         .then(|| votes::Votes::new(&env, anchor.clone(), marks.clone(), unread, &raft));
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));

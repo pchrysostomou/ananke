@@ -214,6 +214,31 @@ pub(crate) fn retain_open<E: Environment>(
     });
 }
 
+/// The open splits that `store`'s range has on record.
+///
+/// # Errors
+///
+/// The engine's, from the read, and `InvalidData` where the record is no list.
+pub(crate) async fn recorded<E: Environment>(store: &RaftStore<E>) -> io::Result<Vec<OpenSplit>> {
+    let record = store.engine().get(&record_key(store.prefix())).await?;
+    record.map_or_else(|| Ok(Vec::new()), decode)
+}
+
+/// What a node that starts has open, from what each of its ranges has on record. What closed a
+/// split was written without a sync, so a record can say more than the node knows: its replica of
+/// the right half has the entry, or it has left the right half.
+pub(crate) fn start<E: Environment>(
+    open: &OpenSplits,
+    recorded: Vec<(RangeId, Vec<OpenSplit>)>,
+    stores: &Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>,
+    marks: &Marks,
+) {
+    for (range, mut splits) in recorded {
+        retain_open(&mut splits, stores, marks);
+        open.set(range, splits);
+    }
+}
+
 /// Closes the split that made `right` where this node has it open: the node knows now that `right`
 /// has committed the entry `committed`, which is past the split's own.
 ///

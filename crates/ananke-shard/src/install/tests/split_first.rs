@@ -1,0 +1,254 @@
+//! A stream that names a split which its receiver holds and has not applied (SHARD.md §5): it
+//! waits whole until the split is applied and then ends installed. Its sender counts nothing
+//! against it, and its slot waits no longer than any other whose stream stands still.
+//!
+//! Both ends are real `snapshot` tasks over real stores. The test stands where the receiver's
+//! `raft` task does, and says for how long the split is not applied.
+// D-NNN
+
+use super::takes::{AT, LEADER_DIR, TAKES, arriving, fill, name, range, small_tables, take};
+use super::*;
+use crate::server::Local;
+
+/// The leader's split, whose entry its snapshot has behind it.
+const SPLIT: OpenSplit = OpenSplit {
+    right: RangeId(9),
+    index: 28,
+    term: 2,
+};
+/// Another range, and its leader: what asks for the one slot.
+const OTHER: (RangeId, ServerId) = (RangeId(5), ServerId(4));
+/// How often the split is found not applied, where nobody else asks for the slot: more often than
+/// a stream may be told to start over.
+const LOOKS: usize = STREAM_RESTARTS as usize + 4;
+
+/// What became of a stream.
+#[derive(Debug, Default)]
+struct Story {
+    /// The entries that each look at the replica's log was for.
+    looks: Vec<Vec<(Index, Term)>>,
+    /// What the sender was told, but for the `More` of a chunk that is not the last.
+    told: Vec<SnapshotStatus>,
+    /// How long the complete stream had its slot before it passed on, in chunk timeouts.
+    kept: Option<u128>,
+    /// How often the sender's core was asked to take a checkpoint again, or to begin again.
+    failed: usize,
+    /// Whether the receiver has the snapshot's first user key.
+    whole: bool,
+    /// The receiver's record of P's open splits, and its table's.
+    record: [Vec<OpenSplit>; 2],
+    /// What the node has open of P once it has started again.
+    restarted: Vec<OpenSplit>,
+}
+
+/// What stands in a stream's way, or does not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    /// The split is not applied for [`LOOKS`] looks.
+    Waits,
+    /// It is not applied until the slot has passed on, which another range asks for.
+    Asked,
+    /// It is applied, and the node knows that it is closed: its replica of the right half has
+    /// applied the entry behind the split's.
+    Closed,
+}
+
+/// The receiver's replica of the right half, on an engine at `dir`, with `applied` applied.
+async fn right_at<E: Environment>(env: &E, dir: &str, applied: Index) -> Arc<RaftStore<E>> {
+    let config = ananke_storage::EngineConfig::new(PathBuf::from(dir));
+    let prefix = KeyPrefix::group(SPLIT.right.get());
+    let opened = RaftStore::open_dir(env.clone(), config, prefix).await;
+    let (store, _) = opened.expect("the right half's store opens");
+    for index in 1..=applied {
+        let nothing = ananke_storage::WriteBatch::new();
+        store.apply(index, nothing).await.expect("the entry");
+    }
+    Arc::new(store)
+}
+
+/// The leader's stream of P, which names the split, to a node with one slot.
+fn streamed(case: Case) -> Story {
+    let asks = case == Case::Asked;
+    on_a_node(move |env| async move {
+        let held = [range()];
+        let (mut leader, from, core, sent) =
+            task_at(&env, small_tables(LEADER_DIR), 7100, R2, &held).await;
+        let disk = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
+        let (mut receiver, to, asked, heard) = task_at(&env, disk, 7000, R2, &held).await;
+        let spans = receiver.plan.hosted_at(R2).expect("hosted").to_vec();
+        receiver.plan = Snapshots::new("/n1", ServerId(1), 1, NodeVariants::correct());
+        receiver.plan.host(R2, spans);
+        lock(&receiver.placeholders).insert(OTHER.0);
+        if case == Case::Closed {
+            let right = right_at(&env, "/right", SPLIT.index + 1).await;
+            lock(&receiver.stores).insert(SPLIT.right, right);
+        }
+        fill(&from, 40).await;
+        // The leader's own record is among the keys that its files hold.
+        let mut batch = ananke_storage::WriteBatch::new();
+        open_splits::record_into(from.prefix(), &[SPLIT], &mut batch);
+        from.engine().write(batch, true).await.expect("the record");
+        take(&env, &from, LEADER_DIR, TAKES[0]).await;
+        leader.switching.open.set(R2, vec![SPLIT]);
+        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+
+        let mut story = Story::default();
+        let mut complete = None;
+        while leader.sending.contains_key(&(R2, FOLLOWER)) {
+            let mut idle = true;
+            for chunk in arriving(&env, &sent).await {
+                idle = false;
+                receiver.chunk(R2, asker(FOLLOWER), chunk).await;
+            }
+            while let Some(local) = asked.remove_first(|_| true) {
+                let Local::Snapshot(SnapAnswer::Ready { open, .. }) = local else {
+                    continue;
+                };
+                story.looks.push(open);
+                complete.get_or_insert_with(|| env.clock().now());
+                let waits = match case {
+                    Case::Waits => story.looks.len() <= LOOKS,
+                    Case::Asked => story.kept.is_none(),
+                    Case::Closed => false,
+                };
+                let (range, from) = (R2, FOLLOWER);
+                let job = if waits {
+                    SnapJob::SplitFirst { range, from }
+                } else {
+                    let (repair, held) = (Box::new(r2_repair()), env.decision());
+                    SnapJob::Finish {
+                        range,
+                        from,
+                        repair,
+                        held,
+                    }
+                };
+                receiver.job(job).await;
+            }
+            if let Some(complete) = complete
+                && asks
+                && story.kept.is_none()
+            {
+                let first = Message::InstallSnapshot {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                    take: TAKE,
+                    open: Bytes::new(),
+                    file: Bytes::from_static(b"CURRENT"),
+                    offset: 0,
+                    total: 16,
+                    done: false,
+                    data: Bytes::from_static(b"first"),
+                };
+                receiver.chunk(OTHER.0, asker(OTHER.1), first).await;
+                if !receiver.receiving.contains_key(&(R2, FOLLOWER)) {
+                    let kept = env.clock().now().duration_since(complete);
+                    story.kept = Some(kept.as_nanos() / receiver.chunk_timeout().as_nanos());
+                }
+            }
+            for answer in arriving(&env, &heard).await {
+                let Message::InstallSnapshotResponse { status, .. } = &answer else {
+                    panic!("an answer to a chunk: {answer:?}");
+                };
+                if *status != SnapshotStatus::More {
+                    story.told.push(*status);
+                }
+                idle &= *status == SnapshotStatus::Waiting;
+                leader.response(R2, FOLLOWER, answer).await;
+            }
+            if idle {
+                env.clock().sleep(leader.chunk_timeout()).await;
+                leader.due().await;
+            }
+        }
+        story.failed =
+            core.count(|local| matches!(local, Local::Snapshot(SnapAnswer::Failed { .. })));
+        story.whole = to
+            .engine()
+            .get(&key(&name(0)))
+            .await
+            .expect("a read")
+            .is_some();
+        let record = open_splits::recorded(&to).await.expect("the record");
+        story.record = [record, receiver.switching.open.of(R2)];
+
+        // The node starts again on what its disk holds of P. Of the right half's replica the crash
+        // took back what it had applied last, for that was not synced.
+        drop((receiver, to, asked, heard));
+        let disk = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
+        let (again, to, ..) = task_at(&env, disk, 7300, R2, &held).await;
+        let right = right_at(&env, "/right-again", SPLIT.index).await;
+        lock(&again.stores).insert(SPLIT.right, right);
+        let start = |recorded: Vec<OpenSplit>| {
+            let (table, recorded) = (OpenSplits::default(), vec![(R2, recorded)]);
+            open_splits::start(&table, recorded, &again.stores, &again.marks);
+            table.of(R2)
+        };
+        // Asked now, the node would not know that the split is closed.
+        assert_eq!(start(vec![SPLIT]), [SPLIT]);
+        story.restarted = start(open_splits::recorded(&to).await.expect("the record"));
+        story
+    })
+    .0
+}
+
+/// The split is not applied for more looks than a stream may be told to start over. Each time that
+/// the sender asks, the replica's log is looked at again for the entry that the stream names, and
+/// the sender is told to wait. It takes no other checkpoint, and when the split is applied the same
+/// stream is installed, with the split on record here.
+#[test]
+fn a_stream_that_meets_an_open_split_waits_for_it_and_is_installed() {
+    let story = streamed(Case::Waits);
+    assert_eq!(story.looks, vec![vec![(28, 2)]; LOOKS + 1], "{story:?}");
+    let mut told = vec![SnapshotStatus::Waiting; LOOKS];
+    told.push(SnapshotStatus::Installed);
+    assert_eq!(story.told, told, "{story:?}");
+    assert_eq!((story.failed, story.kept), (0, None), "{story:?}");
+    assert!(story.whole, "{story:?}");
+    assert_eq!(story.record, [vec![SPLIT], vec![SPLIT]], "{story:?}");
+    assert_eq!(story.restarted, [SPLIT], "{story:?}");
+}
+
+/// The node takes one stream at once, and another range asks for the slot while the split is not
+/// applied. It gets the slot after ten chunk timeouts, as it would get one whose stream stands
+/// still. The stream that waited begins again when the slot is free. That is one restart, and it
+/// ends installed with no other checkpoint.
+#[test]
+fn a_stream_that_waits_for_a_split_gives_its_slot_up_and_is_installed_later() {
+    let story = streamed(Case::Asked);
+    let kept = story.kept.expect("the slot passes on");
+    assert!((10..=12).contains(&kept), "{story:?}");
+    let restarts = story
+        .told
+        .iter()
+        .filter(|told| **told == SnapshotStatus::Restart);
+    assert_eq!(restarts.count(), 1, "{story:?}");
+    assert_eq!(
+        story.told.last(),
+        Some(&SnapshotStatus::Installed),
+        "{story:?}"
+    );
+    assert_eq!(story.failed, 0, "{story:?}");
+    assert!(story.whole, "{story:?}");
+    assert_eq!(story.record, [vec![SPLIT], vec![SPLIT]], "{story:?}");
+    assert_eq!(story.restarted, [SPLIT], "{story:?}");
+}
+
+/// The node knows that the split is closed, and the leader does not: its stream names the split,
+/// and its files hold its own record of it. The install leaves the split out and takes the
+/// leader's record away, in its switch. So the split stays closed when the node starts again,
+/// though the crash took from it what it knew.
+#[test]
+fn a_closed_split_that_a_stream_still_names_is_not_open_again_after_a_restart() {
+    let story = streamed(Case::Closed);
+    assert_eq!(
+        story.looks,
+        [vec![(28, 2)]],
+        "the stream names it: {story:?}"
+    );
+    assert_eq!(story.told, [SnapshotStatus::Installed], "{story:?}");
+    assert!(story.whole, "{story:?}");
+    assert_eq!(story.record, [vec![], vec![]], "{story:?}");
+    assert_eq!(story.restarted, [], "{story:?}");
+}

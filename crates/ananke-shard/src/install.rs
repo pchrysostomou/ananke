@@ -4016,6 +4016,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::snapshot::ONCE;
 
+    /// A stream that names a split which its receiver holds and has not applied.
+    // D-NNN
+    mod split_first;
     /// Two takes at one index, and a late message of the older one's stream.
     // D-226
     mod takes;
