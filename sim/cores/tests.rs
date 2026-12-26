@@ -86,9 +86,9 @@ impl Group {
     /// under its old id to be added again. The texts forbid it: such a server comes back
     /// under a new id (D-212).
     fn wipe(&mut self, id: u64) {
+        self.emptied(id);
         self.stores.insert(id, Store::fresh(&[]));
         self.restart(id);
-        self.emptied(id);
     }
 
     /// `leader` sends a heartbeat, and these servers hear each other.
@@ -1451,4 +1451,41 @@ fn told_by_a_replaced_leader(variants: Variants) {
     group.tick(2, HEARTBEAT);
     group.settle_where(|from, to, _| (from, to) == (2, 4));
     an_empty_server_may_join(&mut group, 2, &[2, 3, 4], target, late);
+}
+
+/// Server 4 takes the no-op that the change's round runs to, and loses its store while its answer
+/// is on the way. Leader 1 has heard of no loss, so the answer ends the round and the joint entry
+/// goes in. That is no fault of the leader. The answer arrives after the loss, and it is the lost
+/// store's all the same: check 13 goes by the number of the store that gave it.
+// D-237
+#[test]
+fn a_late_answer_of_a_lost_store_is_not_taken_for_the_next_ones() {
+    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+    group.step(1, Input::Change(ids(&[1, 2, 4])));
+    let target = group.core(1).last_index();
+    let ends_the_round = |from: u64, message: &Message| {
+        from == 4
+            && matches!(
+                message,
+                Message::AppendEntriesResponse { success: true, match_index, .. }
+                    if *match_index >= target
+            )
+    };
+    group.settle_where(|from, _, message| !ends_the_round(from, message));
+    assert_eq!(group.core(4).last_index(), target, "{}", group.show());
+    let late = group.hold(4, 1);
+    assert!(!late.is_empty(), "{}", group.show());
+
+    group.lose(4);
+    let joint = |group: &Group| group.core(1).membership().new_voters.is_some();
+    assert!(!joint(&group), "{}", group.show());
+    group.wire.extend(late);
+    group.settle_where(|from, to, _| (from, to) == (4, 1));
+    assert!(joint(&group), "{}", group.show());
+    assert_eq!(group.core(4).last_index(), 0, "server 4 holds nothing");
+    group.verdict().unwrap();
+
+    group.pass(&[1, 2, 3, 4], 10 * WINDOW);
+    assert!(group.has_changed_to(1, &[1, 2, 4]), "{}", group.show());
+    group.verdict().unwrap();
 }
