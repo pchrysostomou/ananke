@@ -101,14 +101,14 @@ fn a_range_is_frozen_and_freed_twice_while_clients_write_to_both() {
          {serves:?} after it, {never} runs without, refused {refused:?} in {refusing} runs, and at \
          least {nothing:?} entries applied as nothing"
     );
+    assert!(
+        refusing * 10 >= held.len(),
+        "a frozen range refused a client in {refusing} of {seeds} runs"
+    );
     assert_eq!(never, 0, "runs in which a range never served again");
     assert!(
         serves.iter().flatten().all(|long| *long <= SERVES),
         "a range served {serves:?} after the last thaw, and not within {SERVES:?}"
-    );
-    assert!(
-        refusing * 10 >= held.len(),
-        "a frozen range refused a client in {refusing} of {seeds} runs"
     );
     assert!(nothing > Some(0), "no entry came late in some run");
 }
