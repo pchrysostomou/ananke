@@ -27,6 +27,11 @@ fn keeps_the_round() -> Variants {
     Variants::of(&[Variant::LostStoreEndsTheOpenRound])
 }
 
+/// The leader before D-042, which ignores that another store answers it.
+fn ignores_a_new_store() -> Variants {
+    Variants::of(&[Variant::IgnoreIncarnation])
+}
+
 /// Whether a message belongs to an election. What a new leader sends as it takes office does
 /// not.
 fn election(message: &Message) -> bool {
@@ -81,9 +86,9 @@ impl Group {
     /// under its old id to be added again. The texts forbid it: such a server comes back
     /// under a new id (D-212).
     fn wipe(&mut self, id: u64) {
+        self.emptied(id);
         self.stores.insert(id, Store::fresh(&[]));
         self.restart(id);
-        self.emptied(id);
     }
 
     /// `leader` sends a heartbeat, and these servers hear each other.
@@ -1300,7 +1305,9 @@ fn joining_on_a_told_store(variants: Variants) -> (Group, Vec<Late>) {
 /// `late`, one of the lost store. The late answer ends no round, and server 4 joins once it holds
 /// the log. Under the leader before D-231 it ends the round, which runs to `target`. The joint
 /// entry then names a server that holds nothing, and commits. No entry is lost by that, and check
-/// 13 names the joint entry.
+/// 13 names the joint entry. It ends the round under the leader that ignores a new store too, which
+/// never says that it has heard one. Check 13 names that one by the answer that was delivered.
+// D-237: by the answers that were delivered.
 fn an_empty_server_may_join(
     group: &mut Group,
     leader: u64,
@@ -1319,7 +1326,9 @@ fn an_empty_server_may_join(
             TraceEvent::RaftProgressReset { server, follower: 4, .. } if *server == leader
         )
     };
-    assert_eq!(group.events[heard_from..].iter().filter(resets).count(), 1);
+    let says_so = group.variants != ignores_a_new_store();
+    let resets = group.events[heard_from..].iter().filter(resets).count();
+    assert_eq!(resets, usize::from(says_so));
     // What would fill the next store arrives after the change.
     group.hold(leader, 4);
     let joint = |group: &Group| group.core(leader).membership().new_voters.is_some();
@@ -1341,7 +1350,14 @@ fn an_empty_server_may_join(
     assert!(group.has_changed_to(leader, voters), "{}", group.show());
     assert!(group.has_committed_all(leader), "{}", group.show());
     assert_eq!(group.core(4).last_index(), 0, "server 4 holds nothing");
-    let why = format!("before the learner's log reached its round target {target}");
+    let why = if says_so {
+        format!("before the learner's log reached its round target {target}")
+    } else {
+        format!(
+            "though it had the learner's answer that the store which reached its round target \
+             {target} was gone"
+        )
+    };
     let said = group.verdict().unwrap_err();
     assert!(said.ends_with(&why), "{said}");
 }
@@ -1354,7 +1370,11 @@ fn an_empty_server_may_join(
 // D-212, D-216, D-231
 #[test]
 fn a_store_told_before_its_first_answer_ends_no_round_of_the_lost_one() {
-    for variants in [Variants::default(), keeps_the_round()] {
+    for variants in [
+        Variants::default(),
+        keeps_the_round(),
+        ignores_a_new_store(),
+    ] {
         told_before_its_first_answer(variants);
     }
 }
@@ -1385,7 +1405,11 @@ fn told_before_its_first_answer(variants: Variants) {
 // D-212, D-216, D-231
 #[test]
 fn a_store_told_by_a_replaced_leader_ends_no_round_of_the_lost_one() {
-    for variants in [Variants::default(), keeps_the_round()] {
+    for variants in [
+        Variants::default(),
+        keeps_the_round(),
+        ignores_a_new_store(),
+    ] {
         told_by_a_replaced_leader(variants);
     }
 }
@@ -1427,4 +1451,41 @@ fn told_by_a_replaced_leader(variants: Variants) {
     group.tick(2, HEARTBEAT);
     group.settle_where(|from, to, _| (from, to) == (2, 4));
     an_empty_server_may_join(&mut group, 2, &[2, 3, 4], target, late);
+}
+
+/// Server 4 takes the no-op that the change's round runs to, and loses its store while its answer
+/// is on the way. Leader 1 has heard of no loss, so the answer ends the round and the joint entry
+/// goes in. That is no fault of the leader. The answer arrives after the loss, and it is the lost
+/// store's all the same: check 13 goes by the number of the store that gave it.
+// D-237
+#[test]
+fn a_late_answer_of_a_lost_store_is_not_taken_for_the_next_ones() {
+    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+    group.step(1, Input::Change(ids(&[1, 2, 4])));
+    let target = group.core(1).last_index();
+    let ends_the_round = |from: u64, message: &Message| {
+        from == 4
+            && matches!(
+                message,
+                Message::AppendEntriesResponse { success: true, match_index, .. }
+                    if *match_index >= target
+            )
+    };
+    group.settle_where(|from, _, message| !ends_the_round(from, message));
+    assert_eq!(group.core(4).last_index(), target, "{}", group.show());
+    let late = group.hold(4, 1);
+    assert!(!late.is_empty(), "{}", group.show());
+
+    group.lose(4);
+    let joint = |group: &Group| group.core(1).membership().new_voters.is_some();
+    assert!(!joint(&group), "{}", group.show());
+    group.wire.extend(late);
+    group.settle_where(|from, to, _| (from, to) == (4, 1));
+    assert!(joint(&group), "{}", group.show());
+    assert_eq!(group.core(4).last_index(), 0, "server 4 holds nothing");
+    group.verdict().unwrap();
+
+    group.pass(&[1, 2, 3, 4], 10 * WINDOW);
+    assert!(group.has_changed_to(1, &[1, 2, 4]), "{}", group.show());
+    group.verdict().unwrap();
 }
