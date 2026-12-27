@@ -513,3 +513,42 @@ pub fn run_two_candidates(seed: u64, variants: RangeVariants, between: Between) 
     debug_assert_ne!(right, PARENT);
     stood(&sim, report, (second, right, from), x)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stream that gave R its second replica is measured in the office in which it ended. If a
+    /// server takes office in R in the middle of it, what came behind that is the measure. An
+    /// office of another range changes nothing, and neither does one that begins when the replica
+    /// is there.
+    // D-NNN, D-049
+    #[test]
+    fn a_stream_is_measured_in_the_office_in_which_it_ends() {
+        let run = run_long(0, Variants::correct(), NodeVariants::correct());
+        let took = run.second_copy().expect("a stream gives R its second copy");
+        let made = run.from + run.second_made().expect("R has a second copy");
+        let ended = run.after(&run.records[made]);
+        let with_an_office = |place: usize, range: u64| {
+            let mut run = run.clone();
+            let mut led = run.records[place].clone();
+            led.event = TraceEvent::RaftLeader {
+                server: run.stays,
+                range,
+                term: u64::MAX,
+                last_index: 0,
+            };
+            run.records.insert(place, led);
+            run.second_copy()
+        };
+        let inside = run.records[..made]
+            .iter()
+            .rposition(|record| run.after(record) + took / 2 <= ended)
+            .expect("records stand inside the stream");
+        let left = ended - run.after(&run.records[inside]);
+        assert!(took / 2 <= left && left < took, "{left:?} of {took:?}");
+        assert_eq!(with_an_office(inside, run.right), Some(left));
+        assert_eq!(with_an_office(inside, run.right + 1), Some(took));
+        assert_eq!(with_an_office(made + 1, run.right), Some(took));
+    }
+}

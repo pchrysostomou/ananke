@@ -13253,6 +13253,27 @@ mod tests {
         }
     }
 
+    /// One pair of faults has the longer cap, on the node alone. A run without a fault, each fault
+    /// by itself, the pair with a third, and the pair on one group keep the ordinary one, so that a
+    /// runaway of theirs is stopped as early as before.
+    // D-NNN
+    #[test]
+    fn only_the_pair_that_needs_it_has_the_longer_cap() {
+        let pair = [Variant::IgnoreIncarnation, Variant::SharedSnapshotDir];
+        let on_the_node = |faults: &[Variant]| trace_cap_on(Cluster::Node, Variants::of(faults));
+        assert_eq!(on_the_node(&pair), PAIR_TRACE_CAP);
+        let of_one_group = trace_cap_on(Cluster::OneGroup, Variants::of(&pair));
+        assert_eq!(of_one_group, TRACE_CAP);
+        assert_eq!(on_the_node(&[]), TRACE_CAP);
+        for &fault in Variant::BUGS {
+            assert_eq!(on_the_node(&[fault]), TRACE_CAP, "{fault:?}");
+            if !pair.contains(&fault) {
+                let three = [pair[0], pair[1], fault];
+                assert_eq!(on_the_node(&three), TRACE_CAP, "the pair and {fault:?}");
+            }
+        }
+    }
+
     /// A stamp at `at`, taken the only way code outside `ananke-env` can: from a
     /// simulated node at that instant.
     fn stamp(at: Instant) -> Decision {

@@ -50344,7 +50344,7 @@ built from seed 1973 now.
 end of the last bound. A stream that outlives its office lets seed 846 live 3.3 s longer: 418,599 records in 33.0 s, over the cap
 of 400,000. Of 1,000 seeds 63 write more than 300,000, and no other more than 400,000 ([run](https://github.com/pchrysostomou/ananke/actions/runs/52151918748)). It is no loop, and 79 % of the
 records are polls and steps of the clock. So this pair has a cap of its own, `PAIR_TRACE_CAP`, 500,000. Every other run keeps the
-old one.
+old one (`only_the_pair_that_needs_it_has_the_longer_cap`).
 
 **What holds it.** Each break is one rule taken out, and is red in the test beside it for that rule's words
 ([1](https://github.com/pchrysostomou/ananke/actions/runs/52133731360),
