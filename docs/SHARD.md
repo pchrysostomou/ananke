@@ -1047,7 +1047,8 @@ such an entry, in that term, and has not applied it, learns from the name that t
 committed (RAFT.md §1). It applies its log up to there, and has R, before the snapshot is
 installed or the replica deleted. Until then the sender hears that it has to wait. P's log and
 P's voters are not held for any of this. So a node that had `s` does not lose it without
-having R.
+having R. While P's leader has `s` open, P neither merges nor is frozen for a merge
+(§6).
 
 **A range comes back no older than it left (D-211).** A node that deletes its replica of R
 keeps a *mark* of R: the generation of the descriptor that told it that it was out, and
@@ -1144,6 +1145,30 @@ where the first took effect. R's leader looks first at whether R is frozen for t
 attempt and whether its core has a change in flight. After that it reads R's descriptor
 as it stands, by a linearizable read, and answers with all three. It takes all three
 looks in one term of its office. One that lost its office in between begins again.
+
+**No open split on either side (D-262).** A range whose split is open (§5) neither
+merges nor is frozen. L's leader proposes no `MergeBegin`, and R's leader no `Subsume`,
+while its node has a split of the range open: one that is on the node's list, and whose
+right half the node has not left and does not hold beyond the split's own entry. Nor
+does a leader propose an entry that names the range as a split leaves it that its node
+has not applied: a `boundary` inside the span that it has, or a `right_generation` above
+its own. Such a split is on no list yet, and the entry would come after it.
+
+The operator hears `split-open`, of R as of L: `MergeStatus` also says whether R's
+leader has a split of R open, looked at after the descriptor, and L's leader asks before
+it begins. By the time of the `Subsume` R can have another leader, with the split still
+on its list. That one refuses the entry and says so in its answer, and the coordinator
+gives the attempt up at its next tick. An answer that finds R frozen for the attempt
+does not count. Whoever proposed the entry knew that the split had closed, a split that
+has closed stays so, and a range that merges or is frozen takes no new one. So where a
+snapshot names a split of such a range, its sender did not know yet, and the merge goes
+on.
+
+**A limit.** A leader that holds no replica of the split's right half, and never did,
+does not learn that the split has closed. It refuses every merge of the range for as
+long as it leads. No merge takes effect yet, so this costs nothing today. The question
+that ends it comes with the merge itself: when the right half's leader answers a
+confirmed read, that half has an entry of its own.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a

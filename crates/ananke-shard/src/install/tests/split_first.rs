@@ -320,3 +320,31 @@ fn a_split_is_closed_on_record_and_never_under_anothers_hold() {
     let (seen, later) = seen;
     assert_eq!(seen, [vec![SPLIT, later], vec![SPLIT, later], vec![later]]);
 }
+
+/// A node that had no replica of the range is given one by a snapshot that names an open split. It
+/// can lead the range next, so it keeps the name: on its list, and on record in the switch that
+/// makes the replica. A start reads it from there.
+#[test]
+fn a_placeholder_that_is_filled_keeps_the_splits_that_the_stream_named() {
+    let split = OpenSplit {
+        right: RangeId(8),
+        ..SPLIT
+    };
+    let ((listed, started), _) = on_a_node(move |env| async move {
+        let (mut task, _store, _local, _follower) = task_on(&env, R2, &[]).await;
+        let named = Inbound {
+            open: vec![split],
+            ..Inbound::default()
+        };
+        task.receiving.insert((R9, FOLLOWER), named);
+        placeholder_streamed(&mut task, &described(R9, "k1", "k2", 2), 2).await;
+        let made = lock(&task.stores).get(&R9).cloned();
+        let recorded = open_splits::recorded(&made.expect("the install made it")).await;
+        let table = OpenSplits::default();
+        let recorded = vec![(R9, recorded.expect("a list"))];
+        open_splits::start(&table, recorded, &task.stores, &task.marks);
+        (task.switching.open.of(R9), table.of(R9))
+    });
+    assert_eq!(listed, [split], "the list");
+    assert_eq!(started, [split], "the record, as a start reads it");
+}

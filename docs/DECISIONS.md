@@ -49821,11 +49821,19 @@ replica of P (D-166), and deletes it with `s` in the log and unapplied.
 3. **The stream names them.** A snapshot of P says which splits are open at its sender. Before the install the receiver looks: does
    its log of P have such an entry, in that term, not applied yet? Then it applies its log up to there first, and the sender hears
    that it has to wait. The stream is kept whole and goes on by itself.
-4. **The word to delete names them.** The answer that lets a node delete its replica of P has the leader's open splits with it. The
-   node applies those that its log holds, and asks again. An operator who reads the same descriptor hears of no split.
+4. **The word to delete names them.** The answer that lets a node delete its replica of P has the leader's open splits with it.
+   The node applies those that its log holds, and asks again. An operator who reads the same descriptor hears of no split. A split
+   that the leader applies as no voter of P, between its reads of the descriptor and of the record, empties the record at the
+   answer's version. So it reads its applied index last, and tells nothing where that is empty too.
 5. **The core takes the word,** `Input::Committed`: "the entry of this index and term is committed". A log that has that entry is the
    committed one up to there. Another term, an index past the log or an older one changes nothing, and a leader takes nothing from
    it, because it commits an entry of an earlier term only through one of its own (RAFT.md §1).
+6. **A merge** (D-259, D-261). A range with an open split neither merges nor is frozen. The left range's leader proposes no
+   `MergeBegin`, and the right one's no `Subsume`, while its node has a split of the range open, or where the entry names the
+   range as a split leaves it that the node has not applied. The operator hears `split-open` before anything begins. Where the
+   right range has another leader by the time of the freeze, with the split still on its list, the coordinator gives the attempt
+   up at its next tick. A name that comes after the freeze changes nothing: whoever proposed the freeze knew that the split had
+   closed.
 
 P's log and P's voters are not held for this, as the first plan did: P would wait for as long as R has no leader.
 `OpenSplitsUnnamed` is the server from before, with no record, no name and no word. **One fault in the rule was found by reading**: a
@@ -49894,11 +49902,15 @@ seeds with the rule and without it.
 
 - @CHECK26@ The model leaves out late messages, a second change of P's voters, the joint entry apart from the plain one, and the vote of a node
   that lost its store.
-- No test shows that the names in an answer are of the version of its descriptor, nor that the record is in the split's own batch and
-  not beside it. Nothing comes between the two in the tests.
+- No test shows that the record is in the split's own batch and not beside it. Nothing comes between the two in the tests.
+- `close` looks at the list a second time once it holds the range. That matters only on more than one thread, so no test of the
+  simulator can come to it.
+- A new node that is given P by a node of an older build hears no name, and is as exposed as before.
 - A closed split can stay in a leader's record, always so on a leader of P that is no voter of R, and is named then. The node that
   hears it applies an entry that is committed anyway.
-- **For a merge** (Stage E): P may not be merged, nor frozen for it, while it has an open split. R's leader is asked then.
+- **A merge** (Stage E). A leader of P that is no voter of R never learns that the split has closed, and refuses every merge of P
+  for as long as it leads. R's leader will be asked once a merge can take effect: its answer to a confirmed read proves that R has
+  an entry of its own. The merge that takes R in also has to take R off P's list, since no range ends yet.
 
 ---
 
