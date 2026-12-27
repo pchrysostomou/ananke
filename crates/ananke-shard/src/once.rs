@@ -178,6 +178,30 @@ pub fn is_final(refusal: &[RangeDescriptor], range: RangeId, generation: u64, ke
     })
 }
 
+/// Whether the client goes back to the server that refused its write for now, and not on to the next
+/// voter. It asks where [`is_final`] says no, with the same arguments.
+///
+/// A new number needs the final refusal of a server that every send went to
+/// ([`Sends::all_went_to`]). Each further server that a send goes to can keep a late copy, and then
+/// no refusal ends the number. So the client goes back wherever that server will do the write, or
+/// will say for good that it does not:
+///
+/// - Its range is frozen for a merge. The freeze ends, or another range takes this one in.
+/// - Its range holds the key, and is not older than the client's descriptor. It refused the entry as
+///   one from before a merge, since it had not applied the merge when it proposed the entry
+///   ([`entry`]). It has by now.
+///
+/// A replica that lags has an older descriptor, and can lag for as long as it is cut off. From
+/// there the client goes on to the next voter.
+// D-NNN
+#[must_use]
+pub fn goes_back(refusal: &[RangeDescriptor], range: RangeId, generation: u64, key: &[u8]) -> bool {
+    refusal.iter().any(|own| {
+        own.range == range
+            && (own.state.is_subsumed() || (own.generation >= generation && own.contains(key)))
+    })
+}
+
 /// Whether a write that names its range at `generation` is from before the last merge that gave the
 /// range keys. A replica refuses it then, whatever its key: when it receives it, and again when its
 /// entry applies, since a leader can propose it before it has applied the merge.
@@ -295,8 +319,15 @@ mod tests {
             ..held(ASKED, ("a", "z"), generation)
         };
         let other = RangeId(2);
-        // The request named range 3 at generation 5 for the key `m`.
-        let cases: [(&str, bool, Vec<RangeDescriptor>); 14] = [
+        // The request named range 3 at generation 5 for the key `m`. Where the refusal is not final:
+        // whether the client goes back to the server that sent it.
+        let goes_on_from = [
+            "a replica that lags",
+            "a merged range that lags",
+            "nothing",
+            "an owner from before",
+        ];
+        let cases: [(&str, bool, Vec<RangeDescriptor>); 15] = [
             ("frozen", false, vec![frozen.clone()]),
             (
                 "split at the key's left",
@@ -356,9 +387,14 @@ mod tests {
                 vec![gained(5, 5)],
             ),
             ("from after a merge", false, vec![gained(7, 4)]),
+            ("a merged range that lags", false, vec![gained(4, 4)]),
         ];
         for (what, last, refusal) in cases {
             assert_eq!(is_final(&refusal, ASKED, 5, b"m"), last, "{what}");
+            if !last {
+                let back = goes_back(&refusal, ASKED, 5, b"m");
+                assert_eq!(back, !goes_on_from.contains(&what), "{what}");
+            }
         }
     }
 
