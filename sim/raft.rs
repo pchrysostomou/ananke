@@ -4031,15 +4031,18 @@ impl Voters {
     }
 }
 
-/// Whether a voter that holds no replica of its range counts as able to help elect
-/// ([`Report::electorates_in`]). It has a placeholder at most and votes for nobody (Q22).
+/// Whether a voter that holds no replica of its range counts as able
+/// ([`Report::electorates_in`]). It has a placeholder at most. That one can give a candidate its
+/// vote where its engine never held the range (D-251), but it acknowledges nothing (Q22).
 // D-239
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unheld {
     /// It does, as the majority rule has it, by which the checks about time ask a range or let it
     /// be ([`Report::ranges_with_a_majority_up`]).
     Counts,
-    /// It does not. This is asked for a move alone, whose operator only a leader can answer.
+    /// It does not. This is asked for a move, whose operator only a leader can answer, and for the
+    /// clock of the write bound, since no write completes with such a voter.
+    // D-NNN: the clock.
     DoesNot,
 }
 
@@ -4606,7 +4609,7 @@ impl Report {
 
     /// [`Report::electorates`] of a run that was over after `records`, and of `unheld`.
     fn electorates_in(records: &[TraceRecord], unheld: Unheld) -> BTreeMap<u64, Electorate> {
-        // D-239: read for a move alone.
+        // D-239, D-NNN: read for a move and for the clock of the write bound alone.
         let holders = (unheld == Unheld::DoesNot).then(|| Self::replicas_held(records));
         let ranges = Self::ranges_in(records);
         let mut down: BTreeSet<(u64, u64)> = BTreeSet::new();

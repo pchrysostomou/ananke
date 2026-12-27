@@ -8,9 +8,16 @@
 //! not ten, and two lost messages failed a correct run (issue #401).
 //!
 //! So the bound is read by the clock that the range needs. At each moment the time counts by
-//! the fastest clock among the servers that could win the range just then. Where one of them
-//! has no slow clock that is true time, and the bound is the 2 s that it always was. Where all
-//! of them have one, ten of their timeouts are up to 8 s.
+//! the fastest clock among the servers that could win the range just then, with the voters that
+//! hold a replica of it. A voter without one may give its vote (D-251), but it acknowledges
+//! nothing, so it helps no write. Where one of these servers has no slow clock that is true time,
+//! and the bound is the 2 s that it always was. Where all of them have one, ten of their timeouts
+//! are up to 8 s.
+//!
+//! A right half can lack nothing but replicas. A node makes its own when it applies the split, and
+//! the log of the range that was split has to reach it first. So the time counts by the servers
+//! that can win that range, by the same rule. Where nobody can win for another reason, true time
+//! counts.
 //!
 //! A run that ends 2.2 s after the heal cannot say what happens at 5 s. So the driver goes on
 //! (`go_on`) while such a range has time left. That asks the same question later. It is no
@@ -67,6 +74,65 @@ pub(super) fn cut_from(splits: &[(u64, u64, Bytes, Instant)], range: u64) -> BTr
     cut
 }
 
+/// `range`, the range that it was split from, the one that this was split from, and so on.
+fn line_of(splits: &[(u64, u64, Bytes, Instant)], range: u64) -> Vec<u64> {
+    let mut line = vec![range];
+    for (parent, right, _, _) in splits.iter().rev() {
+        if line.last() == Some(right) {
+            line.push(*parent);
+        }
+    }
+    line
+}
+
+/// What a moment of a run says of who can win its ranges.
+struct Moment {
+    /// The majority rule's answer with the voters that hold a replica.
+    held: BTreeMap<u64, Electorate>,
+    /// The same with those that hold none beside them.
+    with_unheld: BTreeMap<u64, Electorate>,
+    /// The logs of the ranges that are asked about.
+    logs: Logs,
+}
+
+impl Moment {
+    /// The moment after `records`, for questions about `ranges`.
+    fn after(records: &[TraceRecord], ranges: &BTreeSet<u64>) -> Self {
+        let mut logs = Logs::new();
+        Report::follow_logs(&mut logs, records, ranges);
+        Self {
+            held: Report::electorates_in(records, Unheld::DoesNot),
+            with_unheld: Report::electorates_in(records, Unheld::Counts),
+            logs,
+        }
+    }
+
+    /// The servers that can bring a range to complete a write. `line` is that range and those that
+    /// it came from ([`line_of`]).
+    ///
+    /// They are the ones that can win it with the voters that hold a replica. Where there is none,
+    /// and with the other voters there would be, the range waits for a replica. That one comes when
+    /// its node applies the split in the range before it in the line, so the same is asked of that
+    /// one.
+    fn servers_for_a_write(&self, line: &[u64]) -> BTreeSet<u64> {
+        for range in line {
+            let winners = |electorates: &BTreeMap<u64, Electorate>| {
+                let end = |server: u64| {
+                    let log = self.logs.get(&(*range, server));
+                    log.and_then(end_of).unwrap_or_default()
+                };
+                let electorate = electorates.get(range);
+                electorate.map(|it| it.winners(end)).unwrap_or_default()
+            };
+            let able = winners(&self.held);
+            if !able.is_empty() || winners(&self.with_unheld).is_empty() {
+                return able;
+            }
+        }
+        BTreeSet::new()
+    }
+}
+
 impl Electorate {
     /// The servers that a vote would elect with each log ending where `end` says: the able ones
     /// with a majority of able voters, on each side, whose logs are no more up to date.
@@ -113,8 +179,8 @@ impl Report {
     }
 
     /// The time from `from` to `to` by the clock that the ranges `of` need: at each moment the
-    /// fastest among the servers that could win one of them just then, and true time where that
-    /// one is not slow or nobody could win.
+    /// fastest among the servers that could bring one of them to complete a write just then
+    /// ([`Moment::servers_for_a_write`]), and true time where that one is not slow or there is none.
     fn counted(&self, of: &BTreeSet<u64>, from: Instant, to: Instant) -> Duration {
         let clocks = &self.schedule.drifts;
         if !clocks.iter().copied().any(is_slow) {
@@ -124,44 +190,36 @@ impl Report {
             let place = usize::try_from(server - 1).expect("small");
             clocks.get(place).copied().unwrap_or(0)
         };
+        let splits = self.splits_taken();
+        let lines: Vec<Vec<u64>> = of.iter().map(|range| line_of(&splits, *range)).collect();
+        let read: BTreeSet<u64> = lines.iter().flatten().copied().collect();
         let start = self.records.partition_point(|record| record.at <= from);
-        let mut logs = Logs::new();
-        Self::follow_logs(&mut logs, &self.records[..start], of);
-        let mut electorates = Self::electorates_in(&self.records[..start], Unheld::Counts);
+        let mut moment = Moment::after(&self.records[..start], &read);
         // How many parts per million of true time count.
-        let rate = |electorates: &BTreeMap<u64, Electorate>, logs: &Logs| {
-            let fastest = of
-                .iter()
-                .filter_map(|range| Some((*range, electorates.get(range)?)))
-                .flat_map(|(range, electorate)| {
-                    electorate.winners(|server| {
-                        let log = logs.get(&(range, server));
-                        log.and_then(end_of).unwrap_or_default()
-                    })
-                })
-                .map(clock)
-                .max();
+        let rate = |moment: &Moment| {
+            let servers = (lines.iter()).flat_map(|line| moment.servers_for_a_write(line));
+            let fastest = servers.map(clock).max();
             let slow = fastest.filter(|ppm| is_slow(*ppm)).unwrap_or(0);
             u128::try_from(1_000_000 + slow).expect("a clock goes forward")
         };
         let mut counted = 0;
         let mut at = from;
-        let mut now = rate(&electorates, &logs);
+        let mut now = rate(&moment);
         for (i, record) in self.records.iter().enumerate().skip(start) {
             if record.at > to {
                 break;
             }
-            let votes = (of.iter()).any(|range| says_who_votes(&record.event, *range));
-            if !votes && !range_of(&record.event).is_some_and(|range| of.contains(&range)) {
+            let votes = (read.iter()).any(|range| says_who_votes(&record.event, *range));
+            if votes {
+                moment = Moment::after(&self.records[..=i], &read);
+            } else if range_of(&record.event).is_some_and(|range| read.contains(&range)) {
+                Self::follow_logs(&mut moment.logs, std::slice::from_ref(record), &read);
+            } else {
                 continue;
             }
-            if votes {
-                electorates = Self::electorates_in(&self.records[..=i], Unheld::Counts);
-            }
-            Self::follow_logs(&mut logs, std::slice::from_ref(record), of);
             counted += record.at.duration_since(at).as_nanos() * now;
             at = record.at;
-            now = rate(&electorates, &logs);
+            now = rate(&moment);
         }
         counted += to.duration_since(at).as_nanos() * now;
         Duration::from_nanos(u64::try_from(counted / 1_000_000).expect("a run is short"))
@@ -275,11 +333,13 @@ pub fn few_went_on(scenario: &str, seeds: u64, went_on: &BTreeMap<u64, Duration>
 #[cfg(test)]
 mod tests {
     //! The rule on runs written by hand: one group of three servers whose last fault healed at
-    //! 0. Server 1's store is refused, so servers 2 and 3 need each other's vote.
+    //! 0. Server 1's store is refused, so servers 2 and 3 need each other's vote. Some runs split
+    //! a range off it, and one splits another range off that one.
 
     use super::*;
     use ananke_env::sim::SimConfig;
-    use ananke_env::{ClientOp, ClientResult, NodeId, TraceEvent};
+    use ananke_env::{ClientOp, ClientResult, NodeId, RangeCause, RecoveredAs, TraceEvent};
+    use ananke_raft::apply::user_key;
     use ananke_raft::node::SINGLE_GROUP;
 
     use crate::lin::Op;
@@ -308,6 +368,47 @@ mod tests {
         record(at, server, event)
     }
 
+    /// The replica that `server` makes of `range` at `at`, with an empty log.
+    fn made(at: u64, server: u64, range: u64, parent: Option<u64>) -> TraceRecord {
+        let event = TraceEvent::RangeCreated {
+            range,
+            cause: parent.map_or(RangeCause::Bootstrap, |_| RangeCause::Split),
+            parent,
+            start: Bytes::new(),
+            end: Bytes::new(),
+            generation: 1,
+            voters: vec![1, 2, 3],
+            floor_index: 0,
+            floor_term: 0,
+            incarnation: 1,
+        };
+        record(ms(at), server, event)
+    }
+
+    /// What `server` traces when it applies the split of `right` from `range`: from then on it has a
+    /// replica of `right`. The keys from `r` on move there.
+    fn split(at: u64, server: u64, range: u64, right: u64) -> [TraceRecord; 2] {
+        let event = TraceEvent::RangeSplit {
+            range,
+            right,
+            key: user_key(b"r"),
+            index: 5,
+        };
+        [
+            record(ms(at), server, event),
+            made(at, server, right, Some(range)),
+        ]
+    }
+
+    /// `run` with `more` in its trace, each record behind those of its time.
+    fn with(mut run: Report, more: impl IntoIterator<Item = TraceRecord>) -> Report {
+        for record in more {
+            let at = (run.records).partition_point(|other| other.at <= record.at);
+            run.records.insert(at, record);
+        }
+        run
+    }
+
     /// A put that its client called at `call`.
     fn put(key: &'static str, call: u64, ret: Option<u64>) -> Op {
         Op {
@@ -330,7 +431,7 @@ mod tests {
         run_of(&[SINGLE_GROUP], drifts, logs, ops, ended)
     }
 
-    /// [`run`], with a replica of each of `ranges` on each server.
+    /// [`run`], with a replica of each of `ranges` on each server whose log is not empty.
     fn run_of(
         ranges: &[u64],
         drifts: [i64; 3],
@@ -345,6 +446,7 @@ mod tests {
         let mut records = Vec::new();
         for &range in ranges {
             for (server, last) in [(1, 9), (2, logs[0]), (3, logs[1])] {
+                records.extend((last > 0).then(|| made(0, server, range, None)));
                 records.extend((1..=last).map(|index| append(ms(0), server, range, index)));
             }
         }
@@ -376,8 +478,34 @@ mod tests {
     /// Server 2's log is the longer one, so it alone can win.
     const ONLY_SERVER_2: [u64; 2] = [8, 5];
 
+    /// Server 3 has the slow clock instead.
+    const SLOW_3: [i64; 3] = [300_000, 300_000, -750_000];
+    /// The range on the right of [`SINGLE_GROUP`] once that is split, and the one split off this.
+    const RIGHT: u64 = SINGLE_GROUP + 1;
+    const NEXT: u64 = SINGLE_GROUP + 2;
+
     fn waits(run: &Report) -> bool {
         run.waits(Report::late_writes)
+    }
+
+    /// [`run`] with [`RIGHT`] split off before the heal. Servers 1 and 2 have a replica of it with
+    /// four entries, and server 3 has not applied the split.
+    fn run_split(drifts: [i64; 3], logs: [u64; 2], ops: Vec<Op>, ended: u64) -> Report {
+        let on = |server| {
+            let entries = (1..=4).map(move |index| append(ms(0), server, RIGHT, index));
+            split(0, server, SINGLE_GROUP, RIGHT)
+                .into_iter()
+                .chain(entries)
+        };
+        with(
+            run(drifts, logs, ops, ended),
+            [1, 2].into_iter().flat_map(on),
+        )
+    }
+
+    /// How many microseconds of the time from the heal to `to` count for a write to `range`.
+    fn counted(run: &Report, range: u64, to: u64) -> u128 {
+        (run.counted(&BTreeSet::from([range]), ms(0), ms(to))).as_micros()
     }
 
     /// Ten timeouts of the clock that the range needs: its first 90 ms, in which server 1 could
@@ -461,6 +589,145 @@ mod tests {
         run.history.ops.push(put("other", 11, None));
         assert!(run.liveness().is_err());
         assert!(waits(&run));
+    }
+
+    /// Server 3 has no replica of the range, and nothing says that a split will make one. So a write
+    /// that takes 5 s is late, though server 3 could vote for server 2 and make it the leader.
+    #[test]
+    fn a_voter_without_a_replica_does_not_make_the_bound_longer() {
+        let written = run(SLOW, [8, 0], vec![put("k", 0, Some(5000))], 5200);
+        assert_eq!(
+            written.liveness().unwrap_err(),
+            "liveness: the slowest client write to k after the last heal took 5s from its own call, over 2s"
+        );
+        assert!(!waits(&run(SLOW, [8, 0], vec![put("k", 10, None)], 2200)));
+    }
+
+    /// Server 3 has no replica of the right half, since it has not applied the split. Only server 2
+    /// can win the range that was split, and so bring server 3 the entry. The right half has ten
+    /// timeouts of server 2's clock.
+    #[test]
+    fn a_right_half_that_waits_for_a_replica_has_the_time_of_the_range_it_was_split_from() {
+        let written = |ret| run_split(SLOW, ONLY_SERVER_2, vec![put("r", 0, ret)], 8000);
+        assert_eq!(written(Some(7730)).liveness(), Ok(()));
+        assert!(written(Some(7731)).liveness().is_err());
+        let mut none = written(None);
+        assert!(!waits(&none));
+        none.ended = ms(7730);
+        assert!(waits(&none));
+    }
+
+    /// The same right half beside a range that a fast server can win: server 2, or server 3, which
+    /// has the longer log of that range.
+    #[test]
+    fn a_right_half_beside_a_range_that_a_fast_server_can_win_has_two_seconds() {
+        for (drifts, logs) in [(SLOW_3, ONLY_SERVER_2), (SLOW, [5, 8])] {
+            let run = run_split(drifts, logs, vec![put("r", 0, Some(2100))], 2200);
+            assert!(run.liveness().unwrap_err().contains("write to r"));
+            assert!(!waits(&run));
+        }
+    }
+
+    /// After 1 s server 3 has the whole log of the range that was split, and still no replica of the
+    /// right half. Nothing slow is in its way any more, so true time counts: 90 ms, a quarter of 910
+    /// ms, and all of what follows.
+    #[test]
+    fn a_right_half_that_lacks_a_replica_though_its_node_has_the_log_has_true_time() {
+        let caught_up = (6..=8).map(|index| append(ms(1000), 3, SINGLE_GROUP, index));
+        let run = run_split(SLOW, ONLY_SERVER_2, vec![put("r", 10, None)], 2683);
+        let mut run = with(run, caught_up);
+        assert_eq!(counted(&run, RIGHT, 2682), 1_999_500);
+        assert!(!waits(&run));
+        run.ended = ms(2682);
+        assert!(waits(&run));
+    }
+
+    /// Server 3's replica of the right half is there and may not vote. That is no wait for a
+    /// replica, so true time counts, though only server 2 can win the range that was split.
+    #[test]
+    fn a_right_half_that_nobody_can_win_with_every_replica_there_has_true_time() {
+        let quarantined = TraceEvent::RaftReseeded {
+            server: 3,
+            range: RIGHT,
+        };
+        let made = split(0, 3, SINGLE_GROUP, RIGHT);
+        let more = made.into_iter().chain([record(ms(0), 3, quarantined)]);
+        let run = with(run_split(SLOW, ONLY_SERVER_2, Vec::new(), 2200), more);
+        assert_eq!(counted(&run, SINGLE_GROUP, 2000), 567_500);
+        assert_eq!(counted(&run, RIGHT, 2000), 2_000_000);
+    }
+
+    /// Two splits in a row, neither applied by server 3 when the fault heals. The time counts by the
+    /// first range up the line that lacks no replica. Each time server 3 has a range's log it can
+    /// win that range, and true time counts until it applies the split.
+    #[test]
+    fn a_right_half_of_a_right_half_waits_for_one_split_after_the_other() {
+        let before = [1, 2].into_iter().flat_map(|server| {
+            let entries = (1..=4).map(move |index| append(ms(0), server, NEXT, index));
+            split(0, server, RIGHT, NEXT).into_iter().chain(entries)
+        });
+        let entries = |at, range, last| (1..=last).map(move |i| append(ms(at), 3, range, i));
+        let later = entries(1000, SINGLE_GROUP, 8)
+            .chain(split(1200, 3, SINGLE_GROUP, RIGHT))
+            .chain(entries(2000, RIGHT, 4))
+            .chain(split(2300, 3, RIGHT, NEXT))
+            .chain(entries(3000, NEXT, 4));
+        let run = run_split(SLOW, ONLY_SERVER_2, Vec::new(), 3100);
+        let run = with(run, before.chain(later));
+        let found = [1000, 1200, 2000, 2300, 3000, 3100].map(|to| counted(&run, NEXT, to));
+        assert_eq!(
+            found,
+            [317_500, 517_500, 717_500, 1_017_500, 1_192_500, 1_292_500]
+        );
+    }
+
+    /// Of a span that a split has cut, either part can complete the write. Server 3 can win the
+    /// right half and is fast, so the span has 2 s, though the range on the left alone has more.
+    #[test]
+    fn a_span_that_a_split_cut_has_the_time_of_its_fastest_part() {
+        let entries = (1..=5).map(|index| append(ms(0), 3, RIGHT, index));
+        let made = split(0, 3, SINGLE_GROUP, RIGHT);
+        let run = run_split(SLOW, ONLY_SERVER_2, Vec::new(), 2200);
+        let run = with(run, made.into_iter().chain(entries));
+        assert_eq!(counted(&run, SINGLE_GROUP, 2000), 567_500);
+        let both = BTreeSet::from([SINGLE_GROUP, RIGHT]);
+        assert_eq!(run.counted(&both, ms(0), ms(2000)), Duration::from_secs(2));
+    }
+
+    /// Server 3's replica is refused after 100 ms and is back after 1.5 s. Between the two nobody can
+    /// win, and that time counts whole. So the 2 s are over after 3.53 s, and not after 7.73 s.
+    #[test]
+    fn a_range_that_nobody_can_win_for_a_while_has_true_time_for_that_while() {
+        let refused = TraceEvent::RaftReplicaRefused {
+            server: 3,
+            range: SINGLE_GROUP,
+        };
+        let back = TraceEvent::RaftRecovered {
+            server: 3,
+            range: SINGLE_GROUP,
+            term: 1,
+            applied: 5,
+            last_index: 5,
+            incarnation: 1,
+            state: RecoveredAs::Neither,
+        };
+        let more = [record(ms(100), 3, refused), record(ms(1500), 3, back)];
+        let run = with(run(SLOW, ONLY_SERVER_2, Vec::new(), 4000), more);
+        assert_eq!(counted(&run, SINGLE_GROUP, 3530), 2_000_000);
+    }
+
+    /// One key is late for good, in a range that a fast server can win, and one has time left, in a
+    /// range that only the slow one can win. The run ends with the first.
+    #[test]
+    fn a_run_ends_with_the_first_range_that_has_no_time_left() {
+        let ops = vec![put("k", 10, None), put("other", 11, None)];
+        let mut run = run_of(&[SINGLE_GROUP, RIGHT], SLOW, ONLY_SERVER_2, ops, 2200);
+        run.key_range = |key| SINGLE_GROUP + u64::from(key.as_ref() == b"other");
+        assert!(waits(&run));
+        let longer = (6..=8).map(|index| append(ms(95), 3, RIGHT, index));
+        let run = with(run, longer);
+        assert!(run.liveness().is_err());
+        assert!(!waits(&run));
     }
 
     /// Without a slow clock nothing changes, whichever server the range needs.
