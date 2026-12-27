@@ -48714,17 +48714,18 @@ the rule's own small tests did not build there, and the next run has them).
 ### What else that night showed
 
 One broken server is caught less often than on `main`: `SnapshotOverlapsReplica`, which installs a snapshot over another
-replica's span, on 249 of 1,000 seeds of the sharded sweep, and not 377. D-250 does it. A leader that keeps its log for
-the stream feeds fewer servers by a snapshot, 30,515 new ones in 10,000 seeds of the membership sweep and not 54,759, so
-fewer installs come to an overlap. With D-250 alone it was 21 of 100, against 31
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51961098277)). The directed shape still shows it on every
-seed.
+replica's span, on 249 of 1,000 seeds of the sharded sweep, and not 377. D-250 is the likely cause. A leader that keeps
+its log for the stream feeds fewer servers by a snapshot, 30,515 new ones in 10,000 seeds of the membership sweep and
+not 54,759, so fewer installs come to an overlap. With D-250 alone it was 21 of 100, against 31, which alone would not
+show it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51961098277)). The directed shape still shows it on
+every seed.
 
 A rare moment came less often as well. A directed schedule builds it (D-050): a server is cut off just as a message with
 a higher term reaches it, while it still makes a write durable. A leader that hands over takes no writes since D-250, so
 the third server seldom has one in hand then. The moment came on 230 of 10,000 seeds and not on 2,956, and at the gate's
 20 seeds on one. Two tests run that schedule now. On the server that still takes writes, 289 of 1,000 seeds reach it,
-and every tier asserts it. On the correct one it is 23 of 1,000, and that is asserted from a thousand seeds on
+and every tier asserts it. On the correct one it is 23 of 1,000. That is asserted from a thousand seeds on, so at night
+alone, for the tier before a merge runs this file at 100
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/52037993102)).
 
 ### Costs
