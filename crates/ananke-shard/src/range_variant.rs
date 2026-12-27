@@ -79,9 +79,12 @@
 //!   [`RangeVariant::SpanBeforeRecord`] the server's.
 //!   [`RangeVariant::RebalancerIgnoresTheCap`] counts nothing that is in flight, and is the
 //!   instrument of the check of the cap on moves (D-265).
+//!   Two spoil what a leader tells the rebalancer of its range, and the pinned seeds of its runs
+//!   are caught with them (D-269): [`RangeVariant::LeaderNamesNoGeneration`] and
+//!   [`RangeVariant::ChangeOverAtItsCommit`].
 //!
 //! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the
-//! twenty-six instruments beside them are more than a `u32` has bits for, and the node's own set,
+//! thirty-one instruments beside them are more than a `u32` has bits for, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
 //! reach no wire frame and no trace event (D-045), so the numbering is free to change;
 //! and a variant past the sixty-fourth bit is an overflow in `RangeVariant::bit`'s
@@ -545,6 +548,14 @@ pub enum RangeVariant {
     /// instrument outside §10's count.
     // D-267
     RefusedEntryKeepsRecord,
+    /// In a node's answer to the rebalancer every replica has generation 0. Where meta is behind a
+    /// range's leader, the rebalancer then goes by meta. Outside §10's count.
+    // D-269
+    LeaderNamesNoGeneration,
+    /// In that answer a change of voters is over once its last configuration has committed, though
+    /// the leader has not applied it. Outside §10's count.
+    // D-269
+    ChangeOverAtItsCommit,
 }
 
 impl RangeVariant {
@@ -603,6 +614,8 @@ impl RangeVariant {
         RangeVariant::MergeTakesLeftGeneration,
         RangeVariant::MergeWithoutTheFence,
         RangeVariant::RefusedEntryKeepsRecord,
+        RangeVariant::LeaderNamesNoGeneration,
+        RangeVariant::ChangeOverAtItsCommit,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -704,6 +717,9 @@ impl RangeVariant {
             // D-267
             RangeVariant::MergeWithoutTheFence => 1 << 51,
             RangeVariant::RefusedEntryKeepsRecord => 1 << 52,
+            // D-269: the bits between are kept for the pieces that are built beside this one.
+            RangeVariant::LeaderNamesNoGeneration => 1 << 62,
+            RangeVariant::ChangeOverAtItsCommit => 1 << 63,
         }
     }
 
@@ -765,7 +781,9 @@ impl RangeVariant {
             | RangeVariant::OpenSplitsUnnamed
             | RangeVariant::RebalancerIgnoresTheCap
             | RangeVariant::MergeWithoutTheFence
-            | RangeVariant::RefusedEntryKeepsRecord => false,
+            | RangeVariant::RefusedEntryKeepsRecord
+            | RangeVariant::LeaderNamesNoGeneration
+            | RangeVariant::ChangeOverAtItsCommit => false,
         }
     }
 
@@ -826,6 +844,8 @@ impl RangeVariant {
             RangeVariant::MergeTakesLeftGeneration => "MergeTakesLeftGeneration",
             RangeVariant::MergeWithoutTheFence => "MergeWithoutTheFence",
             RangeVariant::RefusedEntryKeepsRecord => "RefusedEntryKeepsRecord",
+            RangeVariant::LeaderNamesNoGeneration => "LeaderNamesNoGeneration",
+            RangeVariant::ChangeOverAtItsCommit => "ChangeOverAtItsCommit",
         }
     }
 }
@@ -975,11 +995,12 @@ mod tests {
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, D-251's four for a placeholder's
         // vote, D-255's one for a replica in the way of a new one, D-262's one for the names of
-        // open splits, and D-265's one for a cap that counts nothing in flight, none of them §10's.
+        // open splits, D-265's one for a cap that counts nothing in flight, and D-269's two for
+        // what a leader tells the rebalancer, none of them §10's.
         // Neither are D-261's one, by which a run carries a merge out by hand, and D-267's two, by
         // which a range does without the fence of a merge and a write that was refused for now keeps
         // its record.
-        assert_eq!(RangeVariant::BUGS.len(), 53);
+        assert_eq!(RangeVariant::BUGS.len(), 55);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -1002,8 +1023,9 @@ mod tests {
         // D-209's, which keep the `meta` task and its commands as they were, D-223's
         // three for a voter's address, D-230's one for an answer without a route, D-251's
         // four for a placeholder's vote, D-255's one for a replica in the way of a new one,
-        // D-261's for a merge by hand, which breaks no rule, and D-267's two for a merge
-        // without the fence and for the record of a refused write.
+        // D-261's for a merge by hand, which breaks no rule, D-267's two for a merge without the
+        // fence and for the record of a refused write, and D-269's two for what a leader tells the
+        // rebalancer.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -1041,6 +1063,8 @@ mod tests {
                 "OpenSplitsUnnamed",
                 "MergeWithoutTheFence",
                 "RefusedEntryKeepsRecord",
+                "LeaderNamesNoGeneration",
+                "ChangeOverAtItsCommit",
             ],
             "the range layer's instruments outside §10's count"
         );

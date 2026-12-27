@@ -50577,4 +50577,122 @@ Decided under the owner's delegation of 2026-12-10
 
 ---
 
-_Next entry: D-269. Add one before implementing anything not covered above._
+## D-269 — A rebalancer that takes over begins nothing blind, and goes by the voters that the ranges' leaders have (SHARD.md §7, Q29; Stage E, R6; after D-234, D-245, D-246, D-257 and D-265; decided under the owner's delegation)
+
+**Question.** The rebalancer runs on the node that leads range 0 and keeps its moves in memory (D-257, D-265). If that
+node crashes, nobody says how its moves ended, and the rebalancer that takes over on another node knows none of them.
+What may the new one do before it knows more, whose word does it go by, and what holds the old changes to an end?
+
+**What was wrong or missing.**
+
+1. The bound on moves (D-234) asked the crashed rebalancer for a word. So every run in which its node crashed with moves
+   open was red (52116914444).
+2. The new rebalancer could begin a move before it had heard of the changes in flight.
+3. Where a range's leader said that no change was in flight, the rebalancer took meta's voters for the right ones. Meta
+   learns of a change after the range does. A change that an earlier office began can end in that time, and so can one
+   that the rebalancer gave up and that was done after all (D-265). Moves then began on old voters: in 200 runs each, in
+   689 rounds after a crash and in 200 after a cut (52124665947). A replica then went to a node and later back: on 62 of
+   890 seeds without a fault, with rule 3 below taken out (52148899446, which ran into its hour).
+4. A leader said that a change was over once its last configuration was committed, and gave the new voters only once it
+   had applied it. In between it named the old ones, for up to 3.4 s (52124650590).
+
+**Decided 2026-12-27** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). An *office* is the time for
+which a node leads range 0.
+
+1. *A new office looks before it acts.* It asks for no move and no hand-over until it has had the word of a leader of
+   every range once, or the bound on a move, 4 s, has passed since it began.
+2. *What it finds counts as its own moves do*: against the four of the cluster, the two of a node and the one of a range.
+   For that a leader names both ends of a change that puts one voter in the place of another. Such a change counts, also
+   while the range has no leader, until a leader has said that none is in flight and has given the range's descriptor.
+   The new office asks for nothing in that range, and never says how the change ended.
+3. *The leader's word goes before meta's.* A node's summary (D-246) has the generation of each replica's descriptor.
+   Where the leader's is later than the one that the rebalancer knows, it asks that leader for the descriptor and plans
+   with the new voters in the same round. A range whose leader does not give it in time is passed over in that round.
+   An answer of the form before is refused, so a node of an older build counts as silent.
+4. *A change is over when it is applied.* Until then the leader says that it is in flight and names its two ends.
+5. *The checks ask for an end and invent no word.* For a move whose rebalancer crashed, the bound on moves asks that its
+   change be over within the same 4 s: by its last configuration, by the leader's word that it gives the change up, or
+   with a leader that had nothing of it in a log. The cap counts each office, and the cluster as well: four changes at
+   once, and eight while there are two offices or a change of an earlier one goes on.
+
+D-265's rule stays: where a range's leader would have to take itself out, the move is given up at once and the range is
+left alone for five rounds. A move whose range is frozen for a merge is asked for again in each round until its 2 s are
+over, then given up; its place is free from that round on, which is the first of those five.
+
+**Not chosen.**
+
+- *To wait for every registered node.* The one that crashed does not answer, so each of 59 new offices would have waited
+  the whole 4 s. With the rule above 39 of them waited for no round and 20 for one to three (52117627006).
+- *To ask every leader for its descriptor once as an office begins.* The same hole opens in the middle of an office, after
+  a move that was given up.
+- *To ask about every move that was given up, in the place of rule 4.* With rule 3 and that, a move of the very range
+  whose change had just been committed still began in 17 of 200 runs with a cut and in 18 of 200 after a crash
+  (52125511613, 52127341911).
+- *To write an end for the crashed rebalancer into the trace.* Nobody said it, so a check that reads it shows nothing.
+
+**What holds each rule.** Each break was red in the test beside it.
+
+| Rule | Test | Red when | Run |
+|---|---|---|---|
+| 1 | `a_new_office_begins_nothing_before_it_has_heard_of_every_range` | it acts at once; it takes a follower's word | 52122420895 |
+| 2 | `a_change_that_the_task_did_not_ask_for_counts_until_a_leader_says_that_it_is_over` | the change is forgotten after a round; it ends without the descriptor | 52122420895 |
+| 2, 4 | `a_leader_names_both_ends_of_a_change_until_it_has_applied_the_last_configuration` | the ends are read off the configuration alone; they stop at the last one | 52131068908 |
+| 3 | `a_new_office_asks_a_leader_that_is_further_than_meta` | only the moves that it asked for are asked about | 52125797964 |
+| 3 | `a_range_whose_leader_is_further_and_silent_is_passed_over_alone` | nothing marks the range | 52125797964 |
+| 3 | `a_given_up_move_counts_at_both_ends_until_its_leader_has_given_the_voters` | the range is left alone before that | 52125797964 |
+| 4 | `a_change_is_under_way_until_its_last_configuration_is_applied` | it is over at the commit | 52129600647 |
+| 5 | `a_move_that_a_crash_left_behind_is_judged_by_its_change` | the change is forgotten; the dead office is asked | 52121261747 |
+| 5 | `what_an_office_leaves_behind_counts_for_the_cluster_until_its_change_is_over` | it is forgotten with the office | 52121261747 |
+| 5 | `the_cluster_may_have_what_two_offices_may_and_no_more` | three offices may have twelve | 52121261747 |
+| 5 | `an_office_that_ended_aloud_and_an_operator_are_asked_for_a_word` | an office that ended aloud is not asked for a word | 52121261747 |
+| 3, 4 | `a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind`, three pinned runs on the cluster; it asks for both breaks itself | no generation is told (`LeaderNamesNoGeneration`: crash 6, calm 49); a change is over at its commit (`ChangeOverAtItsCommit`: crash 4) | 52157418172 by patches; 52170562160 in the test |
+| frozen | `a_move_of_a_range_that_is_frozen_is_given_up_and_its_slot_is_free` | the task waits until the range is live | 52146687451 |
+
+`a_node_says_what_the_trace_says_that_it_holds` holds the summary against the trace (D-246), now with the generation and
+rule 4. Asked every millisecond on 1,000 seeds it is green (52159023126). A leader can call a change in flight for 2.51
+ms after the apply, and a node can name a replica for 7.03 ms after it is gone (52143714170); the test allows half as
+long again, 3.77 and 10.54 ms, where the second was 7. One that forgets it 50 ms late is still named (52145572797).
+
+**Six shapes on the grown cluster**: D-265's four, and two in which the node that leads range 0 crashes with four changes
+in flight and is back after 10 s or within half a second. On seeds 0 to 599 of each (52148916566, 52152832702) every
+check holds, each move begins with the voters that the range's leader has, and no replica goes back. The four changes were
+over 480 ms after the strike at most. The cluster rests after the last fault within, at most and in the mean:
+
+| nothing | a leader crashes | a move's new node crashes | the office is cut off | its node crashes for 10 s | for up to 0.5 s |
+|---|---|---|---|---|---|
+| 21.3 s, 17.6 s | 19.3 s, 16.1 s | 21.6 s, 16.3 s | 19.1 s, 15.5 s | 15.3 s, 12.1 s | 20.7 s, 16.5 s |
+
+**As found is the base.** With nobody configured, 18,400 runs of 92 families have the base's trace record for record
+(52150066182, 52150877487; 52151633432, 52151937216). **The night.** The three new tests, and the office's, which asks
+more now, cost 6,221 CPU seconds of 262,943, by the slower of two machines that differ by up to 45 % (52153206733).
+
+**What a late apply costs** ([ananke#421](https://github.com/pchrysostomou/ananke/issues/421)). By rule 4 a change lasts
+until its leader has applied it. After the crash that came more than 1 s after the commit on 131 of 200 seeds, 4.0 s at
+most, and never in the calm run or after the cut (52132055586). In the one that was read, the node's one `apply` task
+took seven snapshots in a row, 0.5 s each, and every range that it led waited (52133651619). The move keeps its place so
+long and, by reading, is given up if its 2 s end first.
+
+**Not covered.** D-265's list stands, but for its first point and for the changes of the office before, which count now.
+So a change that a leader calls in flight for good no longer loses its place with the office: each later office counts it
+too, at both its ends. In rule 1 every range means every one that the node's own replica of meta has. A range that is
+not in that replica yet, as the right half of a new split, is not waited for, and a change there is not counted.
+Rules 1 and 2 have unit tests alone: of the four changes at most two still go on when the next office first acts
+(52163238759, 60 seeds of each shape). The test of rule 1 asks for the condition. With the lines gone that make the task
+heed it, no unit test is red. With the wait gone, or what was found forgotten, no check was red on 100 seeds of
+each (52159023126), and that office still began no move with more than three in flight. Without rule 3 some check was
+red on 25, 14 and 17 of the 100, without rule 4 on 9, 10 and 9 (52159418089, 52159023126). No run has an office that
+waits its whole 4 s or a move of a frozen range (a unit test each), or two such crashes in a row.
+
+**SHARD.md**, old and new, in four places:
+
+| Where | Old | New |
+|---|---|---|
+| §7, who runs it | a new one starts by reading descriptors, and treats a move it did not start as in flight for as long as the range's leader says that a change is; if its node crashed, nobody ends those moves in the trace yet | a new one asks for nothing until it has had the word of a leader of every range once, or 4 s have passed; such a move is in flight until the leader has said that no change is and has given its descriptor; the bound on moves asks for the end of their changes instead |
+| §7, what it knows | the voters of each range from meta | from meta, and from the range's leader where that is at a later generation; a node says at which generation it holds a replica; a change is under way until it is applied, and the leader names both its ends |
+| Stage E's list | reading descriptors when it takes over; replica sets from meta | it hears a leader of every range before it begins anything; replica sets from meta, or from a range's leader that is further |
+| Q29 | reads descriptors and treats moves it did not start as in flight while the range's leader says so | begins nothing until it has heard from a leader of every range, or for 4 s; such moves are in flight until the leader says that no change is and gives its descriptor |
+
+---
+
+_Next entry: D-270. Add one before implementing anything not covered above._

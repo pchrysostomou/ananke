@@ -79,8 +79,9 @@ pub enum Pending {
         /// The voter that is to lead.
         to: ServerId,
     },
-    /// Its leader has a change in flight whose two ends the rebalancer does not know. It counts
-    /// against the cap as a move does.
+    /// Its leader has a change in flight that is no swap of one voter for another, or whose two ends
+    /// the rebalancer does not know. It counts against the cap as a move does, and only for the node
+    /// that leads the range.
     Change,
     /// Its leader was asked to hand over, and the rebalancer does not know to whom. The leader
     /// counts where it is. It can stay so for as long as the leader's term lasts, if the
@@ -106,6 +107,19 @@ pub struct RangeView {
     pub pending: Option<Pending>,
 }
 
+impl RangeView {
+    /// What is under way where a change takes the voter `from` out and brings `to` in. Where these
+    /// voters are already the ones after it, both nodes count as they will be.
+    // D-269
+    pub(crate) fn swapping(&self, from: ServerId, to: ServerId) -> Pending {
+        if self.voters.contains(&from) && !self.voters.contains(&to) {
+            Pending::Move { from, to }
+        } else {
+            Pending::Change
+        }
+    }
+}
+
 /// What the rebalancer knows of the cluster.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct View {
@@ -129,7 +143,8 @@ impl View {
     ///   that is no voter of meta's, meta is behind the last change, and the range has no known
     ///   leader until it has caught up.
     /// - What is under way, and whether the range is live, is the leader's word alone. A follower
-    ///   can be behind, and a change whose range has no leader makes no progress.
+    ///   can be behind, and a change whose range has no leader makes no progress. Where the leader
+    ///   names both ends of a change, it counts as a move between them, whoever asked for it.
     /// - A range that meta does not have, as the right half of a split has none at first, is not in
     ///   the view.
     ///
@@ -181,7 +196,8 @@ impl View {
                 range.leader = range.voters.contains(node).then_some(*node);
                 range.live = replica.live;
                 range.pending = if replica.changing {
-                    Some(Pending::Change)
+                    let ends = replica.swaps;
+                    Some(ends.map_or(Pending::Change, |(from, to)| range.swapping(from, to)))
                 } else {
                     replica.handing_over.then_some(Pending::HandOver)
                 };
@@ -685,9 +701,11 @@ mod tests {
         let follows = |range, term| ReplicaSummary {
             range: RangeId(range),
             term,
+            generation: 1,
             leads: false,
             quarantined: false,
             changing: false,
+            swaps: None,
             handing_over: false,
             live: true,
         };

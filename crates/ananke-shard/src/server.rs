@@ -98,7 +98,7 @@ use crate::registry::{self, Joining, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
 use crate::round::{Cores, HeldFor, Unheld};
 use crate::snapshot::{self, Identity, Snapshots};
-use crate::summary::NodeSummary;
+use crate::summary::{Described, NodeSummary};
 use crate::system::{self, FIRST_USER_RANGE, LeaseRecord, META_RANGE, MetaRecord, ROOT_RANGE};
 use crate::variant::{NodeVariant, NodeVariants};
 
@@ -1459,15 +1459,14 @@ impl<E: Environment> ServerHost<E> {
     /// read one after the other, since another task may hold one while it waits for the other.
     // D-246
     fn summary(&self, cores: &Cores) -> NodeSummary {
-        let live = |held: &RangeDescriptor| held.state == RangeState::Live;
-        let described: BTreeMap<_, _> = lock(&self.descriptors)
+        let mut described: BTreeMap<_, _> = lock(&self.descriptors)
             .iter()
-            .map(|(range, held)| (*range, live(held)))
+            .map(|(range, held)| (*range, Described::from(held)))
             .collect();
         let held: BTreeSet<_> = lock(&self.stores).keys().copied().collect();
-        NodeSummary::read(cores, self.on_a_reseed, |range| {
+        NodeSummary::read(cores, self.on_a_reseed, self.range_variants, |range| {
             let held = held.contains(&range);
-            held.then(|| described.get(&range).copied().unwrap_or(false))
+            held.then(|| described.remove(&range).unwrap_or_default())
         })
     }
 
