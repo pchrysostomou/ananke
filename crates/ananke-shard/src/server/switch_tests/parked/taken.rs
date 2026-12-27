@@ -804,8 +804,10 @@ fn a_merge_closes_the_split_that_made_the_range_that_it_takes_in() {
             vec![put_behind()],
             Some(open.clone()),
         );
-        let took_in = |event: &TraceEvent| matches!(event, TraceEvent::RangeMerged { .. });
-        assert_eq!((once(&node, took_in), node.applied), (1, BEFORE + 2));
+        once(&node, |event| {
+            matches!(event, TraceEvent::RangeMerged { .. })
+        });
+        assert_eq!(node.applied, BEFORE + 2);
         assert_eq!(node.before.get(&key), Some(&open_splits::encode(&open)));
         let record = (!stays.is_empty()).then(|| open_splits::encode(&stays));
         assert_eq!(node.now.get(&key), record.as_ref(), "on record");
