@@ -77,6 +77,8 @@
 //!   Two keep what let a write take effect twice around a split (#327, D-249):
 //!   [`RangeVariant::ClientTakesAnyRefusal`] the client's half, and
 //!   [`RangeVariant::SpanBeforeRecord`] the server's.
+//!   [`RangeVariant::RebalancerIgnoresTheCap`] counts nothing that is in flight, and is the
+//!   instrument of the check of the cap on moves (D-NNN).
 //!
 //! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the twenty
 //! instruments beside them are more than a `u32` has bits for, and the node's own set,

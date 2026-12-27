@@ -1305,8 +1305,10 @@ range 0 not yet deposed beside a new one — cost liveness, not safety: every mo
 change on the moved range's leader, one change is in flight per group, and a request
 for different voters while one is under way is refused (D-029,
 DECISIONS.md:1099-1104). The rebalancer's state is volatile; a new one starts by
-reading descriptors, and treats a move it did not start as in flight until it is done
-or until the move bound passes, when it traces the move abandoned (Q29).
+reading descriptors, and treats a move it did not start as in flight for as long as the
+range's leader says that a change is (Q29). The one before it traces its open moves
+abandoned as its office ends (D-NNN). If its node crashed it cannot, and nobody ends those
+moves in the trace yet.
 
 **A round (D-256).** A node runs the rebalancer's task only if it is configured with it.
 The host tells the task at every tick whether the node's replica of range 0 leads, and in
@@ -1317,8 +1319,8 @@ ranges 0 and 1. Those two have no record in range 1 (§1) and count as well, so 
 them from the descriptors of the same replicas. It asks every registered node what the node
 holds (Q31), and waits for the answers, but no longer than the minimum election timeout. A
 node that has not answered by then is silent for this round: no leader is handed to it, and
-none is taken from it. Then the task asks for the one leader transfer that the policy below
-names. It begins no moves yet. The first round comes some time after the node's start, 500
+none is taken from it. Then the task asks for the moves and for the one leader transfer that
+the policy below names (D-NNN). The first round comes some time after the node's start, 500
 ms if nothing else is set, so that the task does not move leaders that a starting cluster
 is still electing.
 
@@ -1327,6 +1329,14 @@ the task counts one as under way for two minimum election timeouts after it aske
 first saw the leader's word of it. It then leaves the range alone for five rounds, so that a
 transfer that never works does not take the place of the others, and after that the leader's
 word of that term counts for nothing.
+
+Nothing tells the rebalancer how a move ended either, so it looks in every round (D-NNN). The
+move goes on while the range's leader says that a change is in flight. Once the leader says
+that none is, the task asks it for the descriptor. With the new voters the move is done. With
+the old ones the same request goes out again, if the node that the replica goes to has just said
+that it holds nothing of the range. A move that is not done after 2 s is abandoned. Its change
+may still be in flight, so it takes up one of the four slots until the leader has said that none
+is. Then the range is left alone for five rounds, and after that the policy chooses anew.
 
 **What it optimises (SPEC §4: "range count and leader count").** For each node in range
 0's node records (Q8), the replicas it holds and the ranges it leads. The goal is SPEC's
@@ -1348,6 +1358,14 @@ every free move slot, in this order:
   id; move that replica from the first to the second. If there is no such range, the next
   two nodes are asked.
 
+No node takes part in more than two moves at once, be it as the one that receives the replica
+or as the one that leads the range and sends it (D-NNN). Either end costs the node's one
+`snapshot` task, which does one thing after the other. A node with two is full. A replica that
+has to leave its node waits while the emptiest node that can take it is full. When loads are
+evened out, the next two nodes are asked instead, but then a node that has its share gets
+nothing, or it would have to give the replica away again. A full node holds a move back only
+while others go on, so the policy rests where it would without this.
+
 After that it asks for at most one leader transfer:
 
 - Leaders: take the node leading the most and the node leading the fewest, if they differ
@@ -1355,6 +1373,13 @@ After that it asks for at most one leader transfer:
   second; ask its leader for a transfer to it (`Command::Transfer`, apply.rs:64-69;
   `TimeoutNow`, D-028). If there is none, the next two nodes are asked. The range takes no
   write until the other node leads, for one minimum election timeout at most (D-250).
+- If no two such nodes have such a range, a leader goes the longer way (D-NNN): the first node
+  hands a range to a third, which hands one of its own on, and so on until the second leads one
+  more. The nodes between lead as many as before. Of all such ways the shortest is taken, and
+  the step asks for its first transfer. The next step finds a way that is one transfer shorter,
+  or loads that are even. This is done only while no replica moves, since a move changes who
+  votes where: the way could be gone before its second transfer, and a straight one may open by
+  itself.
 
 A replica that leads its range is not moved. Its node hands the leadership over first, which
 is the step's one transfer, and a later step moves the replica. A node whose engine a re-seed
@@ -1369,8 +1394,8 @@ replicas whether the descriptor that it has applied is live (Q31, D-246). Before
 merge is then refused and the operator asks again, which costs an attempt and never safety
 (D-208).
 
-At most four moves are in flight across the cluster and one per range (Q30). The
-rebalancer learns the voters of each range from meta, which lags by one update. It asks
+At most four moves are in flight across the cluster, two per node and one per range (Q30,
+D-NNN). The rebalancer learns the voters of each range from meta, which lags by one update. It asks
 each node which replicas the node holds, which of them lead, which are quarantined, and
 where a change of voters or a hand-over is under way. The node answers from its memory, not
 from a Raft write (D-246). A move's completion it reads from the moved range's leader (Q31).
@@ -2466,8 +2491,9 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   once, at a tier chosen by measured cost within D-040's budget (Q30). It records
   without payloads or polls, raises its record cap, and runs the balance check of §8,
   checks 7 to 25, linearizability and the re-add window assertion (D-208), but not the
-  timer check (Q39). So far it has sixty ranges on three nodes, whose leaders alone are
-  spread out, and a small run on five (D-256).
+  timer check (Q39). So far it has sixty ranges on three nodes. In D-256's shapes their
+  leaders alone are spread out. In D-NNN's two empty nodes join and replicas move too, with
+  nothing in the way, or while a leader, a destination or the rebalancer's node goes away.
 
 | Variant | The rule it breaks | What catches it | Needs |
 |---|---|---|---|
@@ -2499,6 +2525,11 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `MoveNeverRetried` | §7: a rebalancer that finds the old voters after a bound traces the move abandoned and may begin it again; the variant keeps waiting on a change a leadership change abandoned (D-032), counted in flight, and traces nothing | the bound of §8 on a move being traced done or abandoned | `sim/move.rs`, a move begun again, whose leader crashes while it feeds the learner; the sharded sweep's leader crash during a learner's catch-up |
 | `RebalancerIgnoresLeaders` | SPEC §4: the rebalancer balances range count and leader count; the variant balances replicas only | the balance check of §8: leaders gathered where splits put them (Q21) stay there | `sim/balance.rs` |
 | `MetaOverwritesByArrival` | §1: the meta range keeps, per key, the descriptor of the highest generation; the variant stores each update as it arrives | check 16 at the first key whose named generation falls; the meta convergence bound of §8 when the regressed record names a range that no longer exists | `Fault::MetaReorder` |
+
+Beside the table, as a test instrument: `RebalancerIgnoresTheCap` (D-NNN). §7 has at most four
+moves in flight across the cluster and two per node. For the variant nothing in flight counts, so
+every round fills every slot. The check of the cap in `sim/balance.rs` names the first moment at
+which one rebalancer has a fifth move under way.
 
 The checks about time in §8 are bounds, not properties: chosen so the correct system
 never trips them over ten thousand seeds, as RAFT.md §5 chooses its own. A bound the
@@ -4054,8 +4085,9 @@ the loss is settled (RAFT.md §1, D-212).
 
 **Q29. Where the rebalancer runs.** _Tunable._ The rebalancer runs on the node whose
 replica of range 0 leads, for as long as it leads; a new leader's rebalancer reads
-descriptors and treats moves it did not start as in flight until done or until the move
-bound passes (traced abandoned). What it remembers ends with the lead. A leader transfer that
+descriptors and treats moves it did not start as in flight while the range's leader says so.
+What it remembers ends with the lead, and it traces the moves that are then open abandoned
+(D-NNN). A leader transfer that
 it did not ask for counts as under way for two minimum election timeouts after it first saw
 it, and its range is then left alone for five rounds (D-256). Reason: SPEC's
 "leaseholder-elected node" names a lease
@@ -4068,8 +4100,8 @@ removed and not re-seeded; asserted in a window after the add and in one after t
 each a bound after the later of that change and the end of the last fault (§8, D-242), the
 bound set from the worst gap measured on the correct system plus margin; ten nodes, adding an eleventh and
 removing a non-bootstrap node; Phase 2's network faults with every crash restarted; at
-most four moves across the cluster and one per range at once; tier chosen by measured
-cost within D-040's budget. Reason: SPEC.md:308 gives the number and nothing else, and a
+most four moves across the cluster, two per node (D-NNN) and one per range at once; tier chosen
+by measured cost within D-040's budget. Reason: SPEC.md:308 gives the number and nothing else, and a
 bound the correct system has not been measured against checks nothing (D-039).
 
 **Q31. What the rebalancer reads.** _Tunable._ The voters of each range from meta; which
@@ -4159,7 +4191,8 @@ ticks are held until then (§4).
 **Q42. How the rebalancer chooses a move.** _Tunable._ Start with §7's policy
 (most-loaded to least-loaded node if they differ by at least two, lowest id first among
 equals, one leader transfer in the same step, quarantine moves and then drains first; no
-random tie-break, D-241), each choice open until `sim/balance.rs` has measured move counts
+random tie-break, D-241; a leader through other nodes where none goes straight, D-NNN), each
+choice open until `sim/balance.rs` has measured move counts
 and convergence. Reason: SPEC names what is balanced, range count
 and leader count (SPEC.md:301-302), and not how, and the greedy pairing is one policy
 among several whose move counts and convergence times nobody has measured (§7).
