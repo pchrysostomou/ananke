@@ -203,6 +203,8 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
         local: Queue::new(),
         snaps: Queue::new(),
         engine_dir: PathBuf::from("/n1"),
+        base_dir: PathBuf::from("/n1"),
+        placeholders: Arc::default(),
         node_variants: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
         cores: Variants::default(),

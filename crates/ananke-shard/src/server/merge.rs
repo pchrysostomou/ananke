@@ -95,14 +95,14 @@ fn effect_of(
     };
     let effect = match entry {
         Entry::Begin(begin) => {
-            merge::begin(held, at, begin, index, Rules::ALL).map(|descriptor| Effect {
+            merge::begin(held, at, begin, index, rules).map(|descriptor| Effect {
                 descriptor,
                 record: None,
                 deed: None,
             })
         }
         Entry::Subsume(subsume) => {
-            let after = merge::subsume(held, at, subsume, index, Rules::ALL);
+            let after = merge::subsume(held, at, subsume, index, rules);
             after.map(|descriptor| {
                 let deed = TraceEvent::RangeSubsumed {
                     range,
