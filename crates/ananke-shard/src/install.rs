@@ -1850,7 +1850,9 @@ impl<E: Environment> Task<E> {
             Collection::Proven(proof) => {
                 let proves = match &proof.heir {
                     Some(heir) => {
-                        merge::second_proof(self.id, descriptor, heir, &self.holds(), Rules::ALL)
+                        let held = self.holds();
+                        self.knows_ends()
+                            && merge::second_proof(self.id, descriptor, heir, &held, Rules::ALL)
                     }
                     None => {
                         proof.excluded_at >= descriptor.generation
@@ -5270,6 +5272,28 @@ pub(crate) mod tests {
         let staged = completed(task, range, at);
         task.empty(&staged).await.expect("the directory is emptied");
         staged
+    }
+
+    /// The stream of `range` that [`completed`] left at its end names `open`, and the `raft` task hears
+    /// that it has ended.
+    // D-262
+    pub(crate) fn ends_and_names<E: Environment>(
+        task: &mut Task<E>,
+        range: RangeId,
+        open: Vec<OpenSplit>,
+    ) {
+        let inbound = task.receiving.get_mut(&(range, FOLLOWER));
+        inbound.expect("a stream has ended").open = open;
+        task.ready(range, FOLLOWER);
+    }
+
+    /// The sender of the stream of `range` asks again, as it does while a split goes first.
+    // D-262
+    pub(crate) fn asked_again<E: Environment>(task: &mut Task<E>, range: RangeId) {
+        let inbound = task.receiving.get_mut(&(range, FOLLOWER));
+        if inbound.is_some_and(|inbound| std::mem::take(&mut inbound.split_first)) {
+            task.ready(range, FOLLOWER);
+        }
     }
 
     /// `task` does the first of the jobs that wait. Whether there was one.

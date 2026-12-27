@@ -19,6 +19,8 @@ use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
 use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, first_merge, neighbours};
 use ananke_sim::merge::crash::Moment;
 use ananke_sim::merge::late::{Late, late_copy};
+use ananke_sim::merge::moved::{Ending, Moved, moved};
+use ananke_sim::merge::resplit::{Hears, Resplit, resplit};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
 use ananke_sim::shard::{meta_convergence_bound, meta_lags_of};
@@ -33,6 +35,13 @@ const SERVES: Duration = Duration::from_secs(3);
 /// of a frozen range asks once in every wait, which is a second here. So the bound has room for one more
 /// question that the network loses, and for two more entries that are sent again after 100 ms.
 const SERVES_WITH_A_LEADER_LOST: Duration = Duration::from_secs(4);
+/// The same where the leader that was lost is back as soon as its range has another one. The most of 1,000
+/// runs was 1.16 s (run 52145787801).
+// D-NNN
+const SERVES_WITH_A_LEADER_BACK: Duration = Duration::from_secs(2);
+/// The same with two neighbours that both ask. The most of 1,000 runs was 0.50 s (run 52145787801).
+// D-NNN
+const SERVES_WITH_TWO_THAT_ASK: Duration = Duration::from_secs(2);
 
 /// From the begin of each attempt, as its coordinator's node applied it, to the proposal of the `Merge` there.
 // D-NNN
@@ -328,7 +337,8 @@ fn holds(shape: Shape, ends: &[&[End]]) -> BTreeMap<Vec<End>, usize> {
     assert_eq!(never.count(), 0, "{shape:?}: a range never served again");
     let within = match shape {
         Shape::Alone => SERVES_COMPLETED,
-        Shape::Lost(..) | Shape::Back(..) => SERVES_WITH_A_LEADER_LOST,
+        Shape::Lost(..) => SERVES_WITH_A_LEADER_LOST,
+        Shape::Back(..) => SERVES_WITH_A_LEADER_BACK,
         _ => SERVES,
     };
     let longest = held.iter().flat_map(|shown| &shown.closed).flatten().max();
@@ -539,8 +549,8 @@ fn a_range_that_merges_to_its_right_is_not_taken_in_from_its_left() {
     assert!(!closed.contains(&None), "a range never served again");
     let longest = closed.iter().flatten().max();
     assert!(
-        longest <= Some(&SERVES),
-        "both ranges served again only after {longest:?}, and not within {SERVES:?}"
+        longest <= Some(&SERVES_WITH_TWO_THAT_ASK),
+        "both ranges served again only after {longest:?}, and not within {SERVES_WITH_TWO_THAT_ASK:?}"
     );
 }
 
@@ -899,6 +909,137 @@ fn a_server_that_was_away_across_the_merge_is_fed_and_serves_both_halves() {
     );
 }
 
+/// **Split again behind the merge.** The merged range was split at the old boundary or below it while a server
+/// was away that holds the right range frozen. So a new range has that one's keys. Where the server hears the
+/// new range first, its snapshot waits for as long as the server's own left range may still take the frozen
+/// one in. Then the frozen one goes, and as the leader of both ranges the server answers for both.
+// D-NNN, D-208
+#[test]
+fn a_new_range_over_a_frozen_one_waits_until_the_left_range_is_behind_the_merge() {
+    let shown = sweep(seeds(), |seed| {
+        let hears = [Hears::Left, Hears::New][usize::from(seed % 2 == 1)];
+        let Resplit {
+            run,
+            held_frozen,
+            causes,
+            waited,
+            by_the_new,
+            took,
+            read,
+            answered,
+        } = resplit(seed, hears, RangeVariants::correct());
+        run.check().expect("the run is right");
+        assert!(held_frozen, "seed {seed}: the right range is there, frozen");
+        assert_eq!(causes, [RangeRemovedCause::Replaced], "seed {seed}");
+        assert!(
+            waited > 0 || hears == Hears::Left,
+            "seed {seed}: the new range's snapshot did not wait"
+        );
+        let value = || Some(Some(Bytes::from_static(across::VALUE.as_bytes())));
+        assert_eq!(read, [value(), value()], "seed {seed}");
+        (hears, waited, by_the_new, took, answered)
+    });
+    for hears in [Hears::Left, Hears::New] {
+        let of: Vec<_> = shown.iter().filter(|run| run.0 == hears).collect();
+        let new = of.iter().filter(|run| run.2).count();
+        println!(
+            "split again behind the merge, {hears:?} first: {} seeds; the new range's snapshot waited in {}, \
+             {:?} times at most; the right range went for the new one in {new}, {:?} after the cut at most; the \
+             server answered both reads itself in {}",
+            of.len(),
+            of.iter().filter(|run| run.1 > 0).count(),
+            of.iter().map(|run| run.1).max(),
+            of.iter().map(|run| run.3).max(),
+            of.iter().filter(|run| run.4 == [true, true]).count()
+        );
+        assert!(
+            new > 0,
+            "{hears:?}: the new range's snapshot never ended it"
+        );
+    }
+}
+
+/// A run in which a server was moved out of both ranges before they merged, and what its two endings have in
+/// common: it was back with a live right range that never froze there, and clients read behind the merge.
+// D-NNN
+fn moved_out(seed: u64, ending: Ending) -> Moved {
+    let after = moved(seed, ending, RangeVariants::correct());
+    after.run.check().expect("the run is right");
+    assert!(
+        after.held_live,
+        "seed {seed}: the right range is there, live, and never froze there"
+    );
+    let value = || Some(Some(Bytes::from_static(across::VALUE.as_bytes())));
+    assert_eq!(after.read, [value(), value()], "seed {seed}");
+    after
+}
+
+/// **Moved out before the merge.** Two ranges merged without a server that has old replicas of both. It
+/// hears from the merged range's leader that the left one goes on without it and that the right one has
+/// ended. Both leave it, its next start has the mark of each, and it answers no client.
+// D-NNN, D-208
+#[test]
+fn a_server_that_was_moved_out_before_the_merge_hears_that_the_right_range_has_ended() {
+    let mut took = sweep(seeds(), |seed| {
+        let after = moved_out(seed, Ending::Outside);
+        let [left, right] = &after.gone;
+        let ended = (RangeRemovedCause::Ended, Some(u64::MAX));
+        assert_eq!(*right, [ended], "seed {seed}");
+        let [(RangeRemovedCause::Collected, Some(out))] = left[..] else {
+            panic!("seed {seed}: the left range left the server by {left:?}")
+        };
+        let (holds, marks) = after.restated.expect("the server starts again");
+        assert_eq!(marks, [(LEFT, out), (RIGHT, u64::MAX)], "seed {seed}");
+        assert!(
+            !holds.contains(&LEFT) && !holds.contains(&RIGHT),
+            "seed {seed}: the server starts with {holds:?}"
+        );
+        assert_eq!(
+            (after.served, after.answered),
+            (0, [false, false]),
+            "seed {seed}: it answers nobody"
+        );
+        after.took
+    });
+    took.sort_unstable();
+    println!(
+        "moved out before the merge: {} seeds; the right range left the server {:?} after the cut in the \
+         median, {:?} at most",
+        took.len(),
+        took.get(took.len() / 2),
+        took.last()
+    );
+}
+
+/// The same server gets its place in the merged range again as its cut ends. The snapshot ends its old
+/// replica of the right range. The leader counts the server as caught up only behind the merge and with
+/// that replica gone, and then the server answers both halves.
+// D-NNN, D-208
+#[test]
+fn a_server_that_was_moved_out_before_the_merge_is_fed_when_it_is_taken_in_again() {
+    let took = sweep(seeds(), |seed| {
+        let after = moved_out(seed, Ending::Back);
+        let replaced = vec![(RangeRemovedCause::Replaced, None)];
+        assert_eq!(after.gone, [vec![], replaced], "seed {seed}");
+        let (merge, counted) = (after.merge, &after.caught_up);
+        assert!(!counted.is_empty(), "seed {seed}: no leader counted it");
+        for (index, fed) in counted {
+            assert!(
+                *index > merge && *fed,
+                "seed {seed}: it counts at {index} with the merge at {merge}, the right range gone: {fed}"
+            );
+        }
+        (after.took, after.answered)
+    });
+    let itself = took.iter().filter(|(_, by)| *by == [true, true]).count();
+    println!(
+        "moved out before the merge and taken in again: {} seeds; the right range left the server at most \
+         {:?} after the cut; it answered both reads itself in {itself}",
+        took.len(),
+        took.iter().map(|(took, _)| took).max(),
+    );
+}
+
 /// **Shape (b) of SHARD.md §10.** One replica of the right range is behind, so the attempt is given up and
 /// the right range is freed. It still serves the key that was written while the server was cut off, although
 /// that server leads the left range now.
@@ -965,6 +1106,8 @@ fn a_merge_before_every_right_replica_has_come_to_the_freeze_is_seen() {
 
 /// What a node that failed says of the two ranges once it runs again, and how the run went on.
 struct StartedAgain {
+    /// When the node crashed, where one did.
+    moment: Option<Moment>,
     /// From the first server that took the right range in until the meta range named the left one for the keys of
     /// both.
     named: Duration,
@@ -986,7 +1129,8 @@ fn started_again(after: &After) -> Result<StartedAgain, String> {
         } => Some(end),
         _ => None,
     });
-    let has_both = crash.is_some_and(|(_, moment)| moment == Moment::Committed);
+    let moment = crash.map(|(_, moment)| moment);
+    let has_both = moment == Some(Moment::Committed);
     let mut first = BTreeMap::new();
     let (mut right, mut merged) = (0, [0, 0]);
     for (at, record) in run.records.iter().enumerate() {
@@ -1017,7 +1161,7 @@ fn started_again(after: &After) -> Result<StartedAgain, String> {
     if (right > 0) != has_both {
         return Err(failed(&format!("{right} records of the right range")));
     }
-    let traced = match crash.map(|(_, moment)| moment) {
+    let traced = match moment {
         Some(Moment::Committed) => [0, 1],
         Some(Moment::Synced) => [0, 0],
         Some(Moment::Traced) => [1, 0],
@@ -1028,21 +1172,26 @@ fn started_again(after: &After) -> Result<StartedAgain, String> {
     }
     let named = meta_names_it_after(run).ok_or_else(|| failed("meta does not name it"))?;
     Ok(StartedAgain {
+        moment,
         named,
         split_open: run.split_open,
     })
 }
 
 /// Reads one run of every seed, says what they showed, and asks that meta named the merged range in time.
+/// Gives back how many runs had a crash before the entry's batch, between the batch and its record, and after
+/// the record.
 // D-NNN
-fn all_started_again(what: &str, run: impl Fn(u64) -> After + Sync) {
+fn all_started_again(what: &str, run: impl Fn(u64) -> After + Sync) -> [usize; 3] {
     let shown = sweep(seeds(), |seed| started_again(&run(seed)));
     let failed: Vec<&String> = shown.iter().filter_map(|one| one.as_ref().err()).collect();
     let held: Vec<&StartedAgain> = shown.iter().filter_map(|one| one.as_ref().ok()).collect();
     let (named, median) = span(held.iter().map(|one| one.named).collect());
+    let at = |moment| held.iter().filter(|one| one.moment == Some(moment)).count();
+    let moments = [Moment::Committed, Moment::Synced, Moment::Traced].map(at);
     println!(
-        "{what}: {} seeds, {} failed; meta named the merged range after {named:?} at most, {median:?} in the \
-         median; refused with an open split {}",
+        "{what}: {} seeds, {} failed; crashes before the batch, before its record and after it {moments:?}; meta \
+         named the merged range after {named:?} at most, {median:?} in the median; refused with an open split {}",
         shown.len(),
         failed.len(),
         held.iter().map(|one| one.split_open).sum::<usize>()
@@ -1052,6 +1201,7 @@ fn all_started_again(what: &str, run: impl Fn(u64) -> After + Sync) {
         named <= Some(meta_convergence_bound()),
         "{what}: meta named the merged range only after {named:?}"
     );
+    moments
 }
 
 /// A node crashes at the entry `Merge`. If the entry's batch is on its disk it starts with the merged range
@@ -1059,7 +1209,8 @@ fn all_started_again(what: &str, run: impl Fn(u64) -> After + Sync) {
 // D-NNN
 #[test]
 fn a_node_that_crashes_at_a_merge_starts_with_both_ranges_or_with_the_merged_one() {
-    all_started_again("a crash at the merge", crash_at_the_merge);
+    let moments = all_started_again("a crash at the merge", crash_at_the_merge);
+    assert!(!moments.contains(&0), "a moment had no run: {moments:?}");
 }
 
 /// The configuration names the range that was merged away, and every node starts again. No node makes that range

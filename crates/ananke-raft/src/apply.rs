@@ -898,7 +898,8 @@ mod tests {
 
     /// A write that names a generation is the write as it was with nine bytes in front, and one that
     /// names none has not changed. The form holds a write and nothing else. Its tag is the first
-    /// that a build without the fence has no command for, so such a build refuses it.
+    /// that a build without the fence has no command for, so such a build refuses the request that has
+    /// it, and it stands still at the `Merge` that comes before the first such entry.
     // D-NNN
     #[test]
     fn a_write_names_its_generation_in_front_and_no_other_command_can() {

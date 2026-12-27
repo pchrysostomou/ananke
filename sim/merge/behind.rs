@@ -125,19 +125,24 @@ impl Pair {
 
     /// The operator gives [`LEFT`]'s lead to `server`, again until it has it.
     pub(super) fn leads_next(&mut self, server: u64) {
+        self.leads(LEFT, server);
+    }
+
+    /// The operator gives `range`'s lead to `server`, again until it has it.
+    pub(super) fn leads(&mut self, range: u64, server: u64) {
         let limit = self.cluster.sim.now() + STUCK;
         while self.cluster.sim.now() < limit {
-            if raft::leader_of_range(&self.cluster.sim, LEFT) == server {
+            if raft::leader_of_range(&self.cluster.sim, range) == server {
                 return;
             }
             let from = self.cluster.sim.trace_len();
-            self.send(LEFT, Command::Transfer { to: server });
+            self.send(range, Command::Transfer { to: server });
             watch(&mut self.cluster.sim, from, AGAIN * 3, SLICE, |record| {
-                matches!(record.event, TraceEvent::RaftLeader { server: of, range: LEFT, .. }
-                    if of == server)
+                matches!(record.event, TraceEvent::RaftLeader { server: of, range: led, .. }
+                    if of == server && led == range)
                 .then_some(())
             });
         }
-        self.give_up("the server that was behind never led the left range")
+        self.give_up(&format!("server {server} never led range {range}"))
     }
 }
