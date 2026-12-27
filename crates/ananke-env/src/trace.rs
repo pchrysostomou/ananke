@@ -1547,7 +1547,7 @@ pub enum TraceEvent {
         index: u64,
         /// The merge's right generation.
         generation: u64,
-        /// The voters at the subsume.
+        /// The voters that the entry names. They are the range's own, or it takes no effect.
         voters: Vec<u64>,
     },
     /// A replica of L applied a `Merge` that took effect (SHARD.md §6).
@@ -1594,6 +1594,28 @@ pub enum TraceEvent {
         right: u64,
         /// The index it stopped below.
         index: u64,
+    },
+    /// The coordinator of a merge, which is L's leader, proposed the end of an attempt: its core
+    /// has appended the entry (SHARD.md §6, "When a coordinator may propose"). Traced right after
+    /// the entry's [`TraceEvent::RaftProposed`], which does not say what the entry is.
+    // D-261
+    RangeMergeProposed {
+        /// The proposer.
+        server: u64,
+        /// The left range, in whose log the entry stands.
+        range: u64,
+        /// The right range.
+        right: u64,
+        /// The merge attempt's index.
+        begun: u64,
+        /// Which of the two entries it is.
+        end: MergeEnd,
+        /// The entry's index.
+        index: u64,
+        /// The term in which the proposer led.
+        term: u64,
+        /// Whether the proposer had applied an entry of that term by then.
+        own_term_applied: bool,
     },
     /// A replica of R applied an `Unfreeze` that took effect (SHARD.md §6).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
@@ -2288,6 +2310,28 @@ impl RebalancePhase {
             RebalancePhase::Began => "began",
             RebalancePhase::Done => "done",
             RebalancePhase::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// The entry that ends an attempt at a merge, one way or the other:
+/// [`TraceEvent::RangeMergeProposed`].
+// D-261
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MergeEnd {
+    /// `Merge`: the left range takes the right one in.
+    Merge,
+    /// `MergeAbort`: the attempt is given up.
+    Abort,
+}
+
+impl MergeEnd {
+    /// The name the moirae bridge writes.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MergeEnd::Merge => "merge",
+            MergeEnd::Abort => "abort",
         }
     }
 }

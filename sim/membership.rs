@@ -646,6 +646,7 @@ pub fn node_server_config(
         snapshot_cap: crate::ranges::SNAPSHOT_CAP,
         id_block: crate::ranges::ID_BLOCK,
         refill_at: crate::ranges::REFILL_AT,
+        merge_wait: None,
         node,
         // D-105: the range layer's set beside the node's.
         // PROPOSED(D-108): `AnyFreshNodeBootstraps` is the one range-layer variant this

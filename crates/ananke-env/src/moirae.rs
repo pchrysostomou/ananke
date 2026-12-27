@@ -63,6 +63,7 @@
 //! | `RaftAnswerBeyondLog`                   | `log` `ananke.raft.answer-beyond-log`         |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
+//! | `RangeMergeProposed`                     | `log` `ananke.range.merge-proposed`           |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
 //! | `RangeUnheldAnswered`                    | `log` `ananke.range.unheld-answered`          |
 //! | `RangeDescriptorRead` / `RangeCollectionAnswered` / `RangeCollectionRefused` | `log` `ananke.range.descriptor-read` / `.collection-answered` / `.collection-refused` |
@@ -1836,6 +1837,28 @@ fn convert(
                 ("range", int(*range)),
                 ("right", int(*right)),
                 ("index", int(*index)),
+            ])),
+        ),
+        TraceEvent::RangeMergeProposed {
+            server,
+            range,
+            right,
+            begun,
+            end,
+            index,
+            term,
+            own_term_applied,
+        } => log(
+            "ananke.range.merge-proposed",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("right", int(*right)),
+                ("begun", int(*begun)),
+                ("end", Json::str(end.as_str())),
+                ("index", int(*index)),
+                ("term", int(*term)),
+                ("ownTermApplied", Json::Bool(*own_term_applied)),
             ])),
         ),
         TraceEvent::RangeUnfrozen {

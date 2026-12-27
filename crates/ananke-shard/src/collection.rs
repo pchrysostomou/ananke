@@ -312,8 +312,8 @@ pub(crate) fn refusal(core: &Raft, read: &CollectionRead) -> Option<CollectionRe
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mark {
     /// The generation of the answer that told the node it was out. No state of the range from
-    /// below it is taken again. `u64::MAX` stands for *never*: the range has ended. A generation
-    /// grows by one at a time and does not come there.
+    /// below it is taken again. At [`NEVER`] none is: the range has ended. A generation grows by one
+    /// at a time and does not come there.
     pub(crate) excluded_at: u64,
     /// The last term that the replica stood in.
     pub(crate) term: Term,
@@ -321,7 +321,18 @@ pub(crate) struct Mark {
     pub(crate) vote: Option<ServerId>,
 }
 
+/// The generation of a mark that refuses every state: the range has ended, as one that a merge took
+/// in, and no node makes a replica of it again (SHARD.md §6).
+// D-260: one way to take a replica off a node.
+pub(crate) const NEVER: u64 = u64::MAX;
+
 impl Mark {
+    /// Whether the range has ended for good.
+    // D-260: one way to take a replica off a node.
+    pub(crate) fn never(self) -> bool {
+        self.excluded_at == NEVER
+    }
+
     /// What two marks of one range say together: the later removal, and the later term with the
     /// vote given in it. In one term a vote counts over none. Neither number goes down.
     // D-211
@@ -355,6 +366,14 @@ impl Marks {
     /// The mark of `range`, where this node has collected a replica of it.
     pub(crate) fn of(&self, range: RangeId) -> Option<Mark> {
         lock(&self.0).get(&range).copied()
+    }
+
+    /// Whether `range` has ended for good on this node, as one that a merge took in. No message of
+    /// it is answered and no chunk of it is staged. Where the merge has not applied yet its leader
+    /// goes on, and still writes to this node.
+    // D-260: one way to take a replica off a node.
+    pub(crate) fn ended(&self, range: RangeId) -> bool {
+        self.of(range).is_some_and(Mark::never)
     }
 
     /// Every marked range with the generation of its mark, in order of the ranges: what a start

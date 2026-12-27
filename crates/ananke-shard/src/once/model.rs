@@ -21,35 +21,70 @@
 //! **What bounds it.** The [`Budget`]: three sends, two elections, a log of four entries, and at
 //! most one each of a compaction, a range given up and a restart. The tests take these troubles in
 //! turn. Searches with a larger limit have run two elections, a compaction and a range given up
-//! together (20,196,389 states), three elections (9,011,835), four sends with two elections
+//! together (18,959,811 states), three elections (9,011,835), four sends with two elections
 //! (2,489,860), and another client's write with two (28,919,634), with the same verdict. Not in it:
-//! time, a merge, a second split, and a record trimmed for its size. Its three voters never change, a
+//! time, a second split, and a record trimmed for its size. Its three voters never change, a
 //! range that was given up does not come back, and no snapshot replaces a log. Here an entry that
 //! another one has replaced never commits, so the model says nothing of [`Places`]. The host's tests
 //! have the orders in which such an entry comes back.
 //!
+//! **A merge** (SHARD.md §6, D-259). In place of the split the range is frozen, so that its left
+//! neighbour can take it in. The freeze ends if the merge is given up. If not, each server applies
+//! the merge in its own time once all three are frozen, and has no replica of the range then. A
+//! frozen range refuses every write, and [`Rules::frozen`] is what the client makes of that. Its
+//! next number goes to one place that does every write at once: that stands for the range that took
+//! this one in, or for this one once it is free. A range that gets back keys which it had lost by a
+//! split is not here: a request from before the split would have to be refused there. Larger
+//! settings were searched once, with the same verdict: one merge with a compaction and a range given
+//! up (93,106,273 states), with two elections (47,142,879) and with four sends (7,242,324), and two
+//! tries to merge with an election (12,891,614) or with a compaction and a range given up
+//! (19,178,204).
+//!
 //! **What waits for the night.** A debug build takes about 10 µs for a state. So a change runs the
-//! searches that together have 1.9 million states, and a tier of a thousand seeds or more runs all
-//! of them, 12.2 million ([`at_night`]). Every test asks its question at both. Each says what it
+//! searches that together have 2.9 million states, and a tier of a thousand seeds or more runs all
+//! of them, 21.6 million ([`at_night`]). Every test asks its question at both. Each says what it
 //! leaves to the night.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+use ananke_env::RangeState;
 use ananke_raft::apply::Outcome;
+use bytes::Bytes;
 
 use super::*;
 
 const NODES: usize = 3;
 const LOG: usize = 4;
-/// More states than this and a setting is too large for a debug build.
+/// More states than this and a setting is too large, by day for a debug build.
 const MOST: usize = 3_000_000;
+const MOST_AT_NIGHT: usize = 5_000_000;
 
-/// What a log entry is. It is stored as its term times four and this, and zero is no entry.
+/// What a log entry is. It is stored as its term times [`KINDS`] and this, and zero is no entry.
 const WRITE: u8 = 1;
 const OTHER: u8 = 2;
 const SPLIT: u8 = 3;
+/// The range is frozen for a merge, and free again (SHARD.md §6).
+const FREEZE: u8 = 4;
+const THAW: u8 = 5;
+/// An entry of a leader's own, with no effect: it commits what stands before it.
+const OWN: u8 = 6;
+const KINDS: u8 = 8;
+
+const fn kind(entry: u8) -> u8 {
+    entry % KINDS
+}
+
+const fn term_of(entry: u8) -> u8 {
+    entry / KINDS
+}
+
+/// The last entry of a merge in `log`: the range is frozen behind a [`FREEZE`].
+fn last_of_merge(log: &[u8]) -> Option<u8> {
+    let of_merge = |what: &u8| matches!(*what, FREEZE | THAW);
+    log.iter().rev().map(|entry| kind(*entry)).find(of_merge)
+}
 
 /// The rules that a run has. Without one, the code before D-249 decides in its place.
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +100,21 @@ struct Rules {
     /// In place of `closed`, a write that was refused with a send open goes to the right half under
     /// its old number: the other way that was looked at, and not taken.
     old_number: bool,
+    /// The client's: what the refusal of a frozen range is to it.
+    frozen: Frozen,
+}
+
+/// What a client makes of a refusal by a range that is frozen for a merge (D-259).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Frozen {
+    /// What [`is_final`] says: it is not final, and the write goes again, to the same range and
+    /// under the same number. A new number waits for the refusal of a server that has applied the
+    /// merge.
+    AsksAgain,
+    /// As final as the refusal of a range that has lost the key by a split.
+    Final,
+    /// Final as soon as meta names another range for the key.
+    FinalOnceMerged,
 }
 
 const ALL: Rules = Rules {
@@ -73,6 +123,7 @@ const ALL: Rules = Rules {
     attributed: true,
     closed: true,
     old_number: false,
+    frozen: Frozen::AsksAgain,
 };
 
 /// How many of each trouble a run may meet.
@@ -84,6 +135,10 @@ struct Budget {
     given_up: u8,
     restarts: u8,
     others: u8,
+    /// The range does not split. It is frozen for a merge, at most `freezes` times, and is freed
+    /// again or taken in. A new leader begins with an entry of its own.
+    merge: bool,
+    freezes: u8,
 }
 
 const QUIET: Budget = Budget {
@@ -93,6 +148,8 @@ const QUIET: Budget = Budget {
     given_up: 1,
     restarts: 0,
     others: 0,
+    merge: false,
+    freezes: 0,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -109,6 +166,8 @@ struct Node {
     owes: Option<(u8, u8)>,
     /// It gave the range up.
     gone: bool,
+    /// It has applied the merge: the range is part of another one there.
+    merged: bool,
 }
 
 impl Node {
@@ -118,19 +177,41 @@ impl Node {
 
     fn last(&self) -> (u8, usize) {
         let len = self.len();
-        (if len == 0 { 0 } else { self.log[len - 1] / 4 }, len)
+        (
+            if len == 0 {
+                0
+            } else {
+                term_of(self.log[len - 1])
+            },
+            len,
+        )
     }
 
     /// What `Raft::term_at` answers.
     fn term_at(&self, index: u8) -> Option<Term> {
         (index >= self.snap && usize::from(index) <= self.len() && index > 0)
-            .then(|| Term::from(self.log[usize::from(index) - 1] / 4))
+            .then(|| Term::from(term_of(self.log[usize::from(index) - 1])))
     }
 
     fn has_split(&self) -> bool {
         self.log[..usize::from(self.applied)]
             .iter()
-            .any(|entry| entry % 4 == SPLIT)
+            .any(|entry| kind(*entry) == SPLIT)
+    }
+
+    /// Whether the range is frozen, by what it has applied.
+    fn frozen(&self) -> bool {
+        last_of_merge(&self.log[..usize::from(self.applied)]) == Some(FREEZE)
+    }
+
+    /// Whether it is frozen and its log has nothing that will free it.
+    fn stays_frozen(&self) -> bool {
+        self.frozen() && last_of_merge(&self.log[usize::from(self.applied)..]).is_none()
+    }
+
+    /// Whether it still has a replica of the range.
+    fn has_range(&self) -> bool {
+        !self.gone && !self.merged
     }
 
     fn stands(&self) -> bool {
@@ -156,22 +237,64 @@ impl Node {
     }
 }
 
-/// What a server says. A replica's refusal for its span, and one of a node without the range.
+/// What a server says. A replica's refusal for its span, which is also that of a node on which the
+/// range is part of another one, a refusal of a node without the range, and one of a frozen range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Says {
     NotLeader,
     Span,
     Unheld,
     Done,
+    Frozen,
 }
 
-const SAYS: [Says; 4] = [Says::NotLeader, Says::Span, Says::Unheld, Says::Done];
+const SAYS: [Says; 5] = [
+    Says::NotLeader,
+    Says::Span,
+    Says::Unheld,
+    Says::Done,
+    Says::Frozen,
+];
+
+/// How many things a server can say: that many bits of [`State::said`] belong to one slot.
+const WAYS: u8 = SAYS.len() as u8;
+
+/// The key of W, and the range that the client asks for, by a descriptor of generation 1.
+const KEY: &[u8] = b"m";
+const ASKED: RangeId = RangeId(2);
 
 impl Says {
+    /// The descriptors in the refusal of a server: its own of the range that was asked, and that of
+    /// the range which has the key now, where it has them.
+    fn refusal(self, merge: bool) -> Vec<RangeDescriptor> {
+        let held = |range, start, end, generation| RangeDescriptor {
+            range,
+            start: Bytes::from_static(start),
+            end: Bytes::from_static(end),
+            generation,
+            voters: Vec::new(),
+            state: RangeState::Live,
+        };
+        match self {
+            Says::Span if merge => vec![held(RangeId(1), b"a", b"z", 2)],
+            Says::Span => vec![held(ASKED, b"g", KEY, 2), held(RangeId(3), KEY, b"z", 2)],
+            Says::Frozen => vec![RangeDescriptor {
+                state: RangeState::Subsumed {
+                    into: 1,
+                    into_start: Bytes::from_static(b"a"),
+                    begun: 1,
+                    index: 1,
+                },
+                ..held(ASKED, b"g", b"z", 1)
+            }],
+            Says::NotLeader | Says::Unheld | Says::Done => Vec::new(),
+        }
+    }
+
     fn reply(self) -> Reply {
         match self {
             Says::NotLeader => Reply::NotLeader { leader: None },
-            Says::Span | Says::Unheld => Reply::RangeMismatch {
+            Says::Span | Says::Unheld | Says::Frozen => Reply::RangeMismatch {
                 descriptors: Vec::new(),
             },
             Says::Done => Reply::Outcome(Outcome::Done),
@@ -194,14 +317,16 @@ struct State {
     nodes: [Node; NODES],
     /// The committed log.
     done: [u8; LOG],
-    /// The right half's leader and the writes that took effect there, by number.
+    /// The right half's leader and the writes that took effect there, by number. In a run with a
+    /// merge it stands for the range that the client writes in next: the one that takes this one
+    /// in, or this one once it is free again.
     right: Option<u8>,
     applied_right: [u8; LOG],
-    /// Bit `number * 3 + server`: a request was sent. Number 0 names the left half, by which the
-    /// client knows the range, and the others the right one.
-    sent: u16,
-    /// Bit `(number * 3 + server) * 4 + what`: an answer was sent.
-    said: u64,
+    /// For each server, bit `number`: a request was sent to it. Number 0 names the left half, by
+    /// which the client knows the range, and the others the right one.
+    sent: [u8; NODES],
+    /// For each server, bit `number * WAYS + what`: it has sent this answer.
+    said: [u32; NODES],
     client: Client,
     number: u8,
     range_right: bool,
@@ -224,6 +349,9 @@ enum Step {
         next: u8,
     },
     Split(u8),
+    Freeze(u8),
+    Thaw(u8),
+    Merge(u8),
     Other(u8),
     Copy {
         from: u8,
@@ -256,6 +384,13 @@ impl fmt::Display for Step {
                 name(next)
             ),
             Step::Split(at) => write!(f, "{} proposes the split", name(at)),
+            Step::Freeze(at) => write!(f, "{} proposes the freeze", name(at)),
+            Step::Thaw(at) => write!(
+                f,
+                "the merge is given up, {} proposes to free the range",
+                name(at)
+            ),
+            Step::Merge(at) => write!(f, "{} applies the merge", name(at)),
             Step::Other(at) => write!(f, "the other client's write is proposed by {}", name(at)),
             Step::Copy { from, to } => write!(f, "{}'s log reaches {}", name(from), name(to)),
             Step::Apply(at) => write!(f, "{} applies its next entry", name(at)),
@@ -295,8 +430,8 @@ impl State {
             done: [0; LOG],
             right: None,
             applied_right: [0; LOG],
-            sent: 0,
-            said: 0,
+            sent: [0; NODES],
+            said: [0; NODES],
             client: Client::Waits,
             number: 0,
             range_right: false,
@@ -317,7 +452,7 @@ impl State {
         self.left.sends -= 1;
         self.target = to;
         self.under.0 += 1;
-        self.sent |= 1 << (self.slot() * 3 + to);
+        self.sent[usize::from(to)] |= 1 << self.slot();
     }
 
     /// Where a request of the current number and range stands in `sent`: the old number at the right
@@ -330,19 +465,32 @@ impl State {
         }
     }
 
+    /// Whether the merge is done: a server has applied it.
+    fn is_merged(&self) -> bool {
+        self.nodes.iter().any(|node| node.merged)
+    }
+
     fn says(&mut self, slot: u8, from: u8, says: Says) {
-        self.said |= 1 << ((slot * 3 + from) * 4 + says as u8);
+        self.said[usize::from(from)] |= 1 << (slot * WAYS + says as u8);
     }
 
     /// The effects of the client's write and of the other's on the key, in order: the committed
-    /// entries before the split, and then the right half's.
+    /// entries before the split that did not find the range frozen, and then the right half's.
     fn effects(&self) -> Vec<u8> {
-        self.done
-            .iter()
-            .take_while(|entry| **entry != 0 && *entry % 4 != SPLIT)
-            .map(|entry| if entry % 4 == WRITE { 10 } else { OTHER })
-            .chain(self.applied_right.into_iter().filter(|entry| *entry != 0))
-            .collect()
+        let mut frozen = false;
+        let mut effects = Vec::new();
+        for entry in self.done.into_iter().take_while(|entry| *entry != 0) {
+            match kind(entry) {
+                SPLIT => break,
+                FREEZE => frozen = true,
+                THAW => frozen = false,
+                WRITE if !frozen => effects.push(10),
+                OTHER if !frozen => effects.push(OTHER),
+                _ => {}
+            }
+        }
+        effects.extend(self.applied_right.into_iter().filter(|entry| *entry != 0));
+        effects
     }
 
     fn harm(&self) -> Option<Harm> {
@@ -371,9 +519,11 @@ impl State {
         for leader in self.nodes.iter().filter(|node| node.leads) {
             for len in (1..=leader.len()).rev() {
                 let held = |node: &&Node| {
-                    node.term == leader.term && !node.gone && node.log[..len] == leader.log[..len]
+                    node.term == leader.term
+                        && node.has_range()
+                        && node.log[..len] == leader.log[..len]
                 };
-                if leader.log[len - 1] / 4 == leader.term
+                if term_of(leader.log[len - 1]) == leader.term
                     && self.nodes.iter().filter(held).count() * 2 > NODES
                 {
                     if self.done[len - 1] == 0 {
@@ -391,16 +541,16 @@ impl State {
     /// sends nothing more reads outcomes alone. No order of events is lost by it.
     fn forget(&mut self) {
         let mut read = 0;
-        for from in 0..NODES as u8 {
-            for says in SAYS {
-                if self.client == Client::Waits
-                    || (self.client == Client::Unknown && says == Says::Done)
-                {
-                    read |= 1 << ((self.slot() * 3 + from) * 4 + says as u8);
-                }
+        for says in SAYS {
+            if self.client == Client::Waits
+                || (self.client == Client::Unknown && says == Says::Done)
+            {
+                read |= 1 << (self.slot() * WAYS + says as u8);
             }
         }
-        self.said &= read;
+        for said in &mut self.said {
+            *said &= read;
+        }
         if self.client != Client::Waits {
             self.left.sends = 0;
             self.under = (0, 0);
@@ -413,7 +563,7 @@ impl State {
         let node = &mut self.nodes[at];
         let len = node.len();
         (len < LOG).then(|| {
-            node.log[len] = node.term * 4 + what;
+            node.log[len] = node.term * KINDS + what;
             (len as u8 + 1, node.term)
         })
     }
@@ -437,18 +587,29 @@ impl State {
             return Some(());
         }
         let node = self.nodes[n];
-        if node.gone {
+        if !node.has_range() {
             if rules.kept && node.record.is_some() {
                 return None;
             }
-            self.says(slot, at, Says::Unheld);
+            // After the merge the answer names the range that has the key now.
+            let says = if node.merged {
+                Says::Span
+            } else {
+                Says::Unheld
+            };
+            self.says(slot, at, says);
             return Some(());
         }
-        if rules.record && node.stands() {
+        // In a frozen range every record stands: the freeze can end, and the entry come back then.
+        if rules.record && (node.stands() || node.frozen() && node.record.is_some()) {
             return None;
         }
         if node.has_split() {
             self.says(slot, at, Says::Span);
+            return Some(());
+        }
+        if node.frozen() {
+            self.says(slot, at, Says::Frozen);
             return Some(());
         }
         // Before D-249: after the span, and only while the entry is in the log.
@@ -486,10 +647,17 @@ impl State {
             return Some(());
         }
         // A server that does not lead names another one, and one without the range is not asked
-        // again. The right half can be led by the server that refused.
-        if self.client != Client::Waits || (from_target && next == from && says != Says::Span) {
+        // again. The right half can be led by the server that refused, and a frozen range serves
+        // again at the server that said so.
+        let may_stay = matches!(says, Says::Span | Says::Frozen);
+        if self.client != Client::Waits || (from_target && next == from && !may_stay) {
             return None;
         }
+        let is_last = match (says, rules.frozen) {
+            (Says::Frozen, Frozen::Final) => true,
+            (Says::Frozen, Frozen::FinalOnceMerged) => self.is_merged(),
+            _ => is_final(&says.refusal(self.left.merge), ASKED, 1, KEY),
+        };
         match says {
             Says::NotLeader => self.send(next),
             Says::Unheld => {
@@ -500,10 +668,12 @@ impl State {
                     self.client = Client::Unknown;
                 }
             }
+            // Neither the write's number nor its range changes.
+            _ if !is_last => self.send(next),
             _ => {
                 let mut sends = Sends::default();
-                for to in (0..NODES as u8).filter(|to| self.sent & (1 << (slot * 3 + to)) != 0) {
-                    sends.sent(0, u64::from(to));
+                for to in (0..NODES).filter(|to| self.sent[*to] & (1 << slot) != 0) {
+                    sends.sent(0, to as u64);
                 }
                 if met || (rules.closed && !sends.all_went_to(u64::from(self.target))) {
                     self.client = Client::Unknown;
@@ -535,10 +705,44 @@ impl State {
             }
             Step::Split(at) => {
                 let node = self.nodes[usize::from(at)];
-                if !node.leads || node.log.iter().any(|entry| entry % 4 == SPLIT) {
+                if self.left.merge
+                    || !node.leads
+                    || node.log.iter().any(|entry| kind(*entry) == SPLIT)
+                {
                     return None;
                 }
                 state.append(usize::from(at), SPLIT)?;
+            }
+            Step::Freeze(at) => {
+                state.left.freezes = self.left.freezes.checked_sub(1)?;
+                let node = self.nodes[usize::from(at)];
+                if !node.leads || last_of_merge(&node.log) == Some(FREEZE) {
+                    return None;
+                }
+                state.append(usize::from(at), FREEZE)?;
+            }
+            Step::Thaw(at) => {
+                let node = self.nodes[usize::from(at)];
+                if !node.leads || !node.stays_frozen() || self.is_merged() {
+                    return None;
+                }
+                state.append(usize::from(at), THAW)?;
+            }
+            // The first server applies it once every replica is frozen, and only where nobody has
+            // begun to free the range: a merge is given up or done, never both.
+            Step::Merge(at) => {
+                let mut replicas = self.nodes.iter().filter(|node| node.has_range());
+                let node = &mut state.nodes[usize::from(at)];
+                if !node.has_range()
+                    || !(self.is_merged() || replicas.all(|node| node.stays_frozen()))
+                {
+                    return None;
+                }
+                node.record = node.record.filter(|_| !node.is_gone());
+                node.merged = true;
+                node.leads = false;
+                node.owes = None;
+                state.right = self.right.or(Some(at));
             }
             Step::Other(at) => {
                 state.left.others = self.left.others.checked_sub(1)?;
@@ -546,7 +750,7 @@ impl State {
                 if self.right == Some(at) {
                     let free = self.applied_right.iter().position(|entry| *entry == 0)?;
                     state.applied_right[free] = OTHER;
-                } else if node.leads && !node.has_split() {
+                } else if node.leads && !node.has_split() && !node.frozen() {
                     state.append(usize::from(at), OTHER)?;
                 } else {
                     return None;
@@ -555,7 +759,7 @@ impl State {
             Step::Copy { from, to } => {
                 let leader = self.nodes[usize::from(from)];
                 let node = &mut state.nodes[usize::from(to)];
-                if !leader.leads || node.gone || node.term > leader.term || from == to {
+                if !leader.leads || !node.has_range() || node.term > leader.term || from == to {
                     return None;
                 }
                 node.term = leader.term;
@@ -570,30 +774,40 @@ impl State {
             Step::Apply(at) => {
                 let node = &mut state.nodes[usize::from(at)];
                 let next = usize::from(node.applied);
-                if node.gone
+                if !node.has_range()
                     || next >= LOG
                     || self.done[next] == 0
                     || node.log[next] != self.done[next]
                 {
                     return None;
                 }
-                let refused = node.has_split();
+                let (split, frozen) = (node.has_split(), node.frozen());
                 node.applied += 1;
                 let entry = self.done[next];
                 let owed = node
                     .owes
                     .take_if(|(index, _)| usize::from(*index) == next + 1);
-                if entry % 4 == SPLIT && self.right.is_none() {
+                if matches!(kind(entry), SPLIT | THAW) && self.right.is_none() {
                     state.right = Some(at);
                 }
-                if owed.is_some_and(|(_, term)| term == entry / 4) {
-                    state.says(0, at, if refused { Says::Span } else { Says::Done });
+                if owed.is_some_and(|(_, term)| term == term_of(entry)) {
+                    let says = match (split, frozen) {
+                        (true, _) => Says::Span,
+                        (_, true) => Says::Frozen,
+                        _ => Says::Done,
+                    };
+                    state.says(0, at, says);
                 }
             }
             Step::Elect { who, with } => {
                 state.left.elections = self.left.elections.checked_sub(1)?;
                 let (one, other) = (self.nodes[usize::from(who)], self.nodes[usize::from(with)]);
-                if who == with || one.gone || other.gone || one.leads || one.last() < other.last() {
+                if who == with
+                    || !one.has_range()
+                    || !other.has_range()
+                    || one.leads
+                    || one.last() < other.last()
+                {
                     return None;
                 }
                 let term = 1 + self.nodes.iter().map(|node| node.term).max()?;
@@ -601,11 +815,15 @@ impl State {
                     state.nodes[usize::from(at)].term = term;
                     state.nodes[usize::from(at)].leads = at == who;
                 }
+                if self.left.merge {
+                    // It commits what stands before it. A full log has no room for it.
+                    let _ = state.append(usize::from(who), OWN);
+                }
             }
             Step::Compact(at) => {
                 state.left.compactions = self.left.compactions.checked_sub(1)?;
                 let node = &mut state.nodes[usize::from(at)];
-                if node.applied == node.snap || node.gone {
+                if node.applied == node.snap || !node.has_range() {
                     return None;
                 }
                 node.snap = node.applied;
@@ -613,7 +831,7 @@ impl State {
             Step::GiveUp(at) => {
                 state.left.given_up = self.left.given_up.checked_sub(1)?;
                 let node = &mut state.nodes[usize::from(at)];
-                if node.leads || node.gone {
+                if node.leads || !node.has_range() {
                     return None;
                 }
                 // The record that a node keeps of a range that it gave up (`keep_record`).
@@ -644,6 +862,9 @@ impl State {
         let mut steps = Vec::new();
         for at in nodes.clone() {
             steps.extend([Step::Split(at), Step::Other(at), Step::Apply(at)]);
+            if self.left.merge {
+                steps.extend([Step::Freeze(at), Step::Thaw(at), Step::Merge(at)]);
+            }
             steps.extend([Step::Compact(at), Step::GiveUp(at), Step::Restart(at)]);
             for other in nodes.clone() {
                 steps.push(Step::Copy {
@@ -656,11 +877,11 @@ impl State {
                 });
             }
             for number in 0..4 {
-                if self.sent & (1 << (number * 3 + at)) != 0 {
+                if self.sent[usize::from(at)] & (1 << number) != 0 {
                     steps.push(Step::Request { number, to: at });
                 }
                 for says in SAYS {
-                    if self.said & (1 << ((number * 3 + at) * 4 + says as u8)) != 0 {
+                    if self.said[usize::from(at)] & (1 << (number * WAYS + says as u8)) != 0 {
                         steps.extend(nodes.clone().map(|next| Step::Answer {
                             number,
                             from: at,
@@ -755,7 +976,8 @@ struct Known {
 }
 
 impl Known {
-    /// How many bits of a state's hash name a place. [`MOST`] states fill a third of the table.
+    /// How many bits of a state's hash name a place. [`MOST`] states fill a third of the table, and
+    /// [`MOST_AT_NIGHT`] six tenths.
     const BITS: u32 = 23;
 
     fn new() -> Self {
@@ -845,6 +1067,7 @@ impl Search {
     }
 
     fn run(self, what: &str) -> Found {
+        let most = if at_night() { MOST_AT_NIGHT } else { MOST };
         let mut known = Known::new();
         let mut states: Vec<Met> = Vec::new();
         let mut queue = VecDeque::new();
@@ -878,7 +1101,7 @@ impl Search {
                     next.forget();
                 }
                 if known.is_new(&next, &states) {
-                    assert!(states.len() < MOST, "more than {MOST} states: {self:?}");
+                    assert!(states.len() < most, "more than {most} states: {self:?}");
                     queue.push_back(states.len() as u32);
                     states.push((next, at, Some(step)));
                 }
@@ -934,6 +1157,20 @@ const SMALL: Budget = Budget {
 const TWO_SENDS: Budget = Budget {
     sends: 2,
     ..TROUBLES
+};
+
+/// A range that is frozen once and is freed again or taken in, and nothing that goes wrong.
+const MERGE: Budget = Budget {
+    elections: 0,
+    merge: true,
+    freezes: 1,
+    ..ELECTIONS
+};
+
+/// The same with a second try: a freeze, its end, and another freeze.
+const TWO_TRIES: Budget = Budget {
+    freezes: 2,
+    ..MERGE
 };
 
 /// Without the server's rule, the client's second and its third.
@@ -1156,5 +1393,87 @@ fn the_two_savings_change_no_verdict() {
             assert_eq!(short.events(harm), whole.events(harm), "{what}, {harm:?}");
         }
         assert!(short.states < whole.states);
+    }
+}
+
+/// A merge writes nothing twice under two numbers either, given up or not, and no write is done and
+/// nowhere. A client that a frozen range has refused goes on under the number that it has.
+///
+/// With every change the leader stays: one try to merge, and two. At night also a change of leader:
+/// with one try, and with two for a client that sends twice. The second effects under one number that
+/// are found there need no freeze (#21).
+#[test]
+fn a_merge_writes_nothing_twice_under_two_numbers() {
+    let settings = [
+        ("a merge", MERGE),
+        ("two tries to merge", TWO_TRIES),
+        (
+            "a merge and an election",
+            Budget {
+                elections: 1,
+                ..MERGE
+            },
+        ),
+        (
+            "two tries to merge and an election, two sends",
+            Budget {
+                sends: 2,
+                elections: 1,
+                ..TWO_TRIES
+            },
+        ),
+    ];
+    let of_this_tier = if at_night() { settings.len() } else { 2 };
+    for (what, left) in settings.into_iter().take(of_this_tier) {
+        let found = Search::of(ALL, left).run(what);
+        assert!(!found.finds(Harm::TwoNumbers), "{what}: two numbers");
+        assert!(!found.finds(Harm::NotThere), "{what}: done, and nowhere");
+        if left.elections == 0 {
+            assert!(found.harms.is_empty(), "{what}: one leader has the record");
+        } else {
+            assert!(
+                !found.harms[&Harm::OneNumber]
+                    .iter()
+                    .any(|(_, step)| matches!(step, Step::Freeze(_))),
+                "{what}: the shortest order that writes twice under one number has a freeze"
+            );
+        }
+    }
+}
+
+/// The refusal of a frozen range is not final, as that of a range which has split is. The freeze can
+/// end, and a second copy of the request that was refused is a new write to the server then. Were it
+/// final, W would take effect under two numbers with no change of leader and nothing lost, by one
+/// copy that the network makes (12 events).
+///
+/// That meta names another range for the key by then does not make it final. The merge that is done
+/// can be a second try, and the copy have come in between the two (21 events). So the client asks the
+/// server that refused it once more after the merge.
+#[test]
+fn the_refusal_of_a_frozen_range_is_not_final() {
+    let tries = |order: &Order| {
+        let freezes = order
+            .iter()
+            .filter(|(_, step)| matches!(step, Step::Freeze(_)));
+        let merged = order.iter().any(|(_, step)| matches!(step, Step::Merge(_)));
+        (freezes.count(), merged)
+    };
+    for (what, frozen, left, through) in [
+        ("a refusal that is final", Frozen::Final, MERGE, (1, false)),
+        (
+            "a refusal that is final once the range is merged",
+            Frozen::FinalOnceMerged,
+            TWO_TRIES,
+            (2, true),
+        ),
+    ] {
+        let search = Search {
+            until: (!at_night()).then_some(Harm::TwoNumbers),
+            ..Search::of(Rules { frozen, ..ALL }, left)
+        };
+        let found = search.run(what);
+        let order = found.harms.get(&Harm::TwoNumbers);
+        assert_eq!(order.map(tries), Some(through), "{what}");
+        assert!(!found.finds(Harm::NotThere), "{what}: done, and nowhere");
     }
 }

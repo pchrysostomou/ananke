@@ -310,6 +310,7 @@ pub fn server_config_with(
         snapshot_cap: SNAPSHOT_CAP,
         id_block: ID_BLOCK,
         refill_at: REFILL_AT,
+        merge_wait: None,
         node,
         range_variants,
         rebalance: None,
@@ -817,7 +818,7 @@ fn failures_of(records: &[TraceRecord]) -> Vec<String> {
 
 /// A run's verdict, the file's one: checks 1 to 4, the range layer's folds (checks 7 to
 /// 20), no node stopped, and no vote after a loss.
-fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Some(failed) = failures_of(records).first() {
         return Err(format!("seed {seed}: a node stopped: {failed}"));
     }
@@ -2624,7 +2625,7 @@ async fn transfer_range<E: Environment>(env: E, mut target: u64, range: u64, to:
 
 /// Runs `sim` in `slice`s, for at most `budget`, until `found` names something in a record
 /// at or after record `from`, and returns it.
-fn watch<T>(
+pub(crate) fn watch<T>(
     sim: &mut Sim,
     from: usize,
     budget: Duration,

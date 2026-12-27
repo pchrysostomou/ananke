@@ -49347,4 +49347,401 @@ the merge of two ranges, and the rebalancer.
 
 ---
 
-_Next entry: D-259. Add one before implementing anything not covered above._
+## D-259 — A merge begins, freezes its right range and frees it again (SHARD.md §3, §6, §8; Stage E, M4; after D-026, D-208, D-240, D-243, D-244, D-249 and D-256; decided under the owner's delegation)
+
+**Question.** A merge takes a range L and the range R to its right into one. D-208 has its order and D-240 its bytes,
+and every node refuses all seven commands. What do the four entries that only change a state do, `MergeBegin`,
+`Subsume`, `MergeAbort` and `Unfreeze`? What may a range still do that merges or is frozen, what does its client
+do, and who may tell that an attempt was given up?
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). The code is in
+crates/ananke-shard/src/server/merge.rs, the runs are in sim/merge.rs and below it. `Merge` and the operator's
+`RequestMerge` are still refused at receipt, so nothing merges and no cluster begins a merge by itself.
+
+### What the two states mean
+
+| Asked of the range | L merges | R is frozen |
+|---|---|---|
+| a write | is done | applies as nothing, and is refused with R's own descriptor. A copy of a write that this replica proposed gets no answer |
+| a read | is served | is refused, also one that was confirmed before the freeze |
+| a split | is refused from the proposal of `MergeBegin` on, and at its apply | is refused from the apply of `Subsume` on, and at its apply |
+| a change of voters | is refused from the proposal of `MergeBegin` on | is refused from the apply of `Subsume` on. One taken before may end, and the freeze stays |
+| how it stands (`MergeStatus`) | is answered | is answered |
+
+Elections and snapshots go on in both. An entry of the merge acts only where its attempt is the one that stands.
+
+### The rules
+
+| Rule | Why | What names its break |
+|---|---|---|
+| **1.** An entry decides by what every replica shares: the descriptor before it and the configuration at its index. The descriptor, an abort's record and the applied index are one synced batch, and the trace comes after it. A second or late entry applies as nothing | Replicas may not differ, and a crash may cut only the record (D-256) | check 4, check 12, "a node stopped" |
+| **2.** In a frozen range every record of a proposed write stands (`record_stands`), whatever the log holds now | D-249 calls a write gone once another entry has its index. A freeze can end, and a server that still holds the write can lead then | the library's test of a copy |
+| **3.** A frozen range's refusal is not final (`once::is_final`). The write keeps its number, waits 20 ms, and goes back to the server that refused it, until its patience ends. A read goes to another voter that meta names | The server keeps no record of what it refused. A copy that the network brings after the freeze would be proposed beside the write under a new number, and both would take effect | the doubled write: two effects on 20 of 20 seeds, and no order for the third client's read |
+| **4.** An answer that tells of an abort leaves a node only once the abort has applied there and stands in the trace | Whoever hears it frees R. The table has the abort before the trace does, and a node that crashes in between would never trace it | "told before the record", and check 12: "no abort before it" |
+| **5.** L's leader takes no split and no change from its proposal of `MergeBegin` on, and does not propose it while a change is under way | The entry names L's voters and acts only at its apply. A change taken in between would move them while L merges. Only an abort could end that attempt, and R would be frozen for nothing | "only an abort could end", 20 of 20 seeds |
+| **6.** R's leader takes a change until `Subsume` applies, as §6, step 2 says | A change that it took before may end after the freeze in any case, and no apply can see it. So the coordinator looks at R after the freeze, and gives the attempt up where the voters are others. A refusal from the proposal on would spare it nothing | "that left it", 20 of 20 seeds, where the change's apply loses the state |
+| **7.** The four entries are asked for until they are answered, and a copy is proposed again | The network can lose the one answer. A copy can only begin or freeze once more, and that ends as the first did | the library's test of a copy that is proposed again |
+
+**The model** of D-249 (`once/model.rs`) has a merge now: a range is frozen, and is freed again or taken in, once or in
+a second try, and at night with a change of leader too. Under the rules no write takes effect under two numbers, and
+none is done and nowhere. If a frozen range's refusal is taken as final, one copy that the network makes is enough for
+two effects, in 12 events. If it is taken as final only once the range is merged, a second try leads there in 21.
+
+An early answer (rule 4) harms only until L has its next leader: until then nobody else knows of the abort. A change
+that L takes in the window (rule 5) does not lose the abort's record by itself. Only where its apply loses L's state too
+is R frozen for good, and the run with both breaks says so on 20 of 20 seeds.
+
+### D-240's seven places, and one that a review found
+
+| Place | Test in sim/tests/merge.rs, or below | The break, and what names it |
+|---|---|---|
+| an entry's apply | the plain run, `a_range_is_frozen_and_freed_twice_…`; the doubled write | one replica applies while frozen: check 4 |
+| a read's serving | the plain run | R serves reads while frozen: check 9, on 22 of 200 seeds |
+| a change of voters asked for | `a_change_of_ls_voters_is_refused_…`; a replica fed by a snapshot, `…_refuses_a_change_…` | taken in the window; an install that forgets the state |
+| a split at its proposal | the library, `from_the_proposal_of_a_merge_on_no_change_and_no_split_is_taken` | taken: the same test |
+| a split at its apply | `a_split_of_r_that_was_taken_before_the_freeze_is_refused_at_its_apply` | it cuts R: the test's words, 20 of 20 seeds |
+| the apply of a change keeps the state | `a_change_of_rs_voters_that_was_taken_before_the_freeze_leaves_r_frozen` | the state is lost: the test's words and check 7, 20 of 20 |
+| the record at a start and after a change | the four `a_node_that_crashes_as_…`; the test above | the state is forgotten, or traced as live: the test's words |
+| what a node that starts holds in memory | the two of these at `MergeBegin` and `Subsume`, which ask the node, as the leader, for a change of voters | traced as frozen and held as live: the test's words, "back after" |
+
+### The runs
+
+Before this, every sweep ran at 200 seeds without and with this piece, 85,151 runs on each side. The same 24 tests are
+red on both, and all of them are green on the joined tree. **One run differs,** in
+`a_node_that_resumes_another_runs_block_of_ids_is_caught_by_check_18_on_the_sharded_sweep`. That node gives two ranges
+one id. A client that knew range 3 at generation 6 was refused by the other range 3 at generation 3, and by rule 3 such
+a refusal is not final: the write now keeps its number and waits. Each tree repeats itself, the verdict is the same, and
+no run of a correct node differs.
+
+| What | Run |
+|---|---|
+| The sweeps without and with it; the run that differs, twice on each tree | [51974720775](https://github.com/pchrysostomou/ananke/actions/runs/51974720775), [51977777124](https://github.com/pchrysostomou/ananke/actions/runs/51977777124); [51982621059](https://github.com/pchrysostomou/ananke/actions/runs/51982621059), [51982640274](https://github.com/pchrysostomou/ananke/actions/runs/51982640274) |
+| 1,000 seeds: the plain run and the doubled write; those that were there then, with three breaks; the early answer | [51965528483](https://github.com/pchrysostomou/ananke/actions/runs/51965528483); [51973419093](https://github.com/pchrysostomou/ananke/actions/runs/51973419093); [51975086624](https://github.com/pchrysostomou/ananke/actions/runs/51975086624) |
+| 200 seeds, joined with D-256 and D-257: eleven tests; the three in the window, with two breaks | [51982755333](https://github.com/pchrysostomou/ananke/actions/runs/51982755333); [51983100061](https://github.com/pchrysostomou/ananke/actions/runs/51983100061) |
+| The library with breaks of the rules one by one: the applies and `MergeStatus`; the refusals of rule 5 and the copies of rule 7; the client of rule 3 with its thirteen breaks | [51954770880](https://github.com/pchrysostomou/ananke/actions/runs/51954770880), [51958391703](https://github.com/pchrysostomou/ananke/actions/runs/51958391703); [51958416444](https://github.com/pchrysostomou/ananke/actions/runs/51958416444), [51958626515](https://github.com/pchrysostomou/ananke/actions/runs/51958626515); [51962317686](https://github.com/pchrysostomou/ananke/actions/runs/51962317686), [51962631367](https://github.com/pchrysostomou/ananke/actions/runs/51962631367), [51963088863](https://github.com/pchrysostomou/ananke/actions/runs/51963088863) |
+| Nine breaks in the plain run; reads alone served while frozen; the doubled write; the snapshot | [51966096714](https://github.com/pchrysostomou/ananke/actions/runs/51966096714); [51983375925](https://github.com/pchrysostomou/ananke/actions/runs/51983375925); [51964082577](https://github.com/pchrysostomou/ananke/actions/runs/51964082577); [51976847621](https://github.com/pchrysostomou/ananke/actions/runs/51976847621) |
+| The window's three breaks; a third freeze, and no late entry | [51981584831](https://github.com/pchrysostomou/ananke/actions/runs/51981584831); [51981073369](https://github.com/pchrysostomou/ananke/actions/runs/51981073369) |
+| The last form: all twelve at 1,000 seeds, the library, and two breaks: any attempt may thaw a range, and a node that comes back holds the table from before its crash | [51989699952](https://github.com/pchrysostomou/ananke/actions/runs/51989699952) |
+
+A freeze lasted up to 333 ms longer than the driver held it, and a range served 295 ms after the last thaw at the
+latest, in 1,000 runs. The tests ask for 1 s and 800 ms. Where a node crashed it was 446 and 586 ms in 4,000 runs, and
+they ask for 1 s and 1.1 s. The twelve tests have their rows in the shard list. Each ran alone at 1,000 seeds beside the
+reference test on two machines ([run](https://github.com/pchrysostomou/ananke/actions/runs/51983556840)): 308 to 1,410 CPU
+seconds of a night, 10,259 together. No shard had room for that, so the rows were divided again by the table's rule. The
+two crash tests were weighed before they asked the node that came back for a change, which is one request more in a run.
+
+### What is not covered
+
+- **What a new leader of L may take before it has applied `MergeBegin`.** It can have the entry in its log and not
+  have applied it. It does not know of it, since only the replica that proposed the entry notes it (`Replica::begin`),
+  and its table says live. It takes a *split*. The split stands behind the entry in the log, so L merges when it
+  applies: it is refused as not live, an id is used up, and the merge goes on
+  (`a_split_of_a_merging_range_is_refused_at_its_apply`). If `MergeBegin` applies as nothing, L is live and the split
+  is right. It takes no *change of voters*: the core refuses one until it has applied the first entry of its own term,
+  and by then `MergeBegin` has applied. That is by reading, no run comes to it.
+- **A write that is under way when the freeze applies ends as pending.** Its server refuses it once, at the apply, and
+  answers no copy of it, since it has a record. The client waits until its patience ends. In 200 seeds of the plain run
+  and of the doubled write 155 writes were refused so, and about 130 of them were asked for again in vain. Whether a
+  server may forget such a write is decided together with the next point.
+- **A refusal after a split is final only until a merge gives the range its key back (M7).** Range 3 is split, and
+  refuses write 1 at receipt, for a key of the right half. The client writes again as number 2 to the new range. Then
+  range 3 takes that range in. A late copy of write 1 finds the key in range 3 again and no record there, is proposed,
+  and the write takes effect twice. This has to be closed before `Merge` applies: a range will keep the generation at
+  which it last gained keys, and refuse a request that names an older one.
+- **Nobody carries an attempt on or gives one up by itself.** The tests write the entries. The coordinator, the ask of
+  R's leader and a bound on the freeze that the system keeps are M5's (Q24, Q39).
+- **Three things that a wrong server could trace pass every check.** A read that is served after the freeze and names an
+  applied index from before it: check 9 takes the index as it is given. `RangeSubsumed` with other voters than R has:
+  the coordinator and the merge will go by them (M5, M7). A frozen state with another `into_start`: R's leader will look
+  for L by it (M5).
+- **Two things cannot turn red here:** `no_vote_after_a_loss`, since no replica loses its store in these runs, and what
+  check 12 asks of a `Merge`, since that entry applies as nothing until the merge itself is built (M7).
+- **The variants `ServeAfterSubsume` and `ChangeWhileFrozen` (§10) are not built.** Two breaks do what they say, and
+  checks 9 and 22 name them.
+- **Two builds in one cluster.** A node without this code applies the entries as nothing, and its replica differs for
+  good. All nodes are updated first, as for every command so far.
+
+### SHARD.md
+
+§3 has the client of a frozen range. §6 has the refusals from the proposal on, the copy that gets no answer, what a new
+leader of L may take, and when an answer may tell of an abort. §8, check 12: an unfreeze names the attempt that froze
+the range, and one in the name of another attempt that was given up too does not pass any more. Check 18: a split that
+is refused there is right.
+
+---
+
+## D-260 — A merge gets the core of the range on the right before its entry is handed over (SHARD.md §6 step 3, §11; Stage E)
+
+**Decided under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).**
+
+*Words.* L is the range on the left of a merge, which takes in R, the range on its right. `m` is the index of the entry
+`Merge` in L's log. The *core* of a range is its Raft state machine, which the `raft` task alone steps. The *hold of a
+range* (`SwitchOrSplit`) says who may change what is stored for it.
+
+**The problem.** The entry `m` applies in the `apply` task and needs R's core to stand still. The `apply` task cannot
+wait for that. It runs one job at a time for every range and has L's hold. Let `m` come while R writes its log, then an
+install of L, and one of R, for which R's core is held after that write. L's install would wait for L's hold, R's
+install behind it in the `snapshot` task, and `m` for R's core. The node would stand still for good.
+
+**Decided**
+
+1. *The `raft` task gets the core first.* Where it hands L's committed entries over, it looks for a `Merge`. What stands
+   before `m` goes to the `apply` task at once, and a marker behind it (`ApplyWork::AsksForRight`). `m` and all later
+   jobs of L are *parked*, in their order. When the `apply` task comes to the marker, all of L before `m` has applied,
+   and it asks for R's core. So a split of L that stands before `m` has made R by then, and the core stands still for `m`
+   alone. The question goes through R's own queue of inputs, as a collection asks, so it waits behind a persist, an
+   install and a removal of R, and nothing else waits. When it is stepped, the core is held and L's jobs go on, `m`
+   first. Nobody waits for a core with a hold in hand (`server/parked.rs`).
+2. *Every way out ends the parking,* whether the marker is still queued or the question is out: the node has no R; R's
+   core goes to a collection that came first; L's core goes; an install of L reaches `m` or passes it.
+3. *A hold of a core has its reason* (`HeldFor`: an install, a removal, a merge), and ends for that reason alone. One
+   flag served an install and a removal before.
+4. *Two holds of ranges are taken from left to right.* A split does so already; `SwitchOrSplit::left_first` asserts it.
+5. *The trace has the records of a removal:* `RangeCollectionHeld` when the core is held, `RangeRemoved` or
+   `RangeCollectionReleased` at the end. The timer check reads them already (D-166, D-247).
+6. *A finished install asks again under its hold* whether the node still has the replica that it replaces, and whether
+   the overlap rule still passes. Otherwise it is given up. No path of today changes the answer; a merge could.
+7. *One way to take a replica off a node.* `leave_the_tables` takes the range out of what all tasks read, with the hold
+   in hand. What the `snapshot` task alone keeps (streams, staging directories, versions) it lets go in `Task::forget`,
+   and then says the word that ends the hold of the core. A collection does this in place, as before, and a merge pushes
+   `SnapJob::TakenIn` and does not wait for it. The mark, the batch and its record's cause are the caller's.
+8. *A range that has ended for good comes back in no form, and its staging directories are emptied.* Its mark stands at
+   *never* (`collection::NEVER`). Its leader can still send a stream from a node where `m` has not applied; this node
+   drops it, for its mark says never. `ServerHost::unheld`, the one place that makes a placeholder, asks the mark first:
+   the range gets none, and no answer. A chunk that found a placeholder all the same is refused without a file. So no
+   next stream comes, and only that would empty what an earlier one staged. `Task::forget` therefore empties every such
+   directory in which something may lie, and so does `SweepRetired` at a start, for a crash between the batch and the
+   job. A start pushes that job before it spawns the task that takes it. The `net` task runs before that and may have
+   queued a chunk. It can be staged only for a placeholder, and nothing of a range that has ended is installed. Every
+   other range keeps the rule of today: done for every range with a mark, this moved 213 of 17,400 runs
+   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51977060372)).
+9. *The entry applies, but for its body.* `Merge` applies as nothing where its attempt has ended, and as an abort where
+   a check fails that all replicas of L make alike. The abort names the R of L's own state. Where all checks pass the
+   node stops with an error that says so, until the body is written. There is one `RaftServerFailed` then, and no
+   `RaftApply` of `m`. Where R's core is held, the `raft` task traces the error and ends with it. Where the node has no R
+   the trace says why and nothing ends: L stands still at `m − 1`. The body puts a wait there.
+10. *What stands behind a `Merge` that failed does not apply.* Each such entry would only say again that the one before
+   it is missing. The `apply` task keeps the index of the failed `m` of each range (`failed_merges`) and takes no entry
+   and no merge of L until an install of L has it. A take, a compaction record and a collection of L still run: they
+   apply nothing, and somebody waits for each of the three. A dropped collection would hold L's core for ever.
+
+**Not chosen**
+
+- The `apply` task asks for the core and waits: the standstill above.
+- A new record for the merge's hold: the checks read the two of a removal, and they mean the same.
+- The question at once, when `m` is parked: the node may have no R yet, where a split of L before `m` makes it, and R's
+  clients would wait for all that L still has to apply.
+- The word for the core at the end of the `apply` job: the `raft` task could then make a placeholder of the range while
+  its streams are still here.
+
+**What holds each rule** (`-p ananke-shard --lib`)
+
+- 1 and 2: `server/switch_tests/parked.rs`. One node with L and R and its three real tasks; the `Merge` comes at 120
+  points, half a millisecond apart, around each of: nobody, a persist of R, an install of R, one that is given up,
+  installs of L (below, at and past `m`) with one of R behind, the same while R writes its log, a collection of R. Both
+  ranges reach their last entry. Red with the install's flag, without an end where R is gone, with an `apply` task that
+  waits, which stands still only where R writes, and where the question goes out at once
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51987461040)). The ways out alone:
+  `a_merge_waits_for_the_core_on_its_right_and_every_way_out_ends_the_waiting`, each with the marker queued and with the
+  question out. When the core is asked for: `a_split_right_before_a_merge_makes_the_range_whose_core_is_held` and
+  `two_merges_of_one_batch_have_the_core_one_after_the_other`.
+- 3: `a_hold_ends_for_its_own_reason_alone`. 4: `the_second_hold_is_of_a_range_to_the_right_of_the_first`. 5:
+  `a_merge_holds_the_core_of_r_for_its_entry_alone`. Red where any end lets the core go, where the merge names a removal
+  and where two equal starts pass (the same run), and where the hold or its end is not traced
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51988389950)).
+- 6: `an_install_whose_range_changed_before_its_switch_is_given_up`, red without either half
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51975457891)).
+- 7: `a_range_that_a_merge_took_in_is_let_go_whole_before_the_word_for_its_core`, which also sends a chunk of R between
+  the two halves: it stages nothing and gets no answer. No table has R then, its applied index included, and after the
+  word no chunk of R falls due and none that comes is staged. Red where the word comes first, where R's applied index
+  stays, where a stream out goes on ([run](https://github.com/pchrysostomou/ananke/actions/runs/51988676644)), where its
+  placeholder stays ([run](https://github.com/pchrysostomou/ananke/actions/runs/51989192707)) and where the directories
+  stay ([run](https://github.com/pchrysostomou/ananke/actions/runs/51979345324)).
+- 8: `a_range_that_has_ended_for_good_gets_no_placeholder`, the end of the test of 7, and
+  `a_start_empties_the_checkpoint_that_a_cut_collection_left`, with a collection's mark and with one at never. Red where
+  the host asks no mark ([run](https://github.com/pchrysostomou/ananke/actions/runs/51988389950)), where a chunk asks
+  none ([run](https://github.com/pchrysostomou/ananke/actions/runs/51989095259)), where the directories stay (the last
+  run of 7), and where the sweep takes every range for one that has ended
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51981416649)).
+- 9: `a_merge_that_fails_a_check_ends_its_attempt_as_an_abort_does`,
+  `a_merge_that_passes_every_check_is_an_error_and_writes_nothing`, `a_merge_that_would_take_r_in_stops_the_node`. Red
+  where the word says no error and where the abort names the R of the entry
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51979345324)).
+- 10: the last of these, with two entries behind `m`, on a node with R and on one without; and
+  `a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it`. Red where the failed merge is forgotten
+  and where it stands for good ([run](https://github.com/pchrysostomou/ananke/actions/runs/51988389950)).
+
+**Costs.** An L without a merge pays one look at the first byte of each command that is handed over
+(`Command::encodes_merge`). Only a `Merge` is decoded there. The 17,400 runs of 87 families, 200 seeds each, are record
+for record those of the tree before this ([before](https://github.com/pchrysostomou/ananke/actions/runs/51975971847),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51979367154)), and so are they over the changes that the
+reviews brought ([before](https://github.com/pchrysostomou/ananke/actions/runs/51988696819),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51989116499)). R's core is held while `m` applies, and for
+an install of L that has L then. The node sets no bound. The timer check does: three election windows from the hold's
+turn, ten timeouts in all (D-247).
+
+**What changed beside it.** `ranges_held_for_install` counts installs alone; it counted removals too. Only tests of
+node.rs read it, for installs. `StepWhileInstalling` and `InstallHoldsEveryRange` touch installs alone. No sweep catches
+the two: tests of node.rs do, without a simulation, and they stand unchanged.
+
+**Not covered**
+
+- No simulated cluster has a `Merge` in a log, since a server refuses it from a client until the entry has its body. So
+  the orders run in the crate, where the test is L's leader.
+- L's core goes while L is parked only under `GcBeforeRemovalCommitted`, for a collection takes no core that has a
+  committed entry unapplied, or after an install of L below `m`, which sets the core's commit index back. The host's test
+  alone has this way out.
+- Where L is collected so and comes back below `m`, a question from before can find the same `m` parked anew. R's core is
+  then held early and let go as usual. This is read and not run.
+- The records do not say which hold they are of. So a merge's hold that is too long passes the timer check, up to the ten
+  timeouts, if an install of a third range ends in it.
+- Nothing calls `leave_the_tables` from the `apply` task yet, nor pushes `TakenIn`. The body will, and gives that task
+  the node's placeholders.
+- R can be made between the answer "no R here" and `m`'s apply by an install into a placeholder. So `held: false` says
+  that no core is held, and not that the node has no R. The body takes nothing in then, whatever the tables say of R,
+  and L waits for a snapshot.
+
+---
+
+## D-261 — The leader of the left range carries a merge's attempt to its end, and the leader of a frozen range asks what became of it (SHARD.md §6, §8, §10; Stage E, M5; after D-191, D-208, D-209, D-243, D-244, D-249 and the freeze above; decided under the owner's delegation)
+
+**Question.** A merge takes a range L and the range R to its right into one: L then holds the keys of both. Four
+entries lead up to it (the freeze, two entries above). `MergeBegin` in L's log begins an *attempt*, and `Subsume` in R's
+log freezes R, so that nothing more is written there. `MergeAbort` and `Unfreeze` take the two back. So far the tests
+wrote these entries. Who writes them in a cluster, how long may an attempt last, and who frees R if that node fails?
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). The *coordinator* of a
+merge is the leader of L. An operator asks it with `RequestMerge { right }`. It begins the attempt, freezes R, waits
+until every replica of R has applied the freeze, and would write `Merge` then. That entry still applies as nothing
+(M7), so every attempt waits for its bound, is given up, and R is freed. This is everything of a merge but the merge.
+The code is in crates/ananke-shard/src/server/merge/coordinate.rs, on the rules of crates/ananke-shard/src/merge.rs. The
+runs are in sim/merge/coordinated.rs and sim/tests/merge_coordinated.rs.
+
+### Who does what
+
+- **The tick** of a node looks at each range that it leads, reads what the node knows, asks the rules what comes next,
+  and waits for nothing. What L has to do goes into L's log as any request of the node does.
+- **The `merge` task** of the node sends what R or its replicas are asked, one request at a time for each attempt. Its
+  first request sets a deadline and no later one moves it, as in the `meta` task (D-209). Answers wait for the next tick.
+- **The core** of a range only appends. Once it has, the node traces a merge's end as `RangeMergeProposed`.
+
+### The rules
+
+| Rule | What goes wrong without it | What names its break |
+|---|---|---|
+| **1.** By level, not by event: the tick makes a coordinator for each range that it leads and whose descriptor says `Merging` | An attempt can apply long after its leader took office, and the leader that began it can be gone. Nobody would end it | `not-resumed`: "the end of the freeze did not come within 10 s", 100 of 100 seeds |
+| **2.** An attempt is given up after the node's wait, counted from the first tick at which this leader sees it. A node without a wait begins none, and gives up at once one that it finds (D-191) | One replica of R that is down would keep R frozen for ever | `never-gives-up`: the same words, 100 of 100 |
+| **3.** R is freed only by an abort that has applied and is in the trace | R would serve while L can still take it in | `an-open-attempt-is-over`: check 12, "no abort before it", 27 of 100 with L's leader lost at the freeze |
+| **4.** R's leader asks by itself, after the same wait and again after each further one. It looks first at the aborts that its own node has traced. Then it asks through meta, with L's start key and with R's own, since either can have moved to another range | The coordinator can fail between the abort and the unfreeze, and a late `Subsume` can freeze R for an attempt that is over. No coordinator has R in hand then | `right-never-asks`, on a late freeze and on one after a start: 100 of 100 each; `a-follower-answers` (a replica of L that does not lead says that it knows of no abort): 21 |
+| **5.** The request reads R from R's leader, and not from meta, which may lag. It lives for 100 ticks, or for the wait if that is longer | The entry would name a state of R that is gone, and freeze it for nothing. The search for the two leaders takes up to six steps of 100 ms, so a short wait would drop the request first | `generation-from-meta`, in the library; `request-ends-with-the-wait` and `request-ends-before-a-longer-wait`: one test of the library, red at the tick that each of them moved |
+| **6.** The number of a request begins one attempt at most. A copy hears nothing until the entry has applied, and then how L stands. A new number is a new try | A late copy would freeze R again after the operator has its answer. From M7 on it would merge what nobody wants merged any more | four breaks of the rule and `a-late-copy-hears-nothing`, each in the words of its test |
+| **7.** The tick and the `merge` task have client ids of their own | One node can lead both ranges. It took the task's requests for its own old ones and dropped them, so R was never frozen, or never freed | `one-client-id`: "it froze nothing, and no leader was lost", 33 of 100 |
+| **8.** A coordinator ends an attempt only once it has applied an entry of its own term, and after `Merge` it proposes no abort of the attempt in that term | Its log can hold the other end, from the leader before it, and it has not seen that take effect | two rules read from `RangeMergeProposed` in every whole run; eleven breaks |
+
+Rule 7 was found by the first runs: one node led both ranges in a third of them, and all five shapes were red. A range
+merges on one side at a time: a frozen one begins no merge, and one that merges is not frozen.
+
+**Two orders that the review found.** *A busy L kept R frozen.* The tick asks its own core for the abort again at each
+tick, under a new number, until the core has appended it. Only the last number counted. A core that waits for its disk
+keeps its node's requests in a queue, and each write that it takes closes the queue again. So where the writes ahead of
+the abort took longer than a tick, its number was old at its turn. It was dropped, as was each one after it, for as long
+as clients kept L busy. The `Unfreeze` had the same fault. Now every number counts under which the tick has asked for the
+act that it still wants, and the first that is appended ends the others. The same will hold for `Merge`.
+
+*An operator could have its answer and get the merge all the same.* Once R's leader has answered, the request can wait in
+the same queue. If its 100 ticks ended there, the operator heard how L stands. At its turn the request was taken for a new
+one and could begin the attempt. Now only its turn or the end of the office ends a request that is on its way back.
+
+Three tests of the library hold the two: `what_waits_for_longer_than_a_tick_is_appended_once`,
+`a_request_for_what_the_tick_wants_no_more_is_dropped` and `a_request_that_is_on_its_way_back_is_not_given_up`. How often
+either happens under load is not known, since no run of the simulator looks for it.
+
+**`MergesByHand`** (bit 45) is a switch and no fault. A node with it carries no attempt on, so the freeze's own tests can
+still write each entry themselves. A test reads the simulator's sources and allows no other run to use it.
+
+### How long the coordinator waits
+
+The nodes of the runs wait for 100 ticks, which is a second. Whoever sets a node up gives it its wait, as D-191 says.
+
+| Wait | What the runs showed |
+|---|---|
+| 25 ticks | It breaks nothing. But 7 of 200 attempts were given up before they froze R, though no leader was lost, and in 42 the operator's second request outlived the first attempt and began another |
+| 50 | Every shape is green at 1,000 seeds. With a leader lost at the begin, 66 of 2,000 attempts were given up before they froze anything. It is too short for a merge: in a trial of its own, with a wait of 200 ticks and an attempt that ended as soon as `Merge` could have been proposed, that took up to 740 ms (619 of 1,000 undisturbed runs; in the other 381 the operator's second request began another attempt) |
+| **100** | None of 2,000 froze nothing. Where nothing goes wrong, every replica of R was frozen after 142 ms in the median and 481 ms at most |
+| 200 | Green at 200 seeds. It gains nothing, and keeps R frozen for a second longer |
+
+From the begin of an attempt until both ranges served again it took at most, in 1,000 seeds: 1.44 s alone, 2.45 s with
+a late begin, 2.41 s with a late freeze, 2.24 s where every node had started again too, and 2.20 s with two neighbours that
+both ask. The tests allow 3 s. With L's leader lost at the begin, the freeze or the abort it was 2.00, 2.24 and 2.77 s,
+and with R's 2.00, 2.09 and 2.77 s. They allow 4 s there. At most one attempt in a hundred may freeze nothing where a leader
+is lost at the begin. Where L's leader is lost at the abort, R's own leader freed R in 987 of 1,000 runs. In nine of ten of
+the runs that lose a leader, its range must have another one before the first can be reached again. Else they would be
+the undisturbed run under another name.
+
+**Two neighbours at once.** L is asked to take R in, and R to take in its own neighbour. Both began in 470 of 1,000 runs,
+and were open together in all of these. Each ended by itself, and no range was merging and frozen at once.
+
+### Check 12 holds a freeze's names against the ranges
+
+The freeze's entry left open that a server could trace a freeze with other voters than R has, or with another start of L.
+The coordinator and R's leader go by both. `RangeSubsumed` traces the voters that the *entry* names now, and not those of
+the replica: a server that skips the check would otherwise trace its own right voters beside a wrong entry. Two new
+clauses hold the voters against R's descriptor and the start against L's, also where the freeze came before the
+descriptor that it is held against. Four breaks of the server, 100 seeds each:
+
+| Break | What check 12 says |
+|---|---|
+| R is frozen without one of its voters | "range 3 was frozen at 17 with [2, 3], and has [1, 2, 3]" |
+| the freeze names the key after L's start | "a frozen range names where the left one starts" |
+| the coordinator names an older abort, and the server compares only the range that merges | "unfrozen from its freeze at 22 for the attempt at 12 of range 2, and the one at 22 of range 2 had frozen it" |
+| the server's half of that alone | the older clause's words, "no abort before it of the attempt", on 9 seeds. So the words above need both halves |
+
+### The runs
+
+| What | Run |
+|---|---|
+| The 36 breaks of the coordinator (24) and of R's leader (12) in the library | [51966324890](https://github.com/pchrysostomou/ananke/actions/runs/51966324890), [51966986054](https://github.com/pchrysostomou/ananke/actions/runs/51966986054), [51967288573](https://github.com/pchrysostomou/ananke/actions/runs/51967288573) and, for the one of its cases that named the wrong test, [51967785128](https://github.com/pchrysostomou/ananke/actions/runs/51967785128), [51967532436](https://github.com/pchrysostomou/ananke/actions/runs/51967532436) |
+| The first runs, red by rule 7; rule 8's eleven breaks | [51969786392](https://github.com/pchrysostomou/ananke/actions/runs/51969786392); [51972656976](https://github.com/pchrysostomou/ananke/actions/runs/51972656976), [51973082850](https://github.com/pchrysostomou/ananke/actions/runs/51973082850) |
+| Waits of 50 and 200; when a merge could be proposed; 100; 25, and the neighbours at 200 seeds | [51974465852](https://github.com/pchrysostomou/ananke/actions/runs/51974465852); [51975564634](https://github.com/pchrysostomou/ananke/actions/runs/51975564634); [51975690420](https://github.com/pchrysostomou/ananke/actions/runs/51975690420); [51980459051](https://github.com/pchrysostomou/ananke/actions/runs/51980459051) |
+| Every shape at 1,000 seeds; the seven breaks of rules 1 to 4 and 7 | [51983032447](https://github.com/pchrysostomou/ananke/actions/runs/51983032447); [51983606523](https://github.com/pchrysostomou/ananke/actions/runs/51983606523) |
+| The breaks of rules 5 and 6 | [51982436032](https://github.com/pchrysostomou/ananke/actions/runs/51982436032), [51983071209](https://github.com/pchrysostomou/ananke/actions/runs/51983071209) |
+| Check 12: the four breaks; the library with six breaks of the clauses themselves | [51994808203](https://github.com/pchrysostomou/ananke/actions/runs/51994808203); [51995353573](https://github.com/pchrysostomou/ananke/actions/runs/51995353573) |
+| The last form of the code: both test files of a merge at 200 seeds; the seven rows, weighed | [51995819418](https://github.com/pchrysostomou/ananke/actions/runs/51995819418); [51996928038](https://github.com/pchrysostomou/ananke/actions/runs/51996928038) |
+| Every shape at 1,000 seeds before the changes of the two reviews | [52095794996](https://github.com/pchrysostomou/ananke/actions/runs/52095794996) |
+| What the reviews changed: seven breaks of the two orders above; the cut left out of all six shapes that lose a leader, and another list in the record of a freeze | [52098736344](https://github.com/pchrysostomou/ananke/actions/runs/52098736344); [52099825810](https://github.com/pchrysostomou/ananke/actions/runs/52099825810) |
+| After those changes: the library and every shape at 1,000 seeds, with the same times to the nanosecond | [52100737603](https://github.com/pchrysostomou/ananke/actions/runs/52100737603) |
+
+The rows are 576 to 1,910 CPU seconds of a night, 8,175 together. Each stands in the shard that was the lightest. Those
+seven shards are the heaviest now, and the table's rule asks for a new division, which is left to the join of the branch.
+
+### What is not covered
+
+- **The merge itself (M7).** `COMPLETES` lets a coordinator ask for `Merge`. `local_input` still refuses that command at
+  receipt, so the next piece changes both. Until then no run of a correct node can show rule 8's second half. A leader of
+  R that hears that R was merged does nothing yet.
+- **A copy of a request that comes to another leader of L, or to the same one after a start.** The number is remembered as
+  a write's is, and is lost as a write's is. Such a copy begins an attempt. `MergeBegin` would have to carry the client and
+  the number. A request that was *refused* has begun nothing, so a late copy of it may begin its number's first attempt.
+- **A slow clock.** The waits are counted in the node's own ticks, so at a quarter of the true rate each is four seconds
+  and R stays frozen as much longer. No run of the coordinator slows a server's clock.
+- **A leader that crashes during an attempt.** The runs cut a leader off and crash none; the one shape that starts the
+  nodes again does so after the attempt's end. The freeze's own runs crash nodes, but have no coordinator.
+- **A coordinator beside the rest of the node's work.** No sweep asks for a merge, and the nodes of the sweeps have no
+  wait. So no run has an attempt beside a split, a move or the rebalancer.
+- **10,000 seeds have not run.** The bound of 3 s is 0.55 s above the most of 1,000, and one more wait of R's leader
+  would be a second.
+- **Two things rest on reading.** A node notes an abort for its answers before it changes the descriptor, and the
+  simulator has one thread, so no run can come in between. And an answer that comes while no `merge` task runs is dropped.
+- **An operator's move of a range that is merged away** still waits for ever (ananke#411). It matters from M7 on.
+
+### SHARD.md
+
+§6: the number of a request, when R's leader looks at its own node first, what is held against a wrong start, and the
+record of a proposed end. §8, check 12: the two new clauses, and the two on a proposed end. §10: `MergesByHand`.
+
+---
+
+_Next entry: D-262. Add one before implementing anything not covered above._

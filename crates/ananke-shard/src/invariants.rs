@@ -2294,6 +2294,10 @@ impl OneOwnerPerKey {
 // D-256
 const FREEZE_ENDS: &str = "freeze ends:";
 
+/// How a violation of check 12's clause on a coordinator's proposals begins.
+// D-261
+const ATTEMPT_ENDS: &str = "attempt ends:";
+
 /// How the folds that wait for a change end their words at a run's end.
 // D-224
 const UNTRACED: &str = "judged where the run ends, for no apply had traced the change that it \
@@ -4752,6 +4756,10 @@ pub enum Fold {
     /// Check 22's clause that no change of voters is accepted on a merging or frozen range.
     // D-244, D-256
     ChangeWhileMerging,
+    /// Check 12's clause on the coordinator: it proposes the end of an attempt only once it has
+    /// applied an entry of its own term, and no abort of an attempt after its merge (SHARD.md §6).
+    // D-261
+    AttemptEnds,
     /// Check 24: an install puts down what its take held. It is asked at a run's end
     /// ([`Checker::ended`]) and not by [`Checker::verdict`], so it stops no run.
     // D-216
@@ -4765,7 +4773,7 @@ impl Fold {
     // PROPOSED(D-140): check 19.
     // D-216: check 24.
     // D-228: check 8's clause on a non-voter.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4787,6 +4795,7 @@ impl Fold {
         Self::Tiling,
         Self::FreezeEnds,
         Self::ChangeWhileMerging,
+        Self::AttemptEnds,
         Self::RightHalf,
         Self::InstalledState,
     ];
@@ -4801,12 +4810,13 @@ impl Fold {
     /// clause at two spans of one node, check 18's split clause at a right half written
     /// short — the verdict names the other, and check 19 is named only where none of them
     /// sees anything (PROPOSED D-140). Check 12 and check 22's clause on a merge are last, so
-    /// that a run which another fold names keeps its words (D-256).
+    /// that a run which another fold names keeps its words (D-256), and check 12's clause on a
+    /// coordinator's proposals comes behind them.
     // D-107
     // D-116: the created-twice clause.
     // D-228: the clause on a non-voter, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 21] = [
+    pub const VERDICT: [Self; 22] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4828,9 +4838,10 @@ impl Fold {
         Self::Tiling,
         Self::FreezeEnds,
         Self::ChangeWhileMerging,
+        Self::AttemptEnds,
     ];
 
-    /// The check of SHARD.md §8 the fold is; check 8 is five folds, checks 18 and 22 two each. The bound on
+    /// The check of SHARD.md §8 the fold is; check 8 is five folds, checks 12, 18 and 22 two each. The bound on
     /// a move has no number there, and is 0 here.
     #[must_use]
     pub const fn check(self) -> u32 {
@@ -4854,7 +4865,7 @@ impl Fold {
             Self::RemovalDurability => 21,
             Self::ReturnAfterRemoval => 23,
             Self::MoveBound => 0,
-            Self::FreezeEnds => 12,
+            Self::FreezeEnds | Self::AttemptEnds => 12,
             Self::ChangeWhileMerging => 22,
             Self::InstalledState => 24,
         }
@@ -4887,6 +4898,7 @@ impl Fold {
             Self::MoveBound => "move bound:",
             Self::FreezeEnds => FREEZE_ENDS,
             Self::ChangeWhileMerging => "membership change on a merging or frozen range:",
+            Self::AttemptEnds => ATTEMPT_ENDS,
             Self::InstalledState => "installed state:",
         }
     }
@@ -4954,6 +4966,8 @@ pub struct Checker {
     moves: moves::MoveBound,
     // D-244, D-256
     merges: merge::Merges,
+    // D-261
+    proposals: merge::proposals::Proposals,
     readd: ReaddWindow,
     // D-223
     routes: Routes,
@@ -5016,6 +5030,7 @@ impl Checker {
         }
         self.moves.push(record);
         self.merges.push(record);
+        self.proposals.push(record);
         self.readd.push(record);
         self.routes.push(record);
     }
@@ -5114,6 +5129,9 @@ impl Checker {
                 (self.merges.verdict()).map_err(|fault| format!("{FREEZE_ENDS} {fault}"))
             }
             Fold::ChangeWhileMerging => self.merges.change_verdict(),
+            Fold::AttemptEnds => {
+                (self.proposals.verdict()).map_err(|fault| format!("{ATTEMPT_ENDS} {fault}"))
+            }
             Fold::InstalledState => self.installed.verdict(),
         }
     }
@@ -5121,7 +5139,7 @@ impl Checker {
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 23] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 24] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
@@ -5245,13 +5263,14 @@ impl Checker {
             | Fold::MoveBound
             | Fold::FreezeEnds
             | Fold::ChangeWhileMerging
+            | Fold::AttemptEnds
             | Fold::InstalledState => self.verdict_of(fold),
         }
     }
 
     /// Every fold's own verdict on a whole run, in [`Fold::ALL`]'s order.
     // D-224
-    pub fn ends(&self) -> [(Fold, Result<(), String>); 23] {
+    pub fn ends(&self) -> [(Fold, Result<(), String>); 24] {
         Fold::ALL.map(|fold| (fold, self.ended_of(fold)))
     }
 }
@@ -9328,14 +9347,15 @@ mod tests {
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 12
             ],
             "the order the checker's verdict asks the folds in"
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 8, 24
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 12, 8,
+                24
             ],
             "every fold: the verdict's, check 8's right half's clause, check 24"
         );
