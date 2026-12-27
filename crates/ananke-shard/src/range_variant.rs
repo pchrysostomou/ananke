@@ -979,8 +979,9 @@ mod tests {
         // vote, D-255's one for a replica in the way of a new one, and D-262's one for the names of
         // open splits, none of them §10's. Neither are D-261's one, by which a run carries a merge out
         // by hand, and D-NNN's two, by which a range does without the fence of a merge and a write
-        // that was refused for now keeps its record.
-        assert_eq!(RangeVariant::BUGS.len(), 52);
+        // that was refused for now keeps its record, and D-NNN's one, by which a server joins a range
+        // without its last merge.
+        assert_eq!(RangeVariant::BUGS.len(), 53);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
