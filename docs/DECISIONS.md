@@ -50373,7 +50373,7 @@ left unsynced is on the disk. What an open reads, and who synced it:
 knows what a killed process left (`Sim::kill`), and where that is nothing the call takes no time and draws nothing. What the running process
 has pending itself does not count: a server marks its store while its flusher works, and a first version that looked at everything pending moved
 128 of 200 runs of `sim/raft.rs`. So no run without a kill can tell that the call is there. A kill is recorded as `NodeKilled` and then
-`NodeCrashed`: whoever reads the second for the end of a process, and all sixty readers do, takes a kill for one.
+`NodeCrashed`, so whoever reads the second for the end of a process takes a kill for one.
 
 *Not chosen.* A sync of every file that an open finds: all but these were synced by their writers. A refusal of a torn record that has a
 segment behind it, as #423 also proposes: with the rule no kill and no crash leaves one, and a disk that lies about a sync does.
