@@ -6648,7 +6648,9 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
         if *from != raft::server_addr(NODE) || !is_ranged(payload.bytes()) {
             return None;
         }
-        let request = CollectionRead::decode(payload.bytes().clone()).ok()?.request;
+        let request = CollectionRead::decode(payload.bytes().clone())
+            .ok()?
+            .request;
         matches!(&request.command, Command::Lookup { key } if key == OLD_KEY)
             .then_some((request.client, request.seq))
     };

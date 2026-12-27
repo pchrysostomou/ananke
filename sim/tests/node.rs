@@ -66,13 +66,14 @@
 //! seed (D-168, D-169, D-170).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 use std::time::Duration;
 
 use ananke_env::MismatchAt;
 use ananke_env::RecoveredAs;
 use ananke_env::StartOver;
 use ananke_env::TraceEvent;
-use ananke_env::sim::TraceRecord;
+use ananke_env::sim::{Trace, TraceRecord};
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::invariants::{self, Fold, Judged};
@@ -3552,12 +3553,13 @@ fn compare_range_folds_with(
 /// every run, fails on any disagreement, and prints each fold's trip count over the
 /// seeds compared, with the first violation of each, so a comparison that saw only
 /// `Ok` of a fold is visible at every tier. A fold the checker does not ask is printed as
-/// not asked, and not as `Ok` on every seed (D-168).
+/// not asked, and not as `Ok` on every seed (D-168). `run` gives a run's records as its scenario
+/// holds them: shared, or a vector of its own (D-NNN).
 // D-106: the range layer's folds compared fold by fold, per pair.
-fn range_folds_under(
+fn range_folds_under<T: Deref<Target = [TraceRecord]>>(
     system: &str,
     seeds: u64,
-    run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send,
+    run: impl Fn(u64) -> T + Sync + Send,
 ) -> Vec<FoldsFound> {
     range_folds_with(system, seeds, invariants::folded, run)
 }
@@ -3565,20 +3567,20 @@ fn range_folds_under(
 /// [`range_folds_under`] with check 15 asked too, as the sharded sweep asks it for the moves
 /// it will draw. It draws none yet, so the check has nothing there that it could catch.
 // D-168
-fn range_folds_for_moves(
+fn range_folds_for_moves<T: Deref<Target = [TraceRecord]>>(
     system: &str,
     seeds: u64,
-    run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send,
+    run: impl Fn(u64) -> T + Sync + Send,
 ) -> Vec<FoldsFound> {
     range_folds_with(system, seeds, invariants::folded_for_moves, run)
 }
 
 /// [`range_folds_under`] and [`range_folds_for_moves`], by the fold over a prefix.
-fn range_folds_with(
+fn range_folds_with<T: Deref<Target = [TraceRecord]>>(
     system: &str,
     seeds: u64,
     whole_fold: WholeFold,
-    run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send,
+    run: impl Fn(u64) -> T + Sync + Send,
 ) -> Vec<FoldsFound> {
     let outcomes: Vec<Result<FoldsFound, String>> = sweep(seeds, |seed| {
         compare_range_folds_with(seed, system, &run(seed), whole_fold)
@@ -3638,7 +3640,7 @@ fn tripped_on(found: &[FoldsFound], fold: Fold) -> usize {
 }
 
 /// The records of the raft sweep's arms on the node under the range layer's `taken`.
-fn node_records(seed: u64, taken: &[RangeVariant]) -> Vec<TraceRecord> {
+fn node_records(seed: u64, taken: &[RangeVariant]) -> Trace {
     raft::run_on_the_node(
         seed,
         Variants::default(),
@@ -8968,7 +8970,9 @@ fn check_24_names_an_older_table(
     // seed with a load the read bound speaks, as the variant's load: the clients' writes complete,
     // and the correct node passes the seed (below). Without the records of that too, the run passes
     // every check.
-    report.records.remove(shape.installed);
+    report.records = report.records.with(|records| {
+        records.remove(shape.installed);
+    });
     let bound = report.check().err();
     assert_eq!(bound.is_some(), load, "seed {seed}: {bound:?}");
     if let Some(bound) = bound {
@@ -8976,9 +8980,9 @@ fn check_24_names_an_older_table(
             read_bound_is_the_variants_load(report, &bound),
             "another check sees seed {seed}: {bound}"
         );
-        report
-            .records
-            .retain(|record| !matches!(record.event, TraceEvent::RaftServerFailed { .. }));
+        report.records = report.records.with(|records| {
+            records.retain(|record| !matches!(record.event, TraceEvent::RaftServerFailed { .. }));
+        });
     }
     report
         .check()
