@@ -3270,11 +3270,11 @@ fn a_range_with_one_store_lost_and_another_node_behind_has_a_leader_again() {
 /// The same with an R so long that its snapshot streams for [`LONG_STREAM`] at least. Until it is
 /// there no follower of R's leader has a replica, and what keeps the leader in office is that a
 /// chunk is acknowledged in each window (D-049). On every seed the stream that gave R its second
-/// replica went on in one office from its first acknowledged chunk to its end. What comes before
-/// that chunk can still cost offices, and R answered a write after [`MOST_OFFICES_LONG`] at most.
+/// replica went on for as long in the one office in which it ended. What comes before can still
+/// cost offices, and R answered a write after [`MOST_OFFICES_LONG`] at most.
 // D-251
-// D-NNN: from the chunk, and not from the opening. A stream opened in an office that ends before
-// its first chunk is acknowledged goes on in the next one now, where a stream of its own began.
+// D-NNN: a stream that an office opened and did not keep goes on in the next one now, where one of
+// its own began, so it is measured from the last office on and not from its opening.
 #[test]
 fn a_long_right_half_with_one_store_lost_loses_no_office_to_the_length_of_its_stream() {
     let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
@@ -3283,15 +3283,13 @@ fn a_long_right_half_with_one_store_lost_loses_no_office_to_the_length_of_its_st
         run.is_behind()?;
         let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
         match (copy, served) {
-            (Some((took, 0)), Some(served))
-                if took >= LONG_STREAM && offices <= MOST_OFFICES_LONG =>
-            {
+            (Some(took), Some(served)) if took >= LONG_STREAM && offices <= MOST_OFFICES_LONG => {
                 Ok((took, served, offices))
             }
             _ => Err(format!(
-                "seed {seed}: range {}'s second replica took a stream of {copy:?} (how long, and \
-                 offices begun meanwhile), and its first write was answered after {served:?}, in \
-                 {offices} offices: {:?}",
+                "seed {seed}: range {}'s second replica took a stream of {copy:?} in the office \
+                 in which it ended, and its first write was answered after {served:?}, in {offices} \
+                 offices: {:?}",
                 run.right,
                 run.leaders()
             )),

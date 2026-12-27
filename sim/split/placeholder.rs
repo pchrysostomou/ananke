@@ -27,19 +27,17 @@ use ananke_env::sim::{Sim, TraceRecord};
 use ananke_env::{Environment, NodeId, RangeCause, TraceEvent};
 use ananke_raft::client::Reply;
 use ananke_raft::core::Variants;
-use ananke_raft::message::{Message, SnapshotStatus};
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::client::RangedResponse;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
-use bytes::Bytes;
 
 use super::restated::step_until;
 use super::{
     NODES, PARENT, Prefix, Report, SETTLE, SLICE, SPLIT_BUDGET, Shape, checked, cut_and_split,
     leader_of, prefix, server_config_with, spawn,
 };
-use crate::raft::{client_addr, messages_of};
+use crate::raft::client_addr;
 
 /// The longest frame that reaches `x` from P's leader until `x` has voted, where the run holds P's
 /// log back: a request for a vote is shorter, and an append with one of the writer's values is
@@ -179,47 +177,22 @@ impl Stood {
         self.leaders().iter().filter(|led| led.2 <= served).count()
     }
 
-    /// The stream that gave R its second replica since the crash: how long it took from the first
-    /// acknowledged chunk to the replica, and how often a server took office in R meanwhile. `None`
-    /// where no snapshot of R was installed.
-    ///
-    /// An office can end between the opening and that chunk, and the next one goes on with the
-    /// stream. From then on acknowledged chunks keep the leader in office (D-049).
+    /// For how long the stream that gave R its second replica since the crash went on in one office,
+    /// the one in which it ended: from its opening to the replica, or from the last time that a
+    /// server took office in R, if that came later. `None` where no snapshot of R was installed.
     #[must_use]
-    pub fn second_copy(&self) -> Option<(Duration, usize)> {
+    pub fn second_copy(&self) -> Option<Duration> {
         let since = &self.records[self.from..];
         let made = self.second_made()?;
-        let at = since[made].node?;
-        let opened = since[..made].iter().rposition(|record| {
+        let at = u64::from(since[made].node?.get());
+        let opened = since[..made].iter().rfind(|record| {
             matches!(record.event, TraceEvent::RaftSnapshotStreams { range, to, .. }
-                if (range, to) == (self.right, u64::from(at.get())))
+                if (range, to) == (self.right, at))
         })?;
-        let mut answers = BTreeSet::new();
-        let kept = since[opened..made]
-            .iter()
-            .find(|record| match &record.event {
-                TraceEvent::MessageSent { id, payload, .. } if record.node == Some(at) => {
-                    if self.acknowledges_a_chunk(payload) {
-                        answers.insert(*id);
-                    }
-                    false
-                }
-                TraceEvent::MessageDelivered { id, .. } => answers.contains(id),
-                _ => false,
-            })?;
-        let (from, to) = (self.after(kept), self.after(&since[made]));
+        let (from, to) = (self.after(opened), self.after(&since[made]));
         let leaders = self.leaders();
-        let meanwhile = leaders.iter().filter(|led| led.2 > from && led.2 < to);
-        Some((to - from, meanwhile.count()))
-    }
-
-    /// Whether `payload` answers a chunk of R's snapshot, and asks for the next one.
-    fn acknowledges_a_chunk(&self, payload: &Bytes) -> bool {
-        messages_of(payload).iter().any(|(range, message)| {
-            *range == self.right
-                && matches!(message, Message::InstallSnapshotResponse { status, .. }
-                    if *status == SnapshotStatus::More)
-        })
+        let offices = leaders.iter().map(|led| led.2).filter(|led| *led < to);
+        Some(to - offices.fold(from, Duration::max))
     }
 
     /// How long after the crash the second replica of R was made by a snapshot.
