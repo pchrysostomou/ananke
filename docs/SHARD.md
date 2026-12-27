@@ -1259,9 +1259,10 @@ proposed `Merge` proposes no abort of the same attempt in that term (D-208). Thi
 next to nothing, since nothing that a new leader appends commits before the first entry of
 its term. A leader that takes office with a `Merge` in its log has then applied it before
 it proposes anything, so no abort stands above a merge of the same attempt in L's log.
-Every run asserts both rules from its trace. No record says today which command a
-proposal is: `RaftProposed` names the client, the request and the entry's place, and
-`RaftAppend` has only a hash of the entry. So the coordinator's pull request adds one.
+Every run asserts both rules from its trace. `RaftProposed` names the client, the request
+and the entry's place, and `RaftAppend` has only a hash of the entry, so neither says which
+command a proposal is. The node traces `RangeMergeProposed` for that once its core has
+appended either of the two entries (D-NNN).
 The checks at apply do not rest on them: they are the first line, and this is the
 second.
 
@@ -1287,7 +1288,9 @@ once that node has applied the abort and traced it: else a crash could keep it o
 the trace after R was freed on it (D-NNN). R's leader asks again after every such bound,
 as long as R is frozen: at the first ask the attempt can still be open, and it can end
 in an abort whose coordinator fails before its unfreeze. It finds L's leader through
-meta, which answers by key and not by range id, with the key `into_start`. L's start
+meta, which answers by key and not by range id, with the key `into_start`. Before it asks anyone
+it looks at the aborts of L that its own node has applied and traced since it started: L had
+the same voters, so most often the record is there (D-NNN). L's start
 never changes while L lives, and after a merge of L into another range the same key
 finds its heir (D-208). On such a record R's leader proposes `Unfreeze`; this is what
 unfreezes R after a coordinator that saw its abort take effect lost office before its
