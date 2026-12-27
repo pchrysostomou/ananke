@@ -26,8 +26,9 @@
 //! with two (28,919,634), with the same verdict. Not in it: time, a second split, and a record
 //! trimmed for its size. Its three voters never change. A range that was given up comes back only
 //! where a search says so ([`Budget::returns`]), and no other snapshot replaces a log. Here an
-//! entry that another one has replaced never commits, so the model says nothing of [`Places`]. The
-//! host's tests have the orders in which such an entry comes back.
+//! entry that another one has replaced never commits, so the searches say nothing of [`Places`]. That
+//! takes five voters: [`Five`] walks one order in which such an entry comes back, and the host's
+//! tests have others.
 //!
 //! **A merge** (SHARD.md §6, D-259). In place of the split the range is frozen, so that its left
 //! neighbour can take it in. The freeze ends if the merge is given up. If not, each server applies
@@ -2017,5 +2018,70 @@ fn the_refusal_of_the_fence_ends_the_number() {
     assert_eq!(
         (state.client, state.number, state.range_right),
         (Client::Waits, 1, true)
+    );
+}
+
+/// Five voters with a log each. Among them an entry that another one has replaced can commit after
+/// all, by a server that still has it. In [`State`], with three, it never does.
+#[derive(Default)]
+struct Five {
+    nodes: [Node; 5],
+    term: u8,
+}
+
+impl Five {
+    /// `who` leads in the next term by the votes of `with`, and puts `entries` behind its log.
+    fn leads(&mut self, who: usize, with: [usize; 2], entries: &[u8]) {
+        self.term += 1;
+        for voter in with {
+            let (own, other) = (self.nodes[who].last(), self.nodes[voter].last());
+            assert!(own >= other, "{voter} votes for {who} in {}", self.term);
+        }
+        for (at, what) in (self.nodes[who].len()..).zip(entries) {
+            self.nodes[who].log[at] = self.term * KINDS + what;
+        }
+    }
+
+    /// `to` takes the log of the leader `from`, and drops what differs from it.
+    fn copies(&mut self, from: usize, to: usize) {
+        self.nodes[to].log = self.nodes[from].log;
+    }
+}
+
+/// A server proposes a write. Another leader's entry takes its place there, so a copy that the
+/// network brings is proposed again, higher up. Then a server leads that has the first entry still,
+/// and that one commits, with the freeze for a merge behind it. The second entry stands above the
+/// freeze and never commits. But a refusal for good would be false of this write: its client would
+/// go on under a new number, and it would be written twice. So the server that has it waiting asks
+/// for both of its places, and says nothing.
+// D-NNN, D-249
+#[test]
+fn a_write_that_was_proposed_twice_can_take_effect_by_its_first_entry() {
+    let [a, b, c, d, e] = [0, 1, 2, 3, 4];
+    let mut five = Five::default();
+    five.leads(a, [b, c], &[WRITE]);
+    let mut places = Places::of((1, 1));
+    five.copies(a, b);
+    five.leads(c, [d, e], &[OWN]);
+    five.copies(c, a);
+    let found = five.nodes[a].term_at(1);
+    assert!(
+        !places.any(|place| may_stand(place, found, 1)),
+        "a copy is proposed again"
+    );
+    five.leads(a, [c, d], &[OWN, OWN, WRITE]);
+    places.again((4, 3), 0);
+    five.leads(b, [d, e], &[OWN, FREEZE]);
+    five.copies(b, d);
+    five.copies(b, e);
+    let done = five.nodes[b].log;
+    let have = five.nodes.iter().filter(|node| node.log == done).count();
+    assert_eq!((have, term_of(done[2])), (3, five.term), "it is committed");
+    assert_eq!((kind(done[0]), kind(done[2])), (WRITE, FREEZE));
+    let frozen_at = 3;
+    assert!(places.last().0 > frozen_at, "the last entry has no effect");
+    assert!(
+        places.any(|place| place.0 <= frozen_at),
+        "the first one has, and the record still names it"
     );
 }

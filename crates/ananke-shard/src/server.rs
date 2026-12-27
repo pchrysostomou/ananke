@@ -1419,10 +1419,12 @@ impl<E: Environment> ServerHost<E> {
     /// replica proposed gets no answer from this node ([`Self::refuse_unheld`]), so its client would
     /// ask here for nothing.
     ///
-    /// The refusal is final ([`once::is_final`]), and it is true of what waits above the freeze: an
-    /// entry there takes effect on no replica. An entry up to the freeze was answered as it applied
-    /// here. If one still waits, a snapshot brought what stands there. That can be its effect, so
-    /// nothing is said of it. A read has no effect, and every one is refused.
+    /// The refusal is final ([`once::is_final`]). It is true of a write all of whose entries stand
+    /// above the freeze: they take effect on no replica. A write that this replica proposed twice can
+    /// have its first entry at or below it ([`Places`]), and nothing is said of that one. An entry up
+    /// to the freeze was answered as it applied here. If one still waits, a snapshot brought what
+    /// stands there. That can be its effect, so nothing is said of it either. A read has no effect,
+    /// and every one is refused.
     ///
     /// A replica that a collection ends has nobody to name, and its clients hear nothing.
     // D-NNN
@@ -1431,10 +1433,16 @@ impl<E: Environment> ServerHost<E> {
             return;
         };
         let writes = replica.pending.split_off(&(frozen_at + 1)).into_values();
-        let writes = writes.map(|waiting| (waiting.from, waiting.client, waiting.seq));
+        let writes: Vec<_> = writes
+            .filter(|waiting| {
+                let places = replica.proposed.get(&(waiting.client, waiting.seq));
+                !places.is_some_and(|places| places.any(|place| place.0 <= frozen_at))
+            })
+            .map(|waiting| (waiting.from, waiting.client, waiting.seq))
+            .collect();
         let reads = std::mem::take(&mut replica.reads).into_values();
         let reads = reads.map(|read| (read.from, read.request.client, read.request.seq));
-        for (to, client, seq) in writes.chain(reads) {
+        for (to, client, seq) in writes.into_iter().chain(reads) {
             self.env.trace(TraceEvent::RangeUnheldAnswered {
                 range: range.get(),
                 client,
