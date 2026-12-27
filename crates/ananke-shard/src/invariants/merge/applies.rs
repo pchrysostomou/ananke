@@ -12,8 +12,8 @@
 //! between an apply and its record, and then a later record has the value.
 // D-NNN
 
-use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
+use ananke_env::{RangeState, TraceEvent};
 use ananke_raft::steps::Map;
 
 use crate::invariants::Descriptors;
@@ -94,10 +94,19 @@ impl Applies {
                 range,
                 applied,
                 generation,
+                state,
                 ..
             } => {
                 if let Some(node) = node {
                     self.applied.insert((node, *range), *applied);
+                }
+                // A crash can cut the freeze's own record on every node. The next start states it.
+                if let RangeState::Subsumed {
+                    into, begun, index, ..
+                } = state
+                {
+                    let freeze = (*into, *begun, *generation);
+                    self.freezes.entry((*range, *index)).or_insert(freeze);
                 }
                 let highest = self.highest.entry(*range).or_default();
                 *highest = (*highest).max(*generation);
@@ -111,6 +120,14 @@ impl Applies {
                 if let Some(node) = node {
                     self.applied.insert((node, *range), *floor_index);
                 }
+            }
+            TraceEvent::RaftRecovered {
+                server,
+                range,
+                applied,
+                ..
+            } => {
+                self.applied.insert((*server, *range), *applied);
             }
             TraceEvent::RaftApply {
                 server,
@@ -295,7 +312,7 @@ impl Applies {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::{Instant, NodeId, RangeCause, RangeState};
+    use ananke_env::{Instant, NodeId, RangeCause};
     use ananke_raft::apply::user_key;
     use bytes::Bytes;
 
@@ -358,6 +375,8 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Wrong {
         Nothing,
+        /// No node has the freeze's own record, and a start states R as frozen.
+        StatedAlone,
         NoFreeze,
         OtherAttempt,
         Gap,
@@ -400,7 +419,7 @@ mod tests {
             index: FROZEN_AT,
         };
         let applied = FROZEN_AT - u64::from(wrong == Wrong::TracedBehind);
-        if wrong != Wrong::NoFreeze {
+        if !matches!(wrong, Wrong::NoFreeze | Wrong::StatedAlone) {
             let event = TraceEvent::RangeSubsumed {
                 range: R,
                 into: L,
@@ -412,7 +431,12 @@ mod tests {
             records.push(record(2, event));
             records.push(shows(2, R, right, (FROZEN_AT, 1), subsumed.clone()));
         }
-        records.push(shows(1, R, right, (applied, 1), subsumed));
+        let state = if wrong == Wrong::NoFreeze {
+            RangeState::Live
+        } else {
+            subsumed
+        };
+        records.push(shows(1, R, right, (applied, 1), state));
         let raised = shows(3, R, right, (FROZEN_AT + 1, 2), RangeState::Live);
         if wrong == Wrong::RaisedBefore {
             records.push(raised.clone());
@@ -450,6 +474,7 @@ mod tests {
         let clauses = [Frozen, Adjacent, SameVoters, NothingAfter, RightApplied];
         let cases = [
             (Wrong::Nothing, None),
+            (Wrong::StatedAlone, None),
             (Wrong::NoFreeze, Some(Frozen)),
             (Wrong::OtherAttempt, Some(Frozen)),
             (Wrong::Gap, Some(Adjacent)),
