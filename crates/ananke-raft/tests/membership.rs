@@ -4876,11 +4876,8 @@ fn tell(group: &mut Group, change: (Term, Index), server: u64, merge: u64) {
 
 fn waits_for(group: &Group) -> Vec<ServerId> {
     let core = &group.cores[&s(1)];
-    assert_eq!(
-        core.membership().new_voters,
-        None,
-        "there is no joint entry"
-    );
+    let before = Configuration::of(&ids(&[1, 2, 3]));
+    assert_eq!(core.membership(), &before, "there is no joint entry");
     core.merges_wanted().collect()
 }
 
