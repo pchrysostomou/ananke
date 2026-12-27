@@ -2497,6 +2497,9 @@ stays, and its rate is reported beside this entry's own.
 **Amended by D-250.** A leader no longer compacts past a snapshot that it is streaming, while its
 log holds at most four thresholds of entries behind it. The one more install is for a longer log.
 
+**Amended by D-NNN.** The leader's term is no part of a stream's identity. A stream is known by its range, its sender,
+the snapshot's last index and term, and its take (D-226), and it goes on in the next office of its sender.
+
 ---
 
 ## D-044 — A refusal is durable, and a refused engine does no work
@@ -4120,6 +4123,9 @@ engine's blocks, the simulator's timers and the trace records — with no single
 that a change could take out. In the engine binary, which is not the raft binary's,
 `Model::state_after` and the `memcmp` under it are about 23% of its busy samples, some
 17 s of its 75 s and about 4% of the premerge.
+
+**Amended by D-NNN.** A stream can go on in the next office of its sender. How far it has come counts from the beginning
+again there, as it did when each office had a stream of its own.
 
 ---
 
@@ -44425,6 +44431,9 @@ where a stream does not say its take, the older table is refused, and no key is 
 **Amended by D-238.** Where the last chunk of a stream cannot be written, the planner forgets that
 the stream was complete, and does not answer `Installed` to the next one.
 
+**Amended by D-NNN.** The leader's term is no part of a stream's identity any more. The take still is, and a stream
+still stays with the take that it began with.
+
 ---
 
 ## D-227 — What D-166 says of its longest hold, of a hold written down late and of its second reading is put right, and four parts of its excuse have tests (`sim/raft.rs`; #390; amends D-166; decided under the owner's delegation)
@@ -48283,6 +48292,11 @@ scheduled uniformly. It names every such range now.
 The range was number 36, on seed 8058: an old replica of range 19 on node 1 stood in the way of the new one, and
 node 3 had lost its store. D-255 ends that, and its night has no such range ([the night](https://github.com/pchrysostomou/ananke/actions/runs/52111100564)).
 
+**Amended by D-NNN.** The next office of the same node goes on with the stream and does not open it anew. So a disk that
+takes up to 20 ms for an operation costs R offices, but no longer its second copy. R also comes back now, over many
+offices, where an acknowledged chunk keeps no leader in office. The test that shows how it never did runs with
+`StreamOfOneOffice` as well.
+
 ---
 
 ## D-252 — The pinned runs that D-249, D-250 and D-251 moved, looked at one by one (`sim/tests/raft.rs`, `sim/tests/node.rs`, `sim/tests/shard.rs`, `sim/membership.rs`; CLAUDE.md's pin rule; after D-236; decided under the owner's delegation)
@@ -50001,6 +50015,10 @@ Five show nowhere now and run as found: 156, 612 and 233 (2, 1 and 1 before), 43
   for as long as it leads. An operator can hand P's lead to a voter that has R, and ask again. The leader could ask R's instead, whose
   answer to a confirmed read proves that R has an entry of its own. That is left open until merges take effect and it is counted how
   often this comes. The merge that takes R in also has to take R off P's list, in its own batch, since no range ends yet.
+
+**Amended by D-NNN.** A stream that goes on in a later office of its sender names the splits that were open when it was
+opened. Some of them can have closed since, and a name too many only has a split applied first that has to be applied
+anyway.
 
 ---
 
