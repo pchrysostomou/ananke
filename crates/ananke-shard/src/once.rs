@@ -248,9 +248,14 @@ mod tests {
             },
             ..held(ASKED, ("k", "z"), 5)
         };
+        // Range 3 took its right neighbour in, and the merge's own generation is `since`.
+        let gained = |generation, since| RangeDescriptor {
+            since,
+            ..held(ASKED, ("a", "z"), generation)
+        };
         let other = RangeId(2);
         // The request named range 3 at generation 5 for the key `m`.
-        let cases: [(&str, bool, Vec<RangeDescriptor>); 9] = [
+        let cases: [(&str, bool, Vec<RangeDescriptor>); 14] = [
             ("frozen", false, vec![frozen.clone()]),
             (
                 "split at the key's left",
@@ -286,11 +291,61 @@ mod tests {
             (
                 "a neighbour",
                 false,
-                vec![frozen, held(other, ("a", "k"), 6)],
+                vec![frozen.clone(), held(other, ("a", "k"), 6)],
             ),
+            // The range has the key again, and refuses what is from before.
+            ("from before a merge", true, vec![gained(6, 6)]),
+            (
+                "and from before a later change too",
+                true,
+                vec![gained(8, 6)],
+            ),
+            (
+                "from before a merge, and frozen for the next",
+                true,
+                vec![RangeDescriptor {
+                    generation: 6,
+                    since: 6,
+                    ..frozen
+                }],
+            ),
+            (
+                "named at the merge's own generation",
+                false,
+                vec![gained(5, 5)],
+            ),
+            ("from after a merge", false, vec![gained(7, 4)]),
         ];
         for (what, last, refusal) in cases {
             assert_eq!(is_final(&refusal, ASKED, 5, b"m"), last, "{what}");
+        }
+    }
+
+    /// The fence has one edge, the merge's own generation, and a range that never merged has none.
+    // D-NNN
+    #[test]
+    fn a_write_is_from_before_a_merge_only_below_its_generation() {
+        let own = |generation, since| RangeDescriptor {
+            range: RangeId(3),
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"z"),
+            generation,
+            voters: Vec::new(),
+            state: ananke_env::RangeState::Live,
+            since,
+        };
+        // The range's own later changes do not move the edge.
+        for generation in [6, 9] {
+            for (named, before) in [(0, true), (5, true), (6, false), (9, false)] {
+                assert_eq!(
+                    is_from_before(&own(generation, 6), named),
+                    before,
+                    "{named}"
+                );
+            }
+        }
+        for named in [0, 1, u64::MAX] {
+            assert!(!is_from_before(&own(9, 0), named), "{named}");
         }
     }
 

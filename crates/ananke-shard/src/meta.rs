@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
 
-use ananke_env::{Environment, MetaDescriptor, RangeState};
+use ananke_env::{Environment, MetaDescriptor};
 use ananke_storage::{Engine, Snapshot, WriteBatch};
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -221,15 +221,7 @@ pub async fn lookup<E: Environment>(
     if record.start[..] > *key {
         return Ok(None);
     }
-    Ok(Some(RangeDescriptor {
-        range: record.range,
-        start: record.start,
-        end: record_key.slice(prefix_len()..),
-        generation: record.generation,
-        voters: record.voters,
-        state: RangeState::Live,
-        since: record.since,
-    }))
+    Ok(Some(record.descriptor(record_key.slice(prefix_len()..))))
 }
 
 /// Range 0's copy of the meta range's descriptor at `snapshot` (SHARD.md §1, §2).
@@ -250,6 +242,7 @@ pub async fn meta_descriptor<E: Environment>(
 
 #[cfg(test)]
 mod tests {
+    use ananke_env::RangeState;
     use ananke_raft::types::ServerId;
 
     use super::*;
