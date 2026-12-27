@@ -140,14 +140,19 @@ fn a_stream_that_no_office_uses_ends_by_its_time_and_its_checkpoint_goes_with_it
         leader.due().await;
         leader.sweep(R2, (AT.0, TAKES[1])).await;
         assert!(leader.sending.contains_key(&(R2, FOLLOWER)), "it waits");
-        let whole = |take| ananke_raft::snapshot::checkpoint_complete(&env, &version(take));
-        assert!(whole(TAKES[0]).await.expect("read"), "it is pinned");
+        let whole = async |take| {
+            let dir = version(take);
+            ananke_raft::snapshot::checkpoint_complete(&env, &dir)
+                .await
+                .expect("read")
+        };
+        assert!(whole(TAKES[0]).await, "it is pinned");
 
         env.clock().sleep_until(opened + lasts).await;
         leader.due().await;
         assert!(leader.sending.is_empty(), "its time is over");
-        assert!(!whole(TAKES[0]).await.expect("read"), "nothing keeps it");
-        assert!(whole(TAKES[1]).await.expect("read"), "the record names it");
+        assert!(!whole(TAKES[0]).await, "nothing keeps it");
+        assert!(whole(TAKES[1]).await, "the record names it");
         assert!(raft.is_empty(), "no office is told of it");
 
         leader.open(R2, FOLLOWER, AT.0, AT.1).await;
