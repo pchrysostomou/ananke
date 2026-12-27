@@ -834,9 +834,10 @@ fn print_reached(seen: &[Seen]) {
 
 /// Prints the ranges that nobody can lead when their run is over, though the majority rule calls
 /// them live: #220's wedge, which no check of a run names. A later repair of #220 is measured
-/// against this figure, so it is printed and not asserted. Since D-251 one range in ten thousand
-/// seeds is left, so the ones that no client met are named too, up to forty of them.
-// D-239, D-251
+/// against this figure, so it is printed and not asserted. D-251 left one range in ten thousand
+/// seeds, and D-255 none. One that comes back is named even if no client met it, up to forty of
+/// them.
+// D-239, D-251, D-255
 fn print_nobody_leads(seen: &[Seen]) {
     let ranges: usize = seen.iter().map(|s| s.nobody_leads.len()).sum();
     let on = seen.iter().filter(|s| !s.nobody_leads.is_empty()).count();
@@ -2526,8 +2527,8 @@ fn a_learner_that_makes_a_right_half_is_caught_by_check_8_on_the_sharded_sweep()
         found.len(),
         said(&found, " made right half ")
     );
-    // 152 of 1,000 seeds, so a hundred seeds without one come about once in ten million times. Of a
-    // thousand more than one in ten is asked, which 152 miss about once in a million times. Plain
+    // 153 of 1,000 seeds, so a hundred seeds without one come about once in ten million times. Of a
+    // thousand more than one in ten is asked, which 153 miss about once in a million times. Plain
     // moves alone brought a learner to a split on 43 of a thousand (D-253), and without the moves
     // just after a split this counts 68, so the floor also tells whether those are still drawn.
     assert!(

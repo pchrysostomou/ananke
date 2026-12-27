@@ -48277,6 +48277,8 @@ nobody who can lead it ([the night](https://github.com/pchrysostomou/ananke/acti
 decision it was 175 ranges on 134 seeds ([the night](https://github.com/pchrysostomou/ananke/actions/runs/52093981034)).
 The sweep did not print its seed, since it named only the ranges that a client had written to on a seed that is
 scheduled uniformly. It names every such range now.
+The range was number 36, on seed 8058: an old replica of range 19 on node 1 stood in the way of the new one, and
+node 3 had lost its store. D-255 ends that, and its night has no such range ([the night](https://github.com/pchrysostomou/ananke/actions/runs/52111100564)).
 
 ---
 
@@ -49378,6 +49380,10 @@ None of these makes a clause untrue. They are limits of what "every seed" says.
 **Stage D ends here.** Every clause of its exit holds on this tree. Its ten thousand seeds ran before
 the merge, and that run is named in the text of the pull request that brings this entry. What comes
 next is Stage E: the merge of two ranges, and the rebalancer.
+
+**Seen later, on 27 December.** Where this entry says 152 of 1,000 seeds, the tree that was merged has
+154 ([the night](https://github.com/pchrysostomou/ananke/actions/runs/52111100564)). The 152 was counted
+on the reviewed head, before the join.
 
 ---
 
