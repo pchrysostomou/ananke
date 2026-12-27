@@ -21,6 +21,7 @@ use ananke_shard::variant::NodeVariants;
 use super::changes::Changes;
 use super::five::ALL;
 use super::office::Office;
+use super::planned::planned;
 use super::{AWAY, Decision, Driver, EVERY, LOOK, capped, even, lead, rests, user_ranges};
 use crate::r#move::checked;
 use crate::ranges::fixture::{Cluster, start};
@@ -448,54 +449,37 @@ impl Grown {
         Office::of(&self.records)
     }
 
-    /// How many replicas went from one node to another and later back.
+    /// Whether no replica went from one node to another and later back.
     ///
-    /// The policy moves none to and fro. One goes back where the rebalancer had one replica too many
-    /// moved: it gave up a move whose change went on (its patience is 2 s, D-NNN), and the change was
-    /// done all the same. The leader says then that none is in flight, and nobody asks it for the
-    /// voters, so for up to three rounds the rebalancer has the ones that meta still names. It counts the
-    /// replica where it was, and has another one moved between nodes that are even already. After
-    /// that one goes back, the one of the lowest range. All 37 in 536 runs were so (52118960966).
+    /// The policy moves none to and fro. One goes back where a rebalancer planned with voters that a
+    /// change had replaced: it counts a replica where it was, has another one moved between nodes that
+    /// are even already, and after that one goes back. A leader that says that no change is under way
+    /// says at which generation its descriptor is, so its rebalancer has the voters in force (D-NNN).
     ///
     /// # Errors
     ///
-    /// The first that went back without a move before it, of the same range or between the same two
-    /// nodes, that was given up while its change went on and that was done all the same.
-    pub fn went_back(&self) -> Result<usize, String> {
-        let (moves, changes) = (self.moves(), self.changes());
-        let done_all_the_same = |moved: &Moved, until: Instant| {
-            let Some((given_up, RebalancePhase::Abandoned)) = moved.ended else {
-                return false;
-            };
-            changes.over.iter().any(|over| {
-                over.range == moved.range
-                    && over.completed
-                    && over.taken <= given_up
-                    && (given_up..=until).contains(&over.at)
-            })
-        };
-        let mut went = 0;
+    /// The first that went back.
+    pub fn went_back(&self) -> Result<(), String> {
+        let moves = self.moves();
         for (index, back) in moves.iter().enumerate() {
-            let ends = |moved: &Moved| [moved.from, moved.to];
-            let there = |moved: &&Moved| [moved.to, moved.from] == ends(back);
-            let mut before = moves[..index].iter().filter(there);
-            if !before.clone().any(|moved| moved.range == back.range) {
-                continue;
-            }
-            went += 1;
-            let of_it = moves[..index]
-                .iter()
-                .filter(|moved| moved.range == back.range);
-            if !before
-                .chain(of_it)
-                .any(|moved| done_all_the_same(moved, back.began))
-            {
+            let ends = (back.range, back.to, back.from);
+            let mut before = moves[..index].iter();
+            if let Some(there) = before.find(|there| (there.range, there.from, there.to) == ends) {
                 return Err(format!(
-                    "a replica goes back, and no move that was given up explains it: {back:?}"
+                    "a replica goes back: {there:?}, and later {back:?}"
                 ));
             }
         }
-        Ok(went)
+        Ok(())
+    }
+
+    /// Whether each move began with the voters that its range's leader had at that moment.
+    ///
+    /// # Errors
+    ///
+    /// The first that did not.
+    pub fn planned(&self) -> Result<(), String> {
+        planned(&self.records)
     }
 
     /// Whether another rebalancer took over from the one that the shape struck: [`AT_ONCE`] changes
@@ -546,7 +530,8 @@ impl Grown {
 
     /// Every check of the range layer and of Raft; the cap on moves; rest, `bound` after the last
     /// thing that was done to the cluster, with leaders and replicas spread evenly; an end for each
-    /// move and each change of voters; and no replica that goes back but for the one known reason.
+    /// move and each change of voters; no replica that goes back; and no move that began with voters
+    /// that its range's leader had replaced.
     ///
     /// # Errors
     ///
@@ -566,6 +551,7 @@ impl Grown {
         }
         Changes::of(&self.records).verdict().map_err(said)?;
         self.went_back().map_err(said)?;
+        self.planned().map_err(said)?;
         rests(&self.records, ALL, [self.began, self.calm], bound).map_err(said)?;
         let held = self.replicas();
         let apart = || {
