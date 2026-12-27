@@ -448,6 +448,35 @@ impl State {
         sends
     }
 
+    /// Makes the coordinator of the attempt that `left` is in, where there is none. `core` leads that range.
+    ///
+    /// All that it holds comes from this one reading of L's descriptor. In a second one the attempt could
+    /// have ended and another begun, and the coordinator would stand under the number of the first.
+    ///
+    /// Its wait counts from this tick, whether this leader began the attempt or found it. The rules
+    /// count the wait of one who began it from the first ask, and that is due in this tick too.
+    fn take_up(&mut self, left: &RangeDescriptor, core: &Raft) {
+        let RangeState::Merging { right, begun, .. } = left.state else {
+            return;
+        };
+        let name = (left.range, begun);
+        if self.attempts.contains_key(&name) {
+            return;
+        }
+        if let Some(coordinator) = Coordinator::of(left, true, self.now, Rules::ALL) {
+            let attempt = Attempt {
+                term: core.term(),
+                coordinator,
+                stands: Vec::new(),
+                applied: Vec::new(),
+                errand: Errand::new(RangeId(right), Some(left.voters.clone()), None),
+                proposal: None,
+                freed: false,
+            };
+            self.attempts.insert(name, attempt);
+        }
+    }
+
     /// An answer to one of the requests. Gives back the operator's request that can go on with it.
     fn heard(
         &mut self,
@@ -723,6 +752,10 @@ impl<E: Environment> ServerHost<E> {
     }
 
     /// One tick of the merges that this node carries out.
+    ///
+    /// It holds the lock on [`Merges`] and takes a replica's for a moment. What a core's own input and its
+    /// step ask of [`Merges`] takes the two the other way round. All three run in the node's `raft`
+    /// task, so none waits for another. The `merge` task takes the first of the two locks alone.
     pub(in crate::server) fn coordinate(&self, cores: &Cores) {
         let mut state = lock(&self.merges.state);
         let state = &mut *state;
@@ -746,7 +779,7 @@ impl<E: Environment> ServerHost<E> {
         for range in cores.ranges().filter(|range| !range.is_system()) {
             if let (Some(core), Some(own)) = (led(range), own(range)) {
                 match own.state {
-                    RangeState::Merging { begun, .. } => self.take_up(state, range, begun, core),
+                    RangeState::Merging { .. } => state.take_up(&own, core),
                     RangeState::Subsumed { .. } => self.thaw(state, &own, core),
                     _ => {}
                 }
@@ -786,34 +819,6 @@ impl<E: Environment> ServerHost<E> {
             .map(RangeDescriptor::encode);
         Reply::RangeMismatch {
             descriptors: own.into_iter().collect(),
-        }
-    }
-
-    /// Makes the coordinator of the attempt `begun` of `range`, which `core` leads, where there is none.
-    ///
-    /// Its wait counts from this tick, whether this leader began the attempt or found it. The rules
-    /// count the wait of one who began it from the first ask, and that is due in this tick too.
-    fn take_up(&self, state: &mut State, range: RangeId, begun: Index, core: &Raft) {
-        if state.attempts.contains_key(&(range, begun)) {
-            return;
-        }
-        let Some(left) = lock(&self.descriptors).get(&range).cloned() else {
-            return;
-        };
-        let RangeState::Merging { right, .. } = left.state else {
-            return;
-        };
-        if let Some(coordinator) = Coordinator::of(&left, true, state.now, Rules::ALL) {
-            let attempt = Attempt {
-                term: core.term(),
-                coordinator,
-                stands: Vec::new(),
-                applied: Vec::new(),
-                errand: Errand::new(RangeId(right), Some(left.voters), None),
-                proposal: None,
-                freed: false,
-            };
-            state.attempts.insert((range, begun), attempt);
         }
     }
 
