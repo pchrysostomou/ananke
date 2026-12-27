@@ -218,12 +218,24 @@ impl Pair {
     /// Whom `range` has elected last since the trace was `from` records long, if it has elected anybody.
     fn elected(&self, from: usize, range: u64) -> Option<u64> {
         let since = self.cluster.sim.trace_from(from);
-        since.iter().rev().find_map(|record| match record.event {
-            TraceEvent::RaftLeader {
-                server, range: of, ..
-            } if of == range => Some(server),
-            _ => None,
-        })
+        since.iter().rev().find_map(|record| leads(record, range))
+    }
+
+    /// The last leader of `range` that the trace has before the record at `until`.
+    fn led(&self, until: usize, range: u64) -> Option<u64> {
+        let whole = self.cluster.sim.trace_from(0);
+        let before = whole.iter().take(until);
+        before.filter_map(|record| leads(record, range)).last()
+    }
+}
+
+/// The server that `record` shows as a new leader of `range`.
+fn leads(record: &TraceRecord, range: u64) -> Option<u64> {
+    match record.event {
+        TraceEvent::RaftLeader {
+            server, range: of, ..
+        } if of == range => Some(server),
+        _ => None,
     }
 }
 
@@ -246,6 +258,7 @@ pub struct Attempt {
     /// The leader that it cut off.
     pub lost: Option<u64>,
     /// Whom the same range elected after the cut, the last one before that server could be reached again.
+    /// `None` too where the server that was cut off was not that range's leader.
     pub next: Option<u64>,
 }
 
@@ -309,7 +322,7 @@ impl Pair {
             } else {
                 pair.freed(from, begun, 1);
             }
-            next = pair.elected(cut, range);
+            next = (pair.elected(cut, range)).filter(|_| pair.led(cut, range) == lost);
             pair.cluster.sim.heal();
         } else if shape.has_one_down() {
             pair.freed(from, begun, nodes - 1);
