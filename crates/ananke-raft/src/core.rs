@@ -333,6 +333,12 @@ pub enum Variant {
     /// never fed.
     // D-254: a snapshot stream begins with its first file and goes on in one order.
     StreamBeginsAnywhere,
+    /// The loop serves a read as soon as its core has confirmed it, whatever ticks are due: both
+    /// servers as built before D-267. The reads that one event confirms are served one after
+    /// another, and while a row of them goes on no range of the node gets a tick (#380). The loops
+    /// are the servers' business ([`crate::ticker`]), and the core ignores this variant.
+    // D-267: a tick that is due goes before the next read.
+    ReadsBeforeADueTick,
 }
 
 impl Variant {
@@ -382,6 +388,7 @@ impl Variant {
         Variant::TakesWhileItStreams,
         Variant::WritesDuringAHandOver,
         Variant::StreamBeginsAnywhere,
+        Variant::ReadsBeforeADueTick,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -432,6 +439,7 @@ impl Variant {
             Variant::TakesWhileItStreams => 1 << 38,
             Variant::WritesDuringAHandOver => 1 << 40,
             Variant::StreamBeginsAnywhere => 1 << 41,
+            Variant::ReadsBeforeADueTick => 1 << 39,
         }
     }
 }

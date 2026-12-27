@@ -1336,6 +1336,20 @@ impl<E: Environment> ServerHost<E> {
         self.answer_later(range, to, request.client, request.seq, reply);
     }
 
+    /// Answers every read that waits at `replica`, which this node has just given up, as one that
+    /// comes after that is answered ([`ServerHost::refuse_unheld`]). The core holds some of them
+    /// unconfirmed. Of others it has confirmed the index, and their turn in the loop has not come;
+    /// there is no store any more to serve them from.
+    // D-267: a tick that is due goes before the next read.
+    fn refuse_waiting_reads(&self, range: RangeId, replica: &mut Replica) {
+        if self.raft.variants.contains(Variant::ReadsBeforeADueTick) {
+            return;
+        }
+        for read in std::mem::take(&mut replica.reads).into_values() {
+            self.refuse_unheld(range, read.from, &read.request);
+        }
+    }
+
     /// Fails the node when a replica holds more registered reads than its clients
     /// can have in flight with it ([`READS_OUTSTANDING`]).
     ///
@@ -2725,8 +2739,11 @@ impl<E: Environment> Host for ServerHost<E> {
                 }
             };
             if removed {
-                if let Some(replica) = lock(&self.replicas).remove(range) {
-                    self.keep_record(*range, core, &mut lock(&replica));
+                let given_up = lock(&self.replicas).remove(range);
+                if let Some(replica) = given_up {
+                    let mut replica = lock(&replica);
+                    self.keep_record(*range, core, &mut replica);
+                    self.refuse_waiting_reads(*range, &mut replica);
                 }
                 if let Some(quiet) = &self.quiet {
                     lock(quiet).forget(*range);

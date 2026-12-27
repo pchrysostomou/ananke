@@ -1,4 +1,4 @@
-//! When a server's loop steps its ticks (RAFT.md §1 and §3, D-215).
+//! When a server's loop steps its ticks (RAFT.md §1 and §3, D-215, D-267).
 //!
 //! The one-group server ([`crate::node`]) and the node of `ananke-shard` have one loop each,
 //! which steps one thing after another into the cores: a tick, a message, a request, an answer
@@ -41,6 +41,16 @@
 //! that ends its office in any case. The node's loop takes a round, which is every message in its
 //! inbox. If one append among them waits the round waits as a whole, and with it the answers for
 //! the ranges that the node leads.
+//!
+//! **A read waits for the ticks that are due when its turn comes** (D-267). The loop serves every
+//! read itself, from its engine, and that takes time. Reads come in rows: one event confirms
+//! several, or one event after another confirms one. If a row went on whatever is due, no range of
+//! the node would get a tick for as long. So the loop serves one read at a time. Before each it
+//! reads its clock once ([`Ticker::read_waits`]) and steps the ticks that were due by then, all of
+//! them, since a read has no promise that a tick could end too late. Nothing else goes between two
+//! reads of a row. A tick that falls due after that reading waits for the next read's turn, so a
+//! read waits for ticks that were due and never for those that come: the reads go on also in a
+//! server whose ticks take it longer than a tick.
 
 use std::time::Duration;
 
@@ -57,6 +67,9 @@ pub struct Ticker {
     due: Instant,
     /// What the clock read after the loop had last taken an append.
     append: Instant,
+    /// What the clock read when the turn of the read that waits came, if one waits.
+    // D-267: a tick that is due goes before the next read.
+    read: Option<Instant>,
     /// Whether late ticks go first: not under [`Variant::LateTicksAfterMessages`].
     late_first: bool,
 }
@@ -69,6 +82,7 @@ impl Ticker {
             tick,
             due: now + tick,
             append: now,
+            read: None,
             late_first: !variants.contains(Variant::LateTicksAfterMessages),
         }
     }
@@ -101,13 +115,30 @@ impl Ticker {
         self.append = now;
     }
 
-    /// Whether the next tick goes before the append that the loop took last: whether that tick
-    /// and the one after it were both due by then. Once this is false it stays so until the loop
-    /// takes another append. It is always false under [`Variant::LateTicksAfterMessages`], whose
-    /// loop steps what it has taken whatever it owes.
+    /// A read waits to be served. Its turn comes now, if it has not come before: `now` reads the
+    /// clock for it, once however many ticks go first.
+    // D-267: a tick that is due goes before the next read.
+    pub fn read_waits(&mut self, now: impl FnOnce() -> Instant) {
+        self.read.get_or_insert_with(now);
+    }
+
+    /// The loop serves the read whose turn it was. The next one has a turn of its own.
+    // D-267: a tick that is due goes before the next read.
+    pub fn read_goes(&mut self) {
+        self.read = None;
+    }
+
+    /// Whether the next tick goes before what the loop has to do next.
+    ///
+    /// Before the append that the loop took last it goes if that tick and the one after it were
+    /// both due by then. Once this is false it stays so until the loop takes another append. It is
+    /// always false under [`Variant::LateTicksAfterMessages`], whose loop steps what it has taken
+    /// whatever it owes. Before a read that waits it goes if it was due when the read's turn came
+    /// ([`read_waits`](Self::read_waits)).
     #[must_use]
     pub fn goes_first(&self) -> bool {
-        self.late_first && self.due + self.tick <= self.append
+        let before_the_append = self.late_first && self.due + self.tick <= self.append;
+        before_the_append || self.read.is_some_and(|turn| self.due <= turn)
     }
 }
 
@@ -229,6 +260,38 @@ mod tests {
         ] {
             assert!(!Ticker::waits(&other, 5), "{other:?}");
         }
+    }
+
+    /// Every tick that is due when a read's turn comes goes before that read, the last one too.
+    /// The clock is read once for a turn. What falls due while those ticks are stepped goes before
+    /// the next read, so the reads go on also if a tick takes longer to step than a tick is long.
+    // D-267
+    #[test]
+    fn every_tick_that_is_due_goes_before_a_read_and_the_reads_go_on() {
+        let mut ticker = Ticker::new(at(0), TICK, Variants::correct());
+        assert!(!ticker.goes_first(), "no read waits");
+        let (mut now, mut before, mut readings) = (9_999, Vec::new(), 0);
+        for _ in 0..4 {
+            let mut stepped = 0;
+            loop {
+                ticker.read_waits(|| {
+                    readings += 1;
+                    at(now)
+                });
+                if !ticker.goes_first() {
+                    break;
+                }
+                ticker.step();
+                stepped += 1;
+                now += 12_000;
+            }
+            ticker.read_goes();
+            assert!(!ticker.goes_first(), "no read waits");
+            before.push(stepped);
+            now += 20_001;
+        }
+        // The turns came at 9,999, 30,000, 86,001 and 166,002 us.
+        assert_eq!((before, readings), (vec![0, 3, 5, 8], 4));
     }
 
     /// The loop as it was built: an append goes before every tick that is due.
