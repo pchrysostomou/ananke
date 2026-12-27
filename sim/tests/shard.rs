@@ -5478,11 +5478,12 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
     // The same replica made by an install, as D-109 §2 makes one on a re-seeded node, and stated
     // quarantined just the same: not D-130's rule, so the bound asks of the range. D-142 counts
     // the rule's quarantine and no other.
-    let creation = report.checked.records[made].clone();
-    if let TraceEvent::RangeCreated { cause, parent, .. } = &mut report.checked.records[made].event
-    {
-        (*cause, *parent) = (RangeCause::Snapshot, None);
-    }
+    let as_run = report.checked.records.clone();
+    report.checked.records = as_run.with(|records| {
+        if let TraceEvent::RangeCreated { cause, parent, .. } = &mut records[made].event {
+            (*cause, *parent) = (RangeCause::Snapshot, None);
+        }
+    });
     let halves = report.right_halves();
     let half = &halves[&range];
     assert_eq!(
@@ -5498,7 +5499,7 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
         tripped.contains(&format!("meta does not name range {range} ")),
         "seed {seed}: {tripped}"
     );
-    report.checked.records[made] = creation;
+    report.checked.records = as_run;
 
     // The quarantine ended where the trace ends, by a restatement of node 3's range 51 with no
     // mark: node 3 can vote from there by the trace's account, so the bound asks of the range.
