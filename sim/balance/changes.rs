@@ -47,7 +47,7 @@ pub struct Changes {
     /// How many their leader gave up.
     pub given_up: usize,
     /// How many went with their leader.
-    pub lost: usize,
+    lost: usize,
 }
 
 impl Changes {
@@ -59,6 +59,12 @@ impl Changes {
             changes.push(record);
         }
         changes
+    }
+
+    /// How many went with their leader (D-032).
+    #[must_use]
+    pub const fn lost(&self) -> usize {
+        self.lost
     }
 
     fn push(&mut self, record: &TraceRecord) {

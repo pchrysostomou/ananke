@@ -30,7 +30,8 @@ pub const WAIT: Duration = Duration::from_secs(3);
 /// How many moves may be under way at once: what the rebalancers here are given (Q30).
 pub const AT_ONCE: usize = 4;
 
-/// What happens to the cluster while its replicas move. A node that goes away is away for [`AWAY`].
+/// What happens to the cluster while its replicas move. A node that goes away is away for [`AWAY`],
+/// but for the one of [`Shape::Destination`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
     /// Nothing.
@@ -40,11 +41,24 @@ pub enum Shape {
     /// neither the node that leads range 0 nor the one that the replica goes to.
     Leader,
     /// The node that a replica goes to crashes while it is fed: it has made the replica, and does
-    /// not hold the range's data yet. It does not lead range 0.
+    /// not hold the range's data yet. It does not lead range 0. How long it is away comes from the
+    /// seed ([`away`]), so that the move is done after some runs' crash and given up after others'.
     Destination,
     /// The node that leads range 0 is cut off from the others while its rebalancer has moves open.
     /// It lives and stands down, and another node takes over.
     Office,
+}
+
+/// How long the node that the shape strikes is away. For [`Shape::Destination`] it is one of the 31
+/// times from 0.5 s to 3.5 s that are 100 ms apart. A leader gives a change up once its new server
+/// has been silent for 2 s (D-245), so the times go from well under that to well over it. Any 31
+/// seeds in a row have each time once, and any five in a row have one of each side.
+#[must_use]
+pub fn away(seed: u64, shape: Shape) -> Duration {
+    match shape {
+        Shape::Destination => Duration::from_millis(500 + 100 * (seed % 31 * 7 % 31)),
+        _ => AWAY,
+    }
 }
 
 /// The move that a run's [`Shape`] strikes.
@@ -116,7 +130,7 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
     if let Some(Struck { node, .. }) = struck {
         let crashes = shape != Shape::Office;
         driver.leaves(node, crashes);
-        driver.cluster.sim.run_for(AWAY);
+        driver.cluster.sim.run_for(away(seed, shape));
         driver.returns(node, crashes);
     }
     let calm = driver.now().max(began);
@@ -323,6 +337,12 @@ impl Grown {
     pub fn abandoned(&self) -> usize {
         let gave_up = |moved: &Moved| matches!(moved.ended, Some((_, RebalancePhase::Abandoned)));
         self.moves().iter().filter(|moved| gave_up(moved)).count()
+    }
+
+    /// How many changes of voters went with the leader that had taken them (D-032).
+    #[must_use]
+    pub fn lost(&self) -> usize {
+        Changes::of(&self.records).lost()
     }
 
     /// The cap on moves, read off the trace (Q31).

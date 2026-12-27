@@ -176,7 +176,8 @@ fn a_move_that_went_with_its_leader_is_asked_for_again() {
     struck(grown::Shape::Leader, |report| {
         let done = |moved: grown::Moved| matches!(moved.ended, Some((_, RebalancePhase::Done)));
         let taken = report.taken();
-        report.struck_move().is_some_and(done) && taken.len() == 2 && taken[0] < taken[1]
+        let twice = taken.len() == 2 && taken[0] < taken[1];
+        report.struck_move().is_some_and(done) && twice && report.lost() > 0
     });
 }
 
