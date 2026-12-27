@@ -2451,6 +2451,24 @@ impl<E: Environment> Host for ServerHost<E> {
                 );
                 None
             }
+            // Nor does a range merge or freeze while a split of it is open here (SHARD.md §5, §6). A
+            // copy for a range that is frozen already is refused too. Whoever sent it asks how the
+            // range stands, as after any other outcome.
+            // D-262
+            Command::MergeBegin { .. } | Command::Subsume { .. }
+                if core.role() == Role::Leader
+                    && self.waits_for_a_split(range, &request.command) =>
+            {
+                drop(state);
+                self.answer_later(
+                    range,
+                    from,
+                    request.client,
+                    request.seq,
+                    Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen)),
+                );
+                None
+            }
             // An operator's request for a merge (SHARD.md §6, Q25). The entry that begins it stands
             // under the request's own number, so the operator hears what came of it when it applies.
             // A server that does not lead has its core answer, as for a split.

@@ -24,6 +24,7 @@ use super::{ServerApplier, ServerHost, lock, state_descriptor};
 use crate::descriptor::RangeDescriptor;
 use crate::merge::{self, AbortRecord, Entry, LookAt, MergeEffect, Question, Rules, Standing};
 use crate::once::{self, Places};
+use crate::open_splits;
 use crate::range::RangeId;
 
 pub(super) mod coordinate;
@@ -196,6 +197,41 @@ impl<E: Environment> ServerHost<E> {
             None => !pending,
         }
     }
+
+    /// Whether this node has a split of `range` open (SHARD.md §5). Such a range neither merges nor is
+    /// frozen (SHARD.md §6).
+    ///
+    /// The list alone can say so for good. What closes a split leaves the list as it is where another
+    /// task holds the range, and tries again with the right half's next entry. A quiet right half
+    /// gets none. So what this node knows of the right half is asked too.
+    // D-262
+    pub(super) fn has_a_split_open(&self, range: RangeId) -> bool {
+        let mut open = self.switching.open.of(range);
+        open_splits::retain_open(&mut open, &self.stores, &self.marks);
+        !open.is_empty()
+    }
+
+    /// Whether this node, the leader of `range`, keeps a merge's `entry` back for a split of the range:
+    /// one that is open here, or one that this node has not applied.
+    ///
+    /// The second kind stands in the log, and the entry would come after it. Then the entry says so by
+    /// what it names: an end of L that lies inside the span that L has here, or a generation of R that
+    /// this node has yet to reach. The split is on nobody's list here, so the leader cannot say of it
+    /// that it has closed. A coordinator's own entries name no such state, since R's leader answered
+    /// for what they name. One that is sent by hand can.
+    // D-262
+    pub(super) fn waits_for_a_split(&self, range: RangeId, entry: &Command) -> bool {
+        let unapplied = lock(&self.descriptors)
+            .get(&range)
+            .is_some_and(|own| match entry {
+                Command::MergeBegin { boundary, .. } => *boundary < own.end,
+                Command::Subsume {
+                    right_generation, ..
+                } => own.generation < *right_generation,
+                _ => false,
+            });
+        unapplied || self.has_a_split_open(range)
+    }
 }
 
 impl<E: Environment> ServerHost<E> {
@@ -274,9 +310,11 @@ impl<E: Environment> ServerHost<E> {
             .get(&range)
             .is_some_and(|own| own.index >= applied);
         let own = own.map(RangeDescriptor::decode).transpose()?;
+        // Looked at after the trace: a split is on the list before it is traced.
+        let open = self.has_a_split_open(range);
         Ok(own
             .filter(|_| traced)
-            .and_then(|own| question.answer(own, Some(question.term), Rules::ALL))
+            .and_then(|own| question.answer((own, open), Some(question.term), Rules::ALL))
             .map(|status| Standing { status, given_up }))
     }
 }

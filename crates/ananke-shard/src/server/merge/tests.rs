@@ -10,6 +10,14 @@ use super::{abort_key, state_entry};
 use crate::merge::{
     AbortRecord, Entry as Merging, MergeAbort, MergeBegin, Standing, Status, Subsume, Unfreeze,
 };
+use crate::open_splits::OpenSplit;
+
+/// A split of the host's range that is open. This node has no replica of the right half.
+const SPLIT: OpenSplit = OpenSplit {
+    right: RangeId(8),
+    index: 1,
+    term: 1,
+};
 
 /// The range that the entries are applied to.
 const HERE: RangeId = RangeId(4);
@@ -871,6 +879,99 @@ fn a_merge_does_not_begin_while_a_change_is_under_way() {
     assert_eq!(asked_of(&host, &core, live.range, 2, abort), (true, None));
 }
 
+/// `Subsume` for the host of [`led_host`], as a coordinator that has read `live` sends it.
+fn subsume_of(live: &RangeDescriptor) -> Command {
+    Command::Subsume {
+        into: OTHER,
+        into_start: user_key(b"a"),
+        begun: BEGUN,
+        right_generation: live.generation,
+        voters: vec![1],
+    }
+}
+
+/// What the leader of a range says to an entry of a merge that a split keeps back. Nothing is
+/// proposed.
+fn split_open() -> (bool, Option<Reply>) {
+    let reason = SplitRefusal::SplitOpen;
+    (false, Some(Reply::Outcome(Outcome::Refused(reason))))
+}
+
+/// The leader of a range with an open split proposes neither the entry that begins a merge with the
+/// range to its right nor the one that freezes it, and says why. An attempt that is under way ends
+/// as ever.
+// D-262
+#[test]
+fn a_range_with_an_open_split_neither_merges_nor_is_frozen() {
+    let (_sim, host, core, live) = led_host();
+    let ask = |seq, command| asked_of(&host, &core, live.range, seq, command);
+    host.switching.open.set(live.range, vec![SPLIT]);
+    assert_eq!(ask(1, begin_of(&live)), split_open());
+    assert_eq!(ask(2, subsume_of(&live)), split_open());
+    let taken = (true, None);
+    let abort = Command::MergeAbort {
+        right: OTHER,
+        begun: 4,
+    };
+    assert_eq!(ask(3, abort), taken);
+    let unfreeze = Command::Unfreeze {
+        from: OTHER,
+        begun: BEGUN,
+        index: 5,
+    };
+    assert_eq!(ask(4, unfreeze), taken);
+    host.switching.open.set(live.range, Vec::new());
+    assert_eq!(ask(5, begin_of(&live)), taken);
+    assert_eq!(ask(6, subsume_of(&live)), taken);
+}
+
+/// What closes a split leaves the list as it is where another task holds the range, and a quiet
+/// right half brings no second chance. So the leader looks at how far its node has the right half.
+/// The state at the split's own entry is the one that the split made, and says nothing.
+// D-262
+#[test]
+fn a_split_that_the_list_alone_calls_open_keeps_no_merge_back() {
+    let (mut sim, host, core, live) = led_host();
+    host.switching.open.set(live.range, vec![SPLIT]);
+    // One store serves both here: only how far it has applied is read.
+    let store = lock(&host.stores).get(&live.range).cloned();
+    let store = store.expect("a store");
+    lock(&host.stores).insert(SPLIT.right, store.clone());
+    for (index, expected) in [(SPLIT.index, split_open()), (SPLIT.index + 1, (true, None))] {
+        let store = store.clone();
+        host.env.clone().spawn("apply", async move {
+            let applied = store.apply(index, WriteBatch::new()).await;
+            applied.expect("the entry applies");
+        });
+        sim.run_for(Duration::from_millis(100));
+        let ask = |seq, command| asked_of(&host, &core, live.range, seq, command);
+        assert_eq!(ask(index, begin_of(&live)), expected, "{index}");
+        assert_eq!(ask(index + 5, subsume_of(&live)), expected, "{index}");
+    }
+}
+
+/// A split that stands in the log and has not applied here is on no list. An entry of a merge that
+/// names the range as that split leaves it would come after it, and take effect with the split open.
+/// The leader keeps it back. One that names the range as it was before applies as nothing, and is
+/// proposed.
+// D-262
+#[test]
+fn an_entry_that_fits_the_range_only_after_a_split_is_kept_back() {
+    let (_sim, host, core, live) = led_host();
+    let ask = |seq, command| asked_of(&host, &core, live.range, seq, command);
+    let as_named = |end: &[u8], generation| RangeDescriptor {
+        end: user_key(end),
+        generation,
+        ..live.clone()
+    };
+    let split = as_named(b"k5", live.generation + 1);
+    assert_eq!(ask(1, begin_of(&split)), split_open());
+    assert_eq!(ask(2, subsume_of(&split)), split_open());
+    let before = as_named(b"m", live.generation - 1);
+    assert_eq!(ask(3, begin_of(&before)), (true, None));
+    assert_eq!(ask(4, subsume_of(&before)), (true, None));
+}
+
 /// `MergeStatus` for the attempt `begun` of the other range.
 fn status_of(begun: Index) -> Command {
     Command::MergeStatus { left: OTHER, begun }
@@ -878,7 +979,8 @@ fn status_of(begun: Index) -> Command {
 
 /// A range that is asked how it stands in an attempt answers with what its table says and with what
 /// its core had under way. The `apply` task writes an abort's record to the table before it traces
-/// the abort. In between the asker hears nothing.
+/// the abort. In between the asker hears nothing. It hears of an open split too, also where the
+/// range is frozen: a snapshot that comes after the freeze can still name one.
 #[test]
 fn a_range_tells_how_an_attempt_stands_once_the_trace_has_it() {
     let (mut sim, host, mut core, live) = led_host();
@@ -888,6 +990,7 @@ fn a_range_tells_how_an_attempt_stands_once_the_trace_has_it() {
         ..live
     };
     lock(&host.descriptors).insert(range, own.clone());
+    host.switching.open.set(range, vec![SPLIT]);
     core.step(Input::Change(vec![ServerId(1), ServerId(2)]));
     assert!(core.changing());
     let look = |begun| host.first_looks(range, &status_of(begun), &core);
@@ -916,20 +1019,26 @@ fn a_range_tells_how_an_attempt_stands_once_the_trace_has_it() {
                     lock(&said).push(standing.expect("the table is read"));
                 }
             }
+            host.switching.open.set(range, Vec::new());
+            let standing = host.standing(range, questions[0], &store).await;
+            lock(&said).push(standing.expect("the table is read"));
         }
     });
     sim.run_for(Duration::from_millis(100));
-    let answer = |named| {
+    let answer = |named, open| {
         Some(Standing {
             status: Status {
                 frozen: named,
                 changing: true,
+                open,
                 right: own.clone(),
             },
             given_up: named,
         })
     };
-    assert_eq!(*lock(&said), [None, None, answer(true), answer(false)]);
+    let [this, other] = [answer(true, true), answer(false, true)];
+    let closed = answer(true, false);
+    assert_eq!(*lock(&said), [None, None, this, other, closed]);
 }
 
 /// A server that does not lead takes the question back and names the leader, as for a read of the
@@ -950,11 +1059,12 @@ fn a_question_that_the_core_refuses_is_answered() {
 
 #[test]
 fn an_answer_about_an_attempt_survives_the_wire() {
-    for facts in 0..8_u8 {
+    for facts in 0..16_u8 {
         let standing = Standing {
             status: Status {
                 frozen: facts & 1 != 0,
                 changing: facts & 2 != 0,
+                open: facts & 8 != 0,
                 right: here(frozen(FIRST)),
             },
             given_up: facts & 4 != 0,
@@ -963,7 +1073,7 @@ fn an_answer_about_an_attempt_survives_the_wire() {
         assert_eq!(bytes[0], facts);
         assert_eq!(Standing::decode(bytes).expect("an answer"), standing);
     }
-    let mut unknown = vec![8];
+    let mut unknown = vec![16];
     unknown.extend_from_slice(&here(RangeState::Live).encode());
     for bytes in [Bytes::new(), unknown.into(), Bytes::from_static(&[1, 2])] {
         assert!(Standing::decode(bytes).is_err());

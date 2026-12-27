@@ -452,6 +452,7 @@ mod tests {
             Reply::Outcome(Outcome::Value(None)),
             Reply::Outcome(Outcome::Refused(SplitRefusal::NoRangeId)),
             Reply::Outcome(Outcome::Refused(SplitRefusal::KeyOutsideSpan)),
+            Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen)),
             Reply::Outcome(Outcome::Value(Some(Bytes::from_static(b"v")))),
             Reply::NotLeader { leader: None },
             Reply::NotLeader {
