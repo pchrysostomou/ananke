@@ -1006,6 +1006,20 @@ initialised is a violation (§8). The node does not fail on it, which would stop
 of a split whose right half's id was taken twice before check 18 read the reused id (D-109,
 D-116).
 
+**A right half keeps its majority (D-NNN).** Each voter of R makes its replica when its own
+replica of P applies `s`, so the first node that does has the only copy for a while. A split
+is *open* on a node until that node knows that R has committed an entry of its own: its
+replica of R has one past the split, or the node has left R (§7). A majority of R's voters
+have R then. Every replica of P that has applied `s`, or was given P from after it, keeps a
+durable record of its open splits. The split's batch writes it, or the install's, and a start
+reads it again. A snapshot of P names the open splits of the node that sends it. So does the
+answer by which a node may delete its replica of P (§7, step 5). A node whose log of P has
+such an entry, in that term, and has not applied it, learns from the name that the entry is
+committed (RAFT.md §1). It applies its log up to there, and has R, before the snapshot is
+installed or the replica deleted. Until then the sender hears that it has to wait. P's log and
+P's voters are not held for any of this. So a node that had `s` does not lose it without
+having R.
+
 **A range comes back no older than it left (D-211).** A node that deletes its replica of R
 keeps a *mark* of R: the generation of the descriptor that told it that it was out, and
 the replica's last term and vote (§7). The mark lies outside the engine, so a loss of the
