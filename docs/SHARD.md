@@ -1310,12 +1310,12 @@ The snapshot's span `[a, b)` overlaps this node's replica of R where that replic
 initialised below `f`. The overlap rule has an exception for it (Q27, D-NNN). The
 descriptor of a range other than R that holds R's start key, at a generation above that
 of the node's R, proves that R has ended, and a snapshot with such a descriptor replaces
-that R. A snapshot of L at or above `m` always has one. The install first has R's core
-and holds both spans. The node's mark of R becomes *never* (D-211), and then one switch
-puts the snapshot in the place of L's old table and span, R's table and R's whole span.
-The trace has `RangeRemoved { cause: replaced }` for R before L's new descriptor, and a
-client that waits at R is told of L. No leader streams a checkpoint from before its
-range's last merge, since the log behind it would lead a node without R to `m`.
+that R. A snapshot of L at or above `m` always has one. The install first gets R's core
+and the holds of both spans. Then the node's mark of R becomes *never* (D-211), and one
+switch puts the snapshot in the place of L's old table and span, R's table and R's whole
+span. The trace has `RangeRemoved { cause: replaced }` for R before L's new descriptor,
+and a client that waits at R is told of L. No leader streams a checkpoint from before
+its range's last merge, since the log behind it would lead a node without R to `m`.
 The stall is chosen over refusing the whole node as RAFT.md §3 refuses a store, which
 with one engine per node would quarantine every replica on it (D-035) although nothing
 was lost (Q24).
@@ -1327,10 +1327,10 @@ would overlap that R, and the overlap rule would refuse each of its snapshots. N
 collector could help either: the node is a voter of the new range. The same proof serves
 here. The new range holds R's start key, at a generation above that of the node's R, and
 a range holds its start key as long as it lives, so R has ended by then. But a snapshot
-of a range other than L does not replace a frozen R that the node's own
-initialised replica of L may still need, which is one below `h` or `Merging` with it,
-unless the same snapshot replaces that replica too. That replica applies the merge
-itself, gets a snapshot of L first, or is collected (Q27, D-208).
+of a range other than L does not replace a frozen R that the node's own initialised
+replica of L may still need, which is one below `h` or `Merging` with it, unless the
+same snapshot replaces that replica too. That replica applies the merge itself, gets a
+snapshot of L first, or is collected (Q27, D-208).
 
 **Abort and unfreeze.** The coordinator proposes `MergeAbort { right: R, begun: h }` to
 L when it has read that R's generation or voters are not those of the attempt, or when
