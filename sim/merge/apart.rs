@@ -116,8 +116,9 @@ impl Pair {
     /// The operator asks for the merge until he is told how the two ranges stand, or an attempt has begun.
     fn asks_until_told(&mut self, from: usize) -> Option<(RangeDescriptor, RangeDescriptor)> {
         let limit = self.cluster.sim.now() + STUCK;
+        let asked = self.requests.len();
         while self.cluster.sim.now() < limit {
-            let answer = self.send(LEFT, Command::RequestMerge { right: RIGHT });
+            self.send(LEFT, Command::RequestMerge { right: RIGHT });
             let begun = watch(&mut self.cluster.sim, from, AGAIN, SLICE, |record| {
                 matches!(
                     record.event,
@@ -132,13 +133,16 @@ impl Pair {
             if begun.is_some() {
                 return None;
             }
-            if let Some(Reply::RangeMismatch { descriptors }) = answer.lock().unwrap().take()
-                && let [left, right] = &descriptors[..]
-            {
-                let decoded = |bytes: &bytes::Bytes| {
-                    RangeDescriptor::decode(bytes.clone()).expect("a descriptor")
-                };
-                return Some((decoded(left), decoded(right)));
+            // An answer can take longer than the operator waits before he asks again.
+            for answer in &self.requests[asked..] {
+                if let Some(Reply::RangeMismatch { descriptors }) = &*answer.lock().unwrap()
+                    && let [left, right] = &descriptors[..]
+                {
+                    let decoded = |bytes: &bytes::Bytes| {
+                        RangeDescriptor::decode(bytes.clone()).expect("a descriptor")
+                    };
+                    return Some((decoded(left), decoded(right)));
+                }
             }
         }
         self.give_up("the operator heard nothing of the merge")

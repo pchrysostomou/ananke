@@ -61,7 +61,7 @@ pub fn behind(seed: u64, variants: RangeVariants) -> Behind {
         key: key(),
         value: Bytes::from_static(VALUE.as_bytes()),
     };
-    pair.scripted(WRITER, Scripted::op(put));
+    pair.scripted(WRITER, &Scripted::op(put));
     let from = pair.cluster.sim.trace_len();
     let begun = pair.asks();
     pair.freed(from, begun, 2);
@@ -73,7 +73,7 @@ pub fn behind(seed: u64, variants: RangeVariants) -> Behind {
         first: Some(server),
     };
     let from = pair.cluster.sim.trace_len();
-    pair.scripted(READER, get);
+    let reader = pair.scripted(READER, &get);
     pair.run_for(Duration::from_secs(1));
     let answers = pair.cluster.sim.trace_from(from);
     let read = answers.iter().find_map(|record| match &record.event {
@@ -81,7 +81,7 @@ pub fn behind(seed: u64, variants: RangeVariants) -> Behind {
             client,
             result: ClientResult::Value(value),
             ..
-        } if client >> 32 == READER => Some(value.clone()),
+        } if client >> 32 == reader => Some(value.clone()),
         _ => None,
     });
     let answered = answers.iter().any(|record| {
@@ -97,16 +97,26 @@ pub fn behind(seed: u64, variants: RangeVariants) -> Behind {
 }
 
 impl Pair {
-    /// Client `n` on a node of its own carries out one operation, and the run goes on until it has returned.
-    fn scripted(&mut self, n: u64, one: Scripted) {
-        let at = self.cluster.sim.add_node();
-        let from = self.cluster.sim.trace_len();
-        let cache = Cache::seeded(&raft::node_descriptors());
-        self.client(at, n, cache, Some(vec![one]));
-        self.until(from, "the answer to a client of the run", |record| {
-            matches!(record.event, TraceEvent::ClientReturn { client, .. } if client >> 32 == n)
-                .then_some(())
-        });
+    /// A client on a node of its own carries out one operation, and the run goes on until it has returned.
+    /// A client gives an operation up that was sent three times without an answer, and its script is over
+    /// then. So another one carries the same out after a second: the first is `n`, and each next one has a
+    /// number ten higher. Returns whose answer came.
+    fn scripted(&mut self, n: u64, one: &Scripted) -> u64 {
+        for client in (n..).step_by(10).take(10) {
+            let at = self.cluster.sim.add_node();
+            let from = self.cluster.sim.trace_len();
+            let cache = Cache::seeded(&raft::node_descriptors());
+            self.client(at, client, cache, Some(vec![one.clone()]));
+            let long = Duration::from_secs(1);
+            let answered = watch(&mut self.cluster.sim, from, long, SLICE, |record| {
+                matches!(record.event, TraceEvent::ClientReturn { client: of, .. } if of >> 32 == client)
+                    .then_some(())
+            });
+            if answered.is_some() {
+                return client;
+            }
+        }
+        self.give_up("no client of the run had an answer")
     }
 
     /// The operator gives [`LEFT`]'s lead to `server`, again until it has it.
