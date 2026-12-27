@@ -762,11 +762,16 @@ impl<E: Environment> ServerHost<E> {
 
     /// The operators whose requests have lived for as long as [`REQUEST_LIVES`] says hear how L stands. They
     /// ask again if they still want it.
+    ///
+    /// Not so one that R's leader has answered. It is on its way back to L's core and can wait there
+    /// behind a persist. Were it given up here, [`ServerHost::merge_asked`] would take it for a new
+    /// one at its turn, and could begin the attempt after the operator has had its answer. That call
+    /// takes it out, or the tick that finds the office gone.
     fn give_up_requests(&self, state: &mut State) {
         let wait = self.merges.wait.map_or(0, NonZeroU64::get);
         let (now, lives) = (state.now, wait.max(REQUEST_LIVES));
         state.requests.retain(|&(range, client, seq), asked| {
-            let waits = now.saturating_sub(asked.since) < lives;
+            let waits = asked.stands.is_some() || now.saturating_sub(asked.since) < lives;
             if !waits {
                 self.answer_later(range, asked.from, client, seq, self.how_it_stands(range));
             }

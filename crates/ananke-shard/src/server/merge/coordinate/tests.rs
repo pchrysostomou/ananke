@@ -456,6 +456,40 @@ fn a_request_outlives_a_short_wait_and_ends_with_the_office() {
     assert!(lock(&led.host.merges.state).requests.is_empty());
 }
 
+/// **One answer, and nothing after it.** Once R's leader has answered, the request is on its way back to
+/// L's core and can wait there for longer than a request lives. The operator hears nothing until its turn,
+/// and then the request begins the attempt. It ends with the office as any other.
+#[test]
+fn a_request_that_is_on_its_way_back_is_not_given_up() {
+    for keeps_office in [true, false] {
+        let mut led = led(WAIT);
+        let request = Command::RequestMerge { right: RIGHT.get() };
+        let look = Command::Lookup {
+            key: Bytes::from_static(b"kz"),
+        };
+        let live = led.right(RangeState::Live);
+        asked_of(&led.host, &led.core, led.left.range, 1, request);
+        let (to, _, seq) = led.one(0, &look);
+        led.answers(to, seq, value(live.encode()));
+        let (to, _, seq) = led.one(1, &led.status(NO_ATTEMPT));
+        let back = led.answers(to, seq, stands(&live, false));
+        for tick in 0..=REQUEST_LIVES {
+            led.tick();
+            assert!(led.host.answers.is_empty(), "answered at tick {tick}");
+        }
+        if keeps_office {
+            assert!(led.steps(back.expect("it goes on")), "it begins");
+        } else {
+            for asked in lock(&led.host.merges.state).requests.values_mut() {
+                asked.term -= 1;
+            }
+            led.tick();
+            assert!(led.host.answers.is_empty(), "another leader answers");
+        }
+        assert!(lock(&led.host.merges.state).requests.is_empty());
+    }
+}
+
 /// Nothing tells the node to begin a coordinator: an attempt that applies after its leader took office has
 /// one at the next tick, each attempt has one, and a leader of a new term has a new one.
 #[test]
