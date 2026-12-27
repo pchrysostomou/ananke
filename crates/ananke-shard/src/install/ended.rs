@@ -92,6 +92,25 @@ pub(super) fn over_the_ended(
     joined
 }
 
+/// The spans that hold the installed range's keys and nothing else once the switch is made: `had`, the
+/// one that the range had, the snapshot's, and the table and the whole span of each in `ended`. They can
+/// overlap. This list is put together apart from [`over_the_ended`], so that a span that is missing there
+/// is read all the same, and check 24 names what was left in it.
+pub(super) fn read_behind(
+    had: KeyRange<Bytes>,
+    by: &RangeDescriptor,
+    ended: &[Ended],
+) -> Vec<KeyRange<Bytes>> {
+    let wider = by.start < had.start || had.end < by.end;
+    let mut spans = vec![had];
+    spans.extend(wider.then(|| by.start.clone()..by.end.clone()));
+    for Ended { descriptor, .. } in ended {
+        spans.push(descriptor.start.clone()..descriptor.end.clone());
+        spans.push(KeyPrefix::group(descriptor.range.get()).span());
+    }
+    spans
+}
+
 impl<E: Environment> Task<E> {
     /// What the overlap rule says of a stream of `range` that carries `streamed`, and the replicas
     /// that its install ends, from left to right. `makes` is for an install into a placeholder.

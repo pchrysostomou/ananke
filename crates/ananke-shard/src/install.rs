@@ -84,7 +84,7 @@ use crate::round::Unheld;
 use crate::server::lock;
 use crate::snapshot::{Identity, Install, Landing, Moment, Route, Snapshots, Started};
 use crate::variant::{NodeVariant, NodeVariants};
-use ended::{Cores, Ending, over_the_ended};
+use ended::{Cores, Ending, over_the_ended, read_behind};
 
 mod ended;
 
@@ -2685,6 +2685,10 @@ impl<E: Environment> Task<E> {
                 .enter_and_say(&self.env, self.id, range, true)
                 .await
         };
+        // Nobody makes a replica meanwhile in the part of the snapshot's span that the range had not.
+        // Another install cannot: they come one after the other in this task. A split can only cut
+        // it off a range that the table has over it, and then that range kept this install out, or
+        // ends with it and is held here.
         // D-NNN
         let holds = self.hold_ended(&streamed, &ended).await;
         let copied = self
@@ -2971,10 +2975,15 @@ impl<E: Environment> Task<E> {
         // D-128: the creation's read-back reads the streamed span.
         // D-216
         // D-220
-        let replaced = if self.variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
-            self.user_span(range)
+        //
+        // Where the snapshot's span is the wider one, or the install has ended replicas, the rest is
+        // all that the switch replaced beside the range's own table: nothing of such a replica may
+        // be left, of its table or of its span, and also not where the snapshot ends before it.
+        // D-NNN
+        let replaced = if late && ended.is_empty() {
+            self.user_span(range).map(|had| vec![had])
         } else {
-            had
+            had.map(|had| read_behind(had, &streamed, &ended))
         };
         let replaced = replaced.zip(last_number);
         self.state_of(range, install.at, &store, (span, replaced), numbering)
@@ -3281,7 +3290,9 @@ impl<E: Environment> Task<E> {
             descriptor.start.clone()..descriptor.end.clone(),
         ];
         let switched = over_the_ended(spans.clone(), &descriptor, &ended);
+        let numbering = self.env.decision();
         let numbered = beside.engine().install_spans(switched, source, batch);
+        let last_number = numbered.repair_seq().or(numbered.seq());
         #[cfg(test)]
         {
             let landing = lock(&self.at_the_numbering).take();
@@ -3341,14 +3352,18 @@ impl<E: Environment> Task<E> {
         // (`read_back`): counting events says a stream flowed, and nothing about what is
         // in the store (D-083). It is traced once the store is open, with the applied
         // index the store reports (`trace_state`).
+        // Where the install has ended replicas, nothing of them may be left either.
+        // D-NNN
+        let span = descriptor.start.clone()..descriptor.end.clone();
+        let replaced = (!ended.is_empty())
+            .then(|| read_behind(span.clone(), &descriptor, &ended))
+            .zip(last_number);
         let read = self
-            .read_back(
-                descriptor.start.clone()..descriptor.end.clone(),
-                None,
-                beside.engine(),
-                &prefix,
-            )
+            .read_back(span, replaced, beside.engine(), &prefix)
             .await;
+        if let Some(read) = &read {
+            self.trace_left(range, at, read, numbering);
+        }
         self.env.trace_decided(
             installing,
             TraceEvent::RaftSnapshot {
@@ -3777,7 +3792,7 @@ impl<E: Environment> Task<E> {
         range: RangeId,
         at: Identity,
         store: &RaftStore<E>,
-        (installed, replaced): (KeyRange<Bytes>, Option<(KeyRange<Bytes>, Seq)>),
+        (installed, replaced): (KeyRange<Bytes>, Option<(Vec<KeyRange<Bytes>>, Seq)>),
         numbering: Decision,
     ) {
         let applied = store.applied();
@@ -3785,20 +3800,26 @@ impl<E: Environment> Task<E> {
         let Some(read) = self.read_back(installed, replaced, engine, prefix).await else {
             return;
         };
-        if !(read.older.is_empty() && read.newer.is_empty()) {
-            self.env.trace_decided(
-                numbering,
-                TraceEvent::RaftSnapshotLeft {
-                    server: self.id.0,
-                    range: range.get(),
-                    last_index: at.last_index,
-                    last_term: at.last_term,
-                    older: read.older.clone(),
-                    newer: read.newer.clone(),
-                },
-            );
-        }
+        self.trace_left(range, at, &read, numbering);
         self.trace_state(range, at, applied, read);
+    }
+
+    /// Names the keys that were read back outside the installed span, if there are any.
+    fn trace_left(&self, range: RangeId, at: Identity, read: &ReadBack, numbering: Decision) {
+        if read.older.is_empty() && read.newer.is_empty() {
+            return;
+        }
+        self.env.trace_decided(
+            numbering,
+            TraceEvent::RaftSnapshotLeft {
+                server: self.id.0,
+                range: range.get(),
+                last_index: at.last_index,
+                last_term: at.last_term,
+                older: read.older.clone(),
+                newer: read.newer.clone(),
+            },
+        );
     }
 
     /// What [`state_of`](Self::state_of) reads, over an engine and a range's prefix
@@ -3810,24 +3831,31 @@ impl<E: Environment> Task<E> {
     /// keys at or below the snapshot's index it counts are gone once the open runs, and
     /// everything else it reads the open leaves as it is. `installed` is the range's span: the
     /// caller's to say, since a creation's descriptor is not yet the host's when this
-    /// reads it (D-128). It lies in `replaced`, the span that the range had before, if it had
-    /// one, beside the last number of the switch that replaced it. `None` where the scan of its
-    /// user keys fails, and nothing is traced.
+    /// reads it (D-128). It lies in `replaced`, the spans that the switch replaced beside
+    /// the range's own table, with the last number of that switch. Where the range had no span
+    /// before and the switch ended no replica, there is nothing beside it. `None` where the scan of
+    /// the user keys fails, and nothing is traced.
     async fn read_back(
         &self,
         installed: KeyRange<Bytes>,
-        replaced: Option<(KeyRange<Bytes>, Seq)>,
+        replaced: Option<(Vec<KeyRange<Bytes>>, Seq)>,
         engine: &ananke_storage::Engine<E>,
         prefix: &KeyPrefix,
     ) -> Option<ReadBack> {
         let version = engine.snapshot();
-        let (whole, last_number) = replaced.unwrap_or_else(|| (installed.clone(), Seq::MAX));
-        let whole = engine
-            .scan_numbered(&whole.start[..]..&whole.end[..], &version)
-            .await
-            .ok()?;
+        let (spans, last_number) = replaced.unwrap_or_else(|| (vec![installed.clone()], Seq::MAX));
+        // By key, since the spans can overlap.
+        let mut whole = BTreeMap::new();
+        for span in &spans {
+            let found = engine
+                .scan_numbered(&span.start[..]..&span.end[..], &version)
+                .await;
+            let found = found.ok()?.into_iter();
+            whole.extend(found.map(|(key, number, value)| (key, (number, value))));
+        }
         let (user, left): (Vec<_>, Vec<_>) = whole
             .into_iter()
+            .map(|(key, (number, value))| (key, number, value))
             .partition(|(key, _, _)| installed.contains(key));
         let (older, newer): (Vec<_>, Vec<_>) = left
             .into_iter()
