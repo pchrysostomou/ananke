@@ -54,6 +54,7 @@ pub mod found;
 pub mod late;
 mod placed;
 pub mod told;
+pub mod unaware;
 pub mod unheard;
 pub mod window;
 /// The range that would take its neighbour in.

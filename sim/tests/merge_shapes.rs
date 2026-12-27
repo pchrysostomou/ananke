@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{MergeEnd, NodeId, RangeState, TraceEvent};
+use ananke_shard::invariants::Fold;
 use ananke_shard::invariants::merge::FreezeClause;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::merge::found::{FREEZE_BOUND, Found, found};
+use ananke_sim::merge::unaware::{Unaware, unaware};
 use ananke_sim::merge::unheard::{Unheard, unheard};
 use ananke_sim::merge::{LEFT, Report};
 use ananke_sim::{seeds, sweep};
@@ -172,5 +174,52 @@ fn a_right_range_that_is_freed_before_the_abort_is_seen() {
         "shape (d), freed early: {} seeds: {}",
         shown.len(),
         shown[0]
+    );
+}
+
+/// The right range's leader refuses every request that comes to its frozen replica, on every seed at least one,
+/// and what the clients read is right.
+#[test]
+fn a_frozen_replica_serves_nothing_while_the_left_range_has_its_keys() {
+    let shown = sweep(seeds(), |seed| {
+        let Unaware { run, refused, late } = unaware(seed, RangeVariants::correct());
+        run.check().expect("the run is right");
+        assert!(
+            refused > 0,
+            "seed {seed}: no request reached a frozen replica"
+        );
+        assert_eq!(late, 0, "seed {seed}");
+        refused
+    });
+    println!(
+        "shape (c): {} seeds; requests at a frozen replica {:?} to {:?}",
+        shown.len(),
+        shown.iter().min(),
+        shown.iter().max()
+    );
+}
+
+/// A frozen replica that serves as a live one does: check 9 names it on every seed.
+#[test]
+fn a_frozen_replica_that_serves_is_seen() {
+    let open = RangeVariants::of(&[RangeVariant::ServeAfterSubsume]);
+    let shown = sweep(seeds(), |seed| {
+        let Unaware { run, late, .. } = unaware(seed, open);
+        let serving = run.folds().verdict_of(Fold::ServingWithinSpan);
+        let fault = serving.expect_err("check 9 on every seed");
+        (late, run.linearizable().is_err(), fault)
+    });
+    let wrong = shown.iter().filter(|(_, wrong, _)| *wrong).count();
+    // On 560 of 1,000 seeds, where such a read fell into what was left of the lease.
+    assert!(wrong > 0, "no client was told an overwritten value");
+    println!(
+        "shape (c), served all the same: {} seeds; reads that node 2 answered after the first write through the left \
+         range {:?} to {:?}, none on {}; the clients' history is wrong on {}; {}",
+        shown.len(),
+        shown.iter().map(|(late, ..)| late).min(),
+        shown.iter().map(|(late, ..)| late).max(),
+        shown.iter().filter(|(late, ..)| *late == 0).count(),
+        wrong,
+        shown[0].2
     );
 }
