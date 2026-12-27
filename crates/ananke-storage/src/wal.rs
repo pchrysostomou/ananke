@@ -122,6 +122,13 @@ pub enum Variant {
     /// the whole log for it.
     // D-266: a torn record that the log begins with is judged by its own number.
     TornFirstRecordIsDamage,
+    /// An open goes by the records that it reads and does not ask whether they are on the
+    /// disk. A process that was killed leaves the ones that it had not synced in the machine's
+    /// memory. The next process numbers its own records behind them, in a segment of its own
+    /// that it syncs, and acknowledges them. A loss of power then tears the older segment, and
+    /// the open after it stops there and discards the newer one.
+    // D-NNN: an open makes durable what it goes by.
+    OpenTrustsTheMemory,
 }
 
 /// What to do when the log's head is missing: its first record is numbered past
@@ -502,7 +509,8 @@ impl<E: Environment> std::fmt::Debug for Wal<E> {
 
 impl<E: Environment> Wal<E> {
     /// Recovers what is in `config.dir`, starts a fresh segment and the writer task,
-    /// and returns the log with what recovery found.
+    /// and returns the log with what recovery found. Every record that it returns is on the
+    /// disk, also one that a killed process had written and not synced (D-NNN).
     ///
     /// # Errors
     ///
@@ -517,6 +525,15 @@ impl<E: Environment> Wal<E> {
             .filter_map(|name| segment_of(name))
             .collect();
         segments.sort_unstable();
+        // What the last process wrote and did not sync is read below like any other record,
+        // though a loss of power still takes it. That can only be in the last segment: one is
+        // synced before the next is made, by a rotation, by a cut and here (D-NNN).
+        if let Some(&last) = segments.last()
+            && config.variant != Variant::OpenTrustsTheMemory
+        {
+            fs.sync_left_behind(&segment_path(&config.dir, last))
+                .await?;
+        }
 
         let verify = config.variant != Variant::NoChecksum;
         let supersede = config.variant != Variant::TrustsAStaleSegment;

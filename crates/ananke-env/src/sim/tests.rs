@@ -1347,6 +1347,173 @@ fn a_crash_ends_a_pause() {
     );
 }
 
+/// What a process that ends at once leaves on node 1: `/kept/f` with eight bytes of which a sync
+/// covered the first four, in a directory that no sync covered.
+// D-NNN
+fn half_synced(config: SimConfig) -> (Sim, NodeId) {
+    let mut sim = Sim::new(config);
+    let node = sim.add_node();
+    let env = sim.env(node);
+    env.clone().spawn("writer", async move {
+        env.fs().create_dir_all(Path::new("/kept")).await.unwrap();
+        let f = env.fs().open(Path::new(LEFT), open_rw()).await.unwrap();
+        f.write_at(0, Bytes::from_static(b"safe")).await.unwrap();
+        f.sync().await.unwrap();
+        f.write_at(4, Bytes::from_static(b"left")).await.unwrap();
+        let _bound = env.net().bind(addr(1)).await.unwrap();
+        env.clock().sleep(ms(1)).await;
+        f.write_at(8, Bytes::from_static(b"never")).await.unwrap();
+    });
+    sim.run_until(Instant::from_nanos(500_000));
+    (sim, node)
+}
+
+const LEFT: &str = "/kept/f";
+
+/// What the next process on `node` reads at [`LEFT`], and whether the port of the last one is free.
+fn next_process_reads(sim: &mut Sim, node: NodeId) -> (Option<Bytes>, bool) {
+    let seen: Log<(Option<Bytes>, bool)> = log();
+    let (env, log) = (sim.env(node), seen.clone());
+    env.clone().spawn("next", async move {
+        let free = env.net().bind(addr(1)).await.is_ok();
+        let bytes = match env
+            .fs()
+            .open(Path::new(LEFT), OpenOptions::new().read(true))
+            .await
+        {
+            Ok(f) => Some(f.read_at(0, 64).await.unwrap()),
+            Err(_) => None,
+        };
+        log.lock().unwrap().push((bytes, free));
+    });
+    sim.run_for(ms(2));
+    let seen = seen.lock().unwrap().pop();
+    seen.expect("the next process ran")
+}
+
+/// A kill ends the tasks and frees the sockets, and leaves the disk as the process saw it: the
+/// next one reads what no sync covered. Nothing of it is durable yet, and nothing is drawn.
+// D-NNN
+#[test]
+fn a_kill_leaves_what_was_pending_to_the_next_process() {
+    let (mut sim, node) = half_synced(SimConfig::new(3));
+    let drawn = sim.shared.lock().fs_stream.clone();
+    sim.kill(node);
+    assert_eq!(sim.shared.lock().fs_stream, drawn, "a kill draws nothing");
+    let ended = [
+        TraceEvent::NodeKilled { node },
+        TraceEvent::NodeCrashed { node },
+    ];
+    assert!(events(&sim).ends_with(&ended));
+    sim.restart(node);
+    let read = next_process_reads(&mut sim, node);
+    assert_eq!(read, (Some(Bytes::from_static(b"safeleft")), true));
+    assert_eq!(sim.durable_contents(node, Path::new(LEFT)), None);
+}
+
+/// A crash after the kill treats what the killed process left as it treats what is pending: the
+/// file keeps its name or not, and with it the synced half or more of the other.
+// D-NNN
+#[test]
+fn a_crash_after_a_kill_tears_what_the_killed_process_left() {
+    let (mut gone, mut cut, mut whole) = (0, 0, 0);
+    for seed in 0..64 {
+        let (mut sim, node) = half_synced(SimConfig::new(seed));
+        sim.kill(node);
+        sim.crash(node);
+        assert!(!events(&sim).ends_with(&[
+            TraceEvent::NodeKilled { node },
+            TraceEvent::NodeCrashed { node }
+        ]));
+        sim.restart(node);
+        match next_process_reads(&mut sim, node).0 {
+            None => gone += 1,
+            Some(bytes) => {
+                assert!(
+                    bytes.len() >= 4 && b"safeleft".starts_with(&bytes),
+                    "{bytes:?}"
+                );
+                if bytes.len() == 8 {
+                    whole += 1
+                } else {
+                    cut += 1
+                }
+            }
+        }
+    }
+    assert!(gone > 0 && cut > 0 && whole > 0, "{gone} {cut} {whole}");
+}
+
+/// Whoever asks for what an earlier process left has it on the disk, the file by its path and
+/// the directory by its own. A path that is not there is an error, as for any sync.
+// D-NNN
+#[test]
+fn what_a_killed_process_left_is_durable_once_somebody_asked_for_it() {
+    for seed in 0..64 {
+        let (mut sim, node) = half_synced(SimConfig::new(seed));
+        sim.kill(node);
+        sim.restart(node);
+        let env = sim.env(node);
+        env.clone().spawn("next", async move {
+            let fs = env.fs();
+            fs.sync_left_behind(Path::new("/kept")).await.unwrap();
+            fs.sync_left_behind(Path::new(LEFT)).await.unwrap();
+            let missing = fs.sync_left_behind(Path::new("/kept/g")).await;
+            assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        });
+        sim.run_for(ms(2));
+        sim.crash(node);
+        let kept = sim.durable_contents(node, Path::new(LEFT));
+        assert_eq!(kept.as_deref(), Some(b"safeleft".as_slice()), "seed {seed}");
+    }
+}
+
+/// Where nothing is pending, as after every crash, the call is over at once and draws nothing,
+/// also on a disk whose operations take time and lose syncs. Where something is, it is a sync
+/// like any other: it takes its time, and such a disk can lose it.
+// D-NNN
+#[test]
+fn a_sync_of_what_nobody_left_takes_no_time_and_draws_nothing() {
+    let mut config = SimConfig::new(5);
+    config.fs.p_durable = 0.5;
+    let (mut sim, node) = half_synced(config.clone());
+    sim.set_disk_delay(node, ms(1), ms(3));
+    let ask = |sim: &mut Sim| {
+        let (env, took) = (sim.env(node), log());
+        let log = took.clone();
+        env.clone().spawn("next", async move {
+            let began = env.clock().now();
+            for path in ["/kept", LEFT] {
+                env.fs().sync_left_behind(Path::new(path)).await.unwrap();
+            }
+            log.lock().unwrap().push(env.clock().now() - began);
+        });
+        let drawn = sim.shared.lock().fs_stream.clone();
+        sim.run_for(ms(10));
+        let took = took.lock().unwrap()[0];
+        (took, sim.shared.lock().fs_stream == drawn)
+    };
+    sim.kill(node);
+    let (took, silent) = ask(&mut sim);
+    assert!(
+        took >= ms(2) && !silent,
+        "two syncs of one to three milliseconds: {took:?}"
+    );
+    while sim.durable_contents(node, Path::new(LEFT)).as_deref() != Some(b"safeleft".as_slice()) {
+        sim.kill(node);
+        ask(&mut sim);
+    }
+    sim.crash(node);
+    assert_eq!(ask(&mut sim), (Duration::ZERO, true));
+    // Nor where the running process has something pending itself, and the disk still holds the
+    // name and the contents of before.
+    let (mut sim, node) = half_synced(config);
+    sim.set_disk_delay(node, ms(1), ms(3));
+    let before = sim.durable_contents(node, Path::new(LEFT));
+    assert_eq!(ask(&mut sim), (Duration::ZERO, true));
+    assert_eq!(sim.durable_contents(node, Path::new(LEFT)), before);
+}
+
 /// A sender with a frame every millisecond for `long`, and a receiver. `got` holds what came,
 /// and when. A frame takes 1 ms and the 8 ns in which its byte is written.
 // D-215

@@ -93,6 +93,9 @@ Two implementations:
   unless the sim is in "strict" mode.
 - **Bit rot**: after crash, any block may be corrupted (checksums must catch this).
 - **Directory entry loss**: rename without directory fsync may be lost.
+- **Killed process**: a process can end alone, with the machine up. What it wrote and did
+  not sync, in files and in directories, stays pending: the next process reads it, and a
+  later crash can still take it (D-NNN).
 - **Latency**: configurable distribution per op.
 
 These are the faults FoundationDB and TigerBeetle test against. If the storage engine
@@ -178,6 +181,9 @@ workload (Raft log + MVCC versions) is write-heavy.
   manifest does, the log is synced through that record, so a crash alone never tears one
   below the head: there it is damage. The log's first record is judged by the number in
   its header (D-266).
+- An open goes by nothing that a loss of power can still take. Before it hands a record
+  on it syncs the last segment that it found, which a killed process may have left
+  unsynced, and before it reads `CURRENT` the store's directory (D-NNN).
 
 ### 2.3 Memtable
 

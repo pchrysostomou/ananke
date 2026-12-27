@@ -777,6 +777,24 @@ impl Sim {
     /// model to its disk. Call [`restart`](Self::restart) and spawn again to bring it back.
     /// A [`pause`](Self::pause) of the node ends with the process.
     pub fn crash(&mut self, node: NodeId) {
+        self.end_process(node, true);
+    }
+
+    /// Kills every task on `node` and unbinds its sockets, and leaves the machine up: the end
+    /// of a process alone, by a kill or a panic. An operation of the disk that is on its way
+    /// never reaches it, as at a [`crash`](Self::crash). What the process wrote and did not
+    /// sync, in files and in directories, stays as it is: the next process reads it, and a
+    /// later crash tears it as it tears whatever is pending.
+    ///
+    /// Recorded as `NodeKilled` and then `NodeCrashed`, so whoever takes the second for the end
+    /// of a process takes a kill for one too.
+    // D-NNN
+    pub fn kill(&mut self, node: NodeId) {
+        self.end_process(node, false);
+    }
+
+    /// The end of `node`'s process, with the loss of the machine's `power` or without.
+    fn end_process(&mut self, node: NodeId, power: bool) {
         let futures: Vec<BoxFuture> = {
             let mut st = self.shared.lock();
             let victims: Vec<_> = st
@@ -791,7 +809,12 @@ impl Sim {
                 .collect();
             st.resume(node);
             st.fabric.remove_node_sockets(node);
-            st.apply_crash_faults(node);
+            if power {
+                st.apply_crash_faults(node);
+            } else {
+                st.node_fs(node).leave_behind();
+                st.record(Some(node), TraceEvent::NodeKilled { node });
+            }
             st.record(Some(node), TraceEvent::NodeCrashed { node });
             futures
         };

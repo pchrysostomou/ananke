@@ -98,6 +98,11 @@ impl FileSystem for RealFs {
         let handle = self.handle.clone();
         async move { blocking(&handle, move || std::fs::File::open(path)?.sync_all()).await }
     }
+
+    fn sync_left_behind(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
+        // A file is opened and synced as a directory is.
+        self.sync_dir(path)
+    }
 }
 
 /// An open file on the real filesystem. Clones share the same descriptor.

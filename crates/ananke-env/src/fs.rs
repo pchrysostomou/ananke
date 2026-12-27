@@ -125,6 +125,17 @@ pub trait FileSystem: Send + Sync + 'static {
 
     /// Flushes the directory entries of `path` to stable storage.
     fn sync_dir(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Makes durable what an earlier process may have left unsynced in the file or in the
+    /// directory at `path`. A process that is killed leaves what it wrote in the machine's
+    /// memory. The next one reads it there like anything else, though a loss of power still
+    /// takes it. Whoever goes by what an earlier process wrote asks this first.
+    ///
+    /// On a disk it is a plain sync, since nobody can tell there whether anything is left. The
+    /// simulator can. Where no killed process left anything the call takes no time and draws
+    /// nothing, whatever this process has pending itself.
+    // D-NNN
+    fn sync_left_behind(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
 }
 
 /// An open file with positional I/O.

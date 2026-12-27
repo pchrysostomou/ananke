@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,11 +21,13 @@ use ananke_raft::format::{FORMAT_FILE, STORE_FORMAT, Verdict, check_format, enco
 use ananke_raft::message::{Frame, Message};
 use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::snapshot;
-use ananke_raft::store::{KeyPrefix, RaftStore, mark_store_lost, marker_path};
+use ananke_raft::store::{
+    KeyPrefix, Marker, RaftStore, mark_store, mark_store_lost, marker, marker_path,
+};
 use ananke_raft::types::{Entry, Payload};
 use ananke_raft::{NodeConfig, RaftConfig, ServerId, invariants, run};
-use ananke_storage::EngineConfig;
 use ananke_storage::manifest::sst_path;
+use ananke_storage::{EngineConfig, wal};
 use bytes::Bytes;
 
 const DIR: &str = "/raft";
@@ -433,6 +436,187 @@ fn three_servers_elect_a_leader_and_a_clients_write_is_applied_on_every_server()
     }
 }
 
+/// What each command of [`spawn_client`]'s was answered, by the command's number.
+type Answers = Arc<Mutex<BTreeMap<u64, Outcome>>>;
+
+/// Client `id` on `node`: asks one command after the other of whoever leads, and leaves each
+/// answer in `answers`.
+// D-NNN
+fn spawn_client(
+    sim: &Sim,
+    node: NodeId,
+    id: u64,
+    commands: impl Iterator<Item = (u64, Command)> + Send + 'static,
+    answers: Answers,
+) {
+    let env = sim.env(node);
+    env.clone().spawn("client", async move {
+        let port = u16::try_from(id).expect("small");
+        let sock = env.net().bind((addr(9).ip(), port).into()).await.unwrap();
+        let mut target = 1;
+        for (seq, command) in commands {
+            let request = Request {
+                client: id,
+                seq,
+                command,
+            };
+            loop {
+                sock.send(addr(target), request.encode()).await.unwrap();
+                // An answer to the client that had this port in an earlier life can still come.
+                let reply = loop {
+                    let (_, bytes) = sock.recv().await.unwrap();
+                    let response = Response::decode(bytes).unwrap();
+                    if (response.client, response.seq) == (id, seq) {
+                        break response.reply;
+                    }
+                };
+                match reply {
+                    Reply::NotLeader { leader: Some(l) } => target = l.0,
+                    Reply::NotLeader { leader: None } => target = target % 3 + 1,
+                    Reply::Outcome(outcome) => {
+                        answers.lock().unwrap().insert(seq, outcome);
+                        break;
+                    }
+                    reply @ Reply::RangeMismatch { .. } => panic!("{reply:?}"),
+                }
+                env.clock().sleep(Duration::from_millis(5)).await;
+            }
+        }
+    });
+}
+
+/// The writes that three servers of one group acknowledged and do not have at the end, and how
+/// many they acknowledged. They are killed together under load, start again on what their machines'
+/// memories hold and acknowledge more. Then all three machines lose power together, and a client
+/// asks for every write.
+// D-NNN
+fn lost_after_a_kill_and_a_loss_of_power(seed: u64, log: wal::Variant) -> (Vec<u64>, usize) {
+    let mut sim = Sim::new(SimConfig::new(seed));
+    let servers: Vec<NodeId> = (0..3).map(|_| sim.add_node()).collect();
+    let clients = sim.add_node();
+    for &node in &servers {
+        sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(3));
+    }
+    let start = |sim: &Sim| {
+        for (id, &node) in (1..).zip(&servers) {
+            let mut config = node_config(id, &[1, 2, 3]);
+            config.engine.wal_variant = log;
+            // One segment for each life of a server, and no table.
+            config.engine.memtable_bytes = 1 << 20;
+            config.engine.segment_bytes = 1 << 20;
+            spawn_server(sim, node, config);
+        }
+    };
+    let answers = Answers::default();
+    let key = |n: u64| Bytes::from(format!("k{n}"));
+    for life in 0..2 {
+        start(&sim);
+        for client in 1..=3 {
+            let puts = (0..).map(move |n| {
+                let n = 100_000 * life + 1_000 * client + n;
+                let (key, value) = (key(n), key(n));
+                (n, Command::Put { key, value })
+            });
+            spawn_client(&sim, clients, client, puts, answers.clone());
+        }
+        sim.run_for(Duration::from_micros(700_000 + 370 * seed));
+        for &node in &servers {
+            if life == 0 {
+                sim.kill(node)
+            } else {
+                sim.crash(node)
+            }
+            sim.restart(node);
+        }
+        sim.crash(clients);
+        sim.restart(clients);
+    }
+    start(&sim);
+    let written: Vec<u64> = answers.lock().unwrap().keys().copied().collect();
+    let gets = written
+        .clone()
+        .into_iter()
+        .map(move |n| (n, Command::Get { key: key(n) }));
+    let read = Answers::default();
+    spawn_client(&sim, clients, 1, gets, read.clone());
+    sim.run_for(Duration::from_secs(20));
+    let read = read.lock().unwrap();
+    let there = |n: &u64| read.get(n) == Some(&Outcome::Value(Some(key(*n))));
+    let lost = written.iter().filter(|n| !there(n)).copied().collect();
+    (lost, written.len())
+}
+
+/// A group whose servers are all killed, start again, acknowledge writes and then lose power
+/// together still has every write that it acknowledged. With a log whose open does not sync what
+/// it has read, the loss of power tears the older segment of a server, whose next start throws
+/// the newer one away with what was acknowledged in it.
+// D-NNN
+#[test]
+fn a_group_that_is_killed_and_then_loses_power_keeps_what_it_acknowledged() {
+    let runs = |log| {
+        let run = move |seed| (seed, lost_after_a_kill_and_a_loss_of_power(seed, log));
+        (0..16).map(run).collect::<Vec<_>>()
+    };
+    for (seed, (lost, written)) in runs(wal::Variant::Correct) {
+        assert!(written > 20, "seed {seed}: {written} writes");
+        assert!(
+            lost.is_empty(),
+            "seed {seed}: {lost:?} of {written} are gone"
+        );
+    }
+    let without = runs(wal::Variant::OpenTrustsTheMemory);
+    let gone = without.iter().filter(|(_, (lost, _))| !lost.is_empty());
+    let gone: Vec<_> = gone.map(|(seed, (lost, _))| (seed, lost.len())).collect();
+    println!(
+        "without the sync writes are gone on {} of 16 seeds: {gone:?}",
+        gone.len()
+    );
+    assert!(!gone.is_empty());
+}
+
+/// The marker of a store is written in place, so a process that is killed before its sync leaves
+/// one that reads whole and is not on the disk. Whoever reads it has it on the disk, name and
+/// content: a loss of power later does not turn the store into a lost one.
+// D-NNN
+#[test]
+fn a_marker_that_was_read_stays_after_a_loss_of_power() {
+    let whole = |sim: &mut Sim, node| {
+        let read = on_node(sim, node, |env| async move {
+            marker(&env, Path::new(DIR)).await
+        });
+        read.unwrap() == Marker::Whole
+    };
+    let mut met = 0;
+    for (seed, steps) in (0..8).flat_map(|seed| (1..24).map(move |steps| (seed, steps))) {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let node = sim.add_node();
+        sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(1));
+        let env = sim.env(node);
+        env.clone().spawn("marks", async move {
+            env.fs().create_dir_all(Path::new(DIR)).await.unwrap();
+            mark_store(&env, Path::new(DIR)).await.unwrap();
+        });
+        sim.run_steps(steps);
+        sim.kill(node);
+        sim.restart(node);
+        let on_disk = sim.durable_contents(node, &marker_path(Path::new(DIR)));
+        if on_disk.is_none_or(|bytes| Marker::of(Some(&bytes)) != Marker::Whole)
+            && whole(&mut sim, node)
+        {
+            met += 1;
+            sim.crash(node);
+            sim.restart(node);
+            assert!(
+                whole(&mut sim, node),
+                "seed {seed}, killed after {steps} steps"
+            );
+        }
+    }
+    assert!(
+        met >= 8,
+        "a marker that was not on the disk read whole {met} times"
+    );
+}
 /// A leader whose own disk is slow is late too. Meanwhile ticks fall due, and the answers that
 /// keep it in office wait in its inbox. Check quorum counts its window in ticks, so if they all
 /// went first the leader would give up its office with the answers of a majority at hand. But an

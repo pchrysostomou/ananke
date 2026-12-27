@@ -131,6 +131,10 @@ impl FileSystem for FailingFs {
     async fn sync_dir(&self, path: &Path) -> io::Result<()> {
         self.env.fs().sync_dir(path).await
     }
+
+    async fn sync_left_behind(&self, path: &Path) -> io::Result<()> {
+        self.env.fs().sync_left_behind(path).await
+    }
 }
 
 impl File for FailingFile {

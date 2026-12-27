@@ -192,6 +192,11 @@ pub enum Variant {
     /// for it, though nothing was lost.
     // D-266: the log is synced through what a manifest names as flushed.
     FlushAheadOfTheLog,
+    /// An open goes by the `CURRENT` that it reads, and removes what that does not list,
+    /// without a sync of the directory first. A process that was killed between the rename and
+    /// that sync leaves a `CURRENT` that a loss of power still takes back.
+    // D-NNN: an open makes durable what it goes by.
+    OpenTrustsItsDirectory,
 }
 
 /// How to open an [`Engine`].
@@ -1014,6 +1019,12 @@ impl<E: Environment> Engine<E> {
         let fs = env.fs();
         let dir = config.dir.clone();
         fs.create_dir_all(&dir).await?;
+        // A process that was killed between a rename and the sync of the directory leaves a
+        // `CURRENT` that is not on the disk yet. This open goes by it, and removes what it does
+        // not list. The files that it names were synced before it (D-NNN).
+        if config.variant != Variant::OpenTrustsItsDirectory {
+            fs.sync_left_behind(&dir).await?;
+        }
         let names = fs.read_dir(&dir).await?;
         let manifests: BTreeSet<u64> = names
             .iter()

@@ -591,7 +591,15 @@ impl Marker {
 /// The filesystem's.
 // D-044: a durable refusal, and a refused engine that does no work.
 pub async fn marker<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<Marker> {
-    let bytes = read_whole(env, &marker_path(engine_dir)).await?;
+    let path = marker_path(engine_dir);
+    let bytes = read_whole(env, &path).await?;
+    // The marker is written in place. A process that was killed before its sync leaves one that
+    // reads whole, and a loss of power can still cut it short: the store would then be a lost
+    // one, with all that was acknowledged in it since (D-NNN).
+    if bytes.is_some() {
+        env.fs().sync_left_behind(&path).await?;
+        env.fs().sync_left_behind(engine_dir).await?;
+    }
     Ok(Marker::of(bytes.as_deref()))
 }
 

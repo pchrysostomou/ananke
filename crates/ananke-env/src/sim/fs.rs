@@ -35,6 +35,9 @@ pub(super) struct Inode {
     visible: Vec<u8>,
     durable: Vec<u8>,
     pending: Vec<PendingOp>,
+    /// Whether some of `pending` was left by a process that was killed.
+    // D-NNN
+    left_behind: bool,
 }
 
 enum PendingOp {
@@ -106,6 +109,12 @@ impl DirOp {
     }
 }
 
+/// Where [`NodeFs::left_behind`] found what a killed process had not synced.
+enum LeftBehind {
+    InTheFile(InodeId),
+    InTheDirectory,
+}
+
 fn parent_of(path: &Path) -> PathBuf {
     path.parent().unwrap_or_else(|| Path::new("")).to_path_buf()
 }
@@ -119,6 +128,9 @@ pub(super) struct NodeFs {
     durable_entries: BTreeMap<PathBuf, InodeId>,
     /// Per directory, the operations since its last `sync_dir`.
     pending_dirs: BTreeMap<PathBuf, Vec<DirOp>>,
+    /// The directories where some of these were left by a process that was killed.
+    // D-NNN
+    left_behind: BTreeSet<PathBuf>,
     inodes: BTreeMap<InodeId, Inode>,
     next_inode: InodeId,
     /// Moves whenever `durable_entries` may have changed: a `sync_dir` that made an
@@ -146,6 +158,7 @@ impl NodeFs {
             entries: BTreeMap::new(),
             durable_entries: BTreeMap::new(),
             pending_dirs: BTreeMap::new(),
+            left_behind: BTreeSet::new(),
             inodes: BTreeMap::new(),
             next_inode: 1,
             durable_version: 0,
@@ -198,6 +211,7 @@ impl NodeFs {
                 visible: Vec::new(),
                 durable: Vec::new(),
                 pending: Vec::new(),
+                left_behind: false,
             },
         );
         self.entries.insert(path.to_path_buf(), id);
@@ -284,6 +298,7 @@ impl NodeFs {
         if !self.dirs.contains(path) {
             return Err(not_found());
         }
+        self.left_behind.remove(path);
         let ops = self.pending_dirs.remove(path).unwrap_or_default();
         if !ops.is_empty() {
             // PROPOSED(D-052): the harness's watch of the durable namespace reads a version first.
@@ -293,6 +308,29 @@ impl NodeFs {
             op.apply(&mut self.durable_entries);
         }
         Ok(())
+    }
+
+    /// A process was killed: whatever is pending now is what it left to the next one.
+    // D-NNN
+    pub(super) fn leave_behind(&mut self) {
+        for inode in self.inodes.values_mut() {
+            inode.left_behind = !inode.pending.is_empty();
+        }
+        let pending = self.pending_dirs.iter().filter(|(_, ops)| !ops.is_empty());
+        self.left_behind = pending.map(|(dir, _)| dir.clone()).collect();
+    }
+
+    /// Where a killed process left something in the file or the directory at `path`, if it did.
+    /// What the running process has pending itself does not count.
+    // D-NNN
+    fn left_behind(&self, path: &Path) -> io::Result<Option<LeftBehind>> {
+        if self.dirs.contains(path) {
+            let left = self.left_behind.contains(path);
+            return Ok(left.then_some(LeftBehind::InTheDirectory));
+        }
+        let id = *self.entries.get(path).ok_or_else(not_found)?;
+        let left = self.inode(id)?.left_behind;
+        Ok(left.then_some(LeftBehind::InTheFile(id)))
     }
 
     fn inode(&self, id: InodeId) -> io::Result<&Inode> {
@@ -330,6 +368,7 @@ impl State {
         if durable {
             ino.durable.clone_from(&ino.visible);
             ino.pending.clear();
+            ino.left_behind = false;
             Ok(())
         } else {
             let path = ino.path.clone();
@@ -349,6 +388,7 @@ impl State {
         if let Some(fs) = self.fs.get_mut(&node) {
             for inode in fs.inodes.values_mut() {
                 let pending = std::mem::take(&mut inode.pending);
+                inode.left_behind = false;
                 let keep = usize::try_from(rng.below(pending.len() as u64 + 1)).unwrap_or(0);
                 for op in &pending[..keep] {
                     apply(&mut inode.durable, op, None);
@@ -476,6 +516,32 @@ impl FileSystem for SimFs {
     fn sync_dir(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
         let path = path.to_path_buf();
         self.with(move |fs| fs.sync_dir(&path))
+    }
+
+    /// A look, which is no operation of the disk, and a sync only where a killed process left
+    /// something ([`super::Sim::kill`]). What this process has pending itself, a sync that the
+    /// disk lied about among it, stays as it is. So a run without a kill cannot tell that this
+    /// was called.
+    // D-NNN
+    fn sync_left_behind(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
+        let (path, fs) = (path.to_path_buf(), self.clone());
+        async move {
+            let left = fs.shared.lock().node_fs(fs.node).left_behind(&path)?;
+            match left {
+                None => Ok(()),
+                Some(LeftBehind::InTheDirectory) => fs.sync_dir(&path).await,
+                Some(LeftBehind::InTheFile(inode)) => {
+                    let file = SimFile {
+                        shared: fs.shared,
+                        node: fs.node,
+                        inode,
+                        readable: false,
+                        writable: false,
+                    };
+                    file.sync().await
+                }
+            }
+        }
     }
 }
 
@@ -625,6 +691,7 @@ impl NodeFs {
         // PROPOSED(D-052): the harness's watch of the durable namespace reads a version first.
         self.durable_version += 1;
         let pending = std::mem::take(&mut self.pending_dirs);
+        self.left_behind.clear();
         for (dir, ops) in pending {
             let keep = usize::try_from(rng.below(ops.len() as u64 + 1)).unwrap_or(0);
             for (i, op) in ops.iter().enumerate() {
