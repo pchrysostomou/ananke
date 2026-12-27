@@ -274,3 +274,186 @@ fn a_start_is_judged_by_its_statement() {
     without.push(restated(2, &[P]));
     assert_eq!((judged(events).len(), judged(without).len()), (0, 1));
 }
+
+/// The first record of a split that `node` applies, and the creation of its replica of the right
+/// half `right`, which begins after `floor`.
+fn splits(node: u64, parent: u64, right: u64, floor: u64) -> [(u64, TraceEvent); 2] {
+    let (start, end) = (Bytes::from_static(b"m"), Bytes::from_static(b"z"));
+    let split = TraceEvent::RangeSplit {
+        range: parent,
+        right,
+        key: start.clone(),
+        index: floor,
+    };
+    let created = TraceEvent::RangeCreated {
+        range: right,
+        cause: RangeCause::Split,
+        parent: Some(parent),
+        start,
+        end,
+        generation: 2,
+        voters: vec![1, 2, 3],
+        floor_index: floor,
+        floor_term: 1,
+        incarnation: 1,
+    };
+    [(node, split), (node, created)]
+}
+
+fn removed(node: u64, range: u64) -> (u64, TraceEvent) {
+    let event = TraceEvent::RangeRemoved {
+        range,
+        generation: 3,
+        incarnation: 1,
+        cause: ananke_env::RangeRemovedCause::Collected,
+        kept: None,
+    };
+    (node, event)
+}
+
+/// The same record of R's log instead of P's.
+fn of_r((node, mut event): (u64, TraceEvent)) -> (u64, TraceEvent) {
+    if let TraceEvent::RaftAppend { range, .. }
+    | TraceEvent::RaftApply { range, .. }
+    | TraceEvent::RaftSnapshot { range, .. }
+    | TraceEvent::RaftRecovered { range, .. } = &mut event
+    {
+        *range = R;
+    }
+    (node, event)
+}
+
+/// Five kinds of record show an entry of R's own that is committed, on any server. Each ends the
+/// check alone. One at the index that R begins after shows none.
+#[test]
+fn each_record_of_the_first_commit_ends_it_and_none_at_the_floor_does() {
+    let kinds = |index: u64| {
+        let [split, _] = splits(1, R, 3, index);
+        [
+            commits(3, R, index),
+            of_r(applies(3, index)),
+            split,
+            of_r(installs(3, index)),
+            of_r(recovered(3, index, index)),
+        ]
+    };
+    for (own, floor) in kinds(1).into_iter().zip(kinds(0)) {
+        for (record, wrong) in [(own, 0), (floor, 2)] {
+            let mut events = split();
+            events.extend([record.clone(), installs(2, 6)]);
+            assert_eq!(judged(events).len(), wrong, "after {record:?}");
+        }
+    }
+}
+
+/// A voter that deletes its replica of P with the entry unapplied is named, and one that has applied
+/// it or never had it is not.
+#[test]
+fn a_voter_that_deletes_its_parent_with_the_split_in_its_log_is_a_violation() {
+    let few = What::Few {
+        having: vec![1],
+        lost: vec![],
+        voters: vec![1, 2, 3],
+    };
+    let mut events = split();
+    events.push(removed(2, P));
+    assert_eq!(judged(events), [What::Deleted { node: 2 }, few]);
+    let mut events = on_three();
+    events.extend([applies(2, 5), removed(2, P)]);
+    let mut without = split();
+    without.push(removed(3, P));
+    assert_eq!((judged(events), judged(without)), (vec![], vec![]));
+}
+
+/// An entry of R's own is on the way to its first commit when R splits, moves or loses a voter: the
+/// apply of R's split shows that it is committed, and so does any commit above R's floor. As long as
+/// R's log has the entry and nobody has committed it, the voters that R began with are asked.
+#[test]
+fn a_right_half_that_splits_or_changes_its_voters_has_committed() {
+    let fed = |mut events: Vec<(u64, TraceEvent)>| {
+        events.push(installs(2, 6));
+        judged(events).len()
+    };
+    let joint = |server| {
+        let event = TraceEvent::RaftConfig {
+            server,
+            range: R,
+            index: 1,
+            old: vec![1, 2, 3],
+            new: vec![1, 3, 4],
+            joint: true,
+            learners: vec![],
+        };
+        (server, event)
+    };
+    let mut events = split();
+    events.extend([of_r(has(1, 1)), joint(1)]);
+    assert_eq!(fed(events.clone()), 2, "nobody has committed the change");
+    events.push(commits(1, R, 1));
+    assert_eq!(fed(events), 0);
+    let mut events = split();
+    events.extend([of_r(has(1, 1)), of_r(has(3, 1))]);
+    events.extend(splits(1, R, 3, 1));
+    events.push(of_r(applies(1, 1)));
+    assert_eq!(fed(events), 0);
+}
+
+/// A voter that deletes its replica of R before R's first commit leaves one copy too few. Behind the
+/// first commit that is R's own affair, and its other checks'.
+#[test]
+fn a_voter_that_deletes_the_right_half_before_its_first_commit_leaves_too_few() {
+    let mut events = split();
+    events.extend([removed(1, R)]);
+    let few = What::Few {
+        having: vec![2],
+        lost: vec![],
+        voters: vec![1, 2, 3],
+    };
+    assert_eq!(judged(events), [few]);
+    let mut events = split();
+    events.extend([commits(1, R, 1), removed(1, R)]);
+    assert_eq!(judged(events), []);
+}
+
+/// 1 applies the split, and a crash cuts that from the trace. Its start states R, and 2 or 3 is the
+/// first to trace the split. What was stated, lost, installed and deleted before that counts.
+#[test]
+fn a_split_that_a_start_states_first_is_judged_from_its_first_trace_on() {
+    let stated = || {
+        let mut events = vec![has(1, 5), has(2, 5), has(3, 5), starts(1)];
+        events.extend([recovered(1, 5, 5), restated(1, &[P, R])]);
+        events
+    };
+    let then = |more: Vec<(u64, TraceEvent)>, node: u64| {
+        let mut events = stated();
+        events.extend(more);
+        events.extend(splits(node, P, R, 5));
+        events.push(applies(node, 5));
+        judged(events)
+    };
+    assert_eq!(then(vec![], 3), []);
+    let fed = What::Installed {
+        node: 2,
+        through: 6,
+    };
+    assert_eq!(then(vec![installs(2, 6)], 3), [fed]);
+    assert_eq!(
+        then(vec![removed(2, P)], 3),
+        [What::Deleted { node: 2 }],
+        "1 has stated R and 3 has made it"
+    );
+    // The store that 1 loses had R in it, by its own statement alone. So one voter that has the
+    // split or R is enough, and that 3 threw the split away is a violation all the same.
+    let lost = vec![starts(1), refused(1), restated(1, &[])];
+    assert_eq!(then(lost.clone(), 2), []);
+    let mut nobody = lost;
+    nobody.push(installs(3, 6));
+    let fed = What::Installed {
+        node: 3,
+        through: 6,
+    };
+    assert_eq!(then(nobody, 2), [fed]);
+    // R's first commit came before the first trace of the split, which leaves nothing to ask.
+    let early = vec![commits(3, R, 6), installs(2, 6)];
+    assert_eq!(then(early, 3), []);
+}
