@@ -255,7 +255,7 @@ fn messages_are_delivered_after_the_configured_delay() {
             from,
             to,
             payload,
-        } if *from == addr(1) && *to == addr(2) && payload[..] == b"hi"[..] => Some(*id),
+        } if *from == addr(1) && *to == addr(2) && payload.bytes()[..] == b"hi"[..] => Some(*id),
         _ => None,
     });
     let sent = sent.expect("a MessageSent for the ping");
