@@ -350,6 +350,39 @@ fn drained(shape: grown::Shape) {
     verdict(&runs).expect("the node is emptied and the others rest");
 }
 
+/// A node loses its store while replicas move, so none of its replicas may vote any more. Each is
+/// moved off it before any replica is moved to even the nodes out, and the four others rest.
+#[test]
+fn what_was_on_a_lost_store_is_replaced_before_anything_is_evened_out() {
+    replaced(grown::Shape::Store);
+}
+
+/// Two nodes lose their stores one after the other while a third leads every range. The ranges with
+/// two replicas that may not vote are moved before those with one, which have the lowest ids.
+#[test]
+fn a_range_with_two_replicas_on_lost_stores_goes_before_one_with_one() {
+    replaced(grown::Shape::TwoStores);
+}
+
+/// The runs in which nodes lose their stores.
+fn replaced(shape: grown::Shape) {
+    let runs = sweep(grown_share(), |seed| {
+        let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        println!(
+            "Q {shape:?} {seed} {:?} off after {:?} settled {:?} moves {} given up {}",
+            report.lost,
+            report
+                .replaced()
+                .map(|after| after.map(|after| after.as_millis())),
+            report.settled_in().map(|after| after.as_millis()),
+            report.moves().len(),
+            report.abandoned(),
+        );
+        report.check(GROWN_BOUND)
+    });
+    verdict(&runs).expect("what may not vote is replaced first and the others rest");
+}
+
 /// `RebalancerIgnoresTheCap`: nothing in flight counts, so every round fills every slot, and the
 /// check of the cap says so, whatever another check says of the same run. Two empty nodes with two
 /// moves each are four at once in any case, so a rebalancer that forgot the cap alone, and not what a

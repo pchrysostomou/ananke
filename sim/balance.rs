@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
-use ananke_env::{Instant, NodeId, RebalancePhase, TraceEvent};
+use ananke_env::{Environment, Instant, NodeId, RebalancePhase, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::core::{RaftConfig, Variants};
@@ -292,6 +292,26 @@ impl Driver {
         }
     }
 
+    /// `node` crashes, and after [`AWAY`] it starts again and finds that it lost its store. So it is
+    /// refused, builds a new one, and no replica that it gets there may vote (D-035). Without the
+    /// mark it would take an empty directory for a first start, and its replicas would vote.
+    // PROPOSED(D-NNN)
+    fn loses_its_store(&mut self, node: u64) {
+        self.leaves(node, true);
+        self.cluster.sim.run_for(AWAY);
+        let (at, config) = self.cluster.node(node);
+        self.cluster.sim.restart(at);
+        let (env, seed) = (self.cluster.sim.env(at), self.cluster.sim.seed());
+        env.clone().spawn("a node whose store is lost", async move {
+            let dir = &config.engine.dir;
+            let marked = ananke_raft::store::mark_store_lost(&env, dir, "lost by the run").await;
+            marked.unwrap_or_else(|why| panic!("seed {seed}: node {node}: {why}"));
+            if let Err(why) = ananke_shard::server::run(env, config).await {
+                panic!("seed {seed}: node {node} stopped: {why}");
+            }
+        });
+    }
+
     /// Range 0 passes from `root` to `next` in the middle of a round of `root`'s rebalancer. The
     /// answer of `late` is under way until `root` has stood down for a while.
     fn hand_over_in_a_round(&mut self, root: u64, next: u64, late: u64) {
@@ -364,7 +384,8 @@ fn taken_out(records: &[TraceRecord]) -> BTreeSet<u64> {
 /// Whether the cluster of `records`, which has `nodes` nodes, comes to rest. The rebalancers began at
 /// `began`, and from `calm` on nothing was done to it. The balance check holds, and its window is
 /// open at the end, `bound` after `calm` or later. No hand-over is decided and no move begins once it
-/// is open, and of the nodes that stay none ends with two leaders more than another.
+/// is open, and none ends with two leaders more than another of the nodes that were not taken out and
+/// did not lose their stores.
 fn rests(
     records: &[TraceRecord],
     nodes: u64,
@@ -390,6 +411,11 @@ fn rests(
     if let Some(late) = late.find(|record| begins(&record.event)) {
         return Err(format!("no rest after {opened:?}: {late:?}"));
     }
+    let lost = records.iter().filter_map(|record| match record.event {
+        TraceEvent::RaftRefused { server, .. } => Some(server),
+        _ => None,
+    });
+    let out: BTreeSet<u64> = out.into_iter().chain(lost).collect();
     let mut led = leads(records, nodes);
     led.retain(|node, _| !out.contains(node));
     let apart = || format!("a node rests with two leaders more than another: {led:?}");

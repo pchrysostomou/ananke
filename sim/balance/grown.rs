@@ -5,17 +5,20 @@
 //! driver registers nodes 4 and 5, which hold nothing. Then the rebalancers begin, with four moves at
 //! once. 180 replicas and 60 leaders on five nodes are 36 and 12 for each. So 72 replicas have to
 //! move, and 24 leaders. What else happens to the cluster meanwhile is the run's [`Shape`]. In two of
-//! them an operator takes node 4 or 5 out again, and the four that stay have 45 and 15 each.
+//! them an operator takes node 4 or 5 out again, and the four that stay have 45 and 15 each. In two
+//! more, one or two of nodes 1 to 3 lose their stores. No replica there may vote any more, so all of
+//! them go, but for those of the two system ranges, which are never moved.
 // PROPOSED(D-NNN)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
-use ananke_env::{Instant, RebalancePhase, TraceEvent};
-use ananke_raft::apply::Outcome;
+use ananke_env::{Instant, RebalancePhase, RecoveredAs, TraceEvent};
+use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::core::{RaftConfig, Variants};
+use ananke_shard::descriptor::RangeDescriptor;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::RebalanceConfig;
 use ananke_shard::variant::NodeVariants;
@@ -23,14 +26,30 @@ use bytes::Bytes;
 
 use super::changes::{Changes, asked_for};
 use super::five::ALL;
-use super::{AWAY, Decision, Driver, EVERY, LOOK, capped, even, lead, rests, user_ranges};
+use super::{
+    AWAY, Decision, Driver, EVERY, LOOK, MIDDLE, USER_RANGES, capped, even, lead, rests,
+    user_ranges,
+};
 use crate::r#move::checked;
 use crate::raft::{TICK, server_addr};
-use crate::ranges::fixture::{Cluster, remove, start};
-use crate::ranges::{NODES, ROOT_RANGE, SNAPSHOT_THRESHOLD, server_config_of};
+use crate::ranges::fixture::{Cluster, MoveResult, remove, start, start_move};
+use crate::ranges::{
+    FIRST_RANGE, META_RANGE, NODES, ROOT_RANGE, SNAPSHOT_THRESHOLD, server_config_of,
+};
 
 /// How long after the nodes' start the rebalancers begin. Nodes 4 and 5 are registered by then.
 pub const WAIT: Duration = Duration::from_secs(3);
+
+/// How long after the nodes' start they begin in the run of `shape`. In [`Shape::TwoStores`] both
+/// stores are lost by then. That takes long: one leader feeds the first node 52 replicas again, and
+/// 35 to 37 of them were counted after 20 s.
+#[must_use]
+pub const fn wait(shape: Shape) -> Duration {
+    match shape {
+        Shape::TwoStores => Duration::from_secs(60),
+        _ => WAIT,
+    }
+}
 
 /// How many moves may be under way at once: what the rebalancers here are given (Q30).
 pub const AT_ONCE: usize = 4;
@@ -62,7 +81,18 @@ pub enum Shape {
     /// The same, and then the leader of a range crashes that has just taken a move, as in
     /// [`Shape::Leader`].
     DrainAndLeader,
+    /// A bootstrap node that does not lead range 0 loses its store, once [`MIDDLE`] moves are done.
+    Store,
+    /// Two bootstrap nodes lose their stores, one after the other, before the rebalancers begin. The
+    /// third leads every range from before that, so each range keeps a leader that it could not elect
+    /// any more. An operator had moved the replicas of [`ONE_LEFT`] ranges off the first of the two,
+    /// so these have one quarantined replica and the others two.
+    TwoStores,
 }
+
+/// How many user ranges, those with the lowest ids, have one quarantined replica and not two in
+/// [`Shape::TwoStores`]. By the ids alone they would go first.
+pub const ONE_LEFT: u64 = 8;
 
 /// The node that an operator takes out in the run of `seed`: node 4 or 5.
 #[must_use]
@@ -110,6 +140,15 @@ pub struct Gone {
     pub coming: usize,
 }
 
+/// A node that lost its store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lost {
+    /// The node.
+    pub node: u64,
+    /// When it started again.
+    pub at: Instant,
+}
+
 /// A move of a replica, as the rebalancer that asked for it traced it (`RebalanceMove`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Moved {
@@ -136,6 +175,8 @@ pub struct Grown {
     pub struck: Option<Struck>,
     /// The node that an operator took out, if the shape has one.
     pub gone: Option<Gone>,
+    /// The nodes that lost their stores, in that order.
+    pub lost: Vec<Lost>,
     /// Its trace.
     pub records: Vec<TraceRecord>,
     /// When the rebalancers began.
@@ -156,18 +197,18 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         let mut config = server_config_of(id, raft, node, variants, ranges, SNAPSHOT_THRESHOLD);
         config.rebalance = Some(RebalanceConfig {
             every: EVERY,
-            wait: WAIT,
+            wait: wait(shape),
             ..RebalanceConfig::default()
         });
         config
     });
-    let began = Instant::ZERO + WAIT;
+    let began = Instant::ZERO + wait(shape);
     let mut driver = Driver::new(Cluster::with_sim(simulation, configs, start));
     driver.register_the_others();
     let gone = matches!(shape, Shape::Drain | Shape::DrainAndLeader)
         .then(|| take_out(&mut driver, leaver(seed)));
     let struck = match shape {
-        Shape::Calm | Shape::Drain => None,
+        Shape::Calm | Shape::Drain | Shape::Store | Shape::TwoStores => None,
         Shape::DrainAndLeader => Some(strike(&mut driver, Shape::Leader)),
         Shape::Leader | Shape::Destination | Shape::Office => Some(strike(&mut driver, shape)),
     };
@@ -178,6 +219,11 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         driver.returns(node, crashes);
     }
     // The operator's command counts from its apply. The driver has its answer a little later.
+    let lost = match shape {
+        Shape::Store => vec![lose_one(&mut driver)],
+        Shape::TwoStores => lose_two(&mut driver, began),
+        _ => Vec::new(),
+    };
     let last = match (struck, gone) {
         (None, Some(gone)) => gone.at,
         _ => driver.now(),
@@ -189,6 +235,7 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         seed,
         struck,
         gone,
+        lost,
         records: driver.cluster.sim.trace(),
         began,
         calm,
@@ -254,6 +301,81 @@ fn take_out(driver: &mut Driver, node: u64) -> Gone {
         led,
         coming: coming.len(),
     }
+}
+
+/// Lets the run go on until the trace has `count` more records that `what` takes.
+fn until(driver: &mut Driver, count: usize, what: impl Fn(&TraceEvent) -> bool) {
+    let end = driver.now() + Duration::from_secs(45);
+    let mut seen = 0;
+    while seen < count {
+        let (seed, read) = (driver.cluster.sim.seed(), driver.read);
+        assert!(driver.now() < end, "seed {seed}: {seen} records of {count}");
+        driver.cluster.sim.run_for(Duration::from_millis(1));
+        driver.look();
+        let new = driver.cluster.sim.trace_from(read);
+        seen += new.iter().filter(|record| what(&record.event)).count();
+    }
+}
+
+/// `node` loses its store and is back.
+fn lose(driver: &mut Driver, node: u64) -> Lost {
+    driver.loses_its_store(node);
+    let at = driver.now();
+    Lost { node, at }
+}
+
+/// [`Shape::Store`]: one of the bootstrap nodes that do not lead range 0 loses its store while
+/// replicas move.
+fn lose_one(driver: &mut Driver) -> Lost {
+    let done = |event: &TraceEvent| {
+        let done = RebalancePhase::Done;
+        matches!(event, TraceEvent::RebalanceMove { phase, .. } if *phase == done)
+    };
+    until(driver, MIDDLE, done);
+    // Not the one whose rebalancer has moves open: what becomes of those is another run's.
+    let root = driver.leader(ROOT_RANGE);
+    let others: Vec<u64> = (1..=NODES).filter(|node| *node != root).collect();
+    let nth = usize::try_from(driver.cluster.sim.seed() % 2).expect("small");
+    lose(driver, others[nth])
+}
+
+/// [`Shape::TwoStores`]: the second node goes once every replica that the first one gets back counts
+/// for commits again (D-212). Until then the leader could not do without the second.
+fn lose_two(driver: &mut Driver, began: Instant) -> Vec<Lost> {
+    let seed = driver.cluster.sim.seed();
+    let [stays, first, second] = [0, 1, 2].map(|n| 1 + (seed + n) % NODES);
+    let ranges = FIRST_RANGE + USER_RANGES;
+    driver.gather(0..ranges, stays, began);
+    // Two at a time, as a rebalancer would.
+    let moved = usize::try_from(ONE_LEFT).expect("small");
+    for pair in user_ranges()[..moved].chunks(2) {
+        let asked = pair.iter().map(|range| {
+            let key = range.start.clone();
+            let known = driver.cluster.call(META_RANGE, Command::Lookup { key });
+            let Reply::Outcome(Outcome::Value(Some(known))) = known else {
+                panic!("seed {seed}: meta has no {range:?}");
+            };
+            let initial = RangeDescriptor::decode(known).expect("a descriptor");
+            start_move(&mut driver.cluster, initial, first, NODES + 1)
+        });
+        let asked: Vec<_> = asked.collect();
+        driver.cluster.sim.run_for(Duration::from_millis(800));
+        for moved in asked {
+            let ended = *moved.lock().unwrap();
+            let done = Some(MoveResult::Finished(RebalancePhase::Done));
+            assert_eq!(ended, done, "seed {seed}: the operator's moves of {pair:?}");
+        }
+    }
+    let one = lose(driver, first);
+    let back = usize::try_from(ranges - ONE_LEFT).expect("small");
+    until(
+        driver,
+        back,
+        |event| matches!(event, TraceEvent::RaftReseedSettled { server, .. } if *server == first),
+    );
+    let two = lose(driver, second);
+    assert!(two.at < began, "seed {seed}: the rebalancers began before");
+    vec![one, two]
 }
 
 /// Lets the run go on until a move stands as `shape` strikes it. It looks at the trace every
@@ -615,6 +737,125 @@ impl Grown {
         Some(last.max(gone.at).duration_since(gone.at))
     }
 
+    /// What became of the replicas on the stores that were lost (SHARD.md §7, Q33):
+    ///
+    /// - Each node was refused with every range that it had, so none of its replicas may vote, and
+    ///   no store of a replica there opened as one that may, from then on.
+    /// - No move begins while a range that has more quarantined replicas waits: those with two go
+    ///   first, then those with one, then the balance. This counts from three rounds after the last
+    ///   of the nodes was back, so that a rebalancer has heard of it, and from two rounds after
+    ///   something was done to the range that waits.
+    /// - No user range names such a node at the end.
+    ///
+    /// It gives how long after the return the last such replica was off.
+    ///
+    /// # Errors
+    ///
+    /// The first that does not hold.
+    pub fn replaced(&self) -> Result<Option<Duration>, String> {
+        let Some(back) = self.lost.last().map(|lost| lost.at) else {
+            return Ok(None);
+        };
+        let is_lost = |node: &u64| self.lost.iter().any(|lost| lost.node == *node);
+        let quarantined = |voters: &BTreeSet<u64>| voters.iter().filter(|on| is_lost(on)).count();
+        for Lost { node, at } in &self.lost {
+            let mut refused = BTreeSet::new();
+            for record in self.records.iter().filter(|record| record.at >= *at) {
+                match &record.event {
+                    TraceEvent::RaftReplicaRefused { server, range } if server == node => {
+                        refused.insert(*range);
+                    }
+                    TraceEvent::RaftRecovered {
+                        server,
+                        range,
+                        state: RecoveredAs::Neither,
+                        ..
+                    } if server == node => {
+                        return Err(format!(
+                            "node {node} lost its store and may vote on {range}"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let had = self.voters_at(*at).into_iter();
+            let had = had.filter(|(_, voters)| voters.contains(node));
+            let had: BTreeSet<u64> = had.map(|(range, _)| range).collect();
+            // It also names one that had left the node and was not deleted there yet.
+            if !refused.is_superset(&had) {
+                return Err(format!(
+                    "node {node} had {had:?} and was refused with {refused:?}"
+                ));
+            }
+        }
+        let known = back.max(self.began) + EVERY * 3;
+        // Each user range's latest descriptor, when something was done to it last, and the ranges that
+        // have a move open.
+        let mut held: BTreeMap<u64, (u64, BTreeSet<u64>)> = BTreeMap::new();
+        let mut touched: BTreeMap<u64, Instant> = BTreeMap::new();
+        let mut open = BTreeSet::new();
+        let mut last = back;
+        for record in &self.records {
+            match &record.event {
+                TraceEvent::RangeCreated {
+                    range,
+                    generation,
+                    voters,
+                    ..
+                }
+                | TraceEvent::RangeDescriptor {
+                    range,
+                    generation,
+                    voters,
+                    ..
+                } if *range >= FIRST_RANGE => {
+                    if held.get(range).is_none_or(|(known, _)| known < generation) {
+                        held.insert(*range, (*generation, voters.iter().copied().collect()));
+                        touched.insert(*range, record.at);
+                    }
+                }
+                TraceEvent::LeaderTransferDecided { range, .. } => {
+                    touched.insert(*range, record.at);
+                }
+                TraceEvent::RebalanceMove {
+                    range, from, phase, ..
+                } => {
+                    touched.insert(*range, record.at);
+                    if *phase != RebalancePhase::Began {
+                        open.remove(range);
+                        if *phase == RebalancePhase::Done && is_lost(from) {
+                            last = last.max(record.at);
+                        }
+                        continue;
+                    }
+                    open.insert(*range);
+                    let has = if is_lost(from) {
+                        quarantined(&held[range].1)
+                    } else {
+                        0
+                    };
+                    let waits = held.iter().find(|(other, (_, voters))| {
+                        quarantined(voters) > has
+                            && !open.contains(*other)
+                            && record.at >= touched[*other] + EVERY * 2
+                    });
+                    if let Some((other, (_, voters))) = waits.filter(|_| record.at >= known) {
+                        return Err(format!(
+                            "range {range} goes from node {from} at {:?} and range {other} waits, on {voters:?}",
+                            record.at
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut left = held.iter();
+        if let Some((range, (_, voters))) = left.find(|(_, (_, voters))| quarantined(voters) > 0) {
+            return Err(format!("range {range} is left on {voters:?}"));
+        }
+        Ok(Some(last.duration_since(back)))
+    }
+
     /// The cap on moves, read off the trace (Q31).
     ///
     /// # Errors
@@ -627,8 +868,9 @@ impl Grown {
     /// Every check of the range layer and of Raft; the cap on moves; rest, `bound` after the last
     /// thing that was done to the cluster, with leaders and replicas spread evenly over the nodes that
     /// stay; an end for each move and each change of voters; for each change a move that a rebalancer
-    /// had begun, which leaves the leader that took it among the voters ([`asked_for`]); and a node
-    /// that was taken out is [`emptied`](Self::emptied).
+    /// had begun, which leaves the leader that took it among the voters ([`asked_for`]); a node that
+    /// was taken out is [`emptied`](Self::emptied), and what was on a lost store
+    /// [`replaced`](Self::replaced).
     ///
     /// # Errors
     ///
@@ -644,9 +886,11 @@ impl Grown {
         Changes::of(&self.records).verdict().map_err(said)?;
         rests(&self.records, ALL, [self.began, self.calm], bound).map_err(said)?;
         self.emptied().map_err(said)?;
+        self.replaced().map_err(said)?;
         let mut held = self.replicas();
-        if let Some(gone) = self.gone {
-            held.remove(&gone.node);
+        let gone = self.gone.iter().map(|gone| gone.node);
+        for node in gone.chain(self.lost.iter().map(|lost| lost.node)) {
+            held.remove(&node);
         }
         let apart = || {
             said(format!(
