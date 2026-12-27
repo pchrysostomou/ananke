@@ -68,8 +68,8 @@ use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
 use ananke_sim::split::first_copy::{self, FirstCopyLost, run_by_a_deletion, run_by_a_snapshot};
 use ananke_sim::split::placeholder::{
     AFTER_THE_LOSS, ANSWERED_WITHIN, Between, LEADER_WITHIN, LONG_STREAM, MOST_OFFICES,
-    MOST_OFFICES_LONG, SLOW_DISKS, Stood, run_long, run_lost_and_behind, run_slow_disk,
-    run_two_candidates,
+    MOST_OFFICES_LONG, SLOW_DISKS, SLOWEST_DISK, Stood, run_long, run_lost_and_behind,
+    run_slow_disk, run_slow_disk_whole, run_two_candidates,
 };
 use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
@@ -3385,60 +3385,91 @@ fn a_long_right_half_costs_offices_where_an_acknowledged_chunk_keeps_none() {
 #[test]
 fn a_range_with_one_copy_on_a_slow_disk_comes_back_over_however_many_offices() {
     let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
-        let disk = SLOW_DISKS[usize::try_from(seed).expect("small") % SLOW_DISKS.len()];
-        let run = run_slow_disk(seed, NodeVariants::correct(), disk);
+        let (disk, within) = SLOW_DISKS[usize::try_from(seed).expect("small") % SLOW_DISKS.len()];
+        let run = run_slow_disk(seed, NodeVariants::correct(), disk, within);
         run.check()?;
         run.is_behind()?;
         let Some(served) = run.served() else {
             return Err(format!(
-                "seed {seed}: at {disk:?} an operation range {} answered no write; its second copy                  took {:?}, and its leaders were {:?}",
+                "seed {seed}: at {disk:?} an operation range {} answered no write within \
+                 {within:?}; its second copy was there after {:?}, and its leaders were {:?}",
                 run.right,
-                run.second_copy(),
+                run.copied(),
                 run.leaders()
             ));
         };
-        Ok((disk, served, run.offices()))
+        Ok((disk, run.copied(), served, run.offices()))
     });
     let took = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
     let took = took.unwrap_or_else(|why| panic!("{why}"));
-    for disk in SLOW_DISKS {
+    for (disk, _) in SLOW_DISKS {
         let of = || took.iter().filter(|took| took.0 == disk);
         println!(
-            "one copy on a slow disk, {disk:?} an operation: {} seeds; the first write was answered              after {:?} at most, in {:?} offices at most",
+            "one copy on a slow disk, {disk:?} an operation: {} seeds; the second copy was there \
+             after {:?} at most and the first write was answered after {:?}, in {:?} offices",
             of().count(),
-            of().map(|took| took.1).max(),
-            of().map(|took| took.2).max()
+            of().filter_map(|took| took.1).max(),
+            of().map(|took| took.2).max(),
+            of().map(|took| took.3).max()
         );
     }
 }
 
-/// The same under `StreamOfOneOffice`, the node before D-NNN, at the two slowest of
-/// [`SLOW_DISKS`]: every office opens the stream anew and is over before its first chunk is
-/// acknowledged, and in all of [`AFTER_THE_LOSS`] R answers no write.
-// D-NNN
+/// The same under `StreamOfOneOffice`, the node before D-NNN, at the slowest of [`SLOW_DISKS`]: every
+/// office opens the stream anew, and few see it through. On no more than a quarter of the seeds does
+/// R answer a write in the time in which it always does now.
+// D-NNN: 4 of seeds 0 to 199.
 #[test]
-fn a_range_with_one_copy_on_a_slow_disk_never_came_back_where_a_stream_was_of_one_office() {
+fn a_range_with_one_copy_on_a_slow_disk_seldom_came_back_where_a_stream_was_of_one_office() {
     let one_office = NodeVariants::of(&[NodeVariant::StreamOfOneOffice]);
+    let (disk, within) = SLOW_DISKS[2];
     let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
-        let disk = SLOW_DISKS[2 + usize::try_from(seed).expect("small") % 2];
-        let run = run_slow_disk(seed, one_office, disk);
+        let run = run_slow_disk(seed, one_office, disk, within);
         run.check()?;
-        let (copy, served) = (run.second_copy(), run.served());
-        if copy.is_some() || served.is_some() {
-            return Err(format!(
-                "seed {seed}: at {disk:?} an operation range {} had a second copy, {copy:?}, or                  answered a write, {served:?}",
-                run.right
-            ));
-        }
-        Ok(run.offices())
+        Ok((run.copied().is_some(), run.served().is_some()))
     });
-    let offices = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
-    let offices = offices.unwrap_or_else(|why| panic!("{why}"));
+    let back = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let back = back.unwrap_or_else(|why| panic!("{why}"));
+    let copied = back.iter().filter(|back| back.0).count();
+    let served = back.iter().filter(|back| back.1).count();
     println!(
-        "one copy on a slow disk where a stream is of one office: {} seeds, {:?} offices at least          and {:?} at most",
-        offices.len(),
-        offices.iter().min(),
-        offices.iter().max()
+        "one copy on a slow disk where a stream is of one office: {} seeds, a second copy on \
+         {copied}, an answered write on {served}",
+        back.len()
+    );
+    assert!(
+        4 * served <= back.len(),
+        "{served} of {} seeds came back",
+        back.len()
+    );
+}
+
+/// What a range that lost no store does with that disk on one of its three nodes: on every seed it
+/// answers a write within [`AFTER_THE_LOSS`], at [`SLOWEST_DISK`] too, because another node leads.
+// D-NNN: the measure of the two tests above.
+#[test]
+fn a_whole_range_serves_with_a_slow_disk_on_one_node() {
+    let disks = SLOW_DISKS.map(|(disk, _)| disk);
+    let disks: Vec<_> = disks.into_iter().chain([SLOWEST_DISK]).collect();
+    let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
+        let disk = disks[usize::try_from(seed).expect("small") % disks.len()];
+        let run = run_slow_disk_whole(seed, disk);
+        run.check()?;
+        let served = run.served();
+        let served = served.ok_or_else(|| {
+            let leaders = run.leaders();
+            format!("seed {seed}: at {disk:?} an operation no write was answered: {leaders:?}")
+        })?;
+        Ok((served, run.offices()))
+    });
+    let took = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let took = took.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "a whole range with a slow disk on one node: {} seeds; the first write was answered after \
+         {:?} at most, in {:?} offices at most",
+        took.len(),
+        took.iter().map(|took| took.0).max(),
+        took.iter().map(|took| took.1).max()
     );
 }
 

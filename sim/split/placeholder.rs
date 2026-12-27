@@ -66,13 +66,19 @@ pub const MOST_OFFICES_LONG: usize = 6;
 /// How long R's snapshot streams in [`run_long`], at least: ten windows of check quorum.
 pub const LONG_STREAM: Duration = Duration::from_secs(1);
 /// How long each operation of its disk takes on the node that is left, in the runs with a slow disk
-/// there ([`run_slow_disk`]): one of these for each seed, in turn.
-pub const SLOW_DISKS: [Duration; 4] = [
-    Duration::from_millis(5),
-    Duration::from_millis(10),
-    Duration::from_millis(20),
-    Duration::from_millis(30),
+/// there ([`run_slow_disk`]), and how long after the loss a client has its first answer to a write
+/// there, at most: one pair for each seed, in turn. Each bound is about twice the longest of seeds 0
+/// to 199: 2.3 s, 5.7 s and 17.4 s.
+///
+/// At 30 ms the node cannot lead at all. An office's first entry is on the disk after 114 ms, and
+/// check quorum asks after 100 ms who has answered. A whole range has another server that leads.
+pub const SLOW_DISKS: [(Duration, Duration); 3] = [
+    (Duration::from_millis(5), Duration::from_secs(5)),
+    (Duration::from_millis(10), Duration::from_secs(12)),
+    (Duration::from_millis(20), Duration::from_secs(35)),
 ];
+/// The disk of 30 ms an operation, on which only a whole range serves.
+pub const SLOWEST_DISK: Duration = Duration::from_millis(30);
 /// How long the second candidate has `x` alone.
 const APART: Duration = Duration::from_millis(1_500);
 
@@ -210,21 +216,6 @@ impl Stood {
         })
     }
 
-    /// The takes of R that the node that is left began since the crash, each as when the `apply` task
-    /// began it and when it had written it.
-    #[must_use]
-    pub fn takes(&self) -> Vec<(Duration, Duration)> {
-        let crash = self.records[self.from].at;
-        let taken = self.records[self.from..].iter().filter(|record| {
-            matches!(record.event, TraceEvent::RaftSnapshot { server, range, taken: true, .. }
-                if (server, range) == (self.stays, self.right))
-        });
-        let taken = taken.filter(|record| record.decided >= crash);
-        taken
-            .map(|record| (record.decided.duration_since(crash), self.after(record)))
-            .collect()
-    }
-
     /// The votes that `x` gave in R since the crash: for whom, the term, and whether `x` had a
     /// replica of R.
     #[must_use]
@@ -342,22 +333,23 @@ pub fn run_long(seed: u64, raft: Variants, nodes: NodeVariants) -> Stood {
 }
 
 /// [`run_lost_and_behind`] where each operation of the disk of the node that is left takes `disk`
-/// from the loss on. So its take of R, which its followers need before the first chunk, can last for
-/// several of the windows in which a leader has to hear a majority. So can the opening of a stream,
-/// and reading one chunk can take most of a window. No office is sure to see a chunk acknowledged.
+/// from the loss on, for `lasts`. So its take of R, which its followers need before the first chunk,
+/// can last for several of the windows in which a leader has to hear a majority. So can the opening
+/// of a stream, and reading one chunk can take most of a window. No office is sure to see a chunk
+/// acknowledged.
 ///
 /// # Panics
 ///
 /// The start of the shape was not built. The message names the seed.
 #[must_use]
-pub fn run_slow_disk(seed: u64, nodes: NodeVariants, disk: Duration) -> Stood {
+pub fn run_slow_disk(seed: u64, nodes: NodeVariants, disk: Duration, lasts: Duration) -> Stood {
     let correct = RangeVariants::correct();
-    let slow = Some(disk);
+    let slow = Some((disk, lasts));
     lost_and_behind(seed, correct, nodes, Shape::Vote, slow, Store::Lost)
 }
 
-/// [`run_slow_disk`] where the node that crashed comes back on its own store, so R has two copies
-/// from the start: what a disk of that speed lets a whole range do.
+/// [`run_slow_disk`] for [`AFTER_THE_LOSS`], where the node that crashed comes back on its own store.
+/// R has two copies from the start then: what a disk of that speed lets a whole range do.
 ///
 /// # Panics
 ///
@@ -365,7 +357,7 @@ pub fn run_slow_disk(seed: u64, nodes: NodeVariants, disk: Duration) -> Stood {
 #[must_use]
 pub fn run_slow_disk_whole(seed: u64, disk: Duration) -> Stood {
     let (ranges, nodes) = (RangeVariants::correct(), NodeVariants::correct());
-    let slow = Some(disk);
+    let slow = Some((disk, AFTER_THE_LOSS));
     lost_and_behind(seed, ranges, nodes, Shape::Vote, slow, Store::Kept)
 }
 
@@ -383,7 +375,7 @@ fn lost_and_behind(
     variants: RangeVariants,
     of_nodes: NodeVariants,
     of: Shape,
-    disk: Option<Duration>,
+    slow: Option<(Duration, Duration)>,
     store: Store,
 ) -> Stood {
     let shape = prefix(seed, variants, of_nodes, of);
@@ -400,7 +392,7 @@ fn lost_and_behind(
     let at = node(&nodes, lost);
     sim.crash(at);
     sim.heal();
-    if let Some(disk) = disk {
+    if let Some((disk, _)) = slow {
         sim.set_disk_delay(node(&nodes, left(x, lost)), disk, disk);
     }
     sim.restart(at);
@@ -414,7 +406,7 @@ fn lost_and_behind(
         }
         let _ = ananke_shard::server::run(env, config).await;
     });
-    sim.run_for(AFTER_THE_LOSS);
+    sim.run_for(slow.map_or(AFTER_THE_LOSS, |(_, lasts)| lasts));
     stood(&sim, report, (lost, right, from), x)
 }
 
