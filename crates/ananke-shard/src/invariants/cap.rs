@@ -18,6 +18,11 @@
 //! request that a leader takes after the rebalancer gave the move up, because it was long on its
 //! way, counts for nobody. And a move is forgotten with its office, though its change goes on: what
 //! the next rebalancer does with it is for another check.
+//!
+//! **What it names though nothing is wrong.** A leader says that no change is in flight and then
+//! takes a request that was long on its way, and the rebalancer, whose patience ends in that round,
+//! frees the place. Or a leader that was replaced gives that word. The change then counts on beside
+//! the next move.
 // PROPOSED(D-NNN)
 
 use ananke_env::sim::TraceRecord;

@@ -17,7 +17,7 @@ use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::RebalanceConfig;
 use ananke_shard::variant::NodeVariants;
 
-use super::changes::Changes;
+use super::changes::{Changes, asked_for};
 use super::five::ALL;
 use super::{AWAY, Decision, Driver, EVERY, LOOK, capped, even, lead, rests, user_ranges};
 use crate::r#move::checked;
@@ -226,6 +226,65 @@ impl Grown {
             .collect()
     }
 
+    /// The node that led the range of the struck move as that move ended.
+    #[must_use]
+    pub fn led_at_its_end(&self) -> Option<u64> {
+        let moved = self.struck_move()?;
+        let (end, _) = moved.ended?;
+        let mut leaders = BTreeMap::new();
+        for record in self.records.iter().filter(|record| record.at <= end) {
+            lead(&mut leaders, record);
+        }
+        leaders.get(&moved.range).map(|(server, _)| *server)
+    }
+
+    /// Whether the node that went away was being fed then: it had made its replica of the range since
+    /// the struck move began, and it had installed no snapshot of the range.
+    #[must_use]
+    pub fn was_fed(&self) -> bool {
+        let (Some(struck), Some(moved)) = (self.struck, self.struck_move()) else {
+            return false;
+        };
+        let (mut made, mut installed) = (false, false);
+        let before = self.records.iter();
+        for record in before.filter(|record| record.at >= moved.began && record.at <= struck.at) {
+            let there = record
+                .node
+                .is_some_and(|node| u64::from(node.get()) == struck.node);
+            match record.event {
+                TraceEvent::RangeReplicaCreated { range } if there && range == struck.range => {
+                    made = true;
+                }
+                TraceEvent::RaftSnapshot {
+                    server,
+                    range,
+                    taken: false,
+                    ..
+                } if (server, range) == (struck.node, struck.range) => installed = true,
+                _ => {}
+            }
+        }
+        made && !installed
+    }
+
+    /// When the node that was struck said that its office had ended, and when another node said that
+    /// its own began, both after the first had gone away.
+    #[must_use]
+    pub fn office_went(&self) -> Option<(Instant, Instant)> {
+        let struck = self.struck?;
+        let after = self.records.iter().filter(|record| record.at >= struck.at);
+        let said = after.filter_map(|record| match record.event {
+            TraceEvent::RebalancerOffice { began, .. } => {
+                Some((u64::from(record.node?.get()), began, record.at))
+            }
+            _ => None,
+        });
+        let said: Vec<_> = said.collect();
+        let (.., ended) = (said.iter()).find(|(node, began, _)| *node == struck.node && !began)?;
+        let (.., next) = (said.iter()).find(|(node, began, _)| *node != struck.node && *began)?;
+        Some((*ended, *next))
+    }
+
     /// The moves that the rebalancers began, in order, each with its end.
     #[must_use]
     pub fn moves(&self) -> Vec<Moved> {
@@ -275,9 +334,9 @@ impl Grown {
         self.records.iter().filter_map(Decision::of).collect()
     }
 
-    /// How many ranges each node votes on at the run's end, by each range's latest descriptor.
+    /// The voters of each range at the run's end, by its latest descriptor.
     #[must_use]
-    pub fn replicas(&self) -> BTreeMap<u64, usize> {
+    pub fn voters(&self) -> BTreeMap<u64, BTreeSet<u64>> {
         let mut latest: BTreeMap<u64, (u64, BTreeSet<u64>)> = BTreeMap::new();
         for record in &self.records {
             if let TraceEvent::RangeCreated {
@@ -297,7 +356,14 @@ impl Grown {
                 latest.insert(*range, (*generation, voters.iter().copied().collect()));
             }
         }
-        counted(latest.into_values().flat_map(|(_, voters)| voters))
+        let latest = latest.into_iter();
+        latest.map(|(id, (_, voters))| (id, voters)).collect()
+    }
+
+    /// How many ranges each node votes on at the run's end.
+    #[must_use]
+    pub fn replicas(&self) -> BTreeMap<u64, usize> {
+        counted(self.voters().into_values().flatten())
     }
 
     /// How many ranges each node leads at the run's end.
@@ -355,8 +421,9 @@ impl Grown {
     }
 
     /// Every check of the range layer and of Raft; the cap on moves; rest, `bound` after the last
-    /// thing that was done to the cluster, with leaders and replicas spread evenly; and an end for
-    /// each move and each change of voters.
+    /// thing that was done to the cluster, with leaders and replicas spread evenly; an end for each
+    /// move and each change of voters; and for each change a move that a rebalancer had begun, which
+    /// leaves the leader that took it among the voters ([`asked_for`]).
     ///
     /// # Errors
     ///
@@ -365,6 +432,7 @@ impl Grown {
         checked(self.seed, &self.records)?;
         let said = |what: String| format!("seed {}: {what}", self.seed);
         self.capped().map_err(said)?;
+        asked_for(&self.records).map_err(said)?;
         if let Some(open) = self.moves().iter().find(|moved| moved.ended.is_none()) {
             return Err(said(format!("a move has no end: {open:?}")));
         }
