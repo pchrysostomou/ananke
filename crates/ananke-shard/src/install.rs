@@ -76,6 +76,7 @@ use bytes::Bytes;
 
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
+use crate::offices::{Office, Offices};
 use crate::open_splits::{self, OpenSplit, OpenSplits};
 use crate::promise::Promise;
 use crate::range::RangeId;
@@ -453,9 +454,22 @@ struct Outbound {
     counted: Counted,
     /// The furthest point the stream reached, as (file position, offset): an
     /// acknowledgement past it is progress, and progress is what check quorum counts
-    /// for a refused follower (D-049).
+    /// for a refused follower (D-049). It is of this office: the next one begins again.
     furthest: (usize, u64),
+    /// The chunk outstanding, as it was read. The office that takes the stream over sends it
+    /// without a file operation.
+    // D-270: a stream outlives the office that opened it.
+    chunk: Option<Message>,
+    /// When a chunk of the stream was last sent, or when it was opened.
+    // D-270
+    used: ananke_env::Instant,
 }
+
+/// For how many longest election timeouts a stream waits for an office that uses it. A node waits
+/// as long for a word of a range's leader before it asks whether the range is still its own
+/// (D-166), and a leader for one of the server that it brings in (D-245).
+// D-270: a stream outlives the office that opened it.
+const UNUSED_FOR: u64 = 10;
 
 /// What one arriving answer asks of the stream it answers (RAFT.md:209-212).
 ///
@@ -1304,6 +1318,10 @@ pub struct Task<E: Environment> {
     sock: Arc<<E::Net as Network>::Socket>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     pub(crate) peer_lookup: Option<crate::registry::PeerLookup>,
+    /// The ranges that this node leads, by the `raft` task's word. `None` where no such task
+    /// runs beside this one: every range is led then, in the term that its store has.
+    // D-270: a stream outlives the office that opened it.
+    pub(crate) offices: Option<Offices>,
     pub(crate) quiet: Option<Arc<std::sync::Mutex<crate::collection::QuietRanges>>>,
     /// What this node keeps of the ranges it has left. This task raises a mark before it
     /// deletes a replica, and asks it before an install makes one. Shared with the `apply`
@@ -1435,6 +1453,7 @@ impl<E: Environment> Task<E> {
             sock,
             addrs,
             peer_lookup: None,
+            offices: None,
             quiet: None,
             marks: Marks::default(),
             stores,
@@ -1833,6 +1852,11 @@ impl<E: Environment> Task<E> {
             .collect();
         let timeout = self.chunk_timeout();
         for (range, to) in due {
+            // D-270: a stream that no office uses is neither resent nor counted. It waits.
+            if self.waits(range, to) {
+                self.unused(range, to, now).await;
+                continue;
+            }
             // A stream whose receiver's answer has reached the node and waits in this
             // task's queue is not unanswered, whatever this task's clock says: the
             // answer was late only in being read, because the task was busy. It is
@@ -1885,14 +1909,6 @@ impl<E: Environment> Task<E> {
 
     /// Opens a stream of `range`'s snapshot at `index` to `to`.
     async fn open(&mut self, range: RangeId, to: ServerId, index: Index, term: Term) {
-        let at = Identity {
-            term: lock(&self.stores)
-                .get(&range)
-                .map_or(0, |store| store.term()),
-            last_index: index,
-            last_term: term,
-            take: 0,
-        };
         // A range this node does not host has no version to stream and no core to
         // answer; the ask cannot have come from here.
         let Some(store) = lock(&self.stores).get(&range).cloned() else {
@@ -1903,6 +1919,21 @@ impl<E: Environment> Task<E> {
         // — and the wait's end lets the core ask again (`waited`).
         // D-110: the leader's wait.
         if self.overlapped.contains_key(&(range, to)) {
+            return;
+        }
+        // D-270: the term of the office that asks, which can be over by now, and not the store's:
+        // that one can be of another server's office. What an earlier office opened goes on in it.
+        let one_office = self.variants.contains(NodeVariant::StreamOfOneOffice);
+        let at = Identity {
+            term: match self.office(range) {
+                Some(office) if !one_office => office.term,
+                _ => store.term(),
+            },
+            last_index: index,
+            last_term: term,
+            take: 0,
+        };
+        if !one_office && self.taken_over(range, to, at).await {
             return;
         }
         // What the record names, if it names a take of its own: the fast path through
@@ -2009,13 +2040,100 @@ impl<E: Environment> Task<E> {
                 deadline: self.env.clock().now(),
                 counted: Counted::default(),
                 furthest: (0, 0),
+                chunk: None,
+                used: self.env.clock().now(),
             },
         );
         self.send_chunk(range, to).await;
     }
 
-    /// Sends the chunk outstanding on this stream, in a frame of its own (Q41), and
-    /// arms its deadline.
+    /// The last office of this node in `range`, or `None` where it has not led it.
+    // D-270: a stream outlives the office that opened it.
+    fn office(&self, range: RangeId) -> Option<Office> {
+        let Some(offices) = &self.offices else {
+            let store = lock(&self.stores).get(&range).cloned()?;
+            let term = store.term();
+            return Some(Office { term, lasts: true });
+        };
+        offices.of(range)
+    }
+
+    /// Whether the stream to `to` waits: the office that used it is over, and no later one has
+    /// asked for it yet. What its follower answers has it go on in the term of that office, as a
+    /// chunk that was late on its way would. What it does not answer waits for the next office.
+    // D-270: a stream outlives the office that opened it.
+    fn waits(&self, range: RangeId, to: ServerId) -> bool {
+        let of = self.sending.get(&(range, to)).map(|out| out.sender.term);
+        !self.variants.contains(NodeVariant::StreamOfOneOffice)
+            && of.is_some_and(|term| self.office(range) != Some(Office { term, lasts: true }))
+    }
+
+    /// Has the stream that is there go on for the office whose core asks for the snapshot `at`: in
+    /// its term, with the chunk that is outstanding, and at once, since no file is read. So each
+    /// office has one chunk sent at least, and one whose ask came too late has it too. The
+    /// follower's answer says where it stands. A follower that is gone is given up after as many
+    /// resends as ever, and one that keeps asking for the first byte after as many restarts, in
+    /// however many offices. A stream of another snapshot ends here.
+    ///
+    /// Whether there is nothing to open.
+    // D-270: a stream outlives the office that opened it.
+    async fn taken_over(&mut self, range: RangeId, to: ServerId, at: Identity) -> bool {
+        let Some(out) = self.sending.get_mut(&(range, to)) else {
+            return false;
+        };
+        if (out.sender.last_index, out.sender.last_term) != (at.last_index, at.last_term) {
+            self.sending.remove(&(range, to));
+            self.plan.sent(range, to);
+            return false;
+        }
+        if out.sender.term == at.term {
+            return true;
+        }
+        out.sender.term = at.term;
+        out.counted.resends = 0;
+        out.furthest = (0, 0);
+        let take = out.sender.take;
+        let offset = out.sender.position_offset(self.config.snapshot_chunk);
+        self.plan.stream(range, to, Identity { take, ..at });
+        self.env.trace(TraceEvent::RaftSnapshotResumed {
+            server: self.id.0,
+            range: range.get(),
+            to: to.0,
+            offset,
+        });
+        self.send(range, to).await;
+        true
+    }
+
+    /// The stream to `to` fell due and waits. It ends once no chunk of it was sent for
+    /// [`UNUSED_FOR`] longest election timeouts, and what its checkpoint has on the disk goes with
+    /// it, unless something else keeps that. No core hears of it: the one that asked for the stream
+    /// is out of office, and a later one has not asked.
+    // D-270: a stream outlives the office that opened it.
+    async fn unused(&mut self, range: RangeId, to: ServerId, now: ananke_env::Instant) {
+        let lasts = self.unused_for();
+        let Some(out) = self.sending.get_mut(&(range, to)) else {
+            return;
+        };
+        let until = out.used + lasts;
+        if now < until {
+            out.deadline = until;
+            return;
+        }
+        let version = (out.sender.last_index, take_of(out.sender.dir()) + 1);
+        self.sending.remove(&(range, to));
+        self.plan.sent(range, to);
+        self.sweep(range, version).await;
+    }
+
+    /// For how long a stream waits for an office that uses it.
+    // D-270: a stream outlives the office that opened it.
+    fn unused_for(&self) -> Duration {
+        let timeout = self.config.tick_nanos * self.config.election_ticks.1;
+        Duration::from_nanos(timeout * UNUSED_FOR)
+    }
+
+    /// Reads the chunk outstanding on this stream, and sends it.
     async fn send_chunk(&mut self, range: RangeId, to: ServerId) {
         let Some(out) = self.sending.get(&(range, to)) else {
             return;
@@ -2032,6 +2150,27 @@ impl<E: Environment> Task<E> {
                 return self.retake(range, to);
             }
         };
+        if let Some(out) = self.sending.get_mut(&(range, to)) {
+            out.chunk = Some(chunk);
+        }
+        self.send(range, to).await;
+    }
+
+    /// Sends the chunk outstanding on this stream, in a frame of its own (Q41), and
+    /// arms its deadline.
+    // D-270: a stream outlives the office that opened it.
+    async fn send(&mut self, range: RangeId, to: ServerId) {
+        let now = self.env.clock().now();
+        let Some(out) = self.sending.get_mut(&(range, to)) else {
+            return;
+        };
+        out.used = now;
+        let Some(mut chunk) = out.chunk.clone() else {
+            return;
+        };
+        if let Message::InstallSnapshot { term, .. } = &mut chunk {
+            *term = out.sender.term;
+        }
         let encoded = Frame {
             from: self.id,
             message: chunk,
@@ -2349,6 +2488,7 @@ impl<E: Environment> Task<E> {
     /// One arriving answer to a stream this node is sending.
     async fn response(&mut self, range: RangeId, from: ServerId, message: Message) {
         let Message::InstallSnapshotResponse {
+            term,
             last_index,
             last_term,
             take,
@@ -2362,6 +2502,7 @@ impl<E: Environment> Task<E> {
             return;
         };
         let variants = self.variants;
+        let waits = self.waits(range, from);
         let Some(out) = self.sending.get_mut(&(range, from)) else {
             return;
         };
@@ -2375,6 +2516,15 @@ impl<E: Environment> Task<E> {
         if out.sender.take != take && status != SnapshotStatus::Installed {
             return;
         }
+        // D-270: an answer from before this office says where the follower stands, and so moves the
+        // stream. It is no evidence that the follower answers this office, and so counts nothing
+        // for its check quorum. The last answer of all would count there, so it is left: this
+        // office's own chunk is answered the same.
+        let one_office = variants.contains(NodeVariant::StreamOfOneOffice);
+        let earlier = !one_office && (waits || term < out.sender.term);
+        if earlier && status == SnapshotStatus::Installed {
+            return;
+        }
         // The step, and then the record of it: one statement each, so the counters the
         // two bounds are made of are `booked`'s arithmetic and not an arm's.
         // PROPOSED(D-090): the bounds' arithmetic is a value a check can drive.
@@ -2382,8 +2532,16 @@ impl<E: Environment> Task<E> {
         out.counted = booked(step, out.counted);
         match step {
             Step::Resume => {
+                let before = out.sender.acknowledged();
                 out.sender.on_more(&file, offset);
                 let now = out.sender.acknowledged();
+                if earlier {
+                    // The chunk that it asks for may be the one that is outstanding.
+                    if now != before {
+                        self.send_chunk(range, from).await;
+                    }
+                    return;
+                }
                 let progressed = now > out.furthest;
                 out.furthest = out.furthest.max(now);
                 if progressed {

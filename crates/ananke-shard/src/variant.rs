@@ -621,6 +621,13 @@ pub enum NodeVariant {
     /// taken so gets no snapshot of any other range until it starts anew.
     // D-238: a slot whose stream stands still goes to one that asks.
     StuckSlotIsKept,
+    /// A snapshot stream ends with the office that opened it, on both ends: the node before
+    /// D-270. The follower knows a stream by the leader's term as well, and takes the next
+    /// office's for another one. The leader opens a stream anew for each office, and goes on with
+    /// the old one, in the term that is over, until then. On a slow disk few offices last as long
+    /// as the opening does, and a range with one copy seldom gets a second.
+    // D-270: a stream outlives the office that opened it.
+    StreamOfOneOffice,
 }
 
 impl NodeVariant {
@@ -689,6 +696,7 @@ impl NodeVariant {
         NodeVariant::JobsRunInsideTheSwitch,
         NodeVariant::StreamOfNoTake,
         NodeVariant::StuckSlotIsKept,
+        NodeVariant::StreamOfOneOffice,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -718,8 +726,8 @@ impl NodeVariant {
         NodeVariant::UnfinishedReseedOpened,
     ];
 
-    /// The `snapshot` task's own, in order: the fifteen ways to get a snapshot keyed by
-    /// range and follower wrong (SHARD.md §11, raft 14; D-066). Nine of the fifteen
+    /// The `snapshot` task's own, in order: the sixteen ways to get a snapshot keyed by
+    /// range and follower wrong (SHARD.md §11, raft 14; D-066). Nine of the sixteen
     /// are mutations a single-range, single-follower world could not catch at all:
     /// with one range and one stream, a shared staging directory, a staging directory
     /// keyed by range alone, one assembly, a version name without a range, a sweep
@@ -743,6 +751,7 @@ impl NodeVariant {
         NodeVariant::AdmitsAnUnhostedRange,
         NodeVariant::AssemblyHeldForDepartedSender,
         NodeVariant::InstallsADuplicateLastChunk,
+        NodeVariant::StreamOfOneOffice,
     ];
 
     /// The node's snapshot *wiring*: the ten ways to get the running of
@@ -939,7 +948,9 @@ impl NodeVariant {
             NodeVariant::SweepReadsTheRecordFirst => 1 << 60,
             // D-220: the jobs of a range run inside its install's switch.
             NodeVariant::JobsRunInsideTheSwitch => 1 << 61,
-            // D-226: a stream is known by its take as well. Bit 49 is left.
+            // D-270: a stream ends with the office that opened it.
+            NodeVariant::StreamOfOneOffice => 1 << 49,
+            // D-226: a stream is known by its take as well.
             NodeVariant::StreamOfNoTake => 1 << 62,
         }
     }
@@ -1011,6 +1022,7 @@ impl NodeVariant {
             NodeVariant::JobsRunInsideTheSwitch => "JobsRunInsideTheSwitch",
             NodeVariant::StreamOfNoTake => "StreamOfNoTake",
             NodeVariant::StuckSlotIsKept => "StuckSlotIsKept",
+            NodeVariant::StreamOfOneOffice => "StreamOfOneOffice",
         }
     }
 }
@@ -1137,7 +1149,8 @@ mod tests {
         // D-220
         // D-226
         // D-230: D-180's second one went with its rule.
-        assert_eq!(NodeVariant::BUGS.len(), 63);
+        // D-270
+        assert_eq!(NodeVariant::BUGS.len(), 64);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
@@ -1150,7 +1163,7 @@ mod tests {
                 "{variant} is not in BUGS"
             );
         }
-        assert_eq!(NodeVariant::SNAPSHOT.len(), 15);
+        assert_eq!(NodeVariant::SNAPSHOT.len(), 16);
         assert_eq!(NodeVariant::WIRING.len(), 10);
         assert_eq!(NodeVariant::RESEED.len(), 7);
         assert_eq!(NodeVariant::SHAPE.len(), 4);

@@ -42,6 +42,7 @@ use ananke_raft::types::Configuration;
 use ananke_raft::{Index, Input, Message, Output, Persist, Raft, ServerId};
 
 use crate::RangeId;
+use crate::offices::Offices;
 use crate::registry::{PeerLookup, Question};
 use crate::returned::Asked;
 use crate::variant::{NodeVariant, NodeVariants};
@@ -323,6 +324,9 @@ pub struct Cores {
     /// takes from them the ones its entries carry ([`Cores::share_addresses`]).
     // D-223: a configuration carries its voters' addresses.
     addresses: Option<PeerLookup>,
+    /// The ranges that these cores lead, for the node's `snapshot` task.
+    // D-270: a stream outlives the office that opened it.
+    offices: Offices,
 }
 
 impl Cores {
@@ -336,6 +340,7 @@ impl Cores {
             applied: BTreeMap::new(),
             meters: Meters::default(),
             addresses: None,
+            offices: Offices::default(),
         }
     }
 
@@ -400,6 +405,7 @@ impl Cores {
     // the same fix, found under `sim/raft.rs`'s arms.
     pub fn insert(&mut self, range: RangeId, core: Raft) {
         self.read_addresses(core.membership());
+        self.offices.note(range, &core);
         if !self.variants.contains(NodeVariant::RestartAppliesFromZero) {
             self.applied.insert(range, core.applied());
         }
@@ -407,6 +413,12 @@ impl Cores {
             let held: usize = replaced.held.iter().map(|held| held.bytes).sum();
             self.held_bytes = self.held_bytes.saturating_sub(held);
         }
+    }
+
+    /// The ranges that these cores lead, now and after each step to come.
+    // D-270: a stream outlives the office that opened it.
+    pub(crate) fn offices(&self) -> Offices {
+        self.offices.clone()
     }
 
     /// Has the cores put what they learn of their voters' addresses into `addresses`, and
@@ -444,6 +456,7 @@ impl Cores {
     /// packet does. The sender's next append finds no core here and is the placeholder's to
     /// answer ([`Unheld`]).
     pub(crate) fn remove(&mut self, range: RangeId) {
+        self.offices.left(range);
         if let Some(slot) = self.slots.remove(&range) {
             debug_assert!(
                 matches!(slot.held_for, Some(HeldFor::Removal | HeldFor::Merge))
@@ -608,6 +621,8 @@ impl Cores {
         if let Some(addresses) = &self.addresses {
             addresses.read(core.membership());
         }
+        // D-270: the core that is replaced may have led. This one has not.
+        self.offices.note(range, &core);
         slot.core = core;
         // The core is replaced in any case, since the store has the snapshot. A hold that is not
         // the install's stays, on the new core.
@@ -834,6 +849,7 @@ impl Cores {
             _ => None,
         };
         let outputs = slot.core.step(input);
+        self.offices.note(range, &slot.core);
         // D-223: a configuration is in force from its append, and so are its addresses.
         if let Some(addresses) = &self.addresses {
             for output in &outputs {
@@ -1042,6 +1058,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+    use crate::offices::Office;
     use crate::server::MetaJob;
     use crate::variant::NodeVariants;
 
@@ -1713,6 +1730,69 @@ mod tests {
             cores.release(&env(), R1, reason);
             assert_eq!(cores.held_for(R1), None);
         }
+    }
+
+    /// The table of the ranges that this node leads says what the cores say, and at once: an office
+    /// that a step begins lasts, and one that a step ends is over and keeps its term. So is one whose
+    /// core an install replaces. A range whose core has left the node is not in the table. The
+    /// `snapshot` task has no other word of it.
+    // D-270: a stream outlives the office that opened it.
+    #[test]
+    fn the_table_of_offices_is_as_new_as_the_cores() {
+        let env = env();
+        let mut cores = Cores::new(NodeVariants::correct());
+        let config = RaftConfig {
+            range: R1.get(),
+            ..RaftConfig::default()
+        };
+        let core = || Raft::new(ME, Configuration::of(&[ME]), config.clone(), 7);
+        cores.insert(R1, core());
+        let step = |cores: &mut Cores, input: Input| {
+            cores.messages(&env, [(R1, input, None, 0)]);
+            while cores.persisting(R1) {
+                cores.resolved(&env, R1);
+            }
+        };
+        let offices = cores.offices();
+        assert_eq!(offices.of(R1), None, "it has not led");
+        let mut before = 0;
+        for _ in 0..2 {
+            while cores.core(R1).expect("r1").role() != Role::Leader {
+                step(&mut cores, Input::Tick);
+            }
+            let term = cores.core(R1).expect("r1").term();
+            assert!(term > before);
+            assert_eq!(offices.of(R1), Some(Office { term, lasts: true }));
+            before = term;
+            // The heartbeat of another leader, in a later term, ends the office.
+            let heartbeat = Message::AppendEntries {
+                term: term + 1,
+                prev_index: 0,
+                prev_term: 0,
+                entries: Vec::new(),
+                commit: 0,
+                sent: 0,
+                settled: false,
+            };
+            let input = Input::Message {
+                from: LEADER,
+                message: heartbeat,
+                now: 0,
+            };
+            step(&mut cores, input);
+            assert_eq!(offices.of(R1), Some(Office { term, lasts: false }));
+        }
+        while cores.core(R1).expect("r1").role() != Role::Leader {
+            step(&mut cores, Input::Tick);
+        }
+        let term = cores.core(R1).expect("r1").term();
+        assert_eq!(offices.of(R1), Some(Office { term, lasts: true }));
+        cores.hold_for(R1, HeldFor::Install);
+        cores.installed(&env, R1, core());
+        assert_eq!(offices.of(R1), Some(Office { term, lasts: false }));
+        cores.hold_for(R1, HeldFor::Removal);
+        cores.remove(R1);
+        assert_eq!(offices.of(R1), None, "the replica has left the node");
     }
 
     /// That range 0 has no record of a server stands for the change that asked, and no longer.

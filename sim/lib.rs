@@ -228,6 +228,8 @@ pub const NODE_AS_FOUND: &[NodeVariant] = &[
     NodeVariant::StreamOfNoTake,
     // D-238
     NodeVariant::StuckSlotIsKept,
+    // D-270
+    NodeVariant::StreamOfOneOffice,
 ];
 
 /// The node set of a pin's run as its seed was found: `node` with [`NODE_AS_FOUND`] on as well.
