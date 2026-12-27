@@ -504,15 +504,16 @@ pub struct Rounds {
 
 impl Report {
     /// What a run that stands still has to show, beside every check that a run of the Raft
-    /// scenarios is put to ([`raft::Report::check`]): every range got its leader and was
-    /// registered in time, the clients got something done, no follower's log outgrew
-    /// [`Shape::longest_log`], and in the quiet window no range
-    /// changed its leader, no inbox dropped a message, nothing was done but to wake and to send, and
-    /// each node sent each other one both heartbeats and answers. On a uniform schedule it sent at most one frame of each in a tick
-    /// ([`one_frame_a_tick`]). And each range had [`Shape::beats`] heartbeats and as many answers. That
-    /// a round makes one frame for a node is asked by the checks of every run
-    /// ([`ananke_shard::invariants::Rounds`]); here the frames of the rounds have to be those that
-    /// went over the wire, if the nodes traced their rounds.
+    /// scenarios is put to ([`raft::Report::check`]): every range got its leader and was registered
+    /// in time, the clients got something done, no follower's log outgrew [`Shape::longest_log`],
+    /// and in the quiet window no range changed its leader, no inbox dropped a message, and nothing
+    /// but waking and sending was done. On a uniform schedule a node sent each other one at most
+    /// one frame of heartbeats and one of answers in a tick ([`one_frame_a_tick`]). And each range
+    /// had [`Shape::beats`] heartbeats and as many answers. A node may lead nothing and send no
+    /// heartbeat: the others can have won every range before its replicas stand (seeds 23, 47 and
+    /// 49 at a thousand ranges). That a round makes one frame for a node is asked by the checks of
+    /// every run ([`ananke_shard::invariants::Rounds`]); here the frames of the rounds have to be
+    /// those that went over the wire, if the nodes traced their rounds.
     ///
     /// # Errors
     ///
@@ -590,17 +591,6 @@ impl Report {
                 }
             }
         }
-        let traffic = self.traffic();
-        for (from, to) in (1..=NODES).flat_map(|from| (1..=NODES).map(move |to| (from, to))) {
-            let sent = traffic.get(&(from, to)).copied().unwrap_or_default();
-            if from != to && (sent.of_heartbeats == 0 || sent.of_answers == 0) {
-                return Err(format!(
-                    "in the quiet window node {from} sent node {to} {} frames with heartbeats and \
-                     {} with answers",
-                    sent.of_heartbeats, sent.of_answers
-                ));
-            }
-        }
         if self.checked.policy == Policy::Uniform {
             one_frame_a_tick(&self.quiet_frames(), raft::TICK)?;
         }
@@ -617,7 +607,7 @@ impl Report {
         }
         if shape.rounds {
             let rounds = self.rounds();
-            for ((from, to), sent) in traffic {
+            for ((from, to), sent) in self.traffic() {
                 let made = rounds.get(&from).and_then(|one| one.frames.get(&to));
                 let made = made.copied().unwrap_or_default();
                 if made != sent.frames as u64 {

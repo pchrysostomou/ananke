@@ -50710,9 +50710,14 @@ comes the quiet window, two seconds in which nobody asks for anything.
 
 **What it is asked** (`Report::check`), beside the Raft scenarios' checks: each range is led and registered in time;
 the clients get work done; no node keeps more than twice the ranges and a hundred entries of a log that it does not
-lead; and in the quiet window no leader changes, no inbox drops a message, every node sends every other one heartbeats
-and answers, on a uniform schedule by the rule on frames, and each range has 200 heartbeats and 200 answers (run
-[52184571578](https://github.com/pchrysostomou/ananke/actions/runs/52184571578)).
+lead; and in the quiet window no leader changes, no inbox drops a message, the frames keep the rule below on a uniform
+schedule, and each range has 200 heartbeats and 200 answers (run
+[52184571578](https://github.com/pchrysostomou/ananke/actions/runs/52184571578)). That every node sends heartbeats is
+not asked. On 3 of 50 seeds a node leads nothing, since its replicas started 90 ms or more after the first node's and
+the others had won every range by then (run
+[52185549331](https://github.com/pchrysostomou/ananke/actions/runs/52185549331)). All 50, which is what the night
+takes at a thousand ranges, are green (run
+[52187102669](https://github.com/pchrysostomou/ananke/actions/runs/52187102669)).
 
 **The rule on frames.** Q12 asks for its proof at a thousand ranges in two parts. *In a quiet window a node sends each
 other node at most one frame of heartbeats and one of answers in a tick* (`one_frame_a_tick`). *On every run, a round
