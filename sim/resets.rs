@@ -150,8 +150,23 @@ impl Resets {
             match &record.event {
                 TraceEvent::MessageSent {
                     id, to, payload, ..
-                } if !ananke_shard::is_ranged(payload) => {
-                    let Ok(decoded) = ananke_shard::decode(payload) else {
+                } if payload.summary().is_some() => {
+                    // D-264: a summary has the number of each message that names one.
+                    let summary = payload.summary().expect("a lean trace");
+                    let Some(leader) = summary.named().or_else(|| server_of(*to)) else {
+                        continue;
+                    };
+                    for said in summary.said() {
+                        let Some(number) = said.store else { continue };
+                        let number = nodes.answers(said.range, said.from, number);
+                        let answers = sent.entry(*id).or_default();
+                        answers.push(((leader, said.range, said.from), number));
+                    }
+                }
+                TraceEvent::MessageSent {
+                    id, to, payload, ..
+                } if !ananke_shard::is_ranged(payload.bytes()) => {
+                    let Ok(decoded) = ananke_shard::decode(payload.bytes()) else {
                         continue;
                     };
                     let to = decoded.to.map(|server| server.0).or_else(|| server_of(*to));
@@ -229,6 +244,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+    use crate::lean::summed_up;
     use crate::raft::server_addr;
 
     /// The range, its leader and the follower of these runs.
@@ -320,7 +336,7 @@ mod tests {
                 id,
                 from: server_addr(FOLLOWER),
                 to: server_addr(LEADER),
-                payload: batch.finish(),
+                payload: batch.finish().into(),
             };
             self.then(FOLLOWER, sent);
             id
@@ -356,12 +372,16 @@ mod tests {
             self.resets(number);
         }
 
+        /// What the rule says of the run, which it says of a lean trace of it too (D-264).
         fn found(&self) -> (usize, usize, usize) {
+            let found = Resets::of(&self.records);
+            let lean = Resets::of(&summed_up(&self.records));
+            assert_eq!(lean, found, "on a lean trace");
             let Resets {
                 explained,
                 late,
                 unexplained,
-            } = Resets::of(&self.records);
+            } = found;
             (explained, late, unexplained)
         }
     }

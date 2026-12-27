@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use ananke_env::sim::{RunHeader, TraceRecord};
+use ananke_env::sim::{RunHeader, Trace, TraceRecord};
 use ananke_env::{Instant, RangeRemovedCause, TraceEvent};
 use ananke_raft::core::Variants;
 
@@ -131,7 +131,8 @@ impl Report {
     /// [`Report::judged`]. The run's faults and its clients are not in it, so nothing that
     /// rests on them is to be asked of it.
     #[must_use]
-    pub fn over_the_trace(seed: u64, header: RunHeader, records: Vec<TraceRecord>) -> Self {
+    pub fn over_the_trace(seed: u64, header: RunHeader, records: impl Into<Trace>) -> Self {
+        let records = records.into();
         let ended = records.last().map_or_else(Instant::default, |last| last.at);
         Self::over_a_run(Run {
             seed,
@@ -519,12 +520,13 @@ mod tests {
             cut += here.iter().filter(|kept| !kept.ended).count();
             // The holds that would have another turn if no take counted, and if every one did.
             let other_turns = |each: fn(&mut TraceRecord)| {
-                let mut report = uniform(report.records.clone());
-                let takes = report.records.iter_mut().filter(|record| {
-                    matches!(record.event, TraceEvent::RaftSnapshot { taken: true, .. })
+                let records = report.records.with(|records| {
+                    let takes = records.iter_mut().filter(|record| {
+                        matches!(record.event, TraceEvent::RaftSnapshot { taken: true, .. })
+                    });
+                    takes.filter(|take| take.decided < take.at).for_each(each);
                 });
-                takes.filter(|take| take.decided < take.at).for_each(each);
-                let mut other = report.kept_for_deletions();
+                let mut other = uniform(records.to_vec()).kept_for_deletions();
                 other.sort();
                 here.iter().zip(&other).filter(|(a, b)| a != b).count()
             };

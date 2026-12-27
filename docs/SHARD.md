@@ -2600,7 +2600,8 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   without payloads or polls, raises its record cap, and runs the balance check of §8,
   checks 7 to 26, linearizability and the re-add window assertion (D-208), but not the
   timer check (Q39). So far it has sixty ranges on three nodes, whose leaders alone are
-  spread out, and a small run on five (D-257).
+  spread out, and a small run on five (D-257), and each keeps a whole trace. A lean one
+  (D-264) keeps a summary in the place of each payload, so the timer check can be asked of it.
 
 | Variant | The rule it breaks | What catches it | Needs |
 |---|---|---|---|
@@ -2868,7 +2869,10 @@ and its Phase 2 variants, and never names a descriptor or a span.
    which fold events, but not the timer check (Q39). Dropping payloads outright elsewhere
    is not open: the timer replay and other sweep checks decode `MessageSent` payloads
    with `Frame::decode` (sim/raft.rs:1264-1299, 1846-1853, 2237-2246, 2470-2482,
-   3623-3655), and each would have to change.
+   3623-3655), and each would have to change. Built (D-264): a lean trace keeps, of each
+   message, also its sender, the number of the sender's store and whether it answers an
+   earlier term, and the bytes of a frame with the final chunk of a snapshot. So the timer
+   check can be asked of it. The other cap is still to come.
 5. *A run-length hint that counts work*, not nodes
    (crates/ananke-env/src/sim/mod.rs:155-164; D-016).
 6. *Nodes added to and removed from a running simulation.* `Sim::add_node` exists

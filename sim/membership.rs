@@ -529,6 +529,7 @@ pub fn config(seed: u64, schedule: &Schedule) -> SimConfig {
 #[must_use]
 pub fn config_on(cluster: Cluster, seed: u64, schedule: &Schedule) -> SimConfig {
     let mut config = SimConfig::new(seed);
+    config.lean = crate::lean::chosen();
     config.net.p_drop = 0.05;
     config.net.p_duplicate = 0.05;
     config.net.delay_min = Duration::from_millis(1);
@@ -1865,12 +1866,8 @@ impl Driver {
             self.sim.run_for(step);
             left -= step;
             self.watch.slices += 1;
-            let len = self.sim.trace_len();
-            if len > TRACE_CAP {
-                self.watch.stopped = Some(format!(
-                    "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                    self.sim.now()
-                ));
+            if let Some(why) = crate::lean::over_the_cap(&self.sim, TRACE_CAP) {
+                self.watch.stopped = Some(why);
                 return;
             }
             if self.watch.slices.is_multiple_of(crate::raft::CHECK_EVERY) {

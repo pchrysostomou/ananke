@@ -39,6 +39,7 @@ pub mod engine;
 pub mod far_behind;
 pub mod folds;
 pub mod install;
+pub mod lean;
 pub mod lease;
 pub mod left_out;
 pub mod lin;

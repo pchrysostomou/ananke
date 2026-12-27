@@ -5183,7 +5183,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
     only_the_meta_bound_names(&report, range);
     let found = report.checked.records.clone();
     let whole = never_made_by(&found, 2, 1, &[(parent, range, split), (range, 37, 123)]);
-    report.checked.records = whole.clone();
+    report.checked.records = whole.clone().into();
     let half = &report.right_halves()[&range];
     assert!(half.able.is_empty() && half.still_excused(), "{half:?}");
     assert!((report.meta_lags_excused().iter()).any(|lag| lag.range == range));
@@ -5207,7 +5207,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 
     let mut trips =
         |case: &str, records: Vec<TraceRecord>, broke: &dyn Fn(&shard::RightHalf) -> bool| {
-            report.checked.records = records;
+            report.checked.records = records.into();
             let halves = report.right_halves();
             let half = &halves[&range];
             assert!(
@@ -5224,7 +5224,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 
     // D-251: one voter able to vote, and a placeholder whose vote makes the majority: the trace as
     // it was found, which has #220's own shape.
-    trips("a placeholder's vote", found.clone(), &|half| {
+    trips("a placeholder's vote", found.to_vec(), &|half| {
         half.excused() && half.can_elect()
     });
 
@@ -5561,7 +5561,7 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
 
     // Where node 2 never made the range, nobody is left to stand, and the exception stands by
     // D-142's reading alone: node 3's replica, quarantined under D-130, is one of its voters.
-    report.checked.records = never_made_by(&records, 2, 1, &[(parent, range, split)]);
+    report.checked.records = never_made_by(&records, 2, 1, &[(parent, range, split)]).into();
     let half = report.right_halves()[&range].clone();
     assert!(
         half.able.is_empty() && half.quarantined == BTreeSet::from([3]) && half.still_excused(),
@@ -5582,11 +5582,12 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
     // The same replica made by an install, as D-109 §2 makes one on a re-seeded node, and stated
     // quarantined just the same: not D-130's rule, so the bound asks of the range. D-142 counts
     // the rule's quarantine and no other.
-    let creation = report.checked.records[made].clone();
-    if let TraceEvent::RangeCreated { cause, parent, .. } = &mut report.checked.records[made].event
-    {
-        (*cause, *parent) = (RangeCause::Snapshot, None);
-    }
+    let as_run = report.checked.records.clone();
+    report.checked.records = as_run.with(|records| {
+        if let TraceEvent::RangeCreated { cause, parent, .. } = &mut records[made].event {
+            (*cause, *parent) = (RangeCause::Snapshot, None);
+        }
+    });
     let halves = report.right_halves();
     let half = &halves[&range];
     assert_eq!(
@@ -5602,7 +5603,7 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
         tripped.contains(&format!("meta does not name range {range} ")),
         "seed {seed}: {tripped}"
     );
-    report.checked.records[made] = creation;
+    report.checked.records = as_run;
 
     // The quarantine ended where the trace ends, by a restatement of node 3's range 51 with no
     // mark: node 3 can vote from there by the trace's account, so the bound asks of the range.
@@ -5612,7 +5613,7 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
     }
     let last = records.last().expect("a trace");
     (ended.at, ended.decided) = (last.at, last.decided);
-    report.checked.records.push(ended);
+    report.checked.records = report.checked.records.with(|records| records.push(ended));
     let halves = report.right_halves();
     let half = &halves[&range];
     assert_eq!(
@@ -5827,7 +5828,7 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
         .iter()
         .filter_map(|record| match &record.event {
             TraceEvent::MessageSent { from, payload, .. } if *from == admin => {
-                let ask = RangedRequest::decode(payload.clone()).expect("a split's ask");
+                let ask = RangedRequest::decode(payload.bytes().clone()).expect("a split's ask");
                 Some((record.at, ask.request.seq))
             }
             _ => None,
@@ -6769,10 +6770,12 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
         let TraceEvent::MessageSent { from, payload, .. } = event else {
             return None;
         };
-        if *from != raft::server_addr(NODE) || !is_ranged(payload) {
+        if *from != raft::server_addr(NODE) || !is_ranged(payload.bytes()) {
             return None;
         }
-        let request = CollectionRead::decode(payload.clone()).ok()?.request;
+        let request = CollectionRead::decode(payload.bytes().clone())
+            .ok()?
+            .request;
         matches!(&request.command, Command::Lookup { key } if key == OLD_KEY)
             .then_some((request.client, request.seq))
     };
@@ -6816,7 +6819,7 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
                 to,
                 payload,
                 ..
-            } if *to == raft::server_addr(NODE) => RangedResponse::decode(payload.clone())
+            } if *to == raft::server_addr(NODE) => RangedResponse::decode(payload.bytes().clone())
                 .is_ok_and(|answer| (answer.response.client, answer.response.seq) == id)
                 .then_some(*message),
             _ => None,
