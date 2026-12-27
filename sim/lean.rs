@@ -230,12 +230,20 @@ fn summary_differs(bytes: &Payload, kept: &Payload) -> Option<String> {
     let messages = messages_of(bytes);
     let sent = messages.len();
     let ends = messages.iter().any(|(_, one)| ends_a_snapshot(one));
+    let (named, senders, malformed) = read_frame(bytes.bytes());
     let Some(summary) = kept.summary() else {
         if bytes != kept {
             return Some("other bytes".to_owned());
         }
-        return (sent > 0 && !ends).then(|| format!("it keeps the bytes of {sent} messages"));
+        // Nothing can be said of a message that does not decode, so its frame keeps its bytes.
+        let has_a_summary = sent > 0 && !ends && malformed == 0;
+        return has_a_summary.then(|| format!("it keeps the bytes of {sent} messages"));
     };
+    if malformed > 0 {
+        return Some(format!(
+            "a summary leaves out {malformed} of its messages, which do not decode"
+        ));
+    }
     if ends {
         return Some("the final chunk of a snapshot is only summed up".to_owned());
     }
@@ -243,7 +251,6 @@ fn summary_differs(bytes: &Payload, kept: &Payload) -> Option<String> {
     if len != bytes_len {
         return Some(format!("a length of {len} for {bytes_len}"));
     }
-    let (named, senders) = named_and_senders(bytes.bytes());
     if named != summary.named() {
         let kept = summary.named();
         return Some(format!("it names {kept:?} as its receiver for {named:?}"));
@@ -282,16 +289,18 @@ fn summary_differs(bytes: &Payload, kept: &Payload) -> Option<String> {
     None
 }
 
-/// The server that a frame names as the one it is for, and the sender of each of its messages.
-fn named_and_senders(frame: &Bytes) -> (Option<u64>, Vec<u64>) {
+/// The server that a frame names as the one it is for, the sender of each message that decodes,
+/// and how many messages do not.
+fn read_frame(frame: &Bytes) -> (Option<u64>, Vec<u64>, usize) {
     if let Ok(one) = Frame::decode(frame.clone()) {
-        return (None, vec![one.from.0]);
+        return (None, vec![one.from.0], 0);
     }
     let Ok(batch) = ananke_shard::decode(frame) else {
-        return (None, Vec::new());
+        return (None, Vec::new(), 0);
     };
     let senders = batch.messages.iter().map(|tagged| tagged.frame.from.0);
-    (batch.to.map(|server| server.0), senders.collect())
+    let named = batch.to.map(|server| server.0);
+    (named, senders.collect(), batch.malformed)
 }
 
 #[cfg(test)]
@@ -299,9 +308,12 @@ mod tests {
     use std::time::Duration;
 
     use ananke_env::sim::SimConfig;
-    use ananke_env::{Clock, Environment, Instant};
+    use ananke_env::{Clock, Environment, Instant, MessageId};
+    use ananke_raft::types::ServerId;
+    use ananke_shard::frame::{VERSION, VERSION_FOR_ONE};
 
     use super::*;
+    use crate::raft::server_addr;
 
     /// When a run of one ticking task went over `cap` records, how many its trace held then, and
     /// what was said of it.
@@ -346,5 +358,175 @@ mod tests {
             refused.contains(&format!("with its polls {held} by {at:?}. ")),
             "{refused}"
         );
+    }
+
+    /// The number of the store that [`answer`] names.
+    const STORE: u64 = 0xdead_beef_0000_0001;
+
+    fn message(from: u64, message: Message) -> Bytes {
+        let from = ServerId(from);
+        Frame { from, message }.encode()
+    }
+
+    fn heartbeat() -> Message {
+        Message::AppendEntries {
+            term: 5,
+            prev_index: 4,
+            prev_term: 1,
+            entries: Vec::new(),
+            commit: 4,
+            sent: 9,
+            settled: false,
+        }
+    }
+
+    /// An answer that refuses an append. With a `hint` of 0 the append was of an earlier term.
+    fn answer(hint: u64) -> Message {
+        Message::AppendEntriesResponse {
+            term: 6,
+            success: false,
+            prev_index: 4,
+            match_index: 0,
+            hint,
+            echo: 1,
+            local: 2,
+            incarnation: STORE,
+            refused: false,
+            reseeded: false,
+        }
+    }
+
+    fn chunk(done: bool) -> Message {
+        Message::InstallSnapshot {
+            term: 3,
+            last_index: 7,
+            last_term: 2,
+            take: 1,
+            file: Bytes::from_static(b"data"),
+            offset: 0,
+            total: 3,
+            done,
+            data: Bytes::from_static(b"abc"),
+        }
+    }
+
+    /// A node's frame, byte by byte: whom it is for, if it says so, and each message behind its
+    /// range. No run of a sweep had one with two senders, or with a message that does not decode.
+    fn batch(to: Option<u64>, messages: &[(u64, Bytes)]) -> Bytes {
+        let mut out = vec![to.map_or(VERSION, |_| VERSION_FOR_ONE)];
+        out.extend(to.into_iter().flat_map(u64::to_le_bytes));
+        out.extend(u32::try_from(messages.len()).expect("few").to_le_bytes());
+        for (range, message) in messages {
+            out.extend(range.to_le_bytes());
+            out.extend(u32::try_from(message.len()).expect("short").to_le_bytes());
+            out.extend(message);
+        }
+        out.into()
+    }
+
+    /// What [`same_run`] says of a run that sent `frame`, of which its lean trace has `kept`.
+    fn told(frame: &Bytes, kept: &Payload) -> Result<(), String> {
+        let sent = |payload: &Payload| {
+            let (at, id, payload) = (Instant::ZERO, MessageId::new(1), payload.clone());
+            let (from, to) = (server_addr(3), server_addr(2));
+            [TraceRecord {
+                at,
+                decided: at,
+                node: None,
+                event: TraceEvent::MessageSent {
+                    id,
+                    from,
+                    to,
+                    payload,
+                },
+            }]
+        };
+        same_run(&sent(&frame.clone().into()), &sent(kept))
+    }
+
+    /// A summary of the other messages would leave out in silence the one that does not decode.
+    #[test]
+    fn a_frame_with_a_message_that_does_not_decode_keeps_its_bytes() {
+        let beside = (1, message(3, heartbeat()));
+        let frame = batch(None, &[beside.clone(), (2, vec![0xff; 20].into())]);
+        let decoded = ananke_shard::decode(&frame).expect("the framing is sound");
+        assert_eq!((decoded.messages.len(), decoded.malformed), (1, 1));
+        let kept = sum_up(&frame);
+        assert_eq!(kept, Payload::Whole(frame.clone()), "summed up");
+        assert_eq!(told(&frame, &kept), Ok(()));
+        // And a lean trace that has the summary of the heartbeat alone is told from the whole one.
+        let alone = sum_up(&batch(None, &[beside]));
+        let said = alone.summary().expect("a heartbeat decodes").said();
+        let short = Summary::new(frame.len(), None, &said.collect::<Vec<_>>());
+        let why = told(&frame, &Payload::Lean(short)).expect_err("a message is left out");
+        let words = "record 0 differs, a summary leaves out 1 of its messages, which do not decode";
+        assert!(why.starts_with(words), "{why}");
+    }
+
+    /// The pre-vote checks read the final chunk, so its frame keeps its bytes, wherever the chunk
+    /// stands in it. [`same_run`] knows such a chunk by the rule of [`sum_up`]: where that rule is
+    /// wrong, both are, and only this test sees it.
+    #[test]
+    fn a_frame_with_the_final_chunk_of_a_snapshot_keeps_its_bytes() {
+        let last = message(3, chunk(true));
+        let (one, two) = ((1, message(3, heartbeat())), (2, last.clone()));
+        for frame in [
+            last,
+            batch(None, std::slice::from_ref(&two)),
+            batch(None, &[one.clone(), two.clone()]),
+            batch(Some(2), &[two, one]),
+        ] {
+            let kept = sum_up(&frame);
+            assert_eq!(kept, Payload::Whole(frame.clone()), "summed up");
+            assert_eq!(told(&frame, &kept), Ok(()));
+        }
+        let earlier = sum_up(&batch(None, &[(2, message(3, chunk(false)))]));
+        assert!(earlier.summary().is_some(), "{earlier:?}");
+    }
+
+    /// A frame for one server, with messages of two. What its summary has to say is written out.
+    #[test]
+    fn a_summary_names_the_receiver_and_the_sender_of_each_message() {
+        let messages = [
+            (1, message(3, heartbeat())),
+            (u64::MAX, message(4, answer(1))),
+            (9, message(4, answer(0))),
+            (12, message(3, chunk(false))),
+        ];
+        let frame = batch(Some(2), &messages);
+        let kept = sum_up(&frame);
+        let summary = kept.summary().expect("every message decodes");
+        assert_eq!(summary.frame_len(), frame.len());
+        assert_eq!(summary.named(), Some(2));
+        let of = |range, from, kind, term| Said {
+            range,
+            from,
+            kind,
+            term,
+            resets: false,
+            store: None,
+            stale: false,
+        };
+        let (heartbeat, chunk) = (of(1, 3, 4, 5), of(12, 3, 7, 3));
+        let (refusal, late) = (of(u64::MAX, 4, 5, 6), of(9, 4, 5, 6));
+        let store = Some(STORE);
+        let expected = [
+            Said {
+                resets: true,
+                ..heartbeat
+            },
+            Said { store, ..refusal },
+            Said {
+                store,
+                stale: true,
+                ..late
+            },
+            Said {
+                resets: true,
+                ..chunk
+            },
+        ];
+        assert_eq!(summary.said().collect::<Vec<_>>(), expected);
+        assert_eq!(told(&frame, &kept), Ok(()));
     }
 }
