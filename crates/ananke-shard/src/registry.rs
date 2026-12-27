@@ -285,6 +285,15 @@ impl NodeRecord {
             draining: draining_address.is_some(),
         })
     }
+
+    /// The address and nothing else, as a leader of range 0 tells it that can confirm no read. It is
+    /// right however old the record is, since range 0 never changes the address of an id and never
+    /// gives it to another ([`registration_effect`]). Whether the node is to go can have changed since,
+    /// so these bytes do not say it.
+    // D-NNN
+    pub(crate) fn address_alone(self) -> Bytes {
+        Bytes::from(self.address.to_string())
+    }
 }
 
 fn parse_address(bytes: &[u8]) -> Option<SocketAddr> {

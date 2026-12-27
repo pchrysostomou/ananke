@@ -144,6 +144,18 @@ impl Cluster {
         command: Command,
         target: SocketAddr,
     ) -> (u64, Arc<Mutex<Option<Reply>>>) {
+        self.send_as(80, range, command, target)
+    }
+
+    /// [`send_at`](Self::send_at), as the client `client`.
+    // D-NNN
+    pub(crate) fn send_as(
+        &mut self,
+        client: u64,
+        range: u64,
+        command: Command,
+        target: SocketAddr,
+    ) -> (u64, Arc<Mutex<Option<Reply>>>) {
         self.seq += 1;
         let (seq, seed) = (self.seq, self.sim.seed());
         let env = self.sim.env(self.operator);
@@ -153,7 +165,7 @@ impl Cluster {
             range: RangeId(range),
             generation: FIRST_GENERATION,
             request: Request {
-                client: 80,
+                client,
                 seq,
                 command,
             },
@@ -170,7 +182,7 @@ impl Cluster {
                 .unwrap_or_else(|why| panic!("seed {seed}: operator request {seq}: {why}"));
             assert_eq!(
                 (reply.range, reply.response.client, reply.response.seq),
-                (request.range, 80, seq),
+                (request.range, client, seq),
                 "seed {seed}: the answer is another request's"
             );
             *received.lock().unwrap() = Some(reply.response.reply);

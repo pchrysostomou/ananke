@@ -150,8 +150,14 @@ pub trait Host {
     /// A read this server will not serve: it stopped leading first.
     fn read_dropped(&self, range: RangeId, id: u64) -> Boxed<'_, ()>;
 
-    /// A proposal or a read refused because this server is not `range`'s leader.
-    fn rejected(&self, range: RangeId, leader: Option<ServerId>);
+    /// A proposal or a read refused because this server is not `range`'s leader, or a read that
+    /// this server can never confirm although it leads the range, which `leads` says.
+    fn rejected(
+        &self,
+        range: RangeId,
+        leader: Option<ServerId>,
+        leads: bool,
+    ) -> Boxed<'_, io::Result<()>>;
 
     /// Hands the node's `apply` task a job. The host owns the queue, so that what the
     /// node does with an `Apply` is one call in the order the round fixes: an `Apply`
@@ -1199,7 +1205,14 @@ impl<E: Environment, H: Host> Node<E, H> {
                     work: ApplyWork::Entries(entries),
                 });
             }
-            Output::Rejected { leader } => self.host.rejected(range, leader),
+            Output::Rejected { leader } => {
+                let core = self.cores.core(range);
+                let leads = core.is_some_and(|core| core.role() == ananke_raft::core::Role::Leader);
+                if let Err(error) = self.host.rejected(range, leader, leads).await {
+                    self.host.failed(error.to_string());
+                    return Err(error);
+                }
+            }
             Output::ReadReady { id, index, lease } => {
                 if let Err(error) = self.host.read_ready(range, id, index, lease).await {
                     self.host.failed(error.to_string());
@@ -1972,8 +1985,14 @@ mod tests {
             Box::pin(async {})
         }
 
-        fn rejected(&self, range: RangeId, _leader: Option<ServerId>) {
+        fn rejected(
+            &self,
+            range: RangeId,
+            _leader: Option<ServerId>,
+            _leads: bool,
+        ) -> Boxed<'_, io::Result<()>> {
             self.note(Note::Rejected(range));
+            Box::pin(async { Ok(()) })
         }
 
         fn apply(&self, job: ApplyJob) {

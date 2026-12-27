@@ -755,7 +755,7 @@ fn a_core_that_does_not_lead_refuses_a_collector_at_the_step() {
         let [Output::Rejected { leader }] = outputs[..] else {
             panic!("a follower rejects a read, and does not {outputs:?}")
         };
-        host.rejected(X, leader);
+        host.rejected(X, leader, false).await.unwrap();
         let Request { client, seq, .. } = read.request;
         let hint = Reply::NotLeader {
             leader: Some(ServerId(2)),

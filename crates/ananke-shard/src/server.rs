@@ -560,6 +560,17 @@ impl Replica {
             .collect()
     }
 
+    /// The node whose address another node asks for in the read that the step refused, with that
+    /// asker's address and the request's two numbers.
+    // D-NNN
+    fn refused_lookup(&self) -> Option<(SocketAddr, u64, u64, ServerId)> {
+        let Some(InFlight::Read { id }) = &self.in_flight else {
+            return None;
+        };
+        let WaitingRead { from, request, .. } = self.reads.get(id)?;
+        node_asked_for(request).map(|node| (*from, request.client, request.seq, node))
+    }
+
     /// Takes back the work in flight because the step refused it.
     ///
     /// An operator reading the range descriptor gets the leader hint, as a proposal
@@ -806,6 +817,21 @@ fn lookup_client(id: ServerId) -> u64 {
 // D-223: a configuration carries its voters' addresses.
 fn joining_client(id: ServerId) -> u64 {
     lookup_client(id) ^ (1 << 61)
+}
+
+/// The node whose address `request` asks for, if it is a node that asks, under one of the two client
+/// ids above. The `meta` task alone reads the answers to those, and it takes the address from them and
+/// nothing else. An operator has a client id of its own, and it asks also whether the node is to go
+/// (movement.rs, `lookup`).
+// D-NNN
+fn node_asked_for(request: &Request) -> Option<ServerId> {
+    let Command::LookupNode { node } = request.command else {
+        return None;
+    };
+    let asker = ServerId(request.client & !(7 << 61));
+    [lookup_client(asker), joining_client(asker)]
+        .contains(&request.client)
+        .then_some(ServerId(node))
 }
 
 /// The client id a node's collector asks under. The read names its node beside it, and
@@ -1405,6 +1431,40 @@ impl<E: Environment> ServerHost<E> {
             response: Response { client, seq, reply },
         };
         let _ = self.sock.send(to, response.encode()).await;
+    }
+
+    /// Tells another node where `node` is, although this leader of range 0 can confirm no read: once
+    /// two of the range's three voters have lost their stores it can never confirm one again (D-129),
+    /// and a node that joined later is in nobody's configuration file. So without this a range could
+    /// not be moved to a node that its leader does not know yet.
+    ///
+    /// The address is read from what this replica has applied, and it stays right for good
+    /// ([`NodeRecord::address_alone`]). That there is no record can change, so only a confirmed read
+    /// says it: without a record the asker gets no answer, and it asks again.
+    // D-NNN
+    async fn tell_address(
+        &self,
+        range: RangeId,
+        to: SocketAddr,
+        client: u64,
+        seq: u64,
+        node: ServerId,
+    ) -> io::Result<()> {
+        let Some(store) = lock(&self.stores).get(&range).cloned() else {
+            return Ok(());
+        };
+        let version = store.engine().snapshot();
+        let held = store
+            .engine()
+            .get_at(&system::node_key(node), &version)
+            .await?;
+        drop(version);
+        if let Some(bytes) = held {
+            let address = NodeRecord::decode(&bytes)?.address_alone();
+            let reply = Reply::Outcome(Outcome::Value(Some(address)));
+            self.answer_later(range, to, client, seq, reply);
+        }
+        Ok(())
     }
 
     /// Answers the client that asked for read `id` of `range`, if it is still
@@ -2987,37 +3047,48 @@ impl<E: Environment> Host for ServerHost<E> {
         })
     }
 
-    fn rejected(&self, range: RangeId, leader: Option<ServerId>) {
-        let Some(replica) = self.replica(range) else {
-            return;
-        };
-        // A read the core refused at the step takes the `None` arm: it answered
-        // `Rejected` and will never name the id again, so `Replica::refuse`
-        // takes the registration `local_input` made — nothing else ever would, and a
-        // node that refuses reads for a living would otherwise carry a
-        // `(SocketAddr, Request)` for every one of them until it stopped. Two cores
-        // refuse at the step: one that does not lead this range, and — since
-        // D-129 — a leading one with no lease that can confirm no read, which is
-        // exactly the node that refuses reads for a living. Either way the core
-        // returned before it registered the read, so no `ReadDropped` follows and
-        // `answer_read` is never reached for it.
-        //
-        // A descriptor reader gets the leader hint. An ordinary read still times out:
-        // answering here queues a packet inside the round, which moves every
-        // schedule of the scenario this slice measured. That answer is the next
-        // slice's first job (D-076); what is fixed here is the entry left behind,
-        // which is a standing failure and not a latency wart.
-        let (taken, outstanding, high_water) = {
-            let mut state = lock(&replica);
-            let taken = state.refuse(self.node.contains(NodeVariant::RefusedReadLeft));
-            let (outstanding, high_water) = state.reads_held();
-            (taken, outstanding, high_water)
-        };
-        self.reads_are_bounded(range, outstanding, high_water);
-        let Some((from, client, seq)) = taken else {
-            return;
-        };
-        self.answer_later(range, from, client, seq, Reply::NotLeader { leader });
+    fn rejected(
+        &self,
+        range: RangeId,
+        leader: Option<ServerId>,
+        leads: bool,
+    ) -> Boxed<'_, io::Result<()>> {
+        Box::pin(async move {
+            let Some(replica) = self.replica(range) else {
+                return Ok(());
+            };
+            // A read the core refused at the step takes the `None` arm: it answered
+            // `Rejected` and will never name the id again, so `Replica::refuse`
+            // takes the registration `local_input` made — nothing else ever would, and a
+            // node that refuses reads for a living would otherwise carry a
+            // `(SocketAddr, Request)` for every one of them until it stopped. Two cores
+            // refuse at the step: one that does not lead this range, and — since
+            // D-129 — a leading one with no lease that can confirm no read, which is
+            // exactly the node that refuses reads for a living. Either way the core
+            // returned before it registered the read, so no `ReadDropped` follows and
+            // `answer_read` is never reached for it.
+            //
+            // A descriptor reader gets the leader hint. An ordinary read still times out:
+            // answering here queues a packet inside the round, which moves every
+            // schedule of the scenario this slice measured. That answer is the next
+            // slice's first job (D-076); what is fixed here is the entry left behind,
+            // which is a standing failure and not a latency wart.
+            let (lookup, taken, outstanding, high_water) = {
+                let mut state = lock(&replica);
+                let lookup = state.refused_lookup().filter(|_| leads);
+                let taken = state.refuse(self.node.contains(NodeVariant::RefusedReadLeft));
+                let (outstanding, high_water) = state.reads_held();
+                (lookup, taken, outstanding, high_water)
+            };
+            self.reads_are_bounded(range, outstanding, high_water);
+            if let Some((from, client, seq, node)) = lookup {
+                self.tell_address(range, from, client, seq, node).await?;
+            }
+            if let Some((from, client, seq)) = taken {
+                self.answer_later(range, from, client, seq, Reply::NotLeader { leader });
+            }
+            Ok(())
+        })
     }
 
     fn apply(&self, job: ApplyJob) {
@@ -11182,7 +11253,11 @@ mod tests {
                     Output::Rejected { leader } => Some(*leader),
                     _ => None,
                 });
-                host.rejected(range, leader.expect("only a leader proposes"));
+                let leader = leader.expect("only a leader proposes");
+                let mut told = host.rejected(range, leader, false);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let told = told.as_mut().poll(&mut cx);
+                assert!(matches!(told, std::task::Poll::Ready(Ok(()))));
                 let (_, bytes) = host.answers.remove_first(|_| true).expect("an answer");
                 let answer = RangedResponse::decode(bytes).expect("the answer decodes");
                 answer.response.reply
