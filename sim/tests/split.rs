@@ -3387,6 +3387,22 @@ fn a_placeholder_votes_once_in_a_term_over_a_restart_and_over_the_split() {
     }
 }
 
+/// The two seeds on which the first night of ananke#422 had a node come back without its ranges, on a
+/// correct server. R's leader crashes in the moment that the night found, which the run reads from
+/// its trace: the end of a split had no sync, the flush synced the log through it before the manifest
+/// named it, and the crash came before another sync. The node keeps its store. None of seeds 0 to
+/// 999 meets that moment, so where the schedule moves off it, look for others among more.
+// D-266: the log is synced through what a manifest names as flushed.
+#[test]
+fn a_crash_behind_the_flush_of_a_splits_end_costs_no_store() {
+    for seed in [2635, 3497] {
+        let run = run_two_candidates(seed, RangeVariants::correct(), Between::TheSplit);
+        run.check().unwrap_or_else(|why| panic!("{why}"));
+        let end = run.flushed_the_end_of_a_split();
+        assert!(end.is_some(), "seed {seed}: the crash met another moment");
+    }
+}
+
 /// That `x` voted first as a placeholder and for the node that was left, which led in that term.
 fn voted_first_for_the_one_that_was_left(run: &Stood) -> Result<(), String> {
     let (leaders, votes) = (run.leaders(), run.votes_of_x());
