@@ -4,6 +4,9 @@
 //! applied `s`, and it can still make R as long as it has `s` in its log. So R is safe from the
 //! loss of one store while a majority of R's voters have the one or the other. From the first
 //! commit of R's own on, a majority has R itself.
+//!
+//! [`FirstCopies`] counts that, and [`verdict`] is check 26, which judges it.
+// D-NNN
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ApplyEffect, Instant, RangeCause, TraceEvent};
@@ -12,6 +15,12 @@ use bytes::Bytes;
 
 #[cfg(test)]
 mod model;
+mod plain;
+mod verdict;
+pub use plain::found_plainly;
+use verdict::{Dropped, Holds, Refused};
+pub use verdict::{What, Wrong};
+
 #[cfg(test)]
 mod tests;
 
@@ -85,6 +94,12 @@ pub struct FirstCopy {
     copies: Set<u64>,
     waits: Set<u64>,
     applied: Set<u64>,
+    /// The voters that lost a store with R or `s` in it and have had neither since.
+    stores: Set<u64>,
+    /// Whether check 26 found too few at the last moment that it judged.
+    few: bool,
+    /// Whether the voters are known, and all that came before was judged.
+    judged: bool,
 }
 
 impl FirstCopy {
@@ -126,6 +141,17 @@ pub struct FirstCopies {
     /// The right halves whose state changed at the moment `now`.
     changed: Set<u64>,
     now: Option<Instant>,
+    /// The ranges that each node has a replica of.
+    holds: Holds,
+    /// The highest entry of each range that some record shows committed.
+    reached: Map<u64, u64>,
+    /// The nodes that have started again and have not stated yet what they hold.
+    starting: Set<u64>,
+    dropped: Vec<Dropped>,
+    refused: Vec<Refused>,
+    wrong: Vec<Wrong>,
+    halves: usize,
+    passes: usize,
 }
 
 impl FirstCopies {
@@ -155,6 +181,7 @@ impl FirstCopies {
             {
                 split.judge(at);
             }
+            self.judge_majority(*right, at);
         }
     }
 
@@ -165,6 +192,7 @@ impl FirstCopies {
             self.now = Some(record.at);
         }
         let node = record.node.map(|node| u64::from(node.get()));
+        self.before(record, node);
         match &record.event {
             TraceEvent::RaftAppend {
                 server,
@@ -260,6 +288,9 @@ impl FirstCopies {
                             copies: Set::default(),
                             waits,
                             applied: Set::default(),
+                            stores: Set::default(),
+                            few: false,
+                            judged: false,
                         },
                     );
                     self.open.entry(*range).or_default().push(*right);
@@ -419,23 +450,8 @@ impl FirstCopies {
                     }
                 });
             }
-            TraceEvent::RaftCommit { range, index, .. } => {
-                let Some(split) = self.splits.get_mut(range) else {
-                    return;
-                };
-                if split.committed.is_some() || *index <= split.floor {
-                    return;
-                }
-                split.committed = Some(record.at);
-                if let Some(short) = split.short.last_mut().filter(|short| short.until.is_none()) {
-                    short.until = Some(record.at);
-                }
-                let parent = split.parent;
-                if let Some(open) = self.open.get_mut(&parent) {
-                    open.retain(|right| right != range);
-                }
-            }
             _ => {}
         }
+        self.after(record);
     }
 }

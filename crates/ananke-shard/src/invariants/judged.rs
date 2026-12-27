@@ -4,6 +4,7 @@ use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
 
 use super::Descriptors;
+use super::FirstCopies;
 use super::durable::RemovalDurability;
 use super::installed::{InstallCounts, InstalledStates};
 use super::placeholder::PlaceholderVotesOnce;
@@ -36,6 +37,14 @@ pub struct Judged {
     /// correct node has none.
     // D-251
     pub beyond: usize,
+    /// Check 26: the right halves whose voters were traced.
+    // D-NNN
+    pub halves: usize,
+    /// Check 26: the snapshots of a split range from after the split that one of the right half's
+    /// voters was given, and the replicas of it that one deleted, before the right half's first
+    /// commit.
+    // D-NNN
+    pub passes: usize,
 }
 
 impl std::ops::AddAssign for Judged {
@@ -48,6 +57,8 @@ impl std::ops::AddAssign for Judged {
         self.votes += other.votes;
         self.heirs += other.heirs;
         self.beyond += other.beyond;
+        self.halves += other.halves;
+        self.passes += other.passes;
     }
 }
 
@@ -58,7 +69,8 @@ impl std::fmt::Display for Judged {
             "check 21 judged {} recoveries after {} removals; check 23's fourth clause judged \
              {} starts after a crash, which had {} replicas to name; {}; check 20 judged {} votes \
              of placeholders and {} replicas that took over a promise; {} answers said more than \
-             their leader's log holds",
+             their leader's log holds; check 26 judged {} right halves, whose voters were given \
+             their parent from after the split, or deleted it, {} times before the first commit",
             self.returns,
             self.removals,
             self.starts,
@@ -66,7 +78,9 @@ impl std::fmt::Display for Judged {
             self.installs,
             self.votes,
             self.heirs,
-            self.beyond
+            self.beyond,
+            self.halves,
+            self.passes
         )
     }
 }
@@ -81,6 +95,7 @@ pub fn judged(records: &[TraceRecord]) -> Judged {
     let mut returning = Returning::default();
     let mut installed = InstalledStates::default();
     let mut placeholders = PlaceholderVotesOnce::default();
+    let mut first_copies = FirstCopies::default();
     let mut beyond = 0;
     for record in records {
         beyond += usize::from(matches!(
@@ -92,7 +107,9 @@ pub fn judged(records: &[TraceRecord]) -> Judged {
         returning.push(record);
         installed.push(record);
         placeholders.push(record);
+        first_copies.push(record);
     }
+    let (halves, passes) = first_copies.judged();
     Judged {
         removals: durability.removals,
         returns: durability.returns,
@@ -102,5 +119,7 @@ pub fn judged(records: &[TraceRecord]) -> Judged {
         votes: placeholders.votes,
         heirs: placeholders.heirs,
         beyond,
+        halves,
+        passes,
     }
 }

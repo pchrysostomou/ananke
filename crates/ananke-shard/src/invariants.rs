@@ -115,11 +115,15 @@
 //! (D-216). It is asked at a run's end. [`judged`] counts how often checks 21 and 24 and
 //! check 23's fourth clause had something to judge.
 //!
+//! **Check 26**, [`FirstCopies`]: from the commit of a split until its right half has committed an
+//! entry of its own, no voter of the right half throws the split away unapplied, and a majority of
+//! them can make the right half (#406, D-NNN).
+//!
 //! **Each fold has a verdict of its own** ([`Fold`], [`Checker::verdict_of`]), so that a
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
 //! check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, and check 19, which comes
-//! after every other so that a violation another fold names on the same records stays
+//! after every other but check 26 so that a violation another fold names on the same records stays
 //! that fold's (PROPOSED D-140); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
 //! on the same write (D-106). Check 8's four clauses are a verdict each ([`Fold::Overlap`],
@@ -151,7 +155,7 @@ use configurations::{Candidate, Configurations};
 mod durable;
 mod factor;
 mod first_copy;
-pub use first_copy::{Fed, FirstCopies, FirstCopy, Short};
+pub use first_copy::{Fed, FirstCopies, FirstCopy, Short, What, Wrong, found_plainly};
 mod installed;
 mod judged;
 mod moves;
@@ -4066,6 +4070,10 @@ pub enum Fold {
     /// ([`Checker::ended`]) and not by [`Checker::verdict`], so it stops no run.
     // D-216
     InstalledState,
+    /// Check 26: a voter of a right half throws the split away unapplied, or too few of them can
+    /// make the right half, before its first commit.
+    // D-NNN
+    RightHalfMajority,
 }
 
 impl Fold {
@@ -4075,7 +4083,7 @@ impl Fold {
     // PROPOSED(D-140): check 19.
     // D-216: check 24.
     // D-228: check 8's clause on a non-voter.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4097,6 +4105,7 @@ impl Fold {
         Self::Tiling,
         Self::RightHalf,
         Self::InstalledState,
+        Self::RightHalfMajority,
     ];
 
     /// The folds [`Checker::verdict`] asks, in its order: check 8's overlap clause and
@@ -4113,7 +4122,8 @@ impl Fold {
     // D-116: the created-twice clause.
     // D-228: the clause on a non-voter, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 19] = [
+    // D-NNN: check 26 after check 19, so that what an earlier fold names stays its own.
+    pub const VERDICT: [Self; 20] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4133,6 +4143,7 @@ impl Fold {
         Self::ReturnAfterRemoval,
         Self::MoveBound,
         Self::Tiling,
+        Self::RightHalfMajority,
     ];
 
     /// The check of SHARD.md §8 the fold is; check 8 is five folds and check 18 two. The bound on
@@ -4160,6 +4171,7 @@ impl Fold {
             Self::ReturnAfterRemoval => 23,
             Self::MoveBound => 0,
             Self::InstalledState => 24,
+            Self::RightHalfMajority => 26,
         }
     }
 
@@ -4189,6 +4201,7 @@ impl Fold {
             Self::ReturnAfterRemoval => "return after removal:",
             Self::MoveBound => "move bound:",
             Self::InstalledState => "installed state:",
+            Self::RightHalfMajority => "a right half keeps its majority:",
         }
     }
 }
@@ -4216,7 +4229,7 @@ impl std::fmt::Display for Fold {
     }
 }
 
-/// The range layer's folds — checks 7 to 10, 14 to 17 and 19 to 25, and check 18's two
+/// The range layer's folds — checks 7 to 10, 14 to 17 and 19 to 26, and check 18's two
 /// clauses — as one incremental checker: fed the records since its last look, with a verdict at
 /// any prefix that is what the folds over the whole prefix report, in the same words
 /// (D-046), for each fold on its own ([`Checker::verdict_of`], check 8 a verdict per
@@ -4248,6 +4261,8 @@ pub struct Checker {
     // D-216
     durability: durable::RemovalDurability,
     installed: installed::InstalledStates,
+    // D-NNN
+    halves: FirstCopies,
     /// Check 15's fold, where the scenario asks it ([`Checker::for_moves`]).
     // D-168
     factor: Option<factor::ReplicationFactor>,
@@ -4310,6 +4325,7 @@ impl Checker {
         self.returning.push(record);
         self.durability.push(record, &self.descriptors);
         self.installed.push(record);
+        self.halves.push(record);
         if let Some(factor) = &mut self.factor {
             factor.push(record);
         }
@@ -4401,13 +4417,14 @@ impl Checker {
             Fold::ReturnAfterRemoval => self.returning.verdict(),
             Fold::MoveBound => self.moves.error.clone().map_or(Ok(()), Err),
             Fold::InstalledState => self.installed.verdict(),
+            Fold::RightHalfMajority => self.halves.verdict(),
         }
     }
 
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 21] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 22] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
@@ -4503,6 +4520,7 @@ impl Checker {
             Fold::SplitLineage => self.lineage.ended(&self.descriptors),
             Fold::Tiling => self.tiling.ended(),
             Fold::NonVoterSplit => self.nonvoters.ended(&self.lineage.history),
+            Fold::RightHalfMajority => self.halves.ended(),
             Fold::DescriptorAgreement
             | Fold::ClientRefreshes
             | Fold::RangeIds
@@ -4523,7 +4541,7 @@ impl Checker {
 
     /// Every fold's own verdict on a whole run, in [`Fold::ALL`]'s order.
     // D-224
-    pub fn ends(&self) -> [(Fold, Result<(), String>); 21] {
+    pub fn ends(&self) -> [(Fold, Result<(), String>); 22] {
         Fold::ALL.map(|fold| (fold, self.ended_of(fold)))
     }
 }

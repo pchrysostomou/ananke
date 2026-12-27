@@ -60,11 +60,12 @@ use ananke_raft::ServerId;
 use ananke_raft::apply::Command;
 use ananke_raft::core::{Variant, Variants};
 use ananke_shard::client::RangedRequest;
-use ananke_shard::invariants::{self, Fold, Judged};
+use ananke_shard::invariants::{self, FirstCopies, Fold, Judged, found_plainly};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::shard::moves::placements;
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
+use ananke_sim::split::first_copy::{self, FirstCopyLost, run_by_a_snapshot};
 use ananke_sim::split::placeholder::{
     AFTER_THE_LOSS, ANSWERED_WITHIN, Between, LEADER_WITHIN, LONG_STREAM, MOST_OFFICES,
     MOST_OFFICES_LONG, Stood, run_long, run_lost_and_behind, run_two_candidates,
@@ -3435,4 +3436,92 @@ fn a_placeholders_vote_that_is_lost_elects_two_leaders_in_one_term() {
         let outcomes: Vec<_> = outcomes.into_iter().map(|told| told.map(drop)).collect();
         verdict(&outcomes).unwrap_or_else(|why| panic!("{why}"));
     }
+}
+
+/// What a run of [`first_copy`] was built for: the nodes that had R at the loss were `holders`.
+fn first_copy_stood(run: &FirstCopyLost, holders: &[u64]) -> Result<(), String> {
+    let had = run.holders();
+    if had != holders.iter().copied().collect() {
+        return Err(format!(
+            "seed {}: at the loss of node {}'s store range {} was on the nodes {had:?} and not on \
+             {holders:?}",
+            run.seed, run.first, run.right
+        ));
+    }
+    Ok(())
+}
+
+/// Check 26's fold and its plain form find the same in `records`.
+fn both_forms_agree(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+    let (fold, plain) = (FirstCopies::found(records), found_plainly(records));
+    if fold == plain {
+        return Ok(());
+    }
+    Err(format!(
+        "seed {seed}: the fold finds {fold:?}, and its plain form {plain:?}"
+    ))
+}
+
+/// The first copy of a right half and a snapshot of P from after the split (SHARD.md §5, #406).
+/// The node that had the split in its log applies it before the install, so R is on two nodes when
+/// the first of them loses its store. R has a leader again within [`first_copy::LED_WITHIN`], and
+/// every write of R's keys that was acknowledged before the split is read back.
+// D-NNN
+#[test]
+fn a_right_half_outlives_the_store_of_the_node_that_split_first() {
+    let count = seeds();
+    let outcomes = sweep(count, |seed| -> Result<_, String> {
+        let run = run_by_a_snapshot(seed, RangeVariants::correct());
+        run.check()?;
+        first_copy_stood(&run, &[run.first, run.second])?;
+        both_forms_agree(seed, &run.records)?;
+        match (run.led(), run.read_back(), run.second_committed()) {
+            (Some((_, led)), read, true) if read == run.read.len() => Ok((led, run.committed())),
+            facts => Err(format!(
+                "seed {seed}: R's leader after the loss, the keys read back and whether the second \
+                 node had committed the split: {facts:?}"
+            )),
+        }
+    });
+    let led = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let led = led.unwrap_or_else(|why| panic!("{why}"));
+    let most = led.iter().map(|(led, _)| *led).max().unwrap_or_default();
+    let committed = led.iter().filter(|(_, committed)| *committed).count();
+    println!(
+        "the first copy's store lost: {count} seeds; R had a leader after {most:?} at most, and in \
+              {committed} runs it had committed an entry before the loss"
+    );
+    assert!(
+        most <= first_copy::LED_WITHIN,
+        "R had no leader for {most:?}"
+    );
+}
+
+/// The same where nobody names the open split (`OpenSplitsUnnamed`). The snapshot takes the split
+/// out of the second node's log unapplied, on every seed, and R was on the first node alone. No
+/// node leads R after the loss, and no key of R is read back.
+// D-NNN
+#[test]
+fn a_right_half_was_lost_with_the_store_of_the_node_that_split_first() {
+    let found = RangeVariants::of(&[RangeVariant::OpenSplitsUnnamed]);
+    let outcomes = sweep((seeds() / 10).max(20), |seed| -> Result<(), String> {
+        let run = run_by_a_snapshot(seed, found);
+        first_copy_stood(&run, &[run.first])?;
+        let named = run.check().err().unwrap_or_default();
+        if !named.contains(Fold::RightHalfMajority.words()) {
+            return Err(format!(
+                "seed {seed}: check 26 did not name the run: {named:?}"
+            ));
+        }
+        both_forms_agree(seed, &run.records)?;
+        match (run.led(), run.read_back(), run.second_committed()) {
+            (None, 0, false) if !run.committed() => Ok(()),
+            facts => Err(format!(
+                "seed {seed}: R's leader after the loss, the keys read back and whether the second \
+                 node had committed the split: {facts:?}"
+            )),
+        }
+    });
+    let lost = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    lost.unwrap_or_else(|why| panic!("{why}"));
 }
