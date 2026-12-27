@@ -99,8 +99,8 @@ use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
-use ananke_storage::EngineConfig;
 use ananke_storage::engine::Variant as EngineVariant;
+use ananke_storage::{EngineConfig, wal};
 use bytes::Bytes;
 use moirae_sched::Policy;
 
@@ -444,14 +444,15 @@ impl Cluster {
         node: NodeVariants,
         range: RangeVariants,
     ) {
-        self.spawn_on(EngineVariant::Correct, sim, id, variants, node, range);
+        let storage = EngineVariant::Correct.into();
+        self.spawn_on(storage, sim, id, variants, node, range);
     }
 
-    /// [`Cluster::spawn`], with the server's storage engine under `engine` ([`run_on_engine`]).
+    /// [`Cluster::spawn`], with `storage` under the server's store ([`run_on_engine`]).
     // D-233
     fn spawn_on(
         self,
-        engine: EngineVariant,
+        storage: Storage,
         sim: &Sim,
         id: u64,
         variants: Variants,
@@ -464,7 +465,7 @@ impl Cluster {
             Self::OneGroup => {
                 env.spawn("raft", async move {
                     let mut config = node_config(id, variants);
-                    config.engine.variant = engine;
+                    storage.put_under(&mut config.engine);
                     let _ = run_server(inner, config).await;
                 });
             }
@@ -472,7 +473,7 @@ impl Cluster {
                 env.spawn("node", async move {
                     let mut config =
                         node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD);
-                    config.engine.variant = engine;
+                    storage.put_under(&mut config.engine);
                     let _ = ananke_shard::server::run(inner, config).await;
                 });
             }
@@ -12087,7 +12088,40 @@ pub fn run_on(
     )
 }
 
-/// [`run_on`], with the storage engine of server `id` under `engines(id)`. It is for a pin of a
+/// What stands under a server's store: the storage engine and its log, each of them correct or with
+/// one known fault.
+// D-233
+// D-266: the log beside the engine.
+#[derive(Clone, Copy, Debug)]
+pub struct Storage {
+    /// The engine.
+    pub engine: EngineVariant,
+    /// Its log.
+    pub log: wal::Variant,
+}
+
+impl Storage {
+    fn put_under(self, config: &mut EngineConfig) {
+        config.variant = self.engine;
+        config.wal_variant = self.log;
+    }
+}
+
+impl From<EngineVariant> for Storage {
+    fn from(engine: EngineVariant) -> Self {
+        let log = wal::Variant::Correct;
+        Self { engine, log }
+    }
+}
+
+impl From<wal::Variant> for Storage {
+    fn from(log: wal::Variant) -> Self {
+        let engine = EngineVariant::Correct;
+        Self { engine, log }
+    }
+}
+
+/// [`run_on`], with `engines(id)` under the store of server `id`. It is for a pin of a
 /// broken server whose fault reached a store before the engine compared each table with its
 /// entry in the manifest: with [`EngineVariant::OpenIgnoresEntry`] beside the server's own
 /// variant the wrong table is installed as it was. No sweep draws it from a seed, and
@@ -12097,8 +12131,8 @@ pub fn run_on(
 /// whatever the engine does (`Assembler::verify`).
 // D-233
 #[must_use]
-pub fn run_on_engine(
-    engines: impl Fn(u64) -> EngineVariant,
+pub fn run_on_engine<S: Into<Storage>>(
+    engines: impl Fn(u64) -> S,
     cluster: Cluster,
     seed: u64,
     schedule: Schedule,
@@ -12116,7 +12150,7 @@ pub fn run_on_engine(
     let stats: Vec<SharedStats> = (0..CLIENTS).map(|_| SharedStats::default()).collect();
     for id in 1..=SERVERS {
         cluster.spawn_on(
-            engines(id),
+            engines(id).into(),
             &sim,
             id,
             variants,
@@ -12160,7 +12194,7 @@ pub fn run_on_engine(
     let restart = |sim: &mut Sim, server: u64| {
         sim.restart(node_of_server(server));
         cluster.spawn_on(
-            engines(server),
+            engines(server).into(),
             sim,
             server,
             variants,
