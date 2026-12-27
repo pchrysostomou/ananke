@@ -44,6 +44,7 @@ use crate::ranges::fixture::{self, Cluster};
 use crate::ranges::{FIRST_RANGE, NODES};
 use crate::split::watch;
 
+pub mod across;
 pub mod after;
 pub mod apart;
 pub mod behind;
@@ -54,10 +55,14 @@ pub mod fed;
 pub mod found;
 pub mod insists;
 pub mod late;
+pub mod moved;
+pub mod outside;
 mod placed;
+pub mod resplit;
 pub mod told;
 pub mod unapplied;
 pub mod unaware;
+pub mod unfed;
 pub mod unheard;
 pub mod window;
 /// The range that would take its neighbour in.

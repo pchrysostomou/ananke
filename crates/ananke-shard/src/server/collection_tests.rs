@@ -650,6 +650,75 @@ fn a_lease_answers_every_read_but_the_one_that_proves_a_removal() {
     assert_eq!(asked(ANSWERS_BY_LEASE), Some(true));
 }
 
+/// Nor does a lease answer where the replica's own range has ended. X took in the range 7, which began at
+/// `k5`. Node 3 was a voter of 7 once and has a replica of it that knows of no merge. No leader of 7 is
+/// left, so node 3's collector asks X's, which meta names for `k5`. That one holds a lease. On its answer
+/// node 3 deletes the replica for good, so only a majority may confirm it, as for a range of its own
+/// (SHARD.md §7, D-208).
+///
+/// The pair is [`RangeVariant::LeaseAnswersACollector`] again: the same proof, and no round before it.
+// D-272, D-211
+#[test]
+fn a_lease_does_not_answer_for_a_range_that_has_ended_either() {
+    let asked = |range_variants: RangeVariants| {
+        let (waited, trace) = on_a_node(move |env| async move {
+            let heir = RangeDescriptor {
+                since: 5,
+                ..described(5, &[1, 2])
+            };
+            let ended = RangeDescriptor {
+                range: RangeId(7),
+                start: user_key(b"k5"),
+                ..described(2, &[1, 2, ASKER])
+            };
+            let (mut host, _) = server_one(&env, &heir, &Queue::new()).await;
+            host.range_variants = range_variants;
+            let sock = listening(&env, ASKER).await;
+            env.clock().sleep(Duration::from_secs(1)).await;
+            let (mut queries, question) = asks(&env, &host, &ended, &heir, &sock).await;
+
+            let now = now_nanos(&env);
+            let mut core = leading(&[1, 2]);
+            with_a_lease(&mut core, now);
+            let input = host.local_input(arrived(&question), &core);
+            assert_eq!(queued(&host), [], "the question is not refused");
+            let Some(input @ Input::Read { id, .. }) = input else {
+                panic!("the question is stepped, not {input:?}")
+            };
+            let outputs = core.step(input);
+            let at_once = ready(&outputs, id);
+            let (index, lease) = at_once.unwrap_or_else(|| {
+                assert!(core.lease_holds(now), "the lease is good all the while");
+                let outputs = acknowledged(&mut core, 2, 1, now);
+                ready(&outputs, id).expect("a majority confirms it")
+            });
+            host.read_ready(X, id, index, lease)
+                .await
+                .expect("the store is read");
+            let answered = heard(&env, &sock).await.pop().expect("an answer");
+            let Some(Observed::Proof(proof)) = queries.observe(at(1), answered, |_| None) else {
+                panic!("the word of the range that has the key is the proof")
+            };
+            assert_eq!(proof.excluded_at, crate::collection::NEVER);
+            assert_eq!(proof.heir.as_deref(), Some(&heir));
+            at_once.is_none()
+        });
+        assert_eq!(collectors(&trace), [(ASKER, Ok(19))], "it is answered once");
+        let by_lease = trace.iter().find_map(|record| match record.event {
+            TraceEvent::RangeCollectionAnswered { lease, .. } => Some(lease),
+            _ => None,
+        });
+        (waited, by_lease)
+    };
+    let correct = asked(RangeVariants::correct());
+    assert_eq!(
+        correct,
+        (true, Some(false)),
+        "a round comes before the word"
+    );
+    assert_eq!(asked(ANSWERS_BY_LEASE), (false, Some(true)));
+}
+
 /// A leader whose log brings node 4 back refuses 4 before that entry commits, whatever it has
 /// applied. It is restored at 10, below two changes that leave 4 out and the joint entry that
 /// adds it, so the descriptor it would answer with leaves 4 out at either applied index. With
@@ -860,16 +929,16 @@ fn a_change_refuses_no_operators_read_and_no_location_read() {
     }
 }
 
-/// [`ASKER`]'s collector asks X's leader about the replica it holds at `own`, over the network:
-/// its location read, answered here as the meta range would, and its descriptor read, which
-/// the leader serves. The proof the collector makes of the leader's answer, if it is one.
-async fn collected(
+/// [`ASKER`]'s collector asks about the replica it holds at `own`, over the network. Its location read is
+/// answered here as the meta range would, with `shown`, the range that has the replica's first key now.
+/// The descriptor read that reaches X's leader then, and the collector, which waits for its answer.
+async fn asks(
     env: &SimEnv,
     host: &ServerHost<SimEnv>,
-    core: &mut Raft,
     own: &RangeDescriptor,
+    shown: &RangeDescriptor,
     sock: &Sock,
-) -> Option<RemovalProof> {
+) -> (Queries, CollectionRead) {
     let mut queries = Queries::new(collection_client(ServerId(ASKER)), 17);
     let received = async || {
         let (from, bytes) = host.sock.recv().await.expect("a message");
@@ -884,13 +953,13 @@ async fn collected(
     };
     let location = queries
         .begin(silent, BTreeSet::from([at(1)]))
-        .expect("X is a user range");
+        .expect("a user range");
     location.send(sock).await;
     let asked = received().await;
     assert_eq!((asked.range, asked.proving()), (META_RANGE, None));
     let located = RangedResponse {
         range: META_RANGE,
-        ..answer(asked.request.client, asked.request.seq, holding(own))
+        ..answer(asked.request.client, asked.request.seq, holding(shown))
     };
     let leader_only = |id| (id == ServerId(1)).then(|| at(1));
     let Some(Observed::Read(confirm)) = queries.observe(at(1), located, leader_only) else {
@@ -899,12 +968,24 @@ async fn collected(
     confirm.send(sock).await;
     let asked = received().await;
     assert_eq!((asked.range, asked.proving()), (X, Some(ServerId(ASKER))));
+    (queries, asked)
+}
 
+/// [`ASKER`]'s collector asks X's leader about the replica of X it holds at `own`, and the leader serves
+/// the read. The proof the collector makes of the leader's answer, if it is one.
+async fn collected(
+    env: &SimEnv,
+    host: &ServerHost<SimEnv>,
+    core: &mut Raft,
+    own: &RangeDescriptor,
+    sock: &Sock,
+) -> Option<RemovalProof> {
+    let (mut queries, asked) = asks(env, host, own, own, sock).await;
     let through = core.commit();
     let mut heard = served(env, host, core, through, arrived(&asked), sock).await;
     let answered = heard.pop().expect("the leader answers");
     assert!(heard.is_empty(), "once");
-    match queries.observe(at(1), answered, leader_only)? {
+    match queries.observe(at(1), answered, |_| None)? {
         Observed::Proof(proof) => Some(proof),
         Observed::Read(_) => panic!("the leader's answer is the last read"),
     }
@@ -1369,6 +1450,7 @@ pub(super) fn dropped_from(
         excluded_at: descriptor.generation + 1,
         seq: 1,
         open: Vec::new(),
+        heir: None,
         candidate: RemovalCandidate {
             descriptor,
             node: host.id,
@@ -2041,6 +2123,7 @@ pub(super) fn snapshot_task(
         install::Installing::default(),
     );
     task.quiet = host.quiet.clone();
+    task.replicas = host.replicas.clone();
     task
 }
 

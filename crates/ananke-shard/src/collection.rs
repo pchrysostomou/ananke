@@ -9,12 +9,18 @@
 //! (`Candidate::exclusion`). It answers only once a majority has acknowledged it in a round of
 //! heartbeats that it sent at or after the question. Its lease does not count here.
 //!
+//! A replica whose range a merge took in has no leader of its own to ask. Meta names the range that
+//! holds its first key today, and that one's leader is asked in the same words, with the same refusal
+//! and after the same round. Its answer proves that the replica's range has ended
+//! ([`merge::second_proof`]).
+//!
 //! Before the replica goes, the node writes down for good what it may not forget (`Mark`): the
 //! generation of the answer, and the replica's last term and vote. Whoever makes a replica of the
 //! range on this node again asks that first (`Marks`). So the node comes back into the range only
 //! at or above its removal, in no lower term, and with no second vote in one term.
 // D-166
 // D-211: only a majority may tell a node that it is out, and it comes back at or above that.
+// D-272, D-208: the second proof.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -32,6 +38,7 @@ use bytes::Bytes;
 
 use crate::client::{CollectionRead, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use crate::merge::{self, Rules};
 use crate::open_splits;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
@@ -183,6 +190,10 @@ pub struct RemovalProof {
     /// (SHARD.md §5). One that the replica holds and has not applied goes before the deletion.
     // D-262
     pub(crate) open: Vec<(Index, Term)>,
+    /// Where the replica's range has ended: the range that holds its first key now, as that one's
+    /// leader answered. The node is out for good then, and `excluded_at` is [`NEVER`].
+    // D-272
+    pub(crate) heir: Option<Box<RangeDescriptor>>,
 }
 
 /// On what the `snapshot` task deletes a replica, whose core is held.
@@ -208,6 +219,15 @@ impl Collection {
         match self {
             Self::Proven(proof) => &proof.candidate.descriptor,
             Self::Appended { descriptor, .. } => descriptor,
+        }
+    }
+
+    /// The range that has the replica's first key, where the replica's own range has ended.
+    // D-272
+    pub(crate) fn heir(&self) -> Option<&RangeDescriptor> {
+        match self {
+            Self::Proven(proof) => proof.heir.as_deref(),
+            Self::Appended { .. } => None,
         }
     }
 
@@ -643,7 +663,27 @@ impl Candidate {
                 excluded_at: answer.generation,
                 seq,
                 open: Vec::new(),
+                heir: None,
             })
+    }
+
+    /// The proof that this replica's range has ended, where `answer`, which the leader of another
+    /// range confirmed, is one. Whether a replica of the left range still needs this one is asked
+    /// where it is deleted, since only the node's tables have that.
+    ///
+    /// The splits that the answer names are entries of the other range's log, and say nothing of this
+    /// replica's. A split of its own range is on a majority: a range with an open one is not merged.
+    // D-272, D-208
+    fn ended(&self, answer: &RangeDescriptor, seq: u64) -> Option<RemovalProof> {
+        merge::second_proof(self.node, &self.descriptor, answer, &[], Rules::ALL).then(|| {
+            RemovalProof {
+                candidate: self.clone(),
+                excluded_at: NEVER,
+                seq,
+                open: Vec::new(),
+                heir: Some(Box::new(answer.clone())),
+            }
+        })
     }
 }
 
@@ -767,11 +807,25 @@ impl Queries {
         // D-262
         let (bytes, open) = open_splits::answered(bytes).ok()?;
         let descriptor = RangeDescriptor::decode(bytes).ok()?;
-        if descriptor.range != query.candidate.descriptor.range {
+        // Meta names the range that has the key, and a leader answers for the range that it was asked
+        // about. Another one that meta names is of use only from past the replica's own generation:
+        // before a split made the range, its parent had the key.
+        // D-272
+        let own = &query.candidate.descriptor;
+        let of_use = if query.range == META_RANGE {
+            descriptor.range == own.range || merge::merged_away(own, &descriptor)
+        } else {
+            descriptor.range == query.range
+        };
+        if !of_use {
             return None;
         }
         let query = self.requests.remove(&seq)?;
         self.active.remove(&query.candidate.descriptor.range);
+        if query.range != META_RANGE && query.range != query.candidate.descriptor.range {
+            let ended = query.candidate.ended(&descriptor, seq);
+            return ended.map(Observed::Proof);
+        }
         if query.range != META_RANGE {
             return query
                 .candidate
@@ -802,7 +856,7 @@ impl Queries {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
 
     use super::*;
@@ -813,8 +867,6 @@ mod tests {
     use ananke_raft::apply::user_key;
     use ananke_raft::client::Response;
     use ananke_raft::{Configuration, Input, RaftConfig};
-
-    use crate::merge::{Rules, second_proof};
 
     fn candidate() -> Candidate {
         Candidate {
@@ -844,18 +896,41 @@ mod tests {
         }
     }
 
+    /// The proof that the collector has about `candidate`, where meta names `shown` for its first key and
+    /// the leader of that range answers with `answer`. `None` where it asks nobody, or gets no proof.
+    // D-272
+    pub(crate) fn told(
+        candidate: &Candidate,
+        shown: &RangeDescriptor,
+        answer: &RangeDescriptor,
+    ) -> Option<RemovalProof> {
+        let meta = SocketAddr::from(([10, 0, 0, 1], 7000));
+        let mut queries = Queries::new(13, 17);
+        let asked = queries.begin(candidate.clone(), [meta].into())?;
+        let next = queries.observe(meta, reply(&asked, shown), |_| Some(meta));
+        let Some(Observed::Read(next)) = next else {
+            return None;
+        };
+        assert_eq!(next.request.range, shown.range);
+        let asker = next.request.proving();
+        assert_eq!(asker, Some(candidate.node), "no lease answers this one");
+        match queries.observe(meta, reply(&next, answer), |_| Some(meta)) {
+            Some(Observed::Proof(proof)) => Some(proof),
+            _ => None,
+        }
+    }
+
     /// A server left the frozen range R, and R was merged away after that. No leader of R is left who could
-    /// say so, and meta names the range that has its keys. The second proof would let the replica go, which
-    /// is that range's own word (SHARD.md §7, D-208). The collector does not know it yet: it asks nobody
-    /// after meta, and that range's descriptor proves nothing to it. So the replica stays.
-    // D-267: until a collector knows the second proof.
+    /// say so. Meta names the range that has R's first key today, and the word of that one's leader lets the
+    /// replica go for good (SHARD.md §7, D-208). No other word does.
+    // D-272
     #[test]
-    fn a_replica_of_a_range_that_was_merged_away_without_it_stays_as_yet() {
+    fn a_replica_of_a_range_that_was_merged_away_without_it_goes_on_its_heirs_word() {
         let left = Candidate {
             descriptor: RangeDescriptor {
                 voters: vec![ServerId(1), ServerId(2), ServerId(4)],
                 state: RangeState::Subsumed {
-                    into: 1,
+                    into: 6,
                     into_start: user_key(b""),
                     begun: 9,
                     index: 12,
@@ -865,23 +940,33 @@ mod tests {
             ..candidate()
         };
         let heir = RangeDescriptor {
-            range: RangeId(1),
+            range: RangeId(6),
             start: user_key(b""),
             generation: 5,
             state: RangeState::Live,
             ..left.descriptor.clone()
         };
-        assert!(
-            second_proof(left.node, &left.descriptor, &heir, &[], Rules::ALL),
-            "the rule would let it go"
-        );
-        let meta = SocketAddr::from(([10, 0, 0, 1], 7000));
-        let mut queries = Queries::new(13, 17);
-        let asked = queries.begin(left.clone(), [meta].into());
-        let asked = asked.expect("meta is asked for the start key");
-        let next = queries.observe(meta, reply(&asked, &heir), |_| Some(meta));
-        assert!(next.is_none(), "nobody is asked after meta");
-        assert_eq!(left.exclusion(&heir, 18), None);
+        let proof = told(&left, &heir, &heir).expect("a proof");
+        assert_eq!(proof.candidate, left);
+        assert_eq!((proof.excluded_at, proof.seq), (NEVER, 19));
+        assert_eq!(proof.heir.as_deref(), Some(&heir));
+        let with = |change: fn(&mut RangeDescriptor)| {
+            let mut other = heir.clone();
+            other.generation = 6;
+            change(&mut other);
+            other
+        };
+        for (what, answer) in [
+            ("its voters", with(|own| own.voters.push(ServerId(3)))),
+            ("its span", with(|own| own.end = user_key(b"a"))),
+            ("its generation", with(|own| own.generation = 4)),
+            ("whose it is", with(|own| own.range = RangeId(7))),
+        ] {
+            assert_eq!(told(&left, &heir, &answer), None, "{what} prove nothing");
+        }
+        // Meta can be behind, and name the range that this one was split from.
+        let parent = with(|own| own.generation = 3);
+        assert_eq!(told(&left, &parent, &heir), None, "the owner from before");
     }
 
     #[test]
@@ -1472,6 +1557,7 @@ mod tests {
                 excluded_at,
                 seq: 18,
                 open: Vec::new(),
+                heir: None,
             })
         };
 

@@ -76,6 +76,7 @@ use bytes::Bytes;
 
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
+use crate::merge::{self, Rules};
 use crate::offices::{Office, Offices};
 use crate::open_splits::{self, OpenSplit, OpenSplits};
 use crate::promise::Promise;
@@ -85,6 +86,10 @@ use crate::round::Unheld;
 use crate::server::lock;
 use crate::snapshot::{Identity, Install, Landing, Moment, Route, Snapshots, Started};
 use crate::variant::{NodeVariant, NodeVariants};
+use ended::{Cores, Ending, over_the_ended, read_behind};
+
+mod ended;
+mod fresh;
 
 /// What the node's `snapshot` task takes from its queue.
 pub enum SnapJob {
@@ -102,6 +107,19 @@ pub enum SnapJob {
     /// task, which has held the range's core until here.
     // D-260: one way to take a replica off a node.
     TakenIn(RangeId),
+    /// The answer to [`Local::InstallAsks`](crate::server::Local::InstallAsks): the core of `right`
+    /// is held and the `apply` task has nothing of it left, or this node has none.
+    // D-272: a snapshot replaces a replica whose range has ended.
+    CoreOf {
+        /// The range that the install ends.
+        right: RangeId,
+        /// The range that is installed.
+        range: RangeId,
+        /// The sender whose stream completed.
+        from: ServerId,
+        /// Whether the core is held for the install.
+        held: bool,
+    },
     /// Delete this incarnation after its Raft core is held and earlier applies finish.
     Collect(Collection),
     /// A core asked for a stream of `range`'s snapshot to a follower behind its
@@ -1351,6 +1369,12 @@ pub struct Task<E: Environment> {
     /// timeout before their range's core may ask for them again (SHARD.md §5, Q27).
     // D-110: the leader's wait.
     overlapped: BTreeMap<(RangeId, ServerId), Overlapped>,
+    /// The installs that wait for the core of a replica which they end.
+    // D-272
+    ending: BTreeMap<(RangeId, ServerId), Ending>,
+    /// The host's, for who waits at a replica that an install ends.
+    // D-272
+    pub(crate) replicas: Arc<std::sync::Mutex<crate::server::Replicas>>,
     /// The index of this task's last install into each range, onto a replica or making one. A
     /// sweep behind an older take reads it.
     // D-217
@@ -1417,6 +1441,10 @@ pub struct Task<E: Environment> {
         std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
 }
 
+/// The spans that a switch replaced, and the last number of that switch in the engine.
+// D-272
+type Replaced = (Vec<KeyRange<Bytes>>, Seq);
+
 impl<E: Environment> Task<E> {
     /// The task, with a planner already told which key intervals each range it hosts
     /// lives in.
@@ -1469,6 +1497,8 @@ impl<E: Environment> Task<E> {
             sending: BTreeMap::new(),
             receiving: BTreeMap::new(),
             overlapped: BTreeMap::new(),
+            ending: BTreeMap::new(),
+            replicas: Arc::default(),
             installed: BTreeMap::new(),
             placeholders,
             as_placeholder: BTreeSet::new(),
@@ -1536,19 +1566,13 @@ impl<E: Environment> Task<E> {
                     self.sweep_gone(range, Vec::new()).await;
                 }
             }
-            SnapJob::TakenIn(range) => {
-                debug_assert!(
-                    self.marks.ended(range),
-                    "a range taken in is marked for good"
-                );
-                debug_assert!(
-                    !lock(&self.stores).contains_key(&range),
-                    "a range taken in has left the tables"
-                );
-                let result = self.forget(range).await.map(|()| true);
-                self.local
-                    .push(crate::server::Local::MergeFinished { range, result });
-            }
+            SnapJob::CoreOf {
+                right,
+                range,
+                from,
+                held,
+            } => self.core_came(right, range, from, held).await,
+            SnapJob::TakenIn(range) => self.taken_in(range).await,
             SnapJob::Collect(order) => {
                 let range = order.descriptor().range;
                 let result = self.collect(order).await;
@@ -1591,6 +1615,23 @@ impl<E: Environment> Task<E> {
             SnapJob::Taken { range, version } => self.sweep(range, version).await,
             SnapJob::Host { range, spans } => self.plan.host(range, spans),
         }
+    }
+
+    /// A replica whose range has ended has left the tables, by a merge or by a snapshot: what this
+    /// task alone keeps of it goes, and then the word goes to its core.
+    // D-272: one way out for both.
+    async fn taken_in(&mut self, range: RangeId) {
+        debug_assert!(
+            self.marks.ended(range),
+            "a range taken in is marked for good"
+        );
+        debug_assert!(
+            !lock(&self.stores).contains_key(&range),
+            "a range taken in has left the tables"
+        );
+        let result = self.forget(range).await.map(|()| true);
+        self.local
+            .push(crate::server::Local::MergeFinished { range, result });
     }
 
     /// The apply queue drained before this job and the Raft core remains held.
@@ -1667,7 +1708,11 @@ impl<E: Environment> Task<E> {
             range: range.get(),
             generation: descriptor.generation,
             incarnation: order.incarnation(),
-            cause: ananke_env::RangeRemovedCause::Collected,
+            cause: if order.heir().is_some() {
+                ananke_env::RangeRemovedCause::Ended
+            } else {
+                ananke_env::RangeRemovedCause::Collected
+            },
             kept: Some(ananke_env::RemovalKept {
                 seq,
                 excluded_at: mark.excluded_at,
@@ -1690,6 +1735,12 @@ impl<E: Environment> Task<E> {
                 return Err(error);
             }
             return Ok(false);
+        }
+        // Who waits here is told of the range that has the keys now, as after a merge.
+        // D-272
+        let waited_for = lock(&self.replicas).get(&range).cloned();
+        if let (Some(heir), Some(replica)) = (order.heir(), waited_for) {
+            lock(&replica).replaced_by(heir, descriptor);
         }
         leave_the_tables(
             range,
@@ -1735,6 +1786,7 @@ impl<E: Environment> Task<E> {
         self.sending.retain(|&(r, _), _| r != range);
         self.receiving.retain(|&(r, _), _| r != range);
         self.overlapped.retain(|&(r, _), _| r != range);
+        self.ending.retain(|&(r, _), _| r != range);
         self.sweep_gone(range, staged).await;
         open_splits::close(&self.switching, &self.stores, range, Index::MAX).await
     }
@@ -1807,18 +1859,30 @@ impl<E: Environment> Task<E> {
     /// more when the mark is durable. What the collector asked of the leader's answer is asked
     /// again: an answer of a generation below the replica's own is behind what it applied, and
     /// one of the same generation proves nothing for a replica whose own descriptor still names
-    /// this node. No leader may have been heard since. A configuration that was only appended is
-    /// asked nothing ([`RangeVariant::GcBeforeRemovalCommitted`]).
+    /// this node. The answer of another range is asked the whole second proof, with the replicas that
+    /// the node has now: one of the left range may still need this one ([`merge::second_proof`]). No
+    /// leader may have been heard since. A configuration that was only appended is asked nothing
+    /// ([`RangeVariant::GcBeforeRemovalCommitted`]).
     // D-166
     // D-229: one place for both times, and the variant.
     fn may_delete(&self, order: &Collection) -> bool {
         let descriptor = order.descriptor();
         let out = match order {
             Collection::Proven(proof) => {
+                let proves = match &proof.heir {
+                    Some(heir) => {
+                        let held = self.holds();
+                        self.knows_ends()
+                            && merge::second_proof(self.id, descriptor, heir, &held, Rules::ALL)
+                    }
+                    None => {
+                        proof.excluded_at >= descriptor.generation
+                            && !(proof.excluded_at == descriptor.generation
+                                && descriptor.voters.contains(&self.id))
+                    }
+                };
                 self.id == proof.candidate.node
-                    && proof.excluded_at >= descriptor.generation
-                    && !(proof.excluded_at == descriptor.generation
-                        && descriptor.voters.contains(&self.id))
+                    && proves
                     && self
                         .quiet
                         .as_ref()
@@ -1920,6 +1984,11 @@ impl<E: Environment> Task<E> {
         // D-110: the leader's wait.
         if self.overlapped.contains_key(&(range, to)) {
             return;
+        }
+        // A snapshot from before the range's last merge is as good as missing (`fresh`).
+        // D-272, D-208
+        if self.before_its_merge(range, index, &store).await {
+            return self.retake(range, to);
         }
         // D-270: the term of the office that asks, which can be over by now, and not the store's:
         // that one can be of another server's office. What an earlier office opened goes on in it.
@@ -2634,6 +2703,20 @@ impl<E: Environment> Task<E> {
     /// The `raft` task's repair for a stream that completed: D-066's live install, in
     /// one manifest switch, with the node's other ranges left running.
     async fn finish(&mut self, range: RangeId, from: ServerId, repair: Repair, held: Decision) {
+        let cores = Cores::default();
+        self.install_onto(range, from, repair, held, cores).await;
+    }
+
+    /// The install onto a replica that is here, with the cores that it has so far of the replicas
+    /// that it ends (`install/ended.rs`).
+    async fn install_onto(
+        &mut self,
+        range: RangeId,
+        from: ServerId,
+        repair: Repair,
+        held: Decision,
+        cores: Cores,
+    ) {
         // Until this returns, the task answers nothing, and the `net` task answers for it.
         // PROPOSED(D-127): the node answers a chunk while its `snapshot` task is installing.
         let _making = self.installing.mark();
@@ -2709,13 +2792,11 @@ impl<E: Environment> Task<E> {
         // review, so a walk that missed the descriptor switched the rule off unseen.
         // D-110: the same rule for an install onto an initialised replica,
         // failing closed.
-        let admitted = admission(
-            range,
-            streamed.as_ref(),
-            &lock(&self.descriptors),
-            None,
-            self.range_variants,
-        );
+        //
+        // A replica in the way whose range was merged away does not keep the install out: it ends
+        // with the switch (SHARD.md §6).
+        // D-272
+        let (admitted, ended) = self.asked(range, streamed.as_ref(), false);
         if admitted == Admission::NoSpan {
             return self
                 .restart(range, asker, &install, &store, installing)
@@ -2734,6 +2815,18 @@ impl<E: Environment> Task<E> {
                 .restart(range, asker, &install, &store, installing)
                 .await;
         };
+        // The core of each replica that this ends is held before any hold is asked for.
+        // D-272
+        if let Some(right) = cores.lacks(&ended) {
+            if cores.has_none(right) {
+                return self
+                    .overlaps(range, asker, &install, repair.term, installing)
+                    .await;
+            }
+            let repair = Some((repair, installing));
+            let ending = Ending { repair, cores };
+            return self.wait_for_core(range, asker, install, ending, right);
+        }
         let span = streamed.start.clone()..streamed.end.clone();
         let source = match store.engine().open_span_source(&install.source).await {
             Ok(source) => source,
@@ -2789,6 +2882,12 @@ impl<E: Environment> Task<E> {
                 .enter_and_say(&self.env, self.id, range, true)
                 .await
         };
+        // Nobody makes a replica meanwhile in the part of the snapshot's span that the range had not.
+        // Another install cannot: they come one after the other in this task. A split can only cut
+        // it off a range that the table has over it, and then that range kept this install out, or
+        // ends with it and is held here.
+        // D-272
+        let holds = self.hold_ended(&streamed, &ended).await;
         let copied = self
             .variants
             .contains(NodeVariant::InstallReplacesCopiedSpan);
@@ -2810,25 +2909,27 @@ impl<E: Environment> Task<E> {
         // the range in waits for the core that this install holds, and what a split of the range
         // changed is in a snapshot above it. An install made on an old answer would bring a range
         // back beside the one that took it in, so the answer is not left to those three. Nothing
-        // awaits between here and the engine's numbering. The variant asks neither.
+        // awaits between here and the engine's numbering, but where replicas end: their marks are
+        // written then, with the core and the hold of each in hand. The variant asks neither.
         // D-260: a finished install asks again under its hold.
         let still_here = lock(&self.stores)
             .get(&range)
             .is_some_and(|here| Arc::ptr_eq(here, &store));
-        let admitted = admission(
-            range,
-            Some(&streamed),
-            &lock(&self.descriptors),
-            None,
-            self.range_variants,
-        );
-        if !copied && !(still_here && admitted == Admission::Install) {
+        let (admitted, now) = self.asked(range, Some(&streamed), false);
+        let as_asked = admitted == Admission::Install && now == ended;
+        if !copied && !(still_here && as_asked) {
             drop(inside);
             drop(source);
             return self
                 .overlaps(range, asker, &install, repair.term, installing)
                 .await;
         }
+        let Some(ended) = self.mark_ended(ended).await else {
+            drop(inside);
+            return self
+                .overlaps(range, asker, &install, repair.term, installing)
+                .await;
+        };
         let in_force = lock(&self.descriptors).get(&range).cloned();
         let initialised = in_force.is_some();
         let spans = switched_spans(
@@ -2838,6 +2939,11 @@ impl<E: Environment> Task<E> {
             &streamed,
             self.variants,
         );
+        let spans = if copied {
+            spans
+        } else {
+            over_the_ended(spans, &streamed, &ended)
+        };
         let mut batch = snapshot::repair_writes(
             store.prefix(),
             &repair,
@@ -2912,11 +3018,13 @@ impl<E: Environment> Task<E> {
         // range it saw no overlap, and the range's next install took the new replica's keys
         // (route 2 of #225).
         // D-220
-        let before = if self.variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
+        let late = self.variants.contains(NodeVariant::JobsRunInsideTheSwitch);
+        let before = if late && ended.is_empty() {
             None
         } else {
-            lock(&self.descriptors).insert(range, streamed.clone())
+            self.leaves(&streamed, &ended)
         };
+        drop(holds);
         #[cfg(test)]
         {
             let landing = lock(&self.after_the_switch).take();
@@ -3064,10 +3172,15 @@ impl<E: Environment> Task<E> {
         // D-128: the creation's read-back reads the streamed span.
         // D-216
         // D-220
-        let replaced = if self.variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
-            self.user_span(range)
+        //
+        // Where the snapshot's span is the wider one, or the install has ended replicas, the rest is
+        // all that the switch replaced beside the range's own table: nothing of such a replica may
+        // be left, of its table or of its span, and also not where the snapshot ends before it.
+        // D-272
+        let replaced = if late && ended.is_empty() {
+            self.user_span(range).map(|had| vec![had])
         } else {
-            had
+            had.map(|had| read_behind(had, &streamed, &ended))
         };
         let replaced = replaced.zip(last_number);
         self.state_of(range, install.at, &store, (span, replaced), numbering)
@@ -3100,6 +3213,7 @@ impl<E: Environment> Task<E> {
                 before: before.map(Box::new),
                 decided: installing,
             }));
+        self.let_go(cores, &ended).await;
     }
 
     /// A completed stream the store has caught up with: "the store already holds
@@ -3227,6 +3341,13 @@ impl<E: Environment> Task<E> {
     // D-211: and where the node has left the range since, whose term and vote go on.
     // D-214: held against the split that makes the same range.
     async fn install_placeholder(&mut self, range: RangeId, asker: Asker, install: Install) {
+        let cores = Cores::default();
+        self.make_replica(range, asker, install, cores).await;
+    }
+
+    /// The install that makes a replica, with the cores that it has so far of the replicas that it
+    /// ends (`install/ended.rs`).
+    async fn make_replica(&mut self, range: RangeId, asker: Asker, install: Install, cores: Cores) {
         let from = asker.id;
         // PROPOSED(D-127): the node answers a chunk while its `snapshot` task is installing.
         let _making = self.installing.mark();
@@ -3257,13 +3378,7 @@ impl<E: Environment> Task<E> {
         // while the stream was read — is refused as an overlap: the replica is here now,
         // and the sender's next stream lands on it (`admission`).
         // D-110: the overlap rule's one decision.
-        let admitted = admission(
-            range,
-            descriptor.as_ref(),
-            &lock(&self.descriptors),
-            Some(&self.marks),
-            self.range_variants,
-        );
+        let (admitted, ended) = self.asked(range, descriptor.as_ref(), true);
         let descriptor = match (admitted.refused(), descriptor) {
             (None, Some(descriptor)) => descriptor,
             (reason, descriptor) => {
@@ -3276,6 +3391,17 @@ impl<E: Environment> Task<E> {
                     .await;
             }
         };
+        // D-272
+        if let Some(right) = cores.lacks(&ended) {
+            if cores.has_none(right) {
+                return self
+                    .placeholder_refused(range, asker, &install, StartOver::Overlaps)
+                    .await;
+            }
+            let repair = None;
+            let ending = Ending { repair, cores };
+            return self.wait_for_core(range, asker, Box::new(install), ending, right);
+        }
         // The engine, through the store it was opened through: the node has one engine
         // (Q2), and a node that joined holds no other store until this install.
         let beside = self.anchor.clone();
@@ -3302,16 +3428,12 @@ impl<E: Environment> Task<E> {
         } else {
             let span = descriptor.start.clone()..descriptor.end.clone();
             let inside = self.switching.enter_to_make(&self.env, range, span).await;
-            let admitted = admission(
-                range,
-                Some(&descriptor),
-                &lock(&self.descriptors),
-                Some(&self.marks),
-                self.range_variants,
-            );
+            // D-272
+            let holds = self.hold_ended(&descriptor, &ended).await;
+            let (admitted, now) = self.asked(range, Some(&descriptor), true);
             // A range that has a store here is no placeholder, whatever the table says of it.
             // D-260: a finished install asks again under its hold.
-            let made = lock(&self.stores).contains_key(&range);
+            let made = lock(&self.stores).contains_key(&range) || now != ended;
             let reason = admitted.refused();
             if let Some(reason) = reason.or(made.then_some(StartOver::Overlaps)) {
                 self.ask_about(range, &descriptor, reason);
@@ -3321,7 +3443,13 @@ impl<E: Environment> Task<E> {
                     .placeholder_refused(range, asker, &install, reason)
                     .await;
             }
-            Some(inside)
+            Some((inside, holds))
+        };
+        let Some(ended) = self.mark_ended(ended).await else {
+            drop(inside);
+            return self
+                .placeholder_refused(range, asker, &install, StartOver::Overlaps)
+                .await;
         };
         // The incarnation belongs to the new local replica (Q26).
         let incarnation = self.range_variants.new_incarnation(&self.env, range.get());
@@ -3358,7 +3486,10 @@ impl<E: Environment> Task<E> {
             prefix.span(),
             descriptor.start.clone()..descriptor.end.clone(),
         ];
-        let numbered = beside.engine().install_spans(spans.clone(), source, batch);
+        let switched = over_the_ended(spans.clone(), &descriptor, &ended);
+        let numbering = self.env.decision();
+        let numbered = beside.engine().install_spans(switched, source, batch);
+        let last_number = numbered.repair_seq().or(numbered.seq());
         #[cfg(test)]
         {
             let landing = lock(&self.at_the_numbering).take();
@@ -3379,6 +3510,10 @@ impl<E: Environment> Task<E> {
         // which check 20 reads as a placeholder's the day it grants a vote. It names
         // the snapshot's descriptor, its last index and term as the floor, and the
         // fresh incarnation (Q26).
+        // D-272: and the replicas that it ended went before it, since it lies over their keys.
+        if !ended.is_empty() {
+            self.leaves(&descriptor, &ended);
+        }
         self.env.trace_decided(
             installing,
             TraceEvent::RangeCreated {
@@ -3414,14 +3549,18 @@ impl<E: Environment> Task<E> {
         // (`read_back`): counting events says a stream flowed, and nothing about what is
         // in the store (D-083). It is traced once the store is open, with the applied
         // index the store reports (`trace_state`).
+        // Where the install has ended replicas, nothing of them may be left either.
+        // D-272
+        let span = descriptor.start.clone()..descriptor.end.clone();
+        let replaced = (!ended.is_empty())
+            .then(|| read_behind(span.clone(), &descriptor, &ended))
+            .zip(last_number);
         let read = self
-            .read_back(
-                descriptor.start.clone()..descriptor.end.clone(),
-                None,
-                beside.engine(),
-                &prefix,
-            )
+            .read_back(span, replaced, beside.engine(), &prefix)
             .await;
+        if let Some(read) = &read {
+            self.trace_left(range, at, read, numbering);
+        }
         self.env.trace_decided(
             installing,
             TraceEvent::RaftSnapshot {
@@ -3448,7 +3587,7 @@ impl<E: Environment> Task<E> {
                     server: self.id.0,
                     reason: format!("opening {range}'s store after its install: {error}"),
                 });
-                return;
+                return self.let_go(cores, &ended).await;
             }
         };
         if let Some(read) = read {
@@ -3484,6 +3623,7 @@ impl<E: Environment> Task<E> {
                 before: None,
                 decided: installing,
             }));
+        self.let_go(cores, &ended).await;
     }
 
     /// A placeholder's install refused: its staged bytes go, and the sender is asked
@@ -3849,7 +3989,7 @@ impl<E: Environment> Task<E> {
         range: RangeId,
         at: Identity,
         store: &RaftStore<E>,
-        (installed, replaced): (KeyRange<Bytes>, Option<(KeyRange<Bytes>, Seq)>),
+        (installed, replaced): (KeyRange<Bytes>, Option<Replaced>),
         numbering: Decision,
     ) {
         let applied = store.applied();
@@ -3857,20 +3997,26 @@ impl<E: Environment> Task<E> {
         let Some(read) = self.read_back(installed, replaced, engine, prefix).await else {
             return;
         };
-        if !(read.older.is_empty() && read.newer.is_empty()) {
-            self.env.trace_decided(
-                numbering,
-                TraceEvent::RaftSnapshotLeft {
-                    server: self.id.0,
-                    range: range.get(),
-                    last_index: at.last_index,
-                    last_term: at.last_term,
-                    older: read.older.clone(),
-                    newer: read.newer.clone(),
-                },
-            );
-        }
+        self.trace_left(range, at, &read, numbering);
         self.trace_state(range, at, applied, read);
+    }
+
+    /// Names the keys that were read back outside the installed span, if there are any.
+    fn trace_left(&self, range: RangeId, at: Identity, read: &ReadBack, numbering: Decision) {
+        if read.older.is_empty() && read.newer.is_empty() {
+            return;
+        }
+        self.env.trace_decided(
+            numbering,
+            TraceEvent::RaftSnapshotLeft {
+                server: self.id.0,
+                range: range.get(),
+                last_index: at.last_index,
+                last_term: at.last_term,
+                older: read.older.clone(),
+                newer: read.newer.clone(),
+            },
+        );
     }
 
     /// What [`state_of`](Self::state_of) reads, over an engine and a range's prefix
@@ -3882,24 +4028,31 @@ impl<E: Environment> Task<E> {
     /// keys at or below the snapshot's index it counts are gone once the open runs, and
     /// everything else it reads the open leaves as it is. `installed` is the range's span: the
     /// caller's to say, since a creation's descriptor is not yet the host's when this
-    /// reads it (D-128). It lies in `replaced`, the span that the range had before, if it had
-    /// one, beside the last number of the switch that replaced it. `None` where the scan of its
-    /// user keys fails, and nothing is traced.
+    /// reads it (D-128). It lies in `replaced`, the spans that the switch replaced beside
+    /// the range's own table, with the last number of that switch. Where the range had no span
+    /// before and the switch ended no replica, there is nothing beside it. `None` where the scan of
+    /// the user keys fails, and nothing is traced.
     async fn read_back(
         &self,
         installed: KeyRange<Bytes>,
-        replaced: Option<(KeyRange<Bytes>, Seq)>,
+        replaced: Option<Replaced>,
         engine: &ananke_storage::Engine<E>,
         prefix: &KeyPrefix,
     ) -> Option<ReadBack> {
         let version = engine.snapshot();
-        let (whole, last_number) = replaced.unwrap_or_else(|| (installed.clone(), Seq::MAX));
-        let whole = engine
-            .scan_numbered(&whole.start[..]..&whole.end[..], &version)
-            .await
-            .ok()?;
+        let (spans, last_number) = replaced.unwrap_or_else(|| (vec![installed.clone()], Seq::MAX));
+        // By key, since the spans can overlap.
+        let mut whole = BTreeMap::new();
+        for span in &spans {
+            let found = engine
+                .scan_numbered(&span.start[..]..&span.end[..], &version)
+                .await;
+            let found = found.ok()?.into_iter();
+            whole.extend(found.map(|(key, number, value)| (key, (number, value))));
+        }
         let (user, left): (Vec<_>, Vec<_>) = whole
             .into_iter()
+            .map(|(key, (number, value))| (key, number, value))
             .partition(|(key, _, _)| installed.contains(key));
         let (older, newer): (Vec<_>, Vec<_>) = left
             .into_iter()
@@ -4358,6 +4511,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::snapshot::ONCE;
 
+    /// A snapshot from before the last merge of its range.
+    // D-272, D-208
+    mod fresh;
     /// A stream that names a split which its receiver holds and has not applied.
     // D-262
     mod split_first;
@@ -5249,6 +5405,74 @@ pub(crate) mod tests {
         task.finish(range, FOLLOWER, repair, decided).await;
     }
 
+    /// A stream of `range` is taken as on a node that has no replica of it.
+    // D-272
+    pub(crate) fn takes_as_a_placeholder<E: Environment>(task: &mut Task<E>, range: RangeId) {
+        task.host_as(range, true);
+    }
+
+    /// `task` makes the replica of `range` out of the stream that [`completed`] left at its end, or
+    /// refuses it, or puts it aside until it has a core that it needs.
+    // D-272
+    pub(crate) async fn makes<E: Environment>(task: &mut Task<E>, range: RangeId) {
+        let inbound = task.receiving.get_mut(&(range, FOLLOWER));
+        let ended = inbound.and_then(|inbound| inbound.pending.take());
+        let (install, _) = ended.expect("a stream has ended");
+        let asker = asker(FOLLOWER);
+        task.install_placeholder(range, asker, *install).await;
+    }
+
+    /// As [`completed`], for a stream that begins once more, and so in an empty directory.
+    // D-272
+    pub(crate) async fn completed_again<E: Environment>(
+        task: &mut Task<E>,
+        range: RangeId,
+        at: Identity,
+    ) -> PathBuf {
+        let staged = completed(task, range, at);
+        task.empty(&staged).await.expect("the directory is emptied");
+        staged
+    }
+
+    /// The stream of `range` that [`completed`] left at its end names `open`, and the `raft` task hears
+    /// that it has ended.
+    // D-262
+    pub(crate) fn ends_and_names<E: Environment>(
+        task: &mut Task<E>,
+        range: RangeId,
+        open: Vec<OpenSplit>,
+    ) {
+        let inbound = task.receiving.get_mut(&(range, FOLLOWER));
+        inbound.expect("a stream has ended").open = open;
+        task.ready(range, FOLLOWER);
+    }
+
+    /// The sender of the stream of `range` asks again, as it does while a split goes first.
+    // D-262
+    pub(crate) fn asked_again<E: Environment>(task: &mut Task<E>, range: RangeId) {
+        let inbound = task.receiving.get_mut(&(range, FOLLOWER));
+        if inbound.is_some_and(|inbound| std::mem::take(&mut inbound.split_first)) {
+            task.ready(range, FOLLOWER);
+        }
+    }
+
+    /// `task` does the first of the jobs that wait. Whether there was one.
+    // D-272
+    pub(crate) async fn one_job<E: Environment>(task: &mut Task<E>) -> bool {
+        let Some(job) = task.snaps.remove_first(|_| true) else {
+            return false;
+        };
+        task.job(job).await;
+        true
+    }
+
+    /// The ranges that `task` has streams of.
+    // D-272
+    pub(crate) fn streams_of<E: Environment>(task: &Task<E>) -> Vec<RangeId> {
+        let staged = task.receiving.keys();
+        staged.map(|(range, _)| *range).collect()
+    }
+
     /// [`FOLLOWER`], which leads the range of `streamed` in `term`, has streamed it to `task`, whose
     /// node has no replica of it: the install that then refuses it or makes the replica.
     // D-255
@@ -5435,6 +5659,7 @@ pub(crate) mod tests {
                         excluded_at,
                         seq: 18,
                         open: Vec::new(),
+                        heir: None,
                         candidate: Candidate {
                             descriptor: held.clone(),
                             node: ServerId(1),
@@ -5500,6 +5725,7 @@ pub(crate) mod tests {
             excluded_at: 4,
             seq: 18,
             open: Vec::new(),
+            heir: None,
             candidate: Candidate {
                 descriptor: held.clone(),
                 node: ServerId(1),
@@ -9100,6 +9326,7 @@ pub(crate) mod tests {
                     excluded_at: 5,
                     seq: 18,
                     open: Vec::new(),
+                    heir: None,
                     candidate: Candidate {
                         descriptor: part,
                         node: ServerId(1),
@@ -9442,6 +9669,7 @@ pub(crate) mod tests {
                     excluded_at: 5,
                     seq: 18,
                     open: Vec::new(),
+                    heir: None,
                     candidate: Candidate {
                         descriptor: held,
                         node: ServerId(1),

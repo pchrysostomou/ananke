@@ -14,6 +14,7 @@
 use super::super::collection_tests::dropped_from;
 use super::*;
 
+mod replaced;
 mod taken;
 
 const L: RangeId = X;
@@ -68,6 +69,8 @@ enum Other {
     /// An install of L to a snapshot at the `Merge`. The job of L's last entry alone comes to the
     /// `apply` task [`LATE`] after the one before it, as behind a long job of another range.
     InstallOfLBeforeAJob,
+    /// An install of L from past the merge, with both spans.
+    InstallOfWhole,
 }
 
 /// What a run with a `Merge` that can take R in needs beside.
@@ -224,12 +227,31 @@ async fn streamed(
     held: Option<RangeDescriptor>,
 ) -> Local {
     let staged = completed(task, range.id, identity(at));
+    let (store, spans) = leads(env, range, by, at, held, &[]).await;
+    checkpoint(&store, &spans, &staged).await;
+    ready(range.id, at)
+}
+
+/// The store of server `by`, whose replica of `range` has applied `at` entries, has the descriptor
+/// `held` if one is given and a value of its own at each of `keys`, and has recorded a snapshot at
+/// `at`. Beside it the spans that a checkpoint of the snapshot covers.
+async fn leads(
+    env: &SimEnv,
+    range: &Range,
+    by: u64,
+    at: Index,
+    held: Option<RangeDescriptor>,
+    keys: &[&'static [u8]],
+) -> (Arc<RaftStore<SimEnv>>, Vec<KeyRange<Bytes>>) {
     let (_, leader) = replica(env, by, range, log(range.id, 0, at), &Queue::new()).await;
     leader.run(job(range.id, 0, at)).await;
     let store = lock(&leader.stores)[&range.id].clone();
     if let Some(held) = held {
         let mut state = WriteBatch::new();
         state.put(store.prefix().descriptor_key(), held.encode());
+        for key in keys {
+            state.put(user_key(key), Bytes::from_static(b"the leader's"));
+        }
         let written = store.engine().write(state, true).await;
         written.expect("a write");
     }
@@ -243,13 +265,17 @@ async fn streamed(
     };
     store.record_snapshot(&record).await.expect("a record");
     let spans = leader.checkpoint_spans(range.id).expect("it has a span");
+    (store, spans)
+}
+
+/// The files of a snapshot that [`leads`] has made ready, in the directory `staged`.
+async fn checkpoint(store: &RaftStore<SimEnv>, spans: &[KeyRange<Bytes>], staged: &Path) {
     let spans: Vec<KeyRange<&[u8]>> = spans
         .iter()
         .map(|span| &span.start[..]..&span.end[..])
         .collect();
-    let taken = store.engine().checkpoint_spans(&spans, &staged).await;
+    let taken = store.engine().checkpoint_spans(&spans, staged).await;
     taken.expect("a checkpoint");
-    ready(range.id, at)
 }
 
 /// The first key and the last of L's span and of R's are each in one range of the node's table, and
@@ -311,6 +337,15 @@ async fn both_come(
         Other::CollectionOfR => comes.push(Local::RemovalVerified(proof)),
         Other::InstallOfL | Other::InstallOfLBeforeAJob => {
             comes.push(streamed(env, &mut task, &left(), 2, MERGE, None).await);
+            floor_of_l = MERGE;
+        }
+        Other::InstallOfWhole => {
+            let held = replaced::whole();
+            let range = Range {
+                end: right().end,
+                ..left()
+            };
+            comes.push(streamed(env, &mut task, &range, 2, MERGE, Some(held)).await);
             floor_of_l = MERGE;
         }
         Other::InstallOfLBelow => {

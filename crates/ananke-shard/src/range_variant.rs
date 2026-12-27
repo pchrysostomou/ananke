@@ -115,6 +115,7 @@
 // §10's last four variants for a merge.
 // D-267: `MergeWithoutTheFence`, by which a late copy gets into a range that has merged.
 // D-267: `RefusedEntryKeepsRecord`, by which a write that may go again hears nothing.
+// D-272: `EndedRangeStandsInTheWay`, a node that knows no proof that a range was merged away.
 
 use std::fmt;
 
@@ -568,6 +569,12 @@ pub enum RangeVariant {
     /// instrument outside §10's count.
     // D-267
     RefusedEntryKeepsRecord,
+    /// To a node, no descriptor of another range proves that a range has ended by a merge (SHARD.md
+    /// §6, §7, Q27). A replica that such a merge left behind refuses every snapshot over its span, and
+    /// no collector lets it go. A server that slept through the merge is never fed again, and one that
+    /// had left before it keeps the replica for good. An instrument outside §10's count.
+    // D-272
+    EndedRangeStandsInTheWay,
     /// In a node's answer to the rebalancer every replica has generation 0. Where meta is behind a
     /// range's leader, the rebalancer then goes by meta. Outside §10's count.
     // D-269
@@ -638,6 +645,7 @@ impl RangeVariant {
         RangeVariant::ChangeWhileFrozen,
         RangeVariant::MergeWithoutTheFence,
         RangeVariant::RefusedEntryKeepsRecord,
+        RangeVariant::EndedRangeStandsInTheWay,
         RangeVariant::LeaderNamesNoGeneration,
         RangeVariant::ChangeOverAtItsCommit,
     ];
@@ -746,6 +754,7 @@ impl RangeVariant {
             RangeVariant::MergeNotResumed => 1 << 55,
             RangeVariant::ChangeWhileFrozen => 1 << 56,
             // D-269: the bits between are kept for the pieces that are built beside this one.
+            RangeVariant::EndedRangeStandsInTheWay => 1 << 61,
             RangeVariant::LeaderNamesNoGeneration => 1 << 62,
             RangeVariant::ChangeOverAtItsCommit => 1 << 63,
         }
@@ -814,6 +823,7 @@ impl RangeVariant {
             | RangeVariant::RebalancerIgnoresTheCap
             | RangeVariant::MergeWithoutTheFence
             | RangeVariant::RefusedEntryKeepsRecord
+            | RangeVariant::EndedRangeStandsInTheWay
             | RangeVariant::LeaderNamesNoGeneration
             | RangeVariant::ChangeOverAtItsCommit => false,
         }
@@ -880,6 +890,7 @@ impl RangeVariant {
             RangeVariant::ChangeWhileFrozen => "ChangeWhileFrozen",
             RangeVariant::MergeWithoutTheFence => "MergeWithoutTheFence",
             RangeVariant::RefusedEntryKeepsRecord => "RefusedEntryKeepsRecord",
+            RangeVariant::EndedRangeStandsInTheWay => "EndedRangeStandsInTheWay",
             RangeVariant::LeaderNamesNoGeneration => "LeaderNamesNoGeneration",
             RangeVariant::ChangeOverAtItsCommit => "ChangeOverAtItsCommit",
         }
@@ -1034,10 +1045,10 @@ mod tests {
         // vote, D-255's one for a replica in the way of a new one, D-262's one for the names of
         // open splits, D-265's one for a cap that counts nothing in flight, and D-269's two for
         // what a leader tells the rebalancer, none of them §10's.
-        // Neither are D-261's one, by which a run carries a merge out by hand, and D-267's two, by
+        // Neither are D-261's one, by which a run carries a merge out by hand, D-267's two, by
         // which a range does without the fence of a merge and a write that was refused for now keeps
-        // its record.
-        assert_eq!(RangeVariant::BUGS.len(), 59);
+        // its record, and D-272's one, by which no merge ends a range for a node that slept through it.
+        assert_eq!(RangeVariant::BUGS.len(), 60);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -1060,8 +1071,8 @@ mod tests {
         // three for a voter's address, D-230's one for an answer without a route, D-251's
         // four for a placeholder's vote, D-255's one for a replica in the way of a new one,
         // D-261's for a merge by hand, which breaks no rule, D-267's two for a merge without the
-        // fence and for the record of a refused write, and D-269's two for what a leader tells the
-        // rebalancer.
+        // fence and for the record of a refused write, D-269's two for what a leader tells the
+        // rebalancer, and D-272's for a range that was merged away.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -1099,6 +1110,7 @@ mod tests {
                 "OpenSplitsUnnamed",
                 "MergeWithoutTheFence",
                 "RefusedEntryKeepsRecord",
+                "EndedRangeStandsInTheWay",
                 "LeaderNamesNoGeneration",
                 "ChangeOverAtItsCommit",
             ],

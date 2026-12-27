@@ -373,6 +373,15 @@ pub enum ApplyWork {
     /// the snapshot.
     // D-267
     PastTheMerge,
+    /// The core of the range is held for an install of `range` that ends its replica, and everything
+    /// of it before this has applied.
+    // D-272: a snapshot replaces a replica whose range has ended.
+    HeldForInstall {
+        /// The range that is installed.
+        range: RangeId,
+        /// The sender of its snapshot.
+        from: ServerId,
+    },
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
     ///
     /// D-043's *re*take — a fresh checkpoint even at the recorded index, because the
@@ -1747,9 +1756,9 @@ mod tests {
                     Job::Entries(entries.iter().map(|entry| entry.index).collect())
                 }
                 ApplyWork::Merge { entry, .. } => Job::Entries(vec![entry.index]),
-                ApplyWork::AsksForRight { .. } | ApplyWork::PastTheMerge => {
-                    Job::Entries(Vec::new())
-                }
+                ApplyWork::AsksForRight { .. }
+                | ApplyWork::PastTheMerge
+                | ApplyWork::HeldForInstall { .. } => Job::Entries(Vec::new()),
                 ApplyWork::Take => Job::Take,
                 ApplyWork::Record => Job::Record,
             }
