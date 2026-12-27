@@ -127,6 +127,12 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
                 assert_eq!(range.leader, Some(from), "{from} does not lead {id}");
                 assert!(from != to && range.voters.contains(&to), "{id} to {to}");
                 assert!(!view.nodes[&to].reseeded, "node {to} lost its store");
+                // Nobody who stays gives the lead to a node that would have to hand it on.
+                let [by, heir] = [from, to].map(|node| view.nodes[&node]);
+                assert!(
+                    !settings.drains || !heir.draining || by.draining || by.reseeded,
+                    "node {to} is to go and gets the lead of {id} from node {from}, which stays"
+                );
             }
         }
     }

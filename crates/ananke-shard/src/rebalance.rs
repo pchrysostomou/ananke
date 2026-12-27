@@ -614,13 +614,16 @@ impl<'a> Plan<'a> {
     }
 
     /// Who leads `range` once `from`, which leads it now, has handed over: the voter that leads the
-    /// fewest. A quarantined one cannot lead, one on a silent node might not, and one on a node
-    /// that is to go comes last.
+    /// fewest. A quarantined one cannot lead, and one on a silent node might not. One on a node that
+    /// is to go would have to hand it on again. It comes last, and only where `from` has to go itself:
+    /// where `from` stays, the move is for the balance alone and can wait.
+    // PROPOSED(D-NNN): that a move for the balance waits.
     fn heir(&self, range: &RangeView, from: ServerId) -> Option<ServerId> {
+        let stays = self.view.nodes.get(&from).is_some_and(|node| node.usable());
         let others = range.voters.iter().filter(|voter| **voter != from);
         others
             .filter_map(|voter| Some((*voter, self.view.nodes.get(voter)?)))
-            .filter(|(_, node)| !node.reseeded && !node.silent)
+            .filter(|(_, node)| !node.reseeded && !node.silent && !(stays && node.draining))
             .min_by_key(|(id, node)| (node.draining, self.leaders.get(id).copied(), *id))
             .map(|(id, _)| id)
     }
@@ -1148,6 +1151,35 @@ mod tests {
         );
         change(&mut view, 2, |range| range.leader = Some(N2));
         assert_eq!(next(&view), [moves(2, N3, N4)]);
+    }
+
+    /// Node 1 leads every range and has the most replicas, node 2 is silent and node 3 is to go. Node 1
+    /// is full, so nothing is taken off node 3 now, and the balance is next. It begins no move for
+    /// which node 3 would have to lead, and takes the range that node 5 can lead.
+    ///
+    /// Where node 1 has to go itself node 3 may lead. No step asks for that today, since the replica
+    /// that does not lead goes first.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_move_for_the_balance_has_no_node_that_is_to_go_lead() {
+        let mut view = led(5, 5, |_| N1);
+        node(&mut view, N2).silent = true;
+        node(&mut view, N3).draining = true;
+        for (id, to) in [(5, N4), (6, N5)] {
+            under_way(&mut view, id, Pending::Move { from: N3, to });
+        }
+        assert_eq!(next(&view), [], "only node 3 could lead, and it is to go");
+        change(&mut view, 3, |range| {
+            range.voters = BTreeSet::from([N1, N2, N5]);
+        });
+        assert_eq!(next(&view), [hands(3, N1, N5)]);
+        let heir = |view: &View| {
+            let plan = Plan::new(view, &Settings::default());
+            plan.heir(&view.ranges[&RangeId(2)], N1)
+        };
+        assert_eq!(heir(&view), None);
+        node(&mut view, N1).draining = true;
+        assert_eq!(heir(&view), Some(N3));
     }
 
     #[test]
