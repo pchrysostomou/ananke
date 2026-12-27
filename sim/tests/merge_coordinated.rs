@@ -24,8 +24,8 @@ use ananke_sim::shard::{meta_convergence_bound, meta_lags_of};
 use ananke_sim::{seeds, sweep};
 
 /// The longest that it may take from the begin of an attempt, or of a freeze that came after it, until
-/// both ranges serve again, where every leader stays. The most of 1,000 runs was 2.45 s with a late begin,
-/// 2.41 s with a late freeze, and 1.44 s where nothing goes wrong.
+/// both ranges serve again, where every leader stays. The most of 1,000 runs was 2.42 s with a late freeze,
+/// 1.47 s with a late begin, and 1.36 s with a replica down.
 const SERVES: Duration = Duration::from_secs(3);
 /// The same where a leader is lost. The most was 2.77 s, with the leader lost at the abort. The leader
 /// of a frozen range asks once in every wait, which is a second here. So the bound has room for one more
@@ -92,11 +92,11 @@ enum End {
     GivenUp,
 }
 
-/// The same where nothing goes wrong and the attempt is completed. The most of 1,000 runs was 0.83 s.
+/// The same where nothing goes wrong and the attempt is completed. The most of 1,000 runs was 0.47 s.
 // D-NNN
 const SERVES_COMPLETED: Duration = Duration::from_millis(1500);
 /// The longest that it may take from the first server that has taken the right range in until the meta range
-/// names the left one for the keys of both. The most of 1,000 runs was 0.73 s.
+/// names the left one for the keys of both. The most of 1,000 runs was 0.42 s.
 // D-NNN
 const NAMED: Duration = Duration::from_millis(1500);
 
