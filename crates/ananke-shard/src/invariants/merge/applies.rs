@@ -1,0 +1,489 @@
+//! Check 11: a merge applies only where its preconditions hold (SHARD.md §8).
+//!
+//! The left range L takes its right neighbour R in with one entry of its own log, `Merge`. That entry
+//! rests on a freeze: an entry `Subsume` in R's log at an index `f`, after which R changes no more.
+//! Every replica of L that takes R in traces a [`TraceEvent::RangeMerged`]. The fold asks five things
+//! of each ([`Precondition`]).
+//!
+//! It asks them of the trace and not of the entry. The entry carries what the coordinator believed, and a
+//! coordinator that is wrong writes an entry that agrees with itself.
+//!
+//! What the trace does not say yet is asked again as the run goes on ([`Applies::open`]): a node can fail
+//! between an apply and its record, and then a later record has the value.
+// D-NNN
+
+use ananke_env::TraceEvent;
+use ananke_env::sim::TraceRecord;
+use ananke_raft::steps::Map;
+
+use crate::invariants::Descriptors;
+use crate::invariants::configurations::{Candidate, Configurations};
+
+/// What must hold where a replica of L takes R in.
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Precondition {
+    /// Some replica of R was frozen by the entry that the merge names, for this attempt and at the
+    /// generation that the merge gives to R.
+    Frozen,
+    /// L ended where R began.
+    Adjacent,
+    /// Both had the same voters, L just before the merge and R at its freeze, and neither was
+    /// changing them.
+    SameVoters,
+    /// No replica of R ever shows a generation above that of the freeze. A change of R's voters
+    /// that was in flight there would give it one.
+    NothingAfter,
+    /// The node's own replica of R had applied its log as far as the freeze. If it had not, this
+    /// replica of L lacks what R had committed before it.
+    RightApplied,
+}
+
+/// One merge as one node traced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Merged {
+    node: u64,
+    left: u64,
+    index: u64,
+    right: u64,
+    frozen_at: u64,
+}
+
+/// Check 11's fold.
+// D-NNN
+#[derive(Clone, Debug, Default)]
+pub struct Applies {
+    /// The freezes that a replica has traced, by the range and the index: into which range, for which
+    /// attempt and at which generation.
+    freezes: Map<(u64, u64), (u64, u64, u64)>,
+    /// The highest generation that any replica of a range has shown.
+    highest: Map<u64, u64>,
+    /// How far each node's replica of each range has applied its log, as its last record has it.
+    applied: Map<(u64, u64), u64>,
+    /// The ranges that a merge has taken, each with its generation there.
+    taken: Map<u64, u64>,
+    /// The merges whose spans or voters the trace does not have yet.
+    open: Vec<Merged>,
+    judged: usize,
+    first: Option<String>,
+    broken: Map<Precondition, String>,
+}
+
+impl Applies {
+    /// Folds one record. `descriptors` and `configurations` have it already.
+    pub(in crate::invariants) fn push(
+        &mut self,
+        record: &TraceRecord,
+        descriptors: &Descriptors,
+        configurations: &Configurations,
+    ) {
+        let node = record.node.map(|node| u64::from(node.get()));
+        match &record.event {
+            TraceEvent::RangeSubsumed {
+                range,
+                into,
+                begun,
+                index,
+                generation,
+                ..
+            } => {
+                let freeze = (*into, *begun, *generation);
+                self.freezes.entry((*range, *index)).or_insert(freeze);
+            }
+            TraceEvent::RangeDescriptor {
+                range,
+                applied,
+                generation,
+                ..
+            } => {
+                if let Some(node) = node {
+                    self.applied.insert((node, *range), *applied);
+                }
+                let highest = self.highest.entry(*range).or_default();
+                *highest = (*highest).max(*generation);
+                self.nothing_after(*range);
+            }
+            TraceEvent::RaftApply {
+                server,
+                range,
+                index,
+                ..
+            } => {
+                self.applied.insert((*server, *range), *index);
+            }
+            TraceEvent::RangeMerged {
+                range,
+                right,
+                begun,
+                index,
+                right_index,
+                right_generation,
+                right_applied,
+            } => {
+                let merged = Merged {
+                    node: node.unwrap_or_default(),
+                    left: *range,
+                    index: *index,
+                    right: *right,
+                    frozen_at: *right_index,
+                };
+                self.taken.entry(*right).or_insert(*right_generation);
+                self.rests_on_a_freeze(merged, (*range, *begun, *right_generation));
+                self.right_is_here(merged, *right_applied);
+                self.nothing_after(*right);
+                self.open.push(merged);
+            }
+            _ => return,
+        }
+        if !self.open.is_empty() {
+            let open = std::mem::take(&mut self.open);
+            for merged in open {
+                match self.fits(merged, descriptors, configurations) {
+                    Some(()) => self.judged += 1,
+                    None => self.open.push(merged),
+                }
+            }
+        }
+    }
+
+    fn rests_on_a_freeze(&mut self, merged: Merged, expected: (u64, u64, u64)) {
+        let freeze = self.freezes.get(&(merged.right, merged.frozen_at)).copied();
+        if freeze != Some(expected) {
+            let (into, begun, generation) = expected;
+            let what = format!(
+                "it rests on a freeze of range {} at index {} for the attempt {begun} of range {into}, at \
+                 generation {generation}, and the trace has {freeze:?} there",
+                merged.right, merged.frozen_at
+            );
+            self.fail(Precondition::Frozen, merged, &what);
+        }
+    }
+
+    fn right_is_here(&mut self, merged: Merged, said: u64) {
+        let traced = (self.applied.get(&(merged.node, merged.right)).copied()).unwrap_or_default();
+        if said < merged.frozen_at || traced < merged.frozen_at {
+            let what = format!(
+                "its own replica of range {} had applied {said} by the merge's record and {traced} by its \
+                 own, below the freeze at {}",
+                merged.right, merged.frozen_at
+            );
+            self.fail(Precondition::RightApplied, merged, &what);
+        }
+    }
+
+    /// Whether the two ranges fitted. Nothing where the trace cannot say yet.
+    fn fits(
+        &mut self,
+        merged: Merged,
+        descriptors: &Descriptors,
+        configurations: &Configurations,
+    ) -> Option<()> {
+        let before = merged.index.checked_sub(1)?;
+        let left = descriptors.at(merged.left, before)?;
+        let right = descriptors.at(merged.right, merged.frozen_at)?;
+        let in_force = |range, index| {
+            (configurations.applied_to(range, index)).then(|| configurations.at(range, index))?
+        };
+        let voters = (
+            in_force(merged.left, before)?,
+            in_force(merged.right, merged.frozen_at)?,
+        );
+        let apart = (left.end != right.start).then(|| {
+            format!(
+                "range {} ended at {:?} and range {} began at {:?}",
+                merged.left, left.end, merged.right, right.start
+            )
+        });
+        let sorted = |one: &Candidate| {
+            let mut voters = one.voters.clone();
+            voters.sort_unstable();
+            (one.joint, voters)
+        };
+        let (of_left, of_right) = (sorted(voters.0), sorted(voters.1));
+        let differ = (of_left != of_right || of_left.0).then(|| {
+            let shown = |(joint, voters): (bool, Vec<u64>)| {
+                format!("{}{voters:?}", if joint { "changing " } else { "" })
+            };
+            format!(
+                "range {} had the voters {} and range {} had {} at its freeze",
+                merged.left,
+                shown(of_left.clone()),
+                merged.right,
+                shown(of_right.clone())
+            )
+        });
+        if let Some(what) = apart {
+            self.fail(Precondition::Adjacent, merged, &what);
+        }
+        if let Some(what) = differ {
+            self.fail(Precondition::SameVoters, merged, &what);
+        }
+        Some(())
+    }
+
+    fn nothing_after(&mut self, range: u64) {
+        let (Some(taken), Some(highest)) = (self.taken.get(&range), self.highest.get(&range))
+        else {
+            return;
+        };
+        if highest > taken {
+            let what = format!(
+                "range {range} was taken in at generation {taken}, and a replica of it shows {highest}"
+            );
+            self.broken(Precondition::NothingAfter, what);
+        }
+    }
+
+    fn fail(&mut self, clause: Precondition, merged: Merged, what: &str) {
+        let Merged {
+            node,
+            left,
+            index,
+            right,
+            ..
+        } = merged;
+        self.broken(
+            clause,
+            format!("node {node} took range {right} into range {left} at index {index}: {what}"),
+        );
+    }
+
+    fn broken(&mut self, clause: Precondition, what: String) {
+        self.first.get_or_insert_with(|| what.clone());
+        self.broken.entry(clause).or_insert(what);
+    }
+
+    /// How many merges the fold has judged whole, counted for each node.
+    #[must_use]
+    pub const fn judged(&self) -> usize {
+        self.judged
+    }
+
+    /// How many it has not, since the trace does not have the spans or the voters.
+    #[must_use]
+    pub const fn open(&self) -> usize {
+        self.open.len()
+    }
+
+    /// Whether every merge had what it rests on.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, in words naming it.
+    pub fn verdict(&self) -> Result<(), String> {
+        self.first.clone().map_or(Ok(()), Err)
+    }
+
+    /// The first violation of one precondition, whatever the others found before it.
+    ///
+    /// # Errors
+    ///
+    /// The violation, in words naming it.
+    pub fn verdict_of(&self, clause: Precondition) -> Result<(), String> {
+        self.broken.get(&clause).cloned().map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ananke_env::{Instant, NodeId, RangeCause, RangeState};
+    use ananke_raft::apply::user_key;
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::invariants::{Checker, Fold};
+
+    const L: u64 = 2;
+    const R: u64 = 3;
+    /// The attempt's index in L's log, the freeze's in R's, and the merge's in L's.
+    const BEGUN: u64 = 3;
+    const FROZEN_AT: u64 = 5;
+    const MERGED_AT: u64 = 7;
+
+    fn record(node: u64, event: TraceEvent) -> TraceRecord {
+        TraceRecord {
+            at: Instant::from_nanos(0),
+            decided: Instant::from_nanos(0),
+            node: Some(NodeId::new(u32::try_from(node).expect("small"))),
+            event,
+        }
+    }
+
+    fn created(node: u64, range: u64, span: (&[u8], &[u8]), voters: &[u64]) -> TraceRecord {
+        let event = TraceEvent::RangeCreated {
+            range,
+            cause: RangeCause::Bootstrap,
+            parent: None,
+            start: user_key(span.0),
+            end: user_key(span.1),
+            generation: 1,
+            voters: voters.to_vec(),
+            floor_index: 0,
+            floor_term: 0,
+            incarnation: 1,
+        };
+        record(node, event)
+    }
+
+    fn shows(
+        node: u64,
+        range: u64,
+        span: (&[u8], &[u8]),
+        (applied, generation): (u64, u64),
+        state: RangeState,
+    ) -> TraceRecord {
+        let event = TraceEvent::RangeDescriptor {
+            range,
+            index: applied,
+            applied,
+            start: user_key(span.0),
+            end: user_key(span.1),
+            generation,
+            voters: vec![1, 2, 3],
+            state,
+        };
+        record(node, event)
+    }
+
+    /// What a run can have wrong.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Wrong {
+        Nothing,
+        NoFreeze,
+        OtherAttempt,
+        Gap,
+        OtherVoters,
+        RaisedBefore,
+        RaisedAfter,
+        SaysBehind,
+        TracedBehind,
+    }
+
+    /// L takes R in on node 1, with `wrong`.
+    fn run(wrong: Wrong) -> Vec<TraceRecord> {
+        let left: (&[u8], &[u8]) = (b"a", b"m");
+        let right: (&[u8], &[u8]) = (if wrong == Wrong::Gap { b"n" } else { b"m" }, b"z");
+        let voters: &[u64] = if wrong == Wrong::OtherVoters {
+            &[1, 2, 4]
+        } else {
+            &[1, 2, 3]
+        };
+        let mut records = Vec::new();
+        for node in [1, 2, 3] {
+            records.push(created(node, L, left, &[1, 2, 3]));
+            records.push(created(node, R, right, voters));
+        }
+        let merging = RangeState::Merging {
+            right: R,
+            right_generation: 1,
+            begun: BEGUN,
+        };
+        records.push(shows(1, L, left, (BEGUN, 1), merging));
+        let begun = if wrong == Wrong::OtherAttempt {
+            9
+        } else {
+            BEGUN
+        };
+        let subsumed = RangeState::Subsumed {
+            into: L,
+            into_start: Bytes::from_static(b"a"),
+            begun,
+            index: FROZEN_AT,
+        };
+        let applied = FROZEN_AT - u64::from(wrong == Wrong::TracedBehind);
+        if wrong != Wrong::NoFreeze {
+            let event = TraceEvent::RangeSubsumed {
+                range: R,
+                into: L,
+                begun,
+                index: FROZEN_AT,
+                generation: 1,
+                voters: voters.to_vec(),
+            };
+            records.push(record(2, event));
+            records.push(shows(2, R, right, (FROZEN_AT, 1), subsumed.clone()));
+        }
+        records.push(shows(1, R, right, (applied, 1), subsumed));
+        let raised = shows(3, R, right, (FROZEN_AT + 1, 2), RangeState::Live);
+        if wrong == Wrong::RaisedBefore {
+            records.push(raised.clone());
+        }
+        let merged = TraceEvent::RangeMerged {
+            range: L,
+            right: R,
+            begun: BEGUN,
+            index: MERGED_AT,
+            right_index: FROZEN_AT,
+            right_generation: 1,
+            right_applied: FROZEN_AT - u64::from(wrong == Wrong::SaysBehind),
+        };
+        records.push(record(1, merged));
+        if wrong == Wrong::RaisedAfter {
+            records.push(raised);
+        }
+        records
+    }
+
+    fn fold(records: &[TraceRecord]) -> Checker {
+        let mut checker = Checker::new(true);
+        for record in records {
+            checker.push(record);
+        }
+        checker
+    }
+
+    /// **Each precondition is asked by itself.** One thing is wrong in each run, and the clause that names it
+    /// speaks, and no other one.
+    // D-NNN
+    #[test]
+    fn a_merge_that_lacks_one_precondition_is_named_by_it_alone() {
+        use Precondition::{Adjacent, Frozen, NothingAfter, RightApplied, SameVoters};
+        let clauses = [Frozen, Adjacent, SameVoters, NothingAfter, RightApplied];
+        let cases = [
+            (Wrong::Nothing, None),
+            (Wrong::NoFreeze, Some(Frozen)),
+            (Wrong::OtherAttempt, Some(Frozen)),
+            (Wrong::Gap, Some(Adjacent)),
+            (Wrong::OtherVoters, Some(SameVoters)),
+            (Wrong::RaisedBefore, Some(NothingAfter)),
+            (Wrong::RaisedAfter, Some(NothingAfter)),
+            (Wrong::SaysBehind, Some(RightApplied)),
+            (Wrong::TracedBehind, Some(RightApplied)),
+        ];
+        for (case, (wrong, named)) in cases.into_iter().enumerate() {
+            let checker = fold(&run(wrong));
+            let applies = checker.applies();
+            assert_eq!((applies.judged(), applies.open()), (1, 0), "case {case}");
+            let spoke = clauses.map(|clause| applies.verdict_of(clause).is_err());
+            let expected = clauses.map(|clause| Some(clause) == named);
+            assert_eq!(spoke, expected, "case {case}: {:?}", applies.verdict());
+            let verdict = checker.verdict_of(Fold::MergeApplies);
+            assert_eq!(verdict.is_err(), named.is_some(), "case {case}");
+            if let Err(fault) = verdict {
+                assert!(fault.starts_with(Fold::MergeApplies.words()), "{fault}");
+            }
+        }
+    }
+
+    /// What the trace cannot say yet waits: without R's creation nobody knows R's voters.
+    // D-NNN
+    #[test]
+    fn a_merge_whose_voters_the_trace_does_not_have_waits_for_them() {
+        let (creations, others): (Vec<_>, Vec<_>) = run(Wrong::OtherVoters)
+            .into_iter()
+            .partition(|record| matches!(record.event, TraceEvent::RangeCreated { range: R, .. }));
+        let mut checker = fold(&others);
+        assert_eq!(
+            (checker.applies().judged(), checker.applies().open()),
+            (0, 1)
+        );
+        assert_eq!(checker.applies().verdict(), Ok(()));
+        for record in &creations {
+            checker.push(record);
+        }
+        // The merge's record once more, as the second replica of L would trace it.
+        checker.push(others.last().expect("records"));
+        let voters = checker.applies().verdict_of(Precondition::SameVoters);
+        assert!(voters.is_err(), "{voters:?}");
+    }
+}
