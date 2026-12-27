@@ -147,8 +147,8 @@ pub trait Host {
         lease: bool,
     ) -> Boxed<'_, io::Result<()>>;
 
-    /// A read this server will not serve: it stopped leading first. If the range has left the node
-    /// there is nothing to answer here: the host did that when it gave the replica up (D-267).
+    /// A read this server will not serve: it stopped leading first, or the range stands still when
+    /// the read's turn comes (D-267).
     fn read_dropped(&self, range: RangeId, id: u64) -> Boxed<'_, ()>;
 
     /// A proposal or a read refused because this server is not `range`'s leader.
@@ -1349,16 +1349,19 @@ impl<E: Environment, H: Host> Node<E, H> {
         Ok(())
     }
 
-    /// Serves the read whose turn has come, if this node still leads its range. What the loop did
-    /// since the core confirmed it can have ended the office, as a tick can, or taken the range
-    /// away, as the replay of what a range held can. Then the read is answered as the core answers
-    /// those that it still holds when its office ends, confirmed or not: the client asks the next
-    /// leader. What the range has become otherwise, by a split or a merge, the host looks up when
-    /// it serves the read ([`Host::read_ready`]), for this one as for every other.
+    /// Serves the read whose turn has come, if this node still leads its range and the range does
+    /// not stand still. Both held when the core confirmed the read. A tick that went before it can
+    /// have ended the office. And what the range held behind the read can have been stepped in the
+    /// same event, and with it the hold for a removal, a merge or an install: another task takes
+    /// the range's keys away from then on, so nothing may be read there any more. The read is
+    /// answered then as the core answers those that it still holds when its office ends,
+    /// confirmed or not: the client asks the next leader. What a split has made of the range the
+    /// host looks up as it serves the read ([`Host::read_ready`]), for this one as for every other.
     // D-267: a tick that is due goes before the next read.
     async fn serve_in_turn(&mut self, read: Confirmed) -> io::Result<()> {
         let core = self.cores.core(read.range);
-        if core.is_some_and(|core| core.role() == Role::Leader) {
+        let leads = core.is_some_and(|core| core.role() == Role::Leader);
+        if leads && !self.cores.stands_still(read.range) {
             return self.serve_read(read).await;
         }
         self.host.read_dropped(read.range, read.id).await;
@@ -1698,6 +1701,9 @@ mod tests {
     use super::*;
     use crate::frame::decode;
     use crate::round::Stamps;
+
+    // D-267
+    mod reads;
 
     const R1: RangeId = RangeId(1);
     const R2: RangeId = RangeId(2);
