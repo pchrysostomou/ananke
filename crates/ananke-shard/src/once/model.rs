@@ -72,7 +72,10 @@ const THAW: u8 = 5;
 const OWN: u8 = 6;
 /// The range takes in again what a [`SPLIT`] took from it.
 const BACK: u8 = 7;
-const KINDS: u8 = 8;
+/// The write as [`entry`] makes it where the leader has applied the merge: with the generation that
+/// the client named. Every other leader appends [`WRITE`], which counts as named at 0.
+const NAMED: u8 = 8;
+const KINDS: u8 = 9;
 
 const fn kind(entry: u8) -> u8 {
     entry % KINDS
@@ -86,6 +89,12 @@ const fn term_of(entry: u8) -> u8 {
 fn last_of_merge(log: &[u8]) -> Option<u8> {
     let of_merge = |what: &u8| matches!(*what, FREEZE | THAW);
     log.iter().rev().map(|entry| kind(*entry)).find(of_merge)
+}
+
+/// Whether the key is away by `log`: the last entry that moved it.
+fn last_split(log: &[u8]) -> Option<u8> {
+    let moved = |entry: &&u8| matches!(kind(**entry), SPLIT | BACK);
+    log.iter().rev().find(moved).map(|entry| kind(*entry))
 }
 
 /// The rules that a run has. Without one, the code before D-249 decides in its place.
@@ -146,6 +155,16 @@ struct Budget {
     freezes: u8,
     /// How often the right half may be frozen so that the range takes it in again.
     backs: u8,
+    /// Before the run begins the range has split and taken its half back. Every log has that, one
+    /// server has applied it, and the client knows of it: its write names the merge's generation.
+    ahead: bool,
+}
+
+impl Budget {
+    /// The generation that the write names under its first number.
+    fn names(self) -> u64 {
+        if self.ahead { 3 } else { 1 }
+    }
 }
 
 const QUIET: Budget = Budget {
@@ -158,6 +177,7 @@ const QUIET: Budget = Budget {
     merge: false,
     freezes: 0,
     backs: 0,
+    ahead: false,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -203,7 +223,15 @@ impl Node {
 
     /// Whether the key is in the right half, by what it has applied.
     fn has_split(&self) -> bool {
-        self.has_applied(SPLIT) && !self.has_applied(BACK)
+        last_split(&self.log[..usize::from(self.applied)]) == Some(SPLIT)
+    }
+
+    /// Whether the fence refuses the write in the form `what`, by the merges that it has applied.
+    /// [`NAMED`] names the generation of the first one.
+    fn fences(&self, what: u8) -> bool {
+        let applied = &self.log[..usize::from(self.applied)];
+        let merges = applied.iter().filter(|entry| kind(**entry) == BACK);
+        merges.count() > usize::from(what == NAMED)
     }
 
     fn has_applied(&self, what: u8) -> bool {
@@ -261,15 +289,18 @@ enum Says {
     Frozen,
     /// The range holds the key again, and the write is from before that.
     Fenced,
+    /// A replica's refusal for its span, from before the merge that the client knows of.
+    Behind,
 }
 
-const SAYS: [Says; 6] = [
+const SAYS: [Says; 7] = [
     Says::NotLeader,
     Says::Span,
     Says::Unheld,
     Says::Done,
     Says::Frozen,
     Says::Fenced,
+    Says::Behind,
 ];
 
 /// How many things a server can say: that many bits of [`State::said`] belong to one slot.
@@ -282,7 +313,7 @@ const ASKED: RangeId = RangeId(2);
 impl Says {
     /// The descriptors in the refusal of a server: its own of the range that was asked, and that of
     /// the range which has the key now, where it has them.
-    fn refusal(self, merge: bool) -> Vec<RangeDescriptor> {
+    fn refusal(self, left: Budget) -> Vec<RangeDescriptor> {
         let held = |range, start, end, generation| RangeDescriptor {
             range,
             start: Bytes::from_static(start),
@@ -293,8 +324,13 @@ impl Says {
             since: 0,
         };
         match self {
-            Says::Span if merge => vec![held(RangeId(1), b"a", b"z", 2)],
-            Says::Span => vec![held(ASKED, b"g", KEY, 2), held(RangeId(3), KEY, b"z", 2)],
+            Says::Span if left.merge => vec![held(RangeId(1), b"a", b"z", 2)],
+            Says::Span if left.ahead => {
+                vec![held(ASKED, b"g", KEY, 4), held(RangeId(4), KEY, b"z", 4)]
+            }
+            Says::Span | Says::Behind => {
+                vec![held(ASKED, b"g", KEY, 2), held(RangeId(3), KEY, b"z", 2)]
+            }
             Says::Frozen => vec![RangeDescriptor {
                 state: RangeState::Subsumed {
                     into: 1,
@@ -315,9 +351,11 @@ impl Says {
     fn reply(self) -> Reply {
         match self {
             Says::NotLeader => Reply::NotLeader { leader: None },
-            Says::Span | Says::Unheld | Says::Frozen | Says::Fenced => Reply::RangeMismatch {
-                descriptors: Vec::new(),
-            },
+            Says::Span | Says::Unheld | Says::Frozen | Says::Fenced | Says::Behind => {
+                Reply::RangeMismatch {
+                    descriptors: Vec::new(),
+                }
+            }
             Says::Done => Reply::Outcome(Outcome::Done),
         }
     }
@@ -469,6 +507,13 @@ impl State {
             under: (0, 0),
             left,
         };
+        if left.ahead {
+            for node in &mut state.nodes {
+                node.log[..2].copy_from_slice(&[KINDS + SPLIT, KINDS + BACK]);
+            }
+            state.nodes[0].applied = 2;
+            state.done = state.nodes[0].log;
+        }
         state.send(first);
         state
     }
@@ -510,11 +555,14 @@ impl State {
     fn effects(&self, rules: Rules) -> Vec<u8> {
         let (mut frozen, mut away, mut later) = (false, false, Vec::new());
         let mut effects = Vec::new();
+        let mut merges = 0;
         for entry in self.done.into_iter().take_while(|entry| *entry != 0) {
             match kind(entry) {
                 SPLIT => away = true,
-                BACK => away = false,
+                BACK => (away, merges) = (false, merges + 1),
                 _ if away => {}
+                NAMED if merges > 1 && rules.fence.1 => {}
+                NAMED => effects.push(10),
                 // The write under its first number is from before the merge.
                 WRITE
                     if self.done.iter().any(|entry| kind(*entry) == BACK) && !self.stood(entry) =>
@@ -660,15 +708,18 @@ impl State {
         if rules.record && (node.stands() || node.frozen() && node.record.is_some()) {
             return None;
         }
+        let knows = node.has_applied(BACK);
         if node.has_split() {
-            self.says(slot, at, Says::Span);
+            let behind = self.left.ahead && !knows;
+            self.says(slot, at, if behind { Says::Behind } else { Says::Span });
             return Some(());
         }
         if node.frozen() {
             self.says(slot, at, Says::Frozen);
             return Some(());
         }
-        if rules.fence.0 && node.has_applied(BACK) {
+        let named = if self.left.ahead { NAMED } else { WRITE };
+        if rules.fence.0 && node.fences(named) {
             self.says(slot, at, Says::Fenced);
             return Some(());
         }
@@ -683,7 +734,7 @@ impl State {
             self.says(slot, at, Says::NotLeader);
             return Some(());
         }
-        let place = self.append(n, WRITE)?;
+        let place = self.append(n, if knows { named } else { WRITE })?;
         self.nodes[n].record = Some(place);
         self.nodes[n].owes = Some(place);
         Some(())
@@ -709,14 +760,17 @@ impl State {
         // A server that does not lead names another one, and one without the range is not asked
         // again. The right half can be led by the server that refused, and a frozen range serves
         // again at the server that said so.
-        let may_stay = matches!(says, Says::Span | Says::Frozen | Says::Fenced);
+        let may_stay = matches!(
+            says,
+            Says::Span | Says::Frozen | Says::Fenced | Says::Behind
+        );
         if self.client != Client::Waits || (from_target && next == from && !may_stay) {
             return None;
         }
         let is_last = match (says, rules.frozen) {
             (Says::Frozen, Frozen::Final) => true,
             (Says::Frozen, Frozen::FinalOnceMerged) => self.is_merged(),
-            _ => is_final(&says.refusal(self.left.merge), ASKED, 1, KEY),
+            _ => is_final(&says.refusal(self.left), ASKED, self.left.names(), KEY),
         };
         match says {
             Says::NotLeader => self.send(next),
@@ -767,7 +821,8 @@ impl State {
                 let node = self.nodes[usize::from(at)];
                 if self.left.merge
                     || !node.leads
-                    || node.log.iter().any(|entry| kind(*entry) == SPLIT)
+                    || last_split(&node.log) == Some(SPLIT)
+                    || (!self.left.ahead && last_split(&node.log).is_some())
                 {
                     return None;
                 }
@@ -868,13 +923,15 @@ impl State {
                     return None;
                 }
                 let (split, frozen) = (node.has_split(), node.frozen());
-                let fenced = rules.fence.1 && node.has_applied(BACK);
+                let fenced = rules.fence.1 && node.fences(kind(self.done[next]));
                 node.applied += 1;
                 let entry = self.done[next];
                 let owed = node
                     .owes
                     .take_if(|(index, _)| usize::from(*index) == next + 1);
-                if matches!(kind(entry), SPLIT | THAW) && self.right.is_none() {
+                // The half of the split from before the run has been taken in.
+                let past = self.left.ahead && next == 0;
+                if matches!(kind(entry), SPLIT | THAW) && self.right.is_none() && !past {
                     state.right = Some(at);
                 }
                 if owed.is_some_and(|(_, term)| term == term_of(entry)) {
@@ -1624,4 +1681,99 @@ fn a_range_that_takes_its_right_half_back_refuses_what_came_before() {
             assert!(!found.finds(Harm::TwoNumbers), "{what}");
         }
     }
+}
+
+/// The merge is over, and the write's client knows of it. A server that has not applied it can lead.
+const AHEAD: Budget = Budget {
+    sends: 2,
+    elections: 1,
+    compactions: 0,
+    given_up: 0,
+    ahead: true,
+    ..QUIET
+};
+
+/// The state after `steps`, each of which has to be possible.
+fn walk(mut state: State, steps: &[Step]) -> State {
+    for step in steps {
+        state = state.after(ALL, *step).unwrap_or_else(|| panic!("{step}"));
+    }
+    state
+}
+
+/// Without a generation in its entry a write is refused behind the merge, also one whose client
+/// knew of the merge before the leader had applied it. That refusal is not final, so the client
+/// keeps the number. No order of events gives the write an effect under two numbers. Two servers can
+/// each propose it under its one number after a change of leader, as they can without a merge (#21).
+#[test]
+fn a_client_ahead_of_a_leader_that_lags_keeps_its_number() {
+    let (number, to) = (0, 1);
+    let refused = walk(
+        State::start(to, AHEAD),
+        &[
+            Step::Elect { who: to, with: 2 },
+            Step::Request { number, to },
+            Step::Copy { from: to, to: 2 },
+            Step::Apply(to),
+            Step::Apply(to),
+            Step::Apply(to),
+        ],
+    );
+    assert_eq!(
+        kind(refused.done[2]),
+        WRITE,
+        "the leader left the generation out"
+    );
+    assert!(
+        refused.effects(ALL).is_empty(),
+        "the entry applied as nothing"
+    );
+    let (says, from, next) = (Says::Fenced, to, to);
+    let answered = Step::Answer {
+        number,
+        from,
+        says,
+        next,
+    };
+    let again = walk(refused, &[answered]);
+    assert_eq!(
+        (again.client, again.number, again.range_right),
+        (Client::Waits, 0, false)
+    );
+    // The server has a record of the entry, so this try meets silence there.
+    assert!(again.after(ALL, Step::Request { number, to }).is_none());
+
+    let found = Search::of(ALL, AHEAD).run("a client ahead of its leader");
+    assert!(!found.finds(Harm::TwoNumbers) && !found.finds(Harm::NotThere));
+    assert!(found.finds(Harm::OneNumber), "two servers propose it (#21)");
+}
+
+/// The client of a late copy goes on under a new number once the fence has refused its write.
+#[test]
+fn the_refusal_of_the_fence_ends_the_number() {
+    let (number, to) = (0, 0);
+    let (says, from, next) = (Says::Fenced, to, to);
+    let state = walk(
+        State::start(to, TAKEN_BACK),
+        &[
+            Step::Split(to),
+            Step::Copy { from: to, to: 1 },
+            Step::Apply(to),
+            Step::FreezeRight,
+            Step::TakeBack(to),
+            Step::Copy { from: to, to: 1 },
+            Step::Apply(to),
+            Step::Request { number, to },
+            Step::Answer {
+                number,
+                from,
+                says,
+                next,
+            },
+        ],
+    );
+    assert_eq!(
+        (state.client, state.number, state.range_right),
+        (Client::Waits, 1, true)
+    );
 }
