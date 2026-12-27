@@ -50066,8 +50066,8 @@ only a slow server can win, and 2 s beside one that a fast server can win, also 
 row are read one after the other. A range that nobody can win for another reason has true time. A run does not go on for a range that no
 client wrote to since the heal, and it ends with the first range that has no time left. Each of these tests is red without its rule.
 `seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock` holds the driver, and asserts what the seed is about: when
-2 s are over range 44 has a leader and no replica on node 3, which gets it from the third election in range 2. Each sweep prints the runs that went on
-and asserts that they are few.
+2 s are over range 44 has a leader and no replica on node 3, which gets it from the third election in range 2. Each sweep prints the
+runs that went on and asserts that they are few.
 
 **Measured on the correct system, seeds 0 to 999.** None of the one-group, the node's and the sharded sweep's runs goes on, and all
 3,000 traces have the hash that they had. On the sharded sweep's plain schedule one run goes on, seed 577, for 0.4 s: its key `k02` is
@@ -50076,12 +50076,14 @@ whole trace of before. So a sweep fails if more than two of its runs and one in 
 
 **The broken variants are caught as often as before.** Every test of the binaries `raft`, `node` and `shard` ran alone at 1,000 seeds on
 the tree before and on this one, and no rate moved. A run of one variant goes on: `ResetTimerOnAnyRpc` in the one-group scenario, on five
-of 1,000 seeds and on the pinned seed 2605. It is caught on 356 seeds with the rule and without it. `SharedSnapshotDir` on the node
+of 1,000 seeds and on the pinned seed 2605. These six runs end 5.9 to 8.0 s after the heal without a write, and fail by this bound
+itself. The variant is caught on 356 seeds with the rule and without it. `SharedSnapshotDir` on the node
 breaks the write bound on 20 of 100 seeds both times, and `ClientIgnoresMismatch` on 13 of 1,500 uniform seeds of the sharded sweep.
 
 **What it costs.** Only a run with a slow clock is read twice, by the driver and by the check. On two machines, each with the three sweeps
 of before and after in turn at 1,000 seeds, the CPU seconds moved by -0.4 % and -0.9 % in the one-group sweep, by +1.0 % and +1.7 % in the
-node's and by +0.1 % and 0.0 % in the sharded one.
+node's and by +0.1 % and 0.0 % in the sharded one. This was measured while rule 1 still counted a voter without a replica. The rule is
+read only in a run with a slow clock where a write took longer than 2 s or is missing.
 
 **Not covered.** A learner that has the whole log counts as a server that can win, so a range with a fast one keeps the 2 s although only
 a slow server can win it. A node that got the range that was split by a snapshot from behind the split never applies it, and the right
