@@ -50275,6 +50275,142 @@ with the mark at *never* (runs 52166892928 and 52166909242).
 - An old R stays while its node can reach neither `meta` nor the merged range's leader. It asks again every two seconds.
 - The runs are directed: each cuts and heals at its own moment. The sweep with merges (M11) draws them.
 
+## D-NNN — A replica that cannot apply a merge stands still, answers as a placeholder does and is brought on within 4 s, and a server joins a merged range only behind its last merge (RAFT.md §1, SHARD.md §5 to §8, §10; Stage E, M8b; after D-208, D-223, D-234, D-256, D-260 and the entry of the merge)
+
+**Decided 2026-12-27** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**The words.** A merge makes one range of two neighbours. L, on the left, takes in the keys of R by the entry `Merge` at
+index `m` of its own log, and R ends. Each node carries `m` out from the replica of R that it holds. So R is frozen
+first, and its replica has to have applied the entry of the freeze, at `f`. A node that comes to `m` without such an R
+cannot carry it out. Its replica of L *stands still* before `m`, and only a snapshot of L taken at `m` or later brings
+it on. The coordinator proposes `m` only once every voter of R has applied `f`. So two kinds of server stand still: a
+voter that lost its store in between, and a server that joins L later and has no R.
+
+**Before.** The node stopped applying and said so in the trace, and its Raft core heard nothing of it. The replica
+voted, stood for election and took entries as any other. As a leader it could confirm no read and answer no write. Its
+own leader sent it entries without end, and a snapshot only if its log happened to be cut already. And a server could
+become a voter of L with a copy from below `m`: the log led it there, and it then stood still as a voter.
+
+**What is decided**
+
+1. **It answers as a placeholder does** (SHARD.md §5). It rejects each append, with a hint of index 1, an echo of zero
+   and incarnation 0. It grants no vote and no pre-vote, and it does not stand.
+2. **Nothing of this is written down.** What it promised before stays in its log and its hard state, and a Raft server
+   may always be silent, so to refuse is safe at any moment. After a start its replica votes again until it has applied
+   up to `m − 1`. That is safe too, since its log and its vote are whole. Then it stands still again.
+3. **A leader that comes to a stall gives its lead up.** It hands over to the voter with the most of its log, as for an
+   operator's request. After one shortest election timeout it steps down in any case.
+4. **It is fed a snapshot and not the log.** Incarnation 0 says that there is no store. So the leader forgets how far
+   the follower's log goes (D-042), finds nothing that it could send on from, and takes a snapshot, though its own log
+   may reach back to index 1. With the store's own number in the refusal it keeps the old place, each heartbeat is
+   refused, and no snapshot is ever taken. A leader begins no snapshot from before its range's last merge, so the one
+   that comes ends the stall.
+5. **A server that joins a merged range counts as caught up only behind the last merge that the leader has applied.**
+   The joint entry waits for the host's word on that, as it does for an address (D-223). The host asks the new server
+   for the descriptor of its replica (`ProbeReplica`), which names the generation that the last merge gave the range. An
+   answer counts for the change that asked, and for no other term or server. The rule is `merge::may_join`, which the
+   entry before left without a caller. A range that never merged asks nothing and waits for nothing. A server that
+   answers and never gets there keeps the change open, as one that never catches up does (D-245 is not touched).
+6. **A stall has a bound of 4 s,** `STALL_BOUND`: ten maximum election timeouts in which the range has a leader again,
+   and ten for the snapshot, which is what a node may hold a core for one install (D-237). It runs from the first
+   `RangeMergeStalled` since the node's start to the install that brings the replica to `m`, to its removal, or to a
+   crash. It was chosen before a stall was measured, and the longest took 912 ms of it (below). Only a leader can end a
+   stall. So the time does not run while the server or a majority of the voters is down, or a link among them is cut,
+   and it begins anew when such a fault comes or goes. A voter that is cut off both ways from the server and from every
+   other voter that can vote leads nobody. It counts as gone, and the rest have to be a majority of all the voters. One
+   that is cut off from some of them alone may be the leader that the others follow, so the time stands still. As for a
+   move (D-234) this is read off the simulator's records and never off a node's word. That voters stand still themselves
+   excuses nobody. The timer check, which asks no election of a replica that stands still (D-256), asks this bound as
+   well. Until now it excused a stall for ever.
+7. **Two checks learn of it.** Check 13: before the joint entry of a merged range the new voter has applied its last
+   merge, or has installed a snapshot from there or later. Check 11: a node that has the R which the entry asks for may
+   not say that it stands still.
+8. **The stall ends in the order of the jobs,** and not when the snapshot is in the store. One task (`apply`) applies
+   the entries of every range from one queue, and drops those of a replica that stands still. A job that the old core
+   had named could wait there, behind a long one of another range, until the snapshot had come. What stood before it was
+   dropped, so the node took it for a gap and stopped: on 1 of 1,000 seeds, "apply of 39 after 34". Now the install puts
+   a marker into the queue ahead of all that its new core names (`ApplyWork::PastTheMerge`). Up to the marker the
+   replica stands still, and behind it a gap is an error as before. Nothing is lost: the new core names every committed
+   entry behind the snapshot again. So what the old core had waiting for R's core goes too. The new core never heard of
+   the stall and needs no word that it is over. An install of a replica that did not stand still sends no marker.
+
+**What holds each rule.** Each break takes one rule out, and its test is red for the words that name the rule.
+
+| rule | test | break | run |
+|---|---|---|---|
+| 1, votes | `a_stalled_replica_grants_no_vote_and_does_not_stand`; whole nodes: `a_voter_that_stands_still_at_a_merge_neither_votes_nor_stands` | it votes | 52153326704; 52160956170 |
+| 1, stands | the same two | it stands. In whole nodes it is then elected, holds the clients' reads that it can confirm for nobody, and its node stops at the 39th: on 18 of the 18 seeds that stop, the node that stops is the one that stood still and was elected | 52153326704; 52166737429 |
+| 1, the answer | `a_replica_that_stalls_answers_as_a_placeholder_does`, at 120 points in time | the core is not told; the answer names the store | 52157329167 |
+| 3 | `a_leader_that_stalls_gives_its_lead_up` | it asks nobody; it stays | 52153326704 |
+| 4 | `a_stalled_replica_is_fed_a_snapshot_by_a_leader_that_has_every_entry` | the answer names its store | 52153653023 |
+| 5, the core | `the_joint_entry_waits_until_the_new_server_has_applied_the_last_merge`, `a_word_about_a_merge_counts_for_its_own_change_and_store` | no wait; an older change's word; a lost store's word | 52153653023, 52154534874 |
+| 5, the host | `a_change_waits_for_a_merge_only_in_a_range_that_has_merged`, `an_answer_counts_for_the_change_that_asked` | every range asks; the variant asks; an older answer; another server's | 52157329167, 52158251797 |
+| 5, whole nodes | `a_server_that_the_log_leads_to_the_merge_becomes_a_voter_only_behind_it` | no wait: "it is a voter before the merge" | 52160603435 |
+| 6 | `invariants/tests/stalls.rs`; `a_stall_excuses_a_replica_from_its_election_for_no_longer_than_its_bound` | nothing is late; the time runs always; a snapshot from below `m` ends it; each word begins it anew; a crash ends nothing; voters that stand still are an excuse; the timer check does not ask | 52167428496, 52167886690 |
+| 6, who is left out | `a_voter_that_is_cut_off_from_everybody_keeps_no_leader_from_the_server`, `voters_that_are_cut_off_from_everybody_are_missing_in_the_majority` | nobody is left out; one way of a link is enough; to be cut off from the server is enough; who is left out still counts for the majority | 52170178780 |
+| 6, whole nodes | `a_server_that_the_log_leads_to_the_merge_becomes_a_voter_only_behind_it`; with a voter cut off, `a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes` | the answer names its store, so no snapshot comes: "stall bound: server 3 stands still with range 2 before the merge", on 20 of 20 seeds of each | 52166998333; 52170178780 |
+| 7 | `a_new_voter_of_a_range_that_merged_has_to_have_come_to_the_merge`, `a_replica_stands_still_at_a_merge_only_for_want_of_the_right_range` | each clause gone; a server that stands still although it has R | 52162752508, 52161999744 |
+| 8 | `a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it`, `what_stood_behind_a_stall_applies_once_after_the_snapshot`, `an_install_past_a_stall_takes_back_what_waits_for_the_core_of_r` | the stall ends with the store; no marker; a marker that ends nothing; one for every install; the parked jobs stay; a gap is never told | 52179803853 |
+| 8, whole nodes | `a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes`: when the run ends, the server has applied all that any node had when the last cut ended | the stall ends with the store: "apply of 39 after 34" on seed 614; no marker: "the snapshot at 51 ended the stall, and the server has 51 of the 62 entries", so on 20 of 20 seeds | 52179402140; 52179803853 |
+
+**How long a stall lasts,** in ms, over 1,000 seeds of every run in which one comes about (run 52180308837,
+`merge_coordinated` whole, green with the bound; in `merge` nobody stands still, 52166737429):
+
+| run | whole, longest / median | of the bound, longest / median | how it ended |
+|---|---|---|---|
+| whole logs, with rule 5 | 469 / 292 | 469 / 292 | 1,000 installs |
+| whole logs, `JoinWithoutTheMerge`, the leader away for 1 s | 1,913 / 1,422 | 912 / 421 | 1,000 installs |
+| no right range, five voters, one of them cut off | 639 / 306 | 639 / 300 | 999 installs, 500 crashes |
+
+**The runs of whole nodes.** In `sim/merge/stalled.rs` a server loses its store after `f` and before `m` and is fed an L
+from below `m`. It needs five voters: the merge has to be held back until that snapshot is there, and with three every
+cut that does so also takes the lead from a leader that the run needs (four of the first 20 seeds). With five, one is
+cut off before the freeze, and the coordinator waits for that one alone. The right range's leader is kept from the
+server until it has carried the merge out itself, since it could send it the right range. Then its links are whole, the
+one voter is cut off again, and the bound runs. In `sim/merge/whole.rs` a server left L before the merge and joins again
+while the leader's log is whole. With rule 5 it is a voter only behind `m`. Under `JoinWithoutTheMerge`, an instrument
+beside §10's table, it is a voter that stands still, and check 13 names it. The leader is cut off just then, so it is
+asked for its vote on every seed.
+
+**The texts.** SHARD.md §6 says now too that a replica which stands still does not stand for election, what a leader
+does, why it takes a snapshot, that nothing is written down, and that the wait has a bound; §7, step 2, how the leader
+learns that a new server is behind the last merge; §8 the bound, and §10 the instrument. RAFT.md §1 has both rules of
+the core.
+
+**Not chosen**
+
+- **To write the stall down.** A mark on the disk would need a rule for its removal in every install, and a start comes
+  to `m` by itself.
+- **To refuse the whole node,** as for a store that lost state (RAFT.md §3). Nothing was lost (Q24).
+- **To ask a new server what it has applied by the coordinator's question.** Only a leader answers `MergeStatus`.
+- **To count a voter that stands still as one that cannot vote,** in the bound. A range whose majority stands still
+  would then never be named.
+- **A bound from the last fault anywhere.** D-234 says why not.
+
+**Not covered**
+
+- A server that an old replica of R keeps from every snapshot (the entry before, `EndedRangeStandsInTheWay`) is not
+  named by the bound. Its log never leads it to `m`, so it never says that it stands still.
+- An answer to `ProbeReplica` names no store, and no older message is changed for that. So a word that a server gave
+  before it lost its store can count after the loss. The new store is fed by a snapshot that is not from before the last
+  merge. What is left is a stream that was open before the merge, and a range takes no change of voters while it merges
+  (`a_range_that_merges_or_is_frozen_takes_no_split_and_no_change`; check 22).
+- The bound reads a range's voters from its descriptors, so it knows nothing of a change that is under way. A run that
+  ends within the bound is not judged. A server that loses one link after the other has its time begun anew each time.
+- A replica that stands still and that the range has left out gets no snapshot. Its removal ends the stall, and no run
+  here has that.
+- No sweep that draws its faults merges ranges yet (M11).
+
+**Every other run is as it was.** 98 families of runs, 200 seeds each, are equal to the base's (8920bb4f), record for
+record, 20 of them with a merge (52168351094, 52169104206). So are those of a server that is cut off across a merge and
+stays a voter, and of one that was moved out before it and stays outside. Where the operator takes that one into the
+merged range again, all 200 differ: the first other record is the leader's `ProbeReplica`, rule 5 (52170240079,
+52170256987). Rule 8 came later. Of 22,200 runs in 111 families 599 differ from those right before it, and in each a
+replica stood still (52180327511, 52181564307).
+
+The night's table has rows for the three runs of a stall (52183021427), and its 499 rows are divided again (D-206).
+
 ---
 
 _Next entry: D-264. Add one before implementing anything not covered above._
