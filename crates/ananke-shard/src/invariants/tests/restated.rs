@@ -52,7 +52,7 @@ fn split_traced() -> Vec<TraceRecord> {
 /// before anybody could apply it. In one server's log alone the right half would be on that server
 /// only, which is check 26's to name.
 // D-262
-fn others_have(on: u64, parent: u64, index: u64, entry_term: u64) -> Vec<TraceRecord> {
+pub(super) fn others_have(on: u64, parent: u64, index: u64, entry_term: u64) -> Vec<TraceRecord> {
     let append = |server| TraceEvent::RaftAppend {
         server,
         range: parent,
