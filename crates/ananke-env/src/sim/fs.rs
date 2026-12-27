@@ -69,6 +69,9 @@ pub enum Refused {
     SyncDir,
 }
 
+/// Whether a refusal means the path ([`SimFs::refuse_next`]).
+type Means = fn(&Path) -> bool;
+
 /// The error of an operation that the disk refused.
 fn refused(what: &str) -> io::Error {
     io::Error::other(format!("the disk refused the {what}"))
@@ -178,7 +181,7 @@ pub(super) struct NodeFs {
     pub(super) delay: Option<(Duration, Duration)>,
     /// The operation that the disk refuses next, and which paths it means.
     // D-NNN
-    refuses: Option<(Refused, fn(&Path) -> bool)>,
+    refuses: Option<(Refused, Means)>,
 }
 
 fn not_found() -> io::Error {
@@ -381,8 +384,7 @@ impl NodeFs {
     /// Whether the disk refuses `asked` at `path`. It does so once.
     // D-NNN
     fn refuses_now(&mut self, asked: Refused, path: &Path) -> bool {
-        let refuses =
-            |(next, means): &mut (Refused, fn(&Path) -> bool)| *next == asked && means(path);
+        let refuses = |(next, means): &mut (Refused, Means)| *next == asked && means(path);
         self.refuses.take_if(refuses).is_some()
     }
 
@@ -571,7 +573,7 @@ impl SimFs {
     /// and says so to whoever asked. It does the rest as before. The run draws nothing for it, and
     /// a second call takes the place of a refusal that has not come yet.
     // D-NNN
-    pub fn refuse_next(&self, next: Refused, means: fn(&Path) -> bool) {
+    pub fn refuse_next(&self, next: Refused, means: Means) {
         self.shared.lock().node_fs(self.node).refuses = Some((next, means));
     }
 
