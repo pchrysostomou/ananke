@@ -115,7 +115,7 @@ pub fn moved(seed: u64, ending: Ending, variants: RangeVariants) -> Moved {
         cut,
         merge,
     } = away(seed, variants);
-    let (node, config) = pair.cluster.node(server);
+    let node = pair.cluster.node(server).0;
     let own = |record: &TraceRecord| record.node == Some(node);
     let stated = pair.holds_right(server);
     let from = pair.cluster.sim.trace_len();
@@ -143,21 +143,7 @@ pub fn moved(seed: u64, ending: Ending, variants: RangeVariants) -> Moved {
                 "the end of the left range on that server",
                 gone_from(LEFT),
             );
-            let start = pair.cluster.sim.trace_len();
-            pair.cluster.sim.crash(node);
-            pair.cluster.sim.restart(node);
-            fixture::start(&pair.cluster.sim, node, config);
-            restated =
-                Some(pair.until(
-                    start,
-                    "the server's next start",
-                    |record| match &record.event {
-                        TraceEvent::RangesRestated {
-                            ranges, departed, ..
-                        } if own(record) => Some((ranges.clone(), departed.clone())),
-                        _ => None,
-                    },
-                ));
+            restated = Some(pair.starts_again(server));
             // The checks read what the node does after that start too.
             pair.run_for(Duration::from_secs(1));
         }
@@ -215,7 +201,7 @@ pub fn moved(seed: u64, ending: Ending, variants: RangeVariants) -> Moved {
 
 impl Pair {
     /// The operator registers `server`, and again until he has an answer.
-    fn registers(&mut self, server: u64) {
+    pub(super) fn registers(&mut self, server: u64) {
         let limit = self.cluster.sim.now() + STUCK;
         while self.cluster.sim.now() < limit {
             let command = fixture::add(server, raft::server_addr(server));
@@ -226,6 +212,22 @@ impl Pair {
             }
         }
         self.give_up("nobody registered the fourth node")
+    }
+
+    /// `server` crashes and starts again. Returns what that start states.
+    pub(super) fn starts_again(&mut self, server: u64) -> Restated {
+        let (node, config) = self.cluster.node(server);
+        let from = self.cluster.sim.trace_len();
+        self.cluster.sim.crash(node);
+        self.cluster.sim.restart(node);
+        fixture::start(&self.cluster.sim, node, config);
+        let what = "the server's next start";
+        self.until(from, what, |record| match &record.event {
+            TraceEvent::RangesRestated {
+                ranges, departed, ..
+            } if record.node == Some(node) => Some((ranges.clone(), departed.clone())),
+            _ => None,
+        })
     }
 
     /// The operator takes the server that was cut off into the merged range again, in [`AWAY`]'s place, and asks

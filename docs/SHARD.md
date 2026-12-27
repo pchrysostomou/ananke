@@ -2611,12 +2611,14 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   new leader of L is elected from nodes 2 and 3 with L `Merging` and no entry of the
   attempt after `MergeBegin` in L's log. The scenario asserts per seed that a new leader
   of L took office with L `Merging`.
-- `sim/merge/{across,moved,resplit}.rs` (D-NNN), directed, every seed: node 3 is away
-  while L takes R in, and comes back once L's leader has cut its log past `m`. In three
+- `sim/merge/{across,moved,resplit,outside}.rs` (D-NNN), directed, every seed: node 3 is
+  away while L takes R in, and comes back once L's leader has cut its log past `m`. In four
   shapes: it holds R frozen, and L's snapshot feeds it; it had left L and R before and has
-  old replicas of both, and stays outside or is taken in again; or it holds R frozen and L
+  old replicas of both, and stays outside or is taken in again; it holds R frozen and L
   was split again, at the old boundary or below it, so that on half the seeds the new
-  range's snapshot comes first. Each run asserts per seed the cause of R's `RangeRemoved`.
+  range's snapshot comes first; or it holds R frozen and L gave its place to node 4
+  meanwhile, so that its L has to go before its R may. Each run asserts per seed the cause
+  of R's `RangeRemoved`.
   Where node 3 belongs to the merged range, it leads it and answers a read in each half
   with what was written meanwhile. Where it stays outside, it answers nobody.
   `EndedRangeStandsInTheWay` leaves R there in every one of them.
@@ -2707,7 +2709,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `MergesByHand` | none: it is a switch and no fault, and none of the twenty-eight. A node with it carries no attempt of a merge on (§6): it makes no coordinator, and the leader of a frozen range does not ask what became of the attempt. The run brings each entry itself, so that it can hold a range frozen for as long as it wants (D-261) | nothing: every check holds under it. A test of `sim/merge.rs` says that no other run uses it | `sim/merge.rs` |
 | `MergeWithoutTheFence` | §3 (D-NNN), and none of the twenty-eight: a range refuses a write from before its last merge, when it is received and when it applies; the variant asks neither time | check 9's clause on the fence, and check 5: a write from before the merge takes effect a second time, and the value that another client overwrote comes back | `sim/merge/late.rs`; the host's tests of the fence; `once/model.rs`, which finds the second effect with neither look |
 | `RefusedEntryKeepsRecord` | §3 (D-NNN), and none of the twenty-eight: an entry that was refused for now leaves the record of proposals; the variant keeps it, as the server did before | nothing: the client's next try meets silence, and the write ends as pending | the host's tests of the fence, and `once/model.rs` |
-| `EndedRangeStandsInTheWay` | §6, §7 (D-NNN), and none of the twenty-eight: the descriptor of the range that has a range's first key now, at a higher generation, proves to a node that the range was merged away; to the variant's nodes nothing does. An old replica of such a range refuses every snapshot over its keys, and no collector lets it go | nothing: a server that is not fed breaks no check of a trace. The runs wait for the end of that replica, and it does not come | `sim/merge/unfed.rs`: a server that was away across the merge, before a second split or since before the merge |
+| `EndedRangeStandsInTheWay` | §6, §7 (D-NNN), and none of the twenty-eight: the descriptor of the range that has a range's first key now, at a higher generation, proves to a node that the range was merged away; to the variant's nodes nothing does. An old replica of such a range refuses every snapshot over its keys, and no collector lets it go | nothing: a server that is not fed breaks no check of a trace. The runs wait for the end of that replica, and it does not come | `sim/merge/unfed.rs`: a server that was away across the merge, before a second split or since before the merge, or that lost its place behind it |
 
 `ReplicaInTheWayWaits` (D-255) is an instrument outside this count. A node that refuses a
 new replica for an old one in its way asks nothing for it, and the old one waits its ten
