@@ -259,9 +259,10 @@ pub enum Command {
     /// with an `ananke_shard::summary::NodeSummary`, and a one-group server refuses it.
     // D-246
     NodeSummary,
-    /// A client's write that names the generation of its range which the client went by (SHARD.md
-    /// §3). A client sends it only where the range has taken another in, so the log of a range that
-    /// never merged has the bytes that it always had. A write without one counts as named at 0.
+    /// A write with the generation of its range that the client went by: the form that a write has
+    /// in the log of a range which has taken another in (SHARD.md §3). The leader makes it, and no
+    /// client sends it. The log of a range that never merged has the bytes that it always had. A
+    /// write without a generation counts as named at 0.
     // D-NNN
     WriteAt {
         /// The generation, and never 0, which has the form without one.

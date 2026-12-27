@@ -23,6 +23,7 @@
 use ananke_raft::apply::Command;
 use ananke_raft::client::Reply;
 use ananke_raft::types::{Index, Term};
+use bytes::Bytes;
 
 use crate::descriptor::RangeDescriptor;
 use crate::range::RangeId;
@@ -36,7 +37,7 @@ mod model;
 #[must_use]
 pub fn is_write(command: &Command) -> bool {
     matches!(
-        command.bare(),
+        command,
         Command::Put { .. } | Command::Delete { .. } | Command::Cas { .. }
     )
 }
@@ -183,6 +184,39 @@ pub fn is_final(refusal: &[RangeDescriptor], range: RangeId, generation: u64, ke
 #[must_use]
 pub const fn is_from_before(own: &RangeDescriptor, generation: u64) -> bool {
     generation < own.since
+}
+
+/// Whether a replica whose descriptor is `own` refuses `command`, named at `generation`, as a write
+/// from before the last merge that gave the range keys. Both looks ask this: the one at the receipt
+/// with what the request names, and the one at the apply with what the entry says ([`entry`]).
+///
+/// Only a write is asked. An operator's command names no generation, and whoever sends one asks
+/// again under the same number, so a late copy of it is no second effect under another one.
+// D-NNN
+#[must_use]
+pub fn is_fenced(own: &RangeDescriptor, command: &Command, generation: u64) -> bool {
+    is_write(command) && is_from_before(own, generation)
+}
+
+/// The bytes of the entry that a leader proposes for `command`, whose client named the range at
+/// `generation`. `since` is the one of the leader's own descriptor.
+///
+/// Every replica asks the entry of a write whether it is from before the last merge, so the entry
+/// has to say what its client went by. It does so only in a range that has taken another in: the
+/// log of a range that never merged has the bytes that it always had.
+///
+/// A leader that has not applied the merge yet leaves the generation out, and the entry counts as
+/// named at 0. So it is refused behind the merge, also where its client knew of the merge. No late
+/// copy gets in by that. The refusal is not final for such a client ([`is_final`]), which goes
+/// again under the same number.
+// D-NNN
+#[must_use]
+pub fn entry(command: &Command, generation: u64, since: u64) -> Bytes {
+    if since == 0 || generation == 0 || !is_write(command) {
+        return command.encode();
+    }
+    let write = Box::new(command.clone());
+    Command::WriteAt { generation, write }.encode()
 }
 
 /// The servers that a request has been sent to under its current number.
@@ -346,6 +380,47 @@ mod tests {
         }
         for named in [0, 1, u64::MAX] {
             assert!(!is_from_before(&own(9, 0), named), "{named}");
+        }
+    }
+
+    /// The entry of a write says what its client went by where the leader has applied a merge, and
+    /// has the bytes of before everywhere else. An operator's command is not asked.
+    // D-NNN
+    #[test]
+    fn a_leader_names_the_generation_only_where_the_range_has_taken_another_in() {
+        let key = Bytes::from_static(b"m");
+        let put = Command::Put {
+            key: key.clone(),
+            value: key.clone(),
+        };
+        let split = Command::Split {
+            key: key.clone(),
+            right: 9,
+        };
+        let own = RangeDescriptor {
+            range: RangeId(3),
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"z"),
+            generation: 6,
+            voters: Vec::new(),
+            state: ananke_env::RangeState::Live,
+            since: 6,
+        };
+        let read = |bytes| Command::decode(bytes).expect("the log's bytes decode");
+        // No merge, or none that the leader has applied: as it always was, whatever the client named.
+        for generation in [0, 5, 6] {
+            assert_eq!(entry(&put, generation, 0), put.encode());
+        }
+        for (generation, fenced) in [(5, true), (6, false), (7, false)] {
+            let entry = read(entry(&put, generation, own.since));
+            assert_eq!((entry.generation(), entry.bare()), (generation, &put));
+            assert_eq!(is_fenced(&own, entry.bare(), entry.generation()), fenced);
+        }
+        // Without a generation the entry is from before every merge.
+        assert!(is_fenced(&own, &put, read(put.encode()).generation()));
+        for other in [split, Command::Get { key }] {
+            assert_eq!(entry(&other, 7, own.since), other.encode());
+            assert!(!is_fenced(&own, &other, 0), "{other:?}");
         }
     }
 

@@ -290,7 +290,7 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
         let Ok(request) = Request::decode(bytes) else {
             return Some(malformed());
         };
-        let op = match request.command.bare() {
+        let op = match &request.command {
             Command::Put { .. } => "put",
             Command::Delete { .. } => "delete",
             Command::Cas { .. } => "cas",
@@ -323,9 +323,6 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
             ("seq", int(request.seq)),
             ("op", Json::str(op)),
         ];
-        if request.command.generation() > 0 {
-            fields.push(("generation", int(request.command.generation())));
-        }
         match &request.command {
             Command::AddNode { node, address } | Command::RemoveNode { node, address } => {
                 fields.push(("node", int(*node)));

@@ -935,6 +935,19 @@ pub enum Local {
         /// What it asked for.
         request: Request,
     },
+    /// A client's write of a key ([`once::is_write`]), with the range it named.
+    // D-NNN: only a write is asked whether it is from before a merge, so the other requests do
+    // without the generation. A write that comes as a `Request` counts as named at 0.
+    Write {
+        /// The range.
+        range: RangeId,
+        /// The generation that the client believes that range is at.
+        generation: u64,
+        /// Where the client is.
+        from: SocketAddr,
+        /// What it asked for.
+        request: Request,
+    },
     /// The `apply` task made an index durable for a range.
     Applied {
         /// The range.
@@ -1890,6 +1903,7 @@ impl<E: Environment> Host for ServerHost<E> {
     fn local_range(&self, local: &Self::Local) -> RangeId {
         match local {
             Local::Request { range, .. }
+            | Local::Write { range, .. }
             | Local::Applied { range, .. }
             | Local::ConfigurationApplied { range, .. }
             | Local::RangeAdded { range, .. } => *range,
@@ -1949,6 +1963,12 @@ impl<E: Environment> Host for ServerHost<E> {
             range,
             from,
             request,
+        }
+        | Local::Write {
+            range,
+            from,
+            request,
+            ..
         } = local
         {
             self.refuse_unheld(range, from, &request);
@@ -2181,6 +2201,9 @@ impl<E: Environment> Host for ServerHost<E> {
         // `asker` is the node a collector's descriptor read is registered under, and `None`
         // for everything else a client or a node asks.
         // D-166
+        // The generation that a client's write names. Nothing else is asked for one.
+        // D-NNN
+        let mut generation = 0;
         let (range, from, request, asker) = match local {
             Local::Applied { index, .. } => return Some(Input::Applied(index)),
             Local::ConfigurationApplied { range, index } => {
@@ -2228,6 +2251,15 @@ impl<E: Environment> Host for ServerHost<E> {
                 from,
                 request,
             } => (range, from, request, None),
+            Local::Write {
+                range,
+                generation: at,
+                from,
+                request,
+            } => {
+                generation = at;
+                (range, from, request, None)
+            }
             Local::CollectionRead { from, read } => {
                 if self.replica(read.range).is_some_and(|replica| {
                     lock(&replica).reads.values().any(|pending| {
@@ -2307,8 +2339,29 @@ impl<E: Environment> Host for ServerHost<E> {
                 return None;
             }
         }
+        // What this node has applied of the range's merges, for the entry of a write.
+        // D-NNN
+        let since = lock(&self.descriptors)
+            .get(&range)
+            .map_or(0, |own| own.since);
         let mut state = lock(&replica);
         match &request.command {
+            // The form that a write has in the log is the leader's to make (`once::entry`). A
+            // client names the generation beside its request.
+            // D-NNN
+            Command::WriteAt { .. } => {
+                drop(state);
+                let own = lock(&self.descriptors).get(&range).cloned();
+                self.mismatch(
+                    range,
+                    from,
+                    request.client,
+                    request.seq,
+                    MismatchAt::Receipt,
+                    own.as_slice(),
+                );
+                None
+            }
             // An operator's wish, acted on at once and answered at once.
             Command::Transfer { to } => {
                 let to = ServerId(*to);
@@ -2653,7 +2706,8 @@ impl<E: Environment> Host for ServerHost<E> {
                     seq: request.seq,
                     begins: matches!(request.command, Command::MergeBegin { .. }),
                 });
-                Some(Input::Propose(request.command.encode()))
+                let entry = once::entry(&request.command, generation, since);
+                Some(Input::Propose(entry))
             }
         }
     }
@@ -5333,10 +5387,21 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 };
                 if is_ranged(&bytes) {
                     if let Ok(ranged) = RangedRequest::decode(bytes.clone()) {
-                        local.push(Local::Request {
-                            range: ranged.range,
-                            from,
-                            request: ranged.request,
+                        let (range, request) = (ranged.range, ranged.request);
+                        // D-NNN
+                        local.push(if once::is_write(&request.command) {
+                            Local::Write {
+                                range,
+                                generation: ranged.generation,
+                                from,
+                                request,
+                            }
+                        } else {
+                            Local::Request {
+                                range,
+                                from,
+                                request,
+                            }
                         });
                     } else if let Ok(read) = CollectionRead::decode(bytes.clone()) {
                         local.push(Local::CollectionRead { from, read });
