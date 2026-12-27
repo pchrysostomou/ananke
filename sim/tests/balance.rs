@@ -124,14 +124,40 @@ fn a_leader_goes_to_a_node_that_was_no_bootstrap_node() {
     verdict(&runs).expect("leaders go to nodes that were registered later");
 }
 
-/// How long after the rebalancers began a cluster that has grown rests.
+/// How many seeds each run on a cluster that has grown has: a fortieth of the tier, and at the gate
+/// all twenty. The night runs 250. One seed takes 3.6 to 6.6 CPU seconds (52111666920), so with a
+/// tenth of the tier these five tests would add an eighth to the night. The bounds below were
+/// measured on more: on 1,000 seeds of each shape, and where the destination crashes on 945, the
+/// first 600 among them (52110530047).
+fn grown_share() -> u64 {
+    (seeds() / 40).max(seeds().min(20))
+}
+
+/// How long after the last thing that was done to it a cluster that has grown rests. Measured up to
+/// the end of the last move (52096316403): 21.7 s at most with nothing in the way, 22.1 s where the
+/// destination crashes, and 20.1 s where a leader crashes and where the office ends. For the last two
+/// the bound is half as long again, for the first two 38 and 35 % longer.
+///
+/// A run takes long if nodes 4 and 5 lead ranges early (52110530047). A move of such a range takes
+/// part at both nodes, and each of them takes part in two at most, so fewer than four go at once. In
+/// the longest calm run, seed 909, they led the ranges of 25 of its 74 moves, and fewer than four were
+/// open for 20.7 of its 21.7 s. In the shortest, seed 378, they led none of them, and it took 11.7 s.
 const GROWN_BOUND: Duration = Duration::from_secs(30);
+
+/// How many moves the run without a fault may give up. It was four at most, on one of 1,000 seeds,
+/// and none on 538 (52096316403). The bound is half as much again.
+const GIVEN_UP: usize = 6;
+
+/// From how many seeds on some move to a node that crashes is done and some other is given up. All
+/// were done where the node was away for 1.5 s at most, and none from 1.9 s on, and no more than
+/// three seeds in a row had the same end (52096316403, 52110530047).
+const BOTH_ENDS: usize = 10;
 
 /// Two empty nodes join three that hold everything: each of the five ends with 36 replicas and 12
 /// leaders, give or take one, and rests.
 #[test]
 fn replicas_and_leaders_spread_out_to_nodes_that_join() {
-    let runs = sweep(share(), |seed| {
+    let runs = sweep(grown_share(), |seed| {
         let report = grown::run(
             seed,
             grown::Shape::Calm,
@@ -145,15 +171,21 @@ fn replicas_and_leaders_spread_out_to_nodes_that_join() {
             report.moves().len(),
             report.abandoned(),
         );
-        report.check(GROWN_BOUND)
+        report.check(GROWN_BOUND)?;
+        let given_up = report.abandoned();
+        let why = || format!("seed {seed}: {given_up} moves were given up");
+        (given_up <= GIVEN_UP).then_some(()).ok_or_else(why)
     });
     verdict(&runs).expect("replicas and leaders spread out and rest");
 }
 
 /// A run in which a node goes away while replicas move: every check of the calm one holds from the
-/// node's return on, and `also` of the move that the shape struck.
-fn struck(shape: grown::Shape, also: impl Fn(&grown::Grown) -> bool + Sync) {
-    let runs = sweep(share(), |seed| {
+/// node's return on, and `also` of the move that the shape struck. How that move ended, seed by seed.
+fn struck(
+    shape: grown::Shape,
+    also: impl Fn(&grown::Grown) -> bool + Sync,
+) -> Vec<Option<RebalancePhase>> {
+    let runs = sweep(grown_share(), |seed| {
         let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
         let (moved, taken) = (report.struck_move(), report.taken());
         println!(
@@ -162,11 +194,15 @@ fn struck(shape: grown::Shape, also: impl Fn(&grown::Grown) -> bool + Sync) {
             report.moves().len(),
             report.abandoned(),
         );
-        report.check(GROWN_BOUND)?;
         let why = || format!("seed {seed}: {shape:?} struck {moved:?}, taken in {taken:?}");
-        also(&report).then_some(()).ok_or_else(why)
+        let struck_as_said = || also(&report).then_some(()).ok_or_else(why);
+        let held = report.check(GROWN_BOUND).and_then(|()| struck_as_said());
+        let ended = moved.and_then(|moved| moved.ended);
+        (held, ended.map(|(_, how)| how))
     });
-    verdict(&runs).expect("the moves end and the cluster rests");
+    let (held, ends): (Vec<_>, Vec<_>) = runs.into_iter().unzip();
+    verdict(&held).expect("the moves end and the cluster rests");
+    ends
 }
 
 /// A leader crashes that has just taken a move, and the change goes with it (D-032). The task asks
@@ -181,12 +217,17 @@ fn a_move_that_went_with_its_leader_is_asked_for_again() {
     });
 }
 
-/// The node that a replica goes to crashes while it is fed. The move ends one way or the other.
+/// The node that a replica goes to crashes while it is fed. The move is done if the node is back
+/// soon, and given up if it is not, and the runs show both.
 #[test]
 fn a_move_to_a_node_that_crashes_has_an_end() {
-    struck(grown::Shape::Destination, |report| {
+    let ends = struck(grown::Shape::Destination, |report| {
         report.struck_move().is_some()
     });
+    for how in [RebalancePhase::Done, RebalancePhase::Abandoned] {
+        let seen = ends.contains(&Some(how));
+        assert!(seen || ends.len() < BOTH_ENDS, "no move ended as {how:?}");
+    }
 }
 
 /// The node that leads range 0 is cut off with moves open. It says that it gives them up, and the
@@ -199,12 +240,13 @@ fn an_office_that_ends_leaves_no_move_without_an_end() {
 }
 
 /// `RebalancerIgnoresTheCap`: nothing in flight counts, so every round fills every slot, and the
-/// check of the cap says so, whatever another check says of the same run. Two empty nodes with two moves each are four at once in any case, so
-/// a rebalancer that forgot the cap alone, and not what a node takes on, is not seen in this run.
+/// check of the cap says so, whatever another check says of the same run. Two empty nodes with two
+/// moves each are four at once in any case, so a rebalancer that forgot the cap alone, and not what a
+/// node takes on, is not seen in this run.
 #[test]
 fn a_rebalancer_that_counts_nothing_in_flight_is_caught() {
     let variants = RangeVariants::of(&[RangeVariant::RebalancerIgnoresTheCap]);
-    let runs = sweep(share(), |seed| {
+    let runs = sweep(grown_share(), |seed| {
         let report = grown::run(seed, grown::Shape::Calm, variants, GROWN_BOUND + REST);
         let said = report.capped().err();
         println!("C {seed} {said:?}");
