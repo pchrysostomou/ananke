@@ -520,8 +520,7 @@ pub enum RangeVariant {
     /// A range that has taken another in asks no write whether it is from before the merge, neither
     /// when it receives one nor when an entry applies. A split sent the write's client to the other
     /// range, and the client wrote again there. A late copy finds the key here again and takes effect
-    /// too (SHARD.md §3). No run shows it before a merge takes effect. An instrument outside §10's
-    /// count.
+    /// too (SHARD.md §3), as in the simulator's `merge::late`. An instrument outside §10's count.
     // D-NNN
     MergeWithoutTheFence,
     /// The record of a write stands also where its entry applied with no effect and the refusal was

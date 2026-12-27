@@ -7,8 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::{ClientOp, Instant, RangeState, TraceEvent};
+use ananke_shard::invariants::merge::fence::{FenceClause, fence};
+use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
 use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, first_merge, neighbours};
+use ananke_sim::merge::late::{Late, late_copy};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
 use ananke_sim::{seeds, sweep};
@@ -600,4 +603,65 @@ fn two_live_neighbours_become_one_range() {
         named <= Some(NAMED),
         "meta named the merged range only after {named:?}, and not within {NAMED:?}"
     );
+}
+
+/// When the late copies came, over every seed: the soonest and the latest after the last node had taken
+/// the right half in. Every copy names the range from before the split, and the merge's generation is above.
+fn came_after(what: &str, runs: &[Late]) {
+    let after = || runs.iter().map(|late| late.after);
+    println!(
+        "{what}: {} seeds; the copy came {:?} to {:?} after the last node had merged",
+        runs.len(),
+        after().min(),
+        after().max()
+    );
+    for Late {
+        run,
+        after,
+        generations: (named, gave),
+        ..
+    } in runs
+    {
+        let seed = run.seed;
+        assert!(*after > Duration::ZERO, "seed {seed}: {after:?}");
+        assert!(named < gave, "seed {seed}: names {named}, the merge {gave}");
+    }
+}
+
+/// **What the fence of a merge is for.** A range is split, and refuses a write of a key that has moved. The
+/// client writes it in the right half under a new number, and a merge brings that half back. A late copy of
+/// the first request is refused again: the write has taken effect once, and what another client wrote
+/// since stands.
+// D-NNN
+#[test]
+fn a_late_copy_from_before_a_merge_takes_no_effect() {
+    let runs = sweep(seeds(), |seed| late_copy(seed, RangeVariants::correct()));
+    came_after("the late copy", &runs);
+    for late in &runs {
+        let seed = late.run.seed;
+        late.run.check().expect("the run is right");
+        assert_eq!(late.effects, 1, "seed {seed}");
+        assert_eq!(late.refused, (1, 1), "seed {seed}: at the split and late");
+    }
+}
+
+/// The same orders on nodes without the fence. The late copy writes a second time, and two checks say so on
+/// every seed, each by itself: the fence's own, and the clients' history, in which a value comes back.
+// D-NNN
+#[test]
+fn without_the_fence_a_late_copy_writes_a_second_time() {
+    let without = RangeVariants::of(&[RangeVariant::MergeWithoutTheFence]);
+    let runs = sweep(seeds(), |seed| late_copy(seed, without));
+    came_after("the late copy, without the fence", &runs);
+    for late in &runs {
+        let seed = late.run.seed;
+        assert_eq!((late.effects, late.refused), (2, (1, 0)), "seed {seed}");
+        let fence = fence(&late.run.records).verdict_of(FenceClause::TakesNoEffect);
+        let fault = fence.expect_err("the fence's own check");
+        assert!(fault.contains("gave an effect to"), "seed {seed}: {fault}");
+        late.run
+            .linearizable()
+            .expect_err("the value that was overwritten comes back");
+        late.run.check().expect_err("the run's checks");
+    }
 }

@@ -44,6 +44,7 @@ use crate::split::watch;
 pub mod coordinated;
 pub mod crash;
 pub mod fed;
+pub mod late;
 pub mod told;
 pub mod window;
 /// The range that would take its neighbour in.
@@ -416,8 +417,17 @@ impl Report {
         merges.verdict().map_err(named)?;
         merges.change_verdict().map_err(named)?;
         self.proposals().verdict().map_err(named)?;
+        self.linearizable()
+    }
+
+    /// Whether the clients' history alone can be put in one order, key by key.
+    ///
+    /// # Errors
+    ///
+    /// The violation, with the seed.
+    pub fn linearizable(&self) -> Result<(), String> {
         crate::lin::check(&crate::lin::History::from_trace(&self.records))
-            .map_err(|violation| named(violation.to_string()))
+            .map_err(|violation| format!("seed {}: {violation}", self.seed))
     }
 
     /// The merges and the freezes that the trace shows.
