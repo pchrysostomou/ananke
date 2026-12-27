@@ -87,6 +87,7 @@ use crate::variant::{NodeVariant, NodeVariants};
 use ended::{Cores, Ending, over_the_ended, read_behind};
 
 mod ended;
+mod fresh;
 
 /// What the node's `snapshot` task takes from its queue.
 pub enum SnapJob {
@@ -1942,6 +1943,11 @@ impl<E: Environment> Task<E> {
         // D-110: the leader's wait.
         if self.overlapped.contains_key(&(range, to)) {
             return;
+        }
+        // A snapshot from before the range's last merge is as good as missing (`fresh`).
+        // D-NNN, D-208
+        if self.before_its_merge(range, index, &store).await {
+            return self.retake(range, to);
         }
         // What the record names, if it names a take of its own: the fast path through
         // `find_version`, which falls back to scanning the engine directory.
@@ -4322,6 +4328,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::snapshot::ONCE;
 
+    /// A snapshot from before the last merge of its range.
+    // D-NNN, D-208
+    mod fresh;
     /// A stream that names a split which its receiver holds and has not applied.
     // D-262
     mod split_first;

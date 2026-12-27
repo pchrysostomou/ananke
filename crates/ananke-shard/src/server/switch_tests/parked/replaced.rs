@@ -519,9 +519,9 @@ fn a_new_replica_waits_until_l_needs_r_no_more() {
     }
 }
 
-/// The stream of a newer R ends at every point of the install that ends R. It is installed first, before
-/// that install has R's core, or it waits behind it and finds no R, or it comes again for a node without
-/// one and is refused, since R's mark is at *never*.
+/// The stream of a newer R ends at every point around the install that ends R. It is installed first,
+/// before that install has R's core, or it waits behind it and finds no R, or it comes again for a node
+/// without one and is refused, since R's mark is at *never*.
 #[test]
 fn an_install_of_r_beside_the_one_that_ends_it_leaves_no_r() {
     let (mut before, mut behind, mut after) = (0, 0, 0);
@@ -530,10 +530,10 @@ fn an_install_of_r_beside_the_one_that_ends_it_leaves_no_r() {
         let of_r = Stream {
             held: taken::frozen_at(BEFORE),
             at: SNAPSHOT_OF_R,
-            ends: OTHER + STEP * tenths,
+            ends: OTHER / 2 + STEP * tenths,
         };
+        let what = format!("R's stream ends at {:?}", of_r.ends);
         let fed = fed(held, vec![Stream::of(whole()).at(10), of_r]);
-        let what = format!("{:?} behind it", STEP * tenths);
         fed.has(&[(whole(), Some(0))], &what);
         match &fed.says()[..] {
             [("in", R), ("ended", R), ("in", L)] => before += 1,
@@ -545,7 +545,8 @@ fn an_install_of_r_beside_the_one_that_ends_it_leaves_no_r() {
     println!(
         "R's install came first {before} times, waited {behind} times and came after {after} times"
     );
-    assert!(before > 0 && after > 0, "{before}, {behind}, {after}");
+    let orders = [before, behind, after];
+    assert!(orders.iter().all(|times| *times >= 10), "{orders:?}");
 }
 
 /// Whoever waits at R when the snapshot ends it hears of L, once, as after a merge. Of a write that
