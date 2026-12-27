@@ -598,7 +598,7 @@ impl Stage {
             ranges: self.cluster.hosted(),
             key_range: self.cluster.key_range(),
             stopped: None,
-            records,
+            records: records.into(),
         });
         checked.cluster = self.cluster;
         checked.schedule.drifts = self.drifts;

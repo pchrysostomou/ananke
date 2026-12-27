@@ -78,7 +78,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::moirae::{Decoder, Export};
-use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
+use ananke_env::sim::{RunHeader, Sim, SimConfig, Trace, TraceRecord};
 use ananke_env::{
     ApplyEffect, ClientOp, ClientResult, Clock, Either, Environment, Instant, MessageId,
     MismatchAt, Network, NodeId, RangeState, Rng, Socket, TraceEvent, race,
@@ -2469,8 +2469,9 @@ pub struct Report {
     pub policy: Policy,
     /// The faults it ran.
     pub schedule: Schedule,
-    /// The trace as records.
-    pub records: Vec<TraceRecord>,
+    /// The trace as records: the run's own, which whoever prints a panic of a check shares.
+    // D-NNN
+    pub records: Trace,
     /// What the moirae export needs besides [`Report::records`]:
     /// [`Report::jsonl`] writes the trace from the two when it is asked for.
     // PROPOSED(D-052): a scenario's moirae JSONL is written when it is asked for.
@@ -2687,8 +2688,9 @@ pub struct Run {
     pub policy: Policy,
     /// What the moirae export needs besides the records.
     pub header: RunHeader,
-    /// The trace as records.
-    pub records: Vec<TraceRecord>,
+    /// The trace as records: the run's own, which whoever prints a panic of a check shares.
+    // D-NNN
+    pub records: Trace,
     /// When the run's last fault healed.
     pub last_heal: Instant,
     /// Where the run's simulation stopped ([`Report::ended`]).
@@ -12588,7 +12590,7 @@ pub fn run_on_engine(
     // when its event lands, and an arm skips its tail when its wait ran out, so the
     // schedule's total is not this (D-102).
     let ended = sim.now();
-    let records = sim.trace();
+    let (run, records) = sim.finish();
     let refused: Vec<(u64, String)> = records
         .iter()
         .filter_map(|r| match &r.event {
@@ -12604,9 +12606,9 @@ pub fn run_on_engine(
     Report {
         seed,
         variants,
-        policy: sim.policy(),
+        policy: run.policy(),
         schedule,
-        run: sim.run_header(),
+        run,
         records,
         last_heal,
         ended,
@@ -13310,7 +13312,7 @@ mod tests {
             variants: Variants::from(Variant::Correct),
             policy: Policy::Uniform,
             schedule,
-            records,
+            records: records.into(),
             run: sim.run_header(),
             last_heal: Instant::from_nanos(0),
             ended,
@@ -16280,7 +16282,7 @@ mod tests {
                 variants: Variants::default(),
                 policy: Policy::Uniform,
                 header: sim.run_header(),
-                records,
+                records: records.into(),
                 last_heal: ended,
                 ended,
                 isolations: Vec::new(),
@@ -20626,14 +20628,16 @@ mod tests {
                 &[],
                 vec![put_at("k0", 100, Some(150)), put_at("k1", 200, None)],
             );
+            let mut records = run.records.to_vec();
             for server in 1..=2 {
-                run.records.push(record(
+                records.push(record(
                     ms(300),
                     ms(300),
                     Some(server),
                     TraceEvent::RaftReseeded { server, range },
                 ));
             }
+            run.records = records.into();
             run
         };
         let right_short = with_quarantined(SPLIT_RIGHT);
@@ -21354,8 +21358,8 @@ pub(crate) mod run_end {
         assert_eq!(node.check(), Ok(()));
         assert_eq!(sharded.check(), Ok(()));
         let records = sharded.checked.records.clone();
-        node.records = left_waiting(&node.records);
-        sharded.checked.records = left_waiting(&records);
+        node.records = left_waiting(&node.records).into();
+        sharded.checked.records = left_waiting(&records).into();
         for why in [node.check(), sharded.check()] {
             let why = why.expect_err("a descriptor still waits");
             assert!(
@@ -21363,7 +21367,7 @@ pub(crate) mod run_end {
                 "{why}"
             );
         }
-        sharded.checked.records = two_voters_in_force(&records);
+        sharded.checked.records = two_voters_in_force(&records).into();
         let why = sharded.check().expect_err("two voters are too few");
         assert!(why.starts_with("seed 0: replication factor: "), "{why}");
     }

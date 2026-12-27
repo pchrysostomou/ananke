@@ -89,7 +89,7 @@ pub fn lagging(seed: u64, variants: RangeVariants) -> Result<Lagging, String> {
         ranges: raft::Cluster::Node.hosted(),
         key_range: super::range_of_key,
         stopped: None,
-        records: records.clone(),
+        records: records.clone().into(),
     });
     Ok(Lagging {
         seed,

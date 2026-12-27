@@ -1576,7 +1576,7 @@ pub fn run_with_of(
     // Where the run stopped, for the liveness readings' end (D-102): the
     // report this run is checked as carries no schedule of this scenario's.
     let ended = sim.now();
-    let records = sim.trace();
+    let (header, records) = sim.finish();
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for one in &stats {
@@ -1585,8 +1585,8 @@ pub fn run_with_of(
     let checked = raft::Report::over_a_run(raft::Run {
         seed,
         variants,
-        policy: sim.policy(),
-        header: sim.run_header(),
+        policy: header.policy(),
+        header,
         records,
         last_heal,
         ended,

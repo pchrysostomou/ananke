@@ -20,6 +20,7 @@
 //! and deliveries, never by container iteration order; see `state.rs`.
 
 mod clock;
+mod finished;
 mod fs;
 mod net;
 mod recording;
@@ -38,6 +39,7 @@ use std::time::Duration;
 use moirae_sched::Policy;
 
 pub use self::clock::{SimClock, SimSleep};
+pub use self::finished::Trace;
 pub use self::fs::{SimFile, SimFs};
 pub use self::net::{SimNet, SimRecv, SimSocket};
 pub use self::recording::{PanicTrace, SimulationPanic, catch_sim_panic};
@@ -184,12 +186,25 @@ impl SimConfig {
     /// A [`run_length_hint`](Self::run_length_hint) for a scenario: one poll per node per
     /// millisecond of virtual time, which is the right order of magnitude for
     /// message-driven protocols with timers in the tens of milliseconds.
+    ///
+    /// It counts no ranges: a scenario whose nodes hold many asks
+    /// [`run_length_hint_with`](Self::run_length_hint_with).
     #[must_use]
     pub fn run_length_hint_for(nodes: u32, duration: Duration) -> u64 {
+        Self::run_length_hint_with(nodes, 1, duration)
+    }
+
+    /// The hint for a scenario in which each node holds `ranges` ranges: one poll per node,
+    /// range and millisecond. With one range, or none, it is
+    /// [`run_length_hint_for`](Self::run_length_hint_for)'s number, which every scenario
+    /// with a pinned trace was given.
+    // D-NNN: a run's length grows with its ranges.
+    #[must_use]
+    pub fn run_length_hint_with(nodes: u32, ranges: u64, duration: Duration) -> u64 {
+        let millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         u64::from(nodes)
-            * u64::try_from(duration.as_millis())
-                .unwrap_or(u64::MAX)
-                .max(1)
+            .saturating_mul(ranges.max(1))
+            .saturating_mul(millis.max(1))
     }
 }
 
@@ -792,7 +807,8 @@ impl Sim {
         st.fs.get(&node).map_or(0, |fs| fs.durable_version())
     }
 
-    /// A copy of the trace so far.
+    /// A copy of the trace so far, for a look while the run goes on. A run that is over
+    /// hands its trace to the caller without a copy: [`Sim::finish`].
     #[must_use]
     pub fn trace(&self) -> Vec<TraceRecord> {
         self.shared.lock().trace.clone()
@@ -827,6 +843,22 @@ impl Sim {
     pub fn run_header(&self) -> RunHeader {
         let st = self.shared.lock();
         RunHeader::from_state(&st)
+    }
+
+    /// Ends the run, and hands over its header and its trace. Not one record is copied: the
+    /// caller, and the sweep that prints the trace of a check that panics later (D-198),
+    /// share them. What the tasks still trace while they are taken down is in neither, as
+    /// it is not in a [`Sim::trace`] taken here.
+    // D-NNN: a finished trace is shared and not copied.
+    #[must_use]
+    pub fn finish(self) -> (RunHeader, Trace) {
+        let (header, trace) = {
+            let mut st = self.shared.lock();
+            let records = std::mem::take(&mut st.trace);
+            (RunHeader::from_state(&st), Trace::from(records))
+        };
+        recording::finished(&self.shared, &header, &trace);
+        (header, trace)
     }
 
     fn enqueue_wakes(&self) {
@@ -912,7 +944,7 @@ impl Drop for Sim {
     fn drop(&mut self) {
         let futures: Vec<BoxFuture> = {
             let mut st = self.shared.lock();
-            recording::finishing(&self.shared, &st);
+            recording::finishing(&self.shared, &mut st);
             let ids: Vec<_> = st.tasks.keys().copied().collect();
             ids.into_iter()
                 .filter_map(|id| st.remove_task(id))

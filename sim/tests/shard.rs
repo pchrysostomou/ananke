@@ -5079,7 +5079,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
     only_the_meta_bound_names(&report, range);
     let found = report.checked.records.clone();
     let whole = never_made_by(&found, 2, 1, &[(parent, range, split), (range, 37, 123)]);
-    report.checked.records = whole.clone();
+    report.checked.records = whole.clone().into();
     let half = &report.right_halves()[&range];
     assert!(half.able.is_empty() && half.still_excused(), "{half:?}");
     assert!((report.meta_lags_excused().iter()).any(|lag| lag.range == range));
@@ -5508,7 +5508,7 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
     }
     let last = records.last().expect("a trace");
     (ended.at, ended.decided) = (last.at, last.decided);
-    report.checked.records.push(ended);
+    report.checked.records = report.checked.records.with(|records| records.push(ended));
     let halves = report.right_halves();
     let half = &halves[&range];
     assert_eq!(
