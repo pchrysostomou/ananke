@@ -10,6 +10,10 @@
 //! and what a client waits for is the full node's one `apply` task. [`Report`] says how long that
 //! node applied nothing, how long a client waited, and how many takes came with no apply between
 //! them, from the moment at which the moves are asked for until the last one has ended.
+//!
+//! The takes are over about a second after the asking. Node 4 installs the twelve snapshots one
+//! after the other, which takes it longer than the operator's patience of two seconds. So two to
+//! five of the moves are given up, and their changes end by themselves (ananke#428).
 // D-NNN: a node does what waits between two takes.
 
 use std::io;
@@ -90,7 +94,8 @@ pub struct Report {
     pub ended: Instant,
     /// When the run was over.
     pub over: Instant,
-    /// How many of the moves the ranges' leaders gave up.
+    /// How many of the moves the operator gave up, which waits two seconds for each (`PATIENCE`).
+    /// Their changes end by themselves soon after.
     pub abandoned: usize,
     /// The clients' writes.
     pub writes: Vec<Write>,
@@ -228,8 +233,7 @@ pub fn run(seed: u64, variants: RangeVariants) -> Report {
         .map(|range| bootstrap_descriptor(range, &voters))
         .map(|initial| start_move(&mut cluster, initial, from, INCOMING))
         .collect();
-    let mut abandoned = 0;
-    let ended = loop {
+    let (ended, abandoned) = loop {
         let results: Vec<Option<MoveResult>> =
             moves.iter().map(|result| *result.lock().unwrap()).collect();
         if results.iter().all(Option::is_some) {
@@ -244,8 +248,8 @@ pub fn run(seed: u64, variants: RangeVariants) -> Report {
                     .all(|result| [done, given_up].contains(result)),
                 "seed {seed}: a move neither came to its end nor was given up: {results:?}"
             );
-            abandoned = results.iter().filter(|result| **result == given_up).count();
-            break cluster.sim.now();
+            let abandoned = results.iter().filter(|result| **result == given_up).count();
+            break (cluster.sim.now(), abandoned);
         }
         assert!(
             cluster.sim.now() < asked + MOVES,
