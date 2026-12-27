@@ -506,6 +506,45 @@ fn a_coordinator_unfreezes_r_on_the_record_of_its_own_attempt() {
 }
 
 /// Only L's own replica can still need R, and not another one of the node that has applied as little.
+/// A coordinator that has proposed the abort asks for nothing until its record is there, though it knows how R
+/// is frozen, and it never goes by its own node's R. That holds for one that keeps every rule, and for
+/// one that does without any other rule that a node can leave out. One without [`Rule::UnfreezeOnRecord`]
+/// goes by its own R, and asks for the unfreeze with the abort and at every tick after it.
+// D-271
+#[test]
+fn only_a_coordinator_without_that_rule_frees_r_before_the_record() {
+    let (left, own) = (merging(), frozen());
+    let late = view(&left, &[], 1_000);
+    let (abort, unfreeze) = (Act::Abort(aborts()), Act::Unfreeze(unfreezes()));
+    let others = [
+        Rule::SameVoters,
+        Rule::EveryRightApplied,
+        Rule::HigherGeneration,
+        Rule::Resume,
+        Rule::Gate,
+    ];
+    for rules in others.map(Rules::without).into_iter().chain([ALL]) {
+        let mut waits = coordinator(true, 0);
+        waits.saw_own(&own, &left, rules);
+        assert_eq!(waits.index, None);
+        waits.heard(&answer(), &left, rules);
+        assert_eq!(waits.index, Some(unfreezes().index));
+        assert_eq!(waits.next(&late, rules), std::slice::from_ref(&abort));
+        waits.proposed(&abort);
+        assert_eq!(waits.next(&late, rules), []);
+        assert_eq!(waits.next(&late, rules), []);
+    }
+    let rules = Rules::without(Rule::UnfreezeOnRecord);
+    let mut early = coordinator(true, 0);
+    early.saw_own(&right(), &left, rules);
+    assert_eq!(early.next(&late, rules), std::slice::from_ref(&abort));
+    early.saw_own(&own, &left, rules);
+    assert_eq!(early.next(&late, rules), [abort.clone(), unfreeze.clone()]);
+    early.proposed(&abort);
+    assert_eq!(early.next(&late, rules), std::slice::from_ref(&unfreeze));
+    assert_eq!(early.next(&late, rules), [unfreeze]);
+}
+
 #[test]
 fn a_collector_keeps_r_for_the_l_of_its_own_node_alone() {
     let whole = RangeDescriptor {

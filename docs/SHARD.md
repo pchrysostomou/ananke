@@ -417,7 +417,10 @@ next operation on the range asks meta first.
 **The fence: a range refuses the writes from before a merge** (D-267). A split takes a key from a
 range, the range refuses a write of it, and the client writes again in the right half. A merge can
 give the range the key back. Then a late copy of the first request finds the key and no record, and
-the write would take effect twice. So a descriptor has `since`, the generation at which its range
+the write would take effect twice. (A request whose write had an entry behind the split was refused
+where that applied. Its leader keeps the record while the entry stands in its log, and answers no copy.
+Once it has failed, it has no record either.) So a descriptor has `since`, the generation at which its
+range
 last gained keys by a merge. A write that names a lower generation is refused, whatever its key:
 
 - when it is received, by the generation in the request;
@@ -1126,7 +1129,10 @@ differ it refuses the merge, and its answer names both sets, so that the operato
 which replica to move (D-208). The number of a request begins one attempt at most, as a
 write's number writes once (D-249): L's leader remembers it with the entry that began the
 attempt, and a copy that comes later hears how L stands. A request under a new number is a
-new try (D-261).
+new try (D-261). All requests for one merge that wait share one question to R's leader,
+however fast they come (ananke#420). Its answer can be older than a request that came while
+it was out. A merge may begin on it, since all that it says of R is asked again before R is
+taken in. A refusal may not, so such a request waits for the next answer.
 
 **1. `MergeBegin { right: R, right_generation: g_R, boundary: k, voters }` in L's log.**
 Each replica of L re-checks at its apply, at index `h`, that L is `Live`, that it still
@@ -2587,18 +2593,21 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   trace `RangeMergeAborted` and a later `RangeUnfrozen`;
   (c) R's leader on node 2 and L's on node 1; once `m` commits, a one-way block from
   node 1 to node 2, so node 2 neither learns the commit nor applies `m` while R's leader
-  there keeps its lease through node 3; a client whose cache names R reads the right
-  span through node 2 from `f` on, while another client writes it through L; the
-  scenario asserts per seed that a request naming R reached node 2 while its R was
-  subsumed;
+  there still has its lease, which node 3 renews no more once it has applied `m`; a
+  client whose cache names R reads the right span through node 2 from `f` on, while
+  another client writes it through L; the scenario asserts per seed that a request
+  naming R reached node 2 while its R was subsumed and a write through L had returned;
   (d) the coordinator, L's leader, on node 1 and R's leader on node 2; from before
   `Subsume` commits node 3 is cut off from node 2, so node 3's replica of R stays below
   `f` and the coordinator's wait cannot end, while R commits through node 1 and L
-  through both. One heartbeat interval before the wait's bound ends, that cut heals,
-  node 1 is cut off from node 3, and node 2's link to node 1 is blocked one way, so the
-  coordinator hears from neither other replica of L and still leads when it gives up,
+  through both. One heartbeat interval before the wait's bound ends, that cut heals and
+  node 1 is cut off from node 3. The coordinator gives up and appends `MergeAbort`. Once
+  node 2 has the abort in its log its link to node 1 is blocked one way, so the abort cannot
+  commit there. The coordinator hears from neither other replica of L then and still leads,
   since check quorum ends an office only at a window with no majority heard
-  ([RAFT.md:375–378][raft-step-down]). It appends `MergeAbort`, which cannot commit; R, led from node 2,
+  ([RAFT.md:375–378][raft-step-down]). (With that link blocked from the heal on, the abort
+  never left node 1's log on 17 of 1 000 seeds, so the next leader did not have it and
+  completed the merge.) R, led from node 2,
   still commits through node 3, which catches up past `f`. Node 2 holds the abort in its
   log, so once check quorum ends node 1's office node 2 is elected L's leader with
   node 3's vote and commits the abort. After a hold every cut heals. The scenario
@@ -2606,20 +2615,27 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   of the attempt took effect before its office ended;
   (e) a new leader of L with an unapplied `Merge` in its log, which proves the rule on
   when a coordinator may propose (§6, D-208). It is one schedule in three runs. Node 1's
-  wait is set to five ticks, below a minimum election timeout, and every other node's is
-  the ordinary one (D-191), so that a leader of L that hears from no other replica still
-  leads when its wait passes the bound ([RAFT.md:375–378][raft-step-down]): R's leader on
-  node 2 and the coordinator on node 3. Once the coordinator's wait has ended, node 3's
+  wait is set to three ticks, below a minimum election timeout, so that its requests still
+  go to R's leader when it is over (with no answer they turn to the next server a heartbeat
+  later), and every other node's is the ordinary one (D-191), so that a leader of L that
+  hears from no other replica still leads when its wait passes the bound
+  ([RAFT.md:375–378][raft-step-down]): R's leader on node 2 and the coordinator on node 3.
+  Once the coordinator's wait has ended, node 3's
   link to node 2 is blocked one way, and the coordinator appends `Merge` at `m` on nodes 1
-  and 3 and crashes before node 1 learns that `m` committed. Node 1, whose log holds `m`
-  where node 2's does not, is the only node that can be elected L's leader, and is, with
-  node 2's vote; at once node 2's link to node 1 is blocked one way, so node 1's no-op
-  cannot commit and `m` stays unapplied on it, and node 3 restarts with its links to node
-  1 cut both ways and its block toward node 2 healed. Node 1's wait hears from no replica
+  and 3 and crashes before node 1 learns that `m` committed. It restarts at once, with its
+  links to node 1 cut both ways and its block toward node 2 still in place, so nobody hears
+  it. Node 1, whose log holds `m` where node 2's does not, is the only node that can be
+  elected L's leader, and is, with node 2's vote; at once node 2's link to node 1 is blocked
+  one way, the other cuts heal, and the network keeps on its way whatever node 3 sends to
+  node 1. So node 1's no-op cannot commit and `m` stays unapplied on it. Node 1's wait hears
+  from no replica
   of R but its own and passes its bound. It has applied no entry of its own term, so on
   the correct system it appends neither `Merge` nor `MergeAbort`. With the rule lifted, by
   a test instrument, it appends `MergeAbort` at `i > m`. R, led from node 2 with node 3,
-  still commits. After a hold the cuts between nodes 1 and 3 heal, and node 2's block
+  still commits. After a hold, and in the third run once R is free, what node 3 has sent
+  arrives, all at once. (With a cut that healed then, a heartbeat and its answer would still
+  have to go, and node 1's check of the quorum ended its office first on 2 seeds of 100 in
+  the third run.) Node 2's block
   toward node 1 heals only once node 1 has applied `m`: `m` was committed, so every later
   leader of L holds it and commits it, and node 1's replica of R, cut off from R's leader
   since node 1 took office, is still subsumed at `f` when node 1 applies it, so node 1's
@@ -2633,7 +2649,9 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   hold all the same: `m` applies as a merge, no abort of the attempt takes effect, and no
   `RangeUnfrozen` of it is traced;
   *with the rule lifted, under `UnfreezeBeforeAbortCommitted`*: check 12 trips on every
-  seed at a `RangeUnfrozen` of the attempt on node 2 or 3 while node 1 leads L (D-191);
+  seed at a `RangeUnfrozen` of the attempt on node 2 or 3 while node 1 leads L (D-191).
+  R's leader cannot answer node 1, so the variant takes `f` from its own node's replica of
+  R. What node 3 has sent to node 1 arrives only after that unfreeze there;
   (f) a new leader of L finds an attempt it did not begin: the coordinator, L's leader,
   on node 1 and R's leader on node 2; from before `Subsume` commits node 3 is cut off
   from node 2, so node 3's replica of R stays below `f` and the coordinator can propose
@@ -2716,7 +2734,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `ServeAfterSubsume` | §6: a subsumed range serves nothing and applies nothing from `f`; the variant's R keeps serving reads and applying writes | check 9 at the first read or write on a subsumed descriptor; linearizability: a read through R returns a value L has overwritten | `sim/merge.rs` (c) |
 | `UnfreezeBeforeAbortCommitted` | §6: `Unfreeze` is proposed only once the abort has taken effect on the proposer's node, or its record has been read; the variant proposes `Unfreeze` in the round it appends `MergeAbort` | in `sim/merge.rs` (d), check 12's first clause, at the unfreeze's apply, before any abort of the attempt took effect; in (e)'s third run, where the merge wins, the same clause at an unfreeze on node 2 or 3 while node 1 leads L. Check 12's second clause at node 1's apply of `m` is measured there, and asserted only if it holds on every seed (D-191); so is what follows on the seeds where both R, unfrozen on nodes 2 and 3, and the merged L then take writes to the right span: check 10 and linearizability. Check 19 sees (e) only if R traces a value after the merge, since R's unfreeze is traced before the merge that drops R from its fold | `sim/merge.rs` (d) and (e) |
 | `MergeNotResumed` | §6: a new leader of L that finds an attempt asks R and completes or aborts; the variant's new leader does nothing | the bound of §8 on a subsumed range being merged or unfrozen: no entry of the attempt follows `MergeBegin` in L's log, so no ask of R's leader finds an abort record in L, and nothing ends the freeze | `sim/merge.rs` (f) |
-| `ChangeWhileFrozen` | §6: a node refuses `Change` for a range that is merging or subsumed, and a leader accepts none before it has applied its term's first entry; the variant accepts one whenever its core has none in flight, as today | check 22 at the acceptance | the sharded sweep's `Change` to a range it is merging |
+| `ChangeWhileFrozen` | §6: a node refuses `Change` for a range that is merging or subsumed, and a leader accepts none before it has applied its term's first entry; the variant accepts one whenever its core has none in flight, as today | check 22 at the acceptance | `sim/merge/changed.rs`, for L and for R; the sharded sweep's `Change` to a range it is merging, once it draws merges |
 | `RemoveBeforeCaughtUp` | §7 and D-029: a move is one change whose joint entry waits for the incoming replica's catch-up; the variant's rebalancer removes the outgoing replica and then adds the incoming one | check 15 at the removal's configuration; the hold check of §8: the correct move commits through the other stayer and the caught-up node 4, and the variant, on nodes 1 and 2 with one crashed, commits nothing until the crashed one restarts | `sim/move.rs` (a) |
 | `JointBeforeCaughtUp` | D-029, RAFT.md §1: learners first, the joint entry once a round to each is shorter than a minimum election timeout; the variant proposes the joint entry at once | check 13; the hold check of §8: node 4 holds nothing when the stayer crashes and its snapshot is held, so the range commits nothing where the correct move's node 4 already holds the log | `sim/move.rs` (a) |
 | `GcBeforeRemovalCommitted` | §7 and D-033: a removed replica is collected only once a descriptor that excludes it is applied, one at a higher generation than its own or its own (D-166), since until then it can be the server that has to finish the change (D-213), and a truncation reverting `C_new` makes it a voter again; the variant collects when the replica has made `C_new` durable | check 14 at the removal, and check 23's second clause, since what the node keeps is no answer's | `sim/move.rs` (b) |
@@ -2731,7 +2749,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `RebalancerIgnoresLeaders` | SPEC §4: the rebalancer balances range count and leader count; the variant balances replicas only | the balance check of §8: leaders gathered where splits put them (Q21) stay there | `sim/balance.rs` |
 | `MetaOverwritesByArrival` | §1: the meta range keeps, per key, the descriptor of the highest generation; the variant stores each update as it arrives | check 16 at the first key whose named generation falls; the meta convergence bound of §8 when the regressed record names a range that no longer exists | `Fault::MetaReorder` |
 | `MergesByHand` | none: it is a switch and no fault, and none of the twenty-eight. A node with it carries no attempt of a merge on (§6): it makes no coordinator, and the leader of a frozen range does not ask what became of the attempt. The run brings each entry itself, so that it can hold a range frozen for as long as it wants (D-261) | nothing: every check holds under it. A test of `sim/merge.rs` says that no other run uses it | `sim/merge.rs` |
-| `MergeWithoutTheFence` | §3 (D-267), and none of the twenty-eight: a range refuses a write from before its last merge, when it is received and when it applies; the variant asks neither time | check 9's clause on the fence, and check 5: a write from before the merge takes effect a second time, and the value that another client overwrote comes back | `sim/merge/late.rs`; the host's tests of the fence; `once/model.rs`, which finds the second effect with neither look |
+| `MergeWithoutTheFence` | §3 (D-267), and none of the twenty-eight: a range refuses a write from before its last merge, when it is received and when it applies; the variant asks neither time | check 9's clause on the fence, and check 5: a write from before the merge takes effect a second time, and the value that another client overwrote comes back | `sim/merge/late.rs`, for a request refused at its receipt, and for one refused at its apply whose leader has lost the record; the host's tests of the fence; `once/model.rs`, which finds the second effect with neither look |
 | `RefusedEntryKeepsRecord` | §3 (D-267), and none of the twenty-eight: an entry that was refused for now leaves the record of proposals; the variant keeps it, as the server did before | nothing: the client's next try meets silence, and the write ends as pending | the host's tests of the fence, and `once/model.rs` |
 
 `ReplicaInTheWayWaits` (D-255) is an instrument outside this count. A node that refuses a

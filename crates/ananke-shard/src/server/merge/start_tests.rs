@@ -52,6 +52,7 @@ fn starts(sim: &mut Sim, node: NodeId, id: u64, made: Made) {
             id_block: 8,
             refill_at: 2,
             merge_wait: None,
+            merge_without: None,
             node: NodeVariants::correct(),
             range_variants: RangeVariants::correct(),
             rebalance: None,

@@ -47,11 +47,18 @@ use crate::split::watch;
 pub mod after;
 pub mod apart;
 pub mod behind;
+pub mod changed;
 pub mod coordinated;
 pub mod crash;
 pub mod fed;
+pub mod found;
+pub mod insists;
 pub mod late;
+mod placed;
 pub mod told;
+pub mod unapplied;
+pub mod unaware;
+pub mod unheard;
 pub mod window;
 /// The range that would take its neighbour in.
 pub const LEFT: u64 = FIRST_RANGE;
@@ -260,11 +267,11 @@ impl Pair {
         }
     }
 
-    /// Asks the leader of `range` to take its last voter out.
-    pub fn ask_for_a_change(&mut self, range: u64) {
+    /// Asks the leader of `range` to take its last voter out. Returns where its answer goes.
+    pub fn ask_for_a_change(&mut self, range: u64) -> Answer {
         let mut voters: Vec<u64> = (1..=NODES).collect();
         voters.pop();
-        self.send(range, Command::Change { voters });
+        self.send(range, Command::Change { voters })
     }
 
     /// Sends `command` to `range`'s leader and waits for nothing. Returns where its answer goes.
@@ -312,16 +319,22 @@ impl Pair {
     /// What the run has left until now.
     fn so_far(&self) -> Report {
         let stats = self.stats.lock().unwrap().clone();
-        let open = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
-        let answers = self.requests.iter();
         Report {
             seed: self.cluster.sim.seed(),
             records: self.cluster.sim.trace(),
             stats,
-            split_open: answers
-                .filter(|answer| answer.lock().unwrap().as_ref() == Some(&open))
-                .count(),
+            split_open: self.split_open(),
         }
+    }
+
+    /// How many requests for a merge were refused until now since a split was open.
+    // D-271
+    fn split_open(&self) -> usize {
+        let open = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
+        let answers = self.requests.iter();
+        answers
+            .filter(|answer| answer.lock().unwrap().as_ref() == Some(&open))
+            .count()
     }
 
     /// `range`'s newest descriptor in the trace.

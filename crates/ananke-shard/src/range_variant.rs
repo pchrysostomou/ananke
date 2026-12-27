@@ -111,6 +111,8 @@
 // D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
 // D-261: `MergesByHand`, by which a run carries a merge out itself. It is no fault.
 // D-262: `OpenSplitsUnnamed`, a node as it was before it named a split whose right half has no entry.
+// D-271: `ServeAfterSubsume`, `UnfreezeBeforeAbortCommitted`, `MergeNotResumed` and `ChangeWhileFrozen`,
+// §10's last four variants for a merge.
 // D-267: `MergeWithoutTheFence`, by which a late copy gets into a range that has merged.
 // D-267: `RefusedEntryKeepsRecord`, by which a write that may go again hears nothing.
 
@@ -535,6 +537,24 @@ pub enum RangeVariant {
     /// A merged range at one generation above L's, whatever R's is (SHARD.md §1, §6, §10).
     // D-267
     MergeTakesLeftGeneration,
+    /// A replica of a frozen range serves its keys as a live one does: it takes their reads and writes, answers
+    /// the reads and applies the writes, on every node alike (SHARD.md §6, §10). A write that applies after
+    /// the freeze is in no range once the left one has taken the right one in as it was frozen, and a leader
+    /// that does not know of the merge yet answers with what the left range has overwritten since.
+    // D-271
+    ServeAfterSubsume,
+    /// A coordinator that frees the right range as it proposes the abort, and does not wait until the abort has
+    /// taken effect (SHARD.md §6, §10). The proposal can be cut from the log, or stand behind a `Merge`.
+    // D-271
+    UnfreezeBeforeAbortCommitted,
+    /// A leader of the left range that finds an attempt which it did not begin leaves it as it is
+    /// (SHARD.md §6, §10). The left range merges and the right one is frozen for good.
+    // D-271
+    MergeNotResumed,
+    /// A leader takes a change of the voters of a range that merges or is frozen, whenever its core takes one
+    /// (SHARD.md §6, §10). It refuses a split and a hand-over there as a correct one does.
+    // D-271
+    ChangeWhileFrozen,
     /// A range that has taken another in asks no write whether it is from before the merge, neither
     /// when it receives one nor when an entry applies. A split sent the write's client to the other
     /// range, and the client wrote again there. A late copy finds the key here again and takes effect
@@ -612,6 +632,10 @@ impl RangeVariant {
         RangeVariant::MergeDivergentReplicas,
         RangeVariant::MergeBeforeRightApplied,
         RangeVariant::MergeTakesLeftGeneration,
+        RangeVariant::ServeAfterSubsume,
+        RangeVariant::UnfreezeBeforeAbortCommitted,
+        RangeVariant::MergeNotResumed,
+        RangeVariant::ChangeWhileFrozen,
         RangeVariant::MergeWithoutTheFence,
         RangeVariant::RefusedEntryKeepsRecord,
         RangeVariant::LeaderNamesNoGeneration,
@@ -717,6 +741,10 @@ impl RangeVariant {
             // D-267
             RangeVariant::MergeWithoutTheFence => 1 << 51,
             RangeVariant::RefusedEntryKeepsRecord => 1 << 52,
+            RangeVariant::ServeAfterSubsume => 1 << 53,
+            RangeVariant::UnfreezeBeforeAbortCommitted => 1 << 54,
+            RangeVariant::MergeNotResumed => 1 << 55,
+            RangeVariant::ChangeWhileFrozen => 1 << 56,
             // D-269: the bits between are kept for the pieces that are built beside this one.
             RangeVariant::LeaderNamesNoGeneration => 1 << 62,
             RangeVariant::ChangeOverAtItsCommit => 1 << 63,
@@ -752,7 +780,11 @@ impl RangeVariant {
             | RangeVariant::RebalancerIgnoresLeaders
             | RangeVariant::MergeDivergentReplicas
             | RangeVariant::MergeBeforeRightApplied
-            | RangeVariant::MergeTakesLeftGeneration => true,
+            | RangeVariant::MergeTakesLeftGeneration
+            | RangeVariant::ServeAfterSubsume
+            | RangeVariant::UnfreezeBeforeAbortCommitted
+            | RangeVariant::MergeNotResumed
+            | RangeVariant::ChangeWhileFrozen => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -842,6 +874,10 @@ impl RangeVariant {
             RangeVariant::MergeDivergentReplicas => "MergeDivergentReplicas",
             RangeVariant::MergeBeforeRightApplied => "MergeBeforeRightApplied",
             RangeVariant::MergeTakesLeftGeneration => "MergeTakesLeftGeneration",
+            RangeVariant::ServeAfterSubsume => "ServeAfterSubsume",
+            RangeVariant::UnfreezeBeforeAbortCommitted => "UnfreezeBeforeAbortCommitted",
+            RangeVariant::MergeNotResumed => "MergeNotResumed",
+            RangeVariant::ChangeWhileFrozen => "ChangeWhileFrozen",
             RangeVariant::MergeWithoutTheFence => "MergeWithoutTheFence",
             RangeVariant::RefusedEntryKeepsRecord => "RefusedEntryKeepsRecord",
             RangeVariant::LeaderNamesNoGeneration => "LeaderNamesNoGeneration",
@@ -985,7 +1021,8 @@ mod tests {
         // and for how the node comes back, D-167's one for the deletion itself, D-181's one
         // for a split's batch, D-228's one for a split on a learner, D-229's one for a
         // deletion on an entry that has not committed, D-234's one for a move that came to
-        // nothing, and D-257's one for a rebalancer without leaders, all of them §10's; and
+        // nothing, D-257's one for a rebalancer without leaders, D-267's three and D-271's four
+        // for a merge, all of them §10's; and
         // the two instruments PROPOSED D-108 moved here from the node's set, D-113's one for D-092's
         // refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
@@ -1000,7 +1037,7 @@ mod tests {
         // Neither are D-261's one, by which a run carries a merge out by hand, and D-267's two, by
         // which a range does without the fence of a merge and a write that was refused for now keeps
         // its record.
-        assert_eq!(RangeVariant::BUGS.len(), 55);
+        assert_eq!(RangeVariant::BUGS.len(), 59);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -1012,8 +1049,7 @@ mod tests {
             .iter()
             .filter(|variant| variant.in_section_10())
             .count();
-        assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 24, "§10's twenty-four built so far");
+        assert_eq!(counted, SECTION_10.len(), "every variant of §10 is built");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's

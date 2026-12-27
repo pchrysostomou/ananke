@@ -50851,4 +50851,142 @@ because a stream is in memory. On the commit where #410 was found the node that 
 
 ---
 
-_Next entry: D-271. Add one before implementing anything not covered above._
+## D-271 — What holds a merge when its leaders fail, the run that shows each fault, and one question for all requests (SHARD.md §3, §6, §8, §10; ananke#420; Stage E, M9 and M10; after D-191, D-208, D-249, D-261 and the entry before this one; decided under the owner's delegation)
+
+**Decided 2026-12-27** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+The entry before this one makes one range of two. This one is about what goes wrong on the way.
+
+**The words.** *L* takes in its right neighbour *R*. L's leader is the *coordinator*. It writes `MergeBegin` into L's log, then has
+`Subsume` written into R's log, at the index `f`. From there on R is *frozen* and serves nobody. When every voter of R has applied R's
+log up to `f`, the coordinator writes `Merge` into L's log, at `m`, and that entry takes R's keys in. If this takes too long it writes
+`MergeAbort` instead, and once that has taken effect R is freed by an `Unfreeze` in its own log. All this together is one *attempt*. A
+*fault* is a switch that leaves one rule of the server out, so that one can see a check catch it. No node that ships has one on.
+
+**A shape for each fault.** A shape is a run of three whole nodes on a schedule that leads to one situation. Each asserts on
+every seed that it got there. Every line was seen on 1,000 seeds, the correct system beside it green on the same 1,000.
+
+| Shape (SHARD.md §10) | The situation, on every seed | The fault, and what names it on every seed | Runs |
+|---|---|---|---|
+| (c) `unaware.rs` | L has served a write of one of R's keys. R's leader has not heard that L has it, and is asked for it | `ServeAfterSubsume`: a frozen R answers. Check 9 (a range serves only what it has) | 52181319089 |
+| (d) `unheard.rs` | The coordinator writes the abort, and nobody can tell it that the abort took effect | `UnfreezeBeforeAbortCommitted`: R is freed at once. Check 12's first clause (no unfreeze before the abort) | 52157800114 |
+| (e) `unapplied.rs` | L's next leader has a committed `Merge` in its log and does not know that it is committed | that fault and the rule on proposals left out: check 12, both clauses | 52181319089 |
+| (f) `found.rs` | L's next leader finds the attempt begun, and nothing after the begin | `MergeNotResumed`: it leaves the attempt alone. The bound of 4 s on a freeze | 52157800114 |
+| `changed.rs` | An operator asks L while it merges, and R while it is frozen, for other voters | `ChangeWhileFrozen`: the leader takes the change. Check 22, at the acceptance | 52157800114 |
+
+The shapes (a) and (b) and their four faults are the entry before this one. So each of the eight faults has a run that shows it on each seed.
+
+**What a new leader does.**
+
+- *Of L.* It goes on with the attempt that it finds, as its own, and its wait begins with its office. In (f) that takes 0.95 s at the most
+  from the freeze to the merge.
+- It proposes an end, `Merge` or `MergeAbort`, only once it has applied an entry of its own term (D-208). Before that it may have the end
+  of the attempt in its log and not know it. Shape (e) runs four times. *The correct system* proposes nothing in that time, and the merge
+  wins. *Without the rule* (by an instrument of the tests, `merge_without`; no fault of §10) the leader writes an abort above the `Merge`
+  on every seed, and the merge wins all the same, since an abort of an attempt that has ended does nothing. So the rule is a second line
+  there, and only check 12's clause on the coordinator (`AttemptEnds`) sees that it is gone. *Without the rule and with R freed early* R
+  and the merged range have the same keys on two servers: an unfreeze goes out with the abort's proposal. *With the rule and with R
+  freed early* nothing is proposed or freed, and every check holds. So the rule is needed there.
+- *Of R.* It asks L's leader what became of the attempt (D-261). Nothing is new here.
+
+**The early unfreeze.** Under `UnfreezeBeforeAbortCommitted` the coordinator takes `f` from its own node's replica of R, since in (e) R's
+leader cannot answer it. The way is in the code of a correct node too, and one condition bars it: that `UnfreezeOnRecord`, and no other
+rule, is left out. M `only_a_coordinator_without_that_rule_frees_r_before_the_record` holds that; with the condition taken away it is red
+(52152993904). In (d) and (e) the fault asks again until R is free, or its first word could go to a server that does not lead R.
+
+**What the third run of (e) shows beside check 12.** Both are counted and not asserted, since they depend on what the clients do.
+After node 1 has merged, both ranges have R's keys. The merged one, on node 1, has them as they were at `f`. R, free on nodes 2 and 3, goes
+on from there.
+
+- *Check 10* says that the ranges that write a key have rising generations. It trips on 124 of 1,000 seeds: R writes a key that the
+  merged range has written already. They are the same 124 seeds, no more and no fewer.
+- *The history* is not linearizable on 319. What R does once it is free the merged range does not know, and its clients read around it.
+  R takes a write on 316 of the 319, on 12 of them before node 1 merges. On the other three it takes none. We did not look at those.
+- *Both were higher:* 177 and 457. That was on the first schedule and with the server from before the shared question (52150917682). The
+  first schedule with the server of today gives 162 and 443, so most of the difference is the schedule (52160973217). In the first one a
+  cut healed when R was free, and a heartbeat and its answer still had to go before node 1 could merge. Now what node 3 has sent
+  arrives at once. So R has the keys alone for a shorter time, 21.2 ms in the middle and not 45.2, and takes a write in that time on 22
+  seeds and not on 173, and at any time on 526 and not on 668. Where the other 15 and 14 seeds come from was not looked at.
+
+**Why node 1 waits three ticks in (e)** and the others a hundred. Its wait has to end while it still leads. A leader that hears from nobody
+ends its office after 100 to 200 ms (RAFT.md, the check of the quorum). And its word about the abort has to go to R's leader: it does up
+to two ticks after the wait's end, and then turns to the next server, since nobody answers. Five ticks were tried first. Then node 1 lost
+its office before it had heard anybody on at least 7 of 20 seeds (52149193722).
+
+**All requests for one merge share one question** (ananke#420). L's leader asks two others before it begins: the meta range where R is,
+and R's leader how R stands. Each request used to ask for itself, and nothing bounded that: an operator who asked every 5 ms stopped a
+server at 39 waiting reads, on 4 of 1,800 runs.
+
+- Now there is one question for each pair of L and R at a time. It ends with its answer, and when nobody waits for it any more.
+- A request hears its own answer, once, or nothing where L's leader leaves office first, as before. Its number begins one attempt at most.
+- An answer can be older than a request that came while the question was out. A merge may begin on it: all that it says of R is asked
+  again before R is taken in. `Subsume` asks for R's state, generation and voters where it applies, R's leader refuses it while a
+  split of R is open, and the coordinator goes on only once R's leader, asked after the freeze, has no change under way. A refusal may
+  not rest on it. Such a request waits for the next answer, and that one is final.
+- A request that finds L with another end than the question had starts the question anew. Otherwise R would be looked for at L's old
+  end, where another range is, for as long as requests come.
+- On whole nodes: nobody hears R's leader until another server leads R, and a request comes every 5 ms. At most one question is out at
+  any moment on 1,000 of 1,000 seeds, and every request is answered (52181319089). With the code of before it was up to 129, and more
+  than one on 200 of 200 seeds (52153393841). With a request every 100 ms the operator asks 3 to 8 times, and the run shows nothing
+  of the sharing. Eight tests of the coordinator hold the rest, each red under its own break (52152993904, 52153435819, 52171616654).
+- *Not bounded:* how many requests wait. Each lives one second, or as long as a coordinator waits where that is longer. An operator who
+  names many ranges R has a question for each. For a range that is not L's neighbour it is a lookup at the meta range, so 39 such
+  names at once can still stop a meta leader that can confirm no read. That is by reading; no run does it.
+
+**No range is freed later for it.** At first shape (e) was red on 6 of 1,000 seeds under the shared question and on none before. The cause
+was the shape: node 1 had to hear node 3 before its office ended, and the cut healed so late that one heartbeat and its answer did not
+fit any more. That was so on 24 seeds with the new code and on 17 with the old one. R is free 9.2 to 37.4 ms after the word went out, and
+it was 11.3 to 39.0 ms before; the medians are 23.7 and 23.8 (52156753821). Red were 6 of the 24 and none of the 17. We take that for
+chance: we found no difference in the code there, and have no proof that there is none.
+
+**A merge that is asked for while a split is open** (D-262) is refused until the right half has an entry of its own, now also on whole
+nodes (`insists.rs`, `while_split`). The network keeps the new range's votes on their way until a request has been refused, so every
+seed has such a request, 1 to 62 of them. With the question for the open split left out the merge begins too early on 1,000 of 1,000
+(52157140952). The nodes of this run have a heartbeat of 200 ms and an election timeout of 600 to 1,200 ms. With the ordinary ones the new
+range was open for about 35 ms, and the break was red on 1 of 200. That was before the votes were kept back. With them kept back it is
+red on 200 of 200 with the ordinary ones too, but there 58 of 175 requests get no answer on one seed, also on the right server (52179334684).
+
+**The second late copy** (D-249; `late.rs`, `late_copy_of_an_entry`). A write that a split refuses is sent again in the new range, and a
+merge brings the key back. If a copy of the first request comes then, it must not write a second time. The entry before this one has the
+request that was refused when it came. Here its write has an entry behind the split's and is refused where that applies. Two things hold
+it, and each alone is enough, on 1,000 of 1,000 seeds (52159302598): the leader's record of a write whose entry stands in its log, and
+the *fence*, by which a range refuses a write from before its last merge. Without the fence the record holds it. After the leader failed
+and led again there is no record, and the fence holds it. With neither it takes effect twice, and no history of the 1,000 is linearizable.
+
+**Without a merge nothing changes.** The base (004fc673) and this branch ran 200 seeds of 150 families in which nobody asks for a merge,
+30,000 runs. All are the same, record for record (52162479364, 52162932848, 52162949820, 52163067640, 52163739958, 52163757809; the
+scenarios that run no node of the range layer are not in it). Of 7,000 runs with a merge, 35 families, 3,993 differ (52160794453 and
+52162097897):
+
+- On 3,975 of them the base had two questions or more out at once. That is what this entry ends.
+- The other 18 are runs of `late_copy`, whose schedule was written anew for the second late copy. With its old schedule on the new server
+  they are the same as on the base, and the 182 where the base had two questions are the ones that differ (52163035674).
+- On 93 more the base had two at once and the run is the same. There they are not two requests for one merge: one is another lookup at the
+  meta range, or belongs to the second pair of `neighbours`.
+
+**Not chosen.**
+
+- To assert in (e) what check 10 and the history say. They hold on a part of the seeds only.
+- A bound on the requests that wait. They cost a line of a list each and live one second.
+- To let a request be refused by an answer from before it came. An operator who frees the way and asks again would be told of what was.
+- To raise node 1's election timeout in (e) instead of its shorter wait. The rule is about a leader with an ordinary timeout.
+
+**Not covered.**
+
+- The late copy whose record is gone because the leader's records were full, or because the node gave up 64 other ranges. Only the
+  leader's failure was run.
+- That one server restarts while requests for a merge wait there: they are gone, and the operator asks again. No run looks at it alone.
+- Whether node 3's early restart in (e) is needed beside the shorter wait. The two came together.
+
+**The texts.** SHARD.md §3: how long the record of a refused entry lives. §6: requests share a question. §10: when the lease of R's
+leader ends in (c), and what it is asked; (d) blocks node 2's link once node 2 has the abort (52148038809); (e) has three ticks and not
+five, node 3 starts again at once, and what it sends arrives when R is free; the row of `MergeWithoutTheFence` names both late copies, and
+that of `ChangeWhileFrozen` its run. README.md: 56 faults of the range layer.
+
+**The night.** The fourteen new tests take every seed of their tier. They were weighed on two machines (52161848083; 52181350410 for the one
+with two runs of (e)): 14,699 CPU seconds at 10,000 seeds, 5.5 % more than the night had. Its rows are divided again, 11,678 s a shard.
+
+---
+
+_Next entry: D-272. Add one before implementing anything not covered above._

@@ -225,6 +225,11 @@ pub struct ServerConfig {
     /// refuses none.
     // D-261
     pub merge_wait: Option<NonZeroU64>,
+    /// A test's instrument and no variant of §10: a rule that this node's coordinators do without. It is
+    /// there for [`Rule::Gate`](crate::merge::Rule::Gate), which shape (e) of SHARD.md §10 proves by its
+    /// absence. A node that ships has `None`.
+    // D-271
+    pub merge_without: Option<crate::merge::Rule>,
     /// The node's known-buggy variants (the round's and the wire's).
     pub node: NodeVariants,
     /// The range layer's known-buggy variants (SHARD.md §10, Q37), carried beside
@@ -2411,7 +2416,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 held.get(&range)
                     .filter(|own| {
                         !own.contains(key)
-                            || own.state.is_subsumed()
+                            || merge::is_closed(own, self.range_variants)
                             || (fence && once::is_fenced(own, &request.command, generation))
                     })
                     .map(|own| descriptors_for(&held, Some(own), key))
@@ -2450,7 +2455,12 @@ impl<E: Environment> Host for ServerHost<E> {
                 if core.role() == Role::Leader
                     && !self.may_change(range, state.begin, core)
                     && !(matches!(request.command, Command::Transfer { .. })
-                        && self.range_variants.contains(RangeVariant::MergesByHand)) =>
+                        && self.range_variants.contains(RangeVariant::MergesByHand))
+                    // `ChangeWhileFrozen` (§10) takes a change, and no hand-over.
+                    && (matches!(request.command, Command::Transfer { .. })
+                        || !self
+                            .range_variants
+                            .contains(RangeVariant::ChangeWhileFrozen)) =>
             {
                 drop(state);
                 let own = lock(&self.descriptors)
@@ -3379,7 +3389,7 @@ impl<E: Environment> Host for ServerHost<E> {
             drop(version);
             let encoded = user_key(&key);
             if let Some(own) = descriptor
-                && (!own.contains(&encoded) || own.state.is_subsumed())
+                && (!own.contains(&encoded) || merge::is_closed(&own, self.range_variants))
             {
                 let descriptors = descriptors_for(&lock(&self.descriptors), Some(&own), &encoded);
                 let waiting = self
@@ -4537,7 +4547,9 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         };
                         held.and_then(|bytes| RangeDescriptor::decode(bytes).ok())
                             .filter(|own| {
-                                !own.contains(&encoded) || own.state.is_subsumed() || fenced(own)
+                                !own.contains(&encoded)
+                                    || merge::is_closed(own, self.range_variants)
+                                    || fenced(own)
                             })
                     }
                     _ => None,
@@ -5550,6 +5562,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         id_block,
         refill_at,
         merge_wait,
+        merge_without,
         node: node_variants,
         range_variants,
         rebalance,
@@ -5644,7 +5657,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // each with the range it is from (D-098, D-209).
     let meta_answers: Queue<RangedResponse> = Queue::new();
     let meta_jobs = Queue::new();
-    let merges = Merges::new(listen, merge_wait);
+    let merges = Merges::new(listen, merge_wait, merge_without);
     let silence = Duration::from_nanos(
         raft.tick_nanos
             .saturating_mul(raft.election_ticks.1)
@@ -8103,7 +8116,7 @@ mod tests {
             office: None,
             switching: Arc::default(),
             votes: None,
-            merges: Merges::new(client_addr(), None),
+            merges: Merges::new(client_addr(), None, None),
         }
     }
 
@@ -9641,6 +9654,7 @@ mod tests {
                 id_block: 8,
                 refill_at: 2,
                 merge_wait: None,
+                merge_without: None,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
                 rebalance: None,
@@ -10042,7 +10056,7 @@ mod tests {
             office: None,
             switching: Arc::default(),
             votes: None,
-            merges: Merges::new(client_addr(), None),
+            merges: Merges::new(client_addr(), None, None),
         };
         // The store half of the guard: Q's store in place and no descriptor of Q, a state
         // neither a split's apply nor an install passes through.
@@ -10272,7 +10286,7 @@ mod tests {
             office: None,
             switching: Arc::default(),
             votes: None,
-            merges: Merges::new(client_addr(), None),
+            merges: Merges::new(client_addr(), None, None),
         };
         let ask = |core: &Raft, seq: u64| -> Asked {
             let input = host.local_input(
