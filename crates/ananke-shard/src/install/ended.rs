@@ -14,7 +14,8 @@
 //!    core until it has run. So the install is put aside (`Ending`) and taken up again when the
 //!    answer comes. The cores are asked for one after the other, from left to right.
 //! 2. **The holds,** from left to right as well: the range that is installed, then each that ends.
-//! 3. **The rule again,** now that nobody else can change what it reads.
+//! 3. **The rule again,** now that nobody else can change a replica that goes. The node's own L is read
+//!    and not held, but one that is past the attempt never needs R again.
 //! 4. **The marks** of the replicas go to *never*, and are durable before the switch. Nothing refuses
 //!    the install after that. If the switch fails all the same, the marks say no more than is true.
 //! 5. **The switch,** over the spans of both ([`over_the_ended`]), and in the step that follows it the
@@ -149,6 +150,11 @@ impl<E: Environment> Task<E> {
     }
 
     /// Every replica that this node has, as the rules of a merge ask for them.
+    ///
+    /// The table is read first and then how far each replica has applied, while the `apply` task raises
+    /// that before it changes the table. So one question can find L at the first entry of an attempt and
+    /// not merging yet, and say that nobody needs R. It is asked again before R goes: by an install with
+    /// R's core in hand, which comes behind that apply, and by a collector behind its mark.
     pub(super) fn holds(&self) -> Vec<Held> {
         let table = lock(&self.descriptors).clone();
         self.held_in(table)

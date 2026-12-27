@@ -20,6 +20,7 @@ use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, first_merge,
 use ananke_sim::merge::crash::Moment;
 use ananke_sim::merge::late::{Late, late_copy};
 use ananke_sim::merge::moved::{Ending, Moved, moved};
+use ananke_sim::merge::outside::outside;
 use ananke_sim::merge::resplit::{Hears, Resplit, resplit};
 use ananke_sim::merge::stalled::stalled;
 use ananke_sim::merge::unfed::{Run, Unfed, unfed};
@@ -983,7 +984,7 @@ fn moved_out(seed: u64, ending: Ending) -> Moved {
 /// question goes to `meta` and then to the leader of the range that has the keys now. That is four messages,
 /// and one message in twenty is lost, so about one question in five comes to nothing. Over 1,000 seeds the
 /// range was there still after 2 s in 443, after 4 s in 104, after 6 s in 14 and after 8 s in 3, and 8.22 s
-/// was the longest. As each two seconds leave a fifth of them, about one run in twenty million crosses this.
+/// was the longest. As each two seconds leave a fifth of them, about one in a hundred million crosses this.
 const ENDS: Duration = Duration::from_secs(24);
 /// How long it stays in all but one run in 200. About one in 1,500 takes longer.
 const MOSTLY_ENDS: Duration = Duration::from_secs(10);
@@ -1063,6 +1064,73 @@ fn a_server_that_was_moved_out_before_the_merge_is_fed_when_it_is_taken_in_again
     );
 }
 
+/// How long a server that nobody wants back may keep a left range that is behind the merge and a frozen
+/// right one, from the end of its cut.
+///
+/// Its node asks about both in the same tick, and the merged range's leader answers for both. That one takes
+/// no second question of a node while the first waits for its round, so it answers one of the two, whichever
+/// comes first. While the left range is there, an answer about the right one lets nothing go. So more
+/// questions come to nothing than above: over 1,000 seeds the server had still one of the ranges after 4 s in
+/// 429, after 8 s in 80, after 12 s in 18 and after 18 s in 1. Each two seconds leave some 45 in 100, so about
+/// one in a hundred million crosses this.
+const BOTH_END: Duration = Duration::from_secs(48);
+/// How long it may have one of them in all but one run in 200. One in 1,000 took longer.
+const BOTH_MOSTLY_END: Duration = Duration::from_secs(18);
+
+/// **Moved out behind the merge.** The server was cut off with the right range frozen, and has lost its place
+/// before it is back. It hears from the merged range's leader that both ranges have to go. Its own left range
+/// has not come to the merge, and as far as the node knows it may take the right one in still. So the right
+/// one waits until the left one has gone, and its next start has the mark of each.
+// D-NNN, D-208
+#[test]
+fn a_server_outside_keeps_its_frozen_right_range_until_the_left_one_has_gone() {
+    let mut took = sweep(seeds(), |seed| {
+        let after = outside(seed, RangeVariants::correct());
+        after.run.check().expect("the run is right");
+        assert!(after.held_frozen, "seed {seed}: the right range is frozen");
+        let [(left, _), (right, _)] = after.gone;
+        assert_eq!(left, RangeRemovedCause::Collected, "seed {seed}");
+        let fed = right == RangeRemovedCause::Replaced;
+        assert!(
+            fed || (right == RangeRemovedCause::Ended && after.in_order),
+            "seed {seed}: the right range left the server first, by {right:?}"
+        );
+        let (holds, marks) = after.restated;
+        let [(LEFT, out), (RIGHT, u64::MAX)] = marks[..] else {
+            panic!("seed {seed}: the server starts with the marks {marks:?}")
+        };
+        assert!(out < u64::MAX, "seed {seed}: the left range goes on");
+        assert!(
+            !holds.contains(&LEFT) && !holds.contains(&RIGHT),
+            "seed {seed}: the server starts with {holds:?}"
+        );
+        (after.gone[0].1.max(after.gone[1].1), fed)
+    });
+    took.sort_unstable();
+    let longer = |than: Duration| took.iter().filter(|one| one.0 > than).count();
+    println!(
+        "moved out behind the merge: {} seeds; both ranges had left the server {:?} after the cut in the \
+         median, {:?} at most; not within 2, 4, 6, 8, 10, 12, 14, 16 and 18 s in {:?}; a snapshot of the left \
+         range ended the right one in {}",
+        took.len(),
+        took.get(took.len() / 2).map(|one| one.0),
+        took.last().map(|one| one.0),
+        [2, 4, 6, 8, 10, 12, 14, 16, 18].map(|s| longer(Duration::from_secs(s))),
+        took.iter().filter(|one| one.1).count()
+    );
+    assert_eq!(
+        longer(BOTH_END),
+        0,
+        "both ranges are gone within {BOTH_END:?}"
+    );
+    let late = longer(BOTH_MOSTLY_END);
+    assert!(
+        late <= 1 + took.len() / 200,
+        "in {late} of {} runs they are not gone within {BOTH_MOSTLY_END:?}",
+        took.len()
+    );
+}
+
 /// The runs `of` a server that was away across the merge or before it, on nodes that take no proof that a
 /// range has ended. On every seed its right range stays. It refuses the range that has those keys now, and
 /// installs no snapshot of it. A server outside is not fed at all, and only the left range leaves it. So it was
@@ -1087,7 +1155,7 @@ fn stands_in_the_way(what: &str, seeds: u64, of: impl Fn(u64) -> Run + Send + Sy
         let [left, right] = gone;
         assert_eq!(right, [], "seed {seed}: the right range stays");
         assert!(!installed.contains(&heir), "seed {seed}: {installed:?}");
-        if of(seed) == Run::Moved(Ending::Outside) {
+        if matches!(of(seed), Run::Moved(Ending::Outside) | Run::Outside) {
             assert_eq!(left, [RangeRemovedCause::Collected], "seed {seed}");
         } else {
             assert!(refused.contains(&heir), "seed {seed}: {refused:?}");
@@ -1131,14 +1199,14 @@ fn a_server_that_an_ended_range_keeps_from_coming_back_is_seen() {
     });
 }
 
-/// Where nobody takes it in again, the right range stays there for good. Each run looks on for longer than
-/// [`ENDS`], so a share of the seeds has to do.
+/// Where nobody takes it in again, the right range stays there for good, live or frozen. Each run looks on
+/// for longer than [`ENDS`], so a share of the seeds has to do.
 // D-NNN
 #[test]
 fn an_ended_range_that_stays_on_a_server_outside_is_seen() {
     let share = (seeds() / 10).max(seeds().min(20));
-    stands_in_the_way("moved out before the merge", share, |_| {
-        Run::Moved(Ending::Outside)
+    stands_in_the_way("moved out", share, |seed| {
+        [Run::Moved(Ending::Outside), Run::Outside][usize::from(seed % 2 == 1)]
     });
 }
 

@@ -189,6 +189,20 @@ fn fed_and_told(
     streams: Vec<Stream>,
     heir: Option<RangeDescriptor>,
 ) -> Fed {
+    fed_beside(held, streams, heir, None)
+}
+
+/// How many entries R's leader sends in [`fed_beside`], each a write of one key. They keep the `apply`
+/// task busy for longer than an install takes from its question for R's core to its switch.
+const MORE: Index = 64;
+
+/// As [`fed_and_told`], where R's leader sends [`MORE`] entries, all committed, `more` after the start.
+fn fed_beside(
+    held: Vec<RangeDescriptor>,
+    streams: Vec<Stream>,
+    heir: Option<RangeDescriptor>,
+    more: Option<Duration>,
+) -> Fed {
     let states_all = held.iter().map(|held| states(held, BEFORE));
     let starts = heir.iter().map(|_| TraceEvent::RangesRestated {
         ranges: held.iter().map(|held| held.range.get()).collect(),
@@ -402,6 +416,16 @@ fn fed_and_told(
                 payload: Payload::Command(split.encode()),
             };
             let _ = inbox.admit(append(&env, L, BEFORE, vec![entry], BEFORE));
+        }
+        if let Some(after) = more {
+            env.clone().spawn("the leader of R", {
+                let (env, inbox) = (env.clone(), inbox.clone());
+                async move {
+                    env.clock().sleep(after).await;
+                    let last = BEFORE + MORE;
+                    let _ = inbox.admit(append(&env, R, BEFORE, log(R, BEFORE, last), last));
+                }
+            });
         }
         let mut node = Node::new(env.clone(), config, cores, Outbox::new(), host);
         let ended = node.raft(&inbox, &local).await;
@@ -660,6 +684,47 @@ fn a_new_replica_waits_until_l_needs_r_no_more() {
         let says = [("overlaps", N), ("in", L), ("ended", R), ("in", N)];
         assert_eq!(fed.says(), says, "{what}");
     }
+}
+
+/// As above, where L has not come to the attempt that froze R. The snapshot of N stays out, also when
+/// it comes a second time, and nothing of R is marked.
+#[test]
+fn a_new_replica_waits_for_an_l_that_is_below_the_attempt() {
+    for cut in [&b"k4"[..], b"k5"] {
+        let held = vec![first_descriptor(&left()), frozen_ahead_of_l()];
+        let of_n = part(N, cut, b"k9", 1);
+        let streams = vec![Stream::of(of_n.clone()), Stream::of(of_n).at(200)];
+        let fed = fed(held.clone(), streams);
+        assert_eq!(fed.table, held, "cut at {cut:?}");
+        assert_eq!(fed.mark, None, "cut at {cut:?}");
+        let out = [("overlaps", N), ("overlaps", N)];
+        assert_eq!(fed.says(), out, "cut at {cut:?}");
+    }
+}
+
+/// R is behind its freeze, and the `apply` task still has entries of it when the install asks for R's
+/// core. Each of them is on the disk before the switch, or never comes there. One that came behind it
+/// would put an old value of R over that of the merged range.
+#[test]
+fn no_entry_of_r_lands_behind_the_install_that_ends_it() {
+    let mut owed = 0;
+    for tenths in 0..100 {
+        let more = STEP * 2 * tenths;
+        let what = format!("R's entries come after {more:?}");
+        let held = vec![first_descriptor(&left()), live()];
+        let streams = vec![Stream::of(whole()).at(10)];
+        let fed = fed_beside(held, streams, None, Some(more));
+        fed.has(&[(whole(), Some(0))], &what);
+        assert_eq!(fed.says(), [("ended", R), ("in", L)], "{what}");
+        let at = |of: &dyn Fn(&TraceEvent) -> bool| fed.trace.iter().position(|one| of(&one.event));
+        let asked = at(&|event| matches!(event, TraceEvent::RangeCollectionHeld { range: 3, .. }));
+        let asked = asked.expect("the install asks for R's core");
+        let applies =
+            |one: &&TraceRecord| matches!(one.event, TraceEvent::RaftApply { range: 3, .. });
+        owed += usize::from(fed.trace[asked..].iter().any(|one| applies(&one)));
+    }
+    println!("the apply task had entries of R left in {owed} of 100 runs");
+    assert!(owed >= 10, "entries of R are left in {owed} of 100 runs");
 }
 
 /// The stream of a newer R ends at every point around the install that ends R. It is installed first,

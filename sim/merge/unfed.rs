@@ -1,9 +1,9 @@
-//! **An ended range that stands in the way** (SHARD.md §6, §7, Q27). The runs of [`across`], [`resplit`] and
-//! [`moved`] up to the end of the cut, on nodes to which no other range's descriptor proves that a range has
-//! ended ([`RangeVariant::EndedRangeStandsInTheWay`]). The server that was away has its old replica of the
-//! right range still. So it refuses every snapshot over that one's keys, as a node did before it knew such a
-//! proof, and no collector lets the replica go. Where the merged range was split again, the left one has none
-//! of those keys any more, and its snapshot comes in. The new one's never does.
+//! **An ended range that stands in the way** (SHARD.md §6, §7, Q27). The runs of [`across`], [`resplit`],
+//! [`moved`] and [`outside`] up to the end of the cut, on nodes to which no other range's descriptor proves
+//! that a range has ended ([`RangeVariant::EndedRangeStandsInTheWay`]). The server that was away has its old
+//! replica of the right range still. So it refuses every snapshot over that one's keys, as a node did before
+//! it knew such a proof, and no collector lets the replica go. Where the merged range was split again, the
+//! left one has none of those keys any more, and its snapshot comes in. The new one's never does.
 //!
 //! The server only gets nothing: no value is lost, and nobody reads an old one. The checks of a trace ask what
 //! has happened, and so they name nothing here. The bound on a stall (§8) is for a replica that its log led to
@@ -20,7 +20,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use super::coordinated::STUCK;
 use super::moved::{Away, Ending, WAITS};
 use super::resplit::Hears;
-use super::{LEFT, Pair, RIGHT, Report, SLICE, across, moved, resplit};
+use super::{LEFT, Pair, RIGHT, Report, SLICE, across, moved, outside, resplit};
 use crate::split::watch;
 
 /// Which run it is until the cut ends, and what comes after that.
@@ -32,6 +32,8 @@ pub enum Run {
     Resplit(Hears),
     /// It was moved out of both ranges before they merged ([`moved::moved`]).
     Moved(Ending),
+    /// It lost its place in the merged range while it was away ([`outside::outside`]).
+    Outside,
 }
 
 /// What became of the server that was away.
@@ -70,6 +72,10 @@ pub fn unfed(seed: u64, of: Run) -> Unfed {
             let Away { pair, server, .. } = moved::away(seed, variants);
             (pair, server, None)
         }
+        Run::Outside => {
+            let (pair, server) = outside::away(seed, variants);
+            (pair, server, None)
+        }
     };
     let held = pair.holds_right(server);
     let from = pair.cluster.sim.trace_len();
@@ -82,7 +88,7 @@ pub fn unfed(seed: u64, of: Run) -> Unfed {
             }
         }
         (Run::Moved(Ending::Back), _) => (back, _) = pair.takes_back(STUCK),
-        (Run::Moved(Ending::Outside), _) => {
+        (Run::Moved(Ending::Outside) | Run::Outside, _) => {
             pair.cluster.sim.heal();
             pair.looks_for_the_end(server, from, WAITS);
         }

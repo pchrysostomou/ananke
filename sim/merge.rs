@@ -53,6 +53,7 @@ pub mod crash;
 pub mod fed;
 pub mod late;
 pub mod moved;
+pub mod outside;
 pub mod resplit;
 pub mod stalled;
 pub mod told;

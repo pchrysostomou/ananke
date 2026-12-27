@@ -50172,7 +50172,8 @@ proves nothing. The install and the collector both ask this rule, and nothing el
    leader sends it again, and by then L has been fed or is gone. A snapshot of L itself needs no such care, since it is past `m`.
 3. The `raft` task gives R's core up to the install, so that nobody writes R meanwhile. The install is put aside until it has the core
    and does not hold up others: an install of R can be waiting behind it. Then come the holds of the spans, from left to right (D-260).
-4. The rule is asked again, now that nobody can change what it reads.
+4. The rule is asked again, now that nobody can change a replica that goes. It also reads the node's own L, which nobody holds. An L
+   that is there can meanwhile only stop needing R: once it has come to the end of the attempt, it never needs that R again.
 5. The mark of R goes to *never* and is made durable. From then on no message makes R here again (D-211). Nothing refuses the install
    after this point. If the switch fails all the same, the mark is still true.
 6. One switch of the store puts the snapshot in the place of L's old table and span, of R's table and of R's whole span. A crash before
@@ -50200,8 +50201,7 @@ nothing had to be built. A start reads `since` and the open splits into memory. 
 - *Let the collector clear R away first, and install then.* It gets no proof for a voter of the merged range, and the server is one.
 - *Let any snapshot that covers R replace it.* Then a frozen R could go that the node's own L is about to take in, and L would stand
   still.
-- *Tell the old replicas that R has ended.* A server that is away hears nothing, and to know who has to be told, someone would have to
-  keep a list. The question from the old replica needs neither.
+- *Tell the old replicas that R has ended.* A server that is away hears nothing, and someone would have to keep a list of who is told.
 
 **Each rule with its test, and the break that turns it red.** P is `server/switch_tests/parked/replaced.rs`, S
 `server/merge/start_tests/ended.rs`, C `collection.rs`, F `install/tests/fresh.rs`. Runs 52143453342, 52144604051, 52144900643,
@@ -50212,9 +50212,10 @@ nothing had to be built. A start reads `since` and the open splits into memory. 
    answer not looked at (the generation in run 52168201861).
 2. A needed R stays. P `a_new_replica_waits_until_l_needs_r_no_more`; every R may go. The collector's half: P
    `a_collector_lets_r_go_on_its_heirs_word_unless_l_still_needs_it`; L is not asked, the cause `collected`, nobody told, and the mark at
-   the generation of the answer.
+   the generation of the answer. Where L is not asked, check 14 names the fourth run below on 98 of 200 seeds (run 52184207546).
 3. The core. P `an_install_that_lacks_one_core_lets_the_other_go`; no core asked, and the cores kept after a refusal. P
-   `an_install_of_r_beside_the_one_that_ends_it_leaves_no_r` has both at once.
+   `an_install_of_r_beside_the_one_that_ends_it_leaves_no_r` has both at once. P `no_entry_of_r_lands_behind_the_install_that_ends_it`;
+   red where the word for the core does not go behind the `apply` task and R's span is not held either (run 52179087633).
 4. The mark. P `a_crash_inside_an_install_that_ends_r_leaves_both_ranges_or_the_merged_one`; the mark after the switch.
 5. The switch, compared on the disk. P `a_snapshot_from_past_the_merge_leaves_nothing_of_r_on_the_disk`; R's table left, R left in the
    node's tables, and L stated before R goes. P `a_snapshot_that_ends_inside_r_leaves_nothing_of_r_behind_its_end`; R's span left. P
@@ -50226,8 +50227,9 @@ nothing had to be built. A start reads `since` and the open splits into memory. 
 9. What comes along. S `what_a_merge_leaves_comes_with_the_snapshot_and_stays_behind_a_start` reads the four after the install and after
    a start, and asks for the fence with a late write; each of the four left out at the install, and the two that a start reads lost.
 
-**Three runs of whole nodes** (`sim/merge/`), 1,000 seeds each (run 52166416468). Where the server belongs to the merged range, it is
-made the leader at the end, and on every seed it answered a read in each half itself, with what was written while it was away.
+**Four runs of whole nodes** (`sim/merge/`), 1,000 seeds each (runs 52166416468 and 52184207546). Where the server belongs to the
+merged range, it is made the leader at the end, and on every seed it answered a read in each half itself, with what was written while
+it was away.
 
 - *Cut off across the merge* (`across.rs`). A server with R frozen is cut off until L has merged, taken writes and cut its log. The
   snapshot ends R, 409 ms after the cut at most.
@@ -50237,42 +50239,58 @@ made the leader at the end, and on every seed it answered a read in each half it
 - *Split again* (`resplit.rs`). L is split at the old boundary or below it while the server is away, and on half the seeds the new
   range's snapshot comes first. It then waited until L was fed, on each of those 500, and was refused twice at most. R went for that
   snapshot on 463 of them and on 403 of the others, else for one of L from between the merge and the split, after 0.93 s at most.
+- *Moved out behind the merge* (`outside.rs`). The first run's server loses its place to a fourth one while it is away. It has an L from
+  before `m` and a frozen R, which that L could still need. So L goes by the first proof and then R by the second, both after 3.4 s in the
+  median and 18.0 s at most. On 40 seeds R went first, for a snapshot of L: on the four that were read, the leader had begun to send it
+  before the change took effect.
 
-**The bound on an old R that nobody wants back is 24 s,** and 10 s in all but one run in 200. The node asks every two seconds. A question
-is four messages, and one in twenty is lost, so about one question in five comes to nothing. R was still there after 2, 4, 6, 8 and 10 s
-in 443, 104, 14, 3 and 0 of 1,000 runs (run 52160023142). As a fifth is left each time, some six of 10,000 would pass 10 s: a bound of 10
-s would have failed in the first night. About one in twenty million passes 24 s.
+**The bound on an old, live R that nobody wants back is 24 s,** and 10 s in all but one run in 200. The node asks every two seconds. A
+question is four messages, and one in twenty is lost, so about one question in five comes to nothing. R was still there after 2, 4, 6,
+8 and 10 s in 443, 104, 14, 3 and 0 of 1,000 runs (run 52160023142). As a fifth is left each time, about one in a hundred million
+passes 24 s.
+
+**For a frozen R and its L it is 48 s,** and 18 s in all but one run in 200. The node asks about both at once, and one leader answers
+for both. It takes no second question of a node while the first waits for its round, so it answers one of the two, and while L is there
+the answer about R lets nothing go. After 2, 4, 6, 8, 10, 12, 14, 16 and 18 s one of the two was still there in 871, 429, 172, 80, 45,
+18, 8, 3 and 1 of 1,000 runs. Some 45 in 100 are left each time, so about one in a hundred million passes 48 s.
 
 **The runs that are known to be broken.** Under `EndedRangeStandsInTheWay` (§10) a node takes no proof that a range has ended, so the
 rule always says no. The same runs then show R there to the end on every seed: 1,000 of 1,000 in each of the three that are to be fed,
-and 100 of 100 where the server stays outside, which is looked at for 26 s. The tests assert it (D-061), and on nodes as they ship they
-are red (run 52161711620). Where L was split again, L's own snapshot does come in, on every seed, for L has none of R's keys any more.
-One from between the merge and the split is refused (in 134 of 1,000 runs), and the new range's never comes in.
+and 100 of 100 where the server stays outside, with R live or frozen, which is looked at for 26 s. The tests assert it (D-061), and on
+nodes as they ship they are red (run 52161711620). Where L was split again, L's own snapshot does come in, on every seed, for L has
+none of R's keys any more. One from between the merge and the split is refused (in 134 of 1,000 runs, run 52160683953), and the new
+range's never comes in.
 
 **Against the base** (the head of the entry of `Merge`): 98 families of runs, 200 seeds each, 19,600 runs, compared record for record
-(runs 52161604563 and 52163043988). 97 families are equal, all without a merge among them. In the one that differs, ranges whose voters
-are apart until the coordinator brings them together, a server that held R between two moves keeps an old replica of it. There the
-collector now takes R away by the second proof, where on the base it stayed. On each of the 200 seeds the first record that differs is
-that server's question to the merged range's leader, which on the base nobody asks, and the one deletion more is its R, `cause: ended`,
-with the mark at *never* (runs 52166892928 and 52166909242).
+(runs 52161604563 and 52163043988). 97 families are equal: all 78 without a merge, and 19 of the 20 with one. In the one that differs,
+ranges whose voters are apart until the coordinator brings them together, a server that held R between two moves keeps an old replica
+of it. There the collector now takes R away by the second proof, where on the base it stayed. On each of the 200 seeds the first record
+that differs is that server's question to the merged range's leader, which on the base nobody asks, and the one deletion more is its R,
+`cause: ended`, with the mark at *never* (runs 52166892928 and 52166909242).
 
 **SHARD.md, old and new.**
 
 - §5: "After a merge there are two exceptions" is now "After a merge the replica of a range that has ended gives way".
-- §6: "a snapshot of L at or above `m` replaces the replica of R that L's log merged at `m`" and "a snapshot of any other range that
-  holds R's start key, at a generation above that of the node's R, replaces that R too" are one proof for both now, and the order of the
-  install follows it. New is that no leader streams a checkpoint from before its range's last merge.
+- §6: its two exceptions, for "a snapshot of L at or above `m`" and for one "of any other range that holds R's start key", have one proof
+  now, and the order of the install follows it. New is that no leader streams a checkpoint from before its last merge.
 - §7, step 5: "a second proof, from that range's descriptor" now says who is asked, what the answer has to say and what follows from it.
-- §10 has the three runs and the row of `EndedRangeStandsInTheWay`. Q27 names this entry.
+- §10 has the four runs and the row of `EndedRangeStandsInTheWay`. Q27 names this entry.
+
+The night's table has rows for the nine runs of whole nodes that this entry adds (weighed in 52167370354 and 52185853459), and its 497
+rows are divided again (D-206).
 
 **Not covered.**
 
 - **No check of a trace names a server that is not fed.** It breaks nothing that they ask. Only the wait of the runs above shows it. The
-  next entry bounds how long a replica stands still at `m`. That does not name this server, since its log never leads it there.
+  next piece (M8b) bounds how long a replica stands still at `m`. That will not name this server, since its log never leads it there.
 - `merge::may_join`, which would hold back a new voter that has not come past the last merge, has no caller. Here the runs cut the logs,
   so the server gets a snapshot and is past `m`. With the logs whole the leader leads it to `m` by the log and counts it as caught up,
   and the old R never goes, on 20 of 20 seeds. That, and what a replica of L does that stands at `m` without R, is M8b's.
 - An old R stays while its node can reach neither `meta` nor the merged range's leader. It asks again every two seconds.
+- A node that has R frozen and no L lets R go for the new range's snapshot. An L that comes later, by a split that the node had still to
+  apply or by a stream from before `m`, finds no R at `m` and stands there. M8b's snapshot for a replica that stands still brings it right.
+- One rule is held by the host's tests alone, and without it the runs of whole nodes stay green: that no leader streams a checkpoint from
+  before its last merge.
 - The runs are directed: each cuts and heals at its own moment. The sweep with merges (M11) draws them.
 
 ## D-NNN — A replica that cannot apply a merge stands still, answers as a placeholder does and is brought on within 4 s, and a server joins a merged range only behind its last merge (RAFT.md §1, SHARD.md §5 to §8, §10; Stage E, M8b; after D-208, D-223, D-234, D-256, D-260 and the entry of the merge)
