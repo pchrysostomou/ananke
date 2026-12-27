@@ -1,0 +1,459 @@
+//! Three nodes that hold a hundred or a thousand ranges and stand still: no move, no split, no
+//! fault (SPEC.md §4, SHARD.md §12, Q12; D-NNN). A few clients write for a while and stop, and
+//! then nothing happens but heartbeats and their answers. That last stretch is the *quiet
+//! window*. It shows what a range costs that has nothing to do.
+//!
+//! The network has one constant delay and loses nothing, and the nodes' clocks run at one rate.
+//! Only so does the rule hold as it is written that a node sends another at most one frame of
+//! heartbeats and one of answers in each tick ([`one_frame_a_tick`]). A repeated frame, a delay
+//! that varies or a slower clock puts two frames into one tick on a node that does nothing wrong.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ananke_env::sim::{Sim, SimConfig, TraceRecord};
+use ananke_env::{Environment, Instant, Payload, RangeState, TraceEvent};
+use ananke_raft::core::Variants;
+use ananke_raft::types::ServerId;
+use ananke_shard::client::Cache;
+use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::range::RangeId;
+use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::server::{Range, ServerConfig};
+use ananke_shard::variant::NodeVariants;
+use ananke_storage::EngineConfig;
+use bytes::Bytes;
+
+use crate::lean::kind_of;
+use crate::lin::History;
+use crate::raft::{self, ClientKeys, ClientStats, Cluster, messages_of, server_of};
+use crate::ranges;
+
+/// Nodes in the cluster, each with a replica of every range.
+pub const NODES: u64 = ranges::NODES;
+
+/// How many bytes of a node's inbox each range is given, beside [`ranges::INBOX_BYTES`]. In one
+/// tick a node can be sent a heartbeat (61 bytes) or an answer (74 bytes) of each range by each of
+/// the two others.
+const INBOX_BYTES_A_RANGE: usize = 270;
+
+/// How a run is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    /// The user ranges that every node holds from its first start.
+    pub ranges: u64,
+    /// The clients that write and read in the loaded stretch.
+    pub clients: u64,
+    /// How long the ranges may take until each has a leader.
+    pub lead_within: Duration,
+    /// How long the clients go on.
+    pub loaded: Duration,
+    /// How long the nodes are left alone before the quiet window, for what the clients left.
+    pub drain: Duration,
+    /// The quiet window.
+    pub quiet: Duration,
+}
+
+impl Shape {
+    /// `ranges` ranges, three clients and the stretches that every run has.
+    #[must_use]
+    pub const fn of(ranges: u64) -> Self {
+        Self {
+            ranges,
+            clients: 3,
+            lead_within: Duration::from_secs(10),
+            loaded: Duration::from_secs(1),
+            drain: Duration::from_millis(500),
+            quiet: Duration::from_secs(2),
+        }
+    }
+
+    fn at_most(&self) -> Duration {
+        self.lead_within + self.loaded + self.drain + self.quiet
+    }
+}
+
+/// The key that the `i`th range begins with, and the one key of it that a client writes.
+fn key_of(i: u64) -> Bytes {
+    Bytes::from(format!("k{i:06}"))
+}
+
+/// The range that holds `key`, which is one of [`key_of`].
+fn range_of_key(key: &Bytes) -> u64 {
+    let digits = std::str::from_utf8(&key[1..]).expect("digits");
+    ranges::FIRST_RANGE + digits.parse::<u64>().expect("a number")
+}
+
+fn held(count: u64) -> Vec<Range> {
+    let one = |i| Range {
+        id: RangeId(ranges::FIRST_RANGE + i),
+        start: key_of(i),
+        end: key_of(i + 1),
+    };
+    (0..count).map(one).collect()
+}
+
+/// What a client knows of the ranges when it starts: where each of them is.
+fn descriptors(count: u64) -> Vec<RangeDescriptor> {
+    let one = |range: Range| RangeDescriptor {
+        range: range.id,
+        start: range.start,
+        end: range.end,
+        generation: FIRST_GENERATION,
+        voters: (1..=NODES).map(ServerId).collect(),
+        state: RangeState::Live,
+    };
+    held(count).into_iter().map(one).collect()
+}
+
+fn config(seed: u64, shape: &Shape) -> SimConfig {
+    let mut config = SimConfig::new(seed);
+    config.lean = crate::lean::chosen();
+    config.net.p_drop = 0.0;
+    config.net.p_duplicate = 0.0;
+    config.net.delay_min = Duration::from_millis(2);
+    config.net.delay_max = config.net.delay_min;
+    config.fs.p_durable = 1.0;
+    config.fs.p_bitrot = 0.0;
+    config.fs.latency_min = Duration::from_micros(100);
+    config.fs.latency_max = Duration::from_millis(2);
+    let tasks = u32::try_from(NODES + shape.clients).expect("small");
+    config.run_length_hint = SimConfig::run_length_hint_with(tasks, shape.ranges, shape.at_most());
+    config
+}
+
+/// A node as the ranges scenario has it, with an inbox and an engine for `shape`'s ranges.
+fn server_config(id: u64, shape: &Shape, node: NodeVariants) -> ServerConfig {
+    let mut config = ranges::server_config_of(
+        id,
+        Variants::correct(),
+        node,
+        RangeVariants::correct(),
+        held(shape.ranges),
+        ranges::SNAPSHOT_THRESHOLD,
+    );
+    let own = usize::try_from(shape.ranges).expect("small") * INBOX_BYTES_A_RANGE;
+    config.inbox_bytes = ranges::INBOX_BYTES + own;
+    config.engine = EngineConfig::new(PathBuf::from(ranges::DIR));
+    config
+}
+
+/// What one run produced.
+#[derive(Debug)]
+pub struct Report {
+    /// How it was made.
+    pub shape: Shape,
+    /// The run as the Raft checks read it.
+    pub checked: raft::Report,
+    /// When every range had a leader, and `None` if one had none in time.
+    pub led: Option<Instant>,
+    /// The quiet window, from the first instant to the last.
+    pub quiet: (Instant, Instant),
+}
+
+/// Runs `seed` with nothing broken.
+#[must_use]
+pub fn run(seed: u64, shape: Shape) -> Report {
+    run_watched(seed, shape, NodeVariants::correct(), |_, _| {})
+}
+
+/// Runs `seed`, and calls `watch` with the stretch and the simulation as each tenth of a virtual
+/// second ends. The run does not depend on it. It is there for whoever holds a clock against it.
+pub fn run_watched(
+    seed: u64,
+    shape: Shape,
+    node: NodeVariants,
+    mut watch: impl FnMut(&'static str, &Sim),
+) -> Report {
+    const SLICE: Duration = Duration::from_millis(100);
+    let decoder = &ananke_shard::frame::studio;
+    let mut sim = Sim::with_panic_decoder(config(seed, &shape), decoder);
+    let nodes: Vec<_> = (0..NODES).map(|_| sim.add_node_with_clock(0, 0)).collect();
+    let hosts: Vec<_> = (0..shape.clients)
+        .map(|_| sim.add_node_with_clock(0, 0))
+        .collect();
+    for (at, id) in nodes.into_iter().zip(1..) {
+        let (env, config) = (sim.env(at), server_config(id, &shape, node));
+        let inner = env.clone();
+        env.spawn("node", async move {
+            let _ = ananke_shard::server::run(inner, config).await;
+        });
+    }
+    let mut run_for = |sim: &mut Sim, stretch, long: Duration| {
+        let until = sim.now() + long;
+        while sim.now() < until {
+            sim.run_for(SLICE.min(until.duration_since(sim.now())));
+            watch(stretch, sim);
+        }
+    };
+
+    let hosted: BTreeSet<u64> = [ranges::ROOT_RANGE, ranges::META_RANGE]
+        .into_iter()
+        .chain(ranges::FIRST_RANGE..ranges::FIRST_RANGE + shape.ranges)
+        .collect();
+    let (mut leaderless, mut read, mut led) = (hosted.clone(), 0, None);
+    while led.is_none() && sim.now() < Instant::ZERO + shape.lead_within {
+        run_for(&mut sim, "elections", SLICE);
+        for record in sim.trace_from(read) {
+            read += 1;
+            if let TraceEvent::RaftLeader { range, .. } = record.event {
+                leaderless.remove(&range);
+            }
+        }
+        led = leaderless.is_empty().then(|| sim.now());
+    }
+
+    let began = sim.now();
+    let stats: Vec<Arc<Mutex<ClientStats>>> = hosts.iter().map(|_| Arc::default()).collect();
+    for ((n, at), stats) in (1..).zip(&hosts).zip(&stats) {
+        let (env, stats) = (sim.env(*at), Arc::clone(stats));
+        let keys = ClientKeys {
+            count: shape.ranges,
+            name: key_of,
+            fallback: range_of_key,
+        };
+        let cache = Cache::seeded(&descriptors(shape.ranges));
+        let (inner, correct) = (env.clone(), RangeVariants::correct());
+        env.spawn("client", async move {
+            raft::client_over(Cluster::Node, inner, n, NODES, stats, correct, keys, cache).await;
+        });
+    }
+    run_for(&mut sim, "loaded", shape.loaded);
+    for at in hosts {
+        sim.crash(at);
+    }
+    run_for(&mut sim, "drain", shape.drain);
+    let from = sim.now();
+    run_for(&mut sim, "quiet", shape.quiet);
+    let ended = sim.now();
+
+    let (header, records) = sim.finish();
+    let mut clients = ClientStats::default();
+    for one in &stats {
+        clients.add(&one.lock().expect("the stats"));
+    }
+    let checked = raft::Report::over_a_run(raft::Run {
+        seed,
+        variants: Variants::correct(),
+        policy: header.policy(),
+        header,
+        history: History::from_trace(&records),
+        records,
+        last_heal: began,
+        ended,
+        isolations: Vec::new(),
+        clients,
+        ranges: hosted.into_iter().collect(),
+        key_range: range_of_key,
+        stopped: None,
+    });
+    Report {
+        shape,
+        checked,
+        led,
+        quiet: (from, ended),
+    }
+}
+
+/// A frame of Raft messages that one node sent another, by what it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentFrame {
+    /// When it was sent.
+    pub at: Instant,
+    /// The node that sent it.
+    pub from: u64,
+    /// The node that it was sent to.
+    pub to: u64,
+    /// The appends in it. In a quiet window they carry no entry: each is a heartbeat.
+    pub heartbeats: usize,
+    /// The answers to appends in it.
+    pub answers: usize,
+    /// The kinds of its other messages, and `none` where it is no frame of Raft messages.
+    pub others: Vec<&'static str>,
+    /// Its length on the wire.
+    pub bytes: usize,
+}
+
+/// The frames that the nodes sent each other in `window`, its first instant with it and its last
+/// one without, in the trace's order. A whole trace and a lean one give the same.
+#[must_use]
+pub fn frames_in(records: &[TraceRecord], window: (Instant, Instant)) -> Vec<SentFrame> {
+    let kinds = |payload: &Payload| -> Vec<&'static str> {
+        match payload.summary() {
+            Some(summary) => summary.said().map(|said| kind_of(&said)).collect(),
+            None => {
+                let messages = messages_of(payload);
+                messages.iter().map(|(_, one)| one.kind()).collect()
+            }
+        }
+    };
+    let mut frames = Vec::new();
+    for record in records {
+        let TraceEvent::MessageSent {
+            from, to, payload, ..
+        } = &record.event
+        else {
+            continue;
+        };
+        let (Some(from), Some(to)) = (server_of(*from), server_of(*to)) else {
+            continue;
+        };
+        if record.at < window.0 || record.at >= window.1 {
+            continue;
+        }
+        let mut frame = SentFrame {
+            at: record.at,
+            from,
+            to,
+            heartbeats: 0,
+            answers: 0,
+            others: Vec::new(),
+            bytes: payload.wire_len(),
+        };
+        let kinds = kinds(payload);
+        if kinds.is_empty() {
+            frame.others.push("none");
+        }
+        for kind in kinds {
+            match kind {
+                "append-entries" => frame.heartbeats += 1,
+                "append-entries-response" => frame.answers += 1,
+                other => frame.others.push(other),
+            }
+        }
+        frames.push(frame);
+    }
+    frames
+}
+
+/// The second part of Q12's rule: in a quiet window, on a network with one constant delay and no
+/// loss, with clocks that run at one rate and on a uniform schedule, a node sends each other node
+/// at most one frame of heartbeats and one of answers in a tick. It is asked without the ticks'
+/// own instants: between two such frames of one kind there is at least one `tick`. A frame that
+/// holds both kinds counts as one of each.
+///
+/// # Errors
+///
+/// The first pair of frames that breaks it, a frame that does not belong into a quiet window, or
+/// that there is no frame to ask.
+pub fn one_frame_a_tick(frames: &[SentFrame], tick: Duration) -> Result<(), String> {
+    if frames.is_empty() {
+        return Err("the quiet window has no frame, so the rule was asked of nothing".to_owned());
+    }
+    let mut last: BTreeMap<(u64, u64, &str), Instant> = BTreeMap::new();
+    for frame in frames {
+        let (from, to, at) = (frame.from, frame.to, frame.at);
+        if let Some(other) = frame.others.first() {
+            return Err(format!(
+                "the window is not quiet: node {from} sent node {to} a message of kind {other} at {at:?}"
+            ));
+        }
+        for (kind, held) in [("heartbeats", frame.heartbeats), ("answers", frame.answers)] {
+            if held == 0 {
+                continue;
+            }
+            if let Some(before) = last.insert((from, to, kind), at)
+                && at.duration_since(before) < tick
+            {
+                return Err(format!(
+                    "node {from} sent node {to} two frames of {kind} within one tick, at {before:?} and at {at:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One round of a node's loop: what a trace has to say of it before the first part of Q12's rule
+/// can be asked. No trace says it yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Round {
+    /// The node.
+    pub node: u64,
+    /// When it was.
+    pub at: Instant,
+    /// Whether a core persisted something in it.
+    pub persisted: bool,
+    /// How many frames it sent to each other node.
+    pub frames: BTreeMap<u64, usize>,
+}
+
+/// The first part of Q12's rule, which holds on every run: a round that persists nothing sends at
+/// most one frame to each other node.
+///
+/// # Errors
+///
+/// The first round that breaks it.
+pub fn one_frame_a_round(rounds: &[Round]) -> Result<(), String> {
+    for round in rounds.iter().filter(|round| !round.persisted) {
+        if let Some((to, sent)) = round.frames.iter().find(|(_, sent)| **sent > 1) {
+            return Err(format!(
+                "node {} persisted nothing in its round at {:?} and sent node {to} {sent} frames",
+                round.node, round.at
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What one node sent another in the quiet window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    /// Its frames.
+    pub frames: usize,
+    /// Those that hold a heartbeat.
+    pub of_heartbeats: usize,
+    /// Those that hold an answer.
+    pub of_answers: usize,
+    /// The messages in them.
+    pub messages: usize,
+    /// Their bytes on the wire.
+    pub bytes: usize,
+}
+
+impl Report {
+    /// The frames of the quiet window ([`frames_in`]).
+    #[must_use]
+    pub fn quiet_frames(&self) -> Vec<SentFrame> {
+        frames_in(&self.checked.records, self.quiet)
+    }
+
+    /// What each node sent each other one in the quiet window, by sender and receiver.
+    #[must_use]
+    pub fn traffic(&self) -> BTreeMap<(u64, u64), Traffic> {
+        let mut pairs: BTreeMap<(u64, u64), Traffic> = BTreeMap::new();
+        for frame in self.quiet_frames() {
+            let pair = pairs.entry((frame.from, frame.to)).or_default();
+            pair.frames += 1;
+            pair.of_heartbeats += usize::from(frame.heartbeats > 0);
+            pair.of_answers += usize::from(frame.answers > 0);
+            pair.messages += frame.heartbeats + frame.answers + frame.others.len();
+            pair.bytes += frame.bytes;
+        }
+        pairs
+    }
+
+    /// The records of each whole virtual second of the quiet window, and the bytes that the trace
+    /// keeps of them: each record's own size and its message.
+    #[must_use]
+    pub fn records_by_second(&self) -> Vec<(usize, usize)> {
+        let (from, until) = self.quiet;
+        let seconds = usize::try_from(until.duration_since(from).as_secs()).expect("few");
+        let mut by_second = vec![(0, 0); seconds];
+        let inside = self.checked.records.iter().filter(|one| one.at >= from);
+        for record in inside {
+            let at = usize::try_from(record.at.duration_since(from).as_secs()).expect("few");
+            let Some(second) = by_second.get_mut(at) else {
+                continue;
+            };
+            second.0 += 1;
+            second.1 += size_of::<TraceRecord>();
+            if let TraceEvent::MessageSent { payload, .. } = &record.event {
+                second.1 += payload.kept();
+            }
+        }
+        by_second
+    }
+}

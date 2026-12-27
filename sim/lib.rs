@@ -55,6 +55,7 @@ pub mod reseed;
 pub mod reseed_cut_short;
 pub mod resets;
 pub mod returning;
+pub mod scale;
 pub mod shard;
 pub mod split;
 pub mod switch;
