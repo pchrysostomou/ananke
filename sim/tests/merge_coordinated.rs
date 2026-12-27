@@ -700,42 +700,41 @@ fn at_the_first_merge(run: &Report) -> Checker {
 // D-NNN
 #[test]
 fn ranges_whose_voters_are_apart_merge_once_they_are_brought_together() {
-    let runs = sweep(seeds(), |seed| apart(seed, RangeVariants::correct()));
-    let named: Vec<_> = (runs
-        .iter()
-        .map(|Apart { run, .. }| meta_names_it_after(run)))
-    .collect();
-    println!(
-        "shape (a): {} seeds; meta names the merged range after at most {:?}; refused with an open split {}",
-        runs.len(),
-        named.iter().max(),
-        runs.iter().map(|apart| apart.run.split_open).sum::<usize>()
-    );
-    for (apart, named) in runs.iter().zip(named) {
-        let (run, seed) = (&apart.run, apart.run.seed);
+    // A run's trace is let go of once it has been read: a thousand of them fill a machine.
+    let shown = sweep(seeds(), |seed| {
+        let Apart {
+            run,
+            refused,
+            generations,
+        } = apart(seed, RangeVariants::correct());
         run.check().expect("the run is right");
-        let (left, right) = apart
-            .refused
-            .as_ref()
-            .expect("the first request is refused");
+        let (left, right) = refused.expect("the first request is refused");
         let voters = |one: &ananke_shard::descriptor::RangeDescriptor| {
             one.voters
                 .iter()
                 .map(|voter| voter.0)
                 .collect::<BTreeSet<_>>()
         };
-        assert_eq!(voters(left), BTreeSet::from([1, 2, 3]), "seed {seed}");
-        assert_eq!(voters(right), BTreeSet::from([1, 2, 4]), "seed {seed}");
-        let (left, right) = apart.generations;
+        assert_eq!(voters(&left), BTreeSet::from([1, 2, 3]), "seed {seed}");
+        assert_eq!(voters(&right), BTreeSet::from([1, 2, 4]), "seed {seed}");
+        let (left, right) = generations;
         assert_eq!(right, left + 2, "seed {seed}: one for each move");
         let folds = run.folds();
         let applies = folds.applies();
         assert_eq!((applies.judged(), applies.open()), (3, 0), "seed {seed}");
+        let named = meta_names_it_after(&run);
         assert!(
             named.is_some_and(|after| after <= meta_convergence_bound()),
             "seed {seed}: meta names the merged range after {named:?}"
         );
-    }
+        (named, run.split_open)
+    });
+    println!(
+        "shape (a): {} seeds; meta names the merged range after at most {:?}; refused with an open split {}",
+        shown.len(),
+        shown.iter().map(|(named, _)| named).max(),
+        shown.iter().map(|(_, open)| open).sum::<usize>()
+    );
 }
 
 /// Without any check of the voters the first request goes through, and check 11 names the merge at the first
@@ -744,17 +743,16 @@ fn ranges_whose_voters_are_apart_merge_once_they_are_brought_together() {
 #[test]
 fn a_merge_of_ranges_whose_voters_are_apart_is_seen() {
     let divergent = RangeVariants::of(&[RangeVariant::MergeDivergentReplicas]);
-    let runs = sweep(seeds(), |seed| apart(seed, divergent));
-    println!("shape (a), divergent replicas: {} seeds", runs.len());
-    for Apart { run, refused, .. } in &runs {
-        let seed = run.seed;
+    let runs = sweep(seeds(), |seed| {
+        let Apart { run, refused, .. } = apart(seed, divergent);
         assert!(refused.is_none(), "seed {seed}: the first request begins");
-        let folds = at_the_first_merge(run);
+        let folds = at_the_first_merge(&run);
         let voters = folds.applies().verdict_of(Precondition::SameVoters);
         let fault = voters.expect_err("check 11 at the first merge");
         assert!(fault.contains("had the voters"), "seed {seed}: {fault}");
         folds.verdict_of(Fold::MergeApplies).expect_err("check 11");
-    }
+    });
+    println!("shape (a), divergent replicas: {} seeds", runs.len());
 }
 
 /// A merged range that takes only its own generation up stands below the right one, which two moves have
@@ -765,26 +763,26 @@ fn a_merge_of_ranges_whose_voters_are_apart_is_seen() {
 #[test]
 fn a_merged_range_below_the_one_that_it_took_in_is_seen() {
     let low = RangeVariants::of(&[RangeVariant::MergeTakesLeftGeneration]);
-    let runs = sweep(seeds(), |seed| apart(seed, low));
-    let of = |fold: Fold| {
-        let speaks = |apart: &&Apart| apart.run.folds().verdict_of(fold).is_err();
-        runs.iter().filter(speaks).count()
-    };
-    let unnamed = runs
-        .iter()
-        .filter(|apart| meta_names_it_after(&apart.run).is_none());
-    let (lineage, writes, unnamed) = (
-        of(Fold::SplitLineage),
-        of(Fold::GenerationsRise),
-        unnamed.count(),
-    );
+    let shown = sweep(seeds(), |seed| {
+        let Apart { run, refused, .. } = apart(seed, low);
+        assert!(refused.is_some(), "seed {seed}: the voters are looked at");
+        let folds = run.folds();
+        let speaks = |fold| folds.verdict_of(fold).is_err();
+        let unnamed = meta_names_it_after(&run).is_none();
+        (
+            speaks(Fold::SplitLineage),
+            speaks(Fold::GenerationsRise),
+            unnamed,
+        )
+    });
+    let of = |which: fn(&(bool, bool, bool)) -> bool| shown.iter().filter(|one| which(one)).count();
+    let (lineage, writes, unnamed) = (of(|one| one.0), of(|one| one.1), of(|one| one.2));
     println!(
         "shape (a), the left generation: {} seeds; check 18 speaks on {lineage}, check 10 on {writes}, and meta \
          never names the merged range on {unnamed}",
-        runs.len()
+        shown.len()
     );
-    assert_eq!(lineage, runs.len(), "check 18");
-    assert!(runs.iter().all(|apart| apart.refused.is_some()));
+    assert_eq!(lineage, shown.len(), "check 18");
 }
 
 /// **Shape (b) of SHARD.md §10.** One replica of the right range is behind, so the attempt is given up and
@@ -793,16 +791,8 @@ fn a_merged_range_below_the_one_that_it_took_in_is_seen() {
 // D-NNN
 #[test]
 fn a_right_replica_that_is_behind_ends_the_attempt() {
-    let runs = sweep(seeds(), |seed| behind(seed, RangeVariants::correct()));
-    println!(
-        "shape (b): {} seeds; refused with an open split {}",
-        runs.len(),
-        runs.iter()
-            .map(|behind| behind.run.split_open)
-            .sum::<usize>()
-    );
-    for Behind { run, read, .. } in &runs {
-        let seed = run.seed;
+    let open = sweep(seeds(), |seed| {
+        let Behind { run, read, .. } = behind(seed, RangeVariants::correct());
         run.check().expect("the run is right");
         let at = |which: fn(&TraceEvent) -> bool| {
             run.records.iter().position(|record| which(&record.event))
@@ -814,11 +804,17 @@ fn a_right_replica_that_is_behind_ends_the_attempt() {
             "seed {seed}: {aborted:?} {freed:?}"
         );
         assert_eq!(
-            read.clone().flatten().as_deref(),
+            read.flatten().as_deref(),
             Some(VALUE.as_bytes()),
             "seed {seed}"
         );
-    }
+        run.split_open
+    });
+    println!(
+        "shape (b): {} seeds; refused with an open split {}",
+        open.len(),
+        open.iter().sum::<usize>()
+    );
 }
 
 /// A coordinator that takes a majority for all completes the attempt, and the server that was behind takes in
@@ -828,23 +824,26 @@ fn a_right_replica_that_is_behind_ends_the_attempt() {
 #[test]
 fn a_merge_before_every_right_replica_has_come_to_the_freeze_is_seen() {
     let early = RangeVariants::of(&[RangeVariant::MergeBeforeRightApplied]);
-    let runs = sweep(seeds(), |seed| behind(seed, early));
-    let lost = |behind: &&Behind| behind.run.linearizable().is_err();
-    let (answered, lost) = (
-        runs.iter().filter(|behind| behind.answered).count(),
-        runs.iter().filter(lost).count(),
-    );
-    println!(
-        "shape (b), before the right one has applied: {} seeds; the server that was behind answers the read on \
-         {answered}; the clients' history shows a lost write on {lost}",
-        runs.len()
-    );
-    for Behind { run, server, .. } in &runs {
+    let shown = sweep(seeds(), |seed| {
+        let Behind {
+            run,
+            server,
+            answered,
+            ..
+        } = behind(seed, early);
         let folds = run.folds();
         let applied = folds.applies().verdict_of(Precondition::RightApplied);
         let fault = applied.expect_err("check 11 on every seed");
         let named = format!("node {server} took");
-        assert!(fault.contains(&named), "seed {}: {fault}", run.seed);
-    }
+        assert!(fault.contains(&named), "seed {seed}: {fault}");
+        (answered, run.linearizable().is_err())
+    });
+    let answered = shown.iter().filter(|(answered, _)| *answered).count();
+    let lost = shown.iter().filter(|(_, lost)| *lost).count();
+    println!(
+        "shape (b), before the right one has applied: {} seeds; the server that was behind answers the read on \
+         {answered}; the clients' history shows a lost write on {lost}",
+        shown.len()
+    );
     assert!(lost > 0, "a lost write is read on some seed");
 }
