@@ -2117,6 +2117,40 @@ mod tests {
         }
     }
 
+    /// Walk 362 414 with any checkpoint let in, on the cores that it was found on (#389). Follower
+    /// 6 answers leader 4 of term 23 that it holds the log through 68, and the leader's own ends at
+    /// 41. The leader's tick subtracted one from the other, and the node stopped. Since D-251 the
+    /// leader leaves the answer out and says both places, so the walk goes on and is judged.
+    // D-254
+    #[test]
+    fn an_answer_beyond_the_leaders_log_ends_no_walk() {
+        const WALK: u64 = 362_414;
+        let any_checkpoint = Rules {
+            generation: false,
+            ..AS_FOUND
+        };
+        // The walk ended in a panic inside this call.
+        let whole = walk(WALK, any_checkpoint);
+        let lost = "leader completeness: index 28 of group 2 (term 7) was committed in term 7 but \
+                    server 3, leader of term 18, does not hold it";
+        assert_eq!(whole.broken.as_deref(), Some(lost));
+        let trace = played(WALK, any_checkpoint, false).trace;
+        let beyond: Vec<&TraceEvent> = trace
+            .iter()
+            .map(|record| &record.event)
+            .filter(|event| matches!(event, TraceEvent::RaftAnswerBeyondLog { .. }))
+            .collect();
+        let said = TraceEvent::RaftAnswerBeyondLog {
+            server: 4,
+            range: 2,
+            term: 23,
+            follower: 6,
+            matched: 68,
+            last: 41,
+        };
+        assert_eq!(beyond, [&said]);
+    }
+
     /// Walk 62 213 with any checkpoint let in, on which a ten-thousand-seed night ended in a panic.
     /// A leader counts how far its log is past its last snapshot, and here a leader's log ends
     /// before that snapshot. Since D-254 the count stops at zero, so the walk goes on and is judged.
