@@ -50260,7 +50260,7 @@ What may the new one do before it knows more, whose word does it go by, and what
    learns of a change after the range does. A change that an earlier office began can end in that time, and so can one
    that the rebalancer gave up and that was done after all (D-265). Moves then began on old voters: in 200 runs each, in
    689 rounds after a crash and in 200 after a cut (52124665947). A replica then went to a node and later back: on 62 of
-   890 seeds without a fault, once rule 3 below is taken out (52148899446).
+   890 seeds without a fault, with rule 3 below taken out (52148899446, which ran into its hour).
 4. A leader said that a change was over once its last configuration was committed, and gave the new voters only once it
    had applied it. In between it named the old ones, for up to 3.4 s (52124650590).
 
@@ -50317,10 +50317,9 @@ over, then given up; its place is free from that round on, which is the first of
 | frozen | `a_move_of_a_range_that_is_frozen_is_given_up_and_its_slot_is_free` | the task waits until the range is live | 52146687451 |
 
 `a_node_says_what_the_trace_says_that_it_holds` holds the summary against the trace (D-246), now with the generation and
-with rule 4. Asked every millisecond on 1,000 seeds it is green (52146065052). A leader can go on saying that a change is
-in flight for 2.51 ms after the apply, and a node can name a replica for 7.03 ms after it is gone (52143714170). The test
-allows half as long again, 3.77 and 10.54 ms. The second was 7 ms, from 20 seeds. A node that forgets a replica 50 ms
-late is still named (52145572797).
+rule 4. Asked every millisecond on 1,000 seeds it is green (52159023126). A leader can call a change in flight for 2.51
+ms after the apply, and a node can name a replica for 7.03 ms after it is gone (52143714170); the test allows half as
+long again, 3.77 and 10.54 ms, where the second was 7. One that forgets it 50 ms late is still named (52145572797).
 
 **Six shapes on the grown cluster**: D-265's four, and two in which the node that leads range 0 crashes with four changes
 in flight and is back after 10 s or within half a second. On seeds 0 to 599 of each (52148916566, 52152832702) every
@@ -50332,20 +50331,21 @@ over 480 ms after the strike at most. The cluster rests after the last fault wit
 | 21.3 s, 17.6 s | 19.3 s, 16.1 s | 21.6 s, 16.3 s | 19.1 s, 15.5 s | 15.3 s, 12.1 s | 20.7 s, 16.5 s |
 
 **As found is the base.** With nobody configured, 18,400 runs of 92 families have the base's trace record for record
-(52150066182, 52150877487; 52151633432, 52151937216).
-
-**The night.** The three new tests, and the office's, which asks more now, cost 6,221 CPU seconds of a night of 262,949.
-Each weighs what the slower of two machines says, and they differ by up to 45 % (52153206733).
+(52150066182, 52150877487; 52151633432, 52151937216). **The night.** The three new tests, and the office's, which asks
+more now, cost 6,221 CPU seconds of 262,949, by the slower of two machines that differ by up to 45 % (52153206733).
 
 **What a late apply costs** ([ananke#421](https://github.com/pchrysostomou/ananke/issues/421)). By rule 4 a change lasts
 until its leader has applied it. After the crash that came more than 1 s after the commit on 131 of 200 seeds, 4.0 s at
-most, and never so late in the calm run or after the cut (52132055586). In the one that was read, the node's one `apply`
-task took seven snapshots in a row, 0.5 s each, and every range that it led waited (52133651619). The move keeps its
-place for that time and, by reading, is given up where its 2 s end first.
+most, and never in the calm run or after the cut (52132055586). In the one that was read, the node's one `apply` task
+took seven snapshots in a row, 0.5 s each, and every range that it led waited (52133651619). The move keeps its place
+for that time and, by reading, is given up where its 2 s end first.
 
 **Not covered.** D-265's list stands, but for its first point and for the changes of the office before, which count now.
-No run has an office that waits its whole 4 s, two offices that crash one after the other, or a move of a frozen range:
-unit tests alone ask for the first and the third.
+Rules 1 and 2 have unit tests alone: with the wait gone, or with what was found forgotten after a round, no check was
+red on 100 seeds of each shape with a takeover (52159023126), since the cap's check allows two offices eight. Without
+rule 3 some check was red on 25, 14 and 17 of them, and without rule 4 on 9, 10 and 9 (52159418089, 52159023126). No run
+has an office that waits its whole 4 s, two offices that crash one after the other, or a move of a frozen range: unit
+tests alone ask for the first and the third.
 
 **SHARD.md**, old and new, in four places:
 
