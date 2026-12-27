@@ -48986,9 +48986,9 @@ no whole number is within 10 % of that. The run asserts what the policy calls re
 The first five turn the same tests red with the bounds and the run on five nodes in the tree (51969358898).
 
 **Range 1 was missing at first.** The task took range 0's descriptor beside the records of range 1, and nobody missed
-range 1 itself. So the policy saw 59 ranges of 60 and rested with 19, 20 and 21 leaders on the nodes. The balance check
-allows that, and it was the only one that asked. A run in which replicas move as well, which is being built on this one,
-showed it. The last row above puts the old form back.
+range 1 itself. So the policy saw 59 ranges of 60 and could rest with 19, 20 and 21 leaders on the nodes. The balance
+check allows that, and it was the only one that asked. A run in which replicas move as well, which is being built on
+this one, showed it. The last row above puts the old form back.
 
 **The night.** Each shape takes a tenth of a tier's seeds, and at the gate all twenty, as the other directed runs do. So
 the night has the thousand on which the bounds were measured. Each of the eight tests ran alone on a thousand seeds

@@ -9,8 +9,9 @@
 //! that has sent `TimeoutNow` in vain has no lease until its term ends (D-215).
 //!
 //! A round begins every [`RebalanceConfig::every`]. It reads the register of nodes from this node's
-//! replica of range 0 and the ranges from its replica of range 1, both as they are applied here and
-//! perhaps old. It asks every registered node which replicas it holds (D-246), and waits until all
+//! replica of range 0 and the user ranges from its replica of range 1, both as they are applied
+//! here and perhaps old. Ranges 0 and 1 have no record there, so it takes them from the node's own
+//! descriptors. It asks every registered node which replicas it holds (D-246), and waits until all
 //! have answered or one minimum election timeout has passed. A node that has not answered by then
 //! is silent for this round. Nothing is read through a Raft log, and nothing is written. Then the
 //! policy ([`crate::rebalance::step`]) names at most one hand-over. It gets no move slot, so it
