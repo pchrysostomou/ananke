@@ -39,7 +39,7 @@ fn same_seed_gives_byte_identical_trace() {
 /// while nothing asserted it (issue #97), the whole file was 13 241 905 bytes and hashed to
 /// SHA-256 `c5b8d814dc0956af28bef72f8f9e0bbc959053a2173d7d1d96e3423a6c6540e8`. The value
 /// moves only in a commit that moves the one-group schedule or its trace, which updates it
-/// and says why (CLAUDE.md).
+/// and says why (CONTRIBUTING.md).
 ///
 /// It was `63099038ab531265` until the batch of D-209 to D-220. The first record that differs
 /// is at 2.869 s: server 1, a leader that had just stepped down, campaigned at its next tick,
@@ -279,7 +279,7 @@ fn seed_385_which_a_local_ten_thousand_seed_run_found_stays_green() {
 /// is up at its end now, so RAFT.md §2's carve-out (D-035) no longer withholds the
 /// bound, and the replay's five gaps — none of them holding a completed install, so
 /// D-063's arm exempts none — make the first of them the run's violation. The pin
-/// asserts the catch, in the words the check reports it in, as CLAUDE.md:58-67 asks of
+/// asserts the catch, in the words the check reports it in, as CONTRIBUTING.md asks of
 /// a pin whose mechanism is reachable again: the absence it asserted before D-078 was
 /// the weaker statement and is gone. The variant's catch is asserted at every tier by
 /// its own sweep, `a_server_that_resets_its_timer_on_any_message_is_caught`.
@@ -782,7 +782,7 @@ fn seed_5909_which_the_nightly_found_stays_green() {
 /// leader's check-quorum window has already closed on them — so the uncounted set is
 /// asserted empty everywhere, and the day one comes back the test says so and the pin
 /// can be upgraded. The stale set is what still carries D-042's half here, and it is
-/// asserted per variant, so a move either way is seen (CLAUDE.md:58-67).
+/// asserted per variant, so a move either way is seen (CONTRIBUTING.md).
 ///
 /// Re-audited under D-221: D-212 moved the run under `IgnoreIncarnation`, and D-219, D-212
 /// and D-215 moved the other two. D-042's half is with the pair again and with nothing else:
@@ -1150,7 +1150,7 @@ fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge
     }
     // Which servers each run refuses is asserted, so that the stale and uncounted sets asserted
     // empty below are empty for a reason and not for want of a refusal, and a move either way is
-    // seen (CLAUDE.md:58-67). Until D-249 the pair left server 2 stale and uncounted (D-231).
+    // seen (CONTRIBUTING.md). Until D-249 the pair left server 2 stale and uncounted (D-231).
     for (report, servers) in [
         (&paired, &[1][..]),
         (&stream, &[1, 3]),
@@ -1243,7 +1243,7 @@ fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge
 /// the pair or under either half. The test asserts both absences with their
 /// non-vacuity — the takes are asserted non-empty, and server 3's refusals asserted
 /// present under the runs whose leader's reset is asked about — so the day either half
-/// comes back it says so and the pin can be upgraded (CLAUDE.md:58-67).
+/// comes back it says so and the pin can be upgraded (CONTRIBUTING.md).
 ///
 /// **The search SHARD.md §12 asks for at such a move was run, and its answer goes to
 /// the owner.** Over seeds 0..1000 in release on this tree the pair is caught on four —
@@ -3330,7 +3330,7 @@ fn a_server_that_applies_before_commit_is_caught() {
 }
 
 /// D-065's own assertion, with the known-buggy variant beside it that the same
-/// fold catches (CLAUDE.md's pair rule).
+/// fold catches (CONTRIBUTING.md's pair rule).
 ///
 /// A follower compacts to its own applied index. On the correct system that
 /// index never passes its commit index, so the prefix it drops holds nothing
@@ -3397,7 +3397,7 @@ const FOLLOWER_LOG_SEED_AS_FOUND: u64 = 512;
 type Run = fn(u64, Variant) -> raft::Report;
 
 /// Stage B's exit bound on a follower's log, with the known-buggy variant beside
-/// it that the same check catches (CLAUDE.md's pair rule).
+/// it that the same check catches (CONTRIBUTING.md's pair rule).
 ///
 /// `FOLLOWER_NEVER_COMPACTS` is the server as it was built before D-065: a replica
 /// that is not leading never compacts, so its in-memory log keeps every entry
@@ -3791,7 +3791,7 @@ fn a_refused_followers_zero_opens_no_window(
 /// pinned seed keeps it at the gate's twenty and CI's hundred.
 ///
 /// **The mechanism has left this seed, and it has left the first thousand.** The search
-/// CLAUDE.md:58-67 asks for at such a move was run over seeds 0..1000 in release on this
+/// CONTRIBUTING.md asks for at such a move was run over seeds 0..1000 in release on this
 /// tree, for a run of `RefusalNotDurable` whose verdict is a state machine safety
 /// violation *and* that crashes a refused server *and* restarts it after a lost-state
 /// refusal before any install — the three facts this pin asserted: **0 of 1 000**. It
@@ -4587,7 +4587,7 @@ struct Coverage {
     // PROPOSED(D-056): frames a sending socket's full queue dropped. A queue of 1 024
     // fills only when one socket sends one destination faster than a gigabit drains it,
     // which no Phase 2 scenario does, so this is 0 and `assert_complete` asserts the
-    // absence with that reason (D-056; CLAUDE.md's rule for a state a scenario does not
+    // absence with that reason (D-056; CONTRIBUTING.md's rule for a state a scenario does not
     // reach). It was printed and not asserted until the mutation pass: a send queue
     // whose bound counted frames *ever sent* rather than outstanding ones turned it
     // into 3 691 drops at twenty seeds and 42 393 at a hundred with every tier green.

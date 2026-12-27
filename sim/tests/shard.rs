@@ -1483,7 +1483,7 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     verdict(&verdicts).unwrap();
 }
 
-// --- The pair rule on this sweep (CLAUDE.md; SHARD.md §10): the correct system above, and
+// --- The pair rule on this sweep (CONTRIBUTING.md; SHARD.md §10): the correct system above, and
 // below the variants the sweep's own faults, driver and workload shapes (D-131) reach,
 // each caught by the check that names it. `Fault::MetaReorder` is S12's (PROPOSED D-135).
 
@@ -1761,7 +1761,7 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
             why.as_ref()
                 .is_some_and(|why| why.starts_with("liveness: ") && why.contains(words)),
             "seed {seed} no longer trips the write bound by \"{words}\": {why:?}; re-audit the pin \
-             (CLAUDE.md)"
+             (CONTRIBUTING.md)"
         );
         println!("shard: ClientIgnoresMismatch on seed {seed}: {why:?}");
     }
@@ -1770,7 +1770,7 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
         assert_eq!(
             pinned(seed),
             (true, None),
-            "seed {seed} trips the write bound again: re-audit the pin (CLAUDE.md)"
+            "seed {seed} trips the write bound again: re-audit the pin (CONTRIBUTING.md)"
         );
     }
     let found = sweep(run, |seed| bound(seed, shard::Schedule::draw(seed)));
@@ -2586,8 +2586,8 @@ fn as_first_written(retried: &shard::Retried) -> shard::SplitFate {
 /// on D-137's tree and 45, 7 and 7 on D-143's (44, 8 and 8 on #259's tip).
 ///
 /// **On the node as it stands the catch rests on two seeds of the thousand** (D-195; #342). If a
-/// later change leaves none, find a seed that carries it by CLAUDE.md's pin rule. Do not lower the
-/// assertion.
+/// later change leaves none, find a seed that carries it by CONTRIBUTING.md's pin rule. Do not
+/// lower the assertion.
 // PROPOSED(D-137): the retry takes effect, not only gets an answer.
 #[test]
 fn a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect() {
@@ -2699,7 +2699,7 @@ fn clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_
     );
 }
 
-// --- The first Phase 3 seeds pinned, each asserting its mechanism (CLAUDE.md).
+// --- The first Phase 3 seeds pinned, each asserting its mechanism (CONTRIBUTING.md).
 //
 // PROPOSED(D-131): the workload's shapes moved every seed's schedule but the one seed in eight that
 // draws none. Of these pins, seeds 128, 8934 and 7949 draw none and did not move; 286, 368, 41, 643,
@@ -2773,9 +2773,9 @@ fn shaped_of(seed: u64, node: NodeVariants) -> shard::Report {
 
 /// A shape-drawn pin's situation, absent from the sweep's schedule since `Fault::MetaReorder` moved
 /// it: asserted absent, so that the day the schedule reaches it again this says so and the pin can
-/// run the sweep's schedule again (CLAUDE.md). `pinned` is the pin's correct run on the schedule it
-/// was found on, and `reaches` must hold there first: a predicate false on the very run the pin
-/// asserts its mechanism on would assert no absence at all (#240's review, seed 18925).
+/// run the sweep's schedule again (CONTRIBUTING.md). `pinned` is the pin's correct run on the
+/// schedule it was found on, and `reaches` must hold there first: a predicate false on the very run
+/// the pin asserts its mechanism on would assert no absence at all (#240's review, seed 18925).
 // PROPOSED(D-135)
 fn absent_from_the_sweep(
     pinned: &shard::Report,
@@ -2811,15 +2811,15 @@ fn absent_from_the_sweep_of(
     );
     assert!(
         !reaches(sweep),
-        "seed {seed} reaches {what} again on the sweep's schedule: run the pin there (CLAUDE.md)"
+        "seed {seed} reaches {what} again on the sweep's schedule: run the pin there (CONTRIBUTING.md)"
     );
 }
 
 /// A shape-drawn pin's situation, which PROPOSED D-127 moved its seed off: asserted absent from the
 /// schedule it was found on, [`shard::Schedule::shaped`], where D-127 re-audited it, and from the
 /// sweep's, where `Fault::MetaReorder` had already moved it (PROPOSED D-135), so that the day either
-/// reaches it again this says so and the pin is upgraded back to its mechanism (CLAUDE.md). The
-/// correct system passes both runs.
+/// reaches it again this says so and the pin is upgraded back to its mechanism (CONTRIBUTING.md).
+/// The correct system passes both runs.
 // PROPOSED(D-127)
 // PROPOSED(D-135): the Stage C integration, D-127 beside D-135.
 fn absent_from_both(seed: u64, what: &str, reaches: impl Fn(&shard::Report) -> bool) {
@@ -2837,7 +2837,7 @@ fn absent_from_both(seed: u64, what: &str, reaches: impl Fn(&shard::Report) -> b
         assert!(
             !reaches(&report),
             "seed {seed} reaches {what} again on {schedule}: upgrade the pin back to its \
-             mechanism (CLAUDE.md)"
+             mechanism (CONTRIBUTING.md)"
         );
     }
 }
@@ -3124,7 +3124,7 @@ fn shaped_as_found(seed: u64) -> shard::Report {
 /// seed was found ([`as_found`]), where the pin asserts its mechanism and `reaches` must hold
 /// first, since a predicate false on that run would assert no absence at all (#240's review);
 /// `now` is the same seed on the same schedule with the correct node, where the situation is
-/// asserted absent, so that the day it is reached again this says so (CLAUDE.md).
+/// asserted absent, so that the day it is reached again this says so (CONTRIBUTING.md).
 // D-195
 fn moved_by_d195(
     found: &shard::Report,
@@ -3141,7 +3141,7 @@ fn moved_by_d195(
     );
     assert!(
         !reaches(now),
-        "seed {seed} reaches {what} again on the correct node: run the pin there (CLAUDE.md)"
+        "seed {seed} reaches {what} again on the correct node: run the pin there (CONTRIBUTING.md)"
     );
 }
 
@@ -3315,7 +3315,7 @@ fn a_right_half_installed_before_its_parent(report: &shard::Report) -> bool {
 /// D-195), and asserts a right half installed on a refused node before the range it was split from,
 /// of any node and range (`a_right_half_installed_before_its_parent`), absent from the correct
 /// node's run on the same schedule, so that the day that run reaches it again this says so and the
-/// pin is upgraded back to it (CLAUDE.md).
+/// pin is upgraded back to it (CONTRIBUTING.md).
 ///
 /// **Re-audited under D-252**: that run refuses two stores again, node 2's and then node 1's, and
 /// installs no right half on either before the range that it was split from. Other seeds do as
@@ -3340,7 +3340,7 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
     assert!(
         a_right_half_installed_before_its_parent(&has_it),
         "seed 2 installs no right half on a refused node before the range it was split from: \
-         re-audit the pin (CLAUDE.md)"
+         re-audit the pin (CONTRIBUTING.md)"
     );
     has_it.check().unwrap();
     report.check().unwrap();
@@ -3458,7 +3458,7 @@ fn seed_657_a_leader_refuses_the_reads_it_can_never_confirm() {
     now.check().unwrap();
     assert!(
         !leaves_a_read_no_round_can_confirm(&now),
-        "seed 657 reaches a read that no round can confirm again: run the pin there (CLAUDE.md)"
+        "seed 657 reaches a read that no round can confirm again: run the pin there (CONTRIBUTING.md)"
     );
     // D-252: the lowest seed with the mechanism as things stand.
     a_leader_refuses_reads_that_no_round_can_confirm(262, as_it_stands());
@@ -3586,7 +3586,7 @@ fn grants_for_a_replica_restated_before_its_split(records: &[TraceRecord]) -> bo
 /// found ([`as_found`]: such a request dropped, as before D-195), and asserts the window, on any
 /// node and range (`grants_for_a_replica_restated_before_its_split`), absent from the correct
 /// node's run on the same schedule, so that the day that run reaches it again this says so and the
-/// pin is upgraded back to it (CLAUDE.md).
+/// pin is upgraded back to it (CONTRIBUTING.md).
 // PROPOSED(D-127): re-pinned from seed 3291, whose schedule D-127 moved.
 // D-195: run as found; the situation asserted absent from the correct node's run.
 #[test]
@@ -3723,7 +3723,7 @@ fn an_install_decided_inside_an_isolation_and_traced_after_it(report: &shard::Re
 /// inside an isolation and traced after it, on any node and range
 /// (`an_install_decided_inside_an_isolation_and_traced_after_it`), absent from the correct node's
 /// run on the same schedule, so that the day that run reaches it again this says so and the pin is
-/// upgraded back to it (CLAUDE.md).
+/// upgraded back to it (CONTRIBUTING.md).
 ///
 /// **No other seed takes its place yet** (D-225). The correct node was searched for the same
 /// situation on the first 17,000 seeds, each on the plain schedule and on the sweep's, and not one
@@ -3848,7 +3848,7 @@ fn seed_2147_an_install_decided_inside_an_isolation_begins_it_at_the_term_it_wro
 /// now. So the pin runs the seed as it was found ([`as_found`]: such a request dropped, as before
 /// D-195), and asserts that the correct node's run on the same schedule passes, and that no key of
 /// it, whichever, has its writes after the heal read as a wedge, so that the day that run reaches
-/// it again this says so and the pin is upgraded back to it (CLAUDE.md).
+/// it again this says so and the pin is upgraded back to it (CONTRIBUTING.md).
 // PROPOSED(D-127): an open question for the owner, the shape held until the ruling.
 // D-195: run as found; the situation asserted absent from the correct node's run.
 #[test]
@@ -4044,7 +4044,7 @@ fn a_right_half_made_again_after_its_nodes_refusal(report: &shard::Report) -> bo
 /// and asserts a right half made a second time after its node's refusal, on any node and range
 /// (`a_right_half_made_again_after_its_nodes_refusal`), absent from the correct node's run on the
 /// same schedule, so that the day that run reaches it again this says so and the pin is upgraded
-/// back to it (CLAUDE.md).
+/// back to it (CONTRIBUTING.md).
 // D-130
 // PROPOSED(D-127): re-pinned from seeds 3870 and 5303, whose schedules D-127 moved.
 // D-195: run as found; the situation asserted absent from the correct node's run.
@@ -4370,7 +4370,7 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
             restarted(&now),
             BTreeSet::new(),
             "seed {seed} crashes and restarts a node whose split made a quarantined right half: \
-             run the pin there (CLAUDE.md)"
+             run the pin there (CONTRIBUTING.md)"
         );
     }
     // D-252: the lowest seed with the whole mechanism as things stand.
@@ -4627,7 +4627,7 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
             chains_of_quarantined_right_halves(&now),
             vec![],
             "seed {seed} has a chain of splits that takes a quarantine down again: run the pin there \
-             (CLAUDE.md)"
+             (CONTRIBUTING.md)"
         );
     }
     // D-252: the lowest seed with the whole mechanism as things stand.
@@ -5236,12 +5236,12 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 /// found ([`as_found`]: such a request dropped, as before D-195), and asserts the situation, a
 /// right half excused from the meta bound by a voter's quarantine under D-130 alone, absent from
 /// the correct node's run on the same schedule, so that the day that run reaches it again this
-/// says so and the pin is upgraded back to it (CLAUDE.md). The situation is the excuse and not
-/// range 51's id: on D-195's tree, with the clients' writes held to a wait for their outcome after
-/// a refusal from a node with no replica (K3, as amended), the correct node's run still has node 3
-/// refused, its range 2 stated quarantined, and every range node 3 makes by a split's apply from
-/// there on stated quarantined, a range 51 among them, of range 36 at 131; but nodes 1 and 2 make
-/// that range 51 by the same split, and no right half is excused by the quarantine.
+/// says so and the pin is upgraded back to it (CONTRIBUTING.md). The situation is the excuse and
+/// not range 51's id: on D-195's tree, with the clients' writes held to a wait for their outcome
+/// after a refusal from a node with no replica (K3, as amended), the correct node's run still has
+/// node 3 refused, its range 2 stated quarantined, and every range node 3 makes by a split's apply
+/// from there on stated quarantined, a range 51 among them, of range 36 at 131; but nodes 1 and 2
+/// make that range 51 by the same split, and no right half is excused by the quarantine.
 ///
 /// **No other seed takes its place yet** (D-225). The correct node was searched on the first 17,000
 /// seeds, each on the plain schedule and on the sweep's, for a right half that only a voter's
@@ -5630,7 +5630,7 @@ fn seed_707_a_reseed_below_a_compacted_tail_leaves_nothing_of_the_lost_store_in_
 /// found ([`as_found`]: such a request dropped, as before D-195), and asserts the restart arm's
 /// answer lost and its asker asking anew absent from the correct node's run on the same schedule,
 /// so that the day that run reaches it again this says so and the pin is upgraded back to it
-/// (CLAUDE.md).
+/// (CONTRIBUTING.md).
 // PROPOSED(D-131)
 // PROPOSED(D-127): re-pinned from seed 992, whose schedule D-127 moved.
 // D-143: re-pinned from seed 1314, on the sweep's schedule, which moved nothing then.
@@ -5801,7 +5801,7 @@ fn seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
             asked
                 .iter()
                 .all(|retried| retried.refusal != Some(SplitRefusal::NotLive)),
-            "seed {seed} has a retry refused `NotLive` again: run the pin there (CLAUDE.md): {asked:?}"
+            "seed {seed} has a retry refused `NotLive` again: run the pin there (CONTRIBUTING.md): {asked:?}"
         );
     }
 }
@@ -6536,7 +6536,7 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
     };
     assert!(
         first(now.records(), 0, &returned).is_none(),
-        "node 1's placeholder sends node 4 a rejection of range 28 again: run the pin there (CLAUDE.md)"
+        "node 1's placeholder sends node 4 a rejection of range 28 again: run the pin there (CONTRIBUTING.md)"
     );
     a_rejection_sent_back_ends_the_reads_that_wait(647, 2, 5, 51);
 }

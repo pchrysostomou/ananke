@@ -1,5 +1,5 @@
 //! The Phase 1 crash-injection property (SPEC.md §2.8) for the write-ahead log, as
-//! the sweep CLAUDE.md asks of every fault-model test: the correct log passes every
+//! the sweep CONTRIBUTING.md asks of every fault-model test: the correct log passes every
 //! seed with every §1.3 fault on, and each known-buggy variant is caught. One test per
 //! variant, so they run side by side and a nightly of 10 000 seeds stays tractable.
 

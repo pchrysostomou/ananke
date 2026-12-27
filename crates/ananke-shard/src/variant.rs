@@ -1,4 +1,4 @@
-//! The node's known-buggy variants (CLAUDE.md's pair rule).
+//! The node's known-buggy variants (CONTRIBUTING.md's pair rule).
 //!
 //! A node is configured with three sets of known bugs, one per layer.
 //! [`ananke_raft::Variant`] is the Raft core's: a protocol bug beside the correct
@@ -160,7 +160,7 @@ pub enum NodeVariant {
     /// D-076's review — a follower refusing reads for a living grows an unbounded
     /// map — and it is here rather than in a scratch file so that the bug has a half
     /// beside the correct code that the node scenario runs on every seed
-    /// (CLAUDE.md:52-57; SHARD.md §4).
+    /// (CONTRIBUTING.md; SHARD.md §4).
     RefusedReadLeft,
     /// A stream completed on the very chunk that restarted it: the node is told to
     /// install, never that the staging directory must start over, so the install takes

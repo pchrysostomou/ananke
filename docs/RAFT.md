@@ -1257,7 +1257,7 @@ its first catch there, seed 158, pinned at every tier (D-044, D-056, D-060),
 4 % of seeds (D-061), and `SharedSnapshotDir` asserts its liveness catch only at the
 nightly's ten thousand (D-043, D-047); each of their tests asserts at every tier that
 its fault fired. A variant caught on under 5 % of seeds asserts its catch from the
-thousand-seed tier and never below it (CLAUDE.md, D-061).
+thousand-seed tier and never below it (CONTRIBUTING.md, D-061).
 `RefusedCountsForQuorum` and `RefusedNeverCounts` are caught by the directed re-seed
 scenario, `sim/quorum.rs`, which builds their situation on every seed and is asserted to
 catch each on every seed at every tier; the random sweep reaches it too rarely to

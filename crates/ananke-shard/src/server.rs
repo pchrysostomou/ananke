@@ -34,7 +34,7 @@
 //! [`Gaps::snapshot_actions`] and nothing else happens, and a store refused for lost
 //! state stops the node with its loss marked. Both are asserted at zero by the
 //! scenarios that run this node, with the reason, rather than left to be discovered
-//! (CLAUDE.md's rule for a pinned situation's absence).
+//! (CONTRIBUTING.md's rule for a pinned situation's absence).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -660,7 +660,7 @@ impl LeftRecords {
 /// bound's tail and the nightly is the measurement that holds it. What passing it
 /// means is not a slow node but a registration nobody will ever take back — which is
 /// exactly the standing failure D-076 fixed and D-076's review found nothing
-/// asserting (CLAUDE.md:58-67) — or, the second way a run found, a leader holding reads
+/// asserting (CONTRIBUTING.md) — or, the second way a run found, a leader holding reads
 /// nothing can answer. S10's sweep reached that on seeds 128 and 643: a leader with both
 /// followers quarantined commits and keeps its office, confirms no read, and its clients'
 /// registrations only rise. The owner's ruling (D-129) keeps this bound at 38 and in the
@@ -9138,7 +9138,7 @@ mod tests {
     /// case, so neither is ever named again, and the second is the case that makes this
     /// a live path rather than a follower's housekeeping.
     ///
-    /// The pair (CLAUDE.md:52-57) is the second half: the replica as it was, which
+    /// The pair (CONTRIBUTING.md) is the second half: the replica as it was, which
     /// leaves an entry behind for every read it refuses — and this same check sees
     /// it. Since D-076's review that half is [`NodeVariant::RefusedReadLeft`] and
     /// runs the node's own `refuse`, not a copy of it written here; the node
