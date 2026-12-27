@@ -49313,4 +49313,87 @@ the merge of two ranges, and the rebalancer.
 
 ---
 
+## D-NNN — A trace can be lean, and a finished one is shared: a run with a thousand ranges fits into memory (Stage E, L1 and L2; follows D-198, D-237 and D-248; decided under the owner's delegation)
+
+A run writes down everything that happens in it, and its checks read that afterwards. This trace is
+held in memory. For each message it keeps every byte that was sent, and for each time a task is woken
+it keeps a record. Nodes that hold a thousand ranges tell each other every fraction of a second, for
+each range, that its leader lives. So the bytes of these messages grow with the ranges, although
+nothing happens. At the end of a run the whole trace was copied once more for the report.
+
+Three nodes that stand still, for ten virtual seconds (run 52101479536):
+
+| ranges | records | polls among them | messages | their bytes | the trace, whole | the trace, lean |
+|---|---|---|---|---|---|---|
+| 1 | 36 191 | 14 936 | 6 001 | 0.5 MB | 8.3 MB | 4.7 MB |
+| 10 | 46 295 | 18 934 | 24 017 | 1.8 MB | 11.8 MB | 6.1 MB |
+| 100 | 66 603 | 26 972 | 203 988 | 14.6 MB | 29.0 MB | 10.0 MB |
+| 300 | 143 855 | 61 376 | 603 216 | 44.2 MB | 75.2 MB | 23.3 MB |
+
+**Extrapolated,** in a straight line from 100 and 300 ranges to a thousand, for sixty virtual seconds:
+1 422 MB whole and 420 MB lean, and with the copy at the end 2 844 MB before this entry. A sweep runs
+as many seeds at once as the machine has cores. This counts records and messages, not what else an
+event holds on the heap, and it has no clients and no moves. With both, the sharded sweep's seeds 0
+to 2 take 2.7 to 3.1 MB a virtual second whole and 1.5 to 1.8 MB lean (same run). A record is 216
+bytes by itself, and in a lean trace that outweighs the messages.
+
+**Decided.**
+
+- **A finished trace is shared.** `Sim::finish` ends a run and hands over its header and its trace.
+  No record is copied: the report and the printer of a check that panics (D-198) hold the same one.
+  It is read-only. The Raft, node, ranges and sharded scenarios end so, the others still copy.
+- **A trace can be lean** (`SimConfig::lean`, off by default). It has no polls, and in the place of a
+  Raft frame's bytes a summary: the frame's length, the server it names, and of each message the
+  range, the sender, the kind, the term, whether it resets a timer, whether it answers an earlier
+  term, and the number of the sender's store. A heartbeat takes about 4 bytes and an answer 12, of
+  which the store's number takes 8. It is kept because check 13 (D-237) asks for it.
+- **What a summary does not hold is refused and never guessed.** The timer check, check 13 and the
+  rule on the stores' numbers (D-254) read a summary. Every other reader of a message's bytes ends in
+  words that say what is missing. A client's packet keeps its bytes.
+- **The final chunk of a snapshot keeps its bytes too.** The pre-vote checks read in it which
+  snapshot a server was given. Without it they refused the lean run of a correct seed, in which a
+  snapshot had made a replica (run 52104347702). There is one such chunk for an install.
+- **What counts records refuses a lean run.** Without polls the same number of records is a longer
+  time. Two faults look 2 000 records back (`CrashInstalling`, `IsolateOnTermRaise`): a lean run is
+  refused where the wait begins. `TRACE_CAP` stands for a whole trace, so the simulator counts the
+  polls that a lean one leaves out, and a lean run is refused at the very moment at which the same
+  run with a whole trace is stopped as a runaway. Whole runs say what they said.
+- **The hint for a run's length counts its ranges** (`SimConfig::run_length_hint_with`): nodes times
+  milliseconds times (1 + ranges / 200), in whole polls. It places the change points of the
+  scheduler, and a hint below the truth would put them all into the first part of the run. For 1,
+  100 and 300 ranges it gives 30 000, 45 000 and 75 000 polls against the measured 14 936, 26 972
+  and 61 376. With one range it is the number of before, so no pinned trace moves. A first form,
+  in step with the ranges, was refuted by these polls: 9 000 000 for the 61 376.
+
+**What holds it.**
+
+- `sim/tests/lean.rs` runs one seed of the Raft, node, sharded and membership sweeps both ways: the
+  same records but for polls and bytes, the same verdict, and each summary against its bytes, field by
+  field. Ten broken variants, one of them on two systems, are caught in both forms by the same words,
+  the timer check's and check 13's among them. Five readers and the two watchers are asked for their
+  refusal. `a_lean_run_is_refused_where_a_whole_one_is_a_runaway` holds the cap.
+- The default moves nothing: 800 runs (raft, node, sharded and membership, 200 seeds each) have the
+  same records as on the base 5b657a90, by a hash over every record (runs 52099593841, 52101499468).
+- A node that joins a running simulation, and one that leaves it for good, replay
+  (`a_node_that_joins_a_running_simulation_replays` and its sister).
+- Fourteen breaks, each red by a named test and for its own reason (RUNS-PLANTS): a summary that loses a
+  message or gives another range, term, kind, store or sender; a final chunk that is summed up; a
+  poll that stays; a copy in `finish`, on the way out and for the printer; a cap that forgets the
+  polls; each watcher without its refusal; a hint that grows half as fast.
+- The gate at 20 seeds: RUN-GATE.
+
+**Not covered.**
+
+- No sweep runs lean yet. That is for the scenario with a thousand ranges, and it needs a bound of its
+  own in the place of `TRACE_CAP`. The memory of such a run is extrapolated here and not measured.
+- Only the Raft, node, ranges, sharded, membership and move scenarios can run lean. In the others
+  the switch does nothing, and `ananke_sim::lean::same_run` says so ("a lean trace has a poll").
+- A summary does not hold the match of an answer. Check 13 does not read it on this tree. If it asks
+  for it in a later one, the summary has to change with it.
+- The hint goes on in a straight line beyond 300 ranges, which nothing has measured.
+- `records_per_second_per_range` gives the rate of the trace that it is asked about. For a lean one
+  that is lower, and it is no figure to size `TRACE_CAP` by.
+
+---
+
 _Next entry: D-259. Add one before implementing anything not covered above._
