@@ -70,6 +70,8 @@ const FREEZE: u8 = 4;
 const THAW: u8 = 5;
 /// An entry of a leader's own, with no effect: it commits what stands before it.
 const OWN: u8 = 6;
+/// The range takes in again what a [`SPLIT`] took from it.
+const BACK: u8 = 7;
 const KINDS: u8 = 8;
 
 const fn kind(entry: u8) -> u8 {
@@ -102,6 +104,8 @@ struct Rules {
     old_number: bool,
     /// The client's: what the refusal of a frozen range is to it.
     frozen: Frozen,
+    /// The server's: [`is_from_before`] when it receives a write, and when the entry applies.
+    fence: (bool, bool),
 }
 
 /// What a client makes of a refusal by a range that is frozen for a merge (D-NNN).
@@ -124,6 +128,7 @@ const ALL: Rules = Rules {
     closed: true,
     old_number: false,
     frozen: Frozen::AsksAgain,
+    fence: (true, true),
 };
 
 /// How many of each trouble a run may meet.
@@ -139,6 +144,8 @@ struct Budget {
     /// again or taken in. A new leader begins with an entry of its own.
     merge: bool,
     freezes: u8,
+    /// How often the right half may be frozen so that the range takes it in again.
+    backs: u8,
 }
 
 const QUIET: Budget = Budget {
@@ -150,6 +157,7 @@ const QUIET: Budget = Budget {
     others: 0,
     merge: false,
     freezes: 0,
+    backs: 0,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -193,10 +201,15 @@ impl Node {
             .then(|| Term::from(term_of(self.log[usize::from(index) - 1])))
     }
 
+    /// Whether the key is in the right half, by what it has applied.
     fn has_split(&self) -> bool {
+        self.has_applied(SPLIT) && !self.has_applied(BACK)
+    }
+
+    fn has_applied(&self, what: u8) -> bool {
         self.log[..usize::from(self.applied)]
             .iter()
-            .any(|entry| kind(*entry) == SPLIT)
+            .any(|entry| kind(*entry) == what)
     }
 
     /// Whether the range is frozen, by what it has applied.
@@ -246,14 +259,17 @@ enum Says {
     Unheld,
     Done,
     Frozen,
+    /// The range holds the key again, and the write is from before that.
+    Fenced,
 }
 
-const SAYS: [Says; 5] = [
+const SAYS: [Says; 6] = [
     Says::NotLeader,
     Says::Span,
     Says::Unheld,
     Says::Done,
     Says::Frozen,
+    Says::Fenced,
 ];
 
 /// How many things a server can say: that many bits of [`State::said`] belong to one slot.
@@ -288,6 +304,10 @@ impl Says {
                 },
                 ..held(ASKED, b"g", b"z", 1)
             }],
+            Says::Fenced => vec![RangeDescriptor {
+                since: 3,
+                ..held(ASKED, b"g", b"z", 3)
+            }],
             Says::NotLeader | Says::Unheld | Says::Done => Vec::new(),
         }
     }
@@ -295,7 +315,7 @@ impl Says {
     fn reply(self) -> Reply {
         match self {
             Says::NotLeader => Reply::NotLeader { leader: None },
-            Says::Span | Says::Unheld | Says::Frozen => Reply::RangeMismatch {
+            Says::Span | Says::Unheld | Says::Frozen | Says::Fenced => Reply::RangeMismatch {
                 descriptors: Vec::new(),
             },
             Says::Done => Reply::Outcome(Outcome::Done),
@@ -322,6 +342,8 @@ struct State {
     /// merge it stands for the range that the client writes in next: the one that takes this one
     /// in, or this one once it is free again.
     right: Option<u8>,
+    /// The right half is frozen, for the range to take it in.
+    right_frozen: bool,
     applied_right: [u8; LOG],
     /// For each server, bit `number`: a request was sent to it. Number 0 names the left half, by
     /// which the client knows the range, and the others the right one.
@@ -353,6 +375,9 @@ enum Step {
     Freeze(u8),
     Thaw(u8),
     Merge(u8),
+    FreezeRight,
+    ThawRight,
+    TakeBack(u8),
     Other(u8),
     Copy {
         from: u8,
@@ -392,6 +417,9 @@ impl fmt::Display for Step {
                 name(at)
             ),
             Step::Merge(at) => write!(f, "{} applies the merge", name(at)),
+            Step::FreezeRight => write!(f, "the right half is frozen"),
+            Step::ThawRight => write!(f, "the merge is given up, and the right half is free"),
+            Step::TakeBack(at) => write!(f, "{} proposes to take the right half in", name(at)),
             Step::Other(at) => write!(f, "the other client's write is proposed by {}", name(at)),
             Step::Copy { from, to } => write!(f, "{}'s log reaches {}", name(from), name(to)),
             Step::Apply(at) => write!(f, "{} applies its next entry", name(at)),
@@ -430,6 +458,7 @@ impl State {
             nodes,
             done: [0; LOG],
             right: None,
+            right_frozen: false,
             applied_right: [0; LOG],
             sent: [0; NODES],
             said: [0; NODES],
@@ -476,13 +505,24 @@ impl State {
     }
 
     /// The effects of the client's write and of the other's on the key, in order: the committed
-    /// entries before the split that did not find the range frozen, and then the right half's.
-    fn effects(&self) -> Vec<u8> {
-        let mut frozen = false;
+    /// entries before the split that did not find the range frozen, then the right half's, and those
+    /// after the merge that took it in.
+    fn effects(&self, rules: Rules) -> Vec<u8> {
+        let (mut frozen, mut away, mut later) = (false, false, Vec::new());
         let mut effects = Vec::new();
         for entry in self.done.into_iter().take_while(|entry| *entry != 0) {
             match kind(entry) {
-                SPLIT => break,
+                SPLIT => away = true,
+                BACK => away = false,
+                _ if away => {}
+                // The write under its first number is from before the merge.
+                WRITE
+                    if self.done.iter().any(|entry| kind(*entry) == BACK) && !self.stood(entry) =>
+                {
+                    if !rules.fence.1 {
+                        later.push(10);
+                    }
+                }
                 FREEZE => frozen = true,
                 THAW => frozen = false,
                 WRITE if !frozen => effects.push(10),
@@ -491,11 +531,22 @@ impl State {
             }
         }
         effects.extend(self.applied_right.into_iter().filter(|entry| *entry != 0));
+        effects.extend(later);
         effects
     }
 
-    fn harm(&self) -> Option<Harm> {
-        let numbers: Vec<u8> = self.effects().into_iter().filter(|e| *e >= 10).collect();
+    /// Whether `entry` stands before the split in the committed log.
+    fn stood(&self, entry: u8) -> bool {
+        let before = self.done.iter().take_while(|own| kind(**own) != SPLIT);
+        before.into_iter().any(|own| *own == entry)
+    }
+
+    fn harm(&self, rules: Rules) -> Option<Harm> {
+        let numbers: Vec<u8> = self
+            .effects(rules)
+            .into_iter()
+            .filter(|e| *e >= 10)
+            .collect();
         match numbers.as_slice() {
             [] if self.client == Client::Done => Some(Harm::NotThere),
             [] | [_] => None,
@@ -508,8 +559,8 @@ impl State {
     }
 
     /// Whether another client's write stands between two effects of this one: then a reader sees it.
-    fn seen(&self) -> bool {
-        let effects = self.effects();
+    fn seen(&self, rules: Rules) -> bool {
+        let effects = self.effects(rules);
         let first = effects.iter().position(|e| *e >= 10);
         let last = effects.iter().rposition(|e| *e >= 10);
         matches!((first, last), (Some(a), Some(b)) if effects[a..b].contains(&OTHER))
@@ -578,6 +629,10 @@ impl State {
                 self.says(slot, at, Says::NotLeader);
                 return Some(());
             }
+            if self.right_frozen && !self.nodes.iter().any(|node| node.has_applied(BACK)) {
+                self.says(slot, at, Says::Frozen);
+                return Some(());
+            }
             let number = 10 + slot % 3;
             let free = self.applied_right.iter().position(|entry| *entry == 0)?;
             if self.applied_right.contains(&number) {
@@ -611,6 +666,10 @@ impl State {
         }
         if node.frozen() {
             self.says(slot, at, Says::Frozen);
+            return Some(());
+        }
+        if rules.fence.0 && node.has_applied(BACK) {
+            self.says(slot, at, Says::Fenced);
             return Some(());
         }
         // Before D-249: after the span, and only while the entry is in the log.
@@ -650,7 +709,7 @@ impl State {
         // A server that does not lead names another one, and one without the range is not asked
         // again. The right half can be led by the server that refused, and a frozen range serves
         // again at the server that said so.
-        let may_stay = matches!(says, Says::Span | Says::Frozen);
+        let may_stay = matches!(says, Says::Span | Says::Frozen | Says::Fenced);
         if self.client != Client::Waits || (from_target && next == from && !may_stay) {
             return None;
         }
@@ -745,6 +804,32 @@ impl State {
                 node.owes = None;
                 state.right = self.right.or(Some(at));
             }
+            Step::FreezeRight => {
+                state.left.backs = self.left.backs.checked_sub(1)?;
+                if self.right.is_none() || self.right_frozen {
+                    return None;
+                }
+                state.right_frozen = true;
+            }
+            // A merge is given up only where no log has it.
+            Step::ThawRight => {
+                let mut entries = self.nodes.iter().flat_map(|node| node.log);
+                if !self.right_frozen || entries.any(|entry| kind(entry) == BACK) {
+                    return None;
+                }
+                state.right_frozen = false;
+            }
+            Step::TakeBack(at) => {
+                let node = self.nodes[usize::from(at)];
+                if !node.leads
+                    || !node.has_split()
+                    || !self.right_frozen
+                    || node.log.iter().any(|entry| kind(*entry) == BACK)
+                {
+                    return None;
+                }
+                state.append(usize::from(at), BACK)?;
+            }
             Step::Other(at) => {
                 state.left.others = self.left.others.checked_sub(1)?;
                 let node = self.nodes[usize::from(at)];
@@ -783,6 +868,7 @@ impl State {
                     return None;
                 }
                 let (split, frozen) = (node.has_split(), node.frozen());
+                let fenced = rules.fence.1 && node.has_applied(BACK);
                 node.applied += 1;
                 let entry = self.done[next];
                 let owed = node
@@ -795,6 +881,7 @@ impl State {
                     let says = match (split, frozen) {
                         (true, _) => Says::Span,
                         (_, true) => Says::Frozen,
+                        _ if fenced => Says::Fenced,
                         _ => Says::Done,
                     };
                     state.says(0, at, says);
@@ -861,12 +948,18 @@ impl State {
     fn steps(&self) -> Vec<Step> {
         let nodes = 0..NODES as u8;
         let mut steps = Vec::new();
+        if self.left.backs > 0 || self.right_frozen {
+            steps.extend([Step::FreezeRight, Step::ThawRight]);
+        }
         for at in nodes.clone() {
             steps.extend([Step::Split(at), Step::Other(at), Step::Apply(at)]);
             if self.left.merge {
                 steps.extend([Step::Freeze(at), Step::Thaw(at), Step::Merge(at)]);
             }
             steps.extend([Step::Compact(at), Step::GiveUp(at), Step::Restart(at)]);
+            if self.left.backs > 0 || self.right_frozen {
+                steps.push(Step::TakeBack(at));
+            }
             for other in nodes.clone() {
                 steps.push(Step::Copy {
                     from: at,
@@ -1082,8 +1175,8 @@ impl Search {
         let mut harms = BTreeMap::new();
         while let Some(at) = queue.pop_front() {
             let state = states[at as usize].0;
-            if let Some(harm) = state.harm() {
-                if !self.seen || state.seen() || harm == Harm::NotThere {
+            if let Some(harm) = state.harm(self.rules) {
+                if !self.seen || state.seen(self.rules) || harm == Harm::NotThere {
                     harms.entry(harm).or_insert_with(|| order(&states, at));
                     if self.until == Some(harm) {
                         break;
@@ -1476,5 +1569,59 @@ fn the_refusal_of_a_frozen_range_is_not_final() {
         let order = found.harms.get(&Harm::TwoNumbers);
         assert_eq!(order.map(tries), Some(through), "{what}");
         assert!(!found.finds(Harm::NotThere), "{what}: done, and nowhere");
+    }
+}
+
+/// A split that a merge takes back, and nothing that goes wrong.
+const TAKEN_BACK: Budget = Budget {
+    elections: 0,
+    backs: 1,
+    ..ELECTIONS
+};
+
+/// A range that takes back what a split took from it refuses the writes from before, and none takes
+/// effect under two numbers. That refusal is final: the client goes on under a new number.
+///
+/// Without the fence one late copy is enough, with no change of leader and nothing lost (13 events).
+/// Either of its two looks alone finds no such order, for a client that sends twice and with one
+/// change of leader: what the look at the apply adds is not shown here. Those two wait for the night.
+#[test]
+fn a_range_that_takes_its_right_half_back_refuses_what_came_before() {
+    let twice = Budget {
+        backs: 2,
+        ..TAKEN_BACK
+    };
+    for (what, left) in [
+        ("taken back", TAKEN_BACK),
+        ("taken back at the second try", twice),
+    ] {
+        let found = Search::of(ALL, left).run(what);
+        assert!(found.harms.is_empty(), "{what}: one leader has the record");
+    }
+    let without = |fence, left| Search {
+        until: Some(Harm::TwoNumbers),
+        ..Search::of(Rules { fence, ..ALL }, left)
+    };
+    let found = without((false, false), TAKEN_BACK).run("taken back without the fence");
+    assert_eq!(found.events(Harm::TwoNumbers), Some(12), "after the first");
+    assert!(
+        found.harms[&Harm::TwoNumbers]
+            .iter()
+            .any(|(_, step)| matches!(step, Step::TakeBack(_))),
+        "the order has the merge"
+    );
+    if at_night() {
+        let elected = Budget {
+            sends: 2,
+            elections: 1,
+            ..TAKEN_BACK
+        };
+        for (what, fence) in [
+            ("taken back, no look at the receipt", (false, true)),
+            ("taken back, no look at the apply", (true, false)),
+        ] {
+            let found = without(fence, elected).run(what);
+            assert!(!found.finds(Harm::TwoNumbers), "{what}");
+        }
     }
 }
