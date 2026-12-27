@@ -1113,10 +1113,11 @@ mod tests {
         report.driver.moves = vec![fate(Last::Open)];
         report.checked.records = moved_with(&[1, 2, 3]).into();
         // Node 3 is a voter of the range as the move begins, and node 5 has nothing to do with it.
-        report
+        let returns = [back(1_000, 3), back(2_000, 5)];
+        report.checked.records = report
             .checked
             .records
-            .extend([back(1_000, 3), back(2_000, 5)]);
+            .with(|records| records.extend(returns));
         report.checked.ended = healed + MOVE_BOUND;
         assert_eq!(
             report.moves_without_an_end(),
@@ -1176,7 +1177,7 @@ mod tests {
         report.checked.records = records.into();
         report.driver.moves = vec![fate(Last::Done)];
         assert_eq!(report.moves_without_an_end(), Ok(Vec::new()));
-        report.checked.records.clear();
+        report.checked.records = ananke_env::sim::Trace::default();
         report.driver.moves = vec![fate(Last::OutOfTime)];
         assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::OutOfTime]));
         // One that is still at work when the run is over has said nothing at all.

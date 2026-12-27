@@ -19977,9 +19977,10 @@ mod tests {
         // descriptor of the refusal is not.
         for (generation, verdict) in [(1, says), (2, Ok(()))] {
             let mut busy = run(&[read(100), read(1500)], 2100, 2140);
-            busy.records
-                .extend(sent_again_after_a_refusal(HEAL + 50, generation));
-            busy.records.sort_by_key(|record| record.at);
+            busy.records = busy.records.with(|records| {
+                records.extend(sent_again_after_a_refusal(HEAL + 50, generation));
+                records.sort_by_key(|record| record.at);
+            });
             assert_eq!(busy.liveness(), verdict, "generation {generation}");
             assert_eq!(
                 busy.liveness_by_final_range(),
