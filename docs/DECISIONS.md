@@ -48705,6 +48705,11 @@ the rule's own small tests did not build there, and the next run has them).
   [one](https://github.com/pchrysostomou/ananke/actions/runs/52095307878)). The test fails on two broken nodes over 200
   seeds: one that answers with another number than its replica drew has 438 resets that nothing explains, and one that
   answers 0 now and then has 71,377 (the run of the thousand seeds).
+- **The night's shards.** Two rows are new in scripts/nightly-shards.txt, seed 1268's with 0.2 CPU seconds at 10,000
+  seeds and the second test of the rare moment below with 1,712.8. The test of the log's bound has 2.0 in place of 1.1.
+  Each ran alone beside the reference test ([run](https://github.com/pchrysostomou/ananke/actions/runs/52095287874)).
+  The second one would have made its shard the heaviest by far, so all rows were divided again by the table's rule
+  (D-206). No other weight changed.
 
 ### What else that night showed
 
