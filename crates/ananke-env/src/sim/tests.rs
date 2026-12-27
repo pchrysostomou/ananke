@@ -1478,7 +1478,7 @@ fn a_sync_of_what_nobody_left_takes_no_time_and_draws_nothing() {
     config.fs.p_durable = 0.5;
     let (mut sim, node) = half_synced(config.clone());
     sim.set_disk_delay(node, ms(1), ms(3));
-    let ask = |sim: &mut Sim| {
+    let ask = |sim: &mut Sim, long: Duration| {
         let (env, took) = (sim.env(node), log());
         let log = took.clone();
         env.clone().spawn("next", async move {
@@ -1489,28 +1489,29 @@ fn a_sync_of_what_nobody_left_takes_no_time_and_draws_nothing() {
             log.lock().unwrap().push(env.clock().now() - began);
         });
         let drawn = sim.shared.lock().fs_stream.clone();
-        sim.run_for(ms(10));
+        sim.run_for(long);
         let took = took.lock().unwrap()[0];
         (took, sim.shared.lock().fs_stream == drawn)
     };
     sim.kill(node);
-    let (took, silent) = ask(&mut sim);
+    let (took, silent) = ask(&mut sim, ms(10));
     assert!(
         took >= ms(2) && !silent,
         "two syncs of one to three milliseconds: {took:?}"
     );
     while sim.durable_contents(node, Path::new(LEFT)).as_deref() != Some(b"safeleft".as_slice()) {
         sim.kill(node);
-        ask(&mut sim);
+        ask(&mut sim, ms(10));
     }
     sim.crash(node);
-    assert_eq!(ask(&mut sim), (Duration::ZERO, true));
+    assert_eq!(ask(&mut sim, ms(10)), (Duration::ZERO, true));
     // Nor where the running process has something pending itself, and the disk still holds the
-    // name and the contents of before.
+    // name and the contents of before. This looks before that process writes again.
     let (mut sim, node) = half_synced(config);
     sim.set_disk_delay(node, ms(1), ms(3));
     let before = sim.durable_contents(node, Path::new(LEFT));
-    assert_eq!(ask(&mut sim), (Duration::ZERO, true));
+    let short = Duration::from_micros(400);
+    assert_eq!(ask(&mut sim, short), (Duration::ZERO, true));
     assert_eq!(sim.durable_contents(node, Path::new(LEFT)), before);
 }
 
