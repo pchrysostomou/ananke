@@ -5,11 +5,12 @@
 //!
 //! Once the coordinator has proposed the `Merge` nothing goes from node 3 to node 2. Node 3 crashes as soon as the
 //! entry is on its own disk and on node 1's: so it is committed, and no replica knows it. Node 1 alone can lead
-//! the left range next. Node 3 is back at once, but nobody hears it. From its office on node 1 hears from nobody:
-//! it stays cut off from node 3, and node 2 hears it and is not heard. So nothing of node 1's own term commits, and
-//! its wait passes its bound while it leads. Then its cut from node 3 heals, before its check of the quorum ends its
-//! office, and it applies the `Merge`. Where a run frees the right range early, the cut heals once that has
-//! happened. Node 2 is heard again only after all that, since its word would free the right range on node 1 too.
+//! the left range next. Node 3 is back at once, but nobody hears it. From its office on node 1 is heard by both and
+//! hears from nobody: node 2 is blocked, and the network keeps on its way what node 3 answers. So nothing of
+//! node 1's own term commits, and its wait passes its bound while it leads. Then node 3's answers arrive, all at once
+//! and before node 1's check of the quorum ends its office, and it applies the `Merge`. Where a run frees the right
+//! range early, they arrive once that has happened. Node 2 is heard again only after all that, since its word
+//! would free the right range on node 1 too.
 //!
 //! A correct node proposes no end of the attempt in all that time. One without that rule appends an abort above the
 //! `Merge`. The checks at apply hold all the same, and the merge wins. If that node also frees the right range with
@@ -26,7 +27,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::server::ServerConfig;
 
 use super::coordinated::{WAIT, leads};
-use super::{LEFT, Pair, RIGHT, Report, SLICE};
+use super::{FINE, LEFT, Pair, RIGHT, Report, SLICE};
 use crate::ranges::fixture;
 use crate::split::watch;
 
@@ -34,9 +35,10 @@ use crate::split::watch;
 /// own replica named at the first: two ticks later they turn to the next server, since nobody answers.
 pub const SHORT: NonZeroU64 = NonZeroU64::new(3).unwrap();
 /// How long node 1 hears from nobody at the least. Its first tick in office comes within 10 ms and its wait is over
-/// 30 ms after that tick. The heartbeat of that same tick is the first to reach node 3 again. Its answer comes
-/// before node 1 checks the quorum, six ticks later, and nothing of node 1's term can commit before it.
-const HOLD: Duration = Duration::from_millis(25);
+/// 30 ms after that tick, so by then it is over, and nothing of node 1's term has committed. The check of the
+/// quorum comes six ticks after the wait's end. The right range that a run frees early is free by then: that takes
+/// three messages of at most 10 ms, the one that asks and two of its group, and what the disks need.
+const HOLD: Duration = Duration::from_millis(50);
 /// How long node 1 has for its apply of the `Merge` after that.
 const TAKES: Duration = Duration::from_secs(1);
 
@@ -100,16 +102,24 @@ pub fn unapplied(seed: u64, variants: RangeVariants, without: Option<Rule>) -> U
     });
     let office = pair.cluster.sim.trace_len();
     pair.cluster.sim.heal();
-    pair.cluster.sim.partition(&[one], &[three]);
     pair.cluster.sim.block(two, one);
-    pair.run_for(HOLD);
-    if variants.contains(RangeVariant::UnfreezeBeforeAbortCommitted) {
-        pair.until(office, "the unfreeze", |record| {
-            matches!(record.event, TraceEvent::RangeUnfrozen { range: RIGHT, .. }).then_some(())
-        });
+    let least = pair.cluster.sim.now() + HOLD;
+    let mut freed = !variants.contains(RangeVariant::UnfreezeBeforeAbortCommitted);
+    while !freed || pair.cluster.sim.now() < least {
+        assert!(
+            pair.cluster.sim.now() < least + TAKES,
+            "seed {seed}: the right range was not freed"
+        );
+        let from = pair.cluster.sim.trace_len();
+        pair.run_for(FINE);
+        pair.cluster.sim.hold_frames(three, one);
+        let new = pair.cluster.sim.trace_from(from);
+        freed |= new
+            .iter()
+            .any(|record| matches!(record.event, TraceEvent::RangeUnfrozen { range: RIGHT, .. }));
     }
-    pair.cluster.sim.heal();
-    pair.cluster.sim.block(two, one);
+    let kept = pair.cluster.sim.release_frames(three, one);
+    assert!(kept > 0, "seed {seed}: node 3 has not answered");
     // Whether it comes is for the test to say: nodes that have the right range free stand still below the entry.
     let _ = watch(&mut pair.cluster.sim, office, TAKES, SLICE, |record| {
         let merged =

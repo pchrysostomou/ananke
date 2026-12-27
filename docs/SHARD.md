@@ -2582,12 +2582,16 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   links to node 1 cut both ways and its block toward node 2 still in place, so nobody hears
   it. Node 1, whose log holds `m` where node 2's does not, is the only node that can be
   elected L's leader, and is, with node 2's vote; at once node 2's link to node 1 is blocked
-  one way, so node 1's no-op cannot commit and `m` stays unapplied on it, and node 3's block
-  toward node 2 heals. Node 1's wait hears from no replica
+  one way, the other cuts heal, and the network keeps on its way whatever node 3 sends to
+  node 1. So node 1's no-op cannot commit and `m` stays unapplied on it. Node 1's wait hears
+  from no replica
   of R but its own and passes its bound. It has applied no entry of its own term, so on
   the correct system it appends neither `Merge` nor `MergeAbort`. With the rule lifted, by
   a test instrument, it appends `MergeAbort` at `i > m`. R, led from node 2 with node 3,
-  still commits. After a hold the cuts between nodes 1 and 3 heal, and node 2's block
+  still commits. After a hold, and in the third run once R is free, what node 3 has sent
+  arrives, all at once. (With a cut that healed then, a heartbeat and its answer would still
+  have to go, and node 1's check of the quorum ended its office first on 2 seeds of 100 in
+  the third run.) Node 2's block
   toward node 1 heals only once node 1 has applied `m`: `m` was committed, so every later
   leader of L holds it and commits it, and node 1's replica of R, cut off from R's leader
   since node 1 took office, is still subsumed at `f` when node 1 applies it, so node 1's
