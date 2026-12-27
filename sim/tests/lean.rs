@@ -3,6 +3,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::IncomingJudged;
@@ -10,7 +11,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::lean::{lean, same_run};
 use ananke_sim::resets::Resets;
-use ananke_sim::{membership, r#move, raft, shard};
+use ananke_sim::{membership, r#move, raft, ranges, shard};
 
 /// The verdict on a run. That of a move that is right says what check 13 had to judge.
 type Verdict = Result<Option<IncomingJudged>, String>;
@@ -213,4 +214,14 @@ fn a_reader_that_needs_the_bytes_refuses_a_lean_trace() {
         );
         assert!(said.contains("this trace is lean"), "{name}: {said}");
     }
+
+    // The ranges scenario reads each frame's bytes in its own check, so it refuses every lean run.
+    let report = lean(|| ranges::run(0, Variants::correct(), node));
+    let polled = |record: &TraceRecord| matches!(record.event, TraceEvent::TaskPolled { .. });
+    let whole = report.records().iter().any(polled);
+    assert!(!whole, "the ranges scenario does not read the switch");
+    let refused = report.check().expect_err("it passes over a lean trace");
+    let words = "seed 0: the check of the node's frames needs the bytes of each message, and this \
+                 trace is lean";
+    assert!(refused.starts_with(words), "{refused}");
 }
