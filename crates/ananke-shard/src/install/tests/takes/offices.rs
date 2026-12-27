@@ -212,17 +212,13 @@ fn a_new_office_counts_its_resends_anew_and_the_restarts_of_all_offices() {
             leader.response(R2, FOLLOWER, from_the_first).await;
         }
         assert!(leader.sending.is_empty(), "the restarts of all offices");
-        let told = raft.remove_first(|_| true);
-        assert!(
-            matches!(
-                &told,
-                Some(crate::server::Local::Snapshot(SnapAnswer::Failed {
-                    retake: true,
-                    ..
-                }))
-            ),
-            "{told:?}"
-        );
+        let retakes = |told: &crate::server::Local| {
+            let crate::server::Local::Snapshot(told) = told else {
+                return false;
+            };
+            matches!(told, SnapAnswer::Failed { retake: true, .. })
+        };
+        assert_eq!(raft.count(retakes), 1, "the core takes its snapshot anew");
     });
 }
 
