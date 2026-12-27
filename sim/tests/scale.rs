@@ -346,7 +346,7 @@ fn the_timer_check_finds_what_a_walk_over_every_replica_finds() {
             raft::run(seed, Variant::ResetTimerOnAnyRpc),
             raft::run_on_the_node(seed, Variants::correct(), node, range),
             raft::run_on_the_node(seed, resets, node, range),
-            shard::run(seed).checked,
+            shard::run_of(seed, resets, node, range).checked,
         ];
         runs.iter().map(raft::Report::timer_readings_agree).sum()
     });
