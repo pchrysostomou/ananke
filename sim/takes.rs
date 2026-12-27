@@ -19,18 +19,17 @@ use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
 use ananke_env::{
-    Clock, Either, Environment, Instant, Network, RangeState, RebalancePhase, Socket, TraceEvent,
-    race,
+    Clock, Either, Environment, Instant, Network, RebalancePhase, Socket, TraceEvent, race,
 };
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::Variants;
 use ananke_shard::client::{RangedRequest, RangedResponse};
-use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::Range;
+use ananke_shard::server::{Range, bootstrap_descriptor};
 use ananke_shard::variant::NodeVariants;
 use bytes::Bytes;
 
@@ -144,12 +143,6 @@ async fn write<E: Environment>(
     }
 }
 
-/// The first and the last key of the run's range `n`.
-fn span(n: u64) -> (Bytes, Bytes) {
-    let key = |n: u64| Bytes::from(format!("k{n:02}"));
-    (key(n), key(n + 1))
-}
-
 /// Has the full node lead every user range before the clients begin.
 fn gather(cluster: &mut Cluster, full: u64) {
     let seed = cluster.sim.seed();
@@ -184,8 +177,8 @@ pub fn run(seed: u64, variants: RangeVariants) -> Report {
     let ranges: Vec<Range> = (0..RANGES)
         .map(|n| Range {
             id: RangeId(FIRST_RANGE + n),
-            start: span(n).0,
-            end: span(n).1,
+            start: Bytes::from(format!("k{n:02}")),
+            end: Bytes::from(format!("k{:02}", n + 1)),
         })
         .collect();
     let configs = (1..=INCOMING).map(|id| {
@@ -212,19 +205,11 @@ pub fn run(seed: u64, variants: RangeVariants) -> Report {
 
     let asked = cluster.sim.now();
     let from = if full == 1 { 2 } else { 1 };
-    let moves: Vec<_> = (0..RANGES)
-        .map(|n| {
-            let (start, end) = span(n);
-            let initial = RangeDescriptor {
-                range: RangeId(FIRST_RANGE + n),
-                start,
-                end,
-                generation: FIRST_GENERATION,
-                voters: (1..=NODES).map(ServerId).collect(),
-                state: RangeState::Live,
-            };
-            start_move(&mut cluster, initial, from, INCOMING)
-        })
+    let voters: Vec<ServerId> = (1..=NODES).map(ServerId).collect();
+    let moves: Vec<_> = ranges
+        .iter()
+        .map(|range| bootstrap_descriptor(range, &voters))
+        .map(|initial| start_move(&mut cluster, initial, from, INCOMING))
         .collect();
     let ended = loop {
         let results: Vec<Option<MoveResult>> =

@@ -345,7 +345,7 @@ pub trait Applier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplyWork {
-    /// After earlier entries and takes finish, hand collection to the snapshot task.
+    /// After the range's earlier entries and takes finish, hand collection to the snapshot task.
     Collect(Box<crate::collection::Collection>),
     /// Committed entries to apply in order.
     Entries(Vec<Entry>),

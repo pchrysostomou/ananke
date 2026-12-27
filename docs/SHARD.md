@@ -536,7 +536,12 @@ groups (Q2, Q14):
   are grouped into one synced batch inside that task, never more tasks (Q14). Under
   D-036 a take is a job between two applies and "applies wait behind the take"
   (RAFT.md:177-181), so one range's take stalls every range's applies on the node. So does a
-  job that waits for an install of its range (§5, D-220). One
+  job that waits for an install of its range (§5, D-220). Takes do not stall it in a row: after a
+  take the task does every other job that waits then, of any range, before it begins the next one.
+  A job may so be done before a take of its own range that was asked for sooner, and the take is of
+  a newer index. The deletion of a replica alone stays behind the takes of its own range. What comes
+  while those jobs are done waits behind the next take. So no take waits for ever, and no job waits
+  for more than one take (D-NNN). One
   `snapshot` task whose streams are keyed by range and follower, with per-node caps on
   the streams received and assembled, one assembly per (range, sender), and no per-node
   cap on streams sent that would stop a leader feeding all of a range's designated
@@ -4096,14 +4101,17 @@ seeds. Reason: core seeds drawn from the node's protocol stream would let a spli
 every later range's election timeouts, against D-017's purpose (DECISIONS.md:336-341).
 
 **Q14. Tasks, inbox and streams on a node.** _Load-bearing._ One apply task per node,
-applying every range's entries, snapshot takes and structural batches one at a time. If
+applying every range's entries, snapshot takes and structural batches one at a time. After
+a take it does every other job that waits, of any range, before the next take (D-NNN). If
 too slow: several ranges' ready applies grouped into one synced batch inside that task,
 never more tasks. Tunable: one inbox per node bounded in bytes with constant- or
 log-time admission; per-node caps on streams received and assembled (one assembly per
 (range, sender)); no per-node cap on streams sent that would stop a leader feeding all
 of a range's designated followers at once. Reason: one range's take then stalls every
 range's applies on the node, since applies wait behind a take (D-036,
-RAFT.md:177-181), a cost this answer accepts; an inbox whose
+RAFT.md:177-181), a cost this answer accepts for one take and not for several in a row, as
+a node is asked for them when many ranges that it leads get a new voter at once (D-NNN).
+How long the take of a large range may stall the node is open. An inbox whose
 capacity grows with ranges needs admission that does not scan the queue (§11, raft
 item 11), and D-043 streams to every designated follower at once.
 
