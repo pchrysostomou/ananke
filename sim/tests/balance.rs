@@ -157,8 +157,10 @@ const BOTH_ENDS: usize = 10;
 /// From how many seeds on both others have led the range next where its leader crashes.
 const BOTH_LEAD: usize = 20;
 
-/// How long the run of a rebalancer that never asks again goes on after the node's return.
-const NEVER: Duration = Duration::from_secs(6);
+/// How long the run of a rebalancer that never asks again goes on after the node's return. The bound
+/// on a move is 4 s (D-234). On each of 1,000 seeds they began to run at the node's return
+/// (52123411539), and the trace's next record after them names the move.
+const NEVER: Duration = Duration::from_millis(4_100);
 
 /// Two empty nodes join three that hold everything: each of the five ends with 36 replicas and 12
 /// leaders, give or take one, and rests.
