@@ -2088,10 +2088,11 @@ only when its consequence lands.
     not applied it, is given P from after `s`, or deletes its replica of P. And fewer of R's
     voters than a majority have R, or `s` in their log. A voter that lost a store with one of
     the two in it counts for as long as it has neither again. One whose store had neither
-    does not count. A node that starts again is not judged before its `RangesRestated`, since
-    a crash can have cut its apply of `s` from the trace. Where a start states R before
-    anybody has traced the split, the split is judged from its first trace on, with all that
-    came before it. One whose R had committed by then is not judged. Cheap.
+    does not count. While one of R's voters has started again and has not stated what it
+    holds, the second is not asked of R at all, since a crash can have cut that voter's
+    apply of `s` from the trace. The first is asked at every record. Where a start states
+    R before anybody has traced the split, the split is judged from its first trace on,
+    with all that came before it. One whose R had committed by then is not judged. Cheap.
 
 **The re-add window: a named sweep assertion, the "wrong if" of Q26.** A replica is
 (range, node) and `ServerId` stays the node (Q26), so a range collected from a node and

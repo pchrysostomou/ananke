@@ -49864,13 +49864,14 @@ node that cannot open the store of R that it was sent counted as one that has R,
 - **With the rule off a run is the run from before it.** 78 kinds of run at 200 seeds each are the base's, hash for hash
   ([base](https://github.com/pchrysostomou/ananke/actions/runs/52039103626), [rule off](https://github.com/pchrysostomou/ananke/actions/runs/52095864399)). With it on 49 kinds move
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/52095881951)), for a split writes its record and a stream names it.
-- **The sweep comes neither to the fault nor to the rule.** Over 1,000 seeds of the sharded sweep 4,905 splits took effect
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096895133)). No right half was left to fewer nodes than a majority, by copy or by a log
-  that still has `s`, with the rule or without, and no answer told a sender to wait for a split. From a split to R's first commit it takes 48 ms at the median and 1.3 s at the most. The directed tests above
-  come to the rule, and so does a run of whole nodes that loses R by a deletion (@RUN@).
-- **The rates.** Of the shares that the tests print, with the rule and without, none fell by three standard errors: the correct
-  sweeps' ([now](https://github.com/pchrysostomou/ananke/actions/runs/52039085957), [before](https://github.com/pchrysostomou/ananke/actions/runs/52110154970)) and each variant's ([now](https://github.com/pchrysostomou/ananke/actions/runs/52108255306), [before](https://github.com/pchrysostomou/ananke/actions/runs/52107554150)).
-  The largest fall is 2.3: a placeholder's rejection is sent back on 75 of 1,000 seeds, before on 105 (D-180). No floor was lowered.
+- **The sweep comes neither to the fault nor to the rule.** Over 1,000 seeds of the sharded sweep 4,905 splits took effect ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096895133)). No
+  right half was left to fewer nodes than a majority, by copy or by a log that still has `s`, with the rule or without, and no answer
+  told a sender to wait for a split. From a split to R's first commit it takes 48 ms at the median and 1.3 s at the most. The directed
+  tests above come to the rule, and so do two runs of whole nodes, which lose R by a snapshot and by a deletion (@RUN@).
+- **The rates.** Of the shares that the tests print, with the rule and without, none fell by three standard errors: the correct sweeps'
+  ([now](https://github.com/pchrysostomou/ananke/actions/runs/52039085957), [before](https://github.com/pchrysostomou/ananke/actions/runs/52110154970)) and each variant's ([now](https://github.com/pchrysostomou/ananke/actions/runs/52108255306), [before](https://github.com/pchrysostomou/ananke/actions/runs/52107554150)). The largest fall is 2.3: a placeholder's rejection is sent back on 75 of 1,000 seeds,
+  before on 105 (D-180). Nobody has found a cause in the rule, which no seed of this sweep comes to. Among the 71 shares compared,
+  chance gives about one fall of this size. No floor was lowered.
 - **Costs.** A split writes one record more in a write that it makes anyway, and its end writes it again without a sync. A stream of a
   range with an open split is 24 bytes longer for each file and split. One that waits gives its place to another after D-238's patience.
 
@@ -49902,6 +49903,8 @@ seeds with the rule and without it.
 
 - @CHECK26@ The model leaves out late messages, a second change of P's voters, the joint entry apart from the plain one, and the vote of a node
   that lost its store.
+- A deletion of P whose record a crash cuts from the trace is not named by check 26's first clause. The second sees it only where the
+  third voter has no `s`.
 - No test shows that the record is in the split's own batch and not beside it. Nothing comes between the two in the tests.
 - `close` looks at the list a second time once it holds the range. That matters only on more than one thread, so no test of the
   simulator can come to it.

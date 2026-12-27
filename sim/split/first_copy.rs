@@ -62,8 +62,9 @@ const RIGHT_BYTES: usize = 4 * 1024;
 const WRITES_AFTER: u8 = 20;
 /// How long the run goes on after the loss, before R's keys are read.
 pub const AFTER_THE_LOSS: Duration = Duration::from_secs(8);
-/// How long R may be without a leader after the loss: the most over 1,000 seeds is 296 ms after a
-/// snapshot and 303 ms after a deletion.
+/// How long R may be without a leader after the loss. The network of these runs drops nothing and
+/// delays a message by 1 to 4 ms, so an election timeout and one refused try fit into it. The most
+/// over 1,000 seeds is 296 ms after a snapshot and 303 ms after a deletion.
 pub const LED_WITHIN: Duration = Duration::from_millis(500);
 /// How often the node that led P last is asked at most to take `second` off P.
 const ASKS: usize = 10;
