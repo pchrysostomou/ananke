@@ -22592,6 +22592,72 @@ mod refusers {
         assert_eq!(writes_keep_their_seq(&records), Ok(()));
     }
 
+    /// **The fence of a merge** (SHARD.md §3): the range has taken another in, holds the key, and
+    /// refuses a put. The refusal says at which generation the range last gained keys.
+    /// - The put named an older generation. The refusal is final, so the put goes on in the same
+    ///   range under a new number.
+    /// - The same, and another server had the put too: it keeps its number and waits out its
+    ///   deadline (D-249).
+    /// - The put named the merge's own generation: its leader had not applied the merge when it took
+    ///   the put in. That is not final. The put waits for [`REFUSED_WAIT`] and keeps its number.
+    // D-NNN
+    #[test]
+    fn a_client_goes_on_under_a_new_number_only_where_the_fence_refused_an_old_generation() {
+        const MERGED: u64 = 5;
+        fn merged() -> RangeDescriptor {
+            RangeDescriptor {
+                generation: MERGED,
+                since: MERGED,
+                ..descriptor(ASKED, &[1, 2, 3])
+            }
+        }
+        fn fenced_at_first(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let reply = match (server, nth) {
+                (1, 0) => Reply::NotLeader {
+                    leader: Some(ServerId(2)),
+                },
+                (2, 0) => Reply::RangeMismatch {
+                    descriptors: vec![merged().encode()],
+                },
+                _ => Reply::Outcome(Outcome::Done),
+            };
+            vec![(0, reply)]
+        }
+        let numbers = |records: &[TraceRecord]| -> Vec<(u64, u64)> {
+            let sends = sends(records).into_iter();
+            sends.map(|(seq, range, _)| (seq, range)).collect()
+        };
+        assert!(descriptor(ASKED, &[1, 2, 3]).generation < MERGED);
+
+        let old = holding_the_range(None);
+        let (records, counted) = client_from(7, old, fenced_at_first, vec![put_first_to(2)]);
+        assert_eq!(numbers(&records), [(0, ASKED), (1, ASKED)]);
+        assert_eq!((counted.completed, counted.abandoned), (1, 0));
+
+        let old = holding_the_range(None);
+        let (records, counted) = client_from(7, old, fenced_at_first, vec![put_first_to(1)]);
+        assert_eq!(numbers(&records), [(0, ASKED), (0, ASKED)]);
+        assert_eq!(
+            (counted.refused_with_a_send_open, counted.abandoned),
+            (1, 1),
+            "{counted:?}"
+        );
+
+        let mut ahead = holding_the_range(None);
+        ahead.learn(&merged());
+        let (records, counted) = client_from(7, ahead, fenced_at_first, vec![put_first_to(2)]);
+        let sent: Vec<Instant> = records
+            .iter()
+            .filter(|record| matches!(record.event, TraceEvent::ClientSend { .. }))
+            .map(|record| record.at)
+            .collect();
+        let of_the_put: Vec<_> = sends(&records).into_iter().map(|(seq, ..)| seq).collect();
+        assert!(of_the_put.len() > 1, "it goes again");
+        assert!(of_the_put.iter().all(|seq| *seq == 0), "{of_the_put:?}");
+        assert!(sent[1].duration_since(sent[0]) >= REFUSED_WAIT);
+        assert_eq!((counted.completed, counted.abandoned), (1, 0));
+    }
+
     /// **K4's deadline** (SHARD.md §3; D-195, K4): once a node with no replica has refused an
     /// operation, no send of it comes at or after its deadline, and no lookup outlives it. A
     /// `NotLeader` that names no leader has the client pause 20 ms before its next send, and
