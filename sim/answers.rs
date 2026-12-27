@@ -27,7 +27,6 @@ use ananke_env::{Instant, MessageId, NodeId, Payload, TraceEvent};
 use ananke_raft::invariants::{Answer, Checker, Traced};
 use ananke_raft::message::Frame;
 use ananke_raft::node::SINGLE_GROUP;
-use bytes::Bytes;
 
 use crate::lean::kind_of;
 use crate::raft::election_max;
@@ -272,6 +271,7 @@ mod tests {
 
     use ananke_raft::message::Message;
     use ananke_raft::types::ServerId;
+    use bytes::Bytes;
 
     use super::*;
     use crate::raft::server_addr;
