@@ -272,10 +272,12 @@ fn a_thousand_ranges_stand_still() {
 
 /// The timer check asks after each record the replicas on which the answer can have changed, and no
 /// other. This holds it against the walk over every replica, on runs of one group and of several,
-/// correct ones and ones with a known fault, with each arm of the check left out in turn.
+/// correct ones and ones with a known fault, with each arm of the check left out in turn. That is
+/// 28 walks for each of five runs of a seed, some 50 seconds of a processor, so it takes a
+/// hundredth of a tier's seeds.
 #[test]
 fn the_timer_check_finds_what_a_walk_over_every_replica_finds() {
-    let share = (seeds() / 10).max(4).min(seeds());
+    let share = (seeds() / 100).max(4).min(seeds());
     let found = sweep(share, |seed| -> Result<usize, String> {
         let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
         let resets = Variants::from(Variant::ResetTimerOnAnyRpc);
