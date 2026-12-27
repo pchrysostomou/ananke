@@ -1659,7 +1659,7 @@ const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client wri
 // D-226: the second was seed 257.
 // D-231: they were seeds 868 and 925.
 // D-252: they were seeds 264 and 309.
-const UNWRITTEN_PINNED: u64 = 397;
+const UNWRITTEN_PINNED: u64 = 381;
 const LATE_PINNED: u64 = 524;
 
 /// Whether `schedule` is uniform, and what the write bound says of such a run of the seed under
@@ -1709,8 +1709,8 @@ fn write_bound_under_a_client_that_ignores_a_mismatch(
 /// bound any more, which is asserted. The bound sees the variant as often as before: 4 of the first
 /// thousand seeds without moves trip it, 3 with no write and 1 late, and with those three decisions
 /// taken out 4 do too, 1 and 3 (D-252). **D-NNN moved seeds 12 and 137**, the pins after those. They
-/// trip the bound as they were found, which is asserted, and not as things stand. 4 of the first
-/// thousand do so there, 3 with no write and 1 late as before.
+/// trip the bound as they were found, which is asserted, and not as things stand. 5 of the first
+/// thousand do so there, 4 with no write and 1 late.
 ///
 /// All nine pins run the schedule without moves, as they were found, and so did the counts above.
 ///
@@ -3289,12 +3289,12 @@ fn a_right_half_installed_before_its_parent(report: &shard::Report) -> bool {
 ///
 /// **Re-audited under D-252**: that run refuses two stores again, node 2's and then node 1's, and
 /// installs no right half on either before the range that it was split from. Other seeds do as
-/// things stand, 157 of the first thousand. Seed 19 is the first of them. It is asserted beside, and
+/// things stand, 158 of the first thousand. Seed 1 is the first of them. It is asserted beside, and
 /// it passes every check: the install of the range takes no key of the right half beside it. Seed 2
 /// was the first until D-NNN moved it. It has the situation as it was found, and not as things stand.
 // D-195: run as found; the situation asserted absent from the correct node's run.
 // D-252: and asserted of seed 2 as things stand.
-// D-NNN: of seed 19, and of seed 2 as it was found.
+// D-NNN: of seed 1, and of seed 2 as it was found.
 #[test]
 fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
     let report = pinned_as_found(41);
@@ -3308,7 +3308,7 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
         a_right_half_installed_before_its_parent,
     );
     // D-252, D-NNN: the situation as things stand, and on the seed before as it was found.
-    for (seed, sets) in [(2, before_names()), (19, as_it_stands())] {
+    for (seed, sets) in [(2, before_names()), (1, as_it_stands())] {
         let has_it = pinned_with(seed, sets);
         assert!(
             a_right_half_installed_before_its_parent(&has_it),

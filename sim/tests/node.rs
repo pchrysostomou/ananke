@@ -4096,7 +4096,7 @@ const META_REORDER_FOUND: [u64; 2] = [12, 30];
 // D-231: moved from seeds 15 and 327.
 // D-252: moved from seeds 53 and 238, which D-249, D-250 and D-251 moved.
 // D-NNN: moved from seeds 159 and 195.
-const META_REORDER_PINNED: [u64; 2] = [152, 232];
+const META_REORDER_PINNED: [u64; 2] = [60, 152];
 
 /// The two seeds before [`META_REORDER_PINNED`]'s, which D-NNN moved off the shape. They are compared as
 /// they were found.
