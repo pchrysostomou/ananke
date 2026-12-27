@@ -1489,9 +1489,10 @@ known leader. Ranges 0 and 1 count towards their nodes' loads.
 The rebalancer touches no range that is merging or frozen: it moves no replica of it and
 asks for no transfer of its leadership. It goes on with the other ranges meanwhile. Meta
 never gets that state. The node that leads the range says it: a node answers for each of its
-replicas whether the descriptor that it has applied is live (Q31, D-246). Before `MergeBegin` it may still move a replica of either range. The
-merge is then refused and the operator asks again, which costs an attempt and never safety
-(D-208).
+replicas whether the descriptor that it has applied is live (Q31, D-246). Before `MergeBegin`
+it may still move a replica of either range, and one of the right range until that is frozen.
+The merge is then refused or given up, and the operator asks again, which costs an attempt and
+never safety (D-208).
 
 At most four moves are in flight across the cluster, two per node and one per range (Q30,
 D-265). The rebalancer learns the voters of each range from meta, which lags by one update. It asks

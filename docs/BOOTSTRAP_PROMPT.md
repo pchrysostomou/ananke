@@ -107,8 +107,9 @@ pieces are in: the checks that a merge of two ranges runs under (D-256); the fir
 such a merge, in which the right range is frozen and freed again (D-259 to D-261); the rule
 that a new range stands on a majority before anything can take its split away (D-262, #406);
 a rebalancer that spreads the leaders and the replicas over the nodes (D-257, D-265); and a
-trace that is small enough for a run with a thousand ranges (D-264). No range merges yet, and
-no program starts the rebalancer. #162 lists what is to come.
+trace that can be kept lean, so that a run with a thousand ranges can fit into memory (D-264);
+no such run has been made yet. No range merges yet, and no program starts the rebalancer. #162
+lists what is to come.
 
 **2026-12-24, Stage D, the promise behind a lease (D-215).** A leader that hands over
 has no lease for the rest of its term, unless it is the only voter, and the mark on a
