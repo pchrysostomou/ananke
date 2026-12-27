@@ -103,6 +103,15 @@ impl Applies {
                 *highest = (*highest).max(*generation);
                 self.nothing_after(*range);
             }
+            // A snapshot can make a node's replica of R behind the freeze. No entry of R applies there
+            // then, and no descriptor is traced: its creation alone says how far it has come.
+            TraceEvent::RangeCreated {
+                range, floor_index, ..
+            } => {
+                if let Some(node) = node {
+                    self.applied.insert((node, *range), *floor_index);
+                }
+            }
             TraceEvent::RaftApply {
                 server,
                 range,
@@ -462,6 +471,43 @@ mod tests {
             if let Err(fault) = verdict {
                 assert!(fault.starts_with(Fold::MergeApplies.words()), "{fault}");
             }
+        }
+    }
+
+    /// A node that had no R gets it by a snapshot, and its replica has then applied as much as the
+    /// snapshot. From the freeze on that is enough for the merge, and from below it is not.
+    // D-NNN
+    #[test]
+    fn a_right_replica_that_a_snapshot_made_has_applied_what_the_snapshot_has() {
+        for (floor, fault) in [
+            (FROZEN_AT - 1, true),
+            (FROZEN_AT, false),
+            (FROZEN_AT + 1, false),
+        ] {
+            let mut records = run(Wrong::Nothing);
+            let of_r = |record: &TraceRecord| {
+                record.node == Some(NodeId::new(1))
+                    && matches!(record.event, TraceEvent::RangeDescriptor { range: R, .. })
+            };
+            let first = records.iter().position(of_r).expect("node 1 shows R");
+            let made = |record: &&TraceRecord| {
+                matches!(record.event, TraceEvent::RangeCreated { range: R, .. })
+            };
+            let mut made = records.iter().find(made).expect("R is made").clone();
+            made.node = Some(NodeId::new(1));
+            if let TraceEvent::RangeCreated {
+                cause, floor_index, ..
+            } = &mut made.event
+            {
+                (*cause, *floor_index) = (RangeCause::Snapshot, floor);
+            }
+            records[first] = made;
+            records.retain(|record| !of_r(record));
+            let checker = fold(&records);
+            let applies = checker.applies();
+            assert_eq!((applies.judged(), applies.open()), (1, 0));
+            let verdict = applies.verdict();
+            assert_eq!(verdict.is_err(), fault, "from {floor}: {verdict:?}");
         }
     }
 
