@@ -207,6 +207,16 @@ does not host, uninitialised until a split or a snapshot gives it state (§5). A
 that joins without a record in range 0, and that only configuration files name, has to
 be in the file of every node (D-223).
 
+**The register of nodes.** Range 0 keeps one record for each node: its address, whether it
+is to go, and how often the record has changed. `AddNode` and `RemoveNode` name the count
+that they were made for, 0 for a node without a record. One that names another count is
+refused, so an old copy that the network brings late undoes no newer command. One whose
+effect is there already is answered as before (D-NNN). A node whose address a leader does not
+know is looked up in range 0. That is a confirmed read, but for one case: where range 0 can
+confirm none, as with two of its three voters on lost stores, its leader still tells a node
+the address that it has applied. An id never changes its address, so an old answer is right.
+It never says in that case that there is no record, nor whether the node is to go (D-NNN).
+
 **A client's first request.** A cache miss reads range 1's descriptor from range 0 and
 then the record for the key from range 1, each a read served by that range's leader by
 read-index or lease (RAFT.md §1). These lookups stay out of the linearizability history
@@ -1636,7 +1646,7 @@ silently, and is issue #44 (Q33).
 
 **Node add and remove (SPEC exit criterion 2).** A node is added by `AddNode` and
 removed by `RemoveNode`, operator writes to range 0 carrying the node's id and address
-(Q8); a removed node is drained by moves before it stops. The rebalancer says once in its office
+(Q8) and the count of the record that they replace (§4); a removed node is drained by moves before it stops. The rebalancer says once in its office
 that the node is empty (`NodeDrained`, D-NNN): no descriptor in meta names it, it answers that it
 holds nothing, so what was removed there is deleted too, and no change of voters is under way that
 can bring it a replica. Then the operator can stop it. Its record in range 0 stays as it is. A
@@ -2642,6 +2652,9 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   timer check (Q39). So far it has sixty ranges on three nodes. In D-257's shapes their
   leaders alone are spread out. In D-265's two empty nodes join and replicas move too, with
   nothing in the way, or while a leader, a destination or the rebalancer's node goes away.
+  In D-NNN's an operator takes one of those two out again, with nothing in the way, while a
+  leader crashes, or while the rebalancer changes its node, or one first node loses its store,
+  or two do.
   Each keeps a whole trace. A lean one (D-264) keeps a summary in the place of each payload,
   so the timer check can be asked of it.
 
@@ -3568,8 +3581,8 @@ shipped (Q38). Check 19's variant as question 2 settles it.
 
 **Builds.**
 
-- The operator's `AddNode` and `RemoveNode`, writes to range 0 carrying the node's id and
-  address, traced `NodeAdded` and `NodeRemoved` (Q8); a leader reaches a non-bootstrap
+- The operator's `AddNode` and `RemoveNode`, writes to range 0 carrying the node's id,
+  address and the count of the record that they replace (§4, D-NNN), traced `NodeAdded` and `NodeRemoved` (Q8); a leader reaches a non-bootstrap
   node through its record, and the configurations of its ranges carry the address from
   there (§7, D-223). An answer reaches a server that its node has no address of through
   the frame of its request (§5, D-180, D-230).
