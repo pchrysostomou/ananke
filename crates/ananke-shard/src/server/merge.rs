@@ -335,9 +335,6 @@ pub(super) struct LastBegun<E: Environment> {
     at: Index,
     /// Whether it is a `Merge` at which the replica stands still.
     stands: bool,
-    /// Whether it does so for want of the range that the entry takes in, and not after an error.
-    // D-NNN
-    waits: bool,
     /// The replica's store: one that comes back after it had left the node has another.
     of: Weak<RaftStore<E>>,
 }
@@ -379,52 +376,34 @@ impl<E: Environment> ServerApplier<E> {
     /// The entry at `at` begins on this replica of `range`.
     // D-NNN
     pub(super) fn begins(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
-        self.last_begun(range, at, store, (false, false));
+        self.last_begun(range, at, store, false);
     }
 
     /// This replica of `range` stands still at the `Merge` at `at` from here on.
     // D-NNN
     pub(super) fn stands_still_at(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
-        self.last_begun(range, at, store, (true, false));
+        self.last_begun(range, at, store, true);
     }
 
     /// This replica of `range` cannot apply the `Merge` at `at` as things are on this node, though
     /// nothing failed. It stands still, and its core hears of it: from here on the core answers as a
     /// placeholder does, until a snapshot from the entry or later has made a new one.
+    ///
+    /// One word is enough. The replica has applied everything below the entry, so no snapshot from
+    /// below it is ahead of it, and none makes a core that has not heard of this.
     // D-NNN
     pub(super) fn stalls_at(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
-        self.last_begun(range, at, store, (true, true));
-        self.tell_of_the_stall(range, store);
-    }
-
-    /// Tells the core of `range` that its replica stalled, if it did. A core that knows, and one
-    /// that has come past the entry, take nothing from it.
-    // D-NNN
-    pub(super) fn tell_of_the_stall(&self, range: RangeId, store: &Arc<RaftStore<E>>) {
-        let last = lock(&self.failed_merges);
-        let Some(last) = last.get(&range).filter(|last| last.waits) else {
-            return;
-        };
+        self.last_begun(range, at, store, true);
         self.local.push(Local::Stalled {
             range,
-            index: last.at,
+            index: at,
             incarnation: store.incarnation(),
         });
     }
 
-    fn last_begun(
-        &self,
-        range: RangeId,
-        at: Index,
-        store: &Arc<RaftStore<E>>,
-        (stands, waits): (bool, bool),
-    ) {
-        let last = LastBegun {
-            at,
-            stands,
-            waits,
-            of: Arc::downgrade(store),
-        };
+    fn last_begun(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>, stands: bool) {
+        let of = Arc::downgrade(store);
+        let last = LastBegun { at, stands, of };
         lock(&self.failed_merges).insert(range, last);
     }
 

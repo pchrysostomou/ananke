@@ -73,6 +73,43 @@ struct Attempt {
     frozen: bool,
     /// When L had come to the entry while R's hold was another's than the merge's, if it was.
     met: Arc<Mutex<Option<Instant>>>,
+    /// How the replica of L stands when all is done.
+    stands: Arc<Mutex<Option<Stands>>>,
+}
+
+/// Whether L's core knows that its replica has stalled, and what the node answers an append then.
+#[derive(Clone, Debug)]
+struct Stands {
+    stalled: bool,
+    answer: Message,
+    /// The number of the replica's store.
+    store: u64,
+}
+
+impl Stands {
+    /// The leader sends the replica of L on `node` an append behind its last entry.
+    fn of(env: &SimEnv, node: &Node<SimEnv, ServerHost<SimEnv>>) -> Self {
+        let mut core = node.cores().core(L).expect("L's core").clone();
+        let sent = append(env, L, core.last_index(), Vec::new(), 0);
+        let stalled = core.stalled();
+        let outputs = core.step(Input::Message {
+            from: sent.from,
+            message: sent.message,
+            now: 0,
+        });
+        let mut answers = outputs.into_iter().filter_map(|output| match output {
+            Output::Send { message, .. } => Some(message),
+            _ => None,
+        });
+        let mut answer = answers.next().expect("it answers");
+        node.host().stamp(L, &mut answer);
+        let store = lock(&node.host().stores)[&L].incarnation();
+        Self {
+            stalled,
+            answer,
+            store,
+        }
+    }
 }
 
 fn left() -> Range {
@@ -427,6 +464,9 @@ async fn both_come(
     };
     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
     node.raft(&inbox, &local).await.expect("the raft task ends");
+    if let Some(attempt) = attempt {
+        *lock(&attempt.stands) = Some(Stands::of(env, &node));
+    }
     (applied(L).expect("L is not deleted"), applied(R))
 }
 

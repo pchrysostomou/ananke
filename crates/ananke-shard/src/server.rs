@@ -4521,10 +4521,6 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 (Some(store), ApplyWork::Entries(_) | ApplyWork::Merge { .. })
                     if self.stands_at_a_merge(range, &store) =>
                 {
-                    // An install that ended before the entry brought a new core, which names what
-                    // is committed once more and has not heard of this.
-                    // D-NNN
-                    self.tell_of_the_stall(range, &store);
                     return;
                 }
                 (Some(store), ApplyWork::Entries(entries)) => (store, entries),
