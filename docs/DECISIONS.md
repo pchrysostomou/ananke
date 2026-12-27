@@ -49388,7 +49388,9 @@ the signatures in old issues, pull requests and comments.
 **Context.** Three files held the working agreements. CONTRIBUTING.md had them in short. CLAUDE.md
 had them in full, and AGENTS.md added how two sessions shared the work and how a pull request is
 reviewed and merged. Some 130 places in the code, the tests and the documents cite the full ones,
-25 of them by the lines of an older CLAUDE.md, where something else stands today.
+25 of them by the lines of an older CLAUDE.md, where something else stands today. A fourth list, of
+five points, stands in docs/BOOTSTRAP_PROMPT.md. It is left as it is; where it says less or something
+else, CONTRIBUTING.md holds.
 
 **What holds now.**
 
@@ -49402,16 +49404,17 @@ reviewed and merged. Some 130 places in the code, the tests and the documents ci
    | CLAUDE.md:50-57, 52-57, 52-67, the pair rule | "Every fault-model test comes as a pair" |
    | CLAUDE.md:58-67, a pinned seed | "A pinned seed asserts its mechanism" |
    | CLAUDE.md, a rate under 5 % (D-061) | "An assertion belongs where the statistics support it" |
-   | CLAUDE.md:66-67, a hash that moves | "Every state transition emits a trace event" |
+   | CLAUDE.md:66-67, a schedule that moves | "A pinned seed asserts its mechanism" |
+   | CLAUDE.md, a transition that is traced, a hash that moves | "Every state transition emits a trace event" |
    | AGENTS.md §3, what is never copied to GitHub | "What never goes into a public text" |
+   | AGENTS.md §4, an entry's number; the checks after a merge | "Before you write code"; "Merging" |
    | AGENTS.md §5, who may change CI, and whose commits | "A pull request's life" |
    | AGENTS.md §6.1 to §6.4 | "A pull request's life" |
    | AGENTS.md §6.5 | "Merging" |
    | AGENTS.md §6.6 | "Several approved pull requests in one" |
    | AGENTS.md §7 | "Reporting a bug" |
 
-   In the code, the tests and the documents the names are turned already, and a heading stands where
-   a line number stood.
+   In the code, the tests and the documents the names are turned already, and no line number is left.
 2. New issues, pull requests and comments carry no signature. This ends what D-202 (item 4) and D-207
    (item 1) say of signatures. In their place: no text on GitHub is a ruling by itself, whoever's
    account it comes from. A ruling is an entry here.

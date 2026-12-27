@@ -6,8 +6,8 @@ the headings below.
 
 ## Before you write code
 
-Read, in order, [docs/BOOTSTRAP_PROMPT.md](docs/BOOTSTRAP_PROMPT.md) for what is being
-built and why, [docs/SPEC.md](docs/SPEC.md) for how, and [docs/DECISIONS.md](docs/DECISIONS.md)
+Read, in full and in this order, [docs/BOOTSTRAP_PROMPT.md](docs/BOOTSTRAP_PROMPT.md) for what is
+being built and why, [docs/SPEC.md](docs/SPEC.md) for how, and [docs/DECISIONS.md](docs/DECISIONS.md)
 for why this over that. A phase's section of SPEC.md is frozen once that phase is tagged: a
 later change needs an entry in DECISIONS.md.
 
@@ -169,8 +169,10 @@ the constant in the same commit and says why.
    closes, who reviews it, and, once it is true, `CI green on <head sha>, tree <hash>`.
 2. **One adversarial review of one exact commit,** by somebody who did not write the change. The
    reviewer checks that CI is green on that head and tree, and then tries to refute the change:
-   - *The test can fail.* Plant the fix out and see the test fail. A red job does not show why a
-     test failed: read its output, and the control's, the same tests without the plant.
+   - *The test can fail.* Plant the fix out, see the test fail, and say so. A plant's job is green
+     for any failure, so it does not show why the test failed: read its output, and the control's,
+     the same tests without the plant, both run with `-- --nocapture`, because libtest hides what
+     a passing test prints.
    - *A pinned seed asserts its mechanism,* and an assertion sits where its statistics support it.
      A new fault arm or draw moves every schedule: the older pins must still reach their
      situations.
@@ -186,17 +188,21 @@ the constant in the same commit and says why.
    file or a failure that was reproduced. A seed that fails on the head blocks. A finding outside
    the change becomes an issue of its own and does not block.
 4. **The author answers every finding:** "fixed in `<sha>`", or why not. Any push after an
-   approval voids it, and the next review covers only what changed since.
+   approval voids it, and the next review covers only what changed since, and the answers. What is
+   still disputed after two rounds goes to the maintainer.
 5. **When `main` moves, the author merges it into the branch.** A pushed branch is never rewritten
    and never force-pushed. The last line of DECISIONS.md and the headers of
    `scripts/nightly-shards.txt` are computed again in that merge.
 
-CI, the workflows, the analysis settings and the repository's settings change only where an entry
-of DECISIONS.md names the change.
+Nothing is pushed to `main` directly, and no tag is moved or deleted. CI, the workflows, the
+analysis settings and the repository's settings change only where an entry of DECISIONS.md that the
+maintainer approved names the change.
 
 Commits carry their author's own identity, as author and as committer. Before a push,
 `git log --format='%an %cn' origin/main..HEAD | sort -u` prints one line. If it prints another,
 mend the commits before they leave your machine. Use `origin/main`: a local `main` can be stale.
+Commit messages and texts on GitHub carry no trailer lines:
+`git log --format=%B origin/main..HEAD | grep -iE 'co-authored-by|generated with'` prints nothing.
 
 At the end of a piece of work, bring the "Current status" section at the bottom of
 [docs/BOOTSTRAP_PROMPT.md](docs/BOOTSTRAP_PROMPT.md) up to date.
@@ -212,11 +218,13 @@ The maintainer merges, and only when all of these hold:
 
 The premerge counts when a run of the nightly workflow with `tier=premerge` or `tier=both` passed
 on that head, every job naming its commit and tree, or when `scripts/premerge.sh` did (D-154).
-The nightly counts when a `nightly` or `both` run did, so a green `both` run is both checks. Runs
-of chosen tests (D-203) are evidence for a review and no check of a pull request.
+The nightly counts when a `nightly` or `both` run passed on that head, every job naming its commit
+and tree, so a green `both` run is both checks. Runs of chosen tests (D-203) are evidence for a
+review and no check of a pull request. GitHub keeps a run's logs for 90 days, so a pull request, a
+review or an entry that links a run also states its outcome in words.
 
-Nothing is merged while `main` is red, except the fix for the red. After each merge, look at CI
-on the new `main` and run the premerge there.
+Nothing is merged while CI, the premerge or the nightly is red on `main`, except the fix for the
+red. After each merge, look at CI on the new `main` and run the premerge there.
 
 ## Several approved pull requests in one
 
@@ -243,7 +251,8 @@ Approved pull requests may be merged together, in one combined pull request (D-2
 - A buggy variant that fails is the fault model at work and no bug.
 - A measured bound that trips beyond its tier is reported once, and never widened.
 - Run a timing-sensitive test once more, alone, before you report it.
-- The fix is a pull request of its own, with a test that fails without it.
+- The fix is a pull request of its own, with a test that fails without it, and it shows that
+  failure.
 
 ## What never goes into a public text
 

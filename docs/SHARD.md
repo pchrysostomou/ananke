@@ -2709,7 +2709,7 @@ and its Phase 2 variants, and never names a descriptor or a span.
    and the new events, each with its
    export line in `convert` (trace.rs:368-652; moirae.rs:277-988). Every pinned trace
    hash moves once, deliberately, with the reason in the commit (CONTRIBUTING.md, "Every
-   state transition that matters emits a trace event").
+   state transition emits a trace event").
 2. *A stream per node and range*, `n{id}/r{range}/protocol` (Q13, D-017), decided before
    the stage that first pins Phase 3 seeds.
    A node's streams are derived by `node_stream` as `n{id}/{label}`
