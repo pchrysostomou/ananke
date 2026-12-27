@@ -50287,8 +50287,14 @@ ways from such a crash to that loss.
   past it such a record is damage as before. In an earlier segment it is too, whatever it says: a segment is synced when it is left, and the
   segments behind it can hold what was acknowledged.
 
-A compaction leaves `flushed_seq` as it is. An install and a deletion of a span raise it to a record of their own, which is appended with a sync
-and awaited before anything else is. A checkpoint and a snapshot's staging directory have no log of their own when their manifest is written.
+  In one case an open is less strict than before. The tables hold every record below the head, the last segment begins with the record at
+  the head, that record was synced, and a damaged disk then loses the end of the file. Such a store was refused, and now the record is cut
+  without a word. An open cannot tell this from a crash, and with every later record of a segment it has always been so (D-027).
+
+A compaction leaves `flushed_seq` as it is. An install and a deletion of a span raise it to a record of their own, which is appended with a
+sync and awaited before anything else is. A test of this change holds that
+(`a_deletion_and_an_install_of_a_span_sync_their_records_before_their_manifest`, with two breaks that are red, run 52158925251). A checkpoint
+and a snapshot's staging directory have no log of their own when their manifest is written.
 
 **Not chosen.**
 - *A sync in `open_splits::close`.* It would mend one writer and leave the trap for the next, and cost each split a sync that nothing needs.
@@ -50312,13 +50318,25 @@ and awaited before anything else is. A checkpoint and a snapshot's staging direc
   Their traces show the moment: the flush synced a record that no sync had covered, and the crash came before another sync. None of seeds 0 to
   999 meets it (run 52154957835).
 
-**What it changes.** Of @COMPARED@ runs of every family, 200 seeds each, @DIFFER@ differ from the same run without the two rules: @DIFFER1@
-first at a sync at a flush, @DIFFER2@ first at an open that took a torn first record (runs @DIGESTRUNS@). All others are the same record for
-record.
+**What it changes.** 20,800 runs, 200 seeds of each of 104 families, were made twice in one binary, with and without the two rules (run
+52156837208). 67 differ, each first at a flush that waits for the log. None of these runs came to an open that the second rule decides. All
+others are the same record for record. Without the rules the runs are those of the head before this change: 18,400 of them were compared with
+its own (runs 52150066182 and 52150877487).
 
-**Not covered.** An open does not sync the segments that it has read. After the death of the process alone, without a loss of power, a new
-process can therefore go by records that are not on the disk yet. The simulator's crash is always a loss of power, so no run can show it. It is
-filed on its own.
+The four new tests have their rows in the shard list. Each ran alone at 1,000 seeds beside the reference test, on two machines (run
+52156972963). The three with drawn crashes are 43.5 to 52.8 CPU seconds of a night, the pinned seeds 0.2.
+
+**Not covered.** Each is older than this entry and is filed on its own.
+- *A crash inside a store's very first open.* The first manifest is on the disk then and `CURRENT` is not, and the next open refuses the
+  store: "CURRENT is missing while manifests or tables are on disk" (D-024). Nothing was in it, but a server takes that for the loss of its
+  store. The new sweep has no crash inside an open. A wider load, made for the review, met it on some 60 of 1,000 seeds (run 52157644456),
+  and on none once no crash fell into the first open (run 52158042983).
+- *An open does not sync the segments that it has read.* After the death of the process alone, without a loss of power, a new process goes
+  by records that may not be on the disk yet, and writes the next ones into a new segment. A loss of power can then tear the older segment.
+  The next open stops there and removes the later one, with what was acknowledged in it, and refuses nothing. The simulator's crash is
+  always a loss of power, so no run can show it.
+- *A write of the log that fails* leaves a hole in its numbers, and the open after it takes that for damage. It needs a disk that refuses a
+  write.
 
 ---
 
