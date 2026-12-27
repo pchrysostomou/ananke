@@ -666,11 +666,12 @@ fn a_server_that_loses_power_in_its_first_open_starts_for_the_first_time() {
             spawn_server(&sim, node, node_config(1, &[1]));
             sim.run_steps(steps);
             let marker = marker_path(Path::new(DIR));
-            if sim.unsynced(node, &marker) > 0 {
-                break;
-            }
             sim.crash(node);
             sim.restart(node);
+            // Its open is over.
+            if sim.durable_contents(node, &marker).is_some() {
+                break;
+            }
             let names = sim.durable_names(node, Path::new(DIR));
             let has = |name: &str| names.iter().any(|n| n == Path::new(name));
             unmarked_without_current += u32::from(has("MANIFEST-000001") && !has("CURRENT"));

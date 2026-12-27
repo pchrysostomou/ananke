@@ -3070,6 +3070,11 @@ fn only_what_a_first_open_leaves_begins_again_without_a_current() {
             false,
         ),
         (
+            "a second manifest, torn",
+            vec![(manifest::manifest_path(dir, 2), later.encode().slice(..5))],
+            false,
+        ),
+        (
             "a second manifest",
             vec![(manifest::manifest_path(dir, 2), later.encode())],
             false,
