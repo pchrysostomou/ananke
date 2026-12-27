@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ananke_env::{ClientOp, Instant, RangeState, TraceEvent};
 use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
-use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, neighbours};
+use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, first_merge, neighbours};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
 use ananke_sim::{seeds, sweep};
@@ -552,7 +552,7 @@ fn first(run: &Attempt) -> Result<First, String> {
 #[test]
 fn two_live_neighbours_become_one_range() {
     let seeds = seeds();
-    let shown = sweep(seeds, |seed| first(&attempt(seed, Shape::Alone)));
+    let shown = sweep(seeds, |seed| first(&first_merge(seed)));
     let (held, failed): (Vec<_>, Vec<_>) = shown.into_iter().partition(Result::is_ok);
     let failed: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
     let held: Vec<First> = held.into_iter().filter_map(Result::ok).collect();
@@ -568,9 +568,8 @@ fn two_live_neighbours_become_one_range() {
         held.iter().map(|shown| shown.written).max(),
     );
     assert!(failed.is_empty(), "the first merge:\n{}", failed.join("\n"));
-    let written: usize = held.iter().map(|shown| shown.written).sum();
     assert!(
-        written >= held.len(),
-        "too few writes to lose any: {written}"
+        held.iter().all(|shown| shown.written == 2),
+        "every key of the right range had an acknowledged write"
     );
 }

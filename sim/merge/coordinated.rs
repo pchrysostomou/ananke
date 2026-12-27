@@ -8,16 +8,16 @@
 // D-261
 // D-NNN: an attempt can be completed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{NodeId, RangeState, TraceEvent};
+use ananke_env::{ClientOp, NodeId, RangeState, TraceEvent};
 use ananke_raft::apply::Command;
 use ananke_shard::server::ServerConfig;
 
-use super::{AGAIN, LANDS, LEFT, Pair, RIGHT, Report, SLICE};
+use super::{AGAIN, KEYS, LANDS, LEFT, Pair, RIGHT, Report, SLICE};
 use crate::raft;
 use crate::ranges::fixture;
 use crate::split::watch;
@@ -255,62 +255,102 @@ pub struct Attempt {
 pub fn attempt(seed: u64, shape: Shape) -> Attempt {
     let mut pair = Pair::merging(seed);
     pair.run_for(Duration::from_millis(300));
-    let from = pair.cluster.sim.trace_len();
-    let begin = pair.begins();
-    if shape.has_one_down() {
-        pair.one_is_down();
+    pair.carries_out(shape)
+}
+
+/// **The first merge**: an attempt that nothing disturbs. The operator asks once every key of both ranges
+/// has an acknowledged write, and the run goes on until every key was read after the merge.
+// D-NNN
+#[must_use]
+pub fn first_merge(seed: u64) -> Attempt {
+    let mut pair = Pair::merging(seed);
+    pair.every_key(0, |op| matches!(op, ClientOp::Put { .. }));
+    pair.carries_out(Shape::Alone)
+}
+
+impl Pair {
+    /// Runs until the clients have had an answer to an operation of `kind` on every key, asked and answered
+    /// from the trace's record `from` on.
+    fn every_key(&mut self, from: usize, kind: impl Fn(&ClientOp) -> bool) {
+        let (mut asked, mut done) = (BTreeMap::new(), BTreeSet::new());
+        self.until(from, "an answer on every key", |record| {
+            match &record.event {
+                TraceEvent::ClientInvoke { client, seq, op } if kind(op) => {
+                    asked.insert((*client, *seq), op.key().clone());
+                }
+                TraceEvent::ClientReturn { client, seq, .. } => {
+                    done.extend(asked.remove(&(*client, *seq)));
+                }
+                _ => {}
+            }
+            (done.len() as u64 >= KEYS).then_some(())
+        });
     }
-    let begun = pair.asks();
-    let subsume = pair.freezes(begun);
-    let (mut lost, mut next) = (None, None);
-    let nodes = pair.cluster.nodes.len();
-    if let Shape::Lost(range, at) | Shape::Back(range, at) = shape {
-        lost = Some(pair.loses(from, begun, range, at));
-        let cut = pair.cluster.sim.trace_len();
-        if let Shape::Back(..) = shape {
-            pair.until(cut, "the next leader", |record| {
-                matches!(record.event, TraceEvent::RaftLeader { range: of, .. } if of == range)
-                    .then_some(())
-            });
-        } else {
-            pair.freed(from, begun, 1);
+
+    fn carries_out(self, shape: Shape) -> Attempt {
+        let mut pair = self;
+        let from = pair.cluster.sim.trace_len();
+        let begin = pair.begins();
+        if shape.has_one_down() {
+            pair.one_is_down();
         }
-        next = pair.elected(cut, range);
-        pair.cluster.sim.heal();
-    } else if shape.has_one_down() {
-        pair.freed(from, begun, nodes - 1);
-        pair.cluster.sim.heal();
-    }
-    pair.freed(from, begun, nodes);
-    let from = pair.cluster.sim.trace_len();
-    match shape {
-        Shape::Alone | Shape::Down | Shape::Lost(..) | Shape::Back(..) => {}
-        Shape::LateBegin => {
-            pair.repeats(LEFT, &begin, from, |record| begins(record).map(|_| ()));
-            pair.until(from, "the end of the late attempt", |record| {
-                // A node that lags can still apply the first attempt's abort here.
-                let late = matches!(&record.event,
+        let begun = pair.asks();
+        let subsume = pair.freezes(begun);
+        let (mut lost, mut next) = (None, None);
+        let nodes = pair.cluster.nodes.len();
+        if let Shape::Lost(range, at) | Shape::Back(range, at) = shape {
+            lost = Some(pair.loses(from, begun, range, at));
+            let cut = pair.cluster.sim.trace_len();
+            if let Shape::Back(..) = shape {
+                pair.until(cut, "the next leader", |record| {
+                    matches!(record.event, TraceEvent::RaftLeader { range: of, .. } if of == range)
+                        .then_some(())
+                });
+            } else {
+                pair.freed(from, begun, 1);
+            }
+            next = pair.elected(cut, range);
+            pair.cluster.sim.heal();
+        } else if shape.has_one_down() {
+            pair.freed(from, begun, nodes - 1);
+            pair.cluster.sim.heal();
+        }
+        pair.freed(from, begun, nodes);
+        let from = pair.cluster.sim.trace_len();
+        match shape {
+            // Once no server has the right range any more, only the left one can answer for its keys.
+            Shape::Alone => pair.every_key(from, |op| matches!(op, ClientOp::Get { .. })),
+            Shape::Down | Shape::Lost(..) | Shape::Back(..) => {}
+            Shape::LateBegin => {
+                // Nor does its begin count, which such a node can still apply too.
+                pair.repeats(LEFT, &begin, from, |record| {
+                    begins(record).filter(|of| *of != begun).map(|_| ())
+                });
+                pair.until(from, "the end of the late attempt", |record| {
+                    // A node that lags can still apply the first attempt's abort here.
+                    let late = matches!(&record.event,
                     TraceEvent::RangeMergeAborted { range: LEFT, begun: of, .. }
                     | TraceEvent::RangeMerged { range: LEFT, begun: of, .. }
                     if *of != begun);
-                late.then_some(())
-            });
-        }
-        Shape::LateSubsume | Shape::LateSubsumeAfterStart => {
-            if shape == Shape::LateSubsumeAfterStart {
-                pair.each_starts_again();
+                    late.then_some(())
+                });
             }
-            pair.repeats(RIGHT, &subsume, from, |record| {
-                takes(At::Frozen, &record.event, begun).then_some(())
-            });
-            pair.freed(from, begun, pair.cluster.nodes.len());
+            Shape::LateSubsume | Shape::LateSubsumeAfterStart => {
+                if shape == Shape::LateSubsumeAfterStart {
+                    pair.each_starts_again();
+                }
+                pair.repeats(RIGHT, &subsume, from, |record| {
+                    takes(At::Frozen, &record.event, begun).then_some(())
+                });
+                pair.freed(from, begun, pair.cluster.nodes.len());
+            }
         }
-    }
-    pair.run_for(Duration::from_secs(1));
-    Attempt {
-        run: pair.end(),
-        lost,
-        next,
+        pair.run_for(Duration::from_secs(1));
+        Attempt {
+            run: pair.end(),
+            lost,
+            next,
+        }
     }
 }
 
