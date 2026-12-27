@@ -50351,7 +50351,9 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
    a marker into the queue ahead of all that its new core names (`ApplyWork::PastTheMerge`). Up to the marker the
    replica stands still, and behind it a gap is an error as before. Nothing is lost: the new core names every committed
    entry behind the snapshot again. So what the old core had waiting for R's core goes too. The new core never heard of
-   the stall and needs no word that it is over. An install of a replica that did not stand still sends no marker.
+   the stall and needs no word that it is over. An install of a replica that did not stand still sends no marker. Where
+   an entry of L failed and `m` waits behind it, the replica stands still at the entry that failed. So an install that
+   ends between the two ends the stall, and does not leave L at `m` for good.
 
 **What holds each rule.** Each break takes one rule out, and its test is red for the words that name the rule.
 
@@ -50370,7 +50372,8 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
 | 6, whole nodes | `a_server_that_the_log_leads_to_the_merge_becomes_a_voter_only_behind_it`; with a voter cut off, `a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes` | the answer names its store, so no snapshot comes: "stall bound: server 3 stands still with range 2 before the merge", on 20 of 20 seeds of each | 52166998333; 52170178780 |
 | 7 | `a_new_voter_of_a_range_that_merged_has_to_have_come_to_the_merge`, `a_replica_stands_still_at_a_merge_only_for_want_of_the_right_range` | each clause gone; a server that stands still although it has R | 52162752508, 52161999744 |
 | 8 | `a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it`, `what_stood_behind_a_stall_applies_once_after_the_snapshot`, `an_install_past_a_stall_takes_back_what_waits_for_the_core_of_r` | the stall ends with the store; no marker; a marker that ends nothing; one for every install; the parked jobs stay; a gap is never told | 52179803853 |
-| 8, whole nodes | `a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes`: when the run ends, the server has applied all that any node had when the last cut ended | the stall ends with the store: "apply of 39 after 34" on seed 614; no marker: "the snapshot at 51 ended the stall, and the server has 51 of the 62 entries", so on 20 of 20 seeds | 52179402140; 52179803853 |
+| 8, an entry that failed | `an_install_between_an_entry_that_failed_and_a_merge_lets_the_range_go_on` | the replica stands still at `m` and not at the entry that failed | 52188956629 |
+| 8, whole nodes | `a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes`: when the run ends, the server has applied all that any node had when the last cut ended | the stall ends with the store: "apply of 39 after 34" on seed 614; no marker: "the snapshot at 51 ended the stall, and the server has 51 of the 62 entries", so on 20 of 20 seeds; the two tasks have a table of the last entry begun each | 52179402140; 52179803853; 52188956629 |
 
 **How long a stall lasts,** in ms, over 1,000 seeds of every run in which one comes about (run 52180308837,
 `merge_coordinated` whole, green with the bound; in `merge` nobody stands still, 52166737429):
@@ -50427,7 +50430,7 @@ merged range again, all 200 differ: the first other record is the leader's `Prob
 52170256987). Rule 8 came later. Of 22,200 runs in 111 families 599 differ from those right before it, and in each a
 replica stood still (52180327511, 52181564307).
 
-The night's table has rows for the three runs of a stall (52183021427), and its 499 rows are divided again (D-206).
+The night's table has rows for the three runs of a stall (52183021427), and its 500 rows are divided again (D-206).
 
 ---
 
