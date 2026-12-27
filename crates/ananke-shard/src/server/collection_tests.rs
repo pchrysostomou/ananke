@@ -1049,6 +1049,36 @@ fn a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not() 
     }
 }
 
+/// A leader that has committed the last configuration of a change and not applied it yet still has the
+/// descriptor from before that change. A move that was planned with that descriptor names its
+/// generation, and it is refused all the same: the voters that it would leave in place are not the
+/// range's any more. With the voters that the descriptor names, the same move is taken.
+// PROPOSED(D-NNN)
+#[test]
+fn a_move_is_refused_while_the_descriptor_is_behind_the_voters() {
+    const OPERATOR: u64 = 8;
+    let ((), _) = on_a_node(move |env| async move {
+        let held = described(FIRST_GENERATION, &[1, 2, ASKER]);
+        let (host, _) = server_one(&env, &held, &Queue::new()).await;
+        let moved = |seq| {
+            let command = Command::MoveReplica {
+                generation: FIRST_GENERATION,
+                from: 2,
+                to: 5,
+            };
+            request(OPERATOR, OPERATOR, seq, command)
+        };
+        let ahead = leading(&[1, 2, 4]);
+        assert_eq!(host.local_input(moved(1), &ahead), None);
+        let descriptors = vec![held.encode()];
+        let refusal = answer(OPERATOR, 1, Reply::RangeMismatch { descriptors });
+        assert_eq!(queued(&host), [(at(OPERATOR), refusal)]);
+        let level = leading(&[1, 2, ASKER]);
+        let taken = Some(Input::Change(servers(&[1, ASKER, 5])));
+        assert_eq!(host.local_input(moved(2), &level), taken);
+    });
+}
+
 /// A change of the range, an operator's or a move's, takes back every collector's descriptor
 /// read the core still holds and refuses each, whether the change names its asker or not. What
 /// the core says of one afterwards answers nobody. Every other read keeps its place: an

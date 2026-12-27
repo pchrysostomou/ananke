@@ -369,6 +369,16 @@ fn a_node_that_is_to_go_is_emptied_although_a_leader_crashes() {
     drained(grown::Shape::DrainAndLeader);
 }
 
+/// An operator takes a node out that holds nothing yet, while the first moves to it are under way, and
+/// range 0 is handed over at once. All that the next rebalancer hears at first says that the node is
+/// empty, since the leader of those ranges cannot answer it. It says so only when it has heard of every
+/// range, which is after those replicas have come and gone. Range 0 is handed back then, and that
+/// office says it once more.
+#[test]
+fn a_new_office_calls_no_node_empty_while_a_move_to_it_may_be_under_way() {
+    drained(grown::Shape::DrainAndOffices);
+}
+
 /// The runs in which an operator takes a node out.
 fn drained(shape: grown::Shape) {
     let runs = sweep(grown_share(), |seed| {
@@ -387,6 +397,11 @@ fn drained(shape: grown::Shape) {
             report.moves().len(),
             report.abandoned(),
         );
+        let offices = match shape {
+            grown::Shape::DrainAndOffices => report.unheard_of(),
+            _ => Ok(()),
+        };
+        offices.map_err(|what| format!("seed {seed}: {what}"))?;
         report.check(GROWN_BOUND)
     });
     verdict(&runs).expect("the node is emptied and the others rest");

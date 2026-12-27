@@ -52,6 +52,7 @@ pub const WAIT: Duration = Duration::from_secs(3);
 pub const fn wait(shape: Shape) -> Duration {
     match shape {
         Shape::TwoStores => Duration::from_secs(30),
+        Shape::DrainAndOffices => Duration::from_secs(8),
         _ => WAIT,
     }
 }
@@ -111,7 +112,13 @@ pub enum Shape {
     /// The same, and then the leader of a range crashes that has just taken a move, as in
     /// [`Shape::Leader`].
     DrainAndLeader,
-    /// A bootstrap node that does not lead range 0 loses its store, once [`MIDDLE`] moves are done.
+    /// An operator takes a node out that holds nothing yet, while the first moves to it are under way,
+    /// and range 0 is handed over at once. The next rebalancer can reach the node, and not the one that
+    /// leads the ranges of those moves, which can not reach the node either. So for [`UNHEARD`] all that
+    /// it hears says that the node is empty. Once it has said so, range 0 is handed back.
+    DrainAndOffices,
+    /// A bootstrap node loses its store, once [`MIDDLE`] moves are done. It may be the one that leads
+    /// range 0, and then nobody says how the moves end that its rebalancer had begun.
     Store,
     /// Two bootstrap nodes lose their stores, one after the other, before the rebalancers begin. The
     /// third leads every range from before that, so each range keeps a leader that it could not elect
@@ -123,6 +130,11 @@ pub enum Shape {
 /// How many user ranges, those with the lowest ids, have one quarantined replica and not two in
 /// [`Shape::TwoStores`]. By the ids alone they would go first.
 pub const ONE_LEFT: u64 = 8;
+
+/// How long the links stay cut in [`Shape::DrainAndOffices`] once the next office has begun. It has some
+/// rounds in that time, and it is less than the 2 s after which a leader gives a new server up that
+/// it does not hear from (D-245).
+const UNHEARD: Duration = Duration::from_millis(500);
 
 /// The node that an operator takes out in the run of `seed`: node 4 or 5.
 #[must_use]
@@ -184,6 +196,15 @@ pub struct Gone {
     pub coming: usize,
 }
 
+/// What the office after the first one could not hear of in [`Shape::DrainAndOffices`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unheard {
+    /// The node of that office.
+    pub by: u64,
+    /// When the links were healed.
+    pub until: Instant,
+}
+
 /// A node that lost its store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lost {
@@ -222,6 +243,8 @@ pub struct Grown {
     pub struck: Option<Struck>,
     /// The node that an operator took out, if the shape has one.
     pub gone: Option<Gone>,
+    /// In [`Shape::DrainAndOffices`], what the next rebalancer did not hear of.
+    pub unheard: Option<Unheard>,
     /// The nodes that lost their stores, in that order.
     pub lost: Vec<Lost>,
     /// Its trace.
@@ -259,10 +282,18 @@ fn cluster(seed: u64, shape: Shape, variants: RangeVariants) -> Driver {
 pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duration) -> Grown {
     let began = Instant::ZERO + wait(shape);
     let mut driver = cluster(seed, shape, variants);
-    let gone = matches!(shape, Shape::Drain | Shape::DrainAndLeader)
-        .then(|| take_out(&mut driver, leaver(seed)));
+    let (gone, unheard) = match shape {
+        Shape::Drain | Shape::DrainAndLeader => (Some(take_out(&mut driver, leaver(seed))), None),
+        Shape::DrainAndOffices => {
+            let (gone, unheard) = take_out_unheard(&mut driver, leaver(seed), began);
+            (Some(gone), Some(unheard))
+        }
+        _ => (None, None),
+    };
     let struck = match shape {
-        Shape::Calm | Shape::Drain | Shape::Store | Shape::TwoStores => None,
+        Shape::Calm | Shape::Drain | Shape::DrainAndOffices | Shape::Store | Shape::TwoStores => {
+            None
+        }
         Shape::DrainAndLeader => Some(strike(&mut driver, Shape::Leader)),
         Shape::Leader | Shape::Destination => Some(strike(&mut driver, shape)),
         Shape::Office | Shape::Crash | Shape::Back => {
@@ -281,8 +312,10 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         Shape::TwoStores => lose_two(&mut driver, began),
         _ => Vec::new(),
     };
-    let last = match (struck, gone) {
-        (None, Some(gone)) => gone.at,
+    // In the run with three offices it is the heal, and the last hand-over gets no time of its own.
+    let last = match (struck, gone, unheard) {
+        (_, _, Some(unheard)) => unheard.until,
+        (None, Some(gone), None) => gone.at,
         _ => driver.now(),
     };
     let calm = last.max(began);
@@ -293,6 +326,7 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         shape,
         struck,
         gone,
+        unheard,
         lost,
         records: driver.cluster.sim.trace(),
         began,
@@ -337,6 +371,12 @@ fn take_out(driver: &mut Driver, node: u64) -> Gone {
         );
         driver.cluster.sim.run_for(Duration::from_millis(1));
     };
+    command(driver, node, [given, led, coming.len()])
+}
+
+/// The operator's command, with `[given, led, coming]` as they are now.
+fn command(driver: &mut Driver, node: u64, [given, led, coming]: [usize; 3]) -> Gone {
+    let seed = driver.cluster.sim.seed();
     let read = driver.read;
     let address = server_addr(node);
     // The second change of its record: it was added once.
@@ -358,8 +398,49 @@ fn take_out(driver: &mut Driver, node: u64) -> Gone {
         at,
         given,
         led,
-        coming: coming.len(),
+        coming,
     }
+}
+
+/// [`Shape::DrainAndOffices`]. One node has range 0, another leads every user range, and the third
+/// takes over from the first.
+fn take_out_unheard(driver: &mut Driver, node: u64, began: Instant) -> (Gone, Unheard) {
+    let seed = driver.cluster.sim.seed();
+    let [first, leads, next] = [0, 1, 2].map(|n| 1 + (seed + n) % NODES);
+    driver.gather(FIRST_RANGE..FIRST_RANGE + USER_RANGES, leads, began);
+    driver.gather(ROOT_RANGE..ROOT_RANGE + 1, first, began);
+    until(driver, 1, |event| {
+        let begins = RebalancePhase::Began;
+        matches!(event, TraceEvent::RebalanceMove { to, phase, .. } if *to == node && *phase == begins)
+    });
+    let to_it = moves_of(&driver.cluster.sim.trace()).into_iter();
+    let coming = to_it.filter(|moved| moved.to == node).count();
+    let (from, others) = (driver.at(leads), [driver.at(node), driver.at(next)]);
+    driver.cluster.sim.partition(&[from], &others);
+    let gone = command(driver, node, [0, 0, coming]);
+    hand_root_over(driver, first, next);
+    driver.cluster.sim.run_for(UNHEARD);
+    driver.cluster.sim.heal();
+    let unheard = Unheard {
+        by: next,
+        until: driver.now(),
+    };
+    until(driver, 1, |event| {
+        matches!(event, TraceEvent::NodeDrained { .. })
+    });
+    hand_root_over(driver, next, first);
+    (gone, unheard)
+}
+
+/// Has range 0 handed over from node `from` to node `to`, whose rebalancer begins its office.
+fn hand_root_over(driver: &mut Driver, from: u64, to: u64) {
+    let command = Command::Transfer { to };
+    driver
+        .cluster
+        .send_at(ROOT_RANGE, command, server_addr(from));
+    until(driver, 1, |event| {
+        matches!(event, TraceEvent::RebalancerOffice { began: true, .. })
+    });
 }
 
 /// Lets the run go on until the trace has `count` more records that `what` takes.
@@ -383,19 +464,14 @@ fn lose(driver: &mut Driver, node: u64) -> Lost {
     Lost { node, at }
 }
 
-/// [`Shape::Store`]: one of the bootstrap nodes that do not lead range 0 loses its store while
-/// replicas move.
+/// [`Shape::Store`]: one of the bootstrap nodes loses its store while replicas move.
 fn lose_one(driver: &mut Driver) -> Lost {
     let done = |event: &TraceEvent| {
         let done = RebalancePhase::Done;
         matches!(event, TraceEvent::RebalanceMove { phase, .. } if *phase == done)
     };
     until(driver, MIDDLE, done);
-    // Not the one whose rebalancer has moves open: what becomes of those is another run's.
-    let root = driver.leader(ROOT_RANGE);
-    let others: Vec<u64> = (1..=NODES).filter(|node| *node != root).collect();
-    let nth = usize::try_from(driver.cluster.sim.seed() % 2).expect("small");
-    lose(driver, others[nth])
+    lose(driver, 1 + driver.cluster.sim.seed() % NODES)
 }
 
 /// [`Shape::TwoStores`]: the second node goes once every replica that the first one gets back counts
@@ -744,6 +820,39 @@ impl Grown {
         counted(leaders.into_values().map(|(server, _)| server))
     }
 
+    /// In [`Shape::DrainAndOffices`]: whether the second office asked the nodes while a change was under
+    /// way that brings the node which is to go a replica, and could not hear of it. The node gets that
+    /// replica once the links are healed, so a word before that would have been wrong.
+    ///
+    /// # Errors
+    ///
+    /// What did not come about.
+    pub fn unheard_of(&self) -> Result<(), String> {
+        let (Some(gone), Some(unheard)) = (self.gone, self.unheard) else {
+            return Err("no office took over during a drain".to_owned());
+        };
+        let rounds = self.rounds().into_iter();
+        let asked = rounds.filter(|round| round.by == unheard.by && round.at < unheard.until);
+        let asked = asked.count();
+        let under_way = self.changes().in_flight(unheard.until);
+        let coming = self.moves().into_iter().filter(|moved| {
+            moved.to == gone.node && moved.began <= gone.at && under_way.contains_key(&moved.range)
+        });
+        let coming: BTreeSet<u64> = coming.map(|moved| moved.range).collect();
+        let created = self.records.iter().filter_map(|record| match record.event {
+            TraceEvent::RangeCreated { range, .. } if coming.contains(&range) => {
+                let on = record.node.map(|on| u64::from(on.get()));
+                (on == Some(gone.node)).then_some(record.at)
+            }
+            _ => None,
+        });
+        let created: Vec<_> = created.collect();
+        let after = !created.is_empty() && created.iter().all(|at| *at > unheard.until);
+        (asked > 1 && after).then_some(()).ok_or_else(|| {
+            format!("{gone:?}, {unheard:?}: {asked} rounds, {coming:?} came at {created:?}")
+        })
+    }
+
     /// How long after the last act of the driver the last move ended, the last hand-over was
     /// decided, and the last range got a new leader.
     #[must_use]
@@ -942,8 +1051,9 @@ impl Grown {
     ///
     /// - No move to the node begins and no leader is handed to it once a round that had read the
     ///   register before the command can no longer go on.
-    /// - The word comes once.
-    /// - No range names the node then, and it holds no replica: what was removed is deleted too.
+    /// - The word comes once from each office at most, and the last one says it.
+    /// - No range names the node at the first word, and it holds no replica: what was removed is
+    ///   deleted too.
     /// - It is given nothing after that.
     ///
     /// # Errors
@@ -969,12 +1079,26 @@ impl Grown {
             ));
         }
         let said = self.records.iter().filter_map(|record| match record.event {
-            TraceEvent::NodeDrained { node } => Some((node, record.at)),
+            TraceEvent::NodeDrained { node } => {
+                let by = record.node.map(|by| u64::from(by.get()));
+                Some((node, record.at, by))
+            }
             _ => None,
         });
         let said: Vec<_> = said.collect();
-        let [(who, at)] = said[..] else {
-            return Err(format!("{gone:?} is called empty at {said:?}"));
+        let offices = self.offices();
+        let by = |(_, at, by): &(u64, Instant, Option<u64>)| {
+            let mut offices = offices.iter().rev();
+            let office = offices.find(|office| Some(office.node) == *by && office.lasts(*at));
+            office.map(|office| office.term)
+        };
+        let terms: BTreeSet<_> = said.iter().map(by).collect();
+        let last = offices.last().map(|office| office.term);
+        let once = terms.len() == said.len() && !terms.contains(&None);
+        let Some(&(who, at, _)) = said.first().filter(|_| once && terms.contains(&last)) else {
+            return Err(format!(
+                "{gone:?} is called empty at {said:?} in the offices {terms:?}, of which the last is {last:?}"
+            ));
         };
         let names = self.voters_at(at).into_iter();
         let mut names = names.filter(|(_, voters)| voters.contains(&node));
@@ -1171,7 +1295,11 @@ impl Grown {
         // Of a move whose rebalancer crashed nobody says the end. Its change has one all the same.
         let silenced = |moved: &Moved| {
             let struck = self.struck.filter(|_| self.shape.crashes_the_office());
-            struck.is_some_and(|struck| moved.by == struck.node && moved.began <= struck.at)
+            let struck = struck.map(|struck| (struck.node, struck.at));
+            // A node that lost its store was down until then.
+            let lost = self.lost.iter().map(|lost| (lost.node, lost.at));
+            let mut crashed = struck.into_iter().chain(lost);
+            crashed.any(|(node, at)| moved.by == node && moved.began <= at)
         };
         let mut moves = self.moves().into_iter();
         if let Some(open) = moves.find(|moved| moved.ended.is_none() && !silenced(moved)) {
@@ -1188,7 +1316,8 @@ impl Grown {
         let left = (1..=ALL).filter(|node| !out.contains(node)).count();
         // Where only three nodes are left, each has a replica of every user range, as
         // [`replaced`](Self::replaced) asks. The system ranges are never moved, so nothing could even
-        // out what they add there, and only the user ranges count.
+        // out what they add there: with 32 user ranges the three rested with 34, 32 and 32 replicas.
+        // Only the user ranges count then.
         let mut held = if u64::try_from(left).is_ok_and(|left| left == NODES) {
             self.user_replicas()
         } else {
@@ -1211,4 +1340,76 @@ fn counted(nodes: impl Iterator<Item = u64>) -> BTreeMap<u64, usize> {
         *counted.entry(node).or_default() += 1;
     }
     counted
+}
+
+#[cfg(test)]
+mod tests {
+    use ananke_env::NodeId;
+
+    use super::*;
+
+    /// A move of `range` that node 1's rebalancer begins at `began` and sees done 100 ms later.
+    fn moved(range: u64, (from, to): (u64, u64), began: Instant) -> [TraceRecord; 2] {
+        let step = Duration::from_millis(100);
+        [
+            (began, RebalancePhase::Began),
+            (began + step, RebalancePhase::Done),
+        ]
+        .map(|(at, phase)| TraceRecord {
+            at,
+            decided: at,
+            node: Some(NodeId::new(1)),
+            event: TraceEvent::RebalanceMove {
+                range,
+                from,
+                to,
+                phase,
+            },
+        })
+    }
+
+    /// An operator takes node 4 out. What the node was given goes anywhere from then on, also to where
+    /// it came from. A replica that left it before the command may not go back, and neither may one
+    /// that leaves node 5, which stays, whenever that is.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn only_what_leaves_a_node_that_is_to_go_may_go_back() {
+        let second = |n: u64| Instant::ZERO + Duration::from_secs(n);
+        let command = second(3);
+        let verdict = |moves: &[[TraceRecord; 2]]| {
+            let run = Grown {
+                seed: 0,
+                shape: Shape::Drain,
+                struck: None,
+                gone: Some(Gone {
+                    node: 4,
+                    at: command,
+                    given: 1,
+                    led: 1,
+                    coming: 1,
+                }),
+                unheard: None,
+                lost: Vec::new(),
+                records: moves.concat(),
+                began: second(0),
+                calm: command,
+            };
+            run.went_back()
+        };
+        let off_the_drained = [moved(2, (1, 4), second(1)), moved(2, (4, 1), command)];
+        assert_eq!(verdict(&off_the_drained), Ok(()));
+        let before_the_command = [moved(2, (1, 4), second(1)), moved(2, (4, 1), second(2))];
+        let off_another = [moved(3, (2, 5), second(1)), moved(3, (5, 2), second(4))];
+        let both = [off_the_drained.clone(), off_another.clone()].concat();
+        for (what, moves) in [
+            ("before the command", &before_the_command[..]),
+            ("off a node that stays", &off_another[..]),
+            ("side by side", &both[..]),
+        ] {
+            let said = verdict(moves).expect_err(what);
+            assert!(said.starts_with("a replica goes back"), "{what}: {said}");
+            let range = if what == "before the command" { 2 } else { 3 };
+            assert!(said.contains(&format!("range: {range}")), "{what}: {said}");
+        }
+    }
 }

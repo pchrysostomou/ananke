@@ -766,12 +766,18 @@ impl<E: Environment> Rebalancer<E> {
 mod tests {
     use std::collections::BTreeSet;
 
+    use std::path::PathBuf;
+
     use ananke_env::RangeState;
     use ananke_env::sim::{Sim, SimConfig};
+    use ananke_raft::client::Response;
+    use ananke_raft::store::KeyPrefix;
+    use ananke_storage::{EngineConfig, WriteBatch};
 
     use super::*;
     use crate::rebalance::RangeView;
     use crate::summary::ReplicaSummary;
+    use crate::system::MetaRecord;
 
     const RANGE: RangeId = RangeId(2);
     const LIMIT: Duration = Duration::from_millis(300);
@@ -944,9 +950,142 @@ mod tests {
         assert!(next.sees(&view, &of_one, at(bound)));
     }
 
-    /// The task of node 1, in the office of term 3, which has asked for a move of the range from node
-    /// 2 to node 4, and has sent nothing yet.
-    async fn with_a_move<E: Environment>(env: E) -> (Rebalancer<E>, Office) {
+    /// What the engine of range 0's leader holds for the task: a register of five nodes, of which node 4
+    /// is to go, and meta's records of three ranges, each on nodes 1, 2 and 3.
+    async fn a_root<E: Environment>(env: &E) -> RaftStore<E> {
+        let dir = EngineConfig::new(PathBuf::from("/n1"));
+        let opened = RaftStore::open_dir(env.clone(), dir, KeyPrefix::group(ROOT_RANGE.get()));
+        let (store, _) = opened.await.expect("the store opens");
+        let mut writes = WriteBatch::new();
+        for node in 1..=5 {
+            let record = NodeRecord {
+                address: answers_at(node),
+                draining: node == 4,
+                changes: 1,
+            };
+            writes.put(system::node_key(ServerId(node)), record.encode());
+        }
+        for range in 2..=4u8 {
+            let record = MetaRecord {
+                start: Bytes::from(vec![b'a' + range]),
+                range: RangeId(u64::from(range)),
+                generation: 1,
+                voters: [1, 2, 3].map(ServerId).to_vec(),
+            };
+            let end = system::meta_record_key(&[b'b' + range]);
+            writes.put(end, record.encode());
+        }
+        store.apply(1, writes).await.expect("an apply");
+        store
+    }
+
+    /// Where `node` answers the task. The task's own socket is another one, on node 1 too.
+    fn answers_at(node: u64) -> SocketAddr {
+        SocketAddr::from(([10, 0, 1, u8::try_from(node).expect("small")], 7_000))
+    }
+
+    /// `node` says from `from` on what it holds to whoever asks, and nothing else.
+    fn answers<E: Environment>(env: &E, node: u64, holds: NodeSummary, from: Instant) {
+        let (env, said) = (env.clone(), holds.encode().expect("small"));
+        env.clone().spawn("a node that answers", async move {
+            let sock = env.net().bind(answers_at(node)).await.expect("a socket");
+            while let Ok((to, bytes)) = sock.recv().await {
+                let asked = RangedRequest::decode(bytes).expect("a request");
+                let (client, seq) = (asked.request.client, asked.request.seq);
+                if asked.request.command != Command::NodeSummary || env.clock().now() < from {
+                    continue;
+                }
+                let reply = Reply::Outcome(Outcome::Value(Some(said.clone())));
+                let response = Response { client, seq, reply };
+                let range = asked.range;
+                let answer = RangedResponse { range, response };
+                sock.send(to, answer.encode()).await.expect("sent");
+            }
+        });
+    }
+
+    /// Of five nodes, node 4 is to go and holds nothing, and node 5 has just joined and holds nothing
+    /// either. So a move to node 5 is due and node 4 is empty, by all that the task hears. Node 3 leads
+    /// one of the three ranges, and is silent. A move that an earlier office began for that range may be
+    /// under way, to node 4 too. So the task begins nothing and calls no node empty in this office
+    /// before node 3 has answered once, or [`MOVE_BOUND`] has passed.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_new_office_waits_with_its_moves_and_its_word_for_the_leader_that_is_silent() {
+        let silent_for = Duration::from_secs(1);
+        for speaks in [Some(silent_for), None] {
+            let mut sim = Sim::new(SimConfig::new(1));
+            let node = sim.add_node();
+            let env = sim.env(node);
+            let world = env.clone();
+            env.spawn("the test", async move {
+                let store = Arc::new(a_root(&world).await);
+                let (mut task, _office) = in_term_3(world.clone()).await;
+                lock(&task.stores).insert(ROOT_RANGE, store);
+                let began = task.memory.as_ref().expect("an office").began;
+                for node in 1..=5 {
+                    let mut holds = holding(if node < 4 {
+                        &[RANGE, RangeId(3), RangeId(4)]
+                    } else {
+                        &[]
+                    });
+                    if let Some(leads) = holds
+                        .replicas
+                        .iter_mut()
+                        .find(|held| held.range.get() == node + 1)
+                    {
+                        leads.leads = true;
+                    }
+                    let from = match (node, speaks) {
+                        (3, Some(after)) => began + after,
+                        (3, None) => began + MOVE_BOUND * 10,
+                        _ => began,
+                    };
+                    answers(&world, node, holds, from);
+                }
+                let (sock, heard) = (task.sock.clone(), task.answers.clone());
+                world.spawn("what the task is told", async move {
+                    while let Ok((_, bytes)) = sock.recv().await {
+                        heard.push(RangedResponse::decode(bytes).expect("an answer"));
+                    }
+                });
+                task.config.wait = Duration::ZERO;
+                task.run().await;
+            });
+            sim.run_for(MOVE_BOUND * 2);
+            let trace = sim.trace();
+            let first = |what: fn(&TraceEvent) -> bool| {
+                let mut found = trace.iter().filter(|record| what(&record.event));
+                found.next().map(|record| record.at)
+            };
+            let office = first(|event| matches!(event, TraceEvent::RebalancerOffice { .. }));
+            let waits = office.expect("an office") + speaks.unwrap_or(MOVE_BOUND);
+            let asks = RebalanceConfig::default().every + LIMIT * 2;
+            let word = first(|event| matches!(event, TraceEvent::NodeDrained { node: 4 }));
+            let moves = first(|event| {
+                matches!(
+                    event,
+                    TraceEvent::RebalanceMove {
+                        phase: RebalancePhase::Began,
+                        to: 5,
+                        ..
+                    }
+                )
+            });
+            for (what, at) in [("the word", word), ("the first move", moves)] {
+                let at =
+                    at.unwrap_or_else(|| panic!("{what} never came, node 3 speaks {speaks:?}"));
+                assert!(at >= waits, "{what} came at {at:?}, before {waits:?}");
+                assert!(
+                    at <= waits + asks,
+                    "{what} came at {at:?}, long after {waits:?}"
+                );
+            }
+        }
+    }
+
+    /// The task of node 1 without a store, on a socket of its own, in the office of term 3.
+    async fn in_term_3<E: Environment>(env: E) -> (Rebalancer<E>, Office) {
         let listen = SocketAddr::from(([10, 0, 0, 1], 7_000));
         let office = Office::default();
         let mut task = Rebalancer {
@@ -966,6 +1105,13 @@ mod tests {
         };
         office.set(Some(3));
         assert_eq!(task.in_office(), Some(3));
+        (task, office)
+    }
+
+    /// The same, and it has asked for a move of the range from node 2 to node 4, and has sent nothing
+    /// yet.
+    async fn with_a_move<E: Environment>(env: E) -> (Rebalancer<E>, Office) {
+        let (mut task, office) = in_term_3(env.clone()).await;
         let described = RangeDescriptor {
             range: RANGE,
             start: Bytes::from_static(b"a"),
