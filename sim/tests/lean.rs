@@ -192,7 +192,7 @@ fn a_reader_that_needs_the_bytes_refuses_a_lean_trace() {
         }),
         ("reseed_episodes", &|| drop(report.reseed_episodes())),
         ("duplicate_chunk_loop", &|| {
-            drop(report.duplicate_chunk_loop(1, 1, 2, report.last_heal))
+            let _ = report.duplicate_chunk_loop(1, 1, 2, report.last_heal);
         }),
     ];
     for (name, reader) in readers {
