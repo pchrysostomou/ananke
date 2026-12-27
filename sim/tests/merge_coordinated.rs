@@ -32,6 +32,14 @@ enum End {
     GivenUp,
 }
 
+/// The same where nothing goes wrong and the attempt is completed. The most of 1,000 runs was 0.83 s.
+// D-NNN
+const SERVES_COMPLETED: Duration = Duration::from_millis(1500);
+/// The longest that it may take from the first server that has taken the right range in until the meta range
+/// names the left one for the keys of both. The most of 1,000 runs was 0.73 s.
+// D-NNN
+const NAMED: Duration = Duration::from_millis(1500);
+
 /// What one run showed.
 struct Shown {
     /// How each attempt ended, in the order in which they began.
@@ -247,6 +255,7 @@ fn holds(shape: Shape, ends: &[&[End]]) -> BTreeMap<Vec<End>, usize> {
     let never = held.iter().filter(|shown| shown.closed.contains(&None));
     assert_eq!(never.count(), 0, "{shape:?}: a range never served again");
     let within = match shape {
+        Shape::Alone => SERVES_COMPLETED,
         Shape::Lost(..) | Shape::Back(..) => SERVES_WITH_A_LEADER_LOST,
         _ => SERVES,
     };
@@ -585,5 +594,10 @@ fn two_live_neighbours_become_one_range() {
     assert!(
         held.iter().all(|shown| shown.written == 2),
         "every key of the right range had an acknowledged write"
+    );
+    let named = held.iter().map(|shown| shown.named).max();
+    assert!(
+        named <= Some(NAMED),
+        "meta named the merged range only after {named:?}, and not within {NAMED:?}"
     );
 }
