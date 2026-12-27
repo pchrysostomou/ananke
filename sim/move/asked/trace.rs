@@ -34,11 +34,6 @@ const INSTALLS: Duration = Duration::from_millis(118);
 /// is traced at the deletion's switch, and the node's tables are changed when the engine has
 /// ended it. Asked every millisecond on 20 seeds, a node named it for up to 4.98 ms.
 const LEAVES: Duration = Duration::from_millis(7);
-/// How long after the event of its apply the node may still say that a change is under way whose
-/// last configuration it was: the `apply` task tells the core, which takes it in a step of its own.
-/// The generation has moved by then.
-// PROPOSED(D-NNN)
-const TELLS: Duration = Duration::from_millis(0);
 
 /// One answer of a node.
 pub(super) struct Told {
@@ -156,9 +151,10 @@ pub(super) struct Replica {
     term: u64,
     leads: bool,
     quarantined: bool,
-    /// The generation of the last descriptor that it has applied.
+    /// The generation of the last descriptor that it has applied, and its voters.
     // PROPOSED(D-NNN)
     generation: u64,
+    described: Vec<u64>,
     live: bool,
     /// Whether it has taken a change on and not proposed it yet.
     accepted: bool,
@@ -170,10 +166,11 @@ pub(super) struct Replica {
     configured_at: u64,
     voters: Vec<u64>,
     commit: u64,
-    applied: u64,
-    /// When it applied the configuration in force, and so the last one of a change.
+    /// The last index that it has applied. Its core is told of it in a step of its own, and at the
+    /// same instant: asked every millisecond on 200 seeds, no node said of a change that it had
+    /// applied that it was under way, in 13 770 760 answers. So there is no allowance for it here.
     // PROPOSED(D-NNN)
-    over: Option<Instant>,
+    applied: u64,
     /// The last index of the snapshot that it has. A start takes no more than that as committed,
     /// so a replica can say that a change is under way until its leader has told it of a commit.
     snapshot: u64,
@@ -215,6 +212,7 @@ impl Replica {
                 self.live = true;
                 self.placeholder = false;
                 self.voters.clone_from(voters);
+                self.described.clone_from(voters);
                 // A replica of the cluster's first start is held once its core is there.
                 self.held |= *cause != RangeCause::Bootstrap;
                 let within = match cause {
@@ -227,9 +225,13 @@ impl Replica {
                 }
             }
             TraceEvent::RangeDescriptor {
-                generation, state, ..
+                generation,
+                voters,
+                state,
+                ..
             } => {
                 self.generation = *generation;
+                self.described.clone_from(voters);
                 self.live = *state == RangeState::Live;
             }
             TraceEvent::RaftRecovered {
@@ -276,12 +278,7 @@ impl Replica {
                 self.configured_at = *index;
             }
             TraceEvent::RaftCommit { index, .. } => self.commit = *index,
-            TraceEvent::RaftApply { index, .. } => {
-                self.applied = *index;
-                if self.configured_at == *index {
-                    self.over = Some(at);
-                }
-            }
+            TraceEvent::RaftApply { index, .. } => self.applied = *index,
             TraceEvent::RaftSnapshot { last_index, .. } => {
                 self.snapshot = *last_index;
                 self.applied = self.applied.max(*last_index);
@@ -308,16 +305,21 @@ impl Replica {
     }
 
     /// The voter that leaves and the one that comes, where this replica leads a change of one voter
-    /// for another. The last configuration no longer names the one that left.
+    /// for another. The last configuration no longer names the one that left, and the descriptor
+    /// does until it is applied.
     // PROPOSED(D-NNN)
     fn swaps(&self) -> Option<(ServerId, ServerId)> {
         let only = |of: &[u64], but: &[u64]| {
             let rest: Vec<u64> = of.iter().copied().filter(|id| !but.contains(id)).collect();
             <[u64; 1]>::try_from(rest).ok().map(|[id]| ServerId(id))
         };
-        let known = self.leads && (self.accepted || self.joint);
-        let ends = known.then(|| (&self.voters[..], &self.leads_to[..]));
-        ends.and_then(|(old, new)| Some((only(old, new)?, only(new, old)?)))
+        let new = if self.accepted || self.joint {
+            &self.leads_to
+        } else {
+            &self.voters
+        };
+        let ends = || Some((only(&self.described, new)?, only(new, &self.described)?));
+        self.leads.then(ends).flatten()
     }
 
     fn named(&self, range: u64) -> ReplicaSummary {
@@ -337,8 +339,7 @@ impl Replica {
     }
 
     /// Whether `said` is what the node should say of it at `at`. While a request to hand over is in
-    /// the node, either word is right. So it is for [`MAKES`], [`INSTALLS`], [`LEAVES`] and
-    /// [`TELLS`].
+    /// the node, either word is right. So it is for [`MAKES`], [`INSTALLS`] and [`LEAVES`].
     fn agrees(&self, range: u64, said: Option<ReplicaSummary>, at: Instant) -> bool {
         let just = |since: Option<(Instant, Duration)>| {
             since.is_some_and(|(since, within)| at.duration_since(since) <= within)
@@ -349,13 +350,12 @@ impl Replica {
         if self.gone() && said == Some(self.named(range)) {
             return just(self.left.map(|left| (left, LEAVES)));
         }
-        let told = just(self.over.map(|over| (over, TELLS)));
-        let either = |(word, said): (ReplicaSummary, ReplicaSummary)| ReplicaSummary {
-            handing_over: word.handing_over || (self.asked && said.handing_over),
-            changing: word.changing || (told && said.changing),
+        let word = self.word(range);
+        let took = word.map(|word| ReplicaSummary {
+            handing_over: true,
             ..word
-        };
-        self.word(range).zip(said).map(either) == said
+        });
+        word == said || (self.asked && took == said)
     }
 
     /// How `said` differs from what the node should say of it at `at`.

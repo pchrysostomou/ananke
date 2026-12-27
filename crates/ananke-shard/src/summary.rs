@@ -20,11 +20,12 @@
 
 use std::io;
 
-use ananke_env::MAX_FRAME_LEN;
+use ananke_env::{MAX_FRAME_LEN, RangeState};
 use ananke_raft::core::Role;
 use ananke_raft::{Raft, ServerId, Term};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+use crate::descriptor::RangeDescriptor;
 use crate::range::RangeId;
 use crate::round::Cores;
 
@@ -85,8 +86,9 @@ pub struct ReplicaSummary {
     // PROPOSED(D-NNN): until the apply, and not until the commit.
     pub changing: bool,
     /// The voter that leaves and the one that comes in its place, if the replica leads its range and
-    /// the change under way swaps one for the other. A leader does not know the first any more once
-    /// it has appended the last configuration, so it names neither until that is committed.
+    /// the change under way swaps one for the other. The first is read from the descriptor at
+    /// `generation`, so a leader names both for as long as the change is under way. That is so of one
+    /// that took over with the last configuration in its log too, which nowhere names the first.
     // PROPOSED(D-NNN)
     pub swaps: Option<(ServerId, ServerId)>,
     /// Whether it leads and was asked to hand over in its term
@@ -125,22 +127,46 @@ pub struct NodeSummary {
     pub replicas: Vec<ReplicaSummary>,
 }
 
-/// The two ends of the change that `core` leads, if it swaps one voter for another. Before the joint
-/// entry the core has the voters that it was asked for, and from then on the new ones.
-fn swapped(core: &Raft) -> Option<(ServerId, ServerId)> {
+/// What a node's tables say of a replica: the last descriptor that it has applied, as far as an
+/// answer needs it. The default is the word for a replica that has applied none.
+// PROPOSED(D-NNN)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Described {
+    pub(crate) generation: u64,
+    pub(crate) live: bool,
+    pub(crate) voters: Vec<ServerId>,
+}
+
+impl From<&RangeDescriptor> for Described {
+    fn from(held: &RangeDescriptor) -> Self {
+        Self {
+            generation: held.generation,
+            live: held.state == RangeState::Live,
+            voters: held.voters.clone(),
+        }
+    }
+}
+
+/// The two ends of the change that `core` leads, if it swaps one of the voters `before` it for
+/// another. Those are the voters of the replica's descriptor. It keeps them until the change is over,
+/// while the core's own configuration gives them up with the last entry. The voters after it are the
+/// ones that the core was asked for, then the joint entry's new ones, and then the last entry's.
+///
+/// With nothing under way the two are the same voters, and there are no ends.
+fn swapped(core: &Raft, before: &[ServerId]) -> Option<(ServerId, ServerId)> {
     if core.role() != Role::Leader {
         return None;
     }
     let (held, asked) = (core.membership(), core.change_in_flight());
     let after = match &asked {
         Some(change) => change.new_voters,
-        None => held.new_voters.as_deref()?,
+        None => held.new_voters.as_deref().unwrap_or(&held.voters),
     };
     let only = |of: &[ServerId], but: &[ServerId]| {
         let mut rest = of.iter().filter(|voter| !but.contains(voter));
         rest.next().copied().filter(|_| rest.next().is_none())
     };
-    Some((only(&held.voters, after)?, only(after, &held.voters)?))
+    Some((only(before, after)?, only(after, before)?))
 }
 
 fn bad(what: &str) -> io::Error {
@@ -150,17 +176,19 @@ fn bad(what: &str) -> io::Error {
 impl NodeSummary {
     /// What `cores` say now, on a node whose engine a re-seed built or not.
     ///
-    /// `described` is the word of the node's tables for a range: the generation of the last
-    /// descriptor that its replica has applied, and whether that one is live. It is 0 and false where
-    /// there is none, and `None` where they have the replica no more. Its state is deleted then, and
-    /// its core is about to go.
+    /// `described` is the word of the node's tables for a range, and `None` where they have the
+    /// replica no more. Its state is deleted then, and its core is about to go.
     pub(crate) fn read(
         cores: &Cores,
         reseeded: bool,
-        described: impl Fn(RangeId) -> Option<(u64, bool)>,
+        mut described: impl FnMut(RangeId) -> Option<Described>,
     ) -> Self {
         let replicas = cores.ranges().filter_map(|range| {
-            let (generation, live) = described(range)?;
+            let Described {
+                generation,
+                live,
+                voters,
+            } = described(range)?;
             cores.core(range).map(|core| ReplicaSummary {
                 range,
                 term: core.term(),
@@ -168,7 +196,7 @@ impl NodeSummary {
                 leads: core.role() == Role::Leader,
                 quarantined: core.quarantined(),
                 changing: core.changing() || core.membership_index() > core.applied(),
-                swaps: swapped(core),
+                swaps: swapped(core, &voters),
                 handing_over: core.handing_over(),
                 live,
             })
@@ -284,8 +312,16 @@ mod tests {
 
     const ME: ServerId = ServerId(1);
     const OTHER: ServerId = ServerId(2);
-    /// What the tables of a node say of a replica whose descriptor is live at generation 7.
-    const LIVE_AT_7: Option<(u64, bool)> = Some((7, true));
+
+    /// What the tables of a node say of a replica whose descriptor is live at generation 7, and
+    /// names `voters`.
+    fn live_at_7(voters: &[ServerId]) -> Option<Described> {
+        Some(Described {
+            generation: 7,
+            live: true,
+            voters: voters.to_vec(),
+        })
+    }
 
     /// Its generation is three more than its term.
     fn replica(range: u64, term: Term, flags: u8) -> ReplicaSummary {
@@ -510,15 +546,14 @@ mod tests {
         }
     }
 
-    /// What a node with this one core says of it, with `described` as its tables' word: a
-    /// descriptor's generation, and whether it is live.
-    fn said(core: Raft, described: Option<(u64, bool)>) -> Option<ReplicaSummary> {
+    /// What a node with this one core says of it, with `described` as its tables' word.
+    fn said(core: &Raft, described: Option<Described>) -> Option<ReplicaSummary> {
         let range = RangeId(core.config().range);
         let mut cores = Cores::new(NodeVariants::correct());
-        cores.insert(range, core);
+        cores.insert(range, core.clone());
         let summary = NodeSummary::read(&cores, false, |asked| {
             assert_eq!(asked, range);
-            described
+            described.clone()
         });
         assert!(summary.replicas.len() <= 1);
         summary.replicas.into_iter().next()
@@ -527,15 +562,16 @@ mod tests {
     /// A replica leads when its own role says so. One that has only heard of a leader does not.
     #[test]
     fn a_replica_that_knows_the_leader_does_not_say_that_it_leads() {
-        let mut follower = core(RangeId(2), &[ME, OTHER, ServerId(3)], false);
+        let voters = [ME, OTHER, ServerId(3)];
+        let mut follower = core(RangeId(2), &voters, false);
         follower.step(append(Payload::Noop, 0));
         assert_eq!(follower.leader(), Some(OTHER));
-        let said_by = said(follower, LIVE_AT_7).expect("held");
+        let said_by = said(&follower, live_at_7(&voters)).expect("held");
         assert_eq!((said_by.term, said_by.leads), (1, false));
         let mut leader = core(RangeId(2), &[ME], false);
         leader.step(Input::Campaign);
         assert_eq!(leader.role(), Role::Leader);
-        assert!(said(leader, LIVE_AT_7).expect("held").leads);
+        assert!(said(&leader, live_at_7(&[ME])).expect("held").leads);
     }
 
     /// A change is under way until the replica has applied its last configuration, long after its
@@ -545,14 +581,15 @@ mod tests {
     fn a_change_is_under_way_until_its_last_configuration_is_applied() {
         let plain = || Payload::Config(Configuration::of(&[ME, OTHER, ServerId(4)]));
         for (commit, applied, changing) in [(0, 0, true), (1, 0, true), (1, 1, false)] {
-            let mut follower = core(RangeId(2), &[ME, OTHER, ServerId(3)], false);
+            let voters = [ME, OTHER, ServerId(3)];
+            let mut follower = core(RangeId(2), &voters, false);
             follower.step(append(plain(), commit));
             follower.step(Input::Applied(applied));
             assert!(follower.change_in_flight().is_none());
             assert_eq!(follower.membership_index(), 1);
             // The core itself, which a split and a next change ask, goes by the commit.
             assert_eq!(follower.changing(), commit == 0);
-            let said_by = said(follower, LIVE_AT_7).expect("held");
+            let said_by = said(&follower, live_at_7(&voters)).expect("held");
             let at = format!("commit {commit}, applied {applied}");
             assert_eq!(said_by.changing, changing, "{at}");
         }
@@ -565,50 +602,101 @@ mod tests {
         leader.step(Input::Applied(commit));
         leader.step(Input::Change(vec![ME, OTHER]));
         assert!(leader.change_in_flight().is_some());
-        assert!(said(leader, LIVE_AT_7).expect("held").changing);
+        assert!(said(&leader, live_at_7(&[ME])).expect("held").changing);
     }
 
-    /// A leader names both ends of a change of one voter while it catches the new one up, and while its
-    /// configuration is joint. Between the last configuration and the commit of it, it says that a
-    /// change is under way and names none.
+    /// What `core`, whose descriptor names `voters`, says of a change: whether one is under way, and
+    /// its two ends.
+    fn change(core: &Raft, voters: &[ServerId]) -> (bool, Option<(ServerId, ServerId)>) {
+        let said_by = said(core, live_at_7(voters)).expect("held");
+        (said_by.changing, said_by.swaps)
+    }
+
+    /// `from` says that it has the whole log of `leader`.
+    fn answers(leader: &mut Raft, from: ServerId) {
+        let message = Message::AppendEntriesResponse {
+            term: leader.term(),
+            success: true,
+            prev_index: 0,
+            match_index: leader.last_index(),
+            hint: 0,
+            echo: 0,
+            local: 0,
+            incarnation: 1,
+            refused: false,
+            reseeded: false,
+        };
+        leader.step(Input::Message {
+            from,
+            message,
+            now: 0,
+        });
+    }
+
+    /// A leader names both ends of a change of one voter while it catches the new one up, while its
+    /// configuration is joint, and after the last configuration until it has applied that. Its core no
+    /// longer has the voter that leaves then, and its descriptor still does.
     #[test]
-    fn a_leader_names_both_ends_of_a_change_until_its_last_configuration() {
+    fn a_leader_names_both_ends_of_a_change_until_it_has_applied_the_last_configuration() {
+        let comes = ServerId(3);
         let mut leader = core(RangeId(2), &[ME], false);
         leader.step(Input::Campaign);
         leader.step(Input::Applied(leader.commit()));
-        assert_eq!(swapped(&leader), None);
-        leader.step(Input::Change(vec![OTHER]));
+        assert_eq!(change(&leader, &[ME]), (false, None));
+        // A change that only adds a voter has no two ends.
+        leader.step(Input::Change(vec![ME, OTHER]));
+        assert_eq!(change(&leader, &[ME]), (true, None));
+        for _ in 0..8 {
+            answers(&mut leader, OTHER);
+        }
+        leader.step(Input::Applied(leader.commit()));
+        let (before, after) = ([ME, OTHER], [ME, comes]);
+        assert_eq!(change(&leader, &before), (false, None));
+        leader.step(Input::Change(after.to_vec()));
         let mut stands = Vec::new();
         for _ in 0..8 {
             let joint = leader.membership().new_voters.is_some();
-            stands.push((joint, leader.changing(), swapped(&leader)));
-            let message = Message::AppendEntriesResponse {
-                term: leader.term(),
-                success: true,
-                prev_index: 0,
-                match_index: leader.last_index(),
-                hint: 0,
-                echo: 0,
-                local: 0,
-                incarnation: 1,
-                refused: false,
-                reseeded: false,
-            };
-            leader.step(Input::Message {
-                from: OTHER,
-                message,
-                now: 0,
-            });
+            stands.push((joint, leader.changing(), change(&leader, &before)));
+            for from in [OTHER, comes] {
+                answers(&mut leader, from);
+            }
         }
         stands.dedup();
-        let ends = Some((ME, OTHER));
+        let swaps = (true, Some((OTHER, comes)));
         let phases = [
-            (false, true, ends),
-            (true, true, ends),
-            (false, true, None),
-            (false, false, None),
+            (false, true, swaps),
+            (true, true, swaps),
+            (false, true, swaps),
+            // The last configuration is committed, and not applied.
+            (false, false, swaps),
         ];
         assert_eq!(stands, phases);
+        // The descriptor moves first, and the core hears of it then.
+        assert_eq!(change(&leader, &after), (true, None));
+        leader.step(Input::Applied(leader.commit()));
+        assert_eq!(change(&leader, &after), (false, None));
+    }
+
+    /// A leader that took over with the last configuration in its log, and with no word in its core of the
+    /// voter that leaves, names both ends too. Of a change that swaps more than one voter it names
+    /// none, and says that it is under way.
+    #[test]
+    fn a_leader_that_finds_the_last_configuration_names_both_ends() {
+        for (before, ends) in [
+            (vec![OTHER], Some((OTHER, ME))),
+            (vec![OTHER, ServerId(3)], None),
+        ] {
+            let mut leader = core(RangeId(2), &before, false);
+            leader.step(append(Payload::Config(Configuration::of(&[ME])), 0));
+            assert_eq!(change(&leader, &before), (true, None), "a follower");
+            // The leader that it has heard of is silent from now on.
+            let elected = (0..1_000).any(|_| {
+                leader.step(Input::Tick);
+                leader.role() == Role::Leader
+            });
+            assert!(elected);
+            assert_eq!(change(&leader, &before), (true, ends), "from {before:?}");
+        }
     }
 
     /// A replica on a store that a re-seed built says that it does not vote.
@@ -616,7 +704,7 @@ mod tests {
     fn a_replica_that_never_votes_says_so() {
         for quarantined in [false, true] {
             let voters = [ME, OTHER, ServerId(3)];
-            let said_by = said(core(RangeId(2), &voters, quarantined), LIVE_AT_7);
+            let said_by = said(&core(RangeId(2), &voters, quarantined), live_at_7(&voters));
             assert_eq!(said_by.expect("held").quarantined, quarantined);
         }
     }
@@ -625,11 +713,16 @@ mod tests {
     /// that has applied no descriptor is named, as not live and at generation 0.
     #[test]
     fn a_deleted_replica_is_not_named_and_one_without_a_descriptor_is_not_live() {
-        let one = || core(RangeId(2), &[ME, OTHER, ServerId(3)], false);
-        assert_eq!(said(one(), None), None);
-        for described in [(0, false), (7, false), (8, true)] {
-            let said_by = said(one(), Some(described)).expect("held");
-            assert_eq!((said_by.generation, said_by.live), described);
+        let one = core(RangeId(2), &[ME, OTHER, ServerId(3)], false);
+        assert_eq!(said(&one, None), None);
+        for (generation, live) in [(0, false), (7, false), (8, true)] {
+            let described = Described {
+                generation,
+                live,
+                ..Described::default()
+            };
+            let said_by = said(&one, Some(described)).expect("held");
+            assert_eq!((said_by.generation, said_by.live), (generation, live));
         }
     }
 }
