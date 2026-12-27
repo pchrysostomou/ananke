@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use ananke_env::RebalancePhase;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_sim::balance::rounds::{Ahead, Round};
 use ananke_sim::balance::{Report, Shape, five, grown, run};
 use ananke_sim::{seeds, sweep, verdict};
 
@@ -289,6 +290,56 @@ fn a_rebalancer_that_crashes_leaves_no_change_without_an_end() {
 #[test]
 fn a_rebalancer_that_is_soon_back_finds_what_it_had_begun() {
     another_takes_over(grown::Shape::Back);
+}
+
+/// Three runs in which meta is behind a range's leader in the very round in which a rebalancer begins
+/// a move. The leader's word is what it goes by, and every check of the shape holds. A share of a tier
+/// can miss these moments, so the seeds are fixed. Each came to its moment in 1, 2 and 20 rounds of its
+/// 300 to 390 (52145520439), and without the leader's word each is caught there (52132071372,
+/// 52133330043):
+///
+/// - on seed 6 of the crash it moves a range whose change is over, and meta has the voters from before
+///   that change. Going by those it would ask for a move from a node that has no replica any more;
+/// - on seed 4 a leader has committed the last configuration of a change and not applied it yet. The
+///   change is still under way then, and only other ranges are moved;
+/// - on seed 11 with nothing in the way one replica more is where the leader says and not where meta
+///   does. Going by meta two even nodes look uneven, and a replica goes there and later back.
+#[test]
+fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
+    let itself = |round: &Round| {
+        let mut ahead = round.ahead.iter();
+        ahead.any(|(range, how)| *how == Ahead::Generation && round.began.contains(range))
+    };
+    let beside = |round: &Round, what: Ahead| {
+        let mut ahead = round.ahead.iter();
+        let other = ahead.any(|(range, how)| *how == what && !round.began.contains(range));
+        other && !round.began.is_empty()
+    };
+    let pins: [(grown::Shape, u64, &(dyn Fn(&Round) -> bool + Sync)); 3] = [
+        (grown::Shape::Crash, 6, &itself),
+        (grown::Shape::Crash, 4, &|round| {
+            beside(round, Ahead::Unapplied)
+        }),
+        (grown::Shape::Calm, 11, &|round| {
+            beside(round, Ahead::Generation)
+        }),
+    ];
+    let runs = sweep(pins.len() as u64, |pin| {
+        let (shape, seed, comes_to_it) = pins[usize::try_from(pin).expect("three pins")];
+        let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let rounds = report.rounds();
+        let there: Vec<_> = rounds.iter().filter(|round| comes_to_it(round)).collect();
+        let held = report.check(GROWN_BOUND);
+        println!(
+            "L {shape:?} {seed} {held:?}, {} of {} rounds: {there:?}",
+            there.len(),
+            rounds.len()
+        );
+        held?;
+        let why = || format!("{shape:?}, seed {seed}: meta was behind in no round with a move");
+        (!there.is_empty()).then_some(()).ok_or_else(why)
+    });
+    verdict(&runs).expect("the rebalancer goes by the leaders' word");
 }
 
 /// `RebalancerIgnoresTheCap`: nothing in flight counts, so every round fills every slot, and the

@@ -22,6 +22,7 @@ use super::changes::Changes;
 use super::five::ALL;
 use super::office::Office;
 use super::planned::planned;
+use super::rounds::Round;
 use super::{AWAY, Decision, Driver, EVERY, LOOK, capped, even, lead, rests, user_ranges};
 use crate::r#move::checked;
 use crate::ranges::fixture::{Cluster, start};
@@ -480,6 +481,12 @@ impl Grown {
     /// The first that did not.
     pub fn planned(&self) -> Result<(), String> {
         planned(&self.records)
+    }
+
+    /// The rounds of the rebalancers, in order.
+    #[must_use]
+    pub fn rounds(&self) -> Vec<Round> {
+        Round::of(&self.records)
     }
 
     /// Whether another rebalancer took over from the one that the shape struck: [`AT_ONCE`] changes
