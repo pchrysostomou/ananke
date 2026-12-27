@@ -373,16 +373,16 @@ type Moment<'a> = &'a (dyn Fn(&Round) -> bool + Sync);
 
 /// Three runs in which meta is behind a range's leader in the very round in which a rebalancer begins
 /// a move. The leader's word is what it goes by, and every check of the shape holds. A share of a tier
-/// can miss these moments, so the seeds are fixed. Each came to its moment in 1, 2 and 20 rounds of its
-/// 300 to 390 (52145520439), and without the leader's word each is caught there (52132071372,
-/// 52133330043):
+/// can miss these moments, so the seeds are fixed. Each comes to its moment in 1, 5 and 22 rounds of its
+/// 308 to 384, and without the leader's word each is caught there (52157418172):
 ///
 /// - on seed 6 of the crash it moves a range whose change is over, and meta has the voters from before
 ///   that change. Going by those it would ask for a move from a node that has no replica any more;
 /// - on seed 4 a leader has committed the last configuration of a change and not applied it yet. The
 ///   change is still under way then, and only other ranges are moved;
-/// - on seed 11 with nothing in the way one replica more is where the leader says and not where meta
-///   does. Going by meta two even nodes look uneven, and a replica goes there and later back.
+/// - on seed 49 with nothing in the way one replica more is where the leader says and not where meta
+///   does. Going by meta two even nodes look uneven, and a replica goes there and later back, as on
+///   62 of 890 seeds (52148899446).
 #[test]
 fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
     let itself = |round: &Round| {
@@ -399,7 +399,7 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
         (grown::Shape::Crash, 4, &|round| {
             beside(round, Ahead::Unapplied)
         }),
-        (grown::Shape::Calm, 11, &|round| {
+        (grown::Shape::Calm, 49, &|round| {
             beside(round, Ahead::Generation)
         }),
     ];
