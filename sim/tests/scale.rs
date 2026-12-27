@@ -240,6 +240,16 @@ fn a_run_that_did_not_stand_still_is_seen() {
         said(&|run| ends_with(run, led.clone())),
         "range 7 got a new leader in the quiet window: node 1",
     );
+    let committed = TraceEvent::RaftCommit {
+        server: 1,
+        range: 7,
+        term: 99,
+        index: 1,
+    };
+    has(
+        said(&|run| ends_with(run, committed.clone())),
+        "the window is not quiet: RaftCommit { server: 1, range: 7",
+    );
     let longer = said(&|run| {
         let (_, server) = run.checked.largest_follower_log();
         let entry = TraceEvent::RaftAppend {

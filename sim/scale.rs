@@ -507,8 +507,8 @@ impl Report {
     /// scenarios is put to ([`raft::Report::check`]): every range got its leader and was
     /// registered in time, the clients got something done, no follower's log outgrew
     /// [`Shape::longest_log`], and in the quiet window no range
-    /// changed its leader, no inbox dropped a message, and each node sent each other one both
-    /// heartbeats and answers. On a uniform schedule it sent at most one frame of each in a tick
+    /// changed its leader, no inbox dropped a message, nothing was done but to wake and to send, and
+    /// each node sent each other one both heartbeats and answers. On a uniform schedule it sent at most one frame of each in a tick
     /// ([`one_frame_a_tick`]). And each range had [`Shape::beats`] heartbeats and as many answers. That
     /// a round makes one frame for a node is asked by the checks of every run
     /// ([`ananke_shard::invariants::Rounds`]); here the frames of the rounds have to be those that
@@ -578,7 +578,16 @@ impl Report {
                          quiet window, at {at:?}"
                     ));
                 }
-                _ => {}
+                // What a cluster that stands still does: its time goes on, its tasks wake, and its
+                // nodes send each other frames.
+                TraceEvent::TimeAdvanced { .. }
+                | TraceEvent::TaskPolled { .. }
+                | TraceEvent::MessageSent { .. }
+                | TraceEvent::MessageDelivered { .. }
+                | TraceEvent::NodeRound { .. } => {}
+                other => {
+                    return Err(format!("the window is not quiet: {other:?} at {at:?}"));
+                }
             }
         }
         let traffic = self.traffic();
