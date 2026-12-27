@@ -330,7 +330,7 @@ impl Applies {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::{Instant, NodeId, RangeCause};
+    use ananke_env::{ApplyEffect, Instant, NodeId, RangeCause};
     use ananke_raft::apply::user_key;
     use bytes::Bytes;
 
@@ -389,6 +389,40 @@ mod tests {
         record(node, event)
     }
 
+    /// The voters of `range` are being changed: node 1 applies the first half of that at 2, and nothing
+    /// ends it.
+    fn changing(range: u64) -> [TraceRecord; 3] {
+        let (server, index, entry_term, hash) = (1, 2, 1, 7);
+        [
+            TraceEvent::RaftAppend {
+                server,
+                range,
+                index,
+                entry_term,
+                hash,
+            },
+            TraceEvent::RaftConfig {
+                server,
+                range,
+                index,
+                old: vec![1, 2, 3],
+                new: vec![1, 2, 4],
+                joint: true,
+                learners: Vec::new(),
+            },
+            TraceEvent::RaftApply {
+                server,
+                range,
+                index,
+                entry_term,
+                hash,
+                key: None,
+                effect: ApplyEffect::Took,
+            },
+        ]
+        .map(|event| record(1, event))
+    }
+
     /// What a run can have wrong.
     #[derive(Clone, Copy, PartialEq)]
     enum Wrong {
@@ -397,8 +431,14 @@ mod tests {
         StatedAlone,
         NoFreeze,
         OtherAttempt,
+        /// The freeze is for a merge into another range.
+        OtherInto,
+        /// The merge gives R a generation that its freeze did not have.
+        OtherGeneration,
         Gap,
         OtherVoters,
+        /// Both ranges are in the same change of their voters.
+        BothChanging,
         RaisedBefore,
         RaisedAfter,
         SaysBehind,
@@ -419,6 +459,9 @@ mod tests {
             records.push(created(node, L, left, &[1, 2, 3]));
             records.push(created(node, R, right, voters));
         }
+        if wrong == Wrong::BothChanging {
+            records.extend([L, R].into_iter().flat_map(changing));
+        }
         let merging = RangeState::Merging {
             right: R,
             right_generation: 1,
@@ -430,8 +473,9 @@ mod tests {
         } else {
             BEGUN
         };
+        let into = if wrong == Wrong::OtherInto { 9 } else { L };
         let subsumed = RangeState::Subsumed {
-            into: L,
+            into,
             into_start: Bytes::from_static(b"a"),
             begun,
             index: FROZEN_AT,
@@ -440,7 +484,7 @@ mod tests {
         if !matches!(wrong, Wrong::NoFreeze | Wrong::StatedAlone) {
             let event = TraceEvent::RangeSubsumed {
                 range: R,
-                into: L,
+                into,
                 begun,
                 index: FROZEN_AT,
                 generation: 1,
@@ -465,7 +509,7 @@ mod tests {
             begun: BEGUN,
             index: MERGED_AT,
             right_index: FROZEN_AT,
-            right_generation: 1,
+            right_generation: 1 + u64::from(wrong == Wrong::OtherGeneration),
             right_applied: FROZEN_AT - u64::from(wrong == Wrong::SaysBehind),
         };
         records.push(record(1, merged));
@@ -495,8 +539,11 @@ mod tests {
             (Wrong::StatedAlone, None),
             (Wrong::NoFreeze, Some(Frozen)),
             (Wrong::OtherAttempt, Some(Frozen)),
+            (Wrong::OtherInto, Some(Frozen)),
+            (Wrong::OtherGeneration, Some(Frozen)),
             (Wrong::Gap, Some(Adjacent)),
             (Wrong::OtherVoters, Some(SameVoters)),
+            (Wrong::BothChanging, Some(SameVoters)),
             (Wrong::RaisedBefore, Some(NothingAfter)),
             (Wrong::RaisedAfter, Some(NothingAfter)),
             (Wrong::SaysBehind, Some(RightApplied)),

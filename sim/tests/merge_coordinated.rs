@@ -928,6 +928,8 @@ fn a_merge_before_every_right_replica_has_come_to_the_freeze_is_seen() {
 
 /// What a node that failed says of the two ranges once it runs again, and how the run went on.
 struct StartedAgain {
+    /// When the node crashed, where one did.
+    moment: Option<Moment>,
     /// From the first server that took the right range in until the meta range named the left one for the keys of
     /// both.
     named: Duration,
@@ -949,7 +951,8 @@ fn started_again(after: &After) -> Result<StartedAgain, String> {
         } => Some(end),
         _ => None,
     });
-    let has_both = crash.is_some_and(|(_, moment)| moment == Moment::Committed);
+    let moment = crash.map(|(_, moment)| moment);
+    let has_both = moment == Some(Moment::Committed);
     let mut first = BTreeMap::new();
     let (mut right, mut merged) = (0, [0, 0]);
     for (at, record) in run.records.iter().enumerate() {
@@ -980,7 +983,7 @@ fn started_again(after: &After) -> Result<StartedAgain, String> {
     if (right > 0) != has_both {
         return Err(failed(&format!("{right} records of the right range")));
     }
-    let traced = match crash.map(|(_, moment)| moment) {
+    let traced = match moment {
         Some(Moment::Committed) => [0, 1],
         Some(Moment::Synced) => [0, 0],
         Some(Moment::Traced) => [1, 0],
@@ -991,21 +994,26 @@ fn started_again(after: &After) -> Result<StartedAgain, String> {
     }
     let named = meta_names_it_after(run).ok_or_else(|| failed("meta does not name it"))?;
     Ok(StartedAgain {
+        moment,
         named,
         split_open: run.split_open,
     })
 }
 
 /// Reads one run of every seed, says what they showed, and asks that meta named the merged range in time.
+/// Gives back how many runs had a crash before the entry's batch, between the batch and its record, and after
+/// the record.
 // D-NNN
-fn all_started_again(what: &str, run: impl Fn(u64) -> After + Sync) {
+fn all_started_again(what: &str, run: impl Fn(u64) -> After + Sync) -> [usize; 3] {
     let shown = sweep(seeds(), |seed| started_again(&run(seed)));
     let failed: Vec<&String> = shown.iter().filter_map(|one| one.as_ref().err()).collect();
     let held: Vec<&StartedAgain> = shown.iter().filter_map(|one| one.as_ref().ok()).collect();
     let (named, median) = span(held.iter().map(|one| one.named).collect());
+    let at = |moment| held.iter().filter(|one| one.moment == Some(moment)).count();
+    let moments = [Moment::Committed, Moment::Synced, Moment::Traced].map(at);
     println!(
-        "{what}: {} seeds, {} failed; meta named the merged range after {named:?} at most, {median:?} in the \
-         median; refused with an open split {}",
+        "{what}: {} seeds, {} failed; crashes before the batch, before its record and after it {moments:?}; meta \
+         named the merged range after {named:?} at most, {median:?} in the median; refused with an open split {}",
         shown.len(),
         failed.len(),
         held.iter().map(|one| one.split_open).sum::<usize>()
@@ -1015,6 +1023,7 @@ fn all_started_again(what: &str, run: impl Fn(u64) -> After + Sync) {
         named <= Some(meta_convergence_bound()),
         "{what}: meta named the merged range only after {named:?}"
     );
+    moments
 }
 
 /// A node crashes at the entry `Merge`. If the entry's batch is on its disk it starts with the merged range
@@ -1022,7 +1031,8 @@ fn all_started_again(what: &str, run: impl Fn(u64) -> After + Sync) {
 // D-NNN
 #[test]
 fn a_node_that_crashes_at_a_merge_starts_with_both_ranges_or_with_the_merged_one() {
-    all_started_again("a crash at the merge", crash_at_the_merge);
+    let moments = all_started_again("a crash at the merge", crash_at_the_merge);
+    assert!(!moments.contains(&0), "a moment had no run: {moments:?}");
 }
 
 /// The configuration names the range that was merged away, and every node starts again. No node makes that range
