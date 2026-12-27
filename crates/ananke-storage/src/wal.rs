@@ -30,7 +30,11 @@
 //! segment's number is never reused), unless
 //! the record it would stop at is numbered below [`WalConfig::expected_head`], which
 //! the caller holds elsewhere: then the rest of that segment is skipped and reading
-//! goes on with the next. A gap *backwards* at a segment's first record is not a stop
+//! goes on with the next. Where the log begins with the record that cannot be read, none
+//! before it gives its number, and it counts as held elsewhere once the head is past 1.
+//! The write that a crash cut short is the exception: a torn record in the last segment
+//! whose own header gives the expected head as its number, or is not whole itself. It is a
+//! stop like any other (D-266). A gap *backwards* at a segment's first record is not a stop
 //! either: segments are created in increasing number order, so that segment is the
 //! later one and its copies of those numbers supersede the ones already read, which a
 //! betrayed cut had brought back (D-062). Everything after a stop is
@@ -41,13 +45,15 @@
 //! under [`HeadGapPolicy::Discard`] the whole log is discarded, since replaying past
 //! the gap would produce a state that never existed (D-022).
 //!
-//! The [`Variant`] enum carries the correct log and four with known bugs. The crash
+//! The [`Variant`] enum carries the correct log and five with known bugs. The crash
 //! sweep in `sim/wal.rs` must pass the first and catch the next three; that pair is
 //! what shows the fault model works (CONTRIBUTING.md). The fourth,
 //! [`Variant::TrustsAStaleSegment`], is reached on far too few seeds to assert at any
 //! tier (D-061), so it is caught instead by hand-built segments in `tests/wal.rs`, and
-//! the sweep asserts the shape it needs is reached. Production uses the default,
-//! [`Variant::Correct`].
+//! the sweep asserts the shape it needs is reached. The fifth,
+//! [`Variant::TornFirstRecordIsDamage`], needs a log whose head has moved, so the runs of
+//! an engine that only crashes catch it (`run_crash_alone` in `sim/engine.rs`), beside
+//! hand-built segments. Production uses the default, [`Variant::Correct`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -108,6 +114,14 @@ pub enum Variant {
     /// `tests/wal.rs` rather than by the sweep.
     // PROPOSED(D-062): the WAL's supersede rule.
     TrustsAStaleSegment,
+    /// Recovery takes any stop at the log's first record for one that the caller holds
+    /// elsewhere, once the expected head is past 1, and never asks a torn record for its
+    /// number. A flush deletes the segments that it covers, so a log can hold nothing but
+    /// the write that the crash cut short. Nobody holds that one elsewhere and nobody was
+    /// promised it, and an open with [`refuse_damage`](WalConfig::refuse_damage) refuses
+    /// the whole log for it.
+    // D-266: a torn record that the log begins with is judged by its own number.
+    TornFirstRecordIsDamage,
 }
 
 /// What to do when the log's head is missing: its first record is numbered past
@@ -314,7 +328,8 @@ struct Superseded {
 /// so the records before it are dropped and the numbering restarts there rather than
 /// stopping. A jump *backwards* at a segment's first record supersedes instead, and
 /// returns what it dropped; `supersede` false is the [`Variant::TrustsAStaleSegment`]
-/// bug. `verify` false is the [`Variant::NoChecksum`] bug.
+/// bug. `verify` false is the [`Variant::NoChecksum`] bug. A stop comes with its offset and
+/// its reason, and at a torn record with the number that its header gives, if that is whole.
 fn parse_segment(
     bytes: &[u8],
     verify: bool,
@@ -323,13 +338,13 @@ fn parse_segment(
     first_seq: &mut Option<Seq>,
     records: &mut Vec<Bytes>,
     superseded: &mut Option<Superseded>,
-) -> Result<(), (u64, WalStopReason)> {
+) -> Result<(), (u64, WalStopReason, Option<Seq>)> {
     let mut offset = 0usize;
     while offset < bytes.len() {
         let rest = &bytes[offset..];
         let at = offset as u64;
         if rest.len() < HEADER_LEN {
-            return Err((at, WalStopReason::TornRecord));
+            return Err((at, WalStopReason::TornRecord, None));
         }
         let len = u32::from_le_bytes(rest[..4].try_into().expect("4 bytes")) as usize;
         let header_crc = u32::from_le_bytes(rest[4..8].try_into().expect("4 bytes"));
@@ -340,11 +355,11 @@ fn parse_segment(
             header.update(&rest[..4]);
             header.update(&rest[12..20]);
             if header.finish() != header_crc {
-                return Err((at, WalStopReason::BadChecksum));
+                return Err((at, WalStopReason::BadChecksum, None));
             }
         }
         let Some(payload) = rest.get(HEADER_LEN..HEADER_LEN + len) else {
-            return Err((at, WalStopReason::TornRecord));
+            return Err((at, WalStopReason::TornRecord, Some(seq)));
         };
         if verify {
             let mut hasher = crc32c::Hasher::new();
@@ -352,7 +367,7 @@ fn parse_segment(
             hasher.update(&rest[12..20]);
             hasher.update(payload);
             if hasher.finish() != crc {
-                return Err((at, WalStopReason::BadChecksum));
+                return Err((at, WalStopReason::BadChecksum, None));
             }
         }
         match *first_seq {
@@ -394,6 +409,7 @@ fn parse_segment(
                             expected,
                             found: seq,
                         },
+                        None,
                     ));
                 }
             }
@@ -516,6 +532,21 @@ impl<E: Environment> Wal<E> {
         let covered = |first_seq: Option<Seq>, len: usize| {
             first_seq.map_or(head > 1, |first| (first + len as u64) < head)
         };
+        // Where the log begins with the stop, that takes any record for one held elsewhere
+        // once the head is past 1. A write that the crash cut short is not: a flush has
+        // deleted the segments before it, or a snapshot built the store and there were none.
+        // A segment is synced when it is left, so such a write is in the last one. The
+        // record's header has a checksum of its own and says the number; where the header is
+        // torn too, the segment holds less than one, and an empty last segment is no damage
+        // either (D-266).
+        let last = segments.last().copied();
+        let by_number = config.variant != Variant::TornFirstRecordIsDamage;
+        let cut_short = |segment: u64, reason: WalStopReason, seq: Option<Seq>| {
+            by_number
+                && reason == WalStopReason::TornRecord
+                && Some(segment) == last
+                && seq.is_none_or(|seq| seq == head)
+        };
         let mut covered_stops: Vec<CoveredStop> = Vec::new();
         // Segment numbers may have holes, where a discarded segment's number was
         // never reused; it is the records' numbering that must be whole. A segment
@@ -566,8 +597,9 @@ impl<E: Environment> Wal<E> {
                     skip.resumed = Some(first + before);
                 }
             }
-            if let Err((offset, reason)) = parsed {
-                if covered(first_seq, records.len()) {
+            if let Err((offset, reason, seq)) = parsed {
+                let cut_short = first_seq.is_none() && cut_short(segment, reason, seq);
+                if !cut_short && covered(first_seq, records.len()) {
                     covered_stops.push(CoveredStop {
                         stop: WalStop {
                             segment,

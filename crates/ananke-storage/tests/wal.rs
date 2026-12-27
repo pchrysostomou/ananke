@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use ananke_env::sim::{Sim, SimConfig};
 use ananke_env::{Environment, File, FileSystem, OpenOptions, TraceEvent, WalStop, WalStopReason};
-use ananke_storage::wal::{HEADER_LEN, encode_record, segment_path};
-use ananke_storage::{HeadGap, HeadGapPolicy, Recovery, Variant, Wal, WalConfig};
+use ananke_storage::wal::{HEADER_LEN, LogDamaged, encode_record, segment_path};
+use ananke_storage::{CoveredStop, HeadGap, HeadGapPolicy, Recovery, Variant, Wal, WalConfig};
 use bytes::Bytes;
 
 mod failing;
@@ -722,6 +722,205 @@ fn a_backwards_jump_inside_a_segment_is_still_a_stop_and_keeps_the_live_records(
             Some(usize::try_from(at).unwrap())
         );
         assert_eq!(names, ["000001.wal", "000002.wal"]);
+    }
+}
+
+/// D-266: what is left of a log whose third segment cannot be read to its end. The tables
+/// hold everything through 35, so the caller opens it with its head at 36, and the flush has
+/// deleted the segments before the third.
+struct Left {
+    name: &'static str,
+    /// The segments from the third on.
+    segments: Vec<Vec<u8>>,
+    /// The first byte that cannot be read, in the third.
+    offset: u64,
+    /// Why it cannot.
+    reason: WalStopReason,
+    /// Whether a crash alone leaves it: the next write, cut short in the segment that was
+    /// written last.
+    cut_short: bool,
+}
+
+/// Every way in which the first record of a log can be torn, one with a bad checksum, and a torn
+/// one that is not the first.
+fn left() -> Vec<Left> {
+    let torn = |seq, kept| records(seq, &[b"gamma"])[..kept].to_vec();
+    let whole = || records(36, &[b"alpha", b"beta"]);
+    let mut rotten = whole();
+    rotten[HEADER_LEN] ^= 1;
+    let left = |name, segments, cut_short| Left {
+        name,
+        segments,
+        offset: 0,
+        reason: WalStopReason::TornRecord,
+        cut_short,
+    };
+    let mut second = records(34, &[b"zeta"]);
+    let offset = second.len() as u64;
+    second.extend_from_slice(&torn(35, 7));
+    vec![
+        left("at the head", vec![torn(36, HEADER_LEN + 2)], true),
+        left(
+            "at the head, all but its header gone",
+            vec![torn(36, HEADER_LEN)],
+            true,
+        ),
+        left("its header torn", vec![torn(36, HEADER_LEN - 1)], true),
+        left("below the head", vec![torn(35, HEADER_LEN + 2)], false),
+        left("past the head", vec![torn(37, HEADER_LEN + 2)], false),
+        left(
+            "at the head, a segment after it",
+            vec![torn(36, HEADER_LEN + 2), whole()],
+            false,
+        ),
+        left(
+            "its header torn, a segment after it",
+            vec![torn(36, 7), whole()],
+            false,
+        ),
+        Left {
+            reason: WalStopReason::BadChecksum,
+            ..left("at the head, a bad checksum", vec![rotten], false)
+        },
+        Left {
+            offset,
+            ..left(
+                "below the head, a whole one before it, its header torn",
+                vec![second],
+                false,
+            )
+        },
+    ]
+}
+
+/// Opens the log with its head at 36, and drops it at once: what the open found, or
+/// for what damage it refused the log, and the segments that are there after it.
+fn open_once(
+    sim: &mut Sim,
+    env: &(impl Environment + 'static),
+    variant: Variant,
+    refuse_damage: bool,
+) -> (Result<Recovery, LogDamaged>, Vec<String>) {
+    let result = out();
+    let (env, r) = (env.clone(), result.clone());
+    env.clone().spawn("recover", async move {
+        let config = WalConfig {
+            refuse_damage,
+            ..config_at(variant, 36)
+        };
+        let opened = Wal::open(env.clone(), config).await;
+        let opened = opened.map(|(_, recovery)| recovery);
+        let opened = opened.map_err(|error| LogDamaged::from_io(&error).expect("damage"));
+        let names = env.fs().read_dir(Path::new(DIR)).await.unwrap();
+        let names = names.iter().map(|n| n.display().to_string()).collect();
+        *r.lock().unwrap() = Some((opened, names));
+    });
+    sim.run_for(Duration::from_millis(1));
+    take(&result)
+}
+
+/// D-266: the write that a crash cut short is no damage, also where the log begins with it. The
+/// open cuts it and gives its number again. A torn record that the tables hold, one behind
+/// records that are missing, one that is not in the last segment and a bad checksum are damage
+/// as before: an open that refuses damage touches nothing, and another one skips the segment and
+/// reads on. The variant takes the write that was cut short for damage too.
+#[test]
+fn a_torn_record_that_the_log_begins_with_is_judged_by_its_own_number() {
+    for variant in [Variant::Correct, Variant::TornFirstRecordIsDamage] {
+        for refuse in [true, false] {
+            for left in left() {
+                let of = format!("{}, {variant:?}, refuses {refuse}", left.name);
+                let mut sim = Sim::new(SimConfig::new(36));
+                let node = sim.add_node();
+                let env = sim.env(node);
+                let (segments, e) = (left.segments.clone(), env.clone());
+                env.spawn("setup", async move {
+                    for (segment, bytes) in (3..).zip(segments) {
+                        write_segment(&e, segment, bytes).await;
+                    }
+                });
+                sim.run_for(Duration::from_millis(1));
+                let on_disk = |sim: &Sim| {
+                    let path = segment_path(Path::new(DIR), 3);
+                    sim.durable_contents(node, &path).map(|bytes| bytes.len())
+                };
+                let before = on_disk(&sim);
+                let stop = WalStop {
+                    segment: 3,
+                    offset: left.offset,
+                    reason: left.reason,
+                };
+                let (opened, names) = open_once(&mut sim, &env, variant, refuse);
+                if left.cut_short && variant == Variant::Correct {
+                    let recovery = opened.expect(&of);
+                    assert_eq!(recovery.stop, Some(stop), "{of}");
+                    assert!(recovery.covered_stops.is_empty(), "{of}");
+                    assert_eq!((recovery.records.len(), recovery.next_seq), (0, 36), "{of}");
+                    assert_eq!(on_disk(&sim), Some(0), "{of}");
+                    assert_eq!(names, ["000003.wal", "000004.wal"], "{of}");
+                    // The next open finds nothing to stop at.
+                    let recovery = open_once(&mut sim, &env, variant, true).0.expect(&of);
+                    assert_eq!((recovery.stop, recovery.next_seq), (None, 36), "{of}");
+                    assert!(recovery.covered_stops.is_empty(), "{of}");
+                    continue;
+                }
+                assert_eq!(on_disk(&sim), before, "{of}");
+                let whole = left.segments.len() > 1;
+                if refuse {
+                    let damaged = LogDamaged {
+                        stop: None,
+                        covered: vec![stop],
+                    };
+                    assert_eq!(opened, Err(damaged), "{of}");
+                    assert_eq!(names.len(), left.segments.len(), "{of}");
+                } else {
+                    let recovery = opened.expect(&of);
+                    let resumed = whole.then_some(36);
+                    let skipped = CoveredStop {
+                        stop,
+                        from: (left.offset > 0).then_some(35),
+                        resumed,
+                    };
+                    assert_eq!(recovery.covered_stops, [skipped], "{of}");
+                    let read = if whole { 2 } else { 0 };
+                    assert_eq!(
+                        (recovery.stop, recovery.records.len()),
+                        (None, read),
+                        "{of}"
+                    );
+                    assert_eq!(recovery.next_seq, 36 + read as u64, "{of}");
+                }
+            }
+        }
+    }
+}
+
+/// D-266: a store that a snapshot has just built has a head past 1 and no segment. The crash cuts
+/// its first write short. The next one gets the same number, and both opens after it hold it.
+#[test]
+fn the_numbering_goes_on_at_the_head_after_a_torn_first_record() {
+    let mut sim = Sim::new(SimConfig::new(37));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    let appended = out();
+    let (e, a) = (env.clone(), appended.clone());
+    env.spawn("append", async move {
+        write_segment(&e, 1, records(36, &[b"gamma"])[..HEADER_LEN + 2].to_vec()).await;
+        let config = WalConfig {
+            refuse_damage: true,
+            ..config_at(Variant::Correct, 36)
+        };
+        let (wal, _) = Wal::open(e.clone(), config).await.unwrap();
+        let first = wal.append(Bytes::from("delta")).await.unwrap();
+        *a.lock().unwrap() = Some((first, wal.append(Bytes::from("epsilon")).await.unwrap()));
+    });
+    sim.run_for(Duration::from_millis(1));
+    assert_eq!(take(&appended), (36, 37));
+    for _ in 0..2 {
+        let recovery = open_once(&mut sim, &env, Variant::Correct, true).0.unwrap();
+        assert_eq!(recovery.records, ["delta", "epsilon"].map(Bytes::from));
+        assert_eq!((recovery.first_seq, recovery.next_seq), (36, 38));
+        assert_eq!((recovery.stop, recovery.covered_stops.len()), (None, 0));
     }
 }
 
