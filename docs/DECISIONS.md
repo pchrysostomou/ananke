@@ -48263,9 +48263,10 @@ right half from its split on. On 1,000 seeds 3 of 4,759 had one copy at some mom
 its store ([run](https://github.com/pchrysostomou/ananke/actions/runs/51984512584)). It can come about without a lost store: a
 model finds the order, and no sweep has shown it. No rule of this entry rests on that number.
 
-**Amended by D-255.** A directed run reaches `ReplicaForgetsPromise` at an install now. An old replica stands in the way
-of R's first snapshot there, the node votes for R while it refuses, and the replica that it makes afterwards must keep
-that promise.
+**Amended by D-255.** A directed run has a vote before an install now: an old replica stands in the way of R's first
+snapshot, and the node votes for R before it has a replica. It does not show the loss of that vote at the install either,
+for the reason given above. Two more tests of the host hold the vote, through a refused snapshot and through the deletion
+of the old replica.
 
 ---
 
@@ -48894,12 +48895,27 @@ answer is lost.
 | A refused snapshot for a replica that the node holds asks nobody | `an_install_onto_a_held_replica_is_refused_...` |
 | An old replica in the way of a new one, with and without a lost answer, and where R commits nothing without the node: R's replica is there within 1 s of the first refusal, within 2 s where the answer is lost, and within 1.3 s and 2.5 s where R needs the node. The node that waits misses each of them on many seeds | `an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once` |
 | Seed 612. As it was found, one question without an answer and no commit of range 27. As things stand, a refusal, a question, its proof, the deletion, the new replica and a commit, in this order | `an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep` |
-| A node that votes for R while the old replica still stands in the way makes R's replica with that promise: the first record of the new one says a term no older than the vote's. A node that forgets the promise is named by check 20 (D-251) | `a_vote_given_behind_an_old_replica_binds_the_replica_that_comes_after_it` |
+| R's leader crashes once the node has refused R's snapshot, and the node votes for the next one before it has a replica. It gets its replica, every check passes, and that replica's first record says a term no older than the vote's | `a_vote_given_behind_an_old_replica_binds_the_replica_that_comes_after_it` |
+| A refused snapshot of R leaves the vote that the node gave there, in memory and on the disk. A second candidate of that term gets none | `a_refused_snapshot_leaves_the_vote_that_the_node_gave_in_its_range` |
+| The deletion of the old replica leaves that vote too, and R's replica, made after it, starts in the vote's term with the vote | `a_deleted_replica_leaves_the_vote_given_behind_it_and_the_new_one_starts_with_that_vote` |
 
-The last one runs the shape in which R needs the node, over 1,000 seeds
-([run](https://github.com/pchrysostomou/ananke/actions/runs/52096559391)). On 939 the node refused R's snapshot, then
-voted, and then made its replica. On the other 61 the old replica was gone before the snapshot came. The node that
-forgets its promise is named on 288. The test asks for half of the seeds and for a tenth. Its row weighs 78.8, alone at
+The first of the last three ran over 1,000 seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096559391)).
+On 939 the node refused R's snapshot, then voted, and then made its replica. On the other 61 the old replica was gone
+before the snapshot came. On 360 of the 939 the old replica still stood at the node's last vote
+([run](https://github.com/pchrysostomou/ananke/actions/runs/52105004892)). The test asks for a vote on half of the seeds,
+and from 100 seeds on for one with the old replica still there.
+
+**That run does not hold the vote itself.** It stays green where each refusal, or the deletion, drops the promise from
+memory ([run](https://github.com/pchrysostomou/ananke/actions/runs/52102335805)). On 913 seeds there was one to drop, and
+a node reads it back from the disk at a start alone. But the next leader's snapshot brings the same term, so only the vote
+is lost. Nobody asks for it again, since R's old leader is down and the other voter is the one that has it. The two
+tests of the host have a second candidate, and each of these breaks turns one of them red. So do a break that takes the
+promise from the disk at the refusal, one that does so at the deletion, and a switch that forgets it
+([run](https://github.com/pchrysostomou/ananke/actions/runs/RUN_BREAKS)).
+
+**Check 20 names the node that forgets its promise** on 288 of the 1,000 seeds, and the test asks for a tenth. It is never
+the node that waits. It is R's other follower, which voted in R before it had applied the split. The split makes its
+replica in term 1, and a message of R's leader tells it the vote's term. The row of this test weighs 78.8, alone at
 1,000 seeds beside the reference test on two machines, by D-206's recipe
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/52097640095)).
 
@@ -49303,7 +49319,7 @@ rate on the sharded sweep, as §12 asks, and has it now, see 2.
 | a run of one node names no decoder: `alone`, `refused_whole`; the header of `split/twice.rs` from before its last node, as it was | the determinism test, by the scenario's name, where it reads the trace that a panic leaves |
 
 The runs, each with a green control but the last two of the determinism test: [the comparison](https://github.com/pchrysostomou/ananke/actions/runs/51979139308), whose
-last break is in the next one; [the learner and the deleted replica's answer](https://github.com/pchrysostomou/ananke/actions/runs/51980309478); [the draw](https://github.com/pchrysostomou/ananke/actions/runs/51980645213); [the
+page is red for its last break; that one is in the next run; [the learner and the deleted replica's answer](https://github.com/pchrysostomou/ananke/actions/runs/51980309478); [the draw](https://github.com/pchrysostomou/ananke/actions/runs/51980645213); [the
 determinism test](https://github.com/pchrysostomou/ananke/actions/runs/51984409089), with [its runs that name no decoder](https://github.com/pchrysostomou/ananke/actions/runs/51985709281) and [the header as it was](https://github.com/pchrysostomou/ananke/actions/runs/51982123029); and the correct
 sweep at a thousand seeds with [the rates](https://github.com/pchrysostomou/ananke/actions/runs/51979286043).
 
