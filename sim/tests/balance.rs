@@ -504,15 +504,15 @@ struct Pin<'a> {
 
 /// Three runs in which meta is behind a range's leader in the very round in which a rebalancer begins
 /// a move. The leader's word is what it goes by, and every check of the shape holds. A share of a tier
-/// can miss these moments, so the seeds are fixed. Each comes to its moment in 1, 5 and 22 rounds of its
-/// 308 to 384. Where the leader's word is spoiled, each fails for what it is pinned for:
+/// can miss these moments, so the seeds are fixed. Each comes to its moment in 1, 3 and 22 rounds of its
+/// 308 to 385. Where the leader's word is spoiled, each fails for what it is pinned for:
 ///
 /// - on seed 6 of the crash it moves a range whose change is over, and meta has the voters from before
 ///   that change. If no leader names a generation, it goes by those and asks for a move from a node
 ///   that has no replica any more;
-/// - on seed 4 a leader has committed the last configuration of a change and not applied it yet. The
+/// - on seed 14 a leader has committed the last configuration of a change and not applied it yet. The
 ///   change is still under way then, and only other ranges are moved. If a leader calls it over at the
-///   commit, that range is moved too, by the voters of before;
+///   commit, that range is moved too, by the voters of before, as on 31 of 300 seeds (52172311713);
 /// - on seed 49 with nothing in the way one replica more is where the leader says and not where meta
 ///   does. If no leader names a generation, two even nodes look uneven, and a replica goes there and
 ///   later back, as on 62 of 890 seeds (52148899446).
@@ -537,7 +537,7 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
         },
         Pin {
             shape: grown::Shape::Crash,
-            seed: 4,
+            seed: 14,
             moment: &|round| beside(round, Ahead::Unapplied),
             broken: RangeVariant::ChangeOverAtItsCommit,
             says: "a move of range 2 began",
