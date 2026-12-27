@@ -313,6 +313,43 @@ fn an_office_that_ends_leaves_no_move_without_an_end() {
     });
 }
 
+/// An operator takes a node out that has got half of its share, leads ranges and is about to get more.
+/// Its replicas go to the four others, the rebalancer says once that it is empty, nothing goes to it
+/// from the command on, and the four rest with 45 replicas and 15 leaders each, give or take one.
+#[test]
+fn a_node_that_is_to_go_is_emptied() {
+    drained(grown::Shape::Drain);
+}
+
+/// The same, and the leader of a range crashes that has just taken a move.
+#[test]
+fn a_node_that_is_to_go_is_emptied_although_a_leader_crashes() {
+    drained(grown::Shape::DrainAndLeader);
+}
+
+/// The runs in which an operator takes a node out.
+fn drained(shape: grown::Shape) {
+    let runs = sweep(grown_share(), |seed| {
+        let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let after = |at: ananke_env::Instant| {
+            let command = report.gone.map(|gone| gone.at);
+            command.map(|command| at.max(command).duration_since(command).as_millis())
+        };
+        let emptied = report.emptied();
+        println!(
+            "D {shape:?} {seed} {:?} left after {:?} empty after {:?} settled {:?} moves {} given up {}",
+            report.gone,
+            report.left_after().map(|after| after.as_millis()),
+            emptied.map(|at| at.and_then(after)),
+            report.settled_in().map(|after| after.as_millis()),
+            report.moves().len(),
+            report.abandoned(),
+        );
+        report.check(GROWN_BOUND)
+    });
+    verdict(&runs).expect("the node is emptied and the others rest");
+}
+
 /// `RebalancerIgnoresTheCap`: nothing in flight counts, so every round fills every slot, and the
 /// check of the cap says so, whatever another check says of the same run. Two empty nodes with two
 /// moves each are four at once in any case, so a rebalancer that forgot the cap alone, and not what a

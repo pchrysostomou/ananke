@@ -197,6 +197,15 @@ pub(crate) fn add(node: u64, address: impl ToString) -> Command {
     }
 }
 
+/// The operator's word that `node` at `address` is to go (Q8).
+// PROPOSED(D-NNN)
+pub(crate) fn remove(node: u64, address: impl ToString) -> Command {
+    Command::RemoveNode {
+        node,
+        address: Bytes::from(address.to_string()),
+    }
+}
+
 /// How the operator's move ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MoveResult {

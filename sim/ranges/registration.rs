@@ -1,6 +1,6 @@
 //! Q8 operator requests through the node's normal socket and Raft apply paths.
 
-use super::fixture::{Cluster, MoveResult, add, config, start, start_move};
+use super::fixture::{Cluster, MoveResult, add, config, remove, start, start_move};
 use super::*;
 
 impl Cluster {
@@ -18,13 +18,6 @@ impl Cluster {
     fn installed(&self, node: u64) -> bool {
         self.sim.trace().iter().any(|r| matches!(r.event,
             TraceEvent::RaftSnapshot { server, range: FIRST_RANGE, taken: false, .. } if server == node))
-    }
-}
-
-fn remove(node: u64, address: impl ToString) -> Command {
-    Command::RemoveNode {
-        node,
-        address: Bytes::from(address.to_string()),
     }
 }
 

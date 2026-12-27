@@ -26,7 +26,7 @@ pub mod changes;
 pub mod five;
 pub mod grown;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
@@ -351,17 +351,30 @@ fn even(led: &BTreeMap<u64, usize>) -> bool {
         .is_some_and(|(least, most)| most - least < 2)
 }
 
+/// The nodes that an operator had taken out by the end of `records`.
+// PROPOSED(D-NNN)
+fn taken_out(records: &[TraceRecord]) -> BTreeSet<u64> {
+    let out = records.iter().filter_map(|record| match record.event {
+        TraceEvent::NodeRemoved { node } => Some(node),
+        _ => None,
+    });
+    out.collect()
+}
+
 /// Whether the cluster of `records`, which has `nodes` nodes, comes to rest. The rebalancers began at
 /// `began`, and from `calm` on nothing was done to it. The balance check holds, and its window is
 /// open at the end, `bound` after `calm` or later. No hand-over is decided and no move begins once it
-/// is open, and no node ends with two leaders more than another.
+/// is open, and of the nodes that stay none ends with two leaders more than another.
 fn rests(
     records: &[TraceRecord],
     nodes: u64,
     [began, calm]: [Instant; 2],
     bound: Duration,
 ) -> Result<(), String> {
-    let mut balance = Balance::new(1..=NODES, bound, [After::Instant(began)]);
+    let out = taken_out(records);
+    let changes = out.iter().map(|node| After::Removed(*node));
+    let changes = changes.chain([After::Instant(began)]);
+    let mut balance = Balance::new(1..=NODES, bound, changes);
     balance.extend(records);
     balance.verdict()?;
     let window = balance.windows().last().map(|window| window.opened);
@@ -377,7 +390,8 @@ fn rests(
     if let Some(late) = late.find(|record| begins(&record.event)) {
         return Err(format!("no rest after {opened:?}: {late:?}"));
     }
-    let led = leads(records, nodes);
+    let mut led = leads(records, nodes);
+    led.retain(|node, _| !out.contains(node));
     let apart = || format!("a node rests with two leaders more than another: {led:?}");
     even(&led).then_some(()).ok_or_else(apart)
 }
