@@ -30,10 +30,13 @@ const MAKES: Duration = Duration::from_micros(2_400);
 /// store before the core is there. Asked every millisecond on 200 seeds, a node first named one 18
 /// to 79 ms after the event. A larger range takes longer.
 const INSTALLS: Duration = Duration::from_millis(118);
-/// How long after the event of its removal the node may still name a replica, as it was: the event
-/// is traced at the deletion's switch, and the node's tables are changed when the engine has
-/// ended it. Asked every millisecond on 20 seeds, a node named it for up to 4.98 ms.
-const LEAVES: Duration = Duration::from_millis(7);
+/// How long after the event of its removal the node may still name a replica, as it was. The engine
+/// traces the event at the switch to a manifest without the replica's data, and then deletes the tables
+/// and the log segments that held them. The task that collects the replica waits for that deletion, and
+/// takes the replica out of the node's tables in the step after it. Asked every millisecond on 1,000
+/// seeds, a node named one for up to 7.03 ms (52143714170). The bound is half as long again. A node that
+/// forgot a replica 50 ms late is named on the 20 seeds of the test (52145572797).
+const LEAVES: Duration = Duration::from_micros(10_540);
 /// How long after a replica has applied the last configuration of a change the node may still say
 /// that the change is under way: the core hears of the apply in a step of its own, which waits while
 /// what an earlier step wrote is not durable. Asked every millisecond on 1,000 seeds, a node said so
