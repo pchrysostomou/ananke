@@ -985,12 +985,16 @@ pub struct Report {
     pub recovery_seeks: u64,
     /// The whole trace.
     pub records: Vec<TraceRecord>,
+    /// The places among the records where a checkpoint was opened beside the store: that log is
+    /// another one.
+    pub beside: Vec<usize>,
     /// The trace as moirae JSONL.
     pub jsonl: String,
 }
 
 impl Report {
-    /// The first violation across the epochs, naming the seed and the variant.
+    /// The first violation across the epochs, naming the seed and the variant. Last comes the
+    /// rule over the whole trace, [`manifests_behind_the_log`](crate::manifests_behind_the_log).
     ///
     /// # Errors
     ///
@@ -1012,7 +1016,11 @@ impl Report {
                 self.seed, self.variant, refusal.after_crash
             ));
         }
-        Ok(())
+        // D-266
+        let own = self.records.iter().enumerate();
+        let own = own.filter(|(at, _)| !self.beside.contains(at));
+        crate::manifests_behind_the_log(own.map(|(_, record)| record))
+            .map_err(|violation| format!("seed {} {:?}: {violation}", self.seed, self.variant))
     }
 
     /// Whether the trace has an event matching `f`.
@@ -1063,6 +1071,7 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
     let (mut checkpoints_verified, mut checkpoints_damaged) = (0u64, 0u64);
     let mut span_checkpoints_verified = 0u64;
     let mut install_outcomes = InstallOutcomes::default();
+    let mut beside = Vec::new();
     for crash in 0..=schedule.crashes {
         let before_open = sim.trace().len();
         let dir = Path::new(DIR);
@@ -1952,12 +1961,16 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
                 checkpoints_damaged += 1;
                 continue;
             }
+            let from = sim.trace_len();
             if let Some(epoch) = epochs.last_mut()
                 && epoch.verdict.is_ok()
                 && let Err(violation) = check_checkpoint(&mut sim, node, &schedule, &checkpoint)
             {
                 epoch.verdict = Err(violation);
             }
+            let opened = sim.trace().into_iter().enumerate().skip(from);
+            let opened = opened.filter(|(_, r)| matches!(r.event, TraceEvent::WalRecovered { .. }));
+            beside.extend(opened.map(|(at, _)| at));
             if checkpoint.span {
                 span_checkpoints_verified += 1;
             } else {
@@ -2075,6 +2088,7 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
         unsynced,
         checkpoints_taken,
         checkpoints_verified,
+        beside,
         span_checkpoints_verified,
         reads_unjudged_for_installs,
         checkpoints_damaged,
@@ -2133,10 +2147,12 @@ fn open(
     schedule: &Schedule,
     variant: Variant,
 ) -> std::io::Result<(Db, EngineRecovery)> {
-    let env = sim.env(node);
-    let opened: Opened = Arc::default();
-    let o = opened.clone();
-    let config = EngineConfig {
+    open_as(sim, node, swept(schedule, variant))
+}
+
+/// The engine that the sweep opens.
+fn swept(schedule: &Schedule, variant: Variant) -> EngineConfig {
+    EngineConfig {
         dir: PathBuf::from(DIR),
         memtable_bytes: schedule.memtable_bytes,
         segment_bytes: schedule.segment_bytes,
@@ -2154,7 +2170,17 @@ fn open(
         // D-044: the engine sweep judges every recovery by its oracle
         // and runs on past a loss, so it keeps flushing.
         quiesce_on_loss: false,
-    };
+    }
+}
+
+fn open_as(
+    sim: &mut Sim,
+    node: NodeId,
+    config: EngineConfig,
+) -> std::io::Result<(Db, EngineRecovery)> {
+    let env = sim.env(node);
+    let opened: Opened = Arc::default();
+    let o = opened.clone();
     env.clone().spawn("engine-open", async move {
         let opened = Engine::open(env, config)
             .await
@@ -3012,4 +3038,179 @@ fn spawn_clients(sim: &Sim, node: NodeId, db: Db, schedule: &Schedule, model: &S
             }
         });
     }
+}
+
+/// How often the node of [`run_crash_alone`] crashes.
+pub const CRASHES_ALONE: usize = 6;
+
+/// What [`run_crash_alone`] built and traced.
+#[derive(Clone, Debug)]
+pub struct CrashAlone {
+    /// The seed.
+    pub seed: u64,
+    /// The engine.
+    pub variant: Variant,
+    /// Why the store was refused at an open after a crash, which ends the run.
+    pub refused: Option<String>,
+    /// What an open did not hold, which ends the run too.
+    pub lost: Option<String>,
+    /// The records of the whole run.
+    pub records: Vec<TraceRecord>,
+}
+
+impl CrashAlone {
+    /// That every open succeeded and held what was synced, and that no manifest was ahead of the
+    /// log.
+    ///
+    /// # Errors
+    ///
+    /// What was not so, with the seed and the engine.
+    pub fn check(&self) -> Result<(), String> {
+        let of = format!("seed {} {:?}", self.seed, self.variant);
+        if let Some(refused) = &self.refused {
+            return Err(format!("{of}: a crash alone cost the store: {refused}"));
+        }
+        if let Some(lost) = &self.lost {
+            return Err(format!("{of}: {lost}"));
+        }
+        crate::manifests_behind_the_log(&self.records).map_err(|ahead| format!("{of}: {ahead}"))
+    }
+
+    /// How many crashes tore a record of the log.
+    #[must_use]
+    pub fn torn(&self) -> usize {
+        let wal = |path: &Path| path.extension().is_some_and(|extension| extension == "wal");
+        let records = self.records.iter();
+        records
+            .filter(|r| matches!(&r.event, TraceEvent::WriteTorn { path, .. } if wal(path)))
+            .count()
+    }
+}
+
+/// The writes of [`run_crash_alone`], numbered from 1 as the log numbers them.
+#[derive(Default)]
+struct Written {
+    writes: Vec<(Bytes, Bytes)>,
+    /// The last write that asked for a sync and was acknowledged.
+    acknowledged: usize,
+}
+
+/// **A crash alone never costs a store** (D-266), on one seed: an engine that refuses a damaged
+/// log, small memtables, two writers of which few or many writes ask for a sync, and a disk that
+/// keeps each sync and lets no bit rot. The node crashes [`CRASHES_ALONE`] times, each time at a
+/// drawn moment, and a crash tears what was not synced. Each open after it has to succeed, and to
+/// hold the writes in their order up to one, which is not before the last synced one.
+#[must_use]
+pub fn run_crash_alone(seed: u64, variant: Variant) -> CrashAlone {
+    let schedule = Schedule {
+        memtable_bytes: 512,
+        ..Schedule::default()
+    };
+    let mut config = SimConfig::new(seed);
+    (config.fs.latency_min, config.fs.latency_max) = schedule.io_latency;
+    let mut sim = Sim::with_panic_decoder(config, &bytes_decoder);
+    let node = sim.add_node();
+    let mut harness = moirae_sched::stream(seed, "harness");
+    let one_in = 1 + harness.below(16);
+    let written: Arc<Mutex<Written>> = Arc::default();
+    let (mut refused, mut lost) = (None, None);
+    for crash in 0..=CRASHES_ALONE {
+        let config = EngineConfig {
+            refuse_log_damage: true,
+            allow_head_gap: false,
+            allow_manifest_fallback: false,
+            ..swept(&schedule, variant)
+        };
+        let (db, recovery) = match open_as(&mut sim, node, config) {
+            Ok(opened) => opened,
+            Err(error) => {
+                refused = Some(error.to_string());
+                break;
+            }
+        };
+        let held = usize::try_from(recovery.wal.next_seq - 1).expect("small");
+        lost = holds(&mut sim, node, &db, &written, held).err();
+        if lost.is_some() || crash == CRASHES_ALONE {
+            break;
+        }
+        for _ in 0..2 {
+            let env = sim.env(node);
+            env.clone().spawn(
+                "writer",
+                write_alone(env, db.clone(), written.clone(), one_in),
+            );
+        }
+        drop(db);
+        let longest = u64::try_from(schedule.run_max.as_nanos()).expect("small");
+        sim.run_for(Duration::from_nanos(harness.below(longest)));
+        sim.crash(node);
+        sim.restart(node);
+    }
+    CrashAlone {
+        seed,
+        variant,
+        refused,
+        lost,
+        records: sim.trace(),
+    }
+}
+
+/// One writer of [`run_crash_alone`]: a write at a time, of which one in `one_in` asks for a sync.
+async fn write_alone(env: SimEnv, db: Db, written: Arc<Mutex<Written>>, one_in: u64) {
+    let written = || written.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let (key, sync) = (key(env.rng().below(KEYS)), env.rng().below(one_in) == 0);
+        let write = {
+            let mut written = written();
+            let value = Bytes::from(format!("{:032}", written.writes.len() + 1));
+            let mut batch = WriteBatch::new();
+            batch.put(key.clone(), value.clone());
+            written.writes.push((key, value));
+            db.write(batch, sync)
+        };
+        let seq = write.await.expect("the disk fails no call");
+        if sync {
+            let mut written = written();
+            let seq = usize::try_from(seq).expect("small");
+            written.acknowledged = written.acknowledged.max(seq);
+        }
+        env.clock()
+            .sleep(Duration::from_micros(env.rng().below(200)))
+            .await;
+    }
+}
+
+/// That the store, which holds the writes through number `held`, holds those and all that were
+/// synced. The writes after `held` are gone, and their numbers are given again.
+fn holds(
+    sim: &mut Sim,
+    node: NodeId,
+    db: &Db,
+    written: &Arc<Mutex<Written>>,
+    held: usize,
+) -> Result<(), String> {
+    let synced = sim
+        .trace()
+        .iter()
+        .fold(0, |synced, record| match record.event {
+            TraceEvent::WalSynced { up_to, .. } => synced.max(up_to),
+            _ => synced,
+        });
+    let expected: BTreeMap<Bytes, Value> = {
+        let mut written = written.lock().unwrap_or_else(PoisonError::into_inner);
+        let synced = usize::try_from(synced).expect("small");
+        let synced = synced.max(written.acknowledged);
+        if held < synced {
+            return Err(format!(
+                "write {synced} was synced, and write {held} is the last held"
+            ));
+        }
+        written.writes.truncate(held);
+        let writes = written.writes.iter().cloned();
+        writes
+            .map(|(key, value)| (key, Value::Live(value)))
+            .collect()
+    };
+    let model = SharedModel::default();
+    check_state(sim, node, db, expected, held, false, &model)
 }

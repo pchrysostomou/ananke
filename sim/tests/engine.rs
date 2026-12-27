@@ -864,6 +864,47 @@ fn a_span_checkpoint_without_syncs_is_caught() {
 }
 
 /// The negative controls: each known bug is caught on some seed.
+/// A crash with nothing else wrong tears records that no sync covered, and never one that a
+/// manifest names as flushed: the store opens after every crash, and holds what was synced. The
+/// engine whose flush does not ask the log for a sync loses the whole store to a crash alone.
+// D-266
+#[test]
+fn a_crash_alone_never_costs_a_store() {
+    let runs = sweep(seeds(), |seed| {
+        let run = engine::run_crash_alone(seed, Variant::Correct);
+        (run.check(), run.torn())
+    });
+    let torn = runs.iter().filter(|(_, torn)| *torn > 0).count();
+    println!(
+        "a crash tore a record of the log on {torn} of {} seeds",
+        seeds()
+    );
+    let verdicts: Vec<_> = runs.into_iter().map(|(checked, _)| checked).collect();
+    if let Err(violation) = verdict(&verdicts) {
+        panic!("{violation}");
+    }
+    assert!(torn > 0);
+}
+
+/// The pair of the test above.
+// D-266
+#[test]
+fn a_flush_ahead_of_the_log_costs_a_store_at_a_crash_alone() {
+    let refused: Vec<String> = sweep(seeds(), |seed| {
+        engine::run_crash_alone(seed, Variant::FlushAheadOfTheLog).refused
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    println!(
+        "the store was refused on {} of {} seeds: {:?}",
+        refused.len(),
+        seeds(),
+        refused.first()
+    );
+    assert!(!refused.is_empty());
+}
+
 fn is_caught(variant: Variant) {
     let caught: Vec<String> = sweep(released_seeds(), |seed| {
         engine::run(seed, variant)
