@@ -9,7 +9,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::lean::{lean, same_run};
 use ananke_sim::resets::Resets;
-use ananke_sim::{membership, raft, shard};
+use ananke_sim::{membership, r#move, raft, shard};
 
 /// What a scenario's report is asked here.
 trait Judged {
@@ -34,6 +34,13 @@ impl Judged for membership::Report {
     }
 }
 
+/// A move of a range to a new node, judged by the Raft checks, of which check 13 is one.
+impl Judged for r#move::HeldMove {
+    fn judged(&self) -> (&[TraceRecord], Result<(), String>) {
+        (&self.records, self.raft_checks().verdict())
+    }
+}
+
 /// Runs `scenario` with a whole trace and with a lean one, and gives the verdict of both.
 fn both_ways<R: Judged>(name: &str, scenario: impl Fn() -> R) -> Result<(), String> {
     let (whole, short) = (scenario(), lean(&scenario));
@@ -47,31 +54,54 @@ fn both_ways<R: Judged>(name: &str, scenario: impl Fn() -> R) -> Result<(), Stri
     verdict
 }
 
+/// The first eight seeds whose schedule has no fault that a watcher of the messages' bytes aims.
+fn seeds_that_run_lean(draw: fn(u64) -> raft::Schedule) -> Vec<u64> {
+    let aimed = |fault: &raft::Fault| matches!(fault, raft::Fault::CrashInstalling { .. });
+    let runs = (0..).filter(|seed| !draw(*seed).faults.iter().any(aimed));
+    runs.take(8).collect()
+}
+
 /// The correct system, on a seed of each sweep.
 #[test]
 fn a_run_of_each_sweep_is_the_same_with_a_lean_trace() {
     let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
     let correct = Variants::correct;
+    let one_group = seeds_that_run_lean(raft::Schedule::draw)[0];
+    let on_the_node = seeds_that_run_lean(raft::Schedule::draw_on_the_node)[0];
     let verdicts = [
-        both_ways("raft", || raft::run(0, correct())),
-        both_ways("node", || raft::run_on_the_node(0, correct(), node, range)),
+        both_ways("raft", || raft::run(one_group, correct())),
+        both_ways("node", || {
+            raft::run_on_the_node(on_the_node, correct(), node, range)
+        }),
         both_ways("sharded", || shard::run(0)),
         both_ways("membership", || membership::run(0, correct())),
     ];
     assert_eq!(verdicts, [const { Ok(()) }; 4]);
 }
 
-/// Ten broken variants. Each is caught on one of the first seeds, and wherever it is caught or
-/// not, the lean trace has the same verdict in the same words.
+/// Ten broken variants, one of them on two systems. Each is caught on one of the first seeds, and
+/// wherever it is caught or not, the lean trace has the same verdict in the same words. The timer
+/// check catches [`Variant::ResetTimerOnAnyRpc`] and check 13 catches
+/// [`RangeVariant::JointBeforeCaughtUp`]: the two checks that read a summary.
 #[test]
 fn a_broken_variant_is_caught_the_same_on_a_lean_trace() {
     let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
     let mut missed = Vec::new();
-    let mut ask = |name: String, run: &dyn Fn(u64) -> Result<(), String>| {
-        if (0..8).all(|seed| run(seed).is_ok()) {
+    let mut ask = |name: String, seeds: &[u64], run: &dyn Fn(u64) -> Result<(), String>| {
+        let said = |seed: &u64| Some((*seed, run(*seed).err()?));
+        let caught: Vec<(u64, String)> = seeds.iter().filter_map(said).collect();
+        let first = caught.first().map(|(seed, why)| (seed, why.lines().next()));
+        println!(
+            "{name}: caught both ways on {} of {}, first {first:?}",
+            caught.len(),
+            seeds.len()
+        );
+        if caught.is_empty() {
             missed.push(name);
         }
     };
+    let one_group = seeds_that_run_lean(raft::Schedule::draw);
+    let on_the_node = seeds_that_run_lean(raft::Schedule::draw_on_the_node);
     for variant in [
         Variant::SendBeforePersist,
         Variant::ApplyBeforeCommit,
@@ -80,60 +110,68 @@ fn a_broken_variant_is_caught_the_same_on_a_lean_trace() {
         Variant::CountOlderTermForCommit,
     ] {
         let name = format!("{variant:?}");
-        ask(name.clone(), &|seed| {
+        ask(name.clone(), &one_group, &|seed| {
             both_ways(&name, || raft::run(seed, variant))
         });
     }
-    for variant in [
-        NodeVariant::ApplyWaitsForEveryRange,
-        NodeVariant::RefuseOneRangeOnly,
+    let waits = NodeVariants::of(&[NodeVariant::ApplyWaitsForEveryRange]);
+    let resets = Variants::from(Variant::ResetTimerOnAnyRpc);
+    for (name, raft_variants, node_variants) in [
+        ("ApplyWaitsForEveryRange", Variants::correct(), waits),
+        ("ResetTimerOnAnyRpc on the node", resets, node),
     ] {
-        let name = format!("{variant:?}");
-        ask(name.clone(), &|seed| {
-            both_ways(&name, || {
-                raft::run_on_the_node(seed, Variants::correct(), variant.into(), range)
+        ask(name.to_owned(), &on_the_node, &|seed| {
+            both_ways(name, || {
+                raft::run_on_the_node(seed, raft_variants, node_variants, range)
             })
         });
     }
+    let early = RangeVariants::of(&[RangeVariant::JointBeforeCaughtUp]);
+    ask("JointBeforeCaughtUp".to_owned(), &[0, 1], &|seed| {
+        both_ways("JointBeforeCaughtUp", || r#move::crash_stayer(seed, early))
+    });
     for variant in [
         RangeVariant::UninitialisedReplicaVotes,
         RangeVariant::SplitLeavesGap,
         RangeVariant::ApplyIgnoresSpan,
     ] {
-        let name = format!("{variant:?}");
-        ask(name.clone(), &|seed| {
+        let (name, broken) = (format!("{variant:?}"), RangeVariants::of(&[variant]));
+        ask(name.clone(), &[0, 1, 2, 3, 4, 5, 6, 7], &|seed| {
             both_ways(&name, || {
-                shard::run_of(seed, Variants::correct(), node, variant.into())
+                shard::run_of(seed, Variants::correct(), node, broken)
             })
         });
     }
     assert_eq!(missed, Vec::<String>::new(), "caught on no seed");
 }
 
+/// What the refusal of a lean run says, for a run that is refused.
+fn refused(name: &str, run: impl FnOnce()) -> String {
+    let why = catch_unwind(AssertUnwindSafe(run)).expect_err(name);
+    why.downcast_ref::<String>().expect("words").clone()
+}
+
 /// Each reader that needs more of a message than its summary is asked once.
 #[test]
 fn a_reader_that_needs_the_bytes_refuses_a_lean_trace() {
     let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
-    let report = lean(|| raft::run_on_the_node(0, Variants::correct(), node, range));
-    let readers: [(&str, &dyn Fn()); 6] = [
+    let seed = seeds_that_run_lean(raft::Schedule::draw_on_the_node)[0];
+    let report = lean(|| raft::run_on_the_node(seed, Variants::correct(), node, range));
+    let readers: [(&str, &dyn Fn()); 5] = [
         ("placeholders_of", &|| {
             drop(raft::placeholders_of(&report.records))
         }),
         ("frames_carried", &|| drop(report.frames_carried())),
-        ("install_stream_terms", &|| {
-            drop(report.install_stream_terms())
-        }),
         ("retakes_under_streams", &|| {
             drop(report.retakes_under_streams())
         }),
         ("reseed_episodes", &|| drop(report.reseed_episodes())),
         ("duplicate_chunk_loop", &|| {
-            drop(report.duplicate_chunk_loop(1, 1, 2))
+            drop(report.duplicate_chunk_loop(1, 1, 2, report.last_heal))
         }),
     ];
     for (name, reader) in readers {
-        let refused = catch_unwind(AssertUnwindSafe(reader)).expect_err(name);
-        let said = refused.downcast_ref::<String>().expect("words");
+        let said = refused(name, reader);
         assert!(
             said.contains("needs the bytes of each message"),
             "{name}: {said}"

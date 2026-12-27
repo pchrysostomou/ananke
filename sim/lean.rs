@@ -35,7 +35,9 @@ pub fn kind_of(said: &Said) -> &'static str {
 }
 
 /// What a lean trace keeps of `frame`: the summary of its Raft messages. A client's packet, and
-/// whatever else does not decode to the last message, keeps its bytes.
+/// whatever else does not decode to the last message, keeps its bytes. So does a frame with the
+/// final chunk of a snapshot: the pre-vote checks read there which snapshot a server was given
+/// ([`crate::raft::Report::install_stream_terms`]), and there is one such chunk for an install.
 #[must_use]
 pub fn sum_up(frame: &Bytes) -> Payload {
     let whole = || Payload::Whole(frame.clone());
@@ -54,11 +56,21 @@ pub fn sum_up(frame: &Bytes) -> Payload {
             _ => return whole(),
         }
     };
+    if frames
+        .iter()
+        .any(|(_, frame)| ends_a_snapshot(&frame.message))
+    {
+        return whole();
+    }
     let said = frames.iter().map(|(range, frame)| said_of(*range, frame));
     let Some(said) = said.collect::<Option<Vec<_>>>() else {
         return whole();
     };
     Payload::Lean(Summary::new(frame.len(), named, &said))
+}
+
+fn ends_a_snapshot(message: &Message) -> bool {
+    matches!(message, Message::InstallSnapshot { done: true, .. })
 }
 
 fn said_of(range: u64, frame: &Frame) -> Option<Said> {
@@ -144,7 +156,7 @@ pub fn same_run(whole: &[TraceRecord], lean: &[TraceRecord]) -> Result<(), Strin
                 "the lean trace ends before record {index}: {one:?}"
             ));
         };
-        let same = match (&one.event, &other.event) {
+        let differs = match (&one.event, &other.event) {
             (
                 TraceEvent::MessageSent {
                     id,
@@ -158,15 +170,17 @@ pub fn same_run(whole: &[TraceRecord], lean: &[TraceRecord]) -> Result<(), Strin
                     to: t,
                     payload: kept,
                 },
-            ) => {
-                let places =
-                    (one.at, one.decided, one.node) == (other.at, other.decided, other.node);
-                places && (id, from, to) == (i, f, t) && says_the_same(payload, kept)
+            ) if (one.at, one.decided, one.node, id, from, to)
+                == (other.at, other.decided, other.node, i, f, t) =>
+            {
+                summary_differs(payload, kept)
             }
-            _ => one == other,
+            _ => (one != other).then(|| "another record".to_owned()),
         };
-        if !same {
-            return Err(format!("record {index} differs: {one:?} against {other:?}"));
+        if let Some(differs) = differs {
+            return Err(format!(
+                "record {index} differs, {differs}: {one:?} against {other:?}"
+            ));
         }
     }
     match lean.next() {
@@ -175,19 +189,73 @@ pub fn same_run(whole: &[TraceRecord], lean: &[TraceRecord]) -> Result<(), Strin
     }
 }
 
-/// Whether what a lean trace kept says of each message what its bytes say. It decodes the bytes
-/// by itself, so a summary that leaves a message out, or gives it another range, is found.
-fn says_the_same(bytes: &Payload, kept: &Payload) -> bool {
-    let Some(summary) = kept.summary() else {
-        return bytes == kept;
-    };
+/// What a lean trace kept of a frame that its bytes do not say, in words. The bytes are read here
+/// by themselves and not through [`said_of`], so that a summary which leaves a message out, or says
+/// anything else of one, is found.
+fn summary_differs(bytes: &Payload, kept: &Payload) -> Option<String> {
     let messages = messages_of(bytes);
-    bytes.wire_len() == summary.frame_len()
-        && messages.len() == summary.said().count()
-        && messages
-            .iter()
-            .zip(summary.said())
-            .all(|((range, message), said)| {
-                (*range, message.kind(), message.term()) == (said.range, kind_of(&said), said.term)
-            })
+    let sent = messages.len();
+    let ends = messages.iter().any(|(_, one)| ends_a_snapshot(one));
+    let Some(summary) = kept.summary() else {
+        if bytes != kept {
+            return Some("other bytes".to_owned());
+        }
+        return (sent > 0 && !ends).then(|| format!("it keeps the bytes of {sent} messages"));
+    };
+    if ends {
+        return Some("the final chunk of a snapshot is only summed up".to_owned());
+    }
+    let (len, bytes_len) = (summary.frame_len(), bytes.wire_len());
+    if len != bytes_len {
+        return Some(format!("a length of {len} for {bytes_len}"));
+    }
+    let (named, senders) = named_and_senders(bytes.bytes());
+    if named != summary.named() {
+        let kept = summary.named();
+        return Some(format!("it names {kept:?} as its receiver for {named:?}"));
+    }
+    let count = summary.said().count();
+    if (sent, senders.len()) != (count, count) {
+        return Some(format!("a summary of {count} messages for {sent}"));
+    }
+    for (place, said) in summary.said().enumerate() {
+        let ((range, message), sender) = (&messages[place], senders[place]);
+        let store = match message {
+            Message::AppendEntriesResponse { incarnation, .. }
+            | Message::InstallSnapshotResponse {
+                incarnation,
+                status: SnapshotStatus::Installed,
+                ..
+            } => Some(*incarnation),
+            _ => None,
+        };
+        let resets = ["append-entries", "install-snapshot"].contains(&message.kind());
+        let parts = [
+            ("range", said.range == *range),
+            ("sender", said.from == sender),
+            ("kind", kind_of(&said) == message.kind()),
+            ("term", said.term == message.term()),
+            ("store", said.store == store),
+            ("rule for a timer", said.resets == resets),
+            ("staleness", said.stale == message.answers_an_earlier_term()),
+        ];
+        if let Some((part, _)) = parts.iter().find(|(_, same)| !same) {
+            return Some(format!(
+                "message {place} has another {part}: {said:?} for {message:?}"
+            ));
+        }
+    }
+    None
+}
+
+/// The server that a frame names as the one it is for, and the sender of each of its messages.
+fn named_and_senders(frame: &Bytes) -> (Option<u64>, Vec<u64>) {
+    if let Ok(one) = Frame::decode(frame.clone()) {
+        return (None, vec![one.from.0]);
+    }
+    let Ok(batch) = ananke_shard::decode(frame) else {
+        return (None, Vec::new());
+    };
+    let senders = batch.messages.iter().map(|tagged| tagged.frame.from.0);
+    (batch.to.map(|server| server.0), senders.collect())
 }

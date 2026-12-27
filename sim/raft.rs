@@ -6648,6 +6648,11 @@ impl Report {
                         let Some(delivered_at) = pending.remove(id) else {
                             continue;
                         };
+                        // D-NNN: a frame with a final chunk has its bytes in a lean trace too
+                        // (`crate::lean::sum_up`), so one that is summed up has none.
+                        if payload.summary().is_some() {
+                            continue;
+                        }
                         let stream =
                             messages_of(payload)
                                 .into_iter()
