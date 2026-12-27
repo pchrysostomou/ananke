@@ -229,10 +229,12 @@ pub fn client_addr(n: u64) -> SocketAddr {
 
 /// The operator's address for its `n`th request (1-based): one socket per
 /// request, so a second trial's transfer does not depend on the first socket's
-/// fate.
+/// fate. The number has two bytes of the address, since an operator who asks every few
+/// milliseconds asks more than 255 times (D-NNN).
 #[must_use]
 pub fn admin_addr(n: u64) -> SocketAddr {
-    SocketAddr::from(([10, 0, 2, u8::try_from(n).expect("small")], 7000))
+    let [high, low] = u16::try_from(n).expect("small").to_be_bytes();
+    SocketAddr::from(([10, high, 2, low], 7000))
 }
 
 /// The burst client's address for the schedule's `n`th Figure 8 driver (1-based):
@@ -13292,6 +13294,30 @@ mod tests {
         assert_eq!(server_of(elsewhere), None);
         assert_eq!(server_of(SocketAddr::from(([10, 0, 0, 0], 7000))), None);
         assert_eq!(server_of(SocketAddr::from(([0_u8; 16], 7000))), None);
+    }
+
+    /// No two requests of an operator share an address, and none has a server's, a client's or a driver's. The first
+    /// 255 have the addresses that they had when the number was one byte.
+    // D-NNN
+    #[test]
+    fn each_request_of_an_operator_has_an_address_of_its_own() {
+        let mut taken = BTreeSet::new();
+        for (n, last) in (1..).zip(1..=u8::MAX) {
+            assert_eq!(
+                admin_addr(n),
+                SocketAddr::from(([10, 0, 2, last], 7000)),
+                "request {n}"
+            );
+            taken.extend([
+                server_addr(n),
+                client_addr(n),
+                burst_addr(n),
+                spread_addr(n),
+            ]);
+        }
+        for n in 1..=u64::from(u16::MAX) {
+            assert!(taken.insert(admin_addr(n)), "request {n}");
+        }
     }
 
     /// A report around `records` and `isolations`, three servers whose clocks run

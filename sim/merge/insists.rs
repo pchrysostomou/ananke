@@ -29,7 +29,7 @@ use ananke_shard::server::{ServerConfig, merge_client};
 use ananke_shard::system::META_RANGE;
 use bytes::Bytes;
 
-use super::coordinated::{STUCK, WAIT, begins};
+use super::coordinated::{STUCK, WAIT, begins, leads};
 use super::{FINE, LEFT, Pair, RIGHT, Report};
 use crate::raft;
 use crate::ranges::{NODES, fixture};
@@ -52,6 +52,9 @@ pub struct Insisted {
     pub asked: usize,
     /// How many of his requests nobody has answered.
     pub unanswered: usize,
+    /// The last server that took the right range's lead after his first request and before the attempt began, if one
+    /// did.
+    pub led_next: Option<u64>,
 }
 
 impl Pair {
@@ -59,6 +62,9 @@ impl Pair {
     /// the attempt is over, whose steps the trace has from its record `from` on.
     fn insists(mut self, from: usize, begun: Option<u64>) -> Insisted {
         let begun = begun.unwrap_or_else(|| self.asks_every(EVERY));
+        let since = self.cluster.sim.trace_from(from);
+        let before = since.iter().take_while(|record| begins(record).is_none());
+        let led_next = before.filter_map(|record| leads(record, RIGHT)).last();
         self.cluster.sim.heal();
         self.freed(from, begun, 3);
         self.run_for(Duration::from_secs(1));
@@ -69,6 +75,7 @@ impl Pair {
             unanswered: answers
                 .filter(|said| said.lock().unwrap().is_none())
                 .count(),
+            led_next,
             run: self.end(),
         }
     }
@@ -126,7 +133,7 @@ fn stands(record: &TraceRecord, range: u64) -> Option<(u64, u64)> {
 }
 
 /// Node 3 leads the left range and node 2 the right one. Nobody hears node 2 from the operator's first request until
-/// the attempt begins.
+/// the attempt begins. So it begins once another server has taken the right range's lead ([`Insisted::led_next`]).
 #[must_use]
 pub fn while_cut_off(seed: u64) -> Insisted {
     let mut pair = Pair::placed(seed, RangeVariants::correct(), 3, |_| WAIT);

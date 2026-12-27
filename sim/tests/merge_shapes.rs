@@ -490,12 +490,18 @@ fn of_the_run(seed: u64, shape: &Insisted) -> (u64, usize, usize, Option<String>
 
 /// **All who want one merge share one question** (SHARD.md §6). An operator asks every 5 ms while nobody hears the
 /// right range's leader, so what that server is asked waits there until its office ends. One question is out at
-/// any moment, to meta or to the right range. Each request is answered, and the merge begins in the end.
+/// any moment, to meta or to the right range. Each request is answered, and the merge begins in the end, once
+/// another server leads the right range.
 // ananke#420
 #[test]
 fn requests_for_one_merge_share_one_question_also_to_a_leader_that_is_cut_off() {
     let shown = sweep(seeds(), |seed| {
         let shape = while_cut_off(seed);
+        assert!(
+            matches!(shape.led_next, Some(1 | 3)),
+            "seed {seed}: the attempt began without another leader of the right range: {:?}",
+            shape.led_next
+        );
         let most = questions_at_once(&shape.run.records);
         (most, of_the_run(seed, &shape))
     });
