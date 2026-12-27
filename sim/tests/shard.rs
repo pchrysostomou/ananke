@@ -5103,7 +5103,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 
     let mut trips =
         |case: &str, records: Vec<TraceRecord>, broke: &dyn Fn(&shard::RightHalf) -> bool| {
-            report.checked.records = records;
+            report.checked.records = records.into();
             let halves = report.right_halves();
             let half = &halves[&range];
             assert!(
@@ -5120,7 +5120,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 
     // D-251: one voter able to vote, and a placeholder whose vote makes the majority: the trace as
     // it was found, which has #220's own shape.
-    trips("a placeholder's vote", found.clone(), &|half| {
+    trips("a placeholder's vote", found.to_vec(), &|half| {
         half.excused() && half.can_elect()
     });
 
@@ -5457,7 +5457,7 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
 
     // Where node 2 never made the range, nobody is left to stand, and the exception stands by
     // D-142's reading alone: node 3's replica, quarantined under D-130, is one of its voters.
-    report.checked.records = never_made_by(&records, 2, 1, &[(parent, range, split)]);
+    report.checked.records = never_made_by(&records, 2, 1, &[(parent, range, split)]).into();
     let half = report.right_halves()[&range].clone();
     assert!(
         half.able.is_empty() && half.quarantined == BTreeSet::from([3]) && half.still_excused(),
