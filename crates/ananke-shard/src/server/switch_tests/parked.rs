@@ -14,6 +14,7 @@
 use super::super::collection_tests::dropped_from;
 use super::*;
 
+mod replaced;
 mod taken;
 
 const L: RangeId = X;
@@ -61,6 +62,8 @@ enum Other {
     InstallOfL,
     /// An install of L to a snapshot right below the `Merge`, on which L is in the attempt.
     InstallOfLBelow,
+    /// An install of L from past the merge, with both spans.
+    InstallOfWhole,
 }
 
 /// What a run with a `Merge` that can take R in needs beside.
@@ -298,6 +301,15 @@ async fn both_come(
         Other::CollectionOfR => comes.push(Local::RemovalVerified(proof)),
         Other::InstallOfL => {
             comes.push(streamed(env, &mut task, &left(), 2, MERGE, None).await);
+            floor_of_l = MERGE;
+        }
+        Other::InstallOfWhole => {
+            let held = replaced::whole();
+            let range = Range {
+                end: right().end,
+                ..left()
+            };
+            comes.push(streamed(env, &mut task, &range, 2, MERGE, Some(held)).await);
             floor_of_l = MERGE;
         }
         Other::InstallOfLBelow => {

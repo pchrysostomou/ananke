@@ -104,6 +104,7 @@ use crate::variant::{NodeVariant, NodeVariants};
 
 mod merge;
 mod parked;
+pub(crate) use parked::Owed;
 
 /// One range as configuration fixes it at bootstrap (SHARD.md §2): a user range,
 /// whose bounds are user keys, or one of the two system ranges, whose bounds are
@@ -504,7 +505,7 @@ struct WaitingRead {
 }
 
 /// One replica's bookkeeping: everything the host keeps about a range.
-struct Replica {
+pub(crate) struct Replica {
     /// Entries proposed and not yet applied, by index.
     pending: BTreeMap<Index, Waiting>,
     /// Requests this replica proposed, by client and sequence number, with the index
@@ -548,7 +549,22 @@ struct Replica {
     taken_by: Option<(RangeDescriptor, Index)>,
 }
 
+/// The host's table of what each replica on the node owes its clients.
+pub(crate) type Replicas = BTreeMap<RangeId, Arc<Mutex<Replica>>>;
+
 impl Replica {
+    /// A snapshot of `by` has replaced this replica, whose own descriptor was `own`
+    /// ([`ServerHost::refuse_waiting`]). One that had not come to its freeze does not know where its
+    /// log ended, so nothing is said of a write that waits there.
+    // D-NNN
+    pub(crate) fn replaced_by(&mut self, by: &RangeDescriptor, own: &RangeDescriptor) {
+        let frozen_at = match own.state {
+            RangeState::Subsumed { index, .. } => index,
+            _ => Index::MAX,
+        };
+        self.taken_by = Some((by.clone(), frozen_at));
+    }
+
     fn new() -> Self {
         Self {
             pending: BTreeMap::new(),
@@ -923,7 +939,19 @@ pub enum Local {
         /// The entry's index there.
         at: Index,
     },
-    /// The job of a `Merge` has ended, for which the core of `range` was held.
+    /// An install of `range` ends the replica of `right` and waits for its core: an input for
+    /// `right`, as [`Self::MergeAsks`] is.
+    // D-NNN: a snapshot replaces a replica whose range has ended.
+    InstallAsks {
+        /// The range whose core is asked for.
+        right: RangeId,
+        /// The range that is installed.
+        range: RangeId,
+        /// The sender of its snapshot.
+        from: ServerId,
+    },
+    /// The job of a `Merge` has ended, for which the core of `range` was held, or an install that
+    /// ends the replica.
     // D-260: a merge gets the core of R from the `raft` task.
     MergeFinished {
         /// The range on the right.
@@ -1430,7 +1458,10 @@ impl<E: Environment> ServerHost<E> {
         let Some((by, frozen_at)) = replica.taken_by.take() else {
             return;
         };
-        let writes = replica.pending.split_off(&(frozen_at + 1)).into_values();
+        let writes = replica
+            .pending
+            .split_off(&frozen_at.saturating_add(1))
+            .into_values();
         let writes = writes.map(|waiting| (waiting.from, waiting.client, waiting.seq));
         let reads = std::mem::take(&mut replica.reads).into_values();
         let reads = reads.map(|read| (read.from, read.request.client, read.request.seq));
@@ -1975,7 +2006,7 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::CollectionFinished { range, .. }
             | Local::MergeFinished { range, .. }
             | Local::RemovalAppended { range } => *range,
-            Local::MergeAsks { right, .. } => *right,
+            Local::MergeAsks { right, .. } | Local::InstallAsks { right, .. } => *right,
         }
     }
 
@@ -2020,6 +2051,15 @@ impl<E: Environment> Host for ServerHost<E> {
     fn unheld_local(&self, local: Self::Local) {
         if let Local::MergeAsks { left, at, .. } = &local {
             return self.merge_without_core(*left, *at);
+        }
+        if let &Local::InstallAsks { right, range, from } = &local {
+            let held = false;
+            return self.snaps.push(SnapJob::CoreOf {
+                right,
+                range,
+                from,
+                held,
+            });
         }
         if let Local::Request {
             range,
@@ -2284,6 +2324,7 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::RemovalAppended { .. }
             | Local::CollectionFinished { .. }
             | Local::MergeAsks { .. }
+            | Local::InstallAsks { .. }
             | Local::MergeFinished { .. } => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
@@ -2836,6 +2877,19 @@ impl<E: Environment> Host for ServerHost<E> {
     fn local_core(&self, local: &Self::Local, core: &Raft) -> CoreWork {
         if let Local::MergeAsks { right, left, at } = local {
             return self.hold_to_merge(*right, *left, *at);
+        }
+        // The answer goes behind what the `apply` task owes the replica still, as a collection does.
+        // D-NNN
+        if let &Local::InstallAsks { right, range, from } = local {
+            self.jobs.push(ApplyJob {
+                range: right,
+                work: ApplyWork::HeldForInstall { range, from },
+            });
+            self.env.trace(TraceEvent::RangeCollectionHeld {
+                server: self.id.0,
+                range: right.get(),
+            });
+            return CoreWork::Hold(HeldFor::Merge);
         }
         let ended = match local {
             Local::CollectionFinished { range, result } => Some((range, result, HeldFor::Removal)),
@@ -4417,6 +4471,15 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 (_, ApplyWork::AsksForRight { right, at }) => {
                     let left = range;
                     self.local.push(Local::MergeAsks { right, left, at });
+                    return;
+                }
+                (_, ApplyWork::HeldForInstall { range: by, from }) => {
+                    self.snaps.push(SnapJob::CoreOf {
+                        right: range,
+                        range: by,
+                        from,
+                        held: true,
+                    });
                     return;
                 }
                 (None, _) => return,
@@ -6335,7 +6398,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             raft: raft.clone(),
             sock: sock.clone(),
             stores: stores.clone(),
-            replicas,
+            replicas: replicas.clone(),
             local: local.clone(),
             snaps: snaps.clone(),
             engine_dir: engine.dir.clone(),
@@ -6411,6 +6474,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         task.peer_lookup = Some(peer_lookup);
         task.quiet = Some(quiet);
         task.marks = marks;
+        task.replicas = replicas;
         task.base_dir = base_dir;
         async move {
             task.run().await;

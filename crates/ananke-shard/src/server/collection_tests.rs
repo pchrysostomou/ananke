@@ -2040,6 +2040,7 @@ pub(super) fn snapshot_task(
         install::Installing::default(),
     );
     task.quiet = host.quiet.clone();
+    task.replicas = host.replicas.clone();
     task
 }
 

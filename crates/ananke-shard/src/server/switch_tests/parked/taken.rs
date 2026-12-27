@@ -696,7 +696,7 @@ fn whoever_waits_for_the_range_that_was_taken_in_is_told_of_the_other() {
 
 /// What a run of [`both_come`] in the attempt says at every point: the order, and whether L came to
 /// the entry while another had R's hold.
-fn met(other: Other, frozen: bool) -> Vec<(Vec<&'static str>, bool, Vec<TraceRecord>)> {
+pub(super) fn met(other: Other, frozen: bool) -> Vec<(Vec<&'static str>, bool, Vec<TraceRecord>)> {
     let runs = (0..POINTS).map(|point| {
         let after = STEP * point;
         let attempt = Attempt {

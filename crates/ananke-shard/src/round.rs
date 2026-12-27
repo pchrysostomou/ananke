@@ -303,7 +303,8 @@ pub enum HeldFor {
     Install,
     /// Its replica here is being deleted, since the range has left the node (D-166).
     Removal,
-    /// The range on its left is about to take the range in (SHARD.md §6, step 3).
+    /// The range on its left is about to take the range in (SHARD.md §6, step 3), or a snapshot of
+    /// one that has the range's keys now is about to replace it (Q27).
     Merge,
 }
 

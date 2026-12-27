@@ -205,7 +205,7 @@ impl<E: Environment> ServerHost<E> {
 /// consumes this without a word ([`Self::taken_in`]) and pushes [`install::SnapJob::TakenIn`], whose
 /// job says the word after `Task::forget`. Said when this is dropped, the word would let R's core go
 /// with its streams and files still there.
-pub(super) struct Owed {
+pub(crate) struct Owed {
     local: Queue<Local>,
     right: RangeId,
     result: io::Result<bool>,
@@ -214,7 +214,7 @@ pub(super) struct Owed {
 
 impl Owed {
     /// What is owed for `right`, whose core was held for this job.
-    pub(super) fn new(local: &Queue<Local>, right: RangeId) -> Self {
+    pub(crate) fn new(local: &Queue<Local>, right: RangeId) -> Self {
         Self {
             local: local.clone(),
             right,
@@ -224,13 +224,13 @@ impl Owed {
     }
 
     /// The range whose core is held.
-    pub(super) fn right(&self) -> RangeId {
+    pub(crate) fn right(&self) -> RangeId {
         self.right
     }
 
     /// The merge took R in. No word is said here: it is the `snapshot` task's, after
     /// `Task::forget`, which the caller asks for with the range that this returns.
-    pub(super) fn taken_in(mut self) -> RangeId {
+    pub(crate) fn taken_in(mut self) -> RangeId {
         self.said = true;
         self.right
     }
