@@ -9836,7 +9836,7 @@ impl Report {
         follower: u64,
         since: Instant,
     ) -> usize {
-        let chunks: BTreeMap<ananke_env::MessageId, Payload> = self
+        let chunks: BTreeMap<ananke_env::MessageId, Bytes> = self
             .raft_messages()
             .into_iter()
             .filter_map(|m| match m.message {
@@ -9846,7 +9846,7 @@ impl Report {
                 _ => None,
             })
             .collect();
-        let mut pending: Option<&Payload> = None;
+        let mut pending: Option<&Bytes> = None;
         let mut looped = 0;
         for record in self.records.iter().filter(|r| r.at > since) {
             match &record.event {
