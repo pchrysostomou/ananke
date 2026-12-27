@@ -3462,11 +3462,18 @@ impl<E: Environment> ServerApplier<E> {
                 .contains(NodeVariant::SplitLeavesQuarantineBehind);
         // The split is open here until this node knows that R has committed an entry of its own.
         // It knows that already where it has left R, and where it holds R past the split's entry
-        // or a range that R has split into since.
+        // or a range that R has split into since. An R whose store did not open after its install
+        // says nothing: what was installed can be the state at the split's own entry.
         // D-NNN
-        let past = |right: &Arc<RaftStore<E>>| right.applied() > index;
-        let is_open = !right_was_left
-            && !(right_is_here && lock(&self.stores).get(&right_id).is_none_or(past));
+        let applied = lock(&self.stores)
+            .get(&right_id)
+            .map(|right| right.applied());
+        let past = right_is_here
+            && applied.map_or_else(
+                || !lock(&self.descriptors).contains_key(&right_id),
+                |applied| applied > index,
+            );
+        let is_open = !right_was_left && !past;
         let names = !self
             .range_variants
             .contains(RangeVariant::OpenSplitsUnnamed);
@@ -10204,6 +10211,9 @@ mod tests {
         /// The same of the range that was here, if its store was open.
         // D-214
         here_store: Option<(Index, Term)>,
+        /// The open splits of P: what its store has on record, and what the node goes by.
+        // D-NNN
+        open: [Vec<OpenSplit>; 2],
     }
 
     /// The user keys [`split_on`]'s index 1 writes into P, `k0` to `k8`, each with a value
@@ -10244,10 +10254,12 @@ mod tests {
     }
 
     /// The range that the node of [`split_beside`] holds in the span of the right half R before
-    /// the split. An install at 20 in term 3 made it, with values of its own for its keys.
+    /// the split. An install made it, with values of its own for its keys.
     // D-214
     #[derive(Clone, Copy, Debug)]
     struct Held {
+        /// The entry that the install brought it to, and the entry's term.
+        at: (Index, Term),
         /// Whether it is R's own right half and not R: R has split since at `k7`.
         part: bool,
         /// Whether the install wrote its quarantine, as it does on a re-seeded node.
@@ -10258,11 +10270,13 @@ mod tests {
     }
 
     impl Held {
-        /// Its descriptor: the split's of R, two generations later, or that of range 12 over
-        /// the part from `k7` on.
+        /// Its descriptor: the split's of R, two generations later where it is past the split's
+        /// entry, or that of range 12 over the part from `k7` on.
         fn here(self) -> RangeDescriptor {
             let mut here = split_case().right;
-            here.generation += 2;
+            if self.at.0 > 9 {
+                here.generation += 2;
+            }
             if self.part {
                 here.range = RangeId(12);
                 here.start = user_key(b"k7");
@@ -10403,8 +10417,8 @@ mod tests {
                     let mut batch = ananke_raft::snapshot::repair_writes(
                         &right,
                         &repair,
-                        20,
-                        3,
+                        held.at.0,
+                        held.at.1,
                         &config,
                         &BTreeSet::new(),
                     );
@@ -10500,6 +10514,8 @@ mod tests {
                         hosted.push((range, spans));
                     }
                 }
+                let recorded = open_splits::recorded(&store).await.expect("a list");
+                let open = [recorded, applier.switching.open.of(p)];
                 *lock(&found) = Some(SplitOn {
                     answered,
                     left,
@@ -10517,6 +10533,7 @@ mod tests {
                     hosted,
                     right_store: stands(r),
                     here_store: here.and_then(stands),
+                    open,
                 });
             }
         });
@@ -10926,6 +10943,7 @@ mod tests {
             (true, true, false),
         ] {
             let held = Held {
+                at: (20, 3),
                 part,
                 quarantined,
                 open,
@@ -11106,6 +11124,7 @@ mod tests {
 
         // With a part of R on the node.
         let part = Held {
+            at: (20, 3),
             part: true,
             quarantined: true,
             open: true,
@@ -11131,6 +11150,77 @@ mod tests {
                 "node {}: the keys of the part of R are as they were",
                 id.0
             );
+        }
+    }
+
+    /// A split is open on the node that applies it until the node knows that R has committed an
+    /// entry of its own (SHARD.md §5). P's store has it on record then, and the node goes by it at
+    /// once. So it is for a voter, which makes R, for a node that was none at the split, and where
+    /// R is here at the split's own entry, by an install of the state that the split makes. It is
+    /// so too where the store of that R did not open: what the install brought, nothing here says.
+    ///
+    /// The node knows better where it has left R at a later generation, where it holds R past the
+    /// split's entry, and where it holds a range that R has split into since, with a store or
+    /// without. Under `OpenSplitsUnnamed` nothing is on record, and the node goes by nothing.
+    // D-NNN
+    #[test]
+    fn a_split_is_on_record_as_open_until_its_node_knows_of_an_entry_of_the_right_half() {
+        let case = split_case();
+        let born = case.right.generation;
+        let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+        let correct = RangeVariants::correct();
+        let unnamed = RangeVariants::of(&[RangeVariant::OpenSplitsUnnamed]);
+        let (voter, other) = (ServerId(1), ServerId(4));
+        let fresh = Before::default;
+        let holds = |at, part, open| Before {
+            held: Some(Held {
+                at,
+                part,
+                quarantined: true,
+                open,
+            }),
+            ..Before::default()
+        };
+        let has_left = |excluded_at| Before {
+            left: Some(Mark {
+                excluded_at,
+                term: 4,
+                vote: None,
+            }),
+            ..Before::default()
+        };
+        let (split, past) = ((9, 1), (20, 3));
+        for (what, before, open) in [
+            ("R is not here", fresh(), true),
+            ("R is at the split's entry", holds(split, false, true), true),
+            ("so is R with no store", holds(split, false, false), true),
+            ("R is past that entry", holds(past, false, true), false),
+            ("a part of R is here", holds(past, true, true), false),
+            ("a part with no store", holds(past, true, false), false),
+            ("R was left as it was made", has_left(born), true),
+            ("R was left later", has_left(born + 1), false),
+        ] {
+            for (id, variants, open) in [
+                (voter, correct, open),
+                (other, correct, open),
+                (voter, unnamed, false),
+            ] {
+                let what = format!("{what}, node {}, under {variants}", id.0);
+                let found = split_after(id, config.clone(), before.clone(), variants);
+                let took = Some((ApplyEffect::Took, Outcome::Done));
+                assert_eq!(found.answered, took, "{what}");
+                let mut splits = Vec::new();
+                if open {
+                    splits.push(OpenSplit {
+                        right: case.r,
+                        index: 9,
+                        term: 1,
+                    });
+                }
+                let [recorded, known] = found.open;
+                assert_eq!(recorded, splits, "{what}: on record");
+                assert_eq!(known, splits, "{what}: at the node");
+            }
         }
     }
 
