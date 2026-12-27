@@ -2,13 +2,14 @@
 //! the leaders spread out from one node, whatever happens to range 0's leader or to another node
 //! meanwhile, and then the cluster rests. And on five nodes, two of them empty at first: replicas and
 //! leaders spread out to those (Q30).
-// D-256
+// D-257
 
 use std::time::Duration;
 
 use ananke_env::RebalancePhase;
 use ananke_shard::movement::PATIENCE;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_sim::balance::rounds::{Ahead, Round};
 use ananke_sim::balance::{Report, Shape, five, grown, run};
 use ananke_sim::{seeds, sweep, verdict};
 
@@ -126,18 +127,30 @@ fn a_leader_goes_to_a_node_that_was_no_bootstrap_node() {
 }
 
 /// How many seeds each run on a cluster that has grown has: a fortieth of the tier, and at the gate
-/// all twenty. The night runs 250. One seed takes 3.6 to 6.6 CPU seconds (52111666920), and 0.6 where
-/// the run ends early (52128130140), so with a tenth of the tier these six tests would add an eighth
-/// to the night. The bounds below were measured on more: on 1,000 seeds of each shape, and where the
-/// destination crashes on 945, the first 600 among them (52110530047).
+/// all twenty. The night runs 250. One seed takes 3.6 to 6.6 CPU seconds (52111666920), 0.6 where the
+/// run ends early (52128130140), and 4.5 to 14.7 where another rebalancer takes over (52153206733), so
+/// with a tenth of the tier these eight tests would add almost a fifth to the night. The bounds below
+/// were measured on more: on 600 seeds of each shape, and with an earlier rebalancer on 1,000 of the
+/// first four, or 945 where the destination crashes (52110530047).
 fn grown_share() -> u64 {
     (seeds() / 40).max(seeds().min(20))
 }
 
 /// How long after the last thing that was done to it a cluster that has grown rests. Measured up to
-/// the end of the last move (52096316403, 52123411539): 21.7 s at most with nothing in the way, 22.1 s
-/// where the destination crashes, 19.7 s where a leader crashes and 20.1 s where the office ends. For
-/// the last two the bound is half as long again, for the first two 38 and 35 % longer.
+/// the last end of a move, the last hand-over and the last new leader, on seeds 0 to 599 of each shape
+/// (52148916566, 52152832702):
+///
+/// | what happens | at most | in the mean |
+/// |---|---|---|
+/// | nothing | 21.3 s | 17.6 s |
+/// | a leader crashes that has just taken a move | 19.3 s | 16.1 s |
+/// | the node that a replica goes to crashes | 21.6 s | 16.3 s |
+/// | the rebalancer's node is cut off | 19.1 s | 15.5 s |
+/// | it crashes, and is back after 10 s | 15.3 s | 12.1 s |
+/// | it crashes, and is back within half a second | 20.7 s | 16.5 s |
+///
+/// On 1,000 seeds with an earlier rebalancer the first four took 21.7, 19.7, 22.1 and 20.1 s at most
+/// (52096316403, 52123411539). The bound is 35 % longer than the longest of all.
 ///
 /// A run takes long if nodes 4 and 5 lead ranges early (52110530047). A move of such a range takes
 /// part at both nodes, and each of them takes part in two at most, so fewer than four go at once. In
@@ -146,7 +159,8 @@ fn grown_share() -> u64 {
 const GROWN_BOUND: Duration = Duration::from_secs(30);
 
 /// How many moves the run without a fault may give up. It was four at most, on one of 1,000 seeds,
-/// and none on 538 (52096316403). The bound is half as much again.
+/// and none on 538 (52096316403). Since a change is under way until it is applied it is four at most
+/// too, on one of 600 seeds, and none on 317 (52148916566). The bound is half as much again.
 const GIVEN_UP: usize = 6;
 
 /// From how many seeds on some move to a node that crashes is done and some other is given up. All
@@ -296,19 +310,47 @@ fn a_move_to_a_node_that_crashes_has_an_end() {
     both_ends(grown::Shape::Destination, &ends, BOTH_ENDS);
 }
 
-/// The node that leads range 0 is cut off with moves open. It says that its office has ended and that
-/// it gives them up, and another node's rebalancer goes on.
+/// Range 0's leader goes with four changes in flight, as `shape` says. Another node's rebalancer takes
+/// over: it finds them, counts them, and goes on once they are over. Beside what every run is asked,
+/// each change is over within the bound on a move, and the next office begins something. The bound is
+/// 4 s (D-234), and the last of the four was over 480 ms after the strike at most, on 600 seeds of each
+/// shape (52152832702).
+/// And `also` is asked of the run.
+fn another_takes_over(shape: grown::Shape, also: impl Fn(&grown::Grown) -> bool + Sync) {
+    let runs = sweep(grown_share(), |seed| {
+        let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let struck = report.struck.expect("the office is struck");
+        let in_flight = report.changes().in_flight(struck.at);
+        let over = in_flight
+            .values()
+            .map(|over| over.map(|over| over.duration_since(struck.at).as_millis()));
+        println!(
+            "O {shape:?} {seed} settled {:?} moves {} given up {} back {:?} struck {} over {:?}",
+            report.settled_in().map(|after| after.as_millis()),
+            report.moves().len(),
+            report.abandoned(),
+            report.went_back(),
+            struck.at.as_nanos() / 1_000_000,
+            over.collect::<Vec<_>>(),
+        );
+        report.check(GROWN_BOUND)?;
+        let said = |what| format!("seed {seed}: {what}");
+        report.taken_over().map_err(said)?;
+        let (moved, went) = (report.struck_move(), report.office_went());
+        let why =
+            || format!("seed {seed}: {shape:?} struck {moved:?}, and the office went {went:?}");
+        also(&report).then_some(()).ok_or_else(why)
+    });
+    verdict(&runs).expect("another rebalancer takes over, and the cluster rests");
+}
+
+/// It is cut off, and goes on as the old office until it learns that it leads no more. Then it says
+/// that its office has ended and that it gives its moves up, the last one that it began among them.
 #[test]
 fn an_office_that_ends_leaves_no_move_without_an_end() {
-    struck(grown::Shape::Office, |report| {
+    another_takes_over(grown::Shape::Office, |report| {
         let ended = report.struck_move().and_then(|moved| moved.ended);
         let given_up = matches!(ended, Some((_, RebalancePhase::Abandoned)));
-        println!(
-            "O {} {:?} {:?}",
-            report.seed,
-            report.struck,
-            report.office_went()
-        );
         given_up && report.office_went().is_some()
     });
 }
@@ -432,6 +474,121 @@ fn ignored(
         named.then_some(()).ok_or_else(why)
     });
     verdict(&runs).expect("the check names the policy that ignores it");
+}
+
+/// It crashes and stays away. Nobody says how its moves end.
+#[test]
+fn a_rebalancer_that_crashes_leaves_no_change_without_an_end() {
+    another_takes_over(grown::Shape::Crash, |_| true);
+}
+
+/// It crashes and is back within half a second. It knows nothing of its moves then, and may lead range
+/// 0 again.
+#[test]
+fn a_rebalancer_that_is_soon_back_leaves_no_change_without_an_end() {
+    another_takes_over(grown::Shape::Back, |_| true);
+}
+
+/// Whether a round is one that a pinned run is there for.
+type Moment<'a> = &'a (dyn Fn(&Round) -> bool + Sync);
+
+/// A seed that is fixed: the right code comes to the moment, and the broken one fails there in these
+/// words.
+struct Pin<'a> {
+    shape: grown::Shape,
+    seed: u64,
+    moment: Moment<'a>,
+    broken: RangeVariant,
+    says: &'static str,
+}
+
+/// Three runs in which meta is behind a range's leader in the very round in which a rebalancer begins
+/// a move. The leader's word is what it goes by, and every check of the shape holds. A share of a tier
+/// can miss these moments, so the seeds are fixed. Each comes to its moment in 1, 5 and 22 rounds of its
+/// 308 to 384. Where the leader's word is spoiled, each fails for what it is pinned for:
+///
+/// - on seed 6 of the crash it moves a range whose change is over, and meta has the voters from before
+///   that change. If no leader names a generation, it goes by those and asks for a move from a node
+///   that has no replica any more;
+/// - on seed 4 a leader has committed the last configuration of a change and not applied it yet. The
+///   change is still under way then, and only other ranges are moved. If a leader calls it over at the
+///   commit, that range is moved too, by the voters of before;
+/// - on seed 49 with nothing in the way one replica more is where the leader says and not where meta
+///   does. If no leader names a generation, two even nodes look uneven, and a replica goes there and
+///   later back, as on 62 of 890 seeds (52148899446).
+#[test]
+fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
+    let itself = |round: &Round| {
+        let mut ahead = round.ahead.iter();
+        ahead.any(|(range, how)| *how == Ahead::Generation && round.began.contains(range))
+    };
+    let beside = |round: &Round, what: Ahead| {
+        let mut ahead = round.ahead.iter();
+        let other = ahead.any(|(range, how)| *how == what && !round.began.contains(range));
+        other && !round.began.is_empty()
+    };
+    let pins = [
+        Pin {
+            shape: grown::Shape::Crash,
+            seed: 6,
+            moment: &itself,
+            broken: RangeVariant::LeaderNamesNoGeneration,
+            says: "a move of range 3 began",
+        },
+        Pin {
+            shape: grown::Shape::Crash,
+            seed: 4,
+            moment: &|round| beside(round, Ahead::Unapplied),
+            broken: RangeVariant::ChangeOverAtItsCommit,
+            says: "a move of range 2 began",
+        },
+        Pin {
+            shape: grown::Shape::Calm,
+            seed: 49,
+            moment: &|round| beside(round, Ahead::Generation),
+            broken: RangeVariant::LeaderNamesNoGeneration,
+            says: "a replica goes back",
+        },
+    ];
+    let of = |pin: u64| &pins[usize::try_from(pin).expect("three pins")];
+    let spoiled = sweep(pins.len() as u64, |pin| {
+        let Pin {
+            shape,
+            seed,
+            broken,
+            says,
+            ..
+        } = of(pin);
+        let variants = RangeVariants::of(&[*broken]);
+        let said = grown::run(*seed, *shape, variants, GROWN_BOUND + REST).check(GROWN_BOUND);
+        println!("L {shape:?} {seed} with {broken}: {said:?}");
+        let named = said.as_ref().is_err_and(|said| said.contains(*says));
+        let why = || format!("{shape:?}, seed {seed} with {broken}: {said:?}");
+        named.then_some(()).ok_or_else(why)
+    });
+    verdict(&spoiled)
+        .expect("a spoiled word of a leader is caught on the seed that is pinned for it");
+    let runs = sweep(pins.len() as u64, |pin| {
+        let Pin {
+            shape,
+            seed,
+            moment: comes_to_it,
+            ..
+        } = of(pin);
+        let report = grown::run(*seed, *shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let rounds = report.rounds();
+        let there: Vec<_> = rounds.iter().filter(|round| comes_to_it(round)).collect();
+        let held = report.check(GROWN_BOUND);
+        println!(
+            "L {shape:?} {seed} {held:?}, {} of {} rounds: {there:?}",
+            there.len(),
+            rounds.len()
+        );
+        held?;
+        let why = || format!("{shape:?}, seed {seed}: meta was behind in no round with a move");
+        (!there.is_empty()).then_some(()).ok_or_else(why)
+    });
+    verdict(&runs).expect("the rebalancer goes by the leaders' word");
 }
 
 /// `RebalancerIgnoresTheCap`: nothing in flight counts, so every round fills every slot, and the

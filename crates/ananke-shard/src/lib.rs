@@ -64,7 +64,7 @@
 //!   asks, whom the leader refuses, which answer is proof, and what the node keeps of the
 //!   replica (SHARD.md §7, step 5; D-166, D-211).
 //! - [`mod@variant`], the node's known-buggy variants, each a plausible way to get
-//!   the round or the snapshot task wrong, built beside the correct code (CLAUDE.md's
+//!   the round or the snapshot task wrong, built beside the correct code (CONTRIBUTING.md's
 //!   pair rule).
 //! - [`mod@range_variant`], the range layer's: SHARD.md §10's variants as the stages
 //!   build them, and the test instruments the range layer's checks need, carried
@@ -89,6 +89,7 @@ pub mod meta;
 pub mod movement;
 pub mod node;
 pub mod once;
+mod open_splits;
 pub mod outbox;
 pub mod promise;
 pub mod range;
@@ -118,7 +119,7 @@ pub use reseed::{
     Candidate, StartDir, UNFINISHED_RESEED, generation_dir, generation_of, next_generation,
     reseed_dir, start_dir,
 };
-pub use round::{Act, Cores, Meters, Round, Stamps, Unheld};
+pub use round::{Act, Cores, HeldFor, Meters, Round, Stamps, Unheld};
 pub use server::{Gaps, Local, Range, ServerConfig, ServerHost, run};
 pub use snapshot::{
     Adopted, Identity, Install, Landing, Route, Snapshots, Started, Streams, parse_version,

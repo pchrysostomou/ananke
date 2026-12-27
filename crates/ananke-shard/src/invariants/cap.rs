@@ -1,33 +1,40 @@
-//! SHARD.md §7's cap on moves (Q31): a rebalancer has at most so many moves under way at once, read
-//! off the trace.
+//! SHARD.md §7's cap on moves (Q31): a rebalancer has at most so many moves under way at once, and so
+//! has the cluster, read off the trace.
 //!
 //! The fold counts for each *office*: a node that leads range 0 and moves replicas, for as long as
-//! it traces that it does (`RebalancerOffice`). A move counts from its `Began` until its change is
-//! out of the range's way. That is, whichever comes first:
+//! it traces that it does (`RebalancerOffice`). And it counts what all of them have under way
+//! together. An office that ends leaves its changes behind, and they count for the cluster until they
+//! are over. While they go on beside a second office, or while two offices last at once, the cluster
+//! may have what two offices may. Otherwise it may have what one may.
+//!
+//! A move counts from its `Began` until its change is out of the range's way. That is, whichever
+//! comes first:
 //!
 //! - the change's last configuration, on any server;
 //! - the leader gives the change up (`RaftChangeGivenUp`, D-245);
 //! - the leader that took the change is one no more, and its joint entry was in no log that anybody
 //!   leads from. With a joint entry in the log the change goes on under the next leader;
-//! - no leader has taken it, and the rebalancer says how the move ended.
+//! - no leader has taken it, and the rebalancer says how the move ended, or its office is over. If
+//!   its node crashed, the request can still be on its way, and counts once a leader takes it.
 //!
 //! A change that was lost with its leader may be asked for again. The next leader that takes it
 //! makes the move count again.
 //!
 //! **What it does not see.** A move that no office asked for, an operator's, is not counted. A
 //! request that a leader takes after the rebalancer gave the move up, because it was long on its
-//! way, counts for nobody. And a move is forgotten with its office, though its change goes on: what
-//! the next rebalancer does with it is for another check.
+//! way, counts for nobody. One office alone may have eight under way while a change of an earlier
+//! one goes on, though a right one counts that change among its own four (rule 2 of D-NNN).
 //!
 //! **What it names though nothing is wrong.** A leader says that no change is in flight and then
 //! takes a request that was long on its way, and the rebalancer, whose patience ends in that round,
 //! frees the place. Or a leader that was replaced gives that word. The change then counts on beside
 //! the next move.
-// PROPOSED(D-NNN)
+// D-265
+// PROPOSED(D-NNN): what the cluster has under way, and what an office leaves behind.
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, RebalancePhase, TraceEvent};
-use ananke_raft::steps::Map;
+use ananke_raft::steps::{Map, Set};
 
 /// Where the change of a move is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,22 +56,32 @@ enum Change {
     },
 }
 
+impl Change {
+    /// No leader has taken it yet.
+    const NOT_TAKEN: Self = Self::Nowhere { lost: false };
+}
+
 /// A move of an office.
 #[derive(Clone, Copy, Debug)]
 struct Move {
-    /// The node whose rebalancer it is.
-    of: u64,
+    /// The node whose rebalancer it is, and the term of its office.
+    of: (u64, u64),
     range: u64,
     from: u64,
     to: u64,
     change: Change,
-    /// The rebalancer has said how it ended.
+    /// The rebalancer has said how it ended, or its office is over.
     ended: bool,
+    /// Its rebalancer's node crashed before it said so.
+    left_behind: bool,
 }
 
 impl Move {
     fn counts(&self) -> bool {
-        self.change != Change::Nowhere { lost: true }
+        match self.change {
+            Change::Taken { .. } => true,
+            Change::Nowhere { lost } => !lost && !self.ended,
+        }
     }
 
     /// Whether `voters` are those that this move leads to.
@@ -83,6 +100,8 @@ pub struct Cap {
     /// Whether the latest configuration that a server traced for a range is joint.
     joint: Map<(u64, u64), bool>,
     most: usize,
+    /// The most that the cluster had under way at once.
+    most_in_all: usize,
     broken: Option<String>,
 }
 
@@ -96,6 +115,7 @@ impl Cap {
             moves: Vec::new(),
             joint: Map::new(),
             most: 0,
+            most_in_all: 0,
             broken: None,
         }
     }
@@ -106,7 +126,7 @@ impl Cap {
         match &record.event {
             TraceEvent::RebalancerOffice { term, began } => {
                 if let Some(node) = node {
-                    self.forget(node);
+                    self.leaves_office(node, false);
                     if *began {
                         self.offices.insert(node, *term);
                     }
@@ -114,7 +134,7 @@ impl Cap {
             }
             TraceEvent::NodeCrashed { node } => {
                 let node = u64::from(node.get());
-                self.forget(node);
+                self.leaves_office(node, true);
                 self.leads_no_more(node, None);
             }
             TraceEvent::RebalanceMove {
@@ -126,6 +146,7 @@ impl Cap {
                 if let Some(node) = node.filter(|node| self.offices.contains_key(node)) {
                     self.said(node, (*range, *from, *to), *phase);
                     self.count(record.at, node);
+                    self.count_all(record.at);
                 }
             }
             TraceEvent::RaftChangeAccepted {
@@ -140,6 +161,7 @@ impl Cap {
                     for office in offices {
                         self.count(record.at, office);
                     }
+                    self.count_all(record.at);
                 }
             }
             TraceEvent::RaftChangeGivenUp {
@@ -219,7 +241,27 @@ impl Cap {
         self.most
     }
 
-    /// Whether no office had more than it may.
+    /// The most moves that the cluster has had under way at once, whoever began them.
+    #[must_use]
+    pub fn most_in_all(&self) -> usize {
+        self.most_in_all
+    }
+
+    /// Whether `node` is in office.
+    pub(super) fn in_office(&self, node: u64) -> bool {
+        self.offices.contains_key(&node)
+    }
+
+    /// Whether a change is under way of the move `moved`, a range and two nodes, that the crash of
+    /// `node` left behind. `None` if it is over.
+    pub(super) fn left_behind(&self, node: u64, moved: (u64, u64, u64)) -> Option<bool> {
+        let of_it = |open: &&Move| {
+            open.left_behind && open.of.0 == node && (open.range, open.from, open.to) == moved
+        };
+        self.moves.iter().rev().find(of_it).map(Move::counts)
+    }
+
+    /// Whether no office had more than it may, and the cluster no more than it may.
     ///
     /// # Errors
     ///
@@ -236,19 +278,27 @@ impl Cap {
 
     /// The rebalancer on `node` says that a move began or how it ended.
     fn said(&mut self, node: u64, (range, from, to): (u64, u64, u64), phase: RebalancePhase) {
+        let Some(term) = self.offices.get(&node).copied() else {
+            return;
+        };
         if phase == RebalancePhase::Began {
+            // A request that no leader has taken since its rebalancer crashed is long gone.
+            self.moves.retain(|open| {
+                open.range != range || !open.left_behind || open.change != Change::NOT_TAKEN
+            });
             self.moves.push(Move {
-                of: node,
+                of: (node, term),
                 range,
                 from,
                 to,
-                change: Change::Nowhere { lost: false },
+                change: Change::NOT_TAKEN,
                 ended: false,
+                left_behind: false,
             });
             return;
         }
         for open in self.of(range) {
-            if (open.of, open.from, open.to) == (node, from, to) {
+            if (open.of, open.from, open.to) == ((node, term), from, to) {
                 open.ended = true;
             }
         }
@@ -285,19 +335,48 @@ impl Cap {
         self.drop_the_ended();
     }
 
-    /// A move that the rebalancer has done with, and whose change no leader has, is over.
+    /// A move that the rebalancer has done with, and whose change no leader has, is over. Where its
+    /// node crashed, a leader may still get the request.
     fn drop_the_ended(&mut self) {
-        self.moves
-            .retain(|open| !open.ended || matches!(open.change, Change::Taken { .. }));
+        self.moves.retain(|open| {
+            let late = open.left_behind && open.change == Change::NOT_TAKEN;
+            !open.ended || late || matches!(open.change, Change::Taken { .. })
+        });
     }
 
-    fn forget(&mut self, node: u64) {
-        self.offices.remove(&node);
-        self.moves.retain(|open| open.of != node);
+    /// The office of `node` is over, if it has one. What it has under way goes on.
+    fn leaves_office(&mut self, node: u64, crashed: bool) {
+        let Some(term) = self.offices.remove(&node) else {
+            return;
+        };
+        let of_it = |open: &&mut Move| open.of == (node, term) && !open.ended;
+        for open in self.moves.iter_mut().filter(of_it) {
+            open.ended = true;
+            open.left_behind = crashed;
+        }
+        self.drop_the_ended();
+    }
+
+    /// Counts what the cluster has under way. A range has one change at a time.
+    fn count_all(&mut self, at: Instant) {
+        let under_way = || self.moves.iter().filter(|open| open.counts());
+        let ranges: Set<u64> = under_way().map(|open| open.range).collect();
+        let mut offices: Set<(u64, u64)> = under_way().map(|open| open.of).collect();
+        offices.extend(self.offices.iter().map(|(node, term)| (*node, *term)));
+        let allowed = self.at_once.saturating_mul(offices.len().min(2));
+        self.most_in_all = self.most_in_all.max(ranges.len());
+        if ranges.len() > allowed && self.broken.is_none() {
+            self.broken = Some(format!(
+                "at {at:?} the cluster has {} moves under way at once, of the offices {offices:?}, \
+                 and {allowed} are allowed: ranges {ranges:?}",
+                ranges.len(),
+            ));
+        }
     }
 
     fn count(&mut self, at: Instant, node: u64) {
-        let of_it = self.moves.iter().filter(|open| open.of == node);
+        let office = self.offices.get(&node).map(|term| (node, *term));
+        let of_it = self.moves.iter().filter(|open| Some(open.of) == office);
         let ranges: Vec<u64> = of_it.filter(|o| o.counts()).map(|o| o.range).collect();
         self.most = self.most.max(ranges.len());
         if ranges.len() > self.at_once && self.broken.is_none() {

@@ -401,32 +401,51 @@ fn a_replica_that_is_not_leading_records_at_its_applied_index() {
 /// to be caught by rather than by a panic in `drain`, and nothing else in the tree
 /// reaches the branch: at a thousand seeds the variant never gets there, so
 /// dropping the guard changes no sweep. This is what holds it.
+///
+/// A leader compacts nothing either. It can have such a snapshot where its group lost committed
+/// entries, and with no follower to wait for it went on to the same panic.
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
+// D-254: nor does a leader, whose group lost committed entries.
 #[test]
 fn a_record_past_the_log_compacts_nothing() {
-    let mut core = Raft::new(s(2), members(&[1, 2, 3]), RaftConfig::default(), 29);
-    assert_eq!(core.last_index(), 0);
-    assert_ne!(core.role(), Role::Leader);
-    // A record five entries past the end of an empty log: `drain` would panic.
-    let outputs = core.step(Input::SnapshotTaken { index: 5, term: 1 });
-    assert!(
-        !outputs.iter().any(|o| matches!(
-            o,
-            Output::Persist(Persist {
-                compact_to: Some(_),
-                ..
-            })
-        )),
-        "a record past the log's end compacts nothing: {outputs:?}"
+    let follower = Raft::new(s(2), members(&[1, 2, 3]), RaftConfig::default(), 29);
+    assert_eq!(
+        (follower.role(), follower.last_index()),
+        (Role::Follower, 0)
     );
-    assert!(
-        !outputs
-            .iter()
-            .any(|o| matches!(o, Output::Trace(TraceEvent::RaftCompacted { .. }))),
-        "and traces no compaction: {outputs:?}"
-    );
-    assert_eq!(core.snapshot(), (0, 0), "the prefix is where it was");
-    assert_eq!(core.last_index(), 0);
+    // The only server of its group, so it waits for nobody. Its log holds its first entry.
+    let mut leader = Raft::new(s(1), members(&[1]), RaftConfig::default(), 29);
+    for _ in 0..200 {
+        let _ = leader.step(Input::Tick);
+    }
+    assert_eq!((leader.role(), leader.last_index()), (Role::Leader, 1));
+    for mut core in [follower, leader] {
+        let (role, last) = (core.role(), core.last_index());
+        // A record past the log's end: `drain` would panic.
+        let outputs = core.step(Input::SnapshotTaken { index: 5, term: 1 });
+        assert!(
+            !outputs.iter().any(|o| matches!(
+                o,
+                Output::Persist(Persist {
+                    compact_to: Some(_),
+                    ..
+                })
+            )),
+            "{role:?}: a record past the log's end compacts nothing: {outputs:?}"
+        );
+        assert!(
+            !outputs
+                .iter()
+                .any(|o| matches!(o, Output::Trace(TraceEvent::RaftCompacted { .. }))),
+            "{role:?}: and traces no compaction: {outputs:?}"
+        );
+        assert_eq!(
+            core.snapshot(),
+            (0, 0),
+            "{role:?}: the prefix is where it was"
+        );
+        assert_eq!(core.last_index(), last);
+    }
 }
 
 #[test]
@@ -515,6 +534,73 @@ fn an_answer_that_says_more_than_the_log_holds_stops_no_leader() {
     });
     assert_eq!(leader.commit(), last, "nothing commits by it");
     let _ = leader.step(Input::Tick);
+    assert_eq!(leader.role(), Role::Leader);
+}
+
+/// A leader whose log ends before its own last snapshot goes on leading, and takes no snapshot by
+/// the distance between the two. No correct group has one. A server takes a snapshot of what it
+/// has applied. Here a later leader lacks those entries, though they were committed, and makes the
+/// server cut them off. Then the server leads again. The checks name what lost the entries, and
+/// they can only if the run goes on.
+// D-254: a leader's distance from its last snapshot does not go below zero.
+#[test]
+fn a_leader_whose_log_ends_before_its_last_snapshot_goes_on_leading() {
+    /// Steps server 1, delivers what it says to server 2 and back, and returns what it asks of
+    /// its snapshot task.
+    fn step(leader: &mut Raft, follower: &mut Raft, input: Input) -> Vec<SnapshotAction> {
+        let outputs = leader.step(input);
+        let sent = sends(&outputs).into_iter();
+        let sent = sent.map(|(to, message)| (s(1), to, message)).collect();
+        let mut actions = Vec::new();
+        settle(leader, follower, sent, &mut actions);
+        actions.extend(outputs.into_iter().filter_map(|output| match output {
+            Output::Snapshot(action) => Some(action),
+            _ => None,
+        }));
+        actions
+    }
+    let config = RaftConfig {
+        snapshot_threshold: 2,
+        ..RaftConfig::default()
+    };
+    let mut leader = Raft::new(s(1), members(&[1, 2, 3]), config.clone(), 23);
+    let mut follower = Raft::new(s(2), members(&[1, 2, 3]), config.clone(), 29);
+    elect(&mut leader, &mut follower);
+    for n in 0..5 {
+        let write = Input::Propose(Bytes::from(format!("c{n}")));
+        step(&mut leader, &mut follower, write);
+    }
+    // A snapshot of the first five of six applied entries. Server 3 has none of them, so the log
+    // stays whole behind it.
+    let term = leader.term();
+    assert_eq!((leader.commit(), leader.last_index()), (6, 6));
+    step(&mut leader, &mut follower, Input::Applied(6));
+    let taken = Input::SnapshotTaken { index: 5, term };
+    step(&mut leader, &mut follower, taken);
+    assert_eq!(leader.snapshot(), (0, 0), "nothing is compacted");
+    // Server 3 leads the next term without them.
+    let append = Message::AppendEntries {
+        term: term + 1,
+        prev_index: 1,
+        prev_term: term,
+        entries: vec![entry(term + 1, 2, "another")],
+        commit: 0,
+        sent: 0,
+        settled: false,
+    };
+    let _ = leader.step(Input::Message {
+        from: s(3),
+        message: append,
+        now: 0,
+    });
+    assert_eq!((leader.role(), leader.last_index()), (Role::Follower, 2));
+    elect(&mut leader, &mut follower);
+    assert!(leader.last_index() < 5, "its log ends before its snapshot");
+    // Long enough for a leader to look at the distance: two minimum election timeouts.
+    for _ in 0..3 * config.election_ticks.0 {
+        let asked = step(&mut leader, &mut follower, Input::Tick);
+        assert!(!asked.contains(&SnapshotAction::Take), "it takes another");
+    }
     assert_eq!(leader.role(), Role::Leader);
 }
 
@@ -832,6 +918,7 @@ async fn stream(
             last_index,
             last_term,
             take,
+            open: _,
             file,
             offset,
             total,
@@ -1045,6 +1132,7 @@ fn a_streamed_table_that_is_not_the_one_listed_is_refused_before_the_install() {
                     last_index,
                     last_term,
                     take,
+                    open: _,
                     file,
                     offset,
                     total,
@@ -1745,6 +1833,7 @@ async fn stream_to_end(
             last_index,
             last_term,
             take,
+            open: _,
             file,
             offset,
             total,

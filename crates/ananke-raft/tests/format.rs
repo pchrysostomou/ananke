@@ -10,7 +10,7 @@
 //! format refusal, and never a store read under the wrong layout.
 //!
 //! Each known-buggy order beside the correct one is a [`StartOrder`], caught here
-//! by the same crashes or the same shapes (CLAUDE.md's pair rule).
+//! by the same crashes or the same shapes (CONTRIBUTING.md's pair rule).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1130,6 +1130,7 @@ async fn stream(env: &SimEnv, dir: &Path, assembler: &mut Assembler<SimEnv>) -> 
             last_index,
             last_term,
             take,
+            open: _,
             file,
             offset,
             total,
@@ -1580,6 +1581,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                     last_index,
                     last_term,
                     take,
+                    open: _,
                     file,
                     offset,
                     total,
@@ -1646,6 +1648,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                         last_index,
                         last_term,
                         take,
+                        open: _,
                         file,
                         offset,
                         total,

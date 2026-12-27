@@ -88,6 +88,7 @@
 // D-251: a placeholder that votes.
 
 pub mod crash;
+pub mod first_copy;
 pub mod placeholder;
 pub mod restated;
 pub mod twice;
@@ -310,6 +311,7 @@ pub fn server_config_with(
         snapshot_cap: SNAPSHOT_CAP,
         id_block: ID_BLOCK,
         refill_at: REFILL_AT,
+        merge_wait: None,
         node,
         range_variants,
         rebalance: None,
@@ -400,7 +402,7 @@ pub struct Report {
 
 /// The range of each snapshot chunk a frame carries.
 fn chunks_in(payload: &Bytes) -> Vec<u64> {
-    crate::raft::messages_of(payload)
+    crate::raft::messages_of(&payload.clone().into())
         .into_iter()
         .filter(|(_, message)| matches!(message, Message::InstallSnapshot { .. }))
         .map(|(range, _)| range)
@@ -443,7 +445,7 @@ impl Report {
         for (at, record) in self.records.iter().enumerate() {
             match &record.event {
                 TraceEvent::MessageSent { id, payload, .. } => {
-                    payloads.insert(*id, payload.clone());
+                    payloads.insert(*id, payload.bytes().clone());
                 }
                 TraceEvent::MessageDelivered { id, to, .. }
                     if crate::raft::server_of(*to) == Some(self.x) =>
@@ -451,7 +453,7 @@ impl Report {
                     let Some(payload) = payloads.get(id) else {
                         continue;
                     };
-                    if crate::raft::messages_of(payload)
+                    if crate::raft::messages_of(&payload.clone().into())
                         .into_iter()
                         .any(|(range, message)| {
                             range == right
@@ -479,9 +481,9 @@ impl Report {
             .filter_map(|record| match &record.event {
                 TraceEvent::MessageSent { to, payload, .. }
                     if crate::raft::server_of(*to) == Some(self.x)
-                        && chunks_in(payload).contains(&range) =>
+                        && chunks_in(payload.bytes()).contains(&range) =>
                 {
-                    Some(payload.len())
+                    Some(payload.wire_len())
                 }
                 _ => None,
             })
@@ -503,7 +505,7 @@ impl Report {
         for record in &self.records {
             match &record.event {
                 TraceEvent::MessageSent { id, payload, .. } => {
-                    payloads.insert(*id, payload.clone());
+                    payloads.insert(*id, payload.bytes().clone());
                 }
                 TraceEvent::MessageDelivered { id, to, .. }
                     if record.at >= healed
@@ -817,7 +819,7 @@ fn failures_of(records: &[TraceRecord]) -> Vec<String> {
 
 /// A run's verdict, the file's one: checks 1 to 4, the range layer's folds (checks 7 to
 /// 20), no node stopped, and no vote after a loss.
-fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Some(failed) = failures_of(records).first() {
         return Err(format!("seed {seed}: a node stopped: {failed}"));
     }
@@ -1987,17 +1989,15 @@ impl LateCopy {
                 from: sender,
                 payload,
                 ..
-            } if *sender == from && payload == original => {
-                records
-                    .iter()
-                    .enumerate()
-                    .find_map(|(at, later)| match &later.event {
-                        TraceEvent::MessageDelivered { id: got, to, .. } if got == id => {
-                            Some((copy.from + at, *to))
-                        }
-                        _ => None,
-                    })
-            }
+            } if *sender == from && payload.bytes() == original => records
+                .iter()
+                .enumerate()
+                .find_map(|(at, later)| match &later.event {
+                    TraceEvent::MessageDelivered { id: got, to, .. } if got == id => {
+                        Some((copy.from + at, *to))
+                    }
+                    _ => None,
+                }),
             _ => None,
         })
     }
@@ -2100,7 +2100,7 @@ impl LateCopy {
             {
                 answered.replies.push(CopyReply {
                     from: *from,
-                    response: RangedResponse::decode(payload.clone()).ok(),
+                    response: RangedResponse::decode(payload.bytes().clone()).ok(),
                     delivered: after[at..].iter().any(|later| {
                         matches!(&later.event, TraceEvent::MessageDelivered { id: got, to, .. }
                             if got == id && *to == copier)
@@ -2624,7 +2624,7 @@ async fn transfer_range<E: Environment>(env: E, mut target: u64, range: u64, to:
 
 /// Runs `sim` in `slice`s, for at most `budget`, until `found` names something in a record
 /// at or after record `from`, and returns it.
-fn watch<T>(
+pub(crate) fn watch<T>(
     sim: &mut Sim,
     from: usize,
     budget: Duration,
@@ -3618,7 +3618,7 @@ fn writer_bytes(records: &[TraceRecord], from: usize, to: u64) -> Option<Bytes> 
                 payload,
                 ..
             } if *by == client_addr(UNHELD_WRITER) && *at == server_addr(to) => {
-                Some(payload.clone())
+                Some(payload.bytes().clone())
             }
             _ => None,
         })

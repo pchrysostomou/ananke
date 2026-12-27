@@ -8,7 +8,8 @@
 //! them an operator takes node 4 or 5 out again, and the four that stay have 45 and 15 each. In two
 //! more, one or two of nodes 1 to 3 lose their stores. No replica there may vote any more, so all of
 //! them go, but for those of the two system ranges, which are never moved.
-// PROPOSED(D-NNN)
+// D-265
+// PROPOSED(D-NNN): an operator takes a node out, and nodes lose their stores.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -19,6 +20,7 @@ use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_shard::descriptor::RangeDescriptor;
+use ananke_shard::invariants::MOVE_BOUND;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::RebalanceConfig;
 use ananke_shard::variant::NodeVariants;
@@ -26,6 +28,9 @@ use bytes::Bytes;
 
 use super::changes::{Changes, asked_for};
 use super::five::ALL;
+use super::office::Office;
+use super::planned::planned;
+use super::rounds::Round;
 use super::{
     AWAY, Decision, Driver, EVERY, LOOK, MIDDLE, USER_RANGES, capped, even, lead, rests,
     user_ranges,
@@ -70,6 +75,14 @@ pub const AT_ONCE: usize = 4;
 /// replicas and leads ranges, and more are on their way to it.
 pub const GIVEN: usize = 18;
 
+/// How long the rebalancers have been at work at the latest when range 0's leader is struck. In this time
+/// [`AT_ONCE`] changes were in flight for 215 ms or more in each of 300 runs, all of them of the first
+/// four moves. Later on some runs never have so many at once (52118960966).
+const SOON: Duration = Duration::from_secs(1);
+
+/// How far apart the moments are of which the seed picks one for that strike.
+const MOMENT: Duration = Duration::from_millis(1);
+
 /// What happens to the cluster while its replicas move. A node that goes away is away for [`AWAY`],
 /// but for the one of [`Shape::Destination`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,9 +97,14 @@ pub enum Shape {
     /// not hold the range's data yet. It does not lead range 0. How long it is away comes from the
     /// seed ([`away`]), so that the move is done after some runs' crash and given up after others'.
     Destination,
-    /// The node that leads range 0 is cut off from the others while its rebalancer has moves open.
-    /// It lives and stands down, and another node takes over.
+    /// The node that leads range 0 is cut off from the others with [`AT_ONCE`] moves in flight. It
+    /// lives, and goes on as the rebalancer until it stands down. Another node takes over.
     Office,
+    /// The node that leads range 0 crashes with [`AT_ONCE`] moves in flight, and is away for
+    /// [`LONG`]. Nobody says how those moves end, and another node takes over.
+    Crash,
+    /// The same, but the node is back within half a second ([`away`]), and may lead range 0 again.
+    Back,
     /// An operator takes a node out that has joined ([`leaver`]), once [`GIVEN`] moves to it are done,
     /// it leads a range, and one more move to it is open.
     Drain,
@@ -112,14 +130,28 @@ pub const fn leaver(seed: u64) -> u64 {
     NODES + 1 + seed % 2
 }
 
+impl Shape {
+    /// Whether that node crashes.
+    const fn crashes_the_office(self) -> bool {
+        matches!(self, Self::Crash | Self::Back)
+    }
+}
+
+/// How long the node of [`Shape::Crash`] is away: more than twice the bound on a move, so that what
+/// it had in flight is over and the next rebalancer has long been at work before it is back.
+pub const LONG: Duration = Duration::from_secs(10);
+
 /// How long the node that the shape strikes is away. For [`Shape::Destination`] it is one of the 31
 /// times from 0.5 s to 3.5 s that are 100 ms apart. A leader gives a change up once its new server
 /// has been silent for 2 s (D-245), so the times go from well under that to well over it. Any 31
-/// seeds in a row have each time once, and any five in a row have one of each side.
+/// seeds in a row have each time once, and any five in a row have one of each side. For
+/// [`Shape::Back`] it is one of the nine times from 0.1 s to 0.5 s that are 50 ms apart.
 #[must_use]
 pub fn away(seed: u64, shape: Shape) -> Duration {
     match shape {
         Shape::Destination => Duration::from_millis(500 + 100 * (seed % 31 * 7 % 31)),
+        Shape::Crash => LONG,
+        Shape::Back => Duration::from_millis(100 + 50 * (seed % 9)),
         _ => AWAY,
     }
 }
@@ -183,7 +215,10 @@ pub struct Moved {
 pub struct Grown {
     /// Its seed.
     pub seed: u64,
-    /// The move that its shape struck. A calm run has none.
+    /// Its shape.
+    pub shape: Shape,
+    /// The move that its shape struck. A calm run has none. Where the shape strikes the node that
+    /// leads range 0, it is the one of those in flight that was begun last.
     pub struck: Option<Struck>,
     /// The node that an operator took out, if the shape has one.
     pub gone: Option<Gone>,
@@ -197,9 +232,9 @@ pub struct Grown {
     pub calm: Instant,
 }
 
-/// The run of `seed`, which goes on for `afterwards` once nothing is done to it any more.
-#[must_use]
-pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duration) -> Grown {
+/// The cluster of `seed`, as it is until something is done to it: the driver has registered nodes 4 and
+/// 5, and the rebalancers begin after [`WAIT`].
+fn cluster(seed: u64, shape: Shape, variants: RangeVariants) -> Driver {
     let mut simulation = SimConfig::new(seed);
     simulation.fs.latency_min = Duration::from_micros(100);
     simulation.fs.latency_max = Duration::from_millis(2);
@@ -214,15 +249,25 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         });
         config
     });
-    let began = Instant::ZERO + wait(shape);
     let mut driver = Driver::new(Cluster::with_sim(simulation, configs, start));
     driver.register_the_others();
+    driver
+}
+
+/// The run of `seed`, which goes on for `afterwards` once nothing is done to it any more.
+#[must_use]
+pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duration) -> Grown {
+    let began = Instant::ZERO + wait(shape);
+    let mut driver = cluster(seed, shape, variants);
     let gone = matches!(shape, Shape::Drain | Shape::DrainAndLeader)
         .then(|| take_out(&mut driver, leaver(seed)));
     let struck = match shape {
         Shape::Calm | Shape::Drain | Shape::Store | Shape::TwoStores => None,
         Shape::DrainAndLeader => Some(strike(&mut driver, Shape::Leader)),
-        Shape::Leader | Shape::Destination | Shape::Office => Some(strike(&mut driver, shape)),
+        Shape::Leader | Shape::Destination => Some(strike(&mut driver, shape)),
+        Shape::Office | Shape::Crash | Shape::Back => {
+            Some(strike_the_office(&mut driver, variants))
+        }
     };
     if let Some(Struck { node, .. }) = struck {
         let crashes = shape != Shape::Office;
@@ -245,6 +290,7 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
     driver.cluster.sim.run_for(end.duration_since(driver.now()));
     Grown {
         seed,
+        shape,
         struck,
         gone,
         lost,
@@ -401,6 +447,52 @@ fn lose_two(driver: &mut Driver, began: Instant) -> Vec<Lost> {
     vec![one, two]
 }
 
+/// Lets the run go on until [`AT_ONCE`] changes are in flight, and gives the node that leads range 0
+/// then. Nothing has been done to the cluster before, so another run of the same seed has them at the
+/// same moments. That one goes first, and the seed picks one of its moments within [`SOON`]. So every
+/// run reaches its point, and the changes stand elsewhere in each: just taken, half fed, about to end,
+/// or two of them just taken after two others have ended.
+fn strike_the_office(driver: &mut Driver, variants: RangeVariants) -> Struck {
+    let seed = driver.cluster.sim.seed();
+    let began = Instant::ZERO + WAIT;
+    let mut before = cluster(seed, Shape::Calm, variants);
+    let soon = (began + SOON).duration_since(before.now());
+    before.cluster.sim.run_for(soon);
+    let changes = Changes::of(&before.cluster.sim.trace());
+    let moments = SOON.as_millis() / MOMENT.as_millis();
+    let moments = (0..u32::try_from(moments).expect("small")).map(|n| began + MOMENT * n);
+    let four = |at: &Instant| changes.in_flight(*at).len() == AT_ONCE;
+    let moments: Vec<Instant> = moments.filter(four).collect();
+    assert!(
+        !moments.is_empty(),
+        "seed {seed}: {} changes in flight at once within {SOON:?}, not {AT_ONCE}",
+        changes.most_at_once(began)
+    );
+    // So that seeds in a row strike far apart.
+    let pick = usize::try_from(seed).expect("small") * 37 % moments.len();
+    let rest = moments[pick].duration_since(driver.now());
+    driver.cluster.sim.run_for(rest);
+    driver.look();
+    let records = driver.cluster.sim.trace();
+    let in_flight = Changes::of(&records).in_flight(driver.now());
+    assert_eq!(
+        in_flight.len(),
+        AT_ONCE,
+        "seed {seed}: two runs of it differ"
+    );
+    let moves = moves_of(&records).into_iter().rev();
+    let last = moves
+        .filter(|moved| in_flight.contains_key(&moved.range))
+        .max_by_key(|moved| moved.began)
+        .expect("a rebalancer asked for them");
+    Struck {
+        node: driver.leader(0),
+        range: last.range,
+        to: last.to,
+        at: driver.now(),
+    }
+}
+
 /// Lets the run go on until a move stands as `shape` strikes it. It looks at the trace every
 /// [`LOOK`], which is less than a message takes.
 fn strike(driver: &mut Driver, shape: Shape) -> Struck {
@@ -438,7 +530,7 @@ fn strike(driver: &mut Driver, shape: Shape) -> Struck {
                     _,
                 ) => {
                     moves.insert(*range, *to);
-                    (shape == Shape::Office && moves.len() > 1).then(|| struck(*range, *to))
+                    None
                 }
                 _ => None,
             };
@@ -450,6 +542,48 @@ fn strike(driver: &mut Driver, shape: Shape) -> Struck {
         assert!(driver.now() < end, "seed {seed}: no move for {shape:?}");
         driver.cluster.sim.run_for(LOOK);
     }
+}
+
+/// The moves that the rebalancers of `records` began, in order, each with its end.
+fn moves_of(records: &[TraceRecord]) -> Vec<Moved> {
+    let mut moves: Vec<Moved> = Vec::new();
+    for record in records {
+        let (
+            Some(node),
+            TraceEvent::RebalanceMove {
+                range,
+                from,
+                to,
+                phase,
+            },
+        ) = (record.node, &record.event)
+        else {
+            continue;
+        };
+        let moved = Moved {
+            by: u64::from(node.get()),
+            range: *range,
+            from: *from,
+            to: *to,
+            began: record.at,
+            ended: None,
+        };
+        if *phase == RebalancePhase::Began {
+            moves.push(moved);
+            continue;
+        }
+        let open = moves.iter_mut().rev().find(|open| {
+            let same = Moved {
+                began: open.began,
+                ..moved
+            };
+            **open == same
+        });
+        if let Some(open) = open {
+            open.ended = Some((record.at, *phase));
+        }
+    }
+    moves
 }
 
 impl Grown {
@@ -544,44 +678,7 @@ impl Grown {
     /// The moves that the rebalancers began, in order, each with its end.
     #[must_use]
     pub fn moves(&self) -> Vec<Moved> {
-        let mut moves: Vec<Moved> = Vec::new();
-        for record in &self.records {
-            let (
-                Some(node),
-                TraceEvent::RebalanceMove {
-                    range,
-                    from,
-                    to,
-                    phase,
-                },
-            ) = (record.node, &record.event)
-            else {
-                continue;
-            };
-            let moved = Moved {
-                by: u64::from(node.get()),
-                range: *range,
-                from: *from,
-                to: *to,
-                began: record.at,
-                ended: None,
-            };
-            if *phase == RebalancePhase::Began {
-                moves.push(moved);
-                continue;
-            }
-            let open = moves.iter_mut().rev().find(|open| {
-                let same = Moved {
-                    began: open.began,
-                    ..moved
-                };
-                **open == same
-            });
-            if let Some(open) = open {
-                open.ended = Some((record.at, *phase));
-            }
-        }
-        moves
+        moves_of(&self.records)
     }
 
     /// The hand-overs that the rebalancers decided.
@@ -745,10 +842,98 @@ impl Grown {
         took
     }
 
+    /// What became of the changes of voters.
+    #[must_use]
+    pub fn changes(&self) -> Changes {
+        Changes::of(&self.records)
+    }
+
+    /// The offices of the rebalancers, in order.
+    #[must_use]
+    pub fn offices(&self) -> Vec<Office> {
+        Office::of(&self.records)
+    }
+
+    /// Whether no replica went from one node to another and later back.
+    ///
+    /// The policy moves none to and fro. One goes back where a rebalancer planned with voters that a
+    /// change had replaced: it counts a replica where it was, has another one moved between nodes that
+    /// are even already, and after that one goes back. A leader that says that no change is under way
+    /// says at which generation its descriptor is, so its rebalancer has the voters in force (D-NNN).
+    /// A range that comes back to a node from a third one is not named.
+    ///
+    /// # Errors
+    ///
+    /// The first that went back.
+    pub fn went_back(&self) -> Result<(), String> {
+        let moves = self.moves();
+        for (index, back) in moves.iter().enumerate() {
+            // What a node was given goes anywhere once an operator takes the node out.
+            let leaves = |gone: Gone| gone.node == back.from && back.began >= gone.at;
+            if self.gone.is_some_and(leaves) {
+                continue;
+            }
+            let ends = (back.range, back.to, back.from);
+            let mut before = moves[..index].iter();
+            if let Some(there) = before.find(|there| (there.range, there.from, there.to) == ends) {
+                return Err(format!(
+                    "a replica goes back: {there:?}, and later {back:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether each move began with the voters that its range's leader had at that moment.
+    ///
+    /// # Errors
+    ///
+    /// The first that did not.
+    pub fn planned(&self) -> Result<(), String> {
+        planned(&self.records)
+    }
+
+    /// The rounds of the rebalancers, in order.
+    #[must_use]
+    pub fn rounds(&self) -> Vec<Round> {
+        Round::of(&self.records)
+    }
+
+    /// Whether another rebalancer took over from the one that the shape struck: [`AT_ONCE`] changes
+    /// were in flight then, each was over within the bound on a move, and the next office began
+    /// something.
+    ///
+    /// # Errors
+    ///
+    /// The first of these that is not so.
+    pub fn taken_over(&self) -> Result<(), String> {
+        let Some(struck) = self.struck else {
+            return Err("nobody was struck".into());
+        };
+        let found = self.changes().in_flight(struck.at);
+        if found.len() != AT_ONCE {
+            return Err(format!(
+                "{} changes were in flight at {struck:?}",
+                found.len()
+            ));
+        }
+        let late = |over: &Option<Instant>| over.is_none_or(|over| over > struck.at + MOVE_BOUND);
+        if let Some((range, over)) = found.iter().find(|(_, over)| late(over)) {
+            return Err(format!(
+                "range {range}: the change in flight at {struck:?} was over at {over:?}"
+            ));
+        }
+        let offices = self.offices();
+        let mut later = offices.iter().filter(|office| office.began > struck.at);
+        let acts = later.any(|office| office.first.is_some());
+        let why = || format!("no office after {struck:?} began anything: {offices:?}");
+        acts.then_some(()).ok_or_else(why)
+    }
+
     /// How many changes of voters went with the leader that had taken them (D-032).
     #[must_use]
     pub fn lost(&self) -> usize {
-        Changes::of(&self.records).lost()
+        self.changes().lost()
     }
 
     /// When a rebalancer said that the node which was taken out is empty, after these were found to
@@ -969,8 +1154,9 @@ impl Grown {
     /// Every check of the range layer and of Raft; the cap on moves; rest, `bound` after the last
     /// thing that was done to the cluster, with leaders and replicas spread evenly over the nodes that
     /// stay; an end for each move and each change of voters; for each change a move that a rebalancer
-    /// had begun, which leaves the leader that took it among the voters ([`asked_for`]); a node that
-    /// was taken out is [`emptied`](Self::emptied), and what was on a lost store
+    /// had begun, which leaves the leader that took it among the voters ([`asked_for`]); no replica that
+    /// goes back; no move that began with voters that its range's leader had replaced; a node that was
+    /// taken out is [`emptied`](Self::emptied), and what was on a lost store
     /// [`replaced`](Self::replaced).
     ///
     /// # Errors
@@ -981,10 +1167,18 @@ impl Grown {
         let said = |what: String| format!("seed {}: {what}", self.seed);
         self.capped().map_err(said)?;
         asked_for(&self.records).map_err(said)?;
-        if let Some(open) = self.moves().iter().find(|moved| moved.ended.is_none()) {
+        // Of a move whose rebalancer crashed nobody says the end. Its change has one all the same.
+        let silenced = |moved: &Moved| {
+            let struck = self.struck.filter(|_| self.shape.crashes_the_office());
+            struck.is_some_and(|struck| moved.by == struck.node && moved.began <= struck.at)
+        };
+        let mut moves = self.moves().into_iter();
+        if let Some(open) = moves.find(|moved| moved.ended.is_none() && !silenced(moved)) {
             return Err(said(format!("a move has no end: {open:?}")));
         }
         Changes::of(&self.records).verdict().map_err(said)?;
+        self.went_back().map_err(said)?;
+        self.planned().map_err(said)?;
         rests(&self.records, ALL, [self.began, self.calm], bound).map_err(said)?;
         self.emptied().map_err(said)?;
         self.replaced().map_err(said)?;

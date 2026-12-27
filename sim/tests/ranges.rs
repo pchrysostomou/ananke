@@ -16,7 +16,7 @@
 //!   frames themselves, not off the scenario's own parameters — frames carrying
 //!   messages of several ranges between two nodes;
 //! - the node's own known-buggy variants are caught beside the correct node
-//!   (CLAUDE.md's pair rule), at the tier each one's measured rate supports (D-061).
+//!   (CONTRIBUTING.md's pair rule), at the tier each one's measured rate supports (D-061).
 //!
 //! What the sweep cannot say is said by a directed scenario beside it
 //! (`the_ranges_of_one_node_draw_their_own_election_timeouts`): one node alone, whose
@@ -228,7 +228,7 @@ fn every_seed_passes_on_the_correct_node() {
     verdict(&verdicts).expect("the correct node passes every seed");
 }
 
-/// The pair rule (CLAUDE.md): a known-buggy node beside the correct one, caught by
+/// The pair rule (CONTRIBUTING.md): a known-buggy node beside the correct one, caught by
 /// the same check. `StepWhilePersisting` steps a core while its own persist is
 /// outstanding, which is the one thing Q41's round exists to prevent.
 #[test]
@@ -339,16 +339,16 @@ fn no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server() {
         if let TraceEvent::MessageSent { payload, .. } = &record.event {
             // A client's packet is neither: it carries its range in the envelope
             // this slice added, and is told from a frame by its first byte.
-            if ananke_shard::is_ranged(payload) {
+            if ananke_shard::is_ranged(payload.bytes()) {
                 continue;
             }
             payloads += 1;
             assert!(
-                ananke_raft::message::Frame::decode(payload.clone()).is_err(),
+                ananke_raft::message::Frame::decode(payload.bytes().clone()).is_err(),
                 "a batch frame parses as a one-group frame: {payload:?}"
             );
             assert!(
-                ananke_shard::decode(payload).is_ok(),
+                ananke_shard::decode(payload.bytes()).is_ok(),
                 "a frame this node sent is not a batch frame: {payload:?}"
             );
         }
@@ -357,7 +357,7 @@ fn no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server() {
         payloads > 100,
         "{payloads} payloads is too few to say anything"
     );
-    // The pair (CLAUDE.md:52-57), both ways round, because the check has two
+    // The pair (CONTRIBUTING.md), both ways round, because the check has two
     // clauses and D-076's review deleted the second one and watched every test in
     // the tree stay green: a payload that *is* a one-group frame is caught, and a
     // payload that is neither codec's is caught too.
@@ -376,8 +376,10 @@ fn no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server() {
         let put = records
             .iter_mut()
             .find_map(|record| match &mut record.event {
-                TraceEvent::MessageSent { payload: sent, .. } if !ananke_shard::is_ranged(sent) => {
-                    *sent = payload.clone();
+                TraceEvent::MessageSent { payload: sent, .. }
+                    if !ananke_shard::is_ranged(sent.bytes()) =>
+                {
+                    *sent = payload.clone().into();
                     Some(())
                 }
                 _ => None,
@@ -393,7 +395,7 @@ fn no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server() {
                 variants,
                 policy,
                 header: header.clone(),
-                records,
+                records: records.into(),
                 last_heal,
                 ended,
                 isolations: isolations.clone(),
@@ -482,7 +484,7 @@ fn a_ranges_replicas_are_created_with_one_descriptor_and_created_once() {
             variants,
             policy,
             header: header.clone(),
-            records,
+            records: records.into(),
             last_heal,
             ended,
             isolations: isolations.clone(),
@@ -700,7 +702,7 @@ fn a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it() {
         "no replica speaks before its refused mark is durable"
     );
     // What the check above cannot yet say, asserted as an absence with its reason
-    // rather than left as a silent green (CLAUDE.md). §12's exit criterion (c) orders
+    // rather than left as a silent green (CONTRIBUTING.md). §12's exit criterion (c) orders
     // two things — the mark, then the replica's first answer — and on the correct node
     // this scenario has only the first: a re-seeded replica is quarantined and takes
     // part in nothing until its install (RAFT.md §3), and there is no install here to
@@ -926,7 +928,7 @@ fn each_range_draws_its_election_timer_from_its_own_stream() {
     // node's first three draws where they had its last three; dropping the last would
     // leave a shared stream looking right.
     //
-    // The pair (CLAUDE.md:52-57) is `OneSeedForEveryCore` beside it, the node with
+    // The pair (CONTRIBUTING.md) is `OneSeedForEveryCore` beside it, the node with
     // D-057's keying abandoned: the same two runs, and its survivors' timers move
     // against each other. Measured before asserted (D-061): on each of seeds 1 to 4
     // the correct node's survivors keep every gap exactly, and the variant's move on
@@ -1857,6 +1859,7 @@ fn before_d_214() -> RangeVariants {
     RangeVariants::of(&[
         RangeVariant::SplitIgnoresHeldRightHalf,
         RangeVariant::PlaceholderNeverVotes,
+        RangeVariant::OpenSplitsUnnamed,
     ])
 }
 

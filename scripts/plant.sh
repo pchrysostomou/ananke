@@ -67,7 +67,7 @@ main() {
     work=$(mktemp -d)
 
     # With no seeds a test can pass and have run nothing. Ten thousand run in the nightly
-    # alone (CLAUDE.md). A count that sim/lib.rs cannot parse would stop every test that
+    # alone (CONTRIBUTING.md). A count that sim/lib.rs cannot parse would stop every test that
     # reads it (D-198).
     local seeds
     seeds=$(jq -r 'if has("seeds") then .seeds else "default" end' <<<"$CASE")

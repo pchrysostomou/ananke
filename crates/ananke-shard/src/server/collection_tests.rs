@@ -123,6 +123,7 @@ pub(super) async fn server_over(
         config: Configuration::of(&held.voters),
     };
     let applier = ServerApplier {
+        failed_merges: Mutex::default(),
         env: env.clone(),
         id: ServerId(id),
         sock: Arc::new(listening(env, id).await),
@@ -145,6 +146,7 @@ pub(super) async fn server_over(
         configured: Arc::default(),
     };
     let host = ServerHost {
+        marks: Marks::default(),
         env: env.clone(),
         id: applier.id,
         sock: applier.sock.clone(),
@@ -154,6 +156,7 @@ pub(super) async fn server_over(
         local: local.clone(),
         stores: applier.stores.clone(),
         left_records: Mutex::default(),
+        parked: Mutex::default(),
         replicas: applier.replicas.clone(),
         jobs: Queue::new(),
         answers: Queue::new(),
@@ -176,6 +179,7 @@ pub(super) async fn server_over(
         office: None,
         switching: applier.switching.clone(),
         votes: None,
+        merges: Merges::new(super::tests::client_addr(), None),
     };
     (host, applier)
 }
@@ -944,6 +948,107 @@ fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() 
     assert_eq!(check_14(&trace), Ok(()));
 }
 
+/// The leader applies a split of which it is no voter while it answers a dropped node: after it has
+/// read X's descriptor, and before it reads what X has open. A split was open all the time. The
+/// engine's switch has emptied the record at the version of the answer, which reads as if none
+/// were. So the leader tells nothing. Where no split comes between, the answer names the open one.
+// D-262
+#[test]
+fn an_answer_whose_reads_a_split_came_between_tells_nothing() {
+    on_a_node(|env| async move {
+        let before = described(1, &[1, 2, ASKER]);
+        let (host, applier) = server_one(&env, &before, &Queue::new()).await;
+        let mut core = dropped();
+        acknowledged(&mut core, 2, 3, now_nanos(&env));
+        apply_committed(&applier, &mut core).await;
+        let store = lock(&host.stores)[&X].clone();
+        let open = OpenSplit {
+            right: RangeId(7),
+            index: 2,
+            term: 1,
+        };
+        let mut record = WriteBatch::new();
+        open_splits::record_into(store.prefix(), &[open], &mut record);
+        let written = store.engine().write(record, true).await;
+        written.expect("the record is written");
+        applier.switching.open.set(X, vec![open]);
+        if let Some(applied) = lock(&applier.applied).get_mut(&X) {
+            applied.config = plain(&[2]);
+        }
+        // The reads of `read_ready`, one by one.
+        let index = store.applied();
+        for splits in [false, true] {
+            let version = store.engine().snapshot();
+            let of = store.prefix().descriptor_key();
+            let descriptor = store.engine().get_at(&of, &version).await;
+            let descriptor = descriptor.expect("a read").expect("a descriptor");
+            if splits {
+                let key = Bytes::from_static(b"k5");
+                let took = applier.split(X, index + 1, 1, &key, 9, &store).await;
+                took.expect("the split applies");
+            }
+            let of = open_splits::record_key(store.prefix());
+            let record = store.engine().get_at(&of, &version).await.expect("a read");
+            assert_eq!(record.is_none(), splits, "the switch empties the record");
+            let applied = store.applied_at(&version).await.expect("a read");
+            let told = open_splits::told((Some(descriptor.clone()), record, applied), index);
+            if splits {
+                assert_eq!(told, (None, None));
+            } else {
+                let (Some(descriptor), record) = told else {
+                    panic!("the three reads are of one state");
+                };
+                let answer = open_splits::answer(descriptor, record);
+                let (_, named) = open_splits::answered(answer).expect("an answer");
+                assert_eq!(named, [(2, 1)]);
+            }
+        }
+    });
+}
+
+/// The answer that proves a node removed names the splits that X has on record as open with the
+/// leader, and the node's proof has the index and the term of each (SHARD.md §5). An operator's
+/// read of the same descriptor hears the descriptor and nothing else, which is all that a client
+/// reads out of the answer. Under `OpenSplitsUnnamed` that is all the dropped node hears too.
+// D-262
+#[test]
+fn a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not() {
+    let unnamed = RangeVariants::of(&[RangeVariant::OpenSplitsUnnamed]);
+    for (variants, named) in [
+        (RangeVariants::correct(), vec![(2, 1), (3, 1)]),
+        (unnamed, Vec::new()),
+    ] {
+        on_a_node(move |env| async move {
+            let before = described(1, &[1, 2, ASKER]);
+            let (mut host, applier) = server_one(&env, &before, &Queue::new()).await;
+            host.range_variants = variants;
+            let sock = listening(&env, ASKER).await;
+            let mut core = dropped();
+            acknowledged(&mut core, 2, 3, now_nanos(&env));
+            apply_committed(&applier, &mut core).await;
+            let store = lock(&host.stores)[&X].clone();
+            let splits = [(7, 2), (8, 3)].map(|(right, index)| OpenSplit {
+                right: RangeId(right),
+                index,
+                term: 1,
+            });
+            let mut record = WriteBatch::new();
+            open_splits::record_into(store.prefix(), &splits, &mut record);
+            let written = store.engine().write(record, true).await;
+            written.expect("the record is written");
+
+            let proof = collected(&env, &host, &mut core, &before, &sock).await;
+            let proof = proof.expect("the dropped node gets a proof");
+            assert_eq!((proof.excluded_at, proof.open), (2, named), "{variants}");
+
+            let operator = request(ASKER, CLIENT, 1, Command::DescribeRange);
+            let heard = served(&env, &host, &mut core, 3, operator, &sock).await;
+            let alone = holding(&described(2, &[1, 2]));
+            assert_eq!(heard, [answer(CLIENT, 1, alone)], "{variants}");
+        });
+    }
+}
+
 /// A change of the range, an operator's or a move's, takes back every collector's descriptor
 /// read the core still holds and refuses each, whether the change names its asker or not. What
 /// the core says of one afterwards answers nobody. Every other read keeps its place: an
@@ -1158,7 +1263,7 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
     };
     let answered = first(&|event| match event {
         TraceEvent::MessageSent { to, payload, .. } if *to == at(4) => {
-            RangedResponse::decode(payload.clone()).is_ok_and(|sent| sent.response.seq == 1)
+            RangedResponse::decode(payload.bytes().clone()).is_ok_and(|sent| sent.response.seq == 1)
         }
         _ => false,
     });
@@ -1243,17 +1348,27 @@ fn a_leader_that_keeps_a_read_through_a_change_that_adds_its_asker_trips_check_1
 /// The proof that server 1's own replica of X was dropped, at the generation after the one it
 /// holds. The replica last hears its leader now.
 pub(super) fn silent(env: &SimEnv, host: &mut ServerHost<SimEnv>) -> RemovalProof {
+    dropped_from(env, host, X)
+}
+
+/// The same proof for server 1's replica of `range`.
+pub(super) fn dropped_from(
+    env: &SimEnv,
+    host: &mut ServerHost<SimEnv>,
+    range: RangeId,
+) -> RemovalProof {
     let last_contact = env.clock().now();
-    let quiet = QuietRanges::silent_since(X, last_contact);
+    let quiet = QuietRanges::silent_since(range, last_contact);
     host.quiet = Some(Arc::new(Mutex::new(quiet)));
-    let descriptor = lock(&host.descriptors)[&X].clone();
+    let descriptor = lock(&host.descriptors)[&range].clone();
     RemovalProof {
         excluded_at: descriptor.generation + 1,
         seq: 1,
+        open: Vec::new(),
         candidate: RemovalCandidate {
             descriptor,
             node: host.id,
-            incarnation: lock(&host.stores)[&X].incarnation(),
+            incarnation: lock(&host.stores)[&range].incarnation(),
             last_contact,
         },
     }
@@ -1307,7 +1422,10 @@ fn a_dropped_replica_is_collected_with_its_removal_unapplied_in_its_log() {
             );
             let proof = Local::RemovalVerified(silent(&env, &mut host));
             assert!(
-                matches!(host.local_core(&proof, &core), CoreWork::Hold),
+                matches!(
+                    host.local_core(&proof, &core),
+                    CoreWork::Hold(HeldFor::Removal)
+                ),
                 "the configuration entry at {} is unapplied",
                 commit + 1
             );
@@ -1359,7 +1477,10 @@ fn a_proof_that_its_replica_has_moved_on_from_holds_no_core() {
                 Since::AnotherIncarnation => proof.candidate.incarnation += 1,
             }
             let proof = Local::RemovalVerified(proof);
-            let holds = matches!(host.local_core(&proof, &core), CoreWork::Hold);
+            let holds = matches!(
+                host.local_core(&proof, &core),
+                CoreWork::Hold(HeldFor::Removal)
+            );
             let told = host
                 .jobs
                 .remove_first(|job| matches!(job.work, ApplyWork::Collect(_)));
@@ -1444,7 +1565,10 @@ fn a_host_collects_on_a_durable_append_under_the_variant_alone() {
             let Some(asked) = asked else { return };
 
             let core = Raft::new(ServerId(1), plain(&[1, 2, 3]), config(), 7);
-            assert!(matches!(host.local_core(&asked, &core), CoreWork::Hold));
+            assert!(matches!(
+                host.local_core(&asked, &core),
+                CoreWork::Hold(HeldFor::Removal)
+            ));
             let job = host.jobs.remove_first(|_| true).expect("a job");
             let incarnation = lock(&host.stores)[&X].incarnation();
             let order = Collection::Appended {
@@ -1452,7 +1576,7 @@ fn a_host_collects_on_a_durable_append_under_the_variant_alone() {
                 incarnation,
             };
             assert_eq!(order.out_at(), (0, 1), "no answer, and its own generation");
-            assert_eq!(job.work, ApplyWork::Collect(order));
+            assert_eq!(job.work, ApplyWork::Collect(Box::new(order)));
         });
         let holds = trace.iter().filter(|record| {
             matches!(record.event, TraceEvent::RangeCollectionHeld { server: 1, range }
@@ -1478,10 +1602,13 @@ fn a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go() {
         };
 
         let proof = Local::RemovalVerified(silent(&env, &mut host));
-        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        assert!(matches!(
+            host.local_core(&proof, &core),
+            CoreWork::Hold(HeldFor::Removal)
+        ));
         assert!(matches!(
             host.local_core(&finished(false), &core),
-            CoreWork::Release
+            CoreWork::Release(HeldFor::Removal)
         ));
 
         let later = env.clock().now().checked_add(Duration::from_millis(1));
@@ -1490,7 +1617,10 @@ fn a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go() {
         assert!(matches!(host.local_core(&proof, &core), CoreWork::Step));
 
         let proof = Local::RemovalVerified(silent(&env, &mut host));
-        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        assert!(matches!(
+            host.local_core(&proof, &core),
+            CoreWork::Hold(HeldFor::Removal)
+        ));
         let failed = Local::CollectionFinished {
             range: X,
             result: Err(std::io::Error::other("the switch failed")),
@@ -1501,7 +1631,10 @@ fn a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go() {
         ));
 
         let proof = Local::RemovalVerified(silent(&env, &mut host));
-        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        assert!(matches!(
+            host.local_core(&proof, &core),
+            CoreWork::Hold(HeldFor::Removal)
+        ));
         assert!(matches!(
             host.local_core(&finished(true), &core),
             CoreWork::Remove
@@ -1869,19 +2002,19 @@ fn a_second_proposal_of_a_write_does_not_make_the_server_forget_the_first() {
     });
 }
 
-/// The `snapshot` task of server 1, which shares the tables of `host` and its one range.
+/// The `snapshot` task of server 1, which shares the tables of `host` and hosts its ranges.
 pub(super) fn snapshot_task(
     env: &SimEnv,
     host: &ServerHost<SimEnv>,
     local: &Queue<Local>,
 ) -> install::Task<SimEnv> {
-    let (range, held) = lock(&host.descriptors)
-        .first_key_value()
-        .map(|(range, held)| (*range, held.clone()))
-        .expect("the host holds a range");
-    let store = lock(&host.stores)[&range].clone();
+    let store = lock(&host.stores).values().next().cloned();
+    let store = store.expect("the host holds a range");
     let mut plan = Snapshots::new("/n1", host.id, 4, host.node);
-    plan.host(range, vec![store.prefix().span(), held.start..held.end]);
+    for (range, held) in lock(&host.descriptors).clone() {
+        let prefix = KeyPrefix::group(range.get());
+        plan.host(range, vec![prefix.span(), held.start..held.end]);
+    }
     let mut task = install::Task::new(
         env.clone(),
         host.id,
@@ -2025,14 +2158,16 @@ fn asked_through_a_collection(
     (answers, told)
 }
 
-/// The files in server 1's checkpoints of X, by their paths under its directory.
-async fn checkpoints_of_x(env: SimEnv) -> Vec<PathBuf> {
+/// The files in server 1's checkpoints of X and in what streams of X staged there, by their paths
+/// under its directory.
+async fn files_of_x(env: SimEnv) -> Vec<PathBuf> {
     let (fs, base) = (env.fs(), Path::new("/n1"));
     let mut files = Vec::new();
     for name in fs.read_dir(base).await.expect("the node's directory") {
         let version = name.to_str().and_then(crate::snapshot::parse_version);
-        if version.is_some_and(|(range, _, _)| range == X) {
-            let held = fs.read_dir(&base.join(&name)).await.expect("a checkpoint");
+        let stages = crate::snapshot::stages(&name.to_string_lossy(), X);
+        if stages || version.is_some_and(|(range, _, _)| range == X) {
+            let held = fs.read_dir(&base.join(&name)).await.expect("a directory");
             files.extend(held.iter().map(|file| name.join(file)));
         }
     }
@@ -2040,15 +2175,36 @@ async fn checkpoints_of_x(env: SimEnv) -> Vec<PathBuf> {
 }
 
 /// A crash right behind the switch that deletes a collected replica leaves the checkpoint of the
-/// replica's last take, a copy of all that the range held, on a node that has left the range. The
-/// next start empties it. Nothing else would: a range empties its old checkpoints behind a take of
-/// its own, and it takes none on a node that has no replica of it.
+/// replica's last take, a copy of all that the range held, on a node that has left the range. And
+/// it leaves what a stream of the range had staged. The next start empties the checkpoint. Nothing
+/// else would: a range empties its old checkpoints behind a take of its own, and it takes none on a
+/// node that has no replica of it. What was staged stays for the next stream from the same server,
+/// which empties it before it begins.
+///
+/// A range that was merged away has no next stream, and its mark stands at never: the start empties
+/// both. The disk is the same where a merge took the replica off the node and the crash came before
+/// the `snapshot` task's part, which is why that part needs no repair of its own. So the test writes
+/// that mark, as a merge does before its batch, and the rest is a collection's.
 ///
 /// The first run is the whole node's, which makes the replicas. In the second the replica takes a
 /// checkpoint and is collected, by the node's own tasks. The third is the whole node's again.
 // D-166
+// D-260: the staging directories of a range that was merged away.
 #[test]
 fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
+    let staged = PathBuf::from("staging-r2-s2").join("CURRENT");
+    assert_eq!(left_by_the_start_after_a_cut_removal(false), [staged]);
+    let nothing = Vec::<PathBuf>::new();
+    assert_eq!(left_by_the_start_after_a_cut_removal(true), nothing);
+}
+
+/// The files of X on the disk after that start, where X's mark is a collection's or stands at
+/// `never`.
+fn left_by_the_start_after_a_cut_removal(never: bool) -> Vec<PathBuf> {
+    use ananke_env::File as _;
+
+    use crate::collection::{Mark, NEVER};
+
     let config = || ServerConfig {
         id: ServerId(1),
         listen: at(1),
@@ -2067,6 +2223,7 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
         snapshot_cap: 4,
         id_block: 8,
         refill_at: 2,
+        merge_wait: None,
         node: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
         rebalance: None,
@@ -2087,7 +2244,7 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
         let (env, found) = (sim.env(node), Arc::new(Mutex::new(None)));
         env.clone().spawn("lists", {
             let found = found.clone();
-            async move { *lock(&found) = Some(checkpoints_of_x(env).await) }
+            async move { *lock(&found) = Some(files_of_x(env).await) }
         });
         sim.run_for(Duration::from_secs(1));
         let files = lock(&found).take();
@@ -2120,6 +2277,30 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
         for work in [ApplyWork::Entries(vec![entry]), ApplyWork::Take] {
             applier.run(ApplyJob { range: X, work }).await;
         }
+        // A stream of an earlier run, which this one knows nothing of.
+        let (fs, staging) = (env.fs(), crate::snapshot::staging_name(X, ServerId(2)));
+        let staging = Path::new("/n1").join(staging);
+        fs.create_dir_all(&staging).await.expect("a directory");
+        let options = ananke_env::OpenOptions::new().write(true).create(true);
+        let file = fs.open(&staging.join("CURRENT"), options).await;
+        let file = file.expect("a file");
+        file.write_at(0, Bytes::from_static(b"1"))
+            .await
+            .expect("a write");
+        file.sync().await.expect("a sync");
+        for dir in [&staging, Path::new("/n1")] {
+            fs.sync_dir(dir).await.expect("a sync");
+        }
+        if never {
+            let mark = Mark {
+                excluded_at: NEVER,
+                term: 1,
+                vote: None,
+            };
+            let (dir, variants) = (Path::new("/n1"), RangeVariants::correct());
+            let raised = Marks::default().raise(&env, dir, X, mark, variants).await;
+            raised.expect("the mark is durable");
+        }
         let proof = silent(&env, &mut host);
         host.snaps.push(SnapJob::Collect(Collection::Proven(proof)));
         snapshot_task(&env, &host, &local).run().await;
@@ -2136,7 +2317,10 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
     sim.restart(node);
 
     let left = held(&mut sim);
-    assert!(!left.is_empty(), "the crash leaves the checkpoint's files");
+    let staged = left.iter().filter(|file| file.starts_with("staging-r2-s2"));
+    let staged = staged.count();
+    assert_eq!(staged, 1, "the crash leaves what a stream staged: {left:?}");
+    assert!(left.len() > 1, "the crash leaves the checkpoint's files");
     let started = sim.trace().len();
     runs(&mut sim);
     let departed = |record: &TraceRecord| {
@@ -2149,7 +2333,7 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
         "a node that left X starts"
     );
     println!("the crash left {left:?}");
-    assert_eq!(held(&mut sim), Vec::<PathBuf>::new());
+    held(&mut sim)
 }
 
 /// A run's collection reads are numbered from the nonce the run drew, which its start states:
@@ -2183,6 +2367,7 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
                 snapshot_cap: 4,
                 id_block: 8,
                 refill_at: 2,
+                merge_wait: None,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
                 rebalance: None,
@@ -2198,7 +2383,7 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
         match record.event {
             TraceEvent::RangesRestated { run, .. } => stated = Some(run),
             TraceEvent::MessageSent { payload, .. } => {
-                if let Ok(read) = CollectionRead::decode(payload)
+                if let Ok(read) = CollectionRead::decode(payload.bytes().clone())
                     && let Some(run) = stated.take()
                 {
                     assert_eq!(read.asker, ServerId(1));
@@ -2215,4 +2400,123 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
         assert_eq!(seq, run.wrapping_add(1));
     }
     assert_ne!(first.0, second.0, "the runs draw different nonces");
+}
+
+/// The `apply` task comes to the marker that stands before a `Merge`, and asks for R's core. Nobody
+/// has asked before.
+async fn asked(
+    host: &ServerHost<SimEnv>,
+    applier: &ServerApplier<SimEnv>,
+    local: &Queue<Local>,
+) -> Local {
+    let comes = |job: &ApplyJob| matches!(job.work, ApplyWork::AsksForRight { .. });
+    let marker = host.jobs.remove_first(comes).expect("a marker");
+    assert!(local.remove_first(|_| true).is_none(), "it is too early");
+    applier.run(marker).await;
+    local.remove_first(|_| true).expect("R's core is asked for")
+}
+
+/// A `Merge` in L's log waits, with every later job of L, until the core of R stands still or this
+/// node turns out to have none, and what stands before it goes at once. Every way out ends the
+/// waiting, whether the marker is still in the queue or the question is out, and a question that
+/// comes too late finds nothing and holds nothing.
+// D-260: a merge gets the core of R from the `raft` task.
+#[test]
+fn a_merge_waits_for_the_core_on_its_right_and_every_way_out_ends_the_waiting() {
+    const L: RangeId = RangeId(9);
+    let entry = |index, command: Command| Entry {
+        index,
+        term: 1,
+        payload: Payload::Command(command.encode()),
+    };
+    on_a_node(move |env| async move {
+        let right = described(1, &[1, 2, 3]);
+        let local = Queue::new();
+        let (host, applier) = server_one(&env, &right, &local).await;
+        let core = Raft::new(ServerId(1), plain(&[1, 2, 3]), config(), 7);
+        let job = |work| ApplyJob { range: L, work };
+        // Entries 4 to 6, of which 5 is the `Merge`, and then a take.
+        let hand_over = || {
+            let merge = Command::Merge {
+                right: right.encode(),
+                begun: 2,
+                right_index: 3,
+            };
+            let other = || Command::Delete {
+                key: Bytes::from_static(b"k"),
+            };
+            let entries = vec![entry(4, other()), entry(5, merge), entry(6, other())];
+            host.apply(job(ApplyWork::Entries(entries)));
+            host.apply(job(ApplyWork::Take));
+        };
+        // What the `apply` task has got: the indices, a `Merge` with whether R is held, a take.
+        let handed = || {
+            let mut handed = Vec::new();
+            while let Some(job) = host.jobs.remove_first(|_| true) {
+                handed.push(match job.work {
+                    ApplyWork::Entries(entries) => {
+                        let at: Vec<Index> = entries.iter().map(|entry| entry.index).collect();
+                        format!("{at:?}")
+                    }
+                    ApplyWork::Merge { entry, held, .. } => format!("{} {held}", entry.index),
+                    work => format!("{work:?}"),
+                });
+            }
+            handed
+        };
+
+        hand_over();
+        let question = asked(&host, &applier, &local).await;
+        assert_eq!(
+            handed(),
+            ["[4]"],
+            "what stands before the merge goes at once"
+        );
+        assert_eq!(host.local_range(&question), X, "it is an input for R");
+        assert!(
+            !host.local_releases(&question),
+            "it waits behind a hold of R"
+        );
+        assert!(matches!(
+            host.local_core(&question, &core),
+            CoreWork::Hold(HeldFor::Merge)
+        ));
+        assert_eq!(handed(), ["5 true", "[6]", "Take"]);
+
+        hand_over();
+        let question = asked(&host, &applier, &local).await;
+        let _ = handed();
+        host.unheld_local(question);
+        assert_eq!(handed(), ["5 false", "[6]", "Take"], "this node has no R");
+
+        for out in [false, true] {
+            hand_over();
+            let early = match out {
+                true => Some(asked(&host, &applier, &local).await),
+                false => None,
+            };
+            host.installed_past(L, 4);
+            assert!(host.waits(L, 5), "the snapshot does not have the merge");
+            host.installed_past(L, 5);
+            let question = match early {
+                Some(question) => question,
+                None => asked(&host, &applier, &local).await,
+            };
+            assert!(matches!(host.local_core(&question, &core), CoreWork::Step));
+            assert_eq!(handed(), ["[4]", "[6]", "Take"], "it has the merge: {out}");
+
+            hand_over();
+            let early = match out {
+                true => Some(asked(&host, &applier, &local).await),
+                false => None,
+            };
+            host.drop_parked(L);
+            let question = match early {
+                Some(question) => question,
+                None => asked(&host, &applier, &local).await,
+            };
+            assert!(matches!(host.local_core(&question, &core), CoreWork::Step));
+            assert_eq!(handed(), ["[4]"], "L has gone, and its jobs with it: {out}");
+        }
+    });
 }

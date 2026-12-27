@@ -55,7 +55,7 @@ impl Candidate {
 /// reads the configuration its creation names (issue #138).
 // D-106: check 18's configuration history keyed on the configuration in force.
 // D-228: one history for check 18 and check 8, which no violation of check 18 ends.
-// D-255: a start's configuration, whatever entries lie above it in the log.
+// D-256: a start's configuration, whatever entries lie above it in the log.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Configurations {
     /// Each range's configurations by the index they are in force from, every one

@@ -63,6 +63,7 @@
 //! | `RaftAnswerBeyondLog`                   | `log` `ananke.raft.answer-beyond-log`         |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
+//! | `RangeMergeProposed`                     | `log` `ananke.range.merge-proposed`           |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
 //! | `RangeUnheldAnswered`                    | `log` `ananke.range.unheld-answered`          |
 //! | `RangeDescriptorRead` / `RangeCollectionAnswered` / `RangeCollectionRefused` | `log` `ananke.range.descriptor-read` / `.collection-answered` / `.collection-refused` |
@@ -125,7 +126,8 @@ use moirae_trace::{Cause, Collect, Error, Event, Header, Json, Sink, TimeUnit, V
 
 use crate::sim::{RunHeader, Sim, TraceRecord};
 use crate::{
-    ClientOp, ClientResult, DirEntryOp, DropReason, NodeId, RangeState, TraceEvent, WalStopReason,
+    ClientOp, ClientResult, DirEntryOp, DropReason, NodeId, Payload, RangeState, TraceEvent,
+    WalStopReason,
 };
 
 /// Turns a message payload into the `msg` object of a `send` line: an object whose
@@ -425,7 +427,14 @@ fn convert(
                 from: f.get(),
                 to: to_node.get(),
                 msg_id: id.get(),
-                msg: (export.decoder)(payload),
+                msg: match payload {
+                    Payload::Whole(bytes) => (export.decoder)(bytes),
+                    Payload::Lean(summary) => Json::obj(vec![
+                        ("type", Json::str("lean")),
+                        ("len", int(summary.frame_len() as u64)),
+                        ("messages", int(summary.said().count() as u64)),
+                    ]),
+                },
             }),
             _ => log(
                 "ananke.net.unmapped",
@@ -1837,6 +1846,28 @@ fn convert(
                 ("range", int(*range)),
                 ("right", int(*right)),
                 ("index", int(*index)),
+            ])),
+        ),
+        TraceEvent::RangeMergeProposed {
+            server,
+            range,
+            right,
+            begun,
+            end,
+            index,
+            term,
+            own_term_applied,
+        } => log(
+            "ananke.range.merge-proposed",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("right", int(*right)),
+                ("begun", int(*begun)),
+                ("end", Json::str(end.as_str())),
+                ("index", int(*index)),
+                ("term", int(*term)),
+                ("ownTermApplied", Json::Bool(*own_term_applied)),
             ])),
         ),
         TraceEvent::RangeUnfrozen {

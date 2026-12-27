@@ -3,7 +3,7 @@
 //! A node traces an apply once its batch is durable, so a crash between the two leaves a change
 //! that no record tells of. Its index is one of these. Every other index has been told of by some
 //! replica, with the change that its entry made, if it made one.
-// D-255
+// D-256
 
 use ananke_raft::steps::Map;
 

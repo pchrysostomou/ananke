@@ -22,6 +22,8 @@
 //! checks of its shape, and each shape prints what the two had to judge ([`Judged`]).
 // D-166
 
+use std::time::Duration;
+
 use ananke_env::sim::TraceRecord;
 use ananke_env::{CollectionRefusal, RebalancePhase, StartOver, TraceEvent};
 use ananke_raft::client::Reply;
@@ -30,8 +32,8 @@ use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::collection::{
-    self, Abandoned, Back, Collection, Dropped, JOINER, Mark, Moved, Report, Ruling, Shape,
-    SplitBorn,
+    self, Abandoned, Back, BeforeTheReplica, Collection, Dropped, JOINER, Mark, Moved, Report,
+    Ruling, Shape, SplitBorn,
 };
 use ananke_sim::r#move::{departed, departures};
 use ananke_sim::raft::{self, Judged};
@@ -1974,5 +1976,150 @@ fn a_leader_whose_clock_all_but_stands_still_tells_no_voter_that_it_is_out() {
             let led = report.led_apart(|server| server == JOINER);
             leads_without_a_committed_entry(report, led.ok_or("node 4 never led")?)
         },
+    );
+}
+
+/// An old replica stands over the span of a new range's replica, and its node learns that its
+/// range dropped it by asking. It asks as soon as it has refused the new one, and again where the
+/// answer is lost.
+///
+/// **The bound** is on the time from the first refusal to the new replica. The question goes out at
+/// the next tick, and its proof took 69 ms at most. Then the new range's next stream has to come:
+/// its leader begins one a minimum election timeout after the refused one ended. Where the first
+/// answer is lost, the node asks again at the first refusal two timeouts later. On 1,000 seeds an
+/// arm that took 546 ms at most, and 1,052 ms with the answer lost. The bounds are 1 s and 2 s.
+///
+/// **Where the new range needs the node for its majority**, a refused stream costs it more. Its
+/// leader hears no majority, gives up its office, and the next one begins the stream anew (#410).
+/// That took 879 ms at most, and 1,646 ms with the answer lost. The bounds are 1.3 s and 2.5 s. On
+/// the slowest seed, 300, the leaders of five terms each began a stream, and the node took the
+/// fifth. It had also asked 23 ms before the cut ended, so the first refusal did not ask.
+///
+/// The node that waits (`ReplicaInTheWayWaits`) has only the question of every ten timeouts. It
+/// missed the four bounds on 504, 992, 402 and 796 of the 1,000 seeds. The test asks for one seed in
+/// four, and for one in two where the answer is lost.
+// D-255
+#[test]
+fn an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once() {
+    for (needed, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+        let shape = Shape::InTheWay { needed, lost };
+        let within = Duration::from_millis(match (needed, lost) {
+            (false, false) => 1_000,
+            (true, false) => 1_300,
+            (false, true) => 2_000,
+            (true, true) => 2_500,
+        });
+        for waits in [false, true] {
+            let variants = match waits {
+                false => RangeVariants::correct(),
+                true => RangeVariants::of(&[RangeVariant::ReplicaInTheWayWaits]),
+            };
+            let runs = swept(shape, variants, |report| {
+                report.built()?;
+                report.check()?;
+                match report.in_the_way()? {
+                    Some(run) if !waits && run.made > within => Err(format!(
+                        "the new replica came {:?} after the first refusal, and not within \
+                         {within:?}: {run:?}",
+                        run.made
+                    )),
+                    run => Ok(run),
+                }
+            });
+            let met: Vec<_> = runs.iter().flatten().collect();
+            let late = met.iter().filter(|run| run.made > within).count();
+            let one_in = if lost { 2 } else { 4 };
+            assert!(
+                !waits || late * one_in >= runs.len(),
+                "{}: the node that waits missed {within:?} on {late} of {} seeds, and not on one \
+                 in {one_in}",
+                shape.name(),
+                runs.len()
+            );
+            println!(
+                "{}, {}: {} of {} seeds refused, {late} past {within:?}; to the new replica {} ms; \
+                 questions {}; from the one that counted to its proof {} ms",
+                shape.name(),
+                if waits { "waits" } else { "correct" },
+                met.len(),
+                runs.len(),
+                spread_of(met.iter().map(|run| run.made.as_millis())),
+                spread_of(met.iter().map(|run| run.questions as u128)),
+                spread_of(met.iter().map(|run| run.answered.as_millis())),
+            );
+        }
+    }
+}
+
+/// A node that waits behind an old replica is a voter of the new range, and it votes there as a
+/// placeholder (D-251). Here it refuses the new range's stream for the old replica, and then that
+/// range's leader crashes. The next leader needs the node's vote, and the node has no replica yet.
+/// This comes about, the node gets its replica, and every check passes. Check 20 asks that the vote
+/// was on the disk before it left, and that the replica's first record is of no earlier term.
+///
+/// **The run does not show that the promise outlives** the refusal, the deletion of the old
+/// replica and the switch that makes the new one. The next leader's stream brings the promise's
+/// term again, and with the old leader down nobody else can ask for a vote in it. So a node that has
+/// lost the promise does nothing wrong here. The two tests in
+/// `crates/ananke-shard/src/server/promise_tests.rs` hold it, with a second candidate.
+///
+/// Check 20 names a node that forgets a promise where it makes a replica (`ReplicaForgetsPromise`),
+/// but never the one that waits. It names the new range's other follower on the seeds on which
+/// that one voted there before it had applied the split. The split then makes its replica in term 1,
+/// and a message of its leader tells it the vote's term.
+// D-255
+#[test]
+fn a_node_votes_in_a_range_that_an_old_replica_still_keeps_off_it() {
+    let shape = Shape::PromiseInTheWay;
+    let did = correct(shape, Report::promise_in_the_way);
+    let count = |what| did.iter().filter(|did| **did == what).count();
+    let behind = count(BeforeTheReplica::Voted { behind: true });
+    let voted = behind + count(BeforeTheReplica::Voted { behind: false });
+    println!(
+        "{}: on {voted} of {} seeds the node voted between the refusal and its replica, and on \
+         {behind} of them the old replica still stood at its last vote; on {} it refused and did \
+         not vote, on {} the old replica was gone before the stream",
+        shape.name(),
+        did.len(),
+        count(BeforeTheReplica::DidNotVote),
+        count(BeforeTheReplica::NothingInTheWay)
+    );
+    let forgets = RangeVariants::of(&[RangeVariant::ReplicaForgetsPromise]);
+    let named = swept(shape, forgets, |report| {
+        report.built()?;
+        let waits = format!("that node {} made", report.asker);
+        match report.check() {
+            Ok(_) => Ok(None),
+            Err(why) if why.contains("did not say its term before term") => {
+                Ok(Some(why.contains(&waits)))
+            }
+            Err(why) => Err(why),
+        }
+    });
+    let caught = named.iter().flatten().count();
+    println!(
+        "{}, a replica that forgets the promise: caught by check 20 on {caught} of {} seeds, on {} \
+         of them at the node that waits",
+        shape.name(),
+        named.len(),
+        named.iter().flatten().filter(|waits| **waits).count()
+    );
+    assert!(
+        voted * 2 >= did.len(),
+        "the node voted on {voted} seeds only"
+    );
+    assert!(
+        did.len() < 100 || behind > 0,
+        "the old replica stood at the last vote of none of {} seeds",
+        did.len()
+    );
+    let few = if named.len() >= 100 {
+        named.len() / 10
+    } else {
+        0
+    };
+    assert!(
+        caught > few,
+        "check 20 named a replica that had forgotten its promise on {caught} seeds only"
     );
 }

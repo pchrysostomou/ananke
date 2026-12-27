@@ -46,7 +46,7 @@
 //!
 //! The clock is [`ananke_env::RealEnv`]'s, the host's monotonic clock, as
 //! `ananke-storage`'s bench reads it; nothing here touches `std::time` directly
-//! (CLAUDE.md, D-013).
+//! (CONTRIBUTING.md, D-013).
 
 use std::collections::VecDeque;
 use std::hint::black_box;

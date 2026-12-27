@@ -255,7 +255,7 @@ fn messages_are_delivered_after_the_configured_delay() {
             from,
             to,
             payload,
-        } if *from == addr(1) && *to == addr(2) && payload[..] == b"hi"[..] => Some(*id),
+        } if *from == addr(1) && *to == addr(2) && payload.bytes()[..] == b"hi"[..] => Some(*id),
         _ => None,
     });
     let sent = sent.expect("a MessageSent for the ping");
@@ -2391,4 +2391,144 @@ fn sync_dir_makes_entries_durable_and_an_unsynced_create_may_vanish() {
         vanished > 0,
         "an unsynced create never vanished in 32 seeds"
     );
+}
+
+/// Two nodes on a lossy network, or three from 50 ms on, for 200 ms. Each sends its number to
+/// both others every 5 ms. `change` is asked at 50 ms and at 100 ms, with the nodes so far.
+fn chatter(
+    seed: u64,
+    mut change: impl FnMut(&mut Sim, u64, &mut dyn FnMut(&mut Sim)),
+) -> (RunHeader, Trace) {
+    let mut config = SimConfig::new(seed);
+    config.net.p_drop = 0.05;
+    config.net.delay_max = ms(4);
+    config.clock.max_skew = ms(3);
+    let mut sim = Sim::new(config);
+    let mut join = |sim: &mut Sim| {
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("chatter", async move {
+            let own = u16::try_from(node.get()).unwrap();
+            let socket = env.net().bind(addr(own)).await.unwrap();
+            loop {
+                for to in (1..=3).filter(|to| *to != own) {
+                    let said = Bytes::copy_from_slice(&own.to_be_bytes());
+                    socket.send(addr(to), said).await.unwrap();
+                }
+                env.clock().sleep(ms(5)).await;
+            }
+        });
+    };
+    join(&mut sim);
+    join(&mut sim);
+    for at in [50, 100] {
+        sim.run_until(Instant::ZERO + ms(at));
+        change(&mut sim, at, &mut join);
+    }
+    sim.run_until(Instant::ZERO + ms(200));
+    sim.finish()
+}
+
+/// How many messages `node` got before `until`, and how many from then on.
+fn got(trace: &Trace, node: u32, until: Duration) -> (usize, usize) {
+    let to_node = |record: &&TraceRecord| {
+        record.node == Some(NodeId::new(node))
+            && matches!(record.event, TraceEvent::MessageDelivered { .. })
+    };
+    let (before, after): (Vec<_>, Vec<_>) = trace
+        .iter()
+        .filter(to_node)
+        .partition(|record| record.at < Instant::ZERO + until);
+    (before.len(), after.len())
+}
+
+/// A simulation takes a node while it runs: what came before is a run's without it, it gets the
+/// messages that were for nobody until then, and the run replays to the same records.
+// D-264
+#[test]
+fn a_node_that_joins_a_running_simulation_replays() {
+    for seed in 0..8 {
+        let run = || {
+            chatter(seed, |sim, at, join| {
+                if at == 50 {
+                    join(sim);
+                }
+            })
+        };
+        let (header, joined) = run();
+        assert_eq!(joined, run().1, "seed {seed}");
+        assert!(header.clock_of(NodeId::new(3)).is_some(), "seed {seed}");
+
+        let (_, without) = chatter(seed, |_, _, _| {});
+        let before = |trace: &Trace| -> Vec<TraceRecord> {
+            let early = |record: &&TraceRecord| record.at < Instant::ZERO + ms(50);
+            trace.iter().take_while(early).cloned().collect()
+        };
+        assert_eq!(before(&joined), before(&without), "seed {seed}");
+        assert_eq!(got(&without, 3, ms(50)), (0, 0), "seed {seed}");
+        let (early, late) = got(&joined, 3, ms(50));
+        assert!(early == 0 && late > 20, "seed {seed}: {early}, {late}");
+    }
+}
+
+/// A node leaves for good by a crash without a restart. It does nothing from then on, the
+/// others go on without it, and the run replays to the same records.
+// D-264
+#[test]
+fn a_node_that_leaves_a_running_simulation_for_good_replays() {
+    let gone = NodeId::new(2);
+    for seed in 0..8 {
+        let run = || {
+            chatter(seed, |sim, at, join| match at {
+                50 => join(sim),
+                _ => sim.crash(gone),
+            })
+        };
+        let (_, trace) = run();
+        assert_eq!(trace, run().1, "seed {seed}");
+
+        let crashed = TraceEvent::NodeCrashed { node: gone };
+        let left = trace.iter().position(|record| record.event == crashed);
+        let (before, after) = trace.split_at(left.expect("the crash") + 1);
+        let of = |records: &[TraceRecord]| records.iter().filter(|r| r.node == Some(gone)).count();
+        assert!(of(before) > 0, "seed {seed}");
+        assert_eq!(of(after), 0, "seed {seed}: a node that left did something");
+        for stays in [1, 3] {
+            let (_, late) = got(&trace, stays, ms(110));
+            assert!(late > 10, "seed {seed}: node {stays} got {late}");
+        }
+    }
+}
+
+/// The length of a run is guessed from its nodes, its ranges and its time. With one range it is
+/// the number that the scenarios with pinned traces were given, so none of them moves. With more
+/// it is not below what was measured, so a run has at most depth - 1 change points on average.
+// D-264
+#[test]
+fn the_hint_for_a_runs_length_counts_its_ranges() {
+    let (ten, minute) = (Duration::from_secs(10), Duration::from_secs(60));
+    assert_eq!(SimConfig::new(0).run_length_hint, 10_000);
+    assert_eq!(SimConfig::run_length_hint_for(5, minute), 300_000);
+    assert_eq!(SimConfig::run_length_hint_for(3, Duration::ZERO), 3);
+    for ranges in [0, 1] {
+        let hint = SimConfig::run_length_hint_with(5, ranges, minute);
+        assert_eq!(hint, 300_000, "{ranges} ranges");
+    }
+    // Three nodes that stood still for ten seconds: their ranges, their polls and the hint.
+    for (ranges, polls, expected) in [
+        (1, 14_936, 30_000),
+        (100, 26_972, 45_000),
+        (300, 61_376, 75_000),
+    ] {
+        let hint = SimConfig::run_length_hint_with(3, ranges, ten);
+        assert_eq!(hint, expected, "{ranges} ranges");
+        assert!(hint >= polls, "{ranges} ranges: {hint} for {polls} polls");
+    }
+    // Whole polls: 3 and 3 x 299 / 200 make 7, and not 7.485.
+    let short = SimConfig::run_length_hint_with(3, 299, Duration::from_millis(1));
+    assert_eq!(short, 7);
+    let thousand = SimConfig::run_length_hint_with(5, 1_000, minute);
+    assert_eq!(thousand, 1_800_000);
+    let endless = SimConfig::run_length_hint_with(5, u64::MAX, minute);
+    assert_eq!(endless, u64::MAX);
 }

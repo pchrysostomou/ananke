@@ -1701,7 +1701,7 @@ impl World {
                 abort_proposed: false,
             };
             let left = self.state_on(leader, range).desc.real();
-            let Some(status) = question.answer(shown.real(), term, rules) else {
+            let Some(status) = question.answer((shown.real(), false), term, rules) else {
                 return;
             };
             coordinator.heard(&status, &left, rules);
@@ -1783,7 +1783,8 @@ impl World {
                 continue;
             };
             let ours = (&one.desc.real(), self.groups[left].changing());
-            let theirs = (&two.desc.real(), self.groups[right].changing());
+            // The model splits no range.
+            let theirs = (&two.desc.real(), self.groups[right].changing(), false);
             if self.left.requests == 0 || self.begin_pending(left) {
                 continue;
             }

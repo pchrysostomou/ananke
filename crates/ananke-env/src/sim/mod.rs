@@ -20,6 +20,7 @@
 //! and deliveries, never by container iteration order; see `state.rs`.
 
 mod clock;
+mod finished;
 mod fs;
 mod net;
 mod recording;
@@ -38,12 +39,13 @@ use std::time::Duration;
 use moirae_sched::Policy;
 
 pub use self::clock::{SimClock, SimSleep};
+pub use self::finished::Trace;
 pub use self::fs::{SimFile, SimFs};
 pub use self::net::{SimNet, SimRecv, SimSocket};
 pub use self::recording::{PanicTrace, SimulationPanic, catch_sim_panic};
 pub use self::rng::SimRng;
 use self::state::{BoxFuture, Shared, SimTask, State};
-use crate::{Decision, Environment, Instant, NodeId, TaskHandle, TraceEvent, WallTime};
+use crate::{Decision, Environment, Instant, NodeId, Payload, TaskHandle, TraceEvent, WallTime};
 
 /// Network fault injection (SPEC.md §1.4).
 #[derive(Clone, Debug)]
@@ -163,6 +165,12 @@ pub struct SimConfig {
     /// records [`TraceEvent::PollBudgetExceeded`] and panics, so a 10k-seed run fails
     /// instead of hanging. Unrelated to `run_length_hint`.
     pub poll_budget: u64,
+    /// What the trace keeps of a frame in the place of its bytes: `None`, the default, keeps
+    /// the bytes. With a function here the trace is *lean*. It keeps what the function makes
+    /// of each frame's bytes, which may still be the bytes, and no
+    /// [`TraceEvent::TaskPolled`]. The run itself is the same.
+    // D-264
+    pub lean: Option<fn(&bytes::Bytes) -> Payload>,
 }
 
 impl SimConfig {
@@ -178,18 +186,43 @@ impl SimConfig {
             policy: None,
             run_length_hint: 10_000,
             poll_budget: 100_000,
+            lean: None,
         }
     }
 
     /// A [`run_length_hint`](Self::run_length_hint) for a scenario: one poll per node per
     /// millisecond of virtual time, which is the right order of magnitude for
     /// message-driven protocols with timers in the tens of milliseconds.
+    ///
+    /// It counts no ranges: a scenario whose nodes hold many asks
+    /// [`run_length_hint_with`](Self::run_length_hint_with).
     #[must_use]
     pub fn run_length_hint_for(nodes: u32, duration: Duration) -> u64 {
-        u64::from(nodes)
-            * u64::try_from(duration.as_millis())
-                .unwrap_or(u64::MAX)
-                .max(1)
+        Self::run_length_hint_with(nodes, 1, duration)
+    }
+
+    /// The hint for a scenario in which each node holds `ranges` ranges: `ranges` / 200 polls more
+    /// per node and millisecond, rounded down to whole polls. With one range, or none, it is
+    /// [`run_length_hint_for`](Self::run_length_hint_for)'s number, which every scenario with a
+    /// pinned trace was given.
+    ///
+    /// A node's polls do not grow in step with its ranges, since the heartbeats of all its ranges
+    /// to one node travel in one frame. Three nodes that stand still were polled 14,936 times in
+    /// ten seconds with 1 range, 26,972 times with 100 and 61,376 times with 300. The hint is
+    /// 30,000, 45,000 and 75,000 there: above each of them, and by less as the ranges grow.
+    // D-264: measured in run 52101479536. Beyond 300 ranges it goes on in a straight line, which
+    // nothing has measured.
+    #[must_use]
+    pub fn run_length_hint_with(nodes: u32, ranges: u64, duration: Duration) -> u64 {
+        const RANGES_PER_POLL: u128 = 200;
+        let millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let nodes_alone = u64::from(nodes).saturating_mul(millis.max(1));
+        if ranges <= 1 {
+            return nodes_alone;
+        }
+        let of_ranges =
+            u128::from(nodes_alone).saturating_mul(u128::from(ranges)) / RANGES_PER_POLL;
+        nodes_alone.saturating_add(u64::try_from(of_ranges).unwrap_or(u64::MAX))
     }
 }
 
@@ -257,6 +290,13 @@ impl RunHeader {
                 .collect(),
             addrs: st.fabric.known.iter().map(|(a, n)| (*a, *n)).collect(),
         }
+    }
+
+    /// Whether the run's trace is lean ([`SimConfig::lean`]).
+    // D-264
+    #[must_use]
+    pub fn is_lean(&self) -> bool {
+        self.config.lean.is_some()
     }
 
     /// How the run was scheduled (D-016).
@@ -792,7 +832,8 @@ impl Sim {
         st.fs.get(&node).map_or(0, |fs| fs.durable_version())
     }
 
-    /// A copy of the trace so far.
+    /// A copy of the trace so far, for a look while the run goes on. A run that is over
+    /// hands its trace to the caller without a copy: [`Sim::finish`].
     #[must_use]
     pub fn trace(&self) -> Vec<TraceRecord> {
         self.shared.lock().trace.clone()
@@ -802,6 +843,17 @@ impl Sim {
     #[must_use]
     pub fn trace_len(&self) -> usize {
         self.shared.lock().trace.len()
+    }
+
+    /// How many records the trace would hold so far if it were whole. A lean one leaves the
+    /// polls out, and here they are counted. Whatever ends a run at a number of records asks
+    /// for this one: by [`trace_len`](Self::trace_len) a lean run would go on where the same
+    /// run with a whole trace is stopped.
+    // D-264
+    #[must_use]
+    pub fn whole_trace_len(&self) -> usize {
+        let st = self.shared.lock();
+        st.trace.len() + st.polls_left_out
     }
 
     /// A copy of the records from `from` on, and nothing before them: what a
@@ -827,6 +879,22 @@ impl Sim {
     pub fn run_header(&self) -> RunHeader {
         let st = self.shared.lock();
         RunHeader::from_state(&st)
+    }
+
+    /// Ends the run, and hands over its header and its trace. Not one record is copied: the
+    /// caller, and the sweep that prints the trace of a check that panics later (D-198),
+    /// share them. What the tasks still trace while they are taken down is in neither, as
+    /// it is not in a [`Sim::trace`] taken here.
+    // D-264: a finished trace is shared and not copied.
+    #[must_use]
+    pub fn finish(self) -> (RunHeader, Trace) {
+        let (header, trace) = {
+            let mut st = self.shared.lock();
+            let records = std::mem::take(&mut st.trace);
+            (RunHeader::from_state(&st), Trace::from(records))
+        };
+        recording::finished(&self.shared, &header, &trace);
+        (header, trace)
     }
 
     fn enqueue_wakes(&self) {
@@ -856,7 +924,11 @@ impl Sim {
             }
             task.polls_at.1 += 1;
             let polls = task.polls_at.1;
-            st.record(Some(node), TraceEvent::TaskPolled { task: id });
+            if st.config.lean.is_none() {
+                st.record(Some(node), TraceEvent::TaskPolled { task: id });
+            } else {
+                st.polls_left_out += 1;
+            }
             if polls > budget {
                 st.record(
                     Some(node),
@@ -912,7 +984,7 @@ impl Drop for Sim {
     fn drop(&mut self) {
         let futures: Vec<BoxFuture> = {
             let mut st = self.shared.lock();
-            recording::finishing(&self.shared, &st);
+            recording::finishing(&self.shared, &mut st);
             let ids: Vec<_> = st.tasks.keys().copied().collect();
             ids.into_iter()
                 .filter_map(|id| st.remove_task(id))

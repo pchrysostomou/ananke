@@ -18,12 +18,23 @@
 //!   range. This says only that the task stopped waiting. The change can still be in flight, so the
 //!   range goes on taking up one of the slots until its leader has said that none is. Then the range
 //!   is left alone for [`PASSED_OVER`] rounds, and after them the policy chooses anew.
-//! - A move that is open as the task's office ends is abandoned with it. The next rebalancer finds
-//!   the change in flight in the leader's answer, or finds none, and the policy chooses anew.
+//! - A move that is open as the task's office ends is abandoned with it. If its node crashes nobody
+//!   says anything. Either way the next rebalancer finds the change in flight in the leader's
+//!   answer, or finds none, and the policy chooses anew.
+//!
+//! A change that the task did not ask for counts as a move of its own would, at both its ends, from
+//! the leader's first word of it until a leader has said that none is in flight, and which voters the
+//! range has now. While the range has no leader it goes on counting, since the next one may go on
+//! with it. The task asks for nothing in such a range, and never says how the change ended.
 //!
 //! Meta hears of a move after the range's own replicas. So the task keeps the descriptor that a
-//! leader gave it for as long as meta's record is behind it.
-// PROPOSED(D-NNN)
+//! leader gave it for as long as meta's record is behind it. And each leader says at which
+//! generation its descriptor is. Where that is a later one than the task knows, a change has ended
+//! that the task has not seen the end of: one that it gave up, or one of an office before this one.
+//! It asks the leader for the descriptor and plans with the new voters in the same round. A range
+//! whose leader does not give it in time is passed over in that round, and the others are not.
+// D-265
+// PROPOSED(D-NNN): the changes that it did not ask for, and the generations.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,6 +99,9 @@ pub(super) enum Next {
 #[derive(Debug, Default)]
 pub(super) struct Moves {
     asked: BTreeMap<RangeId, Move>,
+    /// The changes in flight that a leader named and that the task did not ask for: what an office
+    /// before this one began, or an operator.
+    found: BTreeMap<RangeId, Pending>,
     /// The descriptors that leaders gave and that meta does not have yet.
     later: BTreeMap<RangeId, RangeDescriptor>,
 }
@@ -128,49 +142,65 @@ impl Moves {
             .map(|moved| moved.to)
     }
 
+    /// Puts what leaders gave in the rounds before into `ranges`, which are meta's records, wherever
+    /// meta is still behind. What meta has caught up with is forgotten.
+    pub(super) fn recall(&mut self, ranges: &mut [RangeDescriptor]) {
+        let later = std::mem::take(&mut self.later);
+        self.correct(ranges, &later);
+    }
+
     /// The ranges whose descriptor the task has to ask for now, each with the generation that the
-    /// task knows and with its leader: the task waits for a move of the range, and the leader says
-    /// that no change is in flight.
+    /// task knows and with its leader. The leader says that no change is in flight, and the task
+    /// waits for a move of the range, or has found a change there, or the leader is at a later
+    /// generation. `ranges` are meta's records after [`Self::recall`].
     pub(super) fn quiet(
         &self,
         answers: &BTreeMap<ServerId, NodeSummary>,
+        ranges: &[RangeDescriptor],
     ) -> Vec<(RangeId, u64, ServerId)> {
         let open = self.asked.iter();
-        open.filter(|(_, moved)| moved.stands == Stands::Open)
-            .filter_map(|(range, moved)| {
-                let (leader, said) = led_by(answers, *range)?;
-                (!said.changing).then_some((*range, moved.generation, leader))
-            })
-            .collect()
+        let open = open.filter(|(_, moved)| moved.stands == Stands::Open);
+        let mut named: BTreeMap<_, _> = open
+            .map(|(range, moved)| (*range, moved.generation))
+            .collect();
+        let behind = behind(answers, ranges);
+        for record in ranges {
+            if self.found.contains_key(&record.range) || behind.contains(&record.range) {
+                named.entry(record.range).or_insert(record.generation);
+            }
+        }
+        let named = named.into_iter().filter_map(|(range, generation)| {
+            let (leader, said) = led_by(answers, range)?;
+            (!said.changing).then_some((range, generation, leader))
+        });
+        named.collect()
     }
 
-    /// Puts what the leaders `described` into `ranges`, which are meta's records, wherever meta is
-    /// behind. What meta has caught up with is forgotten.
+    /// Puts what the leaders `described` into `ranges` wherever those are behind, and keeps it.
     pub(super) fn correct(
         &mut self,
         ranges: &mut [RangeDescriptor],
         described: &BTreeMap<RangeId, RangeDescriptor>,
     ) {
-        let mut later = std::mem::take(&mut self.later);
-        later.extend(described.iter().map(|(id, held)| (*id, held.clone())));
         for record in ranges {
-            if let Some(held) = later.remove(&record.range)
+            if let Some(held) = described.get(&record.range)
                 && held.generation > record.generation
             {
-                *record = held.clone();
-                self.later.insert(held.range, held);
+                record.clone_from(held);
+                self.later.insert(held.range, held.clone());
             }
         }
     }
 
     /// Puts what the task knows of its moves into `view`, and gives what it has to do about them.
-    /// `described` is what the leaders gave that [`Self::quiet`] named. With `never_retried` it
-    /// waits for ever on a change that has gone (SHARD.md §10's `MoveNeverRetried`).
+    /// `described` is what the leaders gave that [`Self::quiet`] named, and `behind` are the ranges
+    /// that are behind their leaders all the same ([`behind`]). With `never_retried` it waits for
+    /// ever on a change that has gone (SHARD.md §10's `MoveNeverRetried`).
     pub(super) fn settle(
         &mut self,
         view: &mut View,
         answers: &BTreeMap<ServerId, NodeSummary>,
-        described: &BTreeMap<RangeId, RangeDescriptor>,
+        (described, behind): (&BTreeMap<RangeId, RangeDescriptor>, &BTreeSet<RangeId>),
         now: Instant,
         never_retried: bool,
     ) -> Vec<Next> {
@@ -209,7 +239,9 @@ impl Moves {
                     });
                 }
             }
-            if moved.stands == Stands::GivenUp && quiet {
+            // Which voters a change has left behind is not known before the leader has given them, so
+            // both ends go on counting until then.
+            if moved.stands == Stands::GivenUp && quiet && !behind.contains(id) {
                 moved.stands = Stands::LeftAlone(PASSED_OVER);
             }
             let Some(range) = view.ranges.get_mut(id) else {
@@ -222,12 +254,7 @@ impl Moves {
             }
             match &mut moved.stands {
                 Stands::Open | Stands::GivenUp => {
-                    let as_before = range.voters.contains(&from) && !range.voters.contains(&to);
-                    range.pending = Some(if as_before {
-                        Pending::Move { from, to }
-                    } else {
-                        Pending::Change
-                    });
+                    range.pending = Some(range.swapping(from, to));
                     true
                 }
                 Stands::LeftAlone(0) => false,
@@ -235,15 +262,75 @@ impl Moves {
                     // A round counts only if the leader has answered. A change that is in flight all
                     // the same takes up its slot.
                     *rounds -= u32::from(quiet);
-                    if range.pending != Some(Pending::Change) {
+                    if !changes(range.pending) {
                         range.pending = Some(Pending::HandOver);
                     }
                     true
                 }
             }
         });
+        self.find(view, answers, described);
+        for id in behind {
+            // No change is in flight, so the range takes up no slot.
+            if let Some(range) = view.ranges.get_mut(id) {
+                range.pending = range.pending.or(Some(Pending::HandOver));
+            }
+        }
         next
     }
+
+    /// Counts the changes in flight that the task did not ask for. One that has ended counts until its
+    /// leader has given the range's descriptor too, since meta can still have the voters before it.
+    fn find(
+        &mut self,
+        view: &mut View,
+        answers: &BTreeMap<ServerId, NodeSummary>,
+        described: &BTreeMap<RangeId, RangeDescriptor>,
+    ) {
+        let before = std::mem::take(&mut self.found);
+        for (id, range) in &mut view.ranges {
+            if self.asked.contains_key(id) {
+                continue;
+            }
+            let known = before.get(id).map(|found| match *found {
+                Pending::Move { from, to } => range.swapping(from, to),
+                other => other,
+            });
+            let found = match led_by(answers, *id) {
+                // A leader names both ends of a change of one voter for another until it has applied
+                // it. Of any other change it names none.
+                Some((_, said)) if said.changing => match range.pending {
+                    Some(Pending::Move { from, to }) => Some(Pending::Move { from, to }),
+                    _ => known.or(Some(Pending::Change)),
+                },
+                Some(_) => known.filter(|_| !described.contains_key(id)),
+                None => known,
+            };
+            if let Some(found) = found {
+                range.pending = Some(found);
+                self.found.insert(*id, found);
+            }
+        }
+    }
+}
+
+/// The ranges that are at an earlier generation in `ranges` than their leaders say, who also say that
+/// no change is in flight. The voters there can be the ones before a change that has ended.
+// PROPOSED(D-NNN)
+pub(super) fn behind(
+    answers: &BTreeMap<ServerId, NodeSummary>,
+    ranges: &[RangeDescriptor],
+) -> BTreeSet<RangeId> {
+    let behind = ranges.iter().filter(|record| {
+        let led = led_by(answers, record.range);
+        led.is_some_and(|(_, said)| !said.changing && said.generation > record.generation)
+    });
+    behind.map(|record| record.range).collect()
+}
+
+/// Whether a change of voters is what is under way.
+pub(super) const fn changes(pending: Option<Pending>) -> bool {
+    matches!(pending, Some(Pending::Change | Pending::Move { .. }))
 }
 
 impl Move {
@@ -262,7 +349,7 @@ fn voters(described: &RangeDescriptor) -> BTreeSet<ServerId> {
 
 /// The node that says it leads `range`, in the latest term if two say so, and what it says. Meta
 /// may not name it yet as a voter.
-fn led_by(
+pub(super) fn led_by(
     answers: &BTreeMap<ServerId, NodeSummary>,
     range: RangeId,
 ) -> Option<(ServerId, &ReplicaSummary)> {

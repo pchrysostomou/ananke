@@ -4,7 +4,7 @@
 //! begin now. It keeps nothing between two calls, reads no clock and draws nothing, so one
 //! view has one answer. [`View::of`] makes a view of meta's records and of what the nodes
 //! answer. The rebalancer's task on the node that leads range 0 asks for these every round, and
-//! asks the ranges' leaders for the hand-overs and the moves that the policy names (D-256, D-NNN).
+//! asks the ranges' leaders for the hand-overs and the moves that the policy names (D-257, D-265).
 //!
 //! A step counts what is under way as done. It fills the free move slots in this order: ranges
 //! with two quarantined replicas, ranges with one, nodes that are to go, and then replicas from
@@ -19,7 +19,8 @@
 //! moves alone: it goes to the next emptiest. While a quarantined replica waits, nothing less urgent
 //! begins.
 // D-241
-// PROPOSED(D-NNN): what one node takes on at once, and that nothing which has to go waits for it.
+// D-265: what one node takes on at once.
+// PROPOSED(D-NNN): that nothing which has to go waits for it.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,13 +57,13 @@ pub struct NodeView {
     /// it, and nothing is evened out with it. Only a node that is to go is still emptied while
     /// it is silent, since it may be down for good.
     // D-246
-    // D-256: the policy leaves a silent node alone.
+    // D-257: the policy leaves a silent node alone.
     pub silent: bool,
 }
 
 impl NodeView {
     /// Whether replicas and leaders may go to this node. Loads are evened out over these.
-    // D-256: nothing goes to a silent node.
+    // D-257: nothing goes to a silent node.
     const fn usable(self) -> bool {
         !self.draining && !self.reseeded && !self.silent
     }
@@ -83,8 +84,9 @@ pub enum Pending {
         /// The voter that is to lead.
         to: ServerId,
     },
-    /// Its leader has a change in flight whose two ends the rebalancer does not know. It counts
-    /// against the cap as a move does.
+    /// Its leader has a change in flight that is no swap of one voter for another, or whose two ends
+    /// the rebalancer does not know. It counts against the cap as a move does, and only for the node
+    /// that leads the range.
     Change,
     /// Its leader was asked to hand over, and the rebalancer does not know to whom. The leader
     /// counts where it is. It can stay so for as long as the leader's term lasts, if the
@@ -108,6 +110,19 @@ pub struct RangeView {
     pub live: bool,
     /// What is under way for it. Nothing else begins until that has ended.
     pub pending: Option<Pending>,
+}
+
+impl RangeView {
+    /// What is under way where a change takes the voter `from` out and brings `to` in. Where these
+    /// voters are already the ones after it, both nodes count as they will be.
+    // PROPOSED(D-NNN)
+    pub(crate) fn swapping(&self, from: ServerId, to: ServerId) -> Pending {
+        if self.voters.contains(&from) && !self.voters.contains(&to) {
+            Pending::Move { from, to }
+        } else {
+            Pending::Change
+        }
+    }
 }
 
 /// What the rebalancer knows of the cluster.
@@ -137,7 +152,8 @@ impl View {
     ///   that is no voter of meta's, meta is behind the last change, and the range has no known
     ///   leader until it has caught up.
     /// - What is under way, and whether the range is live, is the leader's word alone. A follower
-    ///   can be behind, and a change whose range has no leader makes no progress.
+    ///   can be behind, and a change whose range has no leader makes no progress. Where the leader
+    ///   names both ends of a change, it counts as a move between them, whoever asked for it.
     /// - A range that meta does not have, as the right half of a split has none at first, is not in
     ///   the view.
     ///
@@ -189,7 +205,8 @@ impl View {
                 range.leader = range.voters.contains(node).then_some(*node);
                 range.live = replica.live;
                 range.pending = if replica.changing {
-                    Some(Pending::Change)
+                    let ends = replica.swaps;
+                    Some(ends.map_or(Pending::Change, |(from, to)| range.swapping(from, to)))
                 } else {
                     replica.handing_over.then_some(Pending::HandOver)
                 };
@@ -200,7 +217,7 @@ impl View {
 
     /// Whether a replica of `range` may go to `node`: it has said in this round that it holds
     /// nothing of the range, and it is not to go itself.
-    // PROPOSED(D-NNN)
+    // D-265
     pub(crate) fn takes(&self, range: RangeId, node: ServerId) -> bool {
         self.nodes.get(&node).is_some_and(|known| known.usable())
             && self
@@ -219,7 +236,7 @@ pub struct Settings {
     /// one that leads the range and sends it. Either costs the node's one `snapshot` task, which
     /// does one thing after the other, so what is behind the second move there only waits. It is
     /// not one, so that a node takes and sends the next replica while the other end installs.
-    // PROPOSED(D-NNN)
+    // D-265
     pub per_node: usize,
     /// How many leader transfers one step asks for, a hand-over before a move included.
     pub transfers: usize,
@@ -228,7 +245,7 @@ pub struct Settings {
     pub leaders: bool,
     /// Whether what is in flight counts, against `moves` and against `per_node`. `false` is
     /// `RebalancerIgnoresTheCap`, a broken policy: every step fills every slot.
-    // PROPOSED(D-NNN)
+    // D-265
     pub counts: bool,
     /// Whether the policy knows a node that is to go from one that stays. `false` is
     /// `RebalancerIgnoresDrains`, a broken policy.
@@ -495,7 +512,7 @@ impl<'a> Plan<'a> {
     /// A way of more than one hand-over is taken only while no replica moves. A move changes who
     /// votes where, so such a way could be gone before its second hand-over, and a straight one may
     /// open by itself.
-    // PROPOSED(D-NNN): the ways of more than one hand-over.
+    // D-265: the ways of more than one hand-over.
     fn even_leaders(&mut self) -> bool {
         let pairs = self.apart(&self.leaders);
         if pairs.is_empty() {
@@ -762,9 +779,11 @@ mod tests {
         let follows = |range, term| ReplicaSummary {
             range: RangeId(range),
             term,
+            generation: 1,
             leads: false,
             quarantined: false,
             changing: false,
+            swaps: None,
             handing_over: false,
             live: true,
         };
@@ -948,7 +967,7 @@ mod tests {
 
     /// Node 4 receives two replicas and gets no third, whether both have begun before the step or
     /// in it, although two slots are free. Node 5, if there is one, gets them.
-    // PROPOSED(D-NNN)
+    // D-265
     #[test]
     fn a_node_that_receives_two_replicas_gets_no_third() {
         let lead = hands(6, N1, N2);
@@ -966,7 +985,7 @@ mod tests {
 
     /// Node 2 leads two ranges whose changes an operator asked for: nobody told the rebalancer
     /// where they go. Range 4, which node 2 leads too, is passed over for the next one on node 1.
-    // PROPOSED(D-NNN)
+    // D-265
     #[test]
     fn a_leader_with_two_changes_in_flight_sends_no_third() {
         let mut view = led(5, 6, |id| if id < 5 { N2 } else { N3 });
@@ -980,7 +999,7 @@ mod tests {
     /// Node 3 leads every user range and node 4 is the only empty one. After two moves both are
     /// full, and the other two slots stay free. With a fifth node a range that node 3 leaves itself
     /// is handed over, because the node that will send it has a place.
-    // PROPOSED(D-NNN)
+    // D-265
     #[test]
     fn a_full_leader_and_a_full_destination_leave_slots_free() {
         let hand_over = hands(4, N3, N2);
@@ -992,7 +1011,7 @@ mod tests {
 
     /// Node 3 is to go and leads range 2. Node 1 is the only one that can lead it instead. With two
     /// changes in flight it is not handed the range, which it could not send on.
-    // PROPOSED(D-NNN)
+    // D-265
     #[test]
     fn a_full_node_is_not_handed_a_range_that_it_would_send() {
         let mut view = led(4, 3, |id| if id == 2 { N3 } else { N1 });
@@ -1005,7 +1024,7 @@ mod tests {
     }
 
     /// Nobody is known to lead range 2 while it moves. It counts for node 4 all the same.
-    // PROPOSED(D-NNN)
+    // D-265
     #[test]
     fn a_move_without_a_known_leader_counts_for_its_destination() {
         let mut view = in_turn(4);
@@ -1090,7 +1109,7 @@ mod tests {
     /// Forty-five replicas on five nodes. Node 5 has the fewest and is full, node 4 has its share
     /// of nine, and nodes 1 to 3 have more. Nothing goes to node 4, which would only have to give
     /// it to node 5 later. With one fewer it gets that one and no other.
-    // PROPOSED(D-NNN)
+    // D-265
     #[test]
     fn a_node_with_its_share_gets_nothing_in_the_place_of_a_full_one() {
         let on_4 = |last: u64| {
@@ -1215,7 +1234,7 @@ mod tests {
 
     /// A node that gives no answer gets no leader and no replica, and nothing is evened out with
     /// it. A node that is to go is emptied although it is silent.
-    // D-256
+    // D-257
     #[test]
     fn a_silent_node_is_given_nothing_and_only_a_drain_takes_from_it() {
         // Every range is led by node 1: node 2 leads the fewest, then node 3.
@@ -1322,7 +1341,7 @@ mod tests {
     /// A longer way is not taken while a move is under way, or a change whose ends nobody knows,
     /// nor in a step that begins a move. It is once the replicas rest. A straight hand-over waits
     /// for none of that.
-    // PROPOSED(D-NNN)
+    // D-265
     #[test]
     fn a_leader_goes_through_a_node_between_only_while_no_replica_moves() {
         for pending in [Pending::Move { from: N3, to: N4 }, Pending::Change] {
@@ -1420,7 +1439,7 @@ mod tests {
     /// The same for leaders that have to go through a node between. First with no replica to move:
     /// a hand-over that fails, a node that crashes, and a range that is frozen on the way. Then
     /// with replicas that move, in every order in which the moves and the hand-overs end.
-    // PROPOSED(D-NNN)
+    // D-265
     #[test]
     fn leaders_that_go_through_a_node_between_come_to_rest_whatever_the_order_of_events() {
         let settings = Settings {

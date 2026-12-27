@@ -30,10 +30,19 @@ const MAKES: Duration = Duration::from_micros(2_400);
 /// store before the core is there. Asked every millisecond on 200 seeds, a node first named one 18
 /// to 79 ms after the event. A larger range takes longer.
 const INSTALLS: Duration = Duration::from_millis(118);
-/// How long after the event of its removal the node may still name a replica, as it was: the event
-/// is traced at the deletion's switch, and the node's tables are changed when the engine has
-/// ended it. Asked every millisecond on 20 seeds, a node named it for up to 4.98 ms.
-const LEAVES: Duration = Duration::from_millis(7);
+/// How long after the event of its removal the node may still name a replica, as it was. The engine
+/// traces the event at the switch to a manifest without the replica's data, and then deletes the tables
+/// and the log segments that held them. The task that collects the replica waits for that deletion, and
+/// takes the replica out of the node's tables in the step after it. Asked every millisecond on 1,000
+/// seeds, a node named one for up to 7.03 ms (52143714170). The bound is half as long again. A node that
+/// forgot a replica 50 ms late is named on the 20 seeds of the test (52145572797).
+const LEAVES: Duration = Duration::from_micros(10_540);
+/// How long after a replica has applied the last configuration of a change the node may still say
+/// that the change is under way: the core hears of the apply in a step of its own, which waits while
+/// what an earlier step wrote is not durable. Asked every millisecond on 1,000 seeds, a node said so
+/// in 9 answers, for up to 2.51 ms (52130205894). The bound is half as long again.
+// PROPOSED(D-NNN)
+const TELLS: Duration = Duration::from_micros(3_770);
 
 /// One answer of a node.
 pub(super) struct Told {
@@ -75,7 +84,7 @@ pub(super) fn answers(
             TraceEvent::MessageSent {
                 id, from, payload, ..
             } if *from == asker => {
-                let question = RangedRequest::decode(payload.clone())
+                let question = RangedRequest::decode(payload.bytes().clone())
                     .map_err(|why| format!("a question that nobody can read: {why}"))?;
                 sent.insert(*id, question.request.seq);
             }
@@ -88,7 +97,7 @@ pub(super) fn answers(
                 from, to, payload, ..
             } if *to == asker => {
                 let node = servers[from];
-                let answer = RangedResponse::decode(payload.clone())
+                let answer = RangedResponse::decode(payload.bytes().clone())
                     .map_err(|why| format!("node {node}'s answer: {why}"))?
                     .response;
                 let says = match answer.reply {
@@ -151,14 +160,25 @@ pub(super) struct Replica {
     term: u64,
     leads: bool,
     quarantined: bool,
+    /// The generation of the last descriptor that it has applied, and its voters.
+    // PROPOSED(D-NNN)
+    generation: u64,
+    described: Vec<u64>,
     live: bool,
     /// Whether it has taken a change on and not proposed it yet.
     accepted: bool,
     joint: bool,
+    /// The voters that the change it has taken on, or the joint configuration, leads to.
+    // PROPOSED(D-NNN)
+    leads_to: Vec<u64>,
     /// The index of the configuration in force, and its voters.
     configured_at: u64,
     voters: Vec<u64>,
     commit: u64,
+    applied: u64,
+    /// When it applied the configuration in force, and so the last one of a change.
+    // PROPOSED(D-NNN)
+    over: Option<Instant>,
     /// The last index of the snapshot that it has. A start takes no more than that as committed,
     /// so a replica can say that a change is under way until its leader has told it of a commit.
     snapshot: u64,
@@ -191,13 +211,16 @@ impl Replica {
             TraceEvent::RangeReplicaCreated { .. } => self.placeholder = true,
             TraceEvent::RangeCreated {
                 cause,
+                generation,
                 floor_term,
                 voters,
                 ..
             } => {
+                self.generation = *generation;
                 self.live = true;
                 self.placeholder = false;
                 self.voters.clone_from(voters);
+                self.described.clone_from(voters);
                 // A replica of the cluster's first start is held once its core is there.
                 self.held |= *cause != RangeCause::Bootstrap;
                 let within = match cause {
@@ -209,12 +232,27 @@ impl Replica {
                     self.term = *floor_term;
                 }
             }
-            TraceEvent::RangeDescriptor { state, .. } => self.live = *state == RangeState::Live,
-            TraceEvent::RaftRecovered { term, state, .. } => {
+            TraceEvent::RangeDescriptor {
+                generation,
+                voters,
+                state,
+                ..
+            } => {
+                self.generation = *generation;
+                self.described.clone_from(voters);
+                self.live = *state == RangeState::Live;
+            }
+            TraceEvent::RaftRecovered {
+                term,
+                applied,
+                state,
+                ..
+            } => {
                 self.held = true;
                 self.placeholder = false;
                 self.term = *term;
                 self.commit = self.snapshot;
+                self.applied = *applied;
                 self.quarantined = *state != RecoveredAs::Neither;
                 self.leads = false;
                 self.accepted = false;
@@ -228,19 +266,36 @@ impl Replica {
                 self.handing_over = false;
                 self.handed_over = false;
             }
-            TraceEvent::RaftChangeAccepted { .. } => self.accepted = true,
+            TraceEvent::RaftChangeAccepted { voters, .. } => {
+                self.accepted = true;
+                self.leads_to.clone_from(voters);
+            }
             // D-245
             TraceEvent::RaftChangeGivenUp { .. } => self.accepted = false,
             TraceEvent::RaftConfig {
-                index, joint, old, ..
+                index,
+                joint,
+                old,
+                new,
+                ..
             } => {
+                self.leads_to.clone_from(new);
                 self.accepted = false;
                 self.voters.clone_from(old);
                 self.joint = *joint;
                 self.configured_at = *index;
             }
             TraceEvent::RaftCommit { index, .. } => self.commit = *index,
-            TraceEvent::RaftSnapshot { last_index, .. } => self.snapshot = *last_index,
+            TraceEvent::RaftApply { index, .. } => {
+                self.applied = *index;
+                if self.configured_at == *index {
+                    self.over = Some(at);
+                }
+            }
+            TraceEvent::RaftSnapshot { last_index, .. } => {
+                self.snapshot = *last_index;
+                self.applied = self.applied.max(*last_index);
+            }
             // D-250
             TraceEvent::RaftHandOver { .. } => self.handing_over = true,
             TraceEvent::RaftHandOverEnded { .. } => self.handing_over = self.handed_over,
@@ -262,20 +317,43 @@ impl Replica {
         self.held.then(|| self.named(range))
     }
 
+    /// The voter that leaves and the one that comes, where this replica leads a change of one voter
+    /// for another. The last configuration no longer names the one that left, and the descriptor
+    /// does until it is applied.
+    // PROPOSED(D-NNN)
+    fn swaps(&self) -> Option<(ServerId, ServerId)> {
+        let only = |of: &[u64], but: &[u64]| {
+            let rest: Vec<u64> = of.iter().copied().filter(|id| !but.contains(id)).collect();
+            <[u64; 1]>::try_from(rest).ok().map(|[id]| ServerId(id))
+        };
+        let new = if self.accepted || self.joint {
+            &self.leads_to
+        } else {
+            &self.voters
+        };
+        let ends = || Some((only(&self.described, new)?, only(new, &self.described)?));
+        self.leads.then(ends).flatten()
+    }
+
     fn named(&self, range: u64) -> ReplicaSummary {
         ReplicaSummary {
             range: RangeId(range),
             term: self.term,
+            generation: self.generation,
             leads: self.leads,
             quarantined: self.quarantined,
-            changing: self.accepted || self.joint || self.configured_at > self.commit,
+            changing: self.accepted
+                || self.joint
+                || self.configured_at > self.commit.min(self.applied),
+            swaps: self.swaps(),
             handing_over: self.handing_over,
             live: self.live,
         }
     }
 
     /// Whether `said` is what the node should say of it at `at`. While a request to hand over is in
-    /// the node, either word is right. So it is for [`MAKES`], [`INSTALLS`] and [`LEAVES`].
+    /// the node, either word is right. So it is for [`MAKES`], [`INSTALLS`], [`LEAVES`] and
+    /// [`TELLS`].
     fn agrees(&self, range: u64, said: Option<ReplicaSummary>, at: Instant) -> bool {
         let just = |since: Option<(Instant, Duration)>| {
             since.is_some_and(|(since, within)| at.duration_since(since) <= within)
@@ -286,12 +364,13 @@ impl Replica {
         if self.gone() && said == Some(self.named(range)) {
             return just(self.left.map(|left| (left, LEAVES)));
         }
-        let word = self.word(range);
-        let took = word.map(|word| ReplicaSummary {
-            handing_over: true,
+        let told = just(self.over.map(|over| (over, TELLS)));
+        let either = |(word, said): (ReplicaSummary, ReplicaSummary)| ReplicaSummary {
+            handing_over: word.handing_over || (self.asked && said.handing_over),
+            changing: word.changing || (told && said.changing),
             ..word
-        });
-        word == said || (self.asked && took == said)
+        };
+        self.word(range).zip(said).map(either) == said
     }
 
     /// How `said` differs from what the node should say of it at `at`.
@@ -309,9 +388,17 @@ impl Replica {
                     .into_iter()
                     .filter(|(_, said, is)| said != is)
                     .map(|(what, said, is)| format!("{what}: {said}, and the trace says {is}"));
-                let term = (said.term != is.term)
-                    .then(|| format!("term {}, and the trace says {}", said.term, is.term));
-                let wrong: Vec<String> = term.into_iter().chain(flags).collect();
+                let numbers = [
+                    ("term", said.term, is.term),
+                    ("generation", said.generation, is.generation),
+                ];
+                let numbers = numbers
+                    .into_iter()
+                    .filter(|(_, said, is)| said != is)
+                    .map(|(what, said, is)| format!("{what} {said}, and the trace says {is}"));
+                let ends = (said.swaps != is.swaps)
+                    .then(|| format!("swaps {:?}, and the trace says {:?}", said.swaps, is.swaps));
+                let wrong: Vec<String> = numbers.chain(flags).chain(ends).collect();
                 format!("says of range {range} {}", wrong.join("; "))
             }
             (Some(_), None) => format!(
@@ -356,6 +443,7 @@ fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftChangeGivenUp { range, .. }
         | TraceEvent::RaftConfig { range, .. }
         | TraceEvent::RaftCommit { range, .. }
+        | TraceEvent::RaftApply { range, .. }
         | TraceEvent::RaftSnapshot { range, .. }
         | TraceEvent::RaftHandOver { range, .. }
         | TraceEvent::RaftHandOverEnded { range, .. }
@@ -380,7 +468,7 @@ impl Words {
                     to,
                     payload,
                 } if servers.contains_key(to) && !servers.contains_key(from) => {
-                    if let Ok(asked) = RangedRequest::decode(payload.clone())
+                    if let Ok(asked) = RangedRequest::decode(payload.bytes().clone())
                         && matches!(asked.request.command, Command::Transfer { .. })
                     {
                         sent.insert(*id, asked);
@@ -397,7 +485,7 @@ impl Words {
                 TraceEvent::MessageSent {
                     from, to, payload, ..
                 } if servers.contains_key(from) && !servers.contains_key(to) => {
-                    if let Ok(answer) = RangedResponse::decode(payload.clone())
+                    if let Ok(answer) = RangedResponse::decode(payload.bytes().clone())
                         && let Some(at) =
                             open.remove(&(answer.response.client, answer.response.seq))
                     {

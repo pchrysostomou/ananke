@@ -1,6 +1,6 @@
 //! The cap on moves, on traces written by hand. Node 1 is in office and may have one move at once,
 //! so a second one is a violation as long as the first counts.
-// PROPOSED(D-NNN)
+// D-265
 
 use std::time::Duration;
 
@@ -206,4 +206,97 @@ fn only_an_office_is_judged_and_its_moves_end_with_it() {
         (0, Ok(())),
         "an operator's move"
     );
+}
+
+fn crash(node: u64) -> TraceRecord {
+    let node_id = NodeId::new(u32::try_from(node).expect("small"));
+    at(node, TraceEvent::NodeCrashed { node: node_id })
+}
+
+fn takes_office(node: u64) -> TraceRecord {
+    let (term, began) = (10 + node, true);
+    at(node, TraceEvent::RebalancerOffice { term, began })
+}
+
+/// What `node` has a leader do: a move of `range`, which the leader takes.
+fn has_moved(node: u64, range: u64) -> [TraceRecord; 2] {
+    let mut records = [says(range, RebalancePhase::Began), accepted(5, 7)];
+    records[0].node = Some(NodeId::new(u32::try_from(node).expect("small")));
+    if let TraceEvent::RaftChangeAccepted { range: of, .. } = &mut records[1].event {
+        *of = range;
+    }
+    records
+}
+
+/// The rebalancers on nodes 1, 2 and 3 are in office one after the other. Each has as many moves
+/// taken as `each` says, and its node crashes. None of the changes ends.
+fn one_after_the_other(each: [u64; 3]) -> Cap {
+    let mut cap = Cap::new(4);
+    let mut ranges = 10..;
+    for (node, moves) in (1..).zip(each) {
+        cap.push(&takes_office(node));
+        for range in ranges.by_ref().take(usize::try_from(moves).expect("small")) {
+            cap.extend(&has_moved(node, range));
+        }
+        cap.push(&crash(node));
+    }
+    cap
+}
+
+/// Each office keeps its own cap of four. Beside what a first one left behind a second one may have
+/// four of its own, and a third one no ninth.
+#[test]
+fn the_cluster_may_have_what_two_offices_may_and_no_more() {
+    for (right, in_all) in [([4, 0, 0], 4), ([4, 4, 0], 8), ([3, 3, 2], 8)] {
+        let cap = one_after_the_other(right);
+        assert_eq!(cap.verdict(), Ok(()), "{right:?}");
+        assert_eq!(cap.most_in_all(), in_all, "{right:?}");
+    }
+    for wrong in [[4, 4, 1], [3, 3, 3]] {
+        let cap = one_after_the_other(wrong);
+        assert!(cap.most() <= 4, "no office has more than it may");
+        let said = cap.verdict().expect_err("nine are under way");
+        let named = said.contains("the cluster has 9 moves under way") && said.contains("8 are");
+        assert!(named, "{wrong:?}: {said}");
+    }
+    let own = one_after_the_other([5, 0, 0]).verdict();
+    let own = own.expect_err("one office has five");
+    assert!(own.contains("the rebalancer on node 1"), "{own}");
+}
+
+/// How many moves the cluster has under way once a second office has begun one, after `before`, the
+/// end of the first office and `between`.
+fn in_all_after(before: &[TraceRecord], ends: &TraceRecord, between: &[TraceRecord]) -> usize {
+    let mut cap = Cap::new(1);
+    cap.extend(&[office(true), says(FIRST, RebalancePhase::Began)]);
+    cap.extend(before);
+    cap.push(ends);
+    cap.extend(between);
+    cap.push(&takes_office(2));
+    cap.extend(&has_moved(2, SECOND));
+    assert_eq!(cap.verdict(), Ok(()), "two offices may have one each");
+    cap.most_in_all()
+}
+
+#[test]
+fn what_an_office_leaves_behind_counts_for_the_cluster_until_its_change_is_over() {
+    for ends in [crash(1), office(false)] {
+        let after = |between: &[TraceRecord]| in_all_after(&[accepted(2, 7)], &ends, between);
+        assert_eq!(after(&[]), 2);
+        assert_eq!(after(&[config(2, true)]), 2);
+        assert_eq!(after(&[config(2, true), config(2, false)]), 1);
+        assert_eq!(after(&[given_up(2, 7)]), 1);
+        assert_eq!(after(&[leads(3, 8)]), 1, "it went with its leader");
+        let goes_on = [config(3, true), leads(3, 8)];
+        assert_eq!(after(&goes_on), 2, "the next leader has its joint entry");
+    }
+}
+
+/// A request that no leader has taken is over with an office that ends aloud. After a crash it can
+/// still be on its way: it counts once a leader takes it, and not before.
+#[test]
+fn a_request_that_a_crash_left_on_its_way_counts_once_it_is_taken() {
+    assert_eq!(in_all_after(&[], &crash(1), &[]), 1);
+    assert_eq!(in_all_after(&[], &crash(1), &[accepted(2, 7)]), 2);
+    assert_eq!(in_all_after(&[], &office(false), &[accepted(2, 7)]), 1);
 }

@@ -39,10 +39,12 @@ pub mod engine;
 pub mod far_behind;
 pub mod folds;
 pub mod install;
+pub mod lean;
 pub mod lease;
 pub mod left_out;
 pub mod lin;
 pub mod membership;
+pub mod merge;
 pub mod r#move;
 pub mod parallel;
 #[cfg(test)]
@@ -52,6 +54,7 @@ pub mod raft;
 pub mod ranges;
 pub mod reseed;
 pub mod reseed_cut_short;
+pub mod resets;
 pub mod returning;
 pub mod shard;
 pub mod split;
@@ -117,7 +120,7 @@ pub fn raft_checks(
 /// its client: [`raft::run_as_found`] is that run. A decision that moves schedules, and whose old
 /// behaviour is a variant of the cores, adds that variant here. This is the one place:
 /// `sim/tests/node.rs` and `sim/tests/shard.rs` read it.
-// D-212, D-213, D-215, D-219, D-226, D-231, D-245, D-250
+// D-212, D-213, D-215, D-219, D-226, D-231, D-245, D-250, D-254
 pub const RAFT_AS_FOUND: &[Variant] = &[
     // D-212
     Variant::ReseededCountsAtOnce,
@@ -144,13 +147,15 @@ pub const RAFT_AS_FOUND: &[Variant] = &[
     // D-250
     Variant::TakesWhileItStreams,
     Variant::WritesDuringAHandOver,
+    // D-254
+    Variant::StreamBeginsAnywhere,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as
 /// well. The node set of such a run is the test files' own `as_found` (D-195). This set alone does
 /// not make a run of one group the one its seed was found on, for the client has a set of its own:
 /// such a pin calls [`raft::run_as_found`].
-// D-212, D-213, D-215, D-226, D-231, D-245, D-249, D-250
+// D-212, D-213, D-215, D-226, D-231, D-245, D-249, D-250, D-254
 #[must_use]
 pub fn raft_as_found(variants: impl Into<Variants>) -> Variants {
     RAFT_AS_FOUND
@@ -193,7 +198,7 @@ pub fn node_as_found(node: NodeVariants) -> NodeVariants {
 /// sweeps' schedules, for the tests whose seeds or rates were found before them
 /// ([`ranges_as_found`]). A decision that moves schedules, and whose old behaviour is a variant
 /// of the range layer, adds that variant here. This is the one place.
-// D-209, D-210, D-211, D-214, D-223, D-251
+// D-209, D-210, D-211, D-214, D-223, D-251, D-255, D-262
 pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     // D-210
     RangeVariant::AppliedCopyDropped,
@@ -213,6 +218,10 @@ pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     RangeVariant::SpanBeforeRecord,
     // D-251
     RangeVariant::PlaceholderNeverVotes,
+    // D-255
+    RangeVariant::ReplicaInTheWayWaits,
+    // D-262
+    RangeVariant::OpenSplitsUnnamed,
 ];
 
 /// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on

@@ -10,8 +10,9 @@
 //! that has sent `TimeoutNow` in vain has no lease until its term ends (D-215).
 //!
 //! A round begins every [`RebalanceConfig::every`]. It reads the register of nodes from this node's
-//! replica of range 0 and the ranges from its replica of range 1, both as they are applied here and
-//! perhaps old. It asks every registered node which replicas it holds (D-246), and waits until all
+//! replica of range 0 and the user ranges from its replica of range 1, both as they are applied
+//! here and perhaps old. Ranges 0 and 1 have no record there, so it takes them from the node's own
+//! descriptors. It asks every registered node which replicas it holds (D-246), and waits until all
 //! have answered or one minimum election timeout has passed. A node that has not answered by then
 //! is silent for this round. Nothing is read through a Raft log, and nothing is written. Then the
 //! policy ([`crate::rebalance::step`]) names at most one hand-over, and as many moves as there are
@@ -29,8 +30,17 @@
 //! register keeps the node as one that is to go.
 //!
 //! What the task remembers ends with the office.
-// D-256
-// PROPOSED(D-NNN): the moves, and the word that a node is empty.
+//!
+//! **A new office begins nothing blind.** Moves of the office before it can be in flight. Only the
+//! leader of a range knows of a change there, and right after a crash some ranges have none. So the
+//! task looks, and asks for no move and no hand-over, until it has had the word of a leader of every
+//! range once, or [`MOVE_BOUND`] has passed since the office began. A range that is still unheard
+//! then has no leader that this node knows, and the policy asks for nothing there. What it finds in
+//! flight counts as a move of its own does ([`moves`]). It calls no node empty before that either:
+//! a replica that it does not know of may be on its way there.
+// D-257
+// D-265: the moves.
+// PROPOSED(D-NNN): what a new office waits for, and the word that a node is empty.
 
 mod moves;
 
@@ -53,10 +63,11 @@ use ananke_raft::types::{ServerId, Term};
 use ananke_storage::Engine;
 use bytes::Bytes;
 
-use self::moves::{Moves, Next};
+use self::moves::{Moves, Next, behind, changes, led_by};
 use super::{ServerHost, lock, meta_client};
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::RangeDescriptor;
+use crate::invariants::MOVE_BOUND;
 use crate::meta;
 use crate::range::RangeId;
 use crate::range_variant::RangeVariant;
@@ -79,7 +90,7 @@ pub struct RebalanceConfig {
     pub wait: Duration,
     /// How many moves of replicas may be in flight at once, across the cluster (Q30). With none
     /// the rebalancer hands leaders over and moves nothing.
-    // PROPOSED(D-NNN)
+    // D-265
     pub moves: usize,
 }
 
@@ -131,9 +142,14 @@ struct HandOver {
 }
 
 /// What the task remembers for as long as its office lasts.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Memory {
     term: Term,
+    /// When the office began.
+    began: Instant,
+    /// The ranges of which a leader has answered since.
+    // PROPOSED(D-NNN)
+    heard: BTreeSet<RangeId>,
     hand_overs: BTreeMap<RangeId, HandOver>,
     moves: Moves,
     /// The nodes that are to go and of which this office has said that they are empty.
@@ -141,6 +157,32 @@ struct Memory {
 }
 
 impl Memory {
+    fn new(term: Term, began: Instant) -> Self {
+        Self {
+            term,
+            began,
+            heard: BTreeSet::new(),
+            hand_overs: BTreeMap::new(),
+            moves: Moves::default(),
+            drained: BTreeSet::new(),
+        }
+    }
+
+    /// Whether the office may begin something: it has heard of every range from a leader, or it has
+    /// waited for as long as a move of an earlier one may take.
+    // PROPOSED(D-NNN)
+    fn sees(
+        &mut self,
+        view: &View,
+        answers: &BTreeMap<ServerId, NodeSummary>,
+        now: Instant,
+    ) -> bool {
+        let led = view.ranges.keys().copied();
+        self.heard
+            .extend(led.filter(|range| led_by(answers, *range).is_some()));
+        now >= self.began + MOVE_BOUND || view.ranges.keys().all(|id| self.heard.contains(id))
+    }
+
     /// Puts what the task knows of hand-overs into `view`, and forgets the ones whose leader has
     /// another office since. `limit` is how long one is taken to be under way.
     fn settle(
@@ -176,7 +218,7 @@ impl Memory {
                 continue;
             };
             // A change of voters is the leader's word, and stands before a hand-over's.
-            if range.pending == Some(Pending::Change) {
+            if changes(range.pending) {
                 continue;
             }
             if seen.left_alone.is_none() && now >= seen.since + limit {
@@ -395,7 +437,7 @@ impl<E: Environment> Rebalancer<E> {
             // How a move ends is no longer this office's to learn, so the task stops waiting for each
             // that is open and says so, as it does of one that takes too long. The change may go on.
             // Whoever has the next office hears of it from the range's leader.
-            // PROPOSED(D-NNN)
+            // D-265
             if let Some(ended) = self.memory.take() {
                 for (range, from, to) in ended.moves.open() {
                     self.said(range, from, to, RebalancePhase::Abandoned);
@@ -406,10 +448,7 @@ impl<E: Environment> Rebalancer<E> {
                 });
             }
             if let Some(term) = held {
-                self.memory = Some(Memory {
-                    term,
-                    ..Memory::default()
-                });
+                self.memory = Some(Memory::new(term, self.env.clock().now()));
                 self.env
                     .trace(TraceEvent::RebalancerOffice { term, began: true });
             }
@@ -437,7 +476,10 @@ impl<E: Environment> Rebalancer<E> {
         let Some(answers) = self.ask(term, &tables.nodes).await? else {
             return Some(());
         };
-        let quiet = self.memory.as_ref().map(|held| held.moves.quiet(&answers));
+        let quiet = self.memory.as_mut().map(|memory| {
+            memory.moves.recall(&mut tables.ranges);
+            memory.moves.quiet(&answers, &tables.ranges)
+        });
         let Some(described) = self
             .describe(term, &tables.nodes, quiet.unwrap_or_default())
             .await?
@@ -450,16 +492,24 @@ impl<E: Environment> Rebalancer<E> {
             return Some(());
         };
         memory.moves.correct(&mut tables.ranges, &described);
+        let behind = behind(&answers, &tables.ranges);
         let mut view = View::of(&tables.nodes, &tables.ranges, &answers);
+        let sees = memory.sees(&view, &answers, now);
         memory.settle(&mut view, &answers, now, limit);
         let due = memory
             .moves
-            .settle(&mut view, &answers, &described, now, never);
-        for node in memory.emptied(&view, &answers) {
-            self.env.trace(TraceEvent::NodeDrained { node: node.0 });
+            .settle(&mut view, &answers, (&described, &behind), now, never);
+        // What an earlier office began may still bring the node a replica.
+        if sees {
+            for node in memory.emptied(&view, &answers) {
+                self.env.trace(TraceEvent::NodeDrained { node: node.0 });
+            }
         }
         for next in due {
             self.carry_on(term, &tables.nodes, next).await?;
+        }
+        if !sees {
+            return Some(());
         }
         for action in step(&view, &self.settings) {
             if self.in_office() != Some(term) {
@@ -746,9 +796,11 @@ mod tests {
             replicas: vec![ReplicaSummary {
                 range: RANGE,
                 term,
+                generation: 1,
                 leads: true,
                 quarantined: false,
                 changing: false,
+                swaps: None,
                 handing_over,
                 live: true,
             }],
@@ -767,9 +819,11 @@ mod tests {
         let replica = |range: &RangeId| ReplicaSummary {
             range: *range,
             term: 1,
+            generation: 1,
             leads: false,
             quarantined: false,
             changing: false,
+            swaps: None,
             handing_over: false,
             live: true,
         };
@@ -802,7 +856,7 @@ mod tests {
         };
         let nothing = || Some(holding(&[]));
         let others = [1, 2, 3];
-        let mut memory = Memory::default();
+        let mut memory = Memory::new(1, at(0));
         let quiet = [
             ("it is not to go", others, None, nothing(), false),
             ("it is silent", others, None, None, true),
@@ -855,6 +909,39 @@ mod tests {
         assert_eq!(round(&mut memory, others, None, nothing(), true), [to]);
         assert_eq!(round(&mut memory, others, None, nothing(), false), []);
         assert_eq!(round(&mut memory, others, None, nothing(), true), [to]);
+    }
+
+    /// A new office acts once a leader of every range has answered in it, whichever round that was in,
+    /// or once the bound on a move has passed. What an office before it heard counts for nothing.
+    #[test]
+    fn a_new_office_begins_nothing_before_it_has_heard_of_every_range() {
+        let (mut view, of_one) = seen(4, false);
+        let other = RangeId(3);
+        let known = view.ranges[&RANGE].clone();
+        view.ranges.insert(other, known);
+        let mut of_other = of_one.clone();
+        let said = of_other.get_mut(&ServerId(1)).expect("node 1");
+        said.replicas[0].range = other;
+        let mut follows = of_other.clone();
+        let said = follows.get_mut(&ServerId(1)).expect("node 1");
+        said.replicas[0].leads = false;
+        let began = 1_000;
+        let mut memory = Memory::new(4, at(began));
+        for unheard in [&of_one, &follows, &BTreeMap::new()] {
+            assert!(!memory.sees(&view, unheard, at(1_100)));
+        }
+        assert!(
+            memory.sees(&view, &of_other, at(1_200)),
+            "it has heard of both"
+        );
+        assert!(
+            memory.sees(&view, &BTreeMap::new(), at(1_300)),
+            "and remembers it"
+        );
+        let mut next = Memory::new(5, at(began));
+        let bound = began + u64::try_from(MOVE_BOUND.as_millis()).expect("small");
+        assert!(!next.sees(&view, &of_one, at(bound - 1)));
+        assert!(next.sees(&view, &of_one, at(bound)));
     }
 
     /// The task of node 1, in the office of term 3, which has asked for a move of the range from node
@@ -975,10 +1062,10 @@ mod tests {
     /// A hand-over that this task asked for is under way for its limit, then its range is left
     /// alone for [`PASSED_OVER`] rounds, and then the leader's word of that term counts for
     /// nothing. A later office of the range ends all of it.
-    // D-256
+    // D-257
     #[test]
     fn a_hand_over_that_comes_to_nothing_ends_after_its_limit() {
-        let mut memory = Memory::default();
+        let mut memory = Memory::new(0, Instant::ZERO);
         let asked = HandOver {
             leader: ServerId(1),
             term: 4,
@@ -1008,10 +1095,10 @@ mod tests {
 
     /// The word of a hand-over that another rebalancer asked for is under way from the round in
     /// which this task first saw it, and has the same limit.
-    // D-256
+    // D-257
     #[test]
     fn a_word_that_this_task_did_not_ask_for_has_the_same_limit() {
-        let mut memory = Memory::default();
+        let mut memory = Memory::new(0, Instant::ZERO);
         for now in [0, 299] {
             let word = pending(&mut memory, now, 7, true);
             assert_eq!(word, Some(Pending::HandOver));
@@ -1025,10 +1112,10 @@ mod tests {
 
     /// A range whose leader says that its voters are changing is left alone, whatever the task
     /// remembers of a hand-over of it: before the limit, at it and long after it.
-    // D-256
+    // D-257
     #[test]
     fn a_change_of_voters_stands_before_a_hand_over() {
-        let mut memory = Memory::default();
+        let mut memory = Memory::new(0, Instant::ZERO);
         let asked = HandOver {
             leader: ServerId(1),
             term: 4,
@@ -1047,7 +1134,7 @@ mod tests {
     }
 
     /// The task's number is its node's alone, and none of the node's other tasks has it.
-    // D-256
+    // D-257
     #[test]
     fn the_rebalancer_asks_under_a_number_of_its_own() {
         for id in [ServerId(1), ServerId(5)] {

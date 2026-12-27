@@ -18,30 +18,30 @@ use ananke_storage::engine::Variant as EngineVariant;
 use super::*;
 
 /// Where both takes are: the index and its term.
-const AT: (Index, Term) = (30, 2);
+pub(super) const AT: (Index, Term) = (30, 2);
 /// The numbers of the two takes: the second one's directory has a longer name.
-const TAKES: [u64; 2] = [9, 10];
+pub(super) const TAKES: [u64; 2] = [9, 10];
 /// A table is sealed near so many bytes, so a checkpoint here has several.
 const SST_BYTES: u64 = 700;
 /// The leader's engine directory.
-const LEADER_DIR: &str = "/leader";
+pub(super) const LEADER_DIR: &str = "/leader";
 /// How many user keys the range holds.
 const KEYS: usize = 24;
 /// More rounds than any stream here has messages. One that goes on longer never ends.
 const ROUNDS: usize = 120;
 
 /// The range that both nodes hold.
-fn range() -> RangeDescriptor {
+pub(super) fn range() -> RangeDescriptor {
     described(R2, "k0", "k9", 2)
 }
 
 /// The user key numbered `i`.
-fn name(i: usize) -> String {
+pub(super) fn name(i: usize) -> String {
     format!("k{i:02}")
 }
 
 /// A leader's engine at `dir`, with small tables.
-fn small_tables(dir: &str) -> ananke_storage::EngineConfig {
+pub(super) fn small_tables(dir: &str) -> ananke_storage::EngineConfig {
     let mut config = ananke_storage::EngineConfig::new(PathBuf::from(dir));
     config.sst_bytes = SST_BYTES;
     config
@@ -56,7 +56,7 @@ fn receivers(engine: EngineVariant) -> ananke_storage::EngineConfig {
 
 /// Fills a leader's store with the range. The first key's value has `first` bytes, which
 /// moves every place behind it where a table can end.
-async fn fill<E: Environment>(store: &RaftStore<E>, first: usize) {
+pub(super) async fn fill<E: Environment>(store: &RaftStore<E>, first: usize) {
     let mut batch = ananke_storage::WriteBatch::new();
     batch.put(store.prefix().descriptor_key(), range().encode());
     for i in 0..KEYS {
@@ -69,7 +69,12 @@ async fn fill<E: Environment>(store: &RaftStore<E>, first: usize) {
 /// Takes the range's snapshot at [`AT`] under `dir` as the server's `apply` task does: the
 /// record, the checkpoint of the range's spans without its log, and the format's record.
 /// The tables, each with its size.
-async fn take<E: Environment>(env: &E, store: &RaftStore<E>, dir: &str, take: u64) -> Vec<u64> {
+pub(super) async fn take<E: Environment>(
+    env: &E,
+    store: &RaftStore<E>,
+    dir: &str,
+    take: u64,
+) -> Vec<u64> {
     let dir = Path::new(dir).join(crate::snapshot::version_name(R2, AT.0, take));
     let record = SnapshotRecord {
         last_index: AT.0,
@@ -146,7 +151,7 @@ fn layouts() -> Vec<Layout> {
 }
 
 /// Every message on its way to `socket`.
-async fn arriving<E: Environment>(env: &E, socket: &Follower<E>) -> Vec<Message> {
+pub(super) async fn arriving<E: Environment>(env: &E, socket: &Follower<E>) -> Vec<Message> {
     let mut all = Vec::new();
     loop {
         let recv = std::pin::pin!(socket.recv());
@@ -749,6 +754,7 @@ fn a_chunk_from_the_middle_of_a_file_begins_no_assembly() {
                 last_index: AT.0,
                 last_term: AT.1,
                 take: take_mark(TAKES[0]),
+                open: Bytes::new(),
                 file: Bytes::from_static(b"000001.sst"),
                 offset,
                 total: 2000,
@@ -780,6 +786,7 @@ fn first_of(term: Term, take: u64, file: &'static str) -> Message {
         last_index: AT.0,
         last_term: AT.1,
         take: take_mark(take),
+        open: Bytes::new(),
         file: Bytes::from_static(file.as_bytes()),
         offset: 0,
         total: 2000,
@@ -1287,6 +1294,8 @@ fn a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key(
 struct Fed {
     sender: Sender,
     counted: Counted,
+    /// The bytes of a chunk.
+    bytes: usize,
 }
 
 impl Fed {
@@ -1298,11 +1307,42 @@ impl Fed {
             .expect("the store opens");
         fill(&store, 1).await;
         take(env, &store, LEADER_DIR, TAKES[0]).await;
+        Self {
+            sender: Self::sender(env).await,
+            counted: Counted::default(),
+            bytes: 700,
+        }
+    }
+
+    /// The take's sender, at the stream's first byte.
+    async fn sender<E: Environment>(env: &E) -> Sender {
         let dir = Path::new(LEADER_DIR).join(crate::snapshot::version_name(R2, AT.0, TAKES[0]));
         let sender = Sender::open(env, &dir, ServerId(1), AT.0, AT.1, 2).await;
-        Self {
-            sender: sender.expect("the take opens").of_take(TAKES[0]),
-            counted: Counted::default(),
+        sender.expect("the take opens").of_take(TAKES[0])
+    }
+
+    /// Every chunk of the stream, in its order.
+    async fn chunks<E: Environment>(&self, env: &E) -> Vec<Message> {
+        let mut sender = Self::sender(env).await;
+        let mut chunks = Vec::new();
+        loop {
+            let chunk = sender.chunk(env, self.bytes).await.expect("a chunk");
+            let Message::InstallSnapshot {
+                file,
+                offset,
+                done,
+                data,
+                ..
+            } = &chunk
+            else {
+                unreachable!("a sender's message is a chunk")
+            };
+            let (behind, last) = (offset + data.len() as u64, *done);
+            sender.on_more(&file.clone(), behind);
+            chunks.push(chunk);
+            if last {
+                return chunks;
+            }
         }
     }
 
@@ -1315,7 +1355,7 @@ impl Fed {
         (receiver, answered): (&mut Task<E>, &Follower<E>),
         spoilt: bool,
     ) -> (bool, Step) {
-        let mut chunk = self.sender.chunk(env, 700).await.expect("a chunk");
+        let mut chunk = self.sender.chunk(env, self.bytes).await.expect("a chunk");
         let mut last = false;
         if let Message::InstallSnapshot { file, done, .. } = &mut chunk {
             last = *done;
@@ -1323,8 +1363,28 @@ impl Fed {
                 *file = Bytes::from_static(b"\xff");
             }
         }
+        let answers = Self::answers(env, (receiver, answered), chunk).await;
+        (last, self.hears(&answers))
+    }
+
+    /// Gives `chunk` to `receiver`, which finishes the install that it completes, as the node's
+    /// `raft` task has it do. What it answers.
+    async fn answers<E: Environment>(
+        env: &E,
+        (receiver, answered): (&mut Task<E>, &Follower<E>),
+        chunk: Message,
+    ) -> Vec<Message> {
         receiver.chunk(R2, asker(FOLLOWER), chunk).await;
-        let answers = arriving(env, answered).await;
+        let waits = receiver.receiving.get(&(R2, FOLLOWER));
+        if waits.is_some_and(|inbound| inbound.pending.is_some()) {
+            let decided = receiver.env.decision();
+            receiver.finish(R2, FOLLOWER, r2_repair(), decided).await;
+        }
+        arriving(env, answered).await
+    }
+
+    /// Does with the answer to one chunk what a leader does. The step that it asked for.
+    fn hears(&mut self, answers: &[Message]) -> Step {
         let [
             Message::InstallSnapshotResponse {
                 status,
@@ -1332,7 +1392,7 @@ impl Fed {
                 offset,
                 ..
             },
-        ] = &answers[..]
+        ] = answers
         else {
             panic!("one answer to one chunk: {answers:?}");
         };
@@ -1345,7 +1405,7 @@ impl Fed {
             Step::Restart => self.sender.restart(),
             _ => {}
         }
-        (last, step)
+        step
     }
 
     /// Goes on until the stream's last chunk has its answer. The steps on the way, that one last.
@@ -1406,6 +1466,119 @@ fn a_stream_whose_last_chunk_cannot_be_written_is_not_installed_before_it_is_sen
         assert_eq!(again, vec![Step::Resume; chunks], "every chunk before that");
         assert_eq!(installed(&receiver).await, Some((AT.0, KEYS)));
     });
+}
+
+/// A chunk of a stream that comes ahead of the others, at a receiver that holds no assembly.
+#[derive(Clone, Copy, Debug)]
+struct Ahead {
+    has: Has,
+    /// The bytes of a chunk.
+    bytes: usize,
+    /// Which chunk of the stream it is, from 0.
+    late: usize,
+    /// How many chunks of the stream the receiver took before its process started anew.
+    taken: usize,
+    /// Whether the leader hears the answer to the chunk that came ahead.
+    heard: bool,
+}
+
+/// How the stream ends, and how many restarts its leader has counted by then. The leader goes on
+/// from where it was, whatever came ahead.
+fn ahead(case: Ahead) -> (End, u32) {
+    let (ended, _) = on_a_node(move |env| async move {
+        let (mut receiver, mut store, _, mut answered) =
+            receiver_at(&env, EngineVariant::Correct, 7000, case.has).await;
+        let mut fed = Fed::open(&env).await;
+        fed.bytes = case.bytes;
+        let chunk = fed.chunks(&env).await[case.late].clone();
+        for _ in 0..case.taken {
+            let (_, step) = fed.step(&env, (&mut receiver, &answered), false).await;
+            assert_eq!(step, Step::Resume, "{case:?}: the pass before");
+        }
+        if case.taken > 0 {
+            drop((receiver, store, answered));
+            (receiver, store, _, answered) =
+                receiver_at(&env, EngineVariant::Correct, 7010, case.has).await;
+        }
+        assert!(receiver.receiving.is_empty(), "{case:?}: an assembly");
+        let answers = Fed::answers(&env, (&mut receiver, &answered), chunk).await;
+        if case.heard {
+            fed.hears(&answers);
+        }
+        let mut end = End::Never;
+        for _ in 0..ROUNDS {
+            match fed.step(&env, (&mut receiver, &answered), false).await.1 {
+                Step::Resume | Step::Restart => {}
+                Step::Done => {
+                    let whole = installed(&receiver).await == Some((AT.0, KEYS));
+                    end = if whole {
+                        End::Whole
+                    } else {
+                        End::Lost(Vec::new())
+                    };
+                    break;
+                }
+                _ => {
+                    end = End::GivenUp;
+                    break;
+                }
+            }
+        }
+        drop(store);
+        (end, fed.counted.restarts)
+    });
+    ended
+}
+
+/// Every later file of a stream comes first, once, at a node that holds no assembly: at the
+/// stream's beginning, and at every place where the node's process can have started anew. The
+/// node begins an assembly with the first byte of any file, so it goes on without the files
+/// before that one. The stream still ends installed, within the restarts that its leader allows.
+// D-254: the one-group server goes round in a circle there, and begins only with the first file.
+#[test]
+fn a_file_that_comes_ahead_does_not_keep_a_nodes_stream_from_its_end() {
+    for has in [Has::Replica, Has::Placeholder] {
+        for bytes in [700, 4096] {
+            let (places, _) = on_a_node(move |env| async move {
+                let mut fed = Fed::open(&env).await;
+                fed.bytes = bytes;
+                let chunks = fed.chunks(&env).await;
+                let begins =
+                    |chunk: &Message| matches!(chunk, Message::InstallSnapshot { offset: 0, .. });
+                chunks.iter().map(begins).collect::<Vec<bool>>()
+            });
+            let mut counted = [0; 3];
+            let mut wrong = Vec::new();
+            for late in (1..places.len()).filter(|&late| places[late]) {
+                for taken in 0..places.len() {
+                    for heard in [true, false] {
+                        let case = Ahead {
+                            has,
+                            bytes,
+                            late,
+                            taken,
+                            heard,
+                        };
+                        let (end, restarts) = ahead(case);
+                        if end == End::Whole {
+                            counted[restarts as usize] += 1;
+                        } else {
+                            wrong.push((case, end, restarts));
+                        }
+                    }
+                }
+            }
+            println!(
+                "TAKES| a later file first, {has:?}, {bytes} bytes a chunk, {} chunks: {counted:?} \
+                 ended whole with no restart, one and two; {} did not: {:?}",
+                places.len(),
+                wrong.len(),
+                &wrong[..wrong.len().min(6)],
+            );
+            assert!(wrong.is_empty(), "{:?}", wrong[0]);
+            assert!(counted.iter().sum::<u32>() > 0, "no later file came first");
+        }
+    }
 }
 
 mod slots;

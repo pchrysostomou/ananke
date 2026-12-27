@@ -21,7 +21,7 @@
 //!
 //! [`core::Variant`] carries the known-buggy cores beside the correct one; the
 //! paper's scenarios in `tests/` show each buggy core breaking its rule and the
-//! correct one holding, and the sweep must catch each under faults (CLAUDE.md).
+//! correct one holding, and the sweep must catch each under faults (CONTRIBUTING.md).
 
 pub mod apply;
 pub mod client;
