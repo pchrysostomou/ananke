@@ -159,6 +159,14 @@ pub const CHECK_EVERY: u32 = 10;
 /// The most trace records a run may produce before it is stopped as a runaway:
 /// the correct server produces a few tens of thousands.
 pub const TRACE_CAP: usize = 400_000;
+/// The same for a run on the node under two known faults together, `IgnoreIncarnation` and
+/// `SharedSnapshotDir`, and for no other run: [`TRACE_CAP`] holds the correct node everywhere. The pair
+/// wedges a range, and its run then waits to the end of the last bound, so these runs are the longest.
+/// Of 1,000 seeds 63 write more than 300,000 records, and one more than 400,000: seed 846, 418,599 in
+/// 33.0 s. That is no loop. A stream that outlives its leader's office lets the run live 3.3 s longer
+/// than it did, and 79 % of the records are polls and steps of the clock.
+// D-NNN
+pub const PAIR_TRACE_CAP: usize = 500_000;
 
 /// This scenario's `snapshot_threshold`: the entries a log may outgrow its
 /// prefix by before its replica compacts. 4 096 in the server's default
@@ -2540,7 +2548,7 @@ pub struct Report {
     /// Servers refused at a restart, with the reason.
     pub refused: Vec<(u64, String)>,
     /// Why the run stopped early, if it did: a safety violation the folds saw at a
-    /// slice boundary, or a runaway past [`TRACE_CAP`].
+    /// slice boundary, or a runaway past [`TRACE_CAP`] or [`PAIR_TRACE_CAP`].
     pub stopped: Option<String>,
     /// The clients' history.
     pub history: History,
@@ -12057,6 +12065,7 @@ pub fn run_on_engine(
     // one group traces none and is checked with an inactive checker.
     // D-097
     let mut watch = Watch {
+        cap: trace_cap_on(cluster, variants),
         shard: ananke_shard::invariants::Checker::new(cluster == Cluster::Node),
         ..Watch::of(variants)
     };
@@ -12714,10 +12723,25 @@ pub fn run_on_engine(
     }
 }
 
+/// How long the trace of a run may get: [`PAIR_TRACE_CAP`] on the node under exactly the two faults
+/// that it names, and [`TRACE_CAP`] for every other run.
+// D-NNN
+fn trace_cap_on(cluster: Cluster, variants: Variants) -> usize {
+    let pair = Variants::of(&[Variant::IgnoreIncarnation, Variant::SharedSnapshotDir]);
+    if cluster == Cluster::Node && variants == pair {
+        PAIR_TRACE_CAP
+    } else {
+        TRACE_CAP
+    }
+}
+
 /// What the sliced advance watches for.
 pub(crate) struct Watch {
     slices: u32,
     pub(crate) stopped: Option<String>,
+    /// The most records that the run's trace may have: [`TRACE_CAP`], or [`PAIR_TRACE_CAP`].
+    // D-NNN
+    cap: usize,
     /// Whether the checkers fold at all, and so whether a violation can stop the run: off
     /// for a run taken to its end, so that a check about time can be read of a variant
     /// another check would have stopped first (`shard::run_to_the_end`).
@@ -12744,6 +12768,7 @@ impl Watch {
         Self {
             slices: 0,
             stopped: None,
+            cap: TRACE_CAP,
             stops: true,
             checker: crate::judging(invariants::Checker::new(SERVERS as usize), variants),
             shard: ananke_shard::invariants::Checker::new(false),
@@ -12809,7 +12834,7 @@ fn install_landing(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bo
     while waited < INSTALL_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+        if let Some(why) = crate::lean::over_the_cap(sim, watch.cap) {
             watch.stopped = Some(why);
             return false;
         }
@@ -12863,7 +12888,7 @@ fn install_completed(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
     while waited < INSTALL_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+        if let Some(why) = crate::lean::over_the_cap(sim, watch.cap) {
             watch.stopped = Some(why);
             return false;
         }
@@ -12902,7 +12927,7 @@ fn stream_opened(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bool
     while waited < STREAM_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+        if let Some(why) = crate::lean::over_the_cap(sim, watch.cap) {
             watch.stopped = Some(why);
             return false;
         }
@@ -12961,7 +12986,7 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
     while waited < TERM_RAISE_WAIT_BUDGET {
         sim.run_for(TERM_RAISE_STEP);
         waited += TERM_RAISE_STEP;
-        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+        if let Some(why) = crate::lean::over_the_cap(sim, watch.cap) {
             watch.stopped = Some(why);
             return false;
         }
@@ -13036,7 +13061,7 @@ fn flush_in_flight(sim: &mut Sim, watch: &mut Watch, victim: u64) {
     while waited < FLUSH_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+        if let Some(why) = crate::lean::over_the_cap(sim, watch.cap) {
             watch.stopped = Some(why);
             return;
         }
@@ -13107,7 +13132,7 @@ fn adoption_change(sim: &mut Sim, watch: &mut Watch, victim: u64) {
     while waited < budget {
         sim.run_for(step);
         waited += step;
-        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+        if let Some(why) = crate::lean::over_the_cap(sim, watch.cap) {
             watch.stopped = Some(why);
             return;
         }
@@ -13129,8 +13154,8 @@ fn adoption_change(sim: &mut Sim, watch: &mut Watch, victim: u64) {
 }
 
 /// Runs the simulation for `duration` in slices of [`SLICE`], running the safety
-/// checks every [`CHECK_EVERY`] slices and stopping at the first violation, or at
-/// [`TRACE_CAP`] records. A buggy server can make the cluster do unbounded work, a
+/// checks every [`CHECK_EVERY`] slices and stopping at the first violation, or at the watch's cap
+/// of records ([`TRACE_CAP`], and [`PAIR_TRACE_CAP`] for one pair of faults). A buggy server can make the cluster do unbounded work, a
 /// follower that truncates on every append re-fetching its tail forever, and a run
 /// must still end with a verdict.
 ///
@@ -13181,7 +13206,7 @@ pub(crate) fn advance_with(
         sim.run_for(step);
         left -= step;
         watch.slices += 1;
-        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+        if let Some(why) = crate::lean::over_the_cap(sim, watch.cap) {
             watch.stopped = Some(why);
             return;
         }
