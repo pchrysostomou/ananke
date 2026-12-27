@@ -36404,6 +36404,9 @@ timeout, and not after ten.
 **Amended by D-259.** An answer of the replica's own generation is proof in any state. Only a
 merge's entries move the state within a generation, and they change no voter.
 
+**Amended by D-262.** The answer names the splits of the range that are open at its leader. The
+node applies those that its log holds, and deletes nothing before.
+
 ---
 
 ## D-214 — A split's apply leaves what its node already holds of the right half, and an install into a placeholder asks the overlap rule once more before its switch (SHARD.md §5, §8; #248, window 1; amends D-107, D-109, D-116, D-138, D-141 and D-142; decided under the owner's delegation)
@@ -49575,6 +49578,9 @@ leader of L may take, and when an answer may tell of an abort. §8, check 12: an
 the range, and one in the name of another attempt that was given up too does not pass any more. Check 18: a split that
 is refused there is right.
 
+**Amended by D-262.** A range with an open split neither merges nor is frozen. Its leader refuses `MergeBegin` and
+`Subsume` with `split-open`.
+
 ---
 
 ## D-260 — A merge gets the core of the range on the right before its entry is handed over (SHARD.md §6 step 3, §11; Stage E)
@@ -49848,6 +49854,9 @@ seven shards are the heaviest now, and the table's rule asks for a new division,
 §6: the number of a request, when R's leader looks at its own node first, what is held against a wrong start, and the
 record of a proposed end. §8, check 12: the two new clauses, and the two on a proposed end. §10: `MergesByHand`.
 
+**Amended by D-262.** A request is refused with `split-open` where L or R has an open split. A coordinator gives its
+attempt up where R's leader has one and R is not frozen for the attempt.
+
 ---
 
 ## D-262 — A split is named until its right half has an entry of its own (RAFT.md §1, SHARD.md §5, §7; #406; decided under the owner's delegation)
@@ -49936,12 +49945,16 @@ node that cannot open the store of R that it was sent counted as one that has R,
 - **The sweep comes neither to the fault nor to the rule.** Over 1,000 seeds of it 4,905 splits took effect ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096895133), before D-259 to
   D-261 were joined). No right half was left to fewer nodes than a majority, by copy or by a log that still has `s`, with the rule or
   without, and no sender was told to wait. From a split to R's first commit it takes 48 ms at the median and 1.3 s at the most.
-- **The rates.** Of the shares that the tests print, with the rule and without, none fell by three standard errors: the correct sweeps'
-  ([now](https://github.com/pchrysostomou/ananke/actions/runs/52039085957), [before](https://github.com/pchrysostomou/ananke/actions/runs/52110154970)) and each variant's ([now](https://github.com/pchrysostomou/ananke/actions/runs/52108255306), [before](https://github.com/pchrysostomou/ananke/actions/runs/52107554150)). The largest fall is 2.3: a placeholder's rejection is sent back on 75 of 1,000 seeds,
-  before on 105 (D-180). Nobody has found a cause in the rule, which no seed of this sweep comes to. Among 71 shares chance gives about
-  one fall of this size. All of this was counted before the join. No floor was lowered, and on this tree none is missed at 1,000 seeds.
-- **Costs.** A split writes one record more in a write that it makes anyway, and its end writes it again without a sync. A stream of a
-  range with an open split is 24 bytes longer for each file and split. One that waits gives its place to another after D-238's patience.
+- **The rates.** The sweeps and the variants on the joined tree at 1,000 seeds, with the rule ([now](https://github.com/pchrysostomou/ananke/actions/runs/52118949326)) and with it off
+  ([before](https://github.com/pchrysostomou/ananke/actions/runs/52127329318)). Both print the same 222 shares, and 109 of them are neither none nor all of the seeds in both. But for the wait named
+  under "Costs", one fell by two standard errors and one rose by as much: a placeholder's rejection is sent back on 79 seeds, before
+  on 105 (D-180), and check 8 excuses a restatement on 176, before on 142. Among 109 chance gives about five of this size. No floor was
+  lowered, and none is missed at 1,000 seeds. Only tests of pinned seeds were red, eleven with the rule and eighteen without it. The
+  eleven are settled below since, and the eighteen ask by now for what the runs with the rule show.
+- **Costs.** A split writes one record more in a write that it makes anyway, and its end writes it again without a sync. P is held for
+  that write, so a job of P can wait for it: by reading, that is why on 15 of the 1,000 seeds a job waited for its range's hold, 2.3 ms
+  at the most, and without the rule on none. A stream of a range with an open split is 24 bytes longer for each file and split. One that
+  waits gives its place to another after D-238's patience.
 
 ### Pins
 
@@ -49975,13 +49988,21 @@ Five show nowhere now and run as found: 156, 612 and 233 (2, 1 and 1 before), 43
   record a crash cuts from the trace, and the second sees that only where the third voter has no `s`. In the sweep of whole nodes the
   first clause had 7 cases among 4,905 right halves, so the two directed runs carry it.
 - No test shows that the record is in the split's own batch and not beside it. Nothing comes between the two in the tests.
+- No test holds the order of the reads in the server. R's leader looks at its list of open splits after the descriptor (rule 6), and
+  the answer to a dropped node reads the applied index last (rule 4). With either order turned round every test of the server is green
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52129447485)). The test of rule 4 makes the reads itself.
+- No run of whole nodes asks for a merge while a split is open. A reviewer's runs did. With the rule no range was frozen before the right
+  half had an entry of its own, in 1,800 runs with a request every 5 ms
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52129431871)) and in 2,000 with one every 100 ms
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52130218113)). Without it, it was in 5 of 300.
 - `close` looks at the list again once it holds the range. That matters on more than one thread alone, which the simulator has not.
 - A new node that is given P by a node of an older build hears no name, and is as exposed as before.
 - A closed split can stay in a leader's record, always so on a leader of P that is no voter of R, and is named then. The node that
   hears it applies an entry that is committed anyway.
 - **A merge** (Stage E). A leader of P that is no voter of R never learns that the split has closed, and refuses every merge of P
-  for as long as it leads. R's leader will be asked once a merge can take effect: its answer to a confirmed read proves that R has
-  an entry of its own. The merge that takes R in also has to take R off P's list, since no range ends yet.
+  for as long as it leads. An operator can hand P's lead to a voter that has R, and ask again. The leader could ask R's instead, whose
+  answer to a confirmed read proves that R has an entry of its own. That is left open until merges take effect and it is counted how
+  often this comes. The merge that takes R in also has to take R off P's list, in its own batch, since no range ends yet.
 
 ---
 
