@@ -658,6 +658,204 @@ fn a_late_server_steps_the_ticks_that_were_due_when_it_took_an_append() {
     }
 }
 
+/// What server 1 did in a row of reads, in the order of its trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Did {
+    /// It stepped a tick: it sends a heartbeat at each.
+    Tick,
+    /// It has served a read, by its lease or after a round.
+    Served { lease: bool },
+    /// Check quorum has ended its office.
+    Deposed,
+}
+
+/// A row of reads at server 1, which leads three (D-267).
+struct RowOfReads {
+    /// When the core confirmed the first read. Every tick that was due by then is stepped.
+    began: Instant,
+    /// When each read was confirmed.
+    confirmed: Vec<Instant>,
+    /// What the server did after `began`.
+    did: Vec<(Instant, Did)>,
+    /// What the client heard.
+    replies: Vec<Reply>,
+}
+
+impl RowOfReads {
+    /// A client asks server 1 at once for a value that lies in a table on its disk, `reads` times.
+    /// The disk takes 2 ms for whatever it is asked, and a read asks it twice. One event confirms
+    /// them all (`at_once`) if the office is so young that no lease holds: no follower is heard
+    /// until every read is there, and the first answer then is behind the round of each. Later the
+    /// lease confirms each as its request is stepped, and each request is an event of its own.
+    fn run(seed: u64, reads: u64, at_once: bool, variants: Variants) -> Self {
+        let ms = Duration::from_millis;
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let [server, second, third, client] = [(); 4].map(|()| sim.add_node());
+        for (id, node) in (1..).zip([server, second, third]) {
+            let mut config = node_config(id, &[1, 2, 3]);
+            config.raft.variants = variants;
+            config.raft.heartbeat_ticks = 1;
+            if id > 1 {
+                config.raft.election_ticks = (40, 50);
+            }
+            spawn_server(&sim, node, config);
+        }
+        sim.run_until(Instant::ZERO + ms(250));
+        // The other puts fill the memtable several times over, so the first value is on the disk.
+        let put = |n: u64| Command::Put {
+            key: Bytes::from(format!("k{n}")),
+            value: Bytes::from(vec![b'v'; 600]),
+        };
+        commands(&mut sim, client, 1, 0, (0..16).map(put));
+        if !at_once {
+            // A lease counts on a follower's clock once it was watched for two windows of 400 ms.
+            sim.run_until(Instant::ZERO + ms(1_500));
+        }
+        for from in [second, third] {
+            if at_once {
+                sim.block(from, server);
+            }
+        }
+        let before = sim.trace().len();
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let (env, heard) = (sim.env(client), replies.clone());
+        env.clone().spawn("reader", async move {
+            let sock = env.net().bind(addr(9)).await.unwrap();
+            for seq in 0..reads {
+                let command = Command::Get {
+                    key: Bytes::from_static(b"k0"),
+                };
+                let request = Request {
+                    client: 2,
+                    seq,
+                    command,
+                };
+                sock.send(addr(1), request.encode()).await.unwrap();
+            }
+            loop {
+                let (_, bytes) = sock.recv().await.unwrap();
+                let response = Response::decode(bytes).unwrap();
+                heard.lock().unwrap().push(response.reply);
+            }
+        });
+        sim.set_disk_delay(server, ms(2), ms(2));
+        if at_once {
+            sim.run_for(ms(5));
+            sim.heal();
+        }
+        sim.run_for(ms(200) + ms(10) * u32::try_from(reads).unwrap());
+        let trace = sim.trace();
+        let row = &trace[before..];
+        let confirmed: Vec<Instant> = row
+            .iter()
+            .filter(|record| matches!(record.event, TraceEvent::RaftRead { server: 1, .. }))
+            .map(|record| record.decided)
+            .collect();
+        let began = *confirmed.first().expect("a read is served");
+        let did = |record: &TraceRecord| match &record.event {
+            TraceEvent::RaftRead {
+                server: 1, lease, ..
+            } => Some(Did::Served { lease: *lease }),
+            TraceEvent::RaftQuorumLost { server: 1, .. } => Some(Did::Deposed),
+            event @ TraceEvent::MessageSent { to, .. } if *to == addr(2) => {
+                let sent = sent_by(1, event);
+                matches!(sent, Some(Message::AppendEntries { .. })).then_some(Did::Tick)
+            }
+            _ => None,
+        };
+        let after = row.iter().filter(|record| record.at > began);
+        Self {
+            began,
+            confirmed,
+            did: after
+                .filter_map(|record| Some((record.at, did(record)?)))
+                .collect(),
+            replies: Arc::try_unwrap(replies).map_or_else(
+                |shared| shared.lock().unwrap().clone(),
+                |alone| alone.into_inner().unwrap(),
+            ),
+        }
+    }
+
+    /// How many reads were served, and how many of them began while a tick that was due had not
+    /// been stepped. One read begins as the one before it ends, and the ticks between the two take
+    /// no time. The server started with the run, so its ticks are due at every tenth millisecond.
+    fn served(&self) -> (usize, usize) {
+        let due_by = |at: Instant| at.duration_since(Instant::ZERO).as_millis() / 10;
+        let (mut stepped, mut served, mut owing) = (due_by(self.began), 0, 0);
+        let mut turn = self.began;
+        for &(at, did) in &self.did {
+            match did {
+                Did::Tick => stepped += 1,
+                Did::Served { .. } => {
+                    owing += usize::from(stepped < due_by(turn));
+                    served += 1;
+                    turn = at;
+                }
+                Did::Deposed => {}
+            }
+        }
+        (served, owing)
+    }
+}
+
+/// While a row of reads goes on, the server steps every tick before the first read that begins
+/// after it fell due, whether one event has confirmed the reads or each came by itself. The pair:
+/// `ReadsBeforeADueTick` is the server as built. It steps no tick within a row that one event has
+/// confirmed. Where each read is an event of its own the lot says which goes first.
+// D-267: a tick that is due goes before the next read.
+#[test]
+fn a_server_steps_the_ticks_that_are_due_before_each_read_of_a_row() {
+    for at_once in [true, false] {
+        let mut as_built = 0;
+        for seed in 0..20 {
+            let row = RowOfReads::run(seed, 12, at_once, Variants::correct());
+            assert_eq!(row.served(), (12, 0), "seed {seed}: {:?}", row.did);
+            let one_event = row.confirmed.iter().all(|&at| at == row.began);
+            assert_eq!(one_event, at_once, "seed {seed}: {:?}", row.confirmed);
+            let last = |did: &(Instant, Did)| did.1 == Did::Served { lease: !at_once };
+            let last = row.did.iter().rposition(last).expect("a read of that kind");
+            let ticks = row.did[..last].iter().filter(|did| did.1 == Did::Tick);
+            let ticks = ticks.count();
+            assert!(ticks >= 3, "seed {seed}: {ticks} ticks within the row");
+            let buggy = RowOfReads::run(seed, 12, at_once, Variant::ReadsBeforeADueTick.into());
+            let (served, owing) = buggy.served();
+            assert_eq!(served, 12, "seed {seed}: served as built");
+            as_built += usize::from(owing > 0);
+        }
+        println!("at once {at_once}: a read went before a due tick as built on {as_built} seeds");
+        let wanted = if at_once { 20 } else { 1 };
+        assert!(as_built >= wanted, "as built on {as_built} of 20 seeds");
+    }
+}
+
+/// A tick between two reads that one event has confirmed ends the office. The followers answer
+/// every heartbeat, but their answers wait behind the row, and this row is longer than two
+/// windows of check quorum: sixty reads of 4 ms each. The reads whose turn comes after that tick are given up: the server
+/// answers them as it does those that its core still holds when an office ends, and serves none.
+/// The server as built steps no tick within the row, so it serves them all.
+// D-267: a read is checked again when its turn comes.
+#[test]
+fn a_server_gives_up_the_reads_whose_turn_comes_after_its_office_ended() {
+    for seed in 0..20 {
+        let row = RowOfReads::run(seed, 60, true, Variants::correct());
+        let ended = row.did.iter().position(|did| did.1 == Did::Deposed);
+        let ended = ended.expect("check quorum ends the office");
+        let served = |did: &&(Instant, Did)| matches!(did.1, Did::Served { .. });
+        let before = row.did[..ended].iter().filter(served).count();
+        let after = row.did[ended..].iter().filter(served).count();
+        assert!(before > 0, "seed {seed}: the row begins in its office");
+        assert_eq!(after, 0, "seed {seed}: served after its office ended");
+        assert_eq!(row.served(), (before, 0), "seed {seed}: {:?}", row.did);
+        let dropped = Reply::NotLeader { leader: None };
+        let dropped = row.replies.iter().filter(|&reply| *reply == dropped);
+        assert_eq!(dropped.count(), 60 - before, "seed {seed}: the rest");
+        assert_eq!(row.replies.len(), 60, "seed {seed}: each is answered");
+        let buggy = RowOfReads::run(seed, 60, true, Variant::ReadsBeforeADueTick.into());
+        assert_eq!(buggy.served().0, 60, "seed {seed}: served as built");
+    }
+}
+
 /// A store with a table flushed, then that table removed from the disk: the next
 /// open drops it and the store is refused.
 ///
