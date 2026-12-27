@@ -76,7 +76,7 @@ use bytes::Bytes;
 
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
-use crate::offices::Offices;
+use crate::offices::{Office, Offices};
 use crate::open_splits::{self, OpenSplit, OpenSplits};
 use crate::promise::Promise;
 use crate::range::RangeId;
@@ -460,11 +460,7 @@ struct Outbound {
     /// without a file operation.
     // D-NNN: a stream outlives the office that opened it.
     chunk: Option<Message>,
-    /// The term of the office that uses the stream. `None` where that office was over before the
-    /// `snapshot` task came to its ask.
-    // D-NNN
-    office: Option<Term>,
-    /// When an office last sent a chunk of the stream, or when it was opened.
+    /// When a chunk of the stream was last sent, or when it was opened.
     // D-NNN
     used: ananke_env::Instant,
 }
@@ -1907,14 +1903,6 @@ impl<E: Environment> Task<E> {
 
     /// Opens a stream of `range`'s snapshot at `index` to `to`.
     async fn open(&mut self, range: RangeId, to: ServerId, index: Index, term: Term) {
-        let at = Identity {
-            term: lock(&self.stores)
-                .get(&range)
-                .map_or(0, |store| store.term()),
-            last_index: index,
-            last_term: term,
-            take: 0,
-        };
         // A range this node does not host has no version to stream and no core to
         // answer; the ask cannot have come from here.
         let Some(store) = lock(&self.stores).get(&range).cloned() else {
@@ -1927,9 +1915,19 @@ impl<E: Environment> Task<E> {
         if self.overlapped.contains_key(&(range, to)) {
             return;
         }
-        // D-NNN: what an earlier office opened goes on in this one.
-        let office = self.office(range);
-        if self.taken_over(range, to, (index, term), office).await {
+        // D-NNN: the term of the office that asks, which can be over by now, and not the store's:
+        // that one can be of another server's office. What an earlier office opened goes on in it.
+        let one_office = self.variants.contains(NodeVariant::StreamOfOneOffice);
+        let at = Identity {
+            term: match self.office(range) {
+                Some(office) if !one_office => office.term,
+                _ => store.term(),
+            },
+            last_index: index,
+            last_term: term,
+            take: 0,
+        };
+        if !one_office && self.taken_over(range, to, at).await {
             return;
         }
         // What the record names, if it names a take of its own: the fast path through
@@ -2037,76 +2035,60 @@ impl<E: Environment> Task<E> {
                 counted: Counted::default(),
                 furthest: (0, 0),
                 chunk: None,
-                office,
                 used: self.env.clock().now(),
             },
         );
         self.send_chunk(range, to).await;
     }
 
-    /// The term in which this node leads `range`, or `None` where it does not.
+    /// The last office of this node in `range`, or `None` where it has not led it.
     // D-NNN: a stream outlives the office that opened it.
-    fn office(&self, range: RangeId) -> Option<Term> {
+    fn office(&self, range: RangeId) -> Option<Office> {
         let Some(offices) = &self.offices else {
-            return lock(&self.stores).get(&range).map(|store| store.term());
+            let store = lock(&self.stores).get(&range).cloned()?;
+            let term = store.term();
+            return Some(Office { term, lasts: true });
         };
         offices.of(range)
     }
 
-    /// Whether the stream to `to` waits. The office that used it is over, and no later one has
-    /// asked for it yet.
+    /// Whether the stream to `to` waits: the office that used it is over, and no later one has
+    /// asked for it yet. What its follower answers has it go on in the term of that office, as a
+    /// chunk that was late on its way would. What it does not answer waits for the next office.
     // D-NNN: a stream outlives the office that opened it.
     fn waits(&self, range: RangeId, to: ServerId) -> bool {
+        let of = self.sending.get(&(range, to)).map(|out| out.sender.term);
         !self.variants.contains(NodeVariant::StreamOfOneOffice)
-            && self
-                .sending
-                .get(&(range, to))
-                .is_some_and(|out| out.office.is_none() || out.office != self.office(range))
+            && of.is_some_and(|term| self.office(range) != Some(Office { term, lasts: true }))
     }
 
-    /// Has the stream that is there go on in `office`, whose core asks for the snapshot `of`: in
-    /// the new term, with the chunk that is outstanding, and at once, since no file is read. The
+    /// Has the stream that is there go on for the office whose core asks for the snapshot `at`: in
+    /// its term, with the chunk that is outstanding, and at once, since no file is read. So each
+    /// office has one chunk sent at least, and one whose ask came too late has it too. The
     /// follower's answer says where it stands. A follower that is gone is given up after as many
     /// resends as ever, and one that keeps asking for the first byte after as many restarts, in
     /// however many offices. A stream of another snapshot ends here.
     ///
-    /// Whether there is nothing to open. An ask whose office is over by now finds nobody who could
-    /// send, and the stream waits on.
+    /// Whether there is nothing to open.
     // D-NNN: a stream outlives the office that opened it.
-    async fn taken_over(
-        &mut self,
-        range: RangeId,
-        to: ServerId,
-        of: (Index, Term),
-        office: Option<Term>,
-    ) -> bool {
-        if self.variants.contains(NodeVariant::StreamOfOneOffice) {
-            return false;
-        }
+    async fn taken_over(&mut self, range: RangeId, to: ServerId, at: Identity) -> bool {
         let Some(out) = self.sending.get_mut(&(range, to)) else {
             return false;
         };
-        if (out.sender.last_index, out.sender.last_term) != of {
+        if (out.sender.last_index, out.sender.last_term) != (at.last_index, at.last_term) {
             self.sending.remove(&(range, to));
             self.plan.sent(range, to);
             return false;
         }
-        let Some(term) = office.filter(|_| office != out.office) else {
+        if out.sender.term == at.term {
             return true;
-        };
-        out.office = office;
-        out.sender.term = term;
+        }
+        out.sender.term = at.term;
         out.counted.resends = 0;
         out.furthest = (0, 0);
-        let (last_index, last_term) = of;
-        let at = Identity {
-            term,
-            last_index,
-            last_term,
-            take: out.sender.take,
-        };
+        let take = out.sender.take;
         let offset = out.sender.position_offset(self.config.snapshot_chunk);
-        self.plan.stream(range, to, at);
+        self.plan.stream(range, to, Identity { take, ..at });
         self.env.trace(TraceEvent::RaftSnapshotResumed {
             server: self.id.0,
             range: range.get(),
@@ -2117,7 +2099,7 @@ impl<E: Environment> Task<E> {
         true
     }
 
-    /// The stream to `to` fell due and waits. It ends once no office has used it for
+    /// The stream to `to` fell due and waits. It ends once no chunk of it was sent for
     /// [`UNUSED_FOR`] longest election timeouts, and what its checkpoint has on the disk goes with
     /// it, unless something else keeps that. No core hears of it: the one that asked for the stream
     /// is out of office, and a later one has not asked.
@@ -2169,19 +2151,13 @@ impl<E: Environment> Task<E> {
     }
 
     /// Sends the chunk outstanding on this stream, in a frame of its own (Q41), and
-    /// arms its deadline. Where the stream waits the chunk is only made ready: the next office
-    /// sends it, in its own term.
+    /// arms its deadline.
     // D-NNN: a stream outlives the office that opened it.
     async fn send(&mut self, range: RangeId, to: ServerId) {
-        let (waits, lasts) = (self.waits(range, to), self.unused_for());
         let now = self.env.clock().now();
         let Some(out) = self.sending.get_mut(&(range, to)) else {
             return;
         };
-        if waits {
-            out.deadline = out.used + lasts;
-            return;
-        }
         out.used = now;
         let Some(mut chunk) = out.chunk.clone() else {
             return;

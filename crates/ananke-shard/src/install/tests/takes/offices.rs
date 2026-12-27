@@ -31,11 +31,12 @@ fn chunks(sent: &[Message]) -> Vec<(Term, Bytes, u64)> {
     sent.iter().map(chunk).collect()
 }
 
-/// The office that opened a stream is over. The stream waits: nothing is resent, however often it
-/// falls due, nothing is counted, and no core is told that it was given up. The follower's answer
-/// moves it all the same. The next office's ask has it go on at once, in the new term and from
-/// where the follower stands, and in no time at all: no file is read. An answer from the earlier
-/// office is no word of the follower to this one, and this office's own is.
+/// The office that opened a stream is over. Nothing is resent, however often the stream falls due,
+/// nothing is counted, and no core is told that it was given up. The follower's answer moves it all
+/// the same, and has the next chunk sent in the term of the office that is over. The next office's
+/// ask has it go on at once, in the new term and from where the follower stands, and in no time at
+/// all: no file is read. An answer from the earlier office is no word of the follower to this one,
+/// and this office's own is.
 // D-NNN: a stream outlives the office that opened it.
 #[test]
 fn the_next_office_takes_a_stream_over_without_a_file_operation() {
@@ -57,9 +58,13 @@ fn the_next_office_takes_a_stream_over_without_a_file_operation() {
         let ack = |term, (_, file, total): &(Term, Bytes, u64)| {
             snapshot::ack(term, named, file.clone(), *total)
         };
+        assert_eq!(arriving(&env, &sent).await, [], "nothing is resent");
         leader.response(R2, FOLLOWER, ack(4, &first[0])).await;
+        let second = chunks(&arriving(&env, &sent).await);
+        assert_eq!(second.iter().map(|chunk| chunk.0).collect::<Vec<_>>(), [4]);
         // The next office has begun, and its core has not asked yet.
         offices.set(R2, Some(6));
+        env.clock().sleep(leader.chunk_timeout()).await;
         leader.due().await;
         assert_eq!(arriving(&env, &sent).await, [], "a stream that waits sends");
         let out = &leader.sending[&(R2, FOLLOWER)];
@@ -79,6 +84,7 @@ fn the_next_office_takes_a_stream_over_without_a_file_operation() {
         );
         let next = chunks(&arriving(&env, &sent).await);
         assert_eq!(next.iter().map(|chunk| chunk.0).collect::<Vec<_>>(), [6]);
+        assert_eq!(next[0].1, second[0].1, "the chunk that is outstanding");
         assert_ne!(
             next[0].1, first[0].1,
             "it goes on where the follower stands"
@@ -100,20 +106,25 @@ fn the_next_office_takes_a_stream_over_without_a_file_operation() {
     });
 }
 
-/// An ask whose office is over before the task comes to it opens the stream and sends nothing. The
-/// next office's ask sends its first chunk.
+/// An ask whose office is over before the task comes to it has a chunk sent all the same, in the
+/// term of that office: it led when it asked. So has the next office's, with the same chunk where
+/// none was answered. On a slow disk no office may last until its ask is read.
 // D-NNN: a stream outlives the office that opened it.
 #[test]
-fn an_ask_that_comes_after_its_office_makes_the_stream_ready_for_the_next_one() {
+fn an_ask_that_comes_after_its_office_has_one_chunk_sent() {
     on_a_node(|env| async move {
-        let (mut leader, offices, _raft, sent) = in_office(&env).await;
-        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
-        assert!(leader.sending.contains_key(&(R2, FOLLOWER)), "a stream");
-        assert_eq!(arriving(&env, &sent).await, []);
-        offices.set(R2, Some(6));
-        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
-        let first = chunks(&arriving(&env, &sent).await);
-        assert_eq!(first.iter().map(|chunk| chunk.0).collect::<Vec<_>>(), [6]);
+        let (mut leader, offices, raft, sent) = in_office(&env).await;
+        let mut files = Vec::new();
+        for term in [4, 6] {
+            offices.set(R2, Some(term));
+            offices.set(R2, None);
+            leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+            let sent = chunks(&arriving(&env, &sent).await);
+            assert_eq!(sent.iter().map(|chunk| chunk.0).collect::<Vec<_>>(), [term]);
+            files.push(sent[0].1.clone());
+        }
+        assert_eq!(files[0], files[1], "the chunk that is outstanding");
+        assert!(raft.is_empty(), "no office is told of it");
     });
 }
 
