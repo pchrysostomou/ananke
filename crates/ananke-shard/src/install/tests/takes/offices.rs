@@ -364,11 +364,14 @@ fn a_stream_over_two_offices_names_the_splits_that_were_open_at_its_opening() {
             offices.set(R2, Some(4));
             leader.open(R2, FOLLOWER, AT.0, AT.1).await;
             let first = arriving(&env, &sent).await;
-            receiver.chunk(R2, asker(FOLLOWER), first[0].clone()).await;
-            let answer = arriving(&env, &heard).await;
-            leader.response(R2, FOLLOWER, answer[0].clone()).await;
-            // The second chunk is lost.
-            arriving(&env, &sent).await;
+            // Up to the first chunk from the middle of a file, which is lost.
+            let mut chunk = first[0].clone();
+            while matches!(chunk, Message::InstallSnapshot { offset: 0, .. }) {
+                receiver.chunk(R2, asker(FOLLOWER), chunk).await;
+                let answer = arriving(&env, &heard).await;
+                leader.response(R2, FOLLOWER, answer[0].clone()).await;
+                chunk = arriving(&env, &sent).await[0].clone();
+            }
 
             offices.set(R2, None);
             leader.switching.open.set(R2, Vec::new());
