@@ -6,8 +6,9 @@
 //! cannot commit. The coordinator hears from neither other replica of the left range now, but it leads until its
 //! check of the quorum says that it does not.
 //!
-//! With node 2 blocked from the first change of the links on, the abort took effect nowhere on 24 of 1,000 seeds:
-//! the attempt was completed after node 1's office. So the block waits until node 2 has the abort.
+//! With node 2 blocked from the first change of the links on, the abort took effect nowhere on 17 of 1,000 seeds.
+//! It was only cut off: it stood in node 1's log alone, never on a majority, and the next leader, whose log ended
+//! below it, completed the attempt. So the block waits until node 2 has the abort.
 //!
 //! The right range goes on with nodes 2 and 3. Node 2 leads the left one after node 1, and commits the abort. A
 //! coordinator that frees the right range with the abort's proposal, and does not wait for its effect, has

@@ -2558,8 +2558,9 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   node 2 has the abort in its log its link to node 1 is blocked one way, so the abort cannot
   commit there. The coordinator hears from neither other replica of L then and still leads,
   since check quorum ends an office only at a window with no majority heard
-  ([RAFT.md:375–378][raft-step-down]). (With that link blocked from the heal on, the abort took
-  effect nowhere on 24 of 1 000 seeds.) R, led from node 2,
+  ([RAFT.md:375–378][raft-step-down]). (With that link blocked from the heal on, the abort
+  never left node 1's log on 17 of 1 000 seeds, so the next leader did not have it and
+  completed the merge.) R, led from node 2,
   still commits through node 3, which catches up past `f`. Node 2 holds the abort in its
   log, so once check quorum ends node 1's office node 2 is elected L's leader with
   node 3's vote and commits the abort. After a hold every cut heals. The scenario
