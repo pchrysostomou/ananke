@@ -118,7 +118,6 @@ use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
 
-use crate::lin::History;
 use crate::raft::{
     self, ClientKeys, ClientStats, DRIFT_BOUND_PPM, LIVENESS_TIMEOUTS, SLICE, SharedStats, TICK,
     admin_addr, burst_addr, election_max, server_addr,
@@ -2427,10 +2426,15 @@ fn run_watched(
         advance(&mut sim, SLICE, &mut watch);
     }
     // D-NNN: the two seconds are too short where only a server with a slow clock can win.
-    let went_on = raft::slow_clock::go_on(
+    let raft::slow_clock::AtTheEnd {
+        records,
+        history,
+        went_on,
+    } = raft::slow_clock::go_on(
         &mut sim,
         &schedule.drifts,
-        |sim| raft::Report::so_far(sim, last_heal, first_range_of_key),
+        watch.checks.stopped.is_some(),
+        |sim, records| raft::Report::so_far(sim, records, last_heal, first_range_of_key),
         raft::Report::late_writes_by_final_range,
         |sim, step| {
             advance(sim, step, &mut watch);
@@ -2438,8 +2442,6 @@ fn run_watched(
         },
     );
     let ended = sim.now();
-    let records = sim.trace();
-    let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for s in &stats {
         clients_total.add(&lock(s));

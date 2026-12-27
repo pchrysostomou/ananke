@@ -12731,11 +12731,16 @@ pub fn run_on_engine(
         advance(&mut sim, schedule.settle, &mut watch);
     }
     // D-NNN: the two seconds are too short where only a server with a slow clock can win.
-    let went_on = slow_clock::go_on(
+    let slow_clock::AtTheEnd {
+        records,
+        history,
+        went_on,
+    } = slow_clock::go_on(
         &mut sim,
         &schedule.drifts,
-        |sim| {
-            let mut so_far = Report::so_far(sim, last_heal, cluster.key_range());
+        watch.stopped.is_some(),
+        |sim, records| {
+            let mut so_far = Report::so_far(sim, records, last_heal, cluster.key_range());
             so_far.cluster = cluster;
             so_far
         },
@@ -12749,7 +12754,6 @@ pub fn run_on_engine(
     // when its event lands, and an arm skips its tail when its wait ran out, so the
     // schedule's total is not this (D-102).
     let ended = sim.now();
-    let records = sim.trace();
     let refused: Vec<(u64, String)> = records
         .iter()
         .filter_map(|r| match &r.event {
@@ -12757,7 +12761,6 @@ pub fn run_on_engine(
             _ => None,
         })
         .collect();
-    let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for s in &stats {
         clients_total.add(&s.lock().unwrap());

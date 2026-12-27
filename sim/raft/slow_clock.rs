@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::Instant;
-use ananke_env::sim::Sim;
+use ananke_env::sim::{Sim, TraceRecord};
 use ananke_raft::core::{Variant, Variants};
 use bytes::Bytes;
 use moirae_sched::Policy;
@@ -80,9 +80,14 @@ impl Electorate {
 }
 
 impl Report {
-    /// The run of `sim` as it stands, for the readings of the write bound and for nothing else.
-    pub(crate) fn so_far(sim: &Sim, last_heal: Instant, key_range: fn(&Bytes) -> u64) -> Self {
-        let records = sim.trace();
+    /// The run of `sim` as it stands, whose trace is `records`, for the readings of the write bound
+    /// and for nothing else.
+    pub(crate) fn so_far(
+        sim: &Sim,
+        records: Vec<TraceRecord>,
+        last_heal: Instant,
+        key_range: fn(&Bytes) -> u64,
+    ) -> Self {
         Self::over_a_run(Run {
             seed: 0,
             variants: Variants::from(Variant::Correct),
@@ -197,31 +202,55 @@ impl Report {
     }
 }
 
-/// Goes on with a run whose settling time is over, in steps of a maximum election timeout, for as
-/// long as a write is late of a range that only a server with a slow clock can win and that range
-/// has time left (`Report::waits`). Says how much longer the run went on. `drifts` are the servers'
-/// clocks, `so_far` reads the run, `late` is the reading that its check asks, and `advance` moves
-/// it on and says whether it still goes.
+/// What a run has left where it ends.
+pub(crate) struct AtTheEnd {
+    pub(crate) records: Vec<TraceRecord>,
+    pub(crate) history: History,
+    /// How much longer than its settling time it went on.
+    pub(crate) went_on: Duration,
+}
+
+/// Ends a run whose settling time is over, and takes its trace and its clients' history. It first
+/// goes on, in steps of a maximum election timeout, for as long as a write is late of a range that
+/// only a server with a slow clock can win and that range has time left (`Report::waits`).
+/// `drifts` are the servers' clocks, `stopped` says whether a check has stopped the run, `so_far`
+/// makes a report of the trace, `late` is the reading that the run's check asks, and `advance`
+/// moves the run on and says whether it still goes.
 ///
 /// A run without a slow clock ends where it did, and so does one of which liveness is not asked.
+/// Nothing is read of either but what its report keeps.
 pub(crate) fn go_on(
     sim: &mut Sim,
     drifts: &[i64],
-    so_far: impl FnOnce(&Sim) -> Report,
+    stopped: bool,
+    so_far: impl FnOnce(&Sim, Vec<TraceRecord>) -> Report,
     late: fn(&Report) -> Vec<Late>,
     mut advance: impl FnMut(&mut Sim, Duration) -> bool,
-) -> Duration {
-    let from = sim.now();
-    if sim.policy() == Policy::Uniform && drifts.iter().copied().any(is_slow) {
-        let mut report = so_far(sim);
-        while report.waits(late) && advance(sim, election_max()) {
-            let more = sim.trace_from(report.records.len());
-            report.records.extend(more);
-            report.history = History::from_trace(&report.records);
-            report.ended = sim.now();
-        }
+) -> AtTheEnd {
+    let records = sim.trace();
+    let slow = drifts.iter().copied().any(is_slow);
+    if stopped || !slow || sim.policy() != Policy::Uniform {
+        return AtTheEnd {
+            history: History::from_trace(&records),
+            records,
+            went_on: Duration::ZERO,
+        };
     }
-    sim.now().duration_since(from)
+    let from = sim.now();
+    let mut report = so_far(sim, records);
+    let mut goes = true;
+    while goes && report.waits(late) {
+        goes = advance(sim, election_max());
+        let more = sim.trace_from(report.records.len());
+        report.records.extend(more);
+        report.history = History::from_trace(&report.records);
+        report.ended = sim.now();
+    }
+    AtTheEnd {
+        records: report.records,
+        history: report.history,
+        went_on: report.ended.duration_since(from),
+    }
 }
 
 /// Prints the runs of `scenario`'s sweep over `seeds` seeds that went on ([`Report::went_on`]) and
@@ -249,7 +278,7 @@ mod tests {
     //! 0. Server 1's store is refused, so servers 2 and 3 need each other's vote.
 
     use super::*;
-    use ananke_env::sim::{SimConfig, TraceRecord};
+    use ananke_env::sim::SimConfig;
     use ananke_env::{ClientOp, ClientResult, NodeId, TraceEvent};
     use ananke_raft::node::SINGLE_GROUP;
 
@@ -336,14 +365,7 @@ mod tests {
                 ops,
                 ..History::default()
             },
-            ..Report::so_far(&sim, ms(0), |_| SINGLE_GROUP).with(records)
-        }
-    }
-
-    impl Report {
-        fn with(mut self, records: Vec<TraceRecord>) -> Self {
-            self.records = records;
-            self
+            ..Report::so_far(&sim, records, ms(0), |_| SINGLE_GROUP)
         }
     }
 
