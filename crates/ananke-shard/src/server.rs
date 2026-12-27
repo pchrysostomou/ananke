@@ -1398,8 +1398,8 @@ impl<E: Environment> ServerHost<E> {
     ///
     /// The refusal is final ([`once::is_final`]), and it is true of what waits above the freeze: an
     /// entry there takes effect on no replica. An entry up to the freeze was answered as it applied
-    /// here. If one still waits, a snapshot brought its effect, so nothing is said of it. A read has
-    /// no effect, and every one is refused.
+    /// here. If one still waits, a snapshot brought what stands there. That can be its effect, so
+    /// nothing is said of it. A read has no effect, and every one is refused.
     ///
     /// A replica that a collection ends has nobody to name, and its clients hear nothing.
     // D-NNN

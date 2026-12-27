@@ -1198,6 +1198,13 @@ durable, R leaves the node as a collected replica does, and only then its core g
 `m` has not applied, R's leader goes on and can still write to this node. The mark at *never*
 lets no message and no chunk of R make anything here again.
 
+A client that waits on this node for an answer of R gets L's descriptor as its refusal when
+R's core goes. That holds for a read, and for a write whose entry stands above `f`: the
+entry takes effect on no replica. Of a write at or below `f` that still waits, the node says
+nothing. It waits because a snapshot of R brought what stands there, and no apply of this node
+ended the wait. So the write may have taken effect, and a refusal, which a client takes as
+final, could be false. The client asks again, as after any answer that is lost (D-NNN).
+
 The node traces, in this order, `RangeMerged`, `RangeRemoved { cause:
 merged }` for R and `RangeDescriptor` for L at `m`, then the entry's `RaftApply` (§8).
 
