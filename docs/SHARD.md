@@ -1363,9 +1363,11 @@ every free move slot, in this order:
 No node takes part in more than two moves at once, be it as the one that receives the replica
 or as the one that leads the range and sends it (D-NNN). Either end costs the node's one
 `snapshot` task, which does one thing after the other. A node with two is full. A replica that
-has to leave its node waits while the emptiest node that can take it is full. When loads are
-evened out, the next two nodes are asked instead, but then a node that has its share gets
-nothing, or it would have to give the replica away again. A full node holds a move back while
+has to leave its node goes to the emptiest node that can take it and is not full. It does not
+wait for a full one, since a node can stay full for as long as the leader of an abandoned move
+does not speak, and the replica cannot come back to the node that it leaves (D-NNN). When loads
+are evened out, the next two nodes are asked instead, but then a node that has its share gets
+nothing, or it would have to give the replica away again. A full node holds such a move back while
 others go on, and an abandoned one whose leader has not spoken is among those. Once all of them
 have ended, the policy rests where it would without this.
 
