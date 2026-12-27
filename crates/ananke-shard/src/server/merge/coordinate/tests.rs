@@ -878,6 +878,12 @@ fn what_waits_for_longer_than_a_tick_is_appended_once() {
         for _ in 0..=WAIT {
             led.tick();
         }
+        let last = lock(&led.host.merges.state).seq;
+        let wants = |number| (led.host.merges).wants(led.left.range, led.core.term(), number);
+        assert!(
+            wants(last) && !wants(last.wrapping_sub(1)),
+            "frozen {frozen}: from the first on"
+        );
         let first = led.core.last_index() + 1;
         let taken = (0..200).position(|_| {
             led.tick();

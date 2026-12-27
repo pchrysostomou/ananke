@@ -177,6 +177,17 @@ impl Pair {
         self.cluster.isolate(node);
         leader
     }
+
+    /// Whom `range` has elected last since the trace was `from` records long, if it has elected anybody.
+    fn elected(&self, from: usize, range: u64) -> Option<u64> {
+        let since = self.cluster.sim.trace_from(from);
+        since.iter().rev().find_map(|record| match record.event {
+            TraceEvent::RaftLeader {
+                server, range: of, ..
+            } if of == range => Some(server),
+            _ => None,
+        })
+    }
 }
 
 /// The attempt that a descriptor of [`LEFT`] shows.
@@ -197,7 +208,7 @@ pub struct Attempt {
     pub run: Report,
     /// The leader that it cut off.
     pub lost: Option<u64>,
-    /// Who led the same range just before that one could be reached again.
+    /// Whom the same range elected after the cut, the last one before that server could be reached again.
     pub next: Option<u64>,
 }
 
@@ -214,8 +225,9 @@ pub fn attempt(seed: u64, shape: Shape) -> Attempt {
     let (mut lost, mut next) = (None, None);
     if let Shape::Lost(range, at) = shape {
         lost = Some(pair.loses(from, begun, range, at));
+        let cut = pair.cluster.sim.trace_len();
         pair.freed(from, begun, 1);
-        next = Some(raft::leader_of_range(&pair.cluster.sim, range));
+        next = pair.elected(cut, range);
         pair.cluster.sim.heal();
     }
     pair.freed(from, begun, pair.cluster.nodes.len());

@@ -39,7 +39,7 @@ struct Shown {
     idle: Option<Duration>,
     /// How many ends of an attempt were proposed.
     proposed: usize,
-    /// Whether the range whose leader was cut off had another one before that one came back.
+    /// Whether the range whose leader was cut off elected another one before that one came back.
     followed: bool,
 }
 
@@ -140,7 +140,7 @@ fn read(Attempt { run, lost, next }: &Attempt, attempts: usize) -> Result<Shown,
             .map(|freeze| freeze.lasted(whole))
             .collect(),
         proposed: run.proposals().seen(),
-        followed: next != lost,
+        followed: next.is_some() && next != lost,
     })
 }
 

@@ -49730,7 +49730,7 @@ seven shards are the heaviest now, and the table's rule asks for a new division,
 - **A leader that crashes during an attempt.** The runs cut a leader off and crash none; the one shape that starts the
   nodes again does so after the attempt's end. The freeze's own runs crash nodes, but have no coordinator.
 - **A coordinator beside the rest of the node's work.** No sweep asks for a merge, and the nodes of the sweeps have no
-  wait. So no run has an attempt beside a split, a move or the rebalancer.
+  wait. So no run has a coordinator beside a split, a move or the rebalancer.
 - **10,000 seeds have not run.** The bound of 3 s is 0.55 s above the most of 1,000, and one more wait of R's leader
   would be a second.
 - **Two things rest on reading.** A node notes an abort for its answers before it changes the descriptor, and the
