@@ -1680,13 +1680,14 @@ const NO_WRITE_COMPLETED: &str = "no client write completed";
 const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client write";
 
 /// A seed for each arm of the write bound under `ClientIgnoresMismatch`: on the first no write
-/// completes after the heal, and on the second the first one completes 2.0377 s after it.
+/// completes after the heal, and on the second the first one completes 2.0222 s after it.
 // D-221
 // D-226: the second was seed 257.
 // D-231: they were seeds 868 and 925.
 // D-252: they were seeds 264 and 309.
 // D-262: they were seeds 12 and 137.
-const UNWRITTEN_PINNED: u64 = 397;
+// D-NNN: the first was seed 397.
+const UNWRITTEN_PINNED: u64 = 928;
 const LATE_PINNED: u64 = 248;
 
 /// Whether `schedule` is uniform, and what the write bound says of such a run of the seed under
@@ -1739,7 +1740,10 @@ fn write_bound_under_a_client_that_ignores_a_mismatch(
 /// trip the bound as they were found, which is asserted, and not as things stand. 6 of the first
 /// thousand do so there, 3 with no write and 3 late, and the lowest of each is pinned.
 ///
-/// All nine pins run the schedule without moves, as they were found, and so did the counts above.
+/// **D-NNN moved seed 397**, which had no write. It runs as it was found, and seed 928 is the lowest
+/// with no write as things stand.
+///
+/// All ten pins run the schedule without moves, as they were found, and so did the counts above.
 ///
 /// **The sweep behind them moves replicas** (D-239, D-253), and there the bound trips on 3 of the
 /// first thousand seeds and on 10 of seeds 0 to 2999, of 1,500 uniform ones: 7 have no write and 3
@@ -1770,9 +1774,13 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
         );
         println!("shard: ClientIgnoresMismatch on seed {seed}: {why:?}");
     }
-    // D-262: the two pins before these, as they were found.
-    for (seed, words) in [(12, NO_WRITE_COMPLETED), (137, LATER_THAN_THE_BOUND)] {
-        let ignores = before_names().1.with(RangeVariant::ClientIgnoresMismatch);
+    // D-262, D-NNN: the pins before these, as they were found.
+    for (seed, words, sets) in [
+        (12, NO_WRITE_COMPLETED, before_names()),
+        (137, LATER_THAN_THE_BOUND, before_names()),
+        (397, NO_WRITE_COMPLETED, before_takes()),
+    ] {
+        let ignores = sets.1.with(RangeVariant::ClientIgnoresMismatch);
         let found = shard::run_to_the_end_with(
             seed,
             shard::Schedule::without_moves(seed),
@@ -3073,6 +3081,14 @@ fn before_names() -> Sets {
     (Variants::default(), RangeVariants::of(&range))
 }
 
+/// The sets of a pin's run whose seed was found after D-262 and before D-NNN: what D-NNN changed is
+/// off, and nothing else.
+// D-NNN
+fn before_takes() -> Sets {
+    let range = RangeVariants::of(&[RangeVariant::TakesInARow]);
+    (Variants::default(), range)
+}
+
 /// [`pinned`] with these sets.
 // D-252
 fn pinned_with(seed: u64, (cores, range): Sets) -> shard::Report {
@@ -3353,12 +3369,14 @@ fn a_right_half_installed_before_its_parent(report: &shard::Report) -> bool {
 ///
 /// **Re-audited under D-252**: that run refuses two stores again, node 2's and then node 1's, and
 /// installs no right half on either before the range that it was split from. Other seeds do as
-/// things stand, 153 of the first thousand. Seed 19 is the first of them. It is asserted beside, and
+/// things stand, 152 of the first thousand. Seed 33 is the first of them. It is asserted beside, and
 /// it passes every check: the install of the range takes no key of the right half beside it. Seed 2
-/// was the first until D-262 moved it. It has the situation as it was found, and not as things stand.
+/// was the first until D-262 moved it, and seed 19 until D-NNN did. Both have the situation as they
+/// were found, and not as things stand.
 // D-195: run as found; the situation asserted absent from the correct node's run.
 // D-252: and asserted of seed 2 as things stand.
 // D-262: of seed 19, and of seed 2 as it was found.
+// D-NNN: seed 19 is moved in the same way, and seed 33 is the first as things stand.
 #[test]
 fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
     let report = pinned_as_found(41);
@@ -3372,7 +3390,11 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
         a_right_half_installed_before_its_parent,
     );
     // D-252, D-262: the situation as things stand, and on the seed before as it was found.
-    for (seed, sets) in [(2, before_names()), (19, as_it_stands())] {
+    for (seed, sets) in [
+        (2, before_names()),
+        (19, before_takes()),
+        (33, as_it_stands()),
+    ] {
         let has_it = pinned_with(seed, sets);
         assert!(
             a_right_half_installed_before_its_parent(&has_it),
@@ -3381,13 +3403,15 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
         );
         has_it.check().unwrap();
     }
-    let moved = pinned(2);
-    moved.check().unwrap();
-    assert!(
-        !a_right_half_installed_before_its_parent(&moved),
-        "seed 2 installs a right half on a refused node before the range it was split from again: \
-         run the pin there (CONTRIBUTING.md)"
-    );
+    for seed in [2, 19] {
+        let moved = pinned(seed);
+        moved.check().unwrap();
+        assert!(
+            !a_right_half_installed_before_its_parent(&moved),
+            "seed {seed} installs a right half on a refused node before the range it was split \
+             from again: run the pin there (CONTRIBUTING.md)"
+        );
+    }
     report.check().unwrap();
     let refused = report.refusals();
     assert_eq!(refused.len(), 2, "two stores refused: {refused:?}");
@@ -3432,9 +3456,10 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
 /// Node 2 alone can vote after that, so no range elects a leader again, and there is none to be left
 /// so. That is asserted for this seed (D-252).
 ///
-/// **D-262 moves all three.** The three run as they were found, with everything above asserted there. As
-/// things stand 643 and 986 refuse no store and leave no leader so. 128 has two stores refused again,
-/// and a leader refuses reads that no round can confirm. That is not this pin's mechanism in full, for
+/// **D-262 moves all three.** The three run as they were found, with everything above asserted there.
+/// Before D-NNN 643 and 986 refuse no store and leave no leader so. 128 has two stores refused again,
+/// and a leader refuses reads that no round can confirm. **With D-NNN** 128 refuses no store, and a
+/// leader still refuses such reads. 643 and 986 refuse one store each, and leave no leader so. That is not this pin's mechanism in full, for
 /// a server that keeps such reads (`UnconfirmableReadKept`) passes there. Seed 657's pin holds that, on
 /// seed 137 as things stand.
 // PROPOSED(D-127): no store refused on any of the three.
@@ -3484,17 +3509,21 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
         )
         .check()
         .unwrap_or_else(|why| panic!("seed {seed} has a read to keep again: {why}"));
-        // D-262: as things stand.
-        let now = pinned(seed);
-        now.check().unwrap();
-        assert_eq!(
-            leaves_a_read_no_round_can_confirm(&now),
-            seed == 128,
-            "seed {seed}: a read that no round can confirm, as things stand: re-audit the pin \
-             (CONTRIBUTING.md)"
-        );
-        let stores = now.refusals().len();
-        assert_eq!(stores, if seed == 128 { 2 } else { 0 }, "seed {seed}");
+        // D-262: before D-NNN. D-NNN: and as things stand. On both a leader of seed 128 refuses such a
+        // read, and the seeds differ in how many stores they refuse.
+        for (sets, stores) in [
+            (before_takes(), if seed == 128 { 2 } else { 0 }),
+            (as_it_stands(), usize::from(seed != 128)),
+        ] {
+            let now = pinned_with(seed, sets);
+            now.check().unwrap();
+            assert_eq!(
+                leaves_a_read_no_round_can_confirm(&now),
+                seed == 128,
+                "seed {seed}: a read that no round can confirm: re-audit the pin (CONTRIBUTING.md)"
+            );
+            assert_eq!(now.refusals().len(), stores, "seed {seed}");
+        }
         let kept = Variant::UnconfirmableReadKept;
         let kept = pinned_of(
             seed,
