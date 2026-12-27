@@ -48265,9 +48265,15 @@ its store ([run](https://github.com/pchrysostomou/ananke/actions/runs/5198451258
 model finds the order, and no sweep has shown it. No rule of this entry rests on that number.
 
 **Amended by D-255.** A directed run has a vote before an install now: an old replica stands in the way of R's first
-snapshot, and the node votes for R before it has a replica. It does not show the loss of that vote at the install either,
-for the reason given above. Two more tests of the host hold the vote, through a refused snapshot and through the deletion
-of the old replica.
+snapshot, and the node votes for R before it has a replica. It does not show the loss of that vote at the install
+either: the stream brings the leader's term again, and nobody else asks for a vote in it. Two more tests of the host
+hold the vote, through a refused snapshot and through the deletion of the old replica.
+
+**Seen later, on 27 December.** On the tree that joins D-249 to D-254 one range on one of 10,000 seeds still ends with
+nobody who can lead it ([the night](https://github.com/pchrysostomou/ananke/actions/runs/52097981830)). Before this
+decision it was 175 ranges on 134 seeds ([the night](https://github.com/pchrysostomou/ananke/actions/runs/52093981034)).
+The sweep did not print its seed, since it named only the ranges that a client had written to on a seed that is
+scheduled uniformly. It names every such range now.
 
 ---
 
@@ -48918,8 +48924,8 @@ answer is lost.
 | A refused snapshot for a replica that the node holds asks nobody | `an_install_onto_a_held_replica_is_refused_...` |
 | An old replica in the way of a new one, with and without a lost answer, and where R commits nothing without the node: R's replica is there within 1 s of the first refusal, within 2 s where the answer is lost, and within 1.3 s and 2.5 s where R needs the node. The node that waits misses each of them on many seeds | `an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once` |
 | Seed 612. As it was found, one question without an answer and no commit of range 27. As things stand, a refusal, a question, its proof, the deletion, the new replica and a commit, in this order | `an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep` |
-| R's leader crashes once the node has refused R's snapshot, and the node votes for the next one before it has a replica. It gets its replica, every check passes, and that replica's first record says a term no older than the vote's | `a_vote_given_behind_an_old_replica_binds_the_replica_that_comes_after_it` |
-| A refused snapshot of R leaves the vote that the node gave there, in memory and on the disk. A second candidate of that term gets none | `a_refused_snapshot_leaves_the_vote_that_the_node_gave_in_its_range` |
+| R's leader crashes once the node has refused R's snapshot, and the node votes for the next one before it has a replica. It gets its replica, every check passes, and that replica's first record says a term no older than the vote's | `a_node_votes_in_a_range_that_an_old_replica_still_keeps_off_it` |
+| A snapshot of R that is refused before the install has its hold leaves the vote that the node gave there, in memory and on the disk. A second candidate of that term gets none | `a_refused_snapshot_leaves_the_vote_that_the_node_gave_in_its_range` |
 | The deletion of the old replica leaves that vote too, and R's replica, made after it, starts in the vote's term with the vote | `a_deleted_replica_leaves_the_vote_given_behind_it_and_the_new_one_starts_with_that_vote` |
 
 The first of the last three ran over 1,000 seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096559391)).
@@ -48928,13 +48934,13 @@ before the snapshot came. On 360 of the 939 the old replica still stood at the n
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/52105004892)). The test asks for a vote on half of the seeds,
 and from 100 seeds on for one with the old replica still there.
 
-**That run does not hold the vote itself.** It stays green where each refusal, or the deletion, drops the promise from
-memory ([run](https://github.com/pchrysostomou/ananke/actions/runs/52102335805)). On 913 seeds there was one to drop, and
-a node reads it back from the disk at a start alone. But the next leader's snapshot brings the same term, so only the vote
-is lost. Nobody asks for it again, since R's old leader is down and the other voter is the one that has it. The two
-tests of the host have a second candidate, and each of these breaks turns one of them red. So do a break that takes the
-promise from the disk at the refusal, one that does so at the deletion, and a switch that forgets it
-([run](https://github.com/pchrysostomou/ananke/actions/runs/52106493444)).
+**That run does not hold the vote itself.** It stays green on 1,000 seeds where each refusal, or the deletion, drops the
+promise from memory ([run](https://github.com/pchrysostomou/ananke/actions/runs/52108160714)). On 913 of them there was
+one to drop, and a node reads it back from the disk at a start alone. But the next leader's snapshot brings the same
+term, so only the vote is lost. Nobody asks for it again, since R's old leader is down and the other voter is the one
+that has it. The two tests of the host have a second candidate, and each of these breaks turns one of them red. So do a
+break that takes the promise from the disk at the refusal, one that does so at the deletion, and a switch that forgets
+it ([run](https://github.com/pchrysostomou/ananke/actions/runs/52106493444)).
 
 **Check 20 names the node that forgets its promise** on 288 of the 1,000 seeds, and the test asks for a tenth. It is never
 the node that waits. It is R's other follower, which voted in R before it had applied the split. The split makes its
@@ -49346,9 +49352,10 @@ page is red for its last break; that one is in the next run; [the learner and th
 determinism test](https://github.com/pchrysostomou/ananke/actions/runs/51984409089), with [its runs that name no decoder](https://github.com/pchrysostomou/ananke/actions/runs/51985709281) and [the header as it was](https://github.com/pchrysostomou/ananke/actions/runs/51982123029); and the correct
 sweep at a thousand seeds with [the rates](https://github.com/pchrysostomou/ananke/actions/runs/51979286043).
 
-The premerge of this tree took P_JOBS jobs, P_LONGEST s in its longest step and P_SUM s in all of
-them (PREMERGE_RUN). The last one recorded took 17 jobs, 421 s and 4,631 s (D-197). The longest job,
-P_JOB s with its build, stays under the fifteen minutes of §12.
+The premerge of this tree took 25 jobs, 779 s in its longest step and 11,297 s in all of them
+([run](https://github.com/pchrysostomou/ananke/actions/runs/52101028628), on the tree without the
+two tests of one node that D-255 got last). The last one recorded took 17 jobs, 421 s and 4,631 s
+(D-197). The longest job, 793 s with its build, stays under the fifteen minutes of §12.
 
 ### What stays open
 
@@ -49360,13 +49367,14 @@ None of these makes a clause untrue. They are limits of what "every seed" says.
 - The sweep does not ask that a replica that left its range is ever deleted (#413). Shapes (a), (b) and
   (c) of `sim/move.rs` ask it of the one that they move.
 - A right half can be on one node alone for a moment, and one lost store then takes acknowledged
-  writes with it (#406). No run shows it.
+  writes with it (#406). No sweep has met it. A run of whole nodes that brings the order about on
+  purpose loses the writes on every seed. The issue names it, and it comes with the repair.
 - Two seconds after the last heal may be too short for a range that only a slow clock can lead (#401).
 - That no variant of this stage breaks check 22's clause on the first entry is shown by reading (D-253).
 
 **Stage D ends here.** Every clause of its exit holds on this tree. Its ten thousand seeds ran before
-the merge, and that run is named in the text of pull request PR_NUMBER. What comes next is Stage E:
-the merge of two ranges, and the rebalancer.
+the merge, and that run is named in the text of the pull request that brings this entry. What comes
+next is Stage E: the merge of two ranges, and the rebalancer.
 
 ---
 
