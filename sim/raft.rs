@@ -56,7 +56,7 @@
 //! which the commit-by-current-term fold reports.
 //!
 //! Every fault-model test runs a known-buggy variant beside the correct one
-//! (CLAUDE.md): each [`Variant`] of RAFT.md §5 that this stage ships must be caught
+//! (CONTRIBUTING.md): each [`Variant`] of RAFT.md §5 that this stage ships must be caught
 //! by one of these checks on some seed, and the correct server must pass every seed.
 //!
 //! The disk honours `fsync` here (`p_durable = 1`): a disk that acknowledges a sync
@@ -8480,7 +8480,7 @@ pub enum TimerRemoval {
     },
 }
 
-/// The trace predicates the pinned seeds assert (CLAUDE.md: a pinned seed asserts
+/// The trace predicates the pinned seeds assert (CONTRIBUTING.md: a pinned seed asserts
 /// its mechanism, never just green). Each names the situation a seed was pinned
 /// for as a function of the trace alone — [`Report::records`], with server-to-server
 /// payloads decoded by [`Frame::decode`], and [`Report::schedule`] and
@@ -18215,7 +18215,7 @@ mod tests {
     /// old reading carried — a range that is slow to become writable — moves to the
     /// per-range reading, where no client's choice of key can lengthen it.
     ///
-    /// The pair (CLAUDE.md:52-57) is the second history here: a range that takes
+    /// The pair (CONTRIBUTING.md) is the second history here: a range that takes
     /// 2.5 s after the heal to complete any write, while every *individual* write
     /// that completes is quick, passes the per-key reading and is caught by the
     /// per-range one. Neither bound is widened: both are `election_max() * 10`.
@@ -18301,7 +18301,7 @@ mod tests {
     /// write hides every slow one behind; the maximum is what asks the bound of
     /// every post-heal write there is.
     ///
-    /// The pair (CLAUDE.md:52-57) is the history the review planted: a key asked
+    /// The pair (CONTRIBUTING.md) is the history the review planted: a key asked
     /// for 10 ms after the heal and served at 2.9 s, with a second write to it
     /// served in 10 ms, beside a key of the same range served throughout. The
     /// quickest reading passes it at 10 ms and the per-range reading passes it at

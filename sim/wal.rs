@@ -10,7 +10,7 @@
 //! stop on a record bit rot hit, and a stop exactly where a cut whose sync was lost
 //! had been. And, whatever recovery returned, nothing may have been acknowledged
 //! before a sync was asked for: that is the bug an excuse must never hide. Every [`Variant`] runs through the same check; the correct log must pass
-//! every seed and each buggy one must fail some (CLAUDE.md).
+//! every seed and each buggy one must fail some (CONTRIBUTING.md).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

@@ -817,6 +817,10 @@ fn switched_spans(
 /// makes R. Without the hold the split could find it when its deletion was in force already. The
 /// trace then had a node that held neither R nor a part of it, and whose split made no R.
 ///
+/// **What ends a split holds P for its one write** (D-262, `open_splits::close`), since an install
+/// and a deletion of P write the same record. The task that does it can hold R then, so it waits
+/// for nobody: where another has P, the split stays open until the next entry of R comes that way.
+///
 /// **No wait is circular.** The `apply` task is the only one that holds two ranges, the parent
 /// and then R. The `snapshot` task holds nothing while it waits for a range or for the span that
 /// an install gave up, and once it holds one it waits only for the engine and the disk, and for

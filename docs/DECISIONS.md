@@ -36404,6 +36404,9 @@ timeout, and not after ten.
 **Amended by D-259.** An answer of the replica's own generation is proof in any state. Only a
 merge's entries move the state within a generation, and they change no voter.
 
+**Amended by D-262.** The answer names the splits of the range that are open at its leader. The
+node applies those that its log holds, and deletes nothing before.
+
 ---
 
 ## D-214 — A split's apply leaves what its node already holds of the right half, and an install into a placeholder asks the overlap rule once more before its switch (SHARD.md §5, §8; #248, window 1; amends D-107, D-109, D-116, D-138, D-141 and D-142; decided under the owner's delegation)
@@ -49387,6 +49390,61 @@ on the reviewed head, before the join.
 
 ---
 
+## D-263 — The working agreements stand in one file, CONTRIBUTING.md, and the two files for tool sessions leave the repository (decided by the owner)
+
+**Decided by the owner on 2026-12-27.** CLAUDE.md and AGENTS.md leave the repository. The rules that
+the code and the tests cite go to CONTRIBUTING.md. The labels `agent:claude` and `agent:astra` are
+deleted. What was written before stays as it is: the history of git, this file's older entries, and
+the signatures in old issues, pull requests and comments.
+
+**Context.** Three files held the working agreements. CONTRIBUTING.md had them in short. CLAUDE.md
+had them in full, and AGENTS.md added how two sessions shared the work and how a pull request is
+reviewed and merged. Some 130 places in the code, the tests and the documents cite the full ones,
+25 of them by the lines of an older CLAUDE.md, where something else stands today. A fourth list, of
+five points, stands in docs/BOOTSTRAP_PROMPT.md. It is left as it is; where it says less or something
+else, CONTRIBUTING.md holds.
+
+**What holds now.**
+
+1. CONTRIBUTING.md has every rule of the two files that binds a change, and none is weaker than it
+   was. Where an older entry, comment or text names one of the two files, read:
+
+   | Named before | In CONTRIBUTING.md |
+   |---|---|
+   | CLAUDE.md:18-20, a design question | "Before you write code" |
+   | CLAUDE.md, the gate, the tiers, the commands | "The gate", "The four tiers" |
+   | CLAUDE.md:50-57, 52-57, 52-67, the pair rule | "Every fault-model test comes as a pair" |
+   | CLAUDE.md:58-67, a pinned seed | "A pinned seed asserts its mechanism" |
+   | CLAUDE.md, a rate under 5 % (D-061) | "An assertion belongs where the statistics support it" |
+   | CLAUDE.md:66-67, a schedule that moves | "A pinned seed asserts its mechanism" |
+   | CLAUDE.md, a transition that is traced, a hash that moves | "Every state transition emits a trace event" |
+   | AGENTS.md §3, what is never copied to GitHub | "What never goes into a public text" |
+   | AGENTS.md §4, an entry's number; the checks after a merge | "Before you write code"; "Merging" |
+   | AGENTS.md §5, who may change CI, and whose commits | "A pull request's life" |
+   | AGENTS.md §6.1 to §6.4 | "A pull request's life" |
+   | AGENTS.md §6.5 | "Merging" |
+   | AGENTS.md §6.6 | "Several approved pull requests in one" |
+   | AGENTS.md §7 | "Reporting a bug" |
+
+   In the code, the tests and the documents the names are turned already, and no line number is left.
+2. New issues, pull requests and comments carry no signature. This ends what D-202 (item 4) and D-207
+   (item 1) say of signatures. In their place: no text on GitHub is a ruling by itself, whoever's
+   account it comes from. A ruling is an entry here.
+3. The rest of AGENTS.md spoke of sessions and of one laptop: who takes which work, the status board,
+   the lock for heavy runs. It binds no change and is not in the repository any more.
+4. A comment in `.github/workflows/nightly.yml` and one in `plants.yml` named AGENTS.md, and name
+   CONTRIBUTING.md now. This entry names that change, as changes of a workflow need. No step of a
+   workflow differs.
+
+**Not chosen.** To keep the two files under other names: two copies of a rule drift apart, as these
+had. To turn the names in older entries: an entry says what was true on its day, and its line numbers
+are those of that day's file.
+
+**What was checked.** Each line of Rust that differs is a comment or the text of a message, but for
+one call that rustfmt wrapped. D-259 to D-262 are held by work that is not merged yet.
+
+---
+
 ## D-259 — A merge begins, freezes its right range and frees it again (SHARD.md §3, §6, §8; Stage E, M4; after D-026, D-208, D-240, D-243, D-244, D-249 and D-256; decided under the owner's delegation)
 
 **Question.** A merge takes a range L and the range R to its right into one. D-208 has its order and D-240 its bytes,
@@ -49519,6 +49577,9 @@ The thirteenth test, of the server that left, was weighed in the same way
 leader of L may take, and when an answer may tell of an abort. §8, check 12: an unfreeze names the attempt that froze
 the range, and one in the name of another attempt that was given up too does not pass any more. Check 18: a split that
 is refused there is right.
+
+**Amended by D-262.** A range with an open split neither merges nor is frozen. Its leader refuses `MergeBegin` and
+`Subsume` with `split-open`.
 
 ---
 
@@ -49793,6 +49854,9 @@ seven shards are the heaviest now, and the table's rule asks for a new division,
 §6: the number of a request, when R's leader looks at its own node first, what is held against a wrong start, and the
 record of a proposed end. §8, check 12: the two new clauses, and the two on a proposed end. §10: `MergesByHand`.
 
+**Amended by D-262.** A request is refused with `split-open` where L or R has an open split. A coordinator gives its
+attempt up where R's leader has one and R is not frozen for the attempt.
+
 ---
 
 ## D-262 — A split is named until its right half has an entry of its own (RAFT.md §1, SHARD.md §5, §7; #406; decided under the owner's delegation)
@@ -49858,6 +49922,8 @@ node that cannot open the store of R that it was sent counted as one that has R,
 - **Check 26** (SHARD.md §8) is asked of every run. No older check names the loss, since a range without a leader answers no read. A
   second, plain form of it finds the same in the lists by hand, in these two runs and on whole nodes. 16 breaks of the check are red
   ([1](https://github.com/pchrysostomou/ananke/actions/runs/52104486180), [2](https://github.com/pchrysostomou/ananke/actions/runs/52105771248), [3](https://github.com/pchrysostomou/ananke/actions/runs/52106645926), [4](https://github.com/pchrysostomou/ananke/actions/runs/52107223298)), and so are four of guards that no test had held ([5](https://github.com/pchrysostomou/ananke/actions/runs/52119138220), [6](https://github.com/pchrysostomou/ananke/actions/runs/52119386321)).
+  Of 149 known faults, on 20 seeds each, it comes first under `ApplyBeforeCommit` alone, on 17 of 20 ([7](https://github.com/pchrysostomou/ananke/actions/runs/52115450236), [8](https://github.com/pchrysostomou/ananke/actions/runs/52123399709)). That
+  fault's own tests are green at 1,000 seeds, so no floor is touched.
 - **The server and the core.** Each part was broken alone. Each break below turned its test red by the test's own assertion, but for
 `restart` and `slot`, with which the test's story never ends.
 
@@ -49874,42 +49940,45 @@ node that cannot open the store of R that it was sent counted as one that has R,
 
 ### Figures
 
-- **With the rule off a run is the run from before it.** 78 kinds of run at 200 seeds each are the base's, hash for hash
-  ([base](https://github.com/pchrysostomou/ananke/actions/runs/52039103626), [rule off](https://github.com/pchrysostomou/ananke/actions/runs/52095864399)). With it on 49 kinds move
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52095881951)), for a split writes its record and a stream names it.
-- **The sweep comes neither to the fault nor to the rule.** Over 1,000 seeds of the sharded sweep 4,905 splits took effect ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096895133)). No
-  right half was left to fewer nodes than a majority, by copy or by a log that still has `s`, with the rule or without, and no answer
-  told a sender to wait for a split. From a split to R's first commit it takes 48 ms at the median and 1.3 s at the most. The directed
-  tests above come to the rule, and so do two runs of whole nodes, which lose R by a snapshot and by a deletion.
-- **The rates.** Of the shares that the tests print, with the rule and without, none fell by three standard errors: the correct sweeps'
-  ([now](https://github.com/pchrysostomou/ananke/actions/runs/52039085957), [before](https://github.com/pchrysostomou/ananke/actions/runs/52110154970)) and each variant's ([now](https://github.com/pchrysostomou/ananke/actions/runs/52108255306), [before](https://github.com/pchrysostomou/ananke/actions/runs/52107554150)). The largest fall is 2.3: a placeholder's rejection is sent back on 75 of 1,000 seeds,
-  before on 105 (D-180). Nobody has found a cause in the rule, which no seed of this sweep comes to. Among the 71 shares compared,
-  chance gives about one fall of this size. No floor was lowered.
-- **Costs.** A split writes one record more in a write that it makes anyway, and its end writes it again without a sync. A stream of a
-  range with an open split is 24 bytes longer for each file and split. One that waits gives its place to another after D-238's patience.
+- **With the rule off a run is the run from before it.** 78 kinds of run at 200 seeds each are the base's, hash for hash, D-259 to D-261
+  in both ([base](https://github.com/pchrysostomou/ananke/actions/runs/52126333353), [rule off](https://github.com/pchrysostomou/ananke/actions/runs/52126348977)). With it on 48 kinds move ([run](https://github.com/pchrysostomou/ananke/actions/runs/52126363960)), for a split writes its record.
+- **The sweep comes neither to the fault nor to the rule.** Over 1,000 seeds of it 4,905 splits took effect ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096895133), before D-259 to
+  D-261 were joined). No right half was left to fewer nodes than a majority, by copy or by a log that still has `s`, with the rule or
+  without, and no sender was told to wait. From a split to R's first commit it takes 48 ms at the median and 1.3 s at the most.
+- **The rates.** The sweeps and the variants on the joined tree at 1,000 seeds, with the rule ([now](https://github.com/pchrysostomou/ananke/actions/runs/52118949326)) and with it off
+  ([before](https://github.com/pchrysostomou/ananke/actions/runs/52127329318)). Both print the same 222 shares, and 109 of them are neither none nor all of the seeds in both. But for the wait named
+  under "Costs", one fell by two standard errors and one rose by as much: a placeholder's rejection is sent back on 79 seeds, before
+  on 105 (D-180), and check 8 excuses a restatement on 176, before on 142. Among 109 chance gives about five of this size. No floor was
+  lowered, and none is missed at 1,000 seeds. Only tests of pinned seeds were red, eleven with the rule and eighteen without it. The
+  eleven are settled below since, and the eighteen ask by now for what the runs with the rule show.
+- **Costs.** A split writes one record more in a write that it makes anyway, and its end writes it again without a sync. P is held for
+  that write, so a job of P can wait for it: by reading, that is why on 15 of the 1,000 seeds a job waited for its range's hold, 2.3 ms
+  at the most, and without the rule on none. A stream of a range with an open split is 24 bytes longer for each file and split. One that
+  waits gives its place to another after D-238's patience.
 
 ### Pins
 
 Twenty pinned tests lost their run and are settled as in D-252: the old seed runs as found and is asserted to be without the situation
-as things stand, and the lowest of seeds 0 to 999 that shows it stands beside it ([search](https://github.com/pchrysostomou/ananke/actions/runs/52100086540), [rule off](https://github.com/pchrysostomou/ananke/actions/runs/52101409675)).
+as things stand, and the lowest of seeds 0 to 999 that shows it stands beside it. All of the table is of this tree (now: [1](https://github.com/pchrysostomou/ananke/actions/runs/52121803939),
+[2](https://github.com/pchrysostomou/ananke/actions/runs/52122688804), [3](https://github.com/pchrysostomou/ananke/actions/runs/52123414109); rule off: [4](https://github.com/pchrysostomou/ananke/actions/runs/52124786001), [5](https://github.com/pchrysostomou/ananke/actions/runs/52124800706); 233: [6](https://github.com/pchrysostomou/ananke/actions/runs/52126206351)).
 
 | pinned test of seed | what the run shows | as found on | now on | of 1,000: before, now |
 |---|---|---|---|---|
-| 2388, and `the_range_layers_folds_agree_one_by_one_on_the_correct_node` | a voter installed past a split gets R through its placeholder | 2388 | 460 | 1, 1 |
-| 32 | a right half past the bound of the heal, and live | 316, 468 | 20, 105 | 6, 7 |
-| 41 | an install onto a re-seeded replica keeps R beside it | 2 | 1 | 126, 158 |
-| 128, 643, 986 | no leader is left that cannot confirm a read | all three | 128 and 986 have one, and the variant is not caught there | 52, 52 |
-| 657 | a leader refuses the reads that it can never confirm | 262 | 137 | 22, 27 |
+| 2388, and `the_range_layers_folds_agree_one_by_one_on_the_correct_node` | a voter installed past a split gets R through its placeholder | 2388 | 420 | 1, 2 |
+| 32 | a right half past the bound of the heal, and live | 316, 468 | 216, 309 | 6, 5 |
+| 41 | an install onto a re-seeded replica keeps R beside it | 2 | 19 | 126, 153 |
+| 128, 643, 986 | no leader is left that cannot confirm a read | all three | 128 has one, and the variant is not caught there | 52, 49 |
+| 657 | a leader refuses the reads that it can never confirm | 262 | 137 | 22, 29 |
 | 313, 300 | the quarantine that a right half takes at its split: restated; and on a quarantined one | 313, 423, 491; 300, 546, 516 | 313; 262 | 0, 6 for the first |
-| 7745 | a rejection sent back says that no read can be confirmed | 7745, 647 | 880 | 2, 3 |
-| the write bound under `ClientIgnoresMismatch` | no write after the heal; a late one | 12, 137 | 381, 524 | 4, 5 |
-| check 16 under `MetaOverwritesByArrival` | a descriptor goes back | 159, 195 | 60, 152 | 6, 9 |
-| 12, 145 | a switch without its repair; a stall that older evidence would excuse | 720; 504 | 695; 701 | 3, 2; 2, 2 |
-| 204 and 8 under `SharedSnapshotDir` | a wedge on a whole range; on a split one | 17, 77 | 29, 176 | 24, 26; 11, 21 |
+| 7745 | a rejection sent back says that no read can be confirmed | 7745, 647 | 880, the lowest before the join | 2, 4 |
+| 522 | an install refused beside a split, before its apply; and after | 955; 229 | 58; 865 | 1, 2; 1, 1 |
+| 89 | a live install holds the timer past its bound | 755 | 246 | 1, 1 |
+| the write bound under `ClientIgnoresMismatch` | no write after the heal; a late one | 12, 137 | 397, 248 | 4, 6 |
+| check 16 under `MetaOverwritesByArrival` | a descriptor goes back | 159, 195 | 20, 146 | 6, 6 |
+| 12, 145 | a switch without its repair; a stall that older evidence would excuse | 720; 504 | 695, 720; 121 | 3, 4; 2, 4 |
+| 204 and 8 under `SharedSnapshotDir` | a wedge on a whole range; on a split one | 17, 77 | 232, 61 | 24, 18; 11, 20 |
 
-Seven show nowhere in the thousand now and run as found: 522, 89, 156, 612 and 233 (2, 1, 2, 1 and 1 seeds before), and 4377 and 1684,
-which had none before either. The wedges on a split range went from 11 to 21 of 1,000. Each of these is less than two standard errors
-of the difference, and no cause is given for it.
+Five show nowhere now and run as found: 156, 612 and 233 (2, 1 and 1 before), 4377 and 1684 (none). No row parts by two standard errors.
 
 ### Not covered
 
@@ -49919,14 +49988,21 @@ of the difference, and no cause is given for it.
   record a crash cuts from the trace, and the second sees that only where the third voter has no `s`. In the sweep of whole nodes the
   first clause had 7 cases among 4,905 right halves, so the two directed runs carry it.
 - No test shows that the record is in the split's own batch and not beside it. Nothing comes between the two in the tests.
-- `close` looks at the list a second time once it holds the range. That matters only on more than one thread, so no test of the
-  simulator can come to it.
+- No test holds the order of the reads in the server. R's leader looks at its list of open splits after the descriptor (rule 6), and
+  the answer to a dropped node reads the applied index last (rule 4). With either order turned round every test of the server is green
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52129447485)). The test of rule 4 makes the reads itself.
+- No run of whole nodes asks for a merge while a split is open. A reviewer's runs did. With the rule no range was frozen before the right
+  half had an entry of its own, in 1,800 runs with a request every 5 ms
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52129431871)) and in 2,000 with one every 100 ms
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52130218113)). Without it, it was in 5 of 300.
+- `close` looks at the list again once it holds the range. That matters on more than one thread alone, which the simulator has not.
 - A new node that is given P by a node of an older build hears no name, and is as exposed as before.
 - A closed split can stay in a leader's record, always so on a leader of P that is no voter of R, and is named then. The node that
   hears it applies an entry that is committed anyway.
 - **A merge** (Stage E). A leader of P that is no voter of R never learns that the split has closed, and refuses every merge of P
-  for as long as it leads. R's leader will be asked once a merge can take effect: its answer to a confirmed read proves that R has
-  an entry of its own. The merge that takes R in also has to take R off P's list, since no range ends yet.
+  for as long as it leads. An operator can hand P's lead to a voter that has R, and ask again. The leader could ask R's instead, whose
+  answer to a confirmed read proves that R has an entry of its own. That is left open until merges take effect and it is counted how
+  often this comes. The merge that takes R in also has to take R off P's list, in its own batch, since no range ends yet.
 
 ---
 
@@ -49996,4 +50072,4 @@ Decided under the owner's delegation of 2026-12-10
 
 ---
 
-_Next entry: D-263. Add one before implementing anything not covered above._
+_Next entry: D-264. Add one before implementing anything not covered above._

@@ -32,7 +32,7 @@
 //! threshold, sets no bit rotting and asserts on every seed that no snapshot action
 //! was asked for and no store was refused ([`Report::check`]), which is the
 //! situation's absence asserted with its reason rather than left to be found
-//! (CLAUDE.md:58-67). The day a schedule reaches either, this sweep says so.
+//! (CONTRIBUTING.md). The day a schedule reaches either, this sweep says so.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -655,7 +655,7 @@ impl Report {
             .map_err(|violation| format!("seed {seed}: {violation}"))?;
         self.frames_are_this_nodes()
             .map_err(|violation| format!("seed {seed}: {violation}"))?;
-        // The paths this scenario asserts absent, with the reason (CLAUDE.md:58-67):
+        // The paths this scenario asserts absent, with the reason (CONTRIBUTING.md):
         // the snapshot path and Q15's refusal and re-seed are other scenarios' subjects
         // on the node. The scenario keeps the cores below its own snapshot threshold
         // and rots no bit, so neither is reached; the day a schedule reaches one, this
@@ -1207,7 +1207,7 @@ pub fn refusal(records: &[TraceRecord]) -> Refusal {
 /// green over the actions the then-unwired node dropped; the node has served them
 /// since D-083. What this run proves is the *scenario's* assertion: at twelve every
 /// core takes a snapshot, the trace carries the `RaftSnapshot` records, and
-/// [`Report::check`] fails naming the absence it asserts (CLAUDE.md:58-67).
+/// [`Report::check`] fails naming the absence it asserts (CONTRIBUTING.md).
 // PROPOSED(D-076): the snapshot threshold is the scenario's, and a run that reaches
 // it fails.
 #[must_use]
