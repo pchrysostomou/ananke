@@ -48939,17 +48939,25 @@ seconds of a night of 232 956 (52111666920).
 - A rebalancer whose node crashes with moves open says nothing, and the next one does not know them. By reading, the
   bound on moves (D-234) then names such a move. The two shapes that crash a node leave range 0's leader alone. This is
   R6's (Q29).
-- A range whose leader never answers keeps the place of its abandoned move for good, by reading. Four of them stop the
-  moves, and no run has that.
+- An abandoned move keeps its place for good if the range's leader never answers the rebalancer, or if that leader says
+  for good that a change is in flight. The second happens in a range that serves its clients, where the new server
+  answers and never catches up (D-245). By reading, and by one step of the policy: two such places to one node make it
+  full for good. Then no replica that has to leave its node goes anywhere while that node is the emptiest that can take
+  it (R7 will have a drain choose another one), and no other node gets more than its share. Four stop every move. One
+  leader that the rebalancer's node cannot hear, and its followers can, is enough for two. It ends once a leader says
+  that no change is in flight, or with the rebalancer's office. No run has it.
 - The policy does not ask who leads the range that it moves to a node of the emptier pair, which makes the long runs.
 - A hand-over that an earlier step asked for before a move does not hold a longer way up, since the view does not say
   what a hand-over is for. It is over within a few rounds, and the next round without a move goes on from what it finds.
 - A leader that was cut off and does not know its successor can free the place of an abandoned move by its word, if the
-  successor does not answer. That costs the cap for a while and never safety.
-- The cap's check counts all nodes together, no operator's move, and no request that a leader takes after its move was
-  given up. So no run asks for the limit of a node, and with two empty nodes none sees that the cap of four alone is
-  gone.
-- `MoveNeverRetried` (§10) reaches the task too. One unit test has it, and no run on the cluster.
+  successor does not answer. That costs the cap for a while and never safety, and the cap's check would then name the
+  run though nothing is wrong. The four shapes cannot reach it.
+- The cap's check counts all nodes together. It counts no operator's move, no request that a leader takes after its move
+  was given up, and no change that the office before left behind: a rebalancer that forgot those passes all the runs, and
+  three unit tests see it. So no run asks for the limit of a node, and with two empty nodes none sees that the cap of
+  four alone is gone.
+- No request is lost, doubled or late in the four runs: every message takes 1 ms, and only a crash or a cut takes one
+  away.
 - That the policy rests on the longer ways is an argument where replicas stay. Where they move, the model went through
   all 834 states of one small cluster (52095498841), and none comes back.
 - §4's thousand ranges and the 10 % are asked of the model only. The clusters here have 60 ranges and no clients.

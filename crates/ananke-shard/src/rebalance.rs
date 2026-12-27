@@ -13,7 +13,8 @@
 //!
 //! No node takes part in more than [`Settings::per_node`] moves at once, as the one that receives
 //! the replica or as the one that leads the range and sends it. A node with that many is full. It
-//! can hold a move back only while others go on, so the policy rests where it would without this.
+//! holds a move back while others go on, those among them that were given up and whose leader has
+//! not spoken. Once they have ended the policy rests where it would without this.
 // D-241
 // PROPOSED(D-NNN): what one node takes on at once.
 

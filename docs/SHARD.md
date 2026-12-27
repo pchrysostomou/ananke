@@ -1334,9 +1334,11 @@ Nothing tells the rebalancer how a move ended either, so it looks in every round
 move goes on while the range's leader says that a change is in flight. Once the leader says
 that none is, the task asks it for the descriptor. With the new voters the move is done. With
 the old ones the same request goes out again, if the node that the replica goes to has just said
-that it holds nothing of the range. A move that is not done after 2 s is abandoned. Its change
-may still be in flight, so it takes up one of the four slots until the leader has said that none
-is. Then the range is left alone for five rounds, and after that the policy chooses anew.
+that it holds nothing of the range. No leader is asked to take itself out: where the node that
+the replica is to leave leads by then, the move is abandoned at once. One that is not done after
+2 s is abandoned too. Its change may still be in flight, so it takes up one of the four slots
+until the leader has said that none is. Then the range is left alone for five rounds, and after
+that the policy chooses anew.
 
 **What it optimises (SPEC §4: "range count and leader count").** For each node in range
 0's node records (Q8), the replicas it holds and the ranges it leads. The goal is SPEC's
@@ -1363,8 +1365,9 @@ or as the one that leads the range and sends it (D-NNN). Either end costs the no
 `snapshot` task, which does one thing after the other. A node with two is full. A replica that
 has to leave its node waits while the emptiest node that can take it is full. When loads are
 evened out, the next two nodes are asked instead, but then a node that has its share gets
-nothing, or it would have to give the replica away again. A full node holds a move back only
-while others go on, so the policy rests where it would without this.
+nothing, or it would have to give the replica away again. A full node holds a move back while
+others go on, and an abandoned one whose leader has not spoken is among those. Once all of them
+have ended, the policy rests where it would without this.
 
 After that it asks for at most one leader transfer:
 
