@@ -300,6 +300,24 @@ impl Applies {
         self.first.clone().map_or(Ok(()), Err)
     }
 
+    /// [`Self::verdict`] at the end of a run. A merge that still waits there was never asked about its
+    /// neighbours or its voters, so it is a violation as well.
+    ///
+    /// # Errors
+    ///
+    /// The violation, in words naming it.
+    pub fn ended(&self) -> Result<(), String> {
+        self.verdict()?;
+        let Some(waits) = self.open.first() else {
+            return Ok(());
+        };
+        Err(format!(
+            "node {} took range {} into range {} at index {}, and the trace ends without the spans or \
+             the voters that the merge rests on (SHARD.md §6, step 3)",
+            waits.node, waits.right, waits.left, waits.index
+        ))
+    }
+
     /// The first violation of one precondition, whatever the others found before it.
     ///
     /// # Errors
@@ -549,6 +567,9 @@ mod tests {
             (0, 1)
         );
         assert_eq!(checker.applies().verdict(), Ok(()));
+        let ended = checker.ended_of(Fold::MergeApplies);
+        let ended = ended.expect_err("a run that ends here has a merge that was never asked");
+        assert!(ended.starts_with(Fold::MergeApplies.words()), "{ended}");
         for record in &creations {
             checker.push(record);
         }

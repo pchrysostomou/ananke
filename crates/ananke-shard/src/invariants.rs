@@ -5327,6 +5327,9 @@ impl Checker {
             Fold::Tiling => self.tiling.ended(),
             Fold::NonVoterSplit => self.nonvoters.ended(&self.lineage.history),
             Fold::RightHalfMajority => self.halves.ended(),
+            Fold::MergeApplies => {
+                (self.applies.ended()).map_err(|fault| format!("{MERGE_APPLIES} {fault}"))
+            }
             Fold::DescriptorAgreement
             | Fold::ClientRefreshes
             | Fold::RangeIds
@@ -5345,7 +5348,6 @@ impl Checker {
             | Fold::ChangeWhileMerging
             | Fold::AttemptEnds
             | Fold::FenceOfAMerge
-            | Fold::MergeApplies
             | Fold::InstalledState => self.verdict_of(fold),
         }
     }
