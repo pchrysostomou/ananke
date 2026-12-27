@@ -50213,15 +50213,19 @@ and R's leader how R stands. Each request used to ask for itself, and nothing bo
 server at 39 waiting reads, on 4 of 1,800 runs.
 
 - Now there is one question for each pair of L and R at a time. It ends with its answer, and when nobody waits for it any more.
-- Every request hears its own answer, once, and its number begins one attempt at most.
-- An answer can be older than a request that came while the question was out. A merge may begin on it: every entry asks everything again
-  where it applies. A refusal may not rest on it. Such a request waits for the next answer, and that one is final.
-- A request that finds L with another end than the question had starts the question anew. R would be looked for at a key that it no
-  longer has.
+- A request hears its own answer, once, or nothing where L's leader leaves office first, as before. Its number begins one attempt at most.
+- An answer can be older than a request that came while the question was out. A merge may begin on it: all that it says of R is asked
+  again before R is taken in. `Subsume` asks for R's state, generation and voters where it applies, R's leader refuses it while a
+  split of R is open, and the coordinator goes on only once R's leader, asked after the freeze, has no change under way. A refusal may
+  not rest on it. Such a request waits for the next answer, and that one is final.
+- A request that finds L with another end than the question had starts the question anew. Otherwise R would be looked for at L's old
+  end, where another range is, for as long as requests come.
 - On whole nodes: R's leader is cut off, and a request comes every 5 ms. At most one question is out at any moment on 1,000 of 1,000
   seeds, and every request is answered (52157800114). With the code of before it was up to 129, and more than one on 200 of 200 seeds
-  (52153393841). Four tests of the coordinator hold the rest, each red under its own break (52152993904, 52153435819).
-- *Not bounded:* how many requests wait. Each lives one second. An operator who names many ranges R has a question for each.
+  (52153393841). Eight tests of the coordinator hold the rest, each red under its own break (52152993904, 52153435819, 52171616654).
+- *Not bounded:* how many requests wait. Each lives one second, or as long as a coordinator waits where that is longer. An operator who
+  names many ranges R has a question for each. For a range that is not L's neighbour it is a lookup at the meta range, so 39 such
+  names at once can still stop a meta leader that can confirm no read. That is by reading; no run does it.
 
 **No range is freed later for it.** At first shape (e) was red on 6 of 1,000 seeds under the shared question and on none before. The cause
 was the shape: node 1 had to hear node 3 before its office ended, and the cut healed so late that one heartbeat and its answer did not
@@ -50233,16 +50237,14 @@ chance: we found no difference in the code there, and have no proof that there i
 nodes (`insists.rs`, `while_split`). The network keeps the new range's votes on their way until a request has been refused, so every
 seed has such a request, 1 to 62 of them. With the question for the open split left out the merge begins too early on 1,000 of 1,000
 (52157140952). The nodes of this run have a heartbeat of 200 ms and an election timeout of 600 to 1,200 ms. With the ordinary ones the new
-range was open for about 35 ms, and the break was red on 1 of 200 (before the network kept the votes; the ordinary timing was not tried
-with it).
+range was open for about 35 ms, and the break was red on 1 of 200. That was before the votes were kept back, and was not tried again.
 
 **The second late copy** (D-249; `late.rs`, `late_copy_of_an_entry`). A write that a split refuses is sent again in the new range, and a
 merge brings the key back. If a copy of the first request comes then, it must not write a second time. The entry before this one has the
 request that was refused when it came. Here its write has an entry behind the split's and is refused where that applies. Two things hold
 it, and each alone is enough, on 1,000 of 1,000 seeds (52159302598): the leader's record of a write whose entry stands in its log, and
 the *fence*, by which a range refuses a write from before its last merge. Without the fence the record holds it. After the leader failed
-and led again there is no record, and the fence holds it. With neither the write takes effect twice, and the history is not
-linearizable, on 1,000 of 1,000.
+and led again there is no record, and the fence holds it. With neither it takes effect twice, and no history of the 1,000 is linearizable.
 
 **Without a merge nothing changes.** The base (004fc673) and this branch ran 200 seeds of 150 families in which nobody asks for a merge,
 30,000 runs. All are the same, record for record (52162479364, 52162932848, 52162949820, 52163067640, 52163739958, 52163757809; the

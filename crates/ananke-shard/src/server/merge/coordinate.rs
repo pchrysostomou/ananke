@@ -132,12 +132,12 @@ struct State {
     /// Operators' requests that wait for R's leader, by L, client and number.
     requests: BTreeMap<(RangeId, u64, u64), Asked>,
     /// What is asked for those requests, by L and R. All who want one merge share one question. So however
-    /// fast they come, at most one read of theirs is under way, and a leader that is cut off and can confirm
-    /// none does not fill up with them.
+    /// fast they come, at most one question of theirs is out, and a leader that is cut off and can confirm
+    /// no read does not fill up with them.
     ///
     /// A request that comes while the question is out waits for that answer and puts off no deadline. R's
-    /// leader can have given the answer before the request came. A merge may begin on such an answer: its
-    /// entries ask everything again where they apply. A refusal may not rest on it. The request waits for the
+    /// leader can have given the answer before the request came. A merge may begin on such an answer: all that
+    /// it says of R is asked again before R is taken in. A refusal may not rest on it. The request waits for the
     /// next question then, which is asked after it came ([`Asked::out`]).
     ///
     /// A question goes with its answer, or with the last request that waits for it.

@@ -617,6 +617,15 @@ fn look() -> Command {
     Command::Lookup { key }
 }
 
+/// The first two steps of a question: meta names R's voters, and R's leader is asked. Whom, and under which number.
+fn asks_leader(led: &Led, millis: u64) -> (u64, u64) {
+    let live = led.right(RangeState::Live);
+    let (to, _, seq) = led.one(millis, &look());
+    assert!(led.told(to, seq, value(live.encode())).is_empty());
+    let (to, _, seq) = led.one(millis + 1, &led.status(NO_ATTEMPT));
+    (to, seq)
+}
+
 /// **All who want one merge share one question**, and each hears its own answer. One that comes while the
 /// question is out sends nothing. The first to come back begins the attempt and the others hear how L stands.
 // ananke#420
@@ -655,13 +664,7 @@ fn no_request_is_refused_by_an_answer_that_can_be_older() {
     let refused = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
     for later in [false, true] {
         let mut led = led(WAIT);
-        let (live, status) = (led.right(RangeState::Live), led.status(NO_ATTEMPT));
-        let asks_leader = |led: &Led, millis: u64| {
-            let (to, _, seq) = led.one(millis, &look());
-            assert!(led.answers(to, seq, value(live.encode())).is_none());
-            let (to, _, seq) = led.one(millis + 1, &status);
-            (to, seq)
-        };
+        let live = led.right(RangeState::Live);
         led.asks(1);
         let (to, seq) = asks_leader(&led, 0);
         led.asks(2);
@@ -683,6 +686,102 @@ fn no_request_is_refused_by_an_answer_that_can_be_older() {
         assert_eq!(led.heard(), Some((2, refused.clone())), "later {later}");
         assert_eq!(go_on.count(), usize::from(later));
     }
+}
+
+/// A merge may begin on an answer that can be older than the only request that is left: what it says of R is asked again
+/// before R is taken in.
+// ananke#420
+#[test]
+fn a_merge_begins_on_an_answer_that_can_be_older() {
+    let mut led = led(WAIT);
+    let live = led.right(RangeState::Live);
+    led.asks(1);
+    let (to, seq) = asks_leader(&led, 0);
+    led.tick();
+    led.asks(2);
+    while led.host.answers.is_empty() {
+        led.tick();
+    }
+    assert_eq!(led.heard().map(|(seq, _)| seq), Some(1));
+    assert_eq!(led.questions(), 1);
+    let mut go_on = led.told(to, seq, stands(&live, false));
+    assert_eq!(go_on.len(), 1);
+    assert!(led.steps(go_on.remove(0)), "the second begins the attempt");
+}
+
+/// An answer about one right range goes to no request that named another one. The answer names the range that is there,
+/// so L would begin to merge with one that nobody asked for.
+// ananke#420
+#[test]
+fn an_answer_about_one_right_range_goes_to_no_request_for_another() {
+    let mut led = led(WAIT);
+    led.asks(1);
+    let right = RIGHT.get() + 40;
+    let request = Command::RequestMerge { right };
+    let said = asked_of(&led.host, &led.core, led.left.range, 2, request);
+    assert_eq!(said, (false, None));
+    assert_eq!(led.questions(), 2);
+    let live = led.right(RangeState::Live);
+    let sent = led.sent(0);
+    assert_eq!(sent.len(), 2);
+    for (to, _, seq, command) in sent {
+        assert_eq!(command, look());
+        assert!(led.told(to, seq, value(live.encode())).is_empty());
+    }
+    let (to, _, seq) = led.one(1, &led.status(NO_ATTEMPT));
+    let mut go_on = led.told(to, seq, stands(&live, false));
+    assert_eq!(go_on.len(), 1, "only the request that named the range");
+    assert!(led.steps(go_on.remove(0)));
+}
+
+/// A request that waits for a second answer is given up when it would have been without the first.
+// ananke#420
+#[test]
+fn a_request_that_waits_again_keeps_its_deadline() {
+    let mut led = led(WAIT);
+    let live = led.right(RangeState::Live);
+    led.asks(1);
+    let (to, seq) = asks_leader(&led, 0);
+    led.asks(2);
+    let lives = WAIT.max(REQUEST_LIVES);
+    let mut ticks = lives / 2;
+    for _ in 0..ticks {
+        led.tick();
+    }
+    for one in led.told(to, seq, says(&live, false, true)) {
+        assert!(!led.steps(one));
+    }
+    assert_eq!(led.heard().map(|(seq, _)| seq), Some(1));
+    assert_eq!(led.heard(), None, "the second waits again");
+    while led.host.answers.is_empty() {
+        led.tick();
+        ticks += 1;
+    }
+    assert_eq!(led.heard().map(|(seq, _)| seq), Some(2));
+    assert_eq!(ticks, lives, "at its first deadline");
+    assert_eq!(led.questions(), 0);
+}
+
+/// A request that has its answer and has not come back with it yet hears nothing of the next question.
+// ananke#420
+#[test]
+fn a_request_on_its_way_back_goes_back_once() {
+    let mut led = led(WAIT);
+    let live = led.right(RangeState::Live);
+    led.asks(1);
+    let (to, seq) = asks_leader(&led, 0);
+    let first = led.told(to, seq, says(&live, false, true));
+    assert_eq!(first.len(), 1);
+    led.asks(2);
+    let (to, seq) = asks_leader(&led, 10);
+    let second = led.told(to, seq, says(&live, false, true));
+    assert_eq!(second.len(), 1, "only the second request");
+    for one in first.into_iter().chain(second) {
+        assert!(!led.steps(one));
+    }
+    assert_eq!(led.heard().map(|(seq, _)| seq), Some(1));
+    assert_eq!(led.heard().map(|(seq, _)| seq), Some(2));
+    assert_eq!(led.heard(), None);
 }
 
 /// Requests that keep coming put no deadline off, and a question lives as long as somebody waits for it: it goes with
