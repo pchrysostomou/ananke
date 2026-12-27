@@ -906,9 +906,9 @@ mod tests {
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, and D-251's four for a placeholder's
-        // vote, none of them §10's. Neither is D-NNN's one, by which a run carries a merge
-        // out by hand.
-        assert_eq!(RangeVariant::BUGS.len(), 45);
+        // vote, none of them §10's. Neither are D-NNN's two, by which a run carries a merge
+        // out by hand and a range does without the fence of one.
+        assert_eq!(RangeVariant::BUGS.len(), 46);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -930,7 +930,8 @@ mod tests {
         // client as built and K3 as first ruled, D-214's split as built, D-210's and
         // D-209's, which keep the `meta` task and its commands as they were, D-223's
         // three for a voter's address, D-230's one for an answer without a route, D-251's
-        // four for a placeholder's vote, and D-NNN's for a merge by hand, which breaks no rule.
+        // four for a placeholder's vote, D-NNN's for a merge by hand, which breaks no rule, and
+        // its one for a merge without the fence.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
