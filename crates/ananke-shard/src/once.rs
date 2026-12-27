@@ -36,7 +36,7 @@ mod model;
 #[must_use]
 pub fn is_write(command: &Command) -> bool {
     matches!(
-        command,
+        command.bare(),
         Command::Put { .. } | Command::Delete { .. } | Command::Cas { .. }
     )
 }
