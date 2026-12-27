@@ -39,6 +39,8 @@ struct Shown {
     idle: Option<Duration>,
     /// How many ends of an attempt were proposed.
     proposed: usize,
+    /// Whether the range whose leader was cut off had another one before that one came back.
+    followed: bool,
 }
 
 /// Who proposed the end of a freeze.
@@ -54,7 +56,7 @@ enum By {
 
 /// Every check of the run; that each attempt was given up and each freeze ended; and that both ranges
 /// are live on every node at the end.
-fn read(Attempt { run, lost }: &Attempt, attempts: usize) -> Result<Shown, String> {
+fn read(Attempt { run, lost, next }: &Attempt, attempts: usize) -> Result<Shown, String> {
     run.check()?;
     let failed = |what: String| Err(format!("seed {}: {what}", run.seed));
     let mut began: BTreeMap<u64, Instant> = BTreeMap::new();
@@ -138,6 +140,7 @@ fn read(Attempt { run, lost }: &Attempt, attempts: usize) -> Result<Shown, Strin
             .map(|freeze| freeze.lasted(whole))
             .collect(),
         proposed: run.proposals().seen(),
+        followed: next != lost,
     })
 }
 
@@ -191,6 +194,15 @@ fn holds(shape: Shape, attempts: usize) {
         idle * 100 <= held.len(),
         "{shape:?}: {idle} of {seeds} runs froze nothing"
     );
+    // Else the run is the undisturbed one under another name.
+    if let Shape::Lost(..) = shape {
+        let followed = held.iter().filter(|shown| shown.followed).count();
+        println!("{shape:?}: another leader in {followed} of {seeds} runs");
+        assert!(
+            followed * 10 >= held.len() * 9,
+            "{shape:?}: only {followed} of {seeds} runs had another leader while the first was cut off"
+        );
+    }
     let never = held.iter().filter(|shown| shown.closed.contains(&None));
     assert_eq!(never.count(), 0, "{shape:?}: a range never served again");
     let within = match shape {

@@ -68,14 +68,18 @@ fn abort(begun: Index) -> Merging {
     })
 }
 
-/// `Subsume` as the leader of the range to the left sends it.
+/// `Subsume` as the leader of the range to the left sends it. It names the voters in another order than
+/// the range has them, and the two are compared without it. So the record of the freeze shows whose
+/// list it holds: the entry's own.
 fn subsume() -> Merging {
+    let mut voters = voters();
+    voters.rotate_right(1);
     Merging::Subsume(Subsume {
         into: OTHER,
         into_start: user_key(b"a"),
         begun: BEGUN,
         right_generation: GENERATION,
-        voters: voters(),
+        voters,
     })
 }
 
@@ -333,7 +337,8 @@ fn a_begin_takes_effect_once() {
 }
 
 /// `Subsume` freezes R under its own index, and a second copy changes nothing. `Unfreeze` frees R,
-/// and a second copy of that one applies as nothing too.
+/// and a second copy of that one applies as nothing too. The record of the freeze has the voters that the
+/// entry names.
 #[test]
 fn a_freeze_and_its_end_take_effect_once() {
     let entries = [subsume(), subsume(), unfreeze(FIRST), unfreeze(FIRST)];
@@ -344,7 +349,7 @@ fn a_freeze_and_its_end_take_effect_once() {
         begun: BEGUN,
         index: FIRST,
         generation: GENERATION,
-        voters: vec![1, 2, 3],
+        voters: vec![3, 1, 2],
     };
     let unfrozen = TraceEvent::RangeUnfrozen {
         range: HERE.get(),

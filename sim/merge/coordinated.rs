@@ -197,6 +197,8 @@ pub struct Attempt {
     pub run: Report,
     /// The leader that it cut off.
     pub lost: Option<u64>,
+    /// Who led the same range just before that one could be reached again.
+    pub next: Option<u64>,
 }
 
 /// One attempt that an operator asks for, in `shape`, while the clients work. Then a second in which
@@ -209,10 +211,11 @@ pub fn attempt(seed: u64, shape: Shape) -> Attempt {
     let begin = pair.begins();
     let begun = pair.asks();
     let subsume = pair.freezes(begun);
-    let mut lost = None;
+    let (mut lost, mut next) = (None, None);
     if let Shape::Lost(range, at) = shape {
         lost = Some(pair.loses(from, begun, range, at));
         pair.freed(from, begun, 1);
+        next = Some(raft::leader_of_range(&pair.cluster.sim, range));
         pair.cluster.sim.heal();
     }
     pair.freed(from, begun, pair.cluster.nodes.len());
@@ -242,6 +245,7 @@ pub fn attempt(seed: u64, shape: Shape) -> Attempt {
     Attempt {
         run: pair.end(),
         lost,
+        next,
     }
 }
 
