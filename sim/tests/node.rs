@@ -9167,7 +9167,8 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
     const SEED: u64 = 1684;
     const BESIDE: u64 = 1314;
     let shared: Variants = Variant::SharedSnapshotDir.into();
-    // A node that does not empty its staging directory at a restart, as before D-226.
+    // A node that does not empty its staging directory at a restart, as before D-226, and whose
+    // streams are of one office each, as before D-NNN.
     let over = |seed, cores: Variants, ranges: RangeVariants, engines: fn(u64) -> EngineVariant| {
         raft::run_on_engine(
             engines,
@@ -9175,7 +9176,7 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
             seed,
             raft::Schedule::draw_on_the_node(seed),
             cores,
-            NodeVariants::of(&[NodeVariant::StreamOfNoTake]),
+            NodeVariants::of(&[NodeVariant::StreamOfNoTake, NodeVariant::StreamOfOneOffice]),
             ranges,
         )
     };
