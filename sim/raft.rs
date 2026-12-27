@@ -92,8 +92,8 @@ use ananke_raft::store::LOST_STATE;
 use ananke_raft::{NodeConfig, ServerId, invariants, run as run_server};
 use ananke_shard::client::{Cache, REFUSED_WAIT, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
-use ananke_shard::invariants::ClientRefreshes;
 use ananke_shard::invariants::merge::fence;
+use ananke_shard::invariants::{ClientRefreshes, stall_bound};
 use ananke_shard::once;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
@@ -6709,7 +6709,8 @@ impl Report {
     /// A replica that starts to owe one is measured from there. A removed replica owes
     /// none from its `RangeRemoved` until the node holds the range again. One that stands still at
     /// a merge owes none from its `RangeMergeStalled` until an install brings it to the merge's
-    /// index, or its node crashes (SHARD.md §6, D-256). A frozen range's owe theirs. A re-seeded
+    /// index, or its node crashes (SHARD.md §6, D-256), and it may stand still for no longer than
+    /// [`stall_bound`] allows (D-NNN). A frozen range's owe theirs. A re-seeded
     /// server is exempt: it never campaigns on that store, by design (RAFT.md §3,
     /// D-035). So is a placeholder, from its `RangeReplicaCreated` to its range's
     /// `RangeCreated` on that node: it has no core and runs no timer (SHARD.md §8,
@@ -6773,9 +6774,15 @@ impl Report {
         let long = self.install_holds().into_iter().find(|hold| {
             live.contains(&hold.range) && hold.lasted() > self.install_hold_bound(hold.server)
         });
-        long.map_or(Ok(replay.skips), |hold| {
-            Err(hold.violation(self.install_hold_bound(hold.server)))
-        })
+        if let Some(hold) = long {
+            return Err(hold.violation(self.install_hold_bound(hold.server)));
+        }
+        // D-NNN: the replay asks a replica that stands still at a merge for no election, whatever ends
+        // that. So the stall itself is asked for its length.
+        if !replay.skips.stalled.is_empty() {
+            stall_bound(&self.records)?;
+        }
+        Ok(replay.skips)
     }
 
     /// The timer check's bound for `server`: [`TIMER_TIMEOUTS`] maximum election
@@ -17107,6 +17114,43 @@ mod tests {
         // The range on the right is frozen, and a silent voter of it owes its election.
         let left = [stall(100, SINGLE_GROUP, OTHER, 12)];
         assert_eq!(silent_since(&left), [ms(0)], "the right one of a stall");
+    }
+
+    /// The check excuses a replica that stands still at a merge for as long as the bound on a stall
+    /// allows, and then it names the stall.
+    // D-NNN
+    #[test]
+    fn a_stall_excuses_a_replica_from_its_election_for_no_longer_than_its_bound() {
+        use ananke_shard::invariants::STALL_BOUND;
+
+        let judged = |end: u64| {
+            let mut events: Vec<(u64, u64, TraceEvent)> = (1..=3)
+                .map(|server| (0, server, range_created(OTHER, 1)))
+                .collect();
+            // The other voters hear from somebody all the while.
+            for at in (0..=end / 100).map(|tenth| tenth * 100) {
+                events.extend([2, 3].map(|server| (at, server, vote_in(server, OTHER))));
+            }
+            let stall = TraceEvent::RangeMergeStalled {
+                range: OTHER,
+                right: 9,
+                index: 12,
+            };
+            events.push((100, 1, stall));
+            events.push((end, 2, vote_in(2, OTHER)));
+            events.sort_by_key(|(at, _, _)| *at);
+            let records = (events.into_iter())
+                .map(|(at, node, event)| record(ms(at), ms(at), Some(node), event))
+                .collect();
+            report(records, Vec::new()).timers_fire()
+        };
+        let bound = u64::try_from(STALL_BOUND.as_millis()).expect("small");
+        assert_eq!(judged(100 + bound), Ok(()), "within the bound");
+        let said = judged(101 + bound).expect_err("a millisecond more");
+        assert!(
+            said.starts_with("stall bound: server 1 stands still"),
+            "{said}"
+        );
     }
 
     /// A crash can cut the record of the removal that a merge made. The next start states the range

@@ -22,7 +22,7 @@ use crate::movement::PATIENCE;
 
 /// Ten maximum election timeouts of the default configuration: the time after the last fault in
 /// which SHARD.md §8 has a range take a write again. So by then it has a leader that answers.
-const LEADER_AGAIN: Duration = Duration::from_secs(2);
+pub(super) const LEADER_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long an operator may take to say how its move ended, once nothing keeps the range's leader
 /// from it: its own patience, and the time that the range may take to have a leader.
@@ -333,6 +333,34 @@ impl MoveBound {
             && (!self.refused.contains(&node) || self.replicas.contains(&(range, node)))
     }
 
+    /// Whether no link among these nodes has a fault.
+    fn whole(&self, core: &Set<u64>) -> bool {
+        let mut faults = (self.blocked.iter()).chain(&self.limited).chain(&self.held);
+        !faults.any(|(from, to)| core.contains(from) && core.contains(to))
+            && (self.groups.iter()).all(|group| core.is_subset(group) || core.is_disjoint(group))
+    }
+
+    /// Whether the descriptor of `range` names `node` as a voter.
+    // D-NNN
+    pub(super) fn names(&self, range: u64, node: u64) -> bool {
+        (self.voters.get(&range)).is_some_and(|(_, voters)| voters.contains(&node))
+    }
+
+    /// Whether a leader of `range` that reaches `server` has to come: `server` is up, a majority of the
+    /// voters can elect a leader, and no link among these and `server` has a fault. As for an operator, a
+    /// voter that is cut off counts as such a fault, and one that cannot vote is left out.
+    // D-NNN
+    pub(super) fn a_leader_reaches(&self, range: u64, server: u64) -> bool {
+        let Some((_, voters)) = self.voters.get(&range) else {
+            return false;
+        };
+        let able = voters.iter().filter(|node| self.votes(range, **node));
+        let mut core: Set<u64> = able.copied().collect();
+        let majority = 2 * core.len() > voters.len();
+        core.insert(server);
+        majority && self.up(server) && self.whole(&core)
+    }
+
     /// Whether a leader that answers the operator has to come: the operator is up, a majority of the
     /// voters can elect one, and of the voters that the move ends with, and no link among all of
     /// these has a fault. A voter that is cut off counts as such a fault, since it may be the leader
@@ -345,12 +373,7 @@ impl MoveBound {
         let comes = self.could_vote(open.range, open.to);
         let voters: Set<u64> = open.voters.iter().copied().filter(able).collect();
         let stay = voters.iter().filter(|node| **node != open.from).count();
-        let whole = |core: &Set<u64>| {
-            let mut faults = (self.blocked.iter()).chain(&self.limited).chain(&self.held);
-            !faults.any(|(from, to)| core.contains(from) && core.contains(to))
-                && (self.groups.iter())
-                    .all(|group| core.is_subset(group) || core.is_disjoint(group))
-        };
+        let whole = |core: &Set<u64>| self.whole(core);
         let with_the_new = |core: &Set<u64>| {
             let mut more = core.clone();
             more.insert(open.to);
