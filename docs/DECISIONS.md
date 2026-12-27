@@ -48263,6 +48263,10 @@ right half from its split on. On 1,000 seeds 3 of 4,759 had one copy at some mom
 its store ([run](https://github.com/pchrysostomou/ananke/actions/runs/51984512584)). It can come about without a lost store: a
 model finds the order, and no sweep has shown it. No rule of this entry rests on that number.
 
+**Amended by D-255.** A directed run reaches `ReplicaForgetsPromise` at an install now. An old replica stands in the way
+of R's first snapshot there, the node votes for R while it refuses, and the replica that it makes afterwards must keep
+that promise.
+
 ---
 
 ## D-252 — The pinned runs that D-249, D-250 and D-251 moved, looked at one by one (`sim/tests/raft.rs`, `sim/tests/node.rs`, `sim/tests/shard.rs`, `sim/membership.rs`; CLAUDE.md's pin rule; after D-236; decided under the owner's delegation)
@@ -48890,6 +48894,12 @@ answer is lost.
 | A refused snapshot for a replica that the node holds asks nobody | `an_install_onto_a_held_replica_is_refused_...` |
 | An old replica in the way of a new one, with and without a lost answer, and where R commits nothing without the node: R's replica is there within 1 s of the first refusal, within 2 s where the answer is lost, and within 1.3 s and 2.5 s where R needs the node. The node that waits misses each of them on many seeds | `an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once` |
 | Seed 612. As it was found, one question without an answer and no commit of range 27. As things stand, a refusal, a question, its proof, the deletion, the new replica and a commit, in this order | `an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep` |
+| A node that votes for R while the old replica still stands in the way makes R's replica with that promise: the first record of the new one says a term no older than the vote's. A node that forgets the promise is named by check 20 (D-251) | `a_vote_given_behind_an_old_replica_binds_the_replica_that_comes_after_it` |
+
+The last one runs the shape in which R needs the node, over 1,000 seeds
+([run](https://github.com/pchrysostomou/ananke/actions/runs/52096559391)). On 939 the node refused R's snapshot, then
+voted, and then made its replica. On the other 61 the old replica was gone before the snapshot came. The node that
+forgets its promise is named on 288. The test asks for half of the seeds and for a tenth.
 
 `RangeVariant::ReplicaInTheWayWaits` is the node as it was before, outside §10's count. A run as it was found has it on.
 
