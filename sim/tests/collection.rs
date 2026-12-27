@@ -2054,22 +2054,31 @@ fn an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once() {
 /// A node that waits behind an old replica is a voter of the new range, and it votes there as a
 /// placeholder (D-251). Here it refuses the new range's stream for the old replica, and then that
 /// range's leader crashes. The next leader needs the node's vote, and the node has no replica yet.
-/// The promise has to outlive the refusal, the deletion of the old replica and the switch that
-/// puts the new one in its place.
+/// This comes about, the node gets its replica, and every check passes. Check 20 asks that the vote
+/// was on the disk before it left, and that the replica's first record is of no earlier term.
 ///
-/// A node that forgets the promise in the switch (`ReplicaForgetsPromise`) starts the replica in
-/// the term of the stream that was refused. The replica could vote once more in the promise's
-/// term, and check 20 says that it did not know that term.
+/// **The run does not show that the promise outlives** the refusal, the deletion of the old
+/// replica and the switch that makes the new one. The next leader's stream brings the promise's
+/// term again, and with the old leader down nobody else can ask for a vote in it. So a node that has
+/// lost the promise does nothing wrong here. The two tests in
+/// `crates/ananke-shard/src/server/promise_tests.rs` hold it, with a second candidate.
+///
+/// Check 20 names a node that forgets a promise where it makes a replica (`ReplicaForgetsPromise`),
+/// but never the one that waits. It names the new range's other follower on the seeds on which
+/// that one voted there before it had applied the split. The split then makes its replica in term 1,
+/// and a message of its leader tells it the vote's term.
 // D-255
 #[test]
-fn a_vote_given_behind_an_old_replica_binds_the_replica_that_comes_after_it() {
+fn a_node_votes_in_a_range_that_an_old_replica_still_keeps_off_it() {
     let shape = Shape::PromiseInTheWay;
     let did = correct(shape, Report::promise_in_the_way);
     let count = |what| did.iter().filter(|did| **did == what).count();
-    let voted = count(BeforeTheReplica::Voted);
+    let behind = count(BeforeTheReplica::Voted { behind: true });
+    let voted = behind + count(BeforeTheReplica::Voted { behind: false });
     println!(
-        "{}: on {voted} of {} seeds the node voted between the refusal and its replica, on {} it \
-         refused and did not vote, on {} the old replica was gone before the stream",
+        "{}: on {voted} of {} seeds the node voted between the refusal and its replica, and on \
+         {behind} of them the old replica still stood at its last vote; on {} it refused and did \
+         not vote, on {} the old replica was gone before the stream",
         shape.name(),
         did.len(),
         count(BeforeTheReplica::DidNotVote),
@@ -2078,21 +2087,31 @@ fn a_vote_given_behind_an_old_replica_binds_the_replica_that_comes_after_it() {
     let forgets = RangeVariants::of(&[RangeVariant::ReplicaForgetsPromise]);
     let named = swept(shape, forgets, |report| {
         report.built()?;
+        let waits = format!("that node {} made", report.asker);
         match report.check() {
-            Ok(_) => Ok(false),
-            Err(why) if why.contains("did not say its term before term") => Ok(true),
+            Ok(_) => Ok(None),
+            Err(why) if why.contains("did not say its term before term") => {
+                Ok(Some(why.contains(&waits)))
+            }
             Err(why) => Err(why),
         }
     });
-    let caught = named.iter().filter(|named| **named).count();
+    let caught = named.iter().flatten().count();
     println!(
-        "{}, a replica that forgets the promise: caught by check 20 on {caught} of {} seeds",
+        "{}, a replica that forgets the promise: caught by check 20 on {caught} of {} seeds, on {} \
+         of them at the node that waits",
         shape.name(),
-        named.len()
+        named.len(),
+        named.iter().flatten().filter(|waits| **waits).count()
     );
     assert!(
         voted * 2 >= did.len(),
         "the node voted on {voted} seeds only"
+    );
+    assert!(
+        did.len() < 100 || behind > 0,
+        "the old replica stood at the last vote of none of {} seeds",
+        did.len()
     );
     let few = if named.len() >= 100 {
         named.len() / 10

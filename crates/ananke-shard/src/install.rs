@@ -4753,6 +4753,47 @@ pub(crate) mod tests {
         task.finish(range, FOLLOWER, repair, decided).await;
     }
 
+    /// [`FOLLOWER`], which leads the range of `streamed` in `term`, has streamed it to `task`, whose
+    /// node has no replica of it: the install that then refuses it or makes the replica.
+    // D-255
+    pub(crate) async fn placeholder_streamed<E: Environment>(
+        task: &mut Task<E>,
+        streamed: &RangeDescriptor,
+        term: Term,
+    ) {
+        let range = streamed.range;
+        let source = PathBuf::from(format!("/n1/staging-r{}-s3", range.get()));
+        let env = task.env.clone();
+        checkpoint_of(&env, range, 40, Some(streamed), &source).await;
+        let install = Install {
+            range,
+            from: FOLLOWER,
+            at: Identity {
+                term,
+                last_index: 40,
+                last_term: 2,
+                take: TAKE,
+            },
+            source,
+            spans: vec![KeyPrefix::group(range.get()).span()],
+            repair_in_switch: true,
+            reopens_engine: false,
+            adopted: false,
+        };
+        let asker = asker(FOLLOWER);
+        task.install_placeholder(range, asker, install).await;
+    }
+
+    /// `task` is to delete the replica that `proof` is of. Whether it did.
+    // D-255
+    pub(crate) async fn collects<E: Environment>(
+        task: &mut Task<E>,
+        proof: crate::collection::RemovalProof,
+    ) -> bool {
+        let collected = task.collect(Collection::Proven(proof)).await;
+        collected.expect("the engine stays up")
+    }
+
     /// The socket a task built by [`task_on`] answers [`FOLLOWER`] on.
     type Follower<E> = Arc<<<E as Environment>::Net as Network>::Socket>;
 

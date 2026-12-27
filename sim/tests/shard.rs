@@ -834,8 +834,9 @@ fn print_reached(seen: &[Seen]) {
 
 /// Prints the ranges that nobody can lead when their run is over, though the majority rule calls
 /// them live: #220's wedge, which no check of a run names. A later repair of #220 is measured
-/// against this figure, so it is printed and not asserted.
-// D-239
+/// against this figure, so it is printed and not asserted. Since D-251 one range in ten thousand
+/// seeds is left, so the ones that no client met are named too, up to forty of them.
+// D-239, D-251
 fn print_nobody_leads(seen: &[Seen]) {
     let ranges: usize = seen.iter().map(|s| s.nobody_leads.len()).sum();
     let on = seen.iter().filter(|s| !s.nobody_leads.is_empty()).count();
@@ -846,10 +847,21 @@ fn print_nobody_leads(seen: &[Seen]) {
         .filter(|(.., writes)| *writes > 0)
         .collect();
     let uniform: BTreeSet<u64> = written.iter().map(|(seed, ..)| *seed).collect();
+    let others: Vec<(u64, u64, usize)> = seen
+        .iter()
+        .flat_map(|s| {
+            s.nobody_leads
+                .iter()
+                .map(|(range, n)| (s.uniform, s.seed, *range, *n))
+        })
+        .filter(|(uniform, .., writes)| !uniform || *writes == 0)
+        .map(|(_, seed, range, writes)| (seed, range, writes))
+        .take(40)
+        .collect();
     println!(
         "shard moves: {ranges} ranges on {on} of {} seeds end with nobody who can lead them, though \
          the majority rule calls them live (#220); {} of them on {} uniform seeds had writes called \
-         on their keys after the heal, as (seed, range, writes): {written:?}",
+         on their keys after the heal, as (seed, range, writes): {written:?}; the others: {others:?}",
         seen.len(),
         written.len(),
         uniform.len(),
