@@ -6979,7 +6979,33 @@ impl Report {
         gap: impl FnMut(TimerGap) -> ControlFlow<()>,
         probe: Option<(usize, u64, u64)>,
     ) -> TimerReplay {
+        #[cfg(test)]
+        self.the_readings_agree(resets, time, probe);
         self.replay_timers_asking(Asked::Due, resets, time, gap, probe)
+    }
+
+    /// In this file's own tests every replay is held against the walk over all replicas: the same
+    /// gaps, the same skips and the same state of the probed replica. So each run written by hand
+    /// for the timer check is one for the comparison too.
+    // D-NNN
+    #[cfg(test)]
+    fn the_readings_agree(
+        &self,
+        resets: TimerResets,
+        time: RecordTime,
+        probe: Option<(usize, u64, u64)>,
+    ) {
+        let read = |asked| {
+            let mut gaps = Vec::new();
+            let gap = |gap: TimerGap| {
+                gaps.push(format!("{gap:?}"));
+                ControlFlow::Continue(())
+            };
+            let replay = self.replay_timers_asking(asked, resets, time, gap, probe);
+            (gaps, replay.skips, replay.probed)
+        };
+        let (due, every) = (read(Asked::Due), read(Asked::Every));
+        assert_eq!(due, every, "the two readings of the timer check part");
     }
 
     /// [`Report::replay_timers`], which asks after each record the replicas that `asked` says. The
