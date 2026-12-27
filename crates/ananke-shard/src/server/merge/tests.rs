@@ -208,13 +208,14 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
         term: 1,
         config: start.at,
     };
+    let replica = Arc::new(Mutex::new(Replica::new()));
     let applier = ServerApplier {
         failed_merges: Mutex::default(),
         env: env.clone(),
         id: ServerId(1),
         sock: Arc::new(sock),
         stores: Arc::new(Mutex::new([(range, store.clone())].into())),
-        replicas: Arc::default(),
+        replicas: Arc::new(Mutex::new([(range, replica.clone())].into())),
         local: Queue::new(),
         snaps: Queue::new(),
         engine_dir: PathBuf::from("/n1"),
@@ -267,7 +268,7 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
     assert_eq!(on_disk, in_the_table, "the table has what the disk has");
     let span = prefix.purpose_span(PURPOSE_ABORTS);
     let version = store.engine().snapshot();
-    let records = store
+    let records: Vec<AbortRecord> = store
         .engine()
         .scan(&span.start[..]..&span.end[..], &version)
         .await
@@ -284,6 +285,11 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
             }
         })
         .collect();
+    let given_up = lock(&replica).given_up.clone();
+    assert_eq!(
+        given_up, records,
+        "the coordinator's list has what the disk has"
+    );
     Left {
         said: Vec::new(),
         held: on_disk,
