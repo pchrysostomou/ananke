@@ -10,6 +10,8 @@
 //!
 //! 1. [`may_stand`], the server's: a replica reads its own record of a write before its span. A
 //!    copy of a write that it proposed gets the original's one answer or none, and no refusal.
+//!    An entry that applied with no effect leaves the record, unless its refusal is final
+//!    ([`is_final`]): the client goes again under the same number then, and would hear nothing.
 //! 2. [`counts`], the client's: a refusal counts only if it comes from the server that the
 //!    request's last send went to, and is about the range that this send named.
 //! 3. [`Sends::all_went_to`], the client's: a write takes a new number only if every send of the
@@ -143,6 +145,11 @@ pub fn counts(reply: &Reply, from_target: bool, names_range: bool) -> bool {
 /// request too. `refusal` is the descriptors it carries, and the request named `range` at
 /// `generation` for `key`. Only then may the client write again under a new number, and only if
 /// every send of the old one went to that server ([`Sends::all_went_to`]).
+///
+/// The server asks it as well when it refuses a write at its apply, with the generation that this
+/// request named, and keeps its record of the write only if the answer is yes. The client asks with
+/// the highest generation that it has named, and what is final for that is final for every lower
+/// one. So no record ends for a write whose client goes on under a new number.
 ///
 /// It is final where the range has left the key behind, which the refusal shows in one of two ways:
 /// its own descriptor is as new as the one that the request named and does not hold the key, or

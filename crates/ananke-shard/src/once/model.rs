@@ -18,27 +18,29 @@
 //! **What is asked.** In every state, that the write has not taken effect twice, and that a client
 //! that was told "done" has its write in the range. A state with a harm is not followed further.
 //!
-//! **What bounds it.** The [`Budget`]: three sends, two elections, a log of four entries, and at
-//! most one each of a compaction, a range given up and a restart. The tests take these troubles in
-//! turn. Searches with a larger limit have run two elections, a compaction and a range given up
-//! together (18,959,811 states), three elections (9,011,835), four sends with two elections
-//! (2,489,860), and another client's write with two (28,919,634), with the same verdict. Not in it:
-//! time, a second split, and a record trimmed for its size. Its three voters never change, a
-//! range that was given up does not come back, and no snapshot replaces a log. Here an entry that
-//! another one has replaced never commits, so the model says nothing of [`Places`]. The host's tests
-//! have the orders in which such an entry comes back.
+//! **What bounds it.** The [`Budget`]: three sends, two elections, a log of four entries (six
+//! where a write is refused for now and goes again), and at most one each of a compaction, a range
+//! given up and a restart. The tests take these troubles in turn. Searches with a larger limit
+//! have run two elections, a compaction and a range given up together (18,959,811 states), three
+//! elections (9,011,835), four sends with two elections (2,489,860), and another client's write
+//! with two (28,919,634), with the same verdict. Not in it: time, a second split, and a record
+//! trimmed for its size. Its three voters never change, a range that was given up does not come
+//! back, and no snapshot replaces a log. Here an entry that another one has replaced never
+//! commits, so the model says nothing of [`Places`]. The host's tests have the orders in which
+//! such an entry comes back.
 //!
 //! **A merge** (SHARD.md §6, D-NNN). In place of the split the range is frozen, so that its left
 //! neighbour can take it in. The freeze ends if the merge is given up. If not, each server applies
 //! the merge in its own time once all three are frozen, and has no replica of the range then. A
 //! frozen range refuses every write, and [`Rules::frozen`] is what the client makes of that. Its
-//! next number goes to one place that does every write at once: that stands for the range that took
-//! this one in, or for this one once it is free. A range that gets back keys which it had lost by a
-//! split is not here: a request from before the split would have to be refused there. Larger
-//! settings were searched once, with the same verdict: one merge with a compaction and a range given
-//! up (93,106,273 states), with two elections (47,142,879) and with four sends (7,242,324), and two
-//! tries to merge with an election (12,891,614) or with a compaction and a range given up
-//! (19,178,204).
+//! next number goes to one place that does every write at once: that stands for the range that
+//! took this one in, or for this one once it is free. A range that gets back what a split took
+//! from it is another setting ([`Budget::backs`]): the right half is frozen, and the range takes
+//! it in by an entry of its own. A third begins behind such a merge, with a client that knows of
+//! it before its leader does ([`Budget::ahead`]). Larger settings were searched once, with the
+//! same verdict: one merge with a compaction and a range given up (93,106,273 states), with two
+//! elections (47,142,879) and with four sends (7,242,324), and two tries to merge with an election
+//! (12,891,614) or with a compaction and a range given up (19,178,204).
 //!
 //! **What waits for the night.** A debug build takes about 10 µs for a state. So a change runs the
 //! searches that together have 2.9 million states, and a tier of a thousand seeds or more runs all
@@ -56,7 +58,8 @@ use bytes::Bytes;
 use super::*;
 
 const NODES: usize = 3;
-const LOG: usize = 4;
+/// The room of a log, of which a search uses [`Budget::log`] entries.
+const LOG: usize = 6;
 /// More states than this and a setting is too large, by day for a debug build.
 const MOST: usize = 3_000_000;
 const MOST_AT_NIGHT: usize = 5_000_000;
@@ -115,6 +118,9 @@ struct Rules {
     frozen: Frozen,
     /// The server's: [`is_from_before`] when it receives a write, and when the entry applies.
     fence: (bool, bool),
+    /// The server's: an entry that applied with no effect leaves its record, unless the refusal is
+    /// final.
+    ends: bool,
 }
 
 /// What a client makes of a refusal by a range that is frozen for a merge (D-NNN).
@@ -138,6 +144,7 @@ const ALL: Rules = Rules {
     old_number: false,
     frozen: Frozen::AsksAgain,
     fence: (true, true),
+    ends: true,
 };
 
 /// How many of each trouble a run may meet.
@@ -158,6 +165,8 @@ struct Budget {
     /// Before the run begins the range has split and taken its half back. Every log has that, one
     /// server has applied it, and the client knows of it: its write names the merge's generation.
     ahead: bool,
+    /// How many entries a log holds.
+    log: u8,
 }
 
 impl Budget {
@@ -178,6 +187,7 @@ const QUIET: Budget = Budget {
     freezes: 0,
     backs: 0,
     ahead: false,
+    log: 4,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -478,6 +488,8 @@ enum Harm {
     TwoNumbers,
     /// It took effect twice under one number in one range: a second server had no record of it (#21).
     OneNumber,
+    /// The same, and one leader proposed both in one term. Its record is there to prevent that.
+    OneLeader,
     /// It took effect in both halves under one number: the right half has no record of the left.
     BothHalves,
     /// The client was told that it is done, and it is nowhere.
@@ -551,8 +563,8 @@ impl State {
 
     /// The effects of the client's write and of the other's on the key, in order: the committed
     /// entries before the split that did not find the range frozen, then the right half's, and those
-    /// after the merge that took it in.
-    fn effects(&self, rules: Rules) -> Vec<u8> {
+    /// after the merge that took it in. Each with the term of its entry, which is 0 in the right half.
+    fn effects(&self, rules: Rules) -> Vec<(u8, u8)> {
         let (mut frozen, mut away, mut later) = (false, false, Vec::new());
         let mut effects = Vec::new();
         let mut merges = 0;
@@ -562,23 +574,24 @@ impl State {
                 BACK => (away, merges) = (false, merges + 1),
                 _ if away => {}
                 NAMED if merges > 1 && rules.fence.1 => {}
-                NAMED => effects.push(10),
+                NAMED => effects.push((10, term_of(entry))),
                 // The write under its first number is from before the merge.
                 WRITE
                     if self.done.iter().any(|entry| kind(*entry) == BACK) && !self.stood(entry) =>
                 {
                     if !rules.fence.1 {
-                        later.push(10);
+                        later.push((10, term_of(entry)));
                     }
                 }
                 FREEZE => frozen = true,
                 THAW => frozen = false,
-                WRITE if !frozen => effects.push(10),
-                OTHER if !frozen => effects.push(OTHER),
+                WRITE if !frozen => effects.push((10, term_of(entry))),
+                OTHER if !frozen => effects.push((OTHER, term_of(entry))),
                 _ => {}
             }
         }
-        effects.extend(self.applied_right.into_iter().filter(|entry| *entry != 0));
+        let right = self.applied_right.into_iter().filter(|entry| *entry != 0);
+        effects.extend(right.map(|entry| (entry, 0)));
         effects.extend(later);
         effects
     }
@@ -590,18 +603,17 @@ impl State {
     }
 
     fn harm(&self, rules: Rules) -> Option<Harm> {
-        let numbers: Vec<u8> = self
-            .effects(rules)
-            .into_iter()
-            .filter(|e| *e >= 10)
-            .collect();
-        match numbers.as_slice() {
+        let mut writes = self.effects(rules);
+        writes.retain(|(what, _)| *what >= 10);
+        match writes.as_slice() {
             [] if self.client == Client::Done => Some(Harm::NotThere),
             [] | [_] => None,
-            [first, rest @ ..] if rest.iter().any(|number| number != first) => {
+            [(first, _), rest @ ..] if rest.iter().any(|(number, _)| number != first) => {
                 Some(Harm::TwoNumbers)
             }
             _ if self.applied_right.contains(&10) => Some(Harm::BothHalves),
+            // In the order of the log, so equal terms are neighbours.
+            twice if twice.windows(2).any(|two| two[0].1 == two[1].1) => Some(Harm::OneLeader),
             _ => Some(Harm::OneNumber),
         }
     }
@@ -609,9 +621,10 @@ impl State {
     /// Whether another client's write stands between two effects of this one: then a reader sees it.
     fn seen(&self, rules: Rules) -> bool {
         let effects = self.effects(rules);
-        let first = effects.iter().position(|e| *e >= 10);
-        let last = effects.iter().rposition(|e| *e >= 10);
-        matches!((first, last), (Some(a), Some(b)) if effects[a..b].contains(&OTHER))
+        let first = effects.iter().position(|(what, _)| *what >= 10);
+        let last = effects.iter().rposition(|(what, _)| *what >= 10);
+        let other = |effects: &[(u8, u8)]| effects.iter().any(|(what, _)| *what == OTHER);
+        matches!((first, last), (Some(a), Some(b)) if other(&effects[a..b]))
     }
 
     /// Commits what a leader's majority holds, in its own term.
@@ -660,9 +673,10 @@ impl State {
 
     /// Appends `what` to the log of `at`, which leads. `None` when the model's log is full.
     fn append(&mut self, at: usize, what: u8) -> Option<(u8, u8)> {
+        let room = usize::from(self.left.log);
         let node = &mut self.nodes[at];
         let len = node.len();
-        (len < LOG).then(|| {
+        (len < room).then(|| {
             node.log[len] = node.term * KINDS + what;
             (len as u8 + 1, node.term)
         })
@@ -941,6 +955,13 @@ impl State {
                         _ if fenced => Says::Fenced,
                         _ => Says::Done,
                     };
+                    let refusal = says.refusal(self.left);
+                    if rules.ends
+                        && says != Says::Done
+                        && !is_final(&refusal, ASKED, self.left.names(), KEY)
+                    {
+                        node.record = node.record.filter(|place| owed != Some(*place));
+                    }
                     state.says(0, at, says);
                 }
             }
@@ -1690,13 +1711,16 @@ const AHEAD: Budget = Budget {
     compactions: 0,
     given_up: 0,
     ahead: true,
+    log: 6,
     ..QUIET
 };
 
 /// The state after `steps`, each of which has to be possible.
-fn walk(mut state: State, steps: &[Step]) -> State {
+fn walk(rules: Rules, mut state: State, steps: &[Step]) -> State {
     for step in steps {
-        state = state.after(ALL, *step).unwrap_or_else(|| panic!("{step}"));
+        state = state
+            .after(rules, *step)
+            .unwrap_or_else(|| panic!("{step}"));
     }
     state
 }
@@ -1709,6 +1733,7 @@ fn walk(mut state: State, steps: &[Step]) -> State {
 fn a_client_ahead_of_a_leader_that_lags_keeps_its_number() {
     let (number, to) = (0, 1);
     let refused = walk(
+        ALL,
         State::start(to, AHEAD),
         &[
             Step::Elect { who: to, with: 2 },
@@ -1735,17 +1760,90 @@ fn a_client_ahead_of_a_leader_that_lags_keeps_its_number() {
         says,
         next,
     };
-    let again = walk(refused, &[answered]);
+    let again = walk(ALL, refused, &[answered]);
     assert_eq!(
         (again.client, again.number, again.range_right),
         (Client::Waits, 0, false)
     );
-    // The server has a record of the entry, so this try meets silence there.
-    assert!(again.after(ALL, Step::Request { number, to }).is_none());
 
     let found = Search::of(ALL, AHEAD).run("a client ahead of its leader");
     assert!(!found.finds(Harm::TwoNumbers) && !found.finds(Harm::NotThere));
+    assert!(!found.finds(Harm::OneLeader), "one leader has the record");
     assert!(found.finds(Harm::OneNumber), "two servers propose it (#21)");
+}
+
+/// The server's record of a refused entry stands, whatever the refusal says.
+const KEEPS: Rules = Rules { ends: false, ..ALL };
+
+/// An entry that applied with no effect leaves the record, unless the refusal is final. So the
+/// client's next try is proposed, or a late copy that comes before it, and only one of the two:
+/// the write takes effect once, and the client hears that it is done. If the record stood, the next
+/// try would meet silence.
+///
+/// The searches ask it of every order of events with one leader and a freeze, in logs with room for
+/// the tries behind the freeze's end. Those behind a merge are in
+/// [`a_client_ahead_of_a_leader_that_lags_keeps_its_number`].
+#[test]
+fn a_write_that_is_refused_for_now_goes_again_under_its_number() {
+    let (number, to) = (0, 0);
+    let long = Budget { log: 6, ..MERGE };
+    let frozen = [
+        Step::Freeze(to),
+        Step::Request { number, to },
+        Step::Copy { from: to, to: 1 },
+        Step::Apply(to),
+        Step::Apply(to),
+        Step::Thaw(to),
+        Step::Copy { from: to, to: 1 },
+        Step::Apply(to),
+    ];
+    // The leader is C, which has not applied the merge that the client knows of.
+    let behind = [
+        Step::Elect { who: 2, with: 1 },
+        Step::Request { number, to: 2 },
+        Step::Copy { from: 2, to: 1 },
+        Step::Apply(2),
+        Step::Apply(2),
+        Step::Apply(2),
+    ];
+    for (left, to, steps, says) in [
+        (long, to, &frozen[..], Says::Frozen),
+        (AHEAD, 2, &behind[..], Says::Fenced),
+    ] {
+        let (from, next) = (to, to);
+        let answered = Step::Answer {
+            number,
+            from,
+            says,
+            next,
+        };
+        let comes = Step::Request { number, to };
+        let kept = walk(KEEPS, State::start(to, left), steps);
+        let kept = walk(KEEPS, kept, &[answered]);
+        assert!(kept.after(KEEPS, comes).is_none(), "{says:?}: silence");
+
+        let refused = walk(ALL, State::start(to, left), steps);
+        assert!(refused.effects(ALL).is_empty(), "{says:?}");
+        // The client's try is the first to come, or the second behind a late copy.
+        for order in [[answered, comes], [comes, answered]] {
+            let again = walk(ALL, refused, &order);
+            assert!(again.after(ALL, comes).is_none(), "{says:?}: one entry");
+            let end = [Step::Copy { from: to, to: 1 }, Step::Apply(to)];
+            let done = walk(ALL, again, &end);
+            assert_eq!(done.effects(ALL).len(), 1, "{says:?}");
+            let says = Says::Done;
+            let heard = Step::Answer {
+                number,
+                from,
+                says,
+                next,
+            };
+            assert_eq!(walk(ALL, done, &[heard]).client, Client::Done);
+        }
+    }
+
+    let found = Search::of(ALL, long).run("a merge, and room for the tries behind it");
+    assert!(found.harms.is_empty(), "one leader has the record");
 }
 
 /// The client of a late copy goes on under a new number once the fence has refused its write.
@@ -1754,6 +1852,7 @@ fn the_refusal_of_the_fence_ends_the_number() {
     let (number, to) = (0, 0);
     let (says, from, next) = (Says::Fenced, to, to);
     let state = walk(
+        ALL,
         State::start(to, TAKEN_BACK),
         &[
             Step::Split(to),
