@@ -3117,6 +3117,12 @@ impl<E: Environment> Host for ServerHost<E> {
                 };
                 let applied = store.applied_at(&version).await?;
                 drop(version);
+                // Before the trace, so that the record and the answer say the same.
+                let (bytes, open) = if names {
+                    open_splits::told((bytes, open, applied), index)
+                } else {
+                    (bytes, open)
+                };
                 let descriptor = bytes.clone().map(RangeDescriptor::decode).transpose()?;
                 let server = self.id.0;
                 let generation = descriptor.as_ref().map(|d| d.generation);

@@ -3,7 +3,7 @@
 //! A split of a range P is an entry of P's log, and each replica of P makes its replica of the
 //! right half R where it applies that entry. Until R has committed an entry of its own, nothing
 //! says that a majority of R's voters have done so. The split is open on a node until the node
-//! knows of such a commit: its own replica of R holds one, or it has left R, or R has ended.
+//! knows of such a commit: its own replica of R holds one, or it has left R.
 //!
 //! While it is open, whoever would throw the split's entry away unapplied is told that the entry
 //! is committed, and applies it first. That is a node that is given a snapshot of P from after the
@@ -84,6 +84,26 @@ pub(crate) fn decode(mut bytes: Bytes) -> io::Result<Vec<OpenSplit>> {
 /// What stands before an answer that names open splits, where a descriptor has its range: no range
 /// has this id.
 const NAMING: u64 = u64::MAX;
+
+/// What a leader tells a node that may delete its replica of a range, from the three reads that it
+/// makes at one version of the engine, in this order: the range's descriptor, the record of its open
+/// splits, and how far it has applied. `index` is the index at which the read was confirmed. It
+/// tells nothing where the three are not of one state. The node asks again then.
+///
+/// A switch of the engine empties what it writes at every older version. A split that the leader
+/// applies while it is no voter of the range is a switch, and it writes all three. Where it falls
+/// between the first two reads, the second finds no record, which reads as "no split is open". The
+/// third comes last, so it is empty too then, and an empty one is below every read's index.
+// D-262
+pub(crate) fn told(
+    (descriptor, record, applied): (Option<Bytes>, Option<Bytes>, Index),
+    index: Index,
+) -> (Option<Bytes>, Option<Bytes>) {
+    if applied < index {
+        return (None, None);
+    }
+    (descriptor, record)
+}
 
 /// The answer to a node that may delete its replica of a range: the range's `descriptor`, and with
 /// it the `record` of its open splits. A range that has none gets the descriptor alone.
