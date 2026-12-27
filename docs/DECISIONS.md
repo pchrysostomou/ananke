@@ -1329,8 +1329,10 @@ Seed 7381 was not of the same run: it came from the nightly, run 34496762339 on
 ea6fe7d. The rules this stanza records stand as built: the timer check's
 InstallSnapshot arm and the exact snapshot floor.
 
----
+**Amended by D-254.** A stream begins with its first file and with nothing else, and between two files the receiver
+takes only one that comes after the last one that it has.
 
+---
 
 ## D-031 — The Figure 8 driver and the batched sweep
 
@@ -23293,6 +23295,10 @@ caught on no seed (0 of 1 000).
 which D-109's placeholders made false. SHARD.md's Stage B search for a seed where the pair
 wedges and neither half does still has no answer on the node: seed 57 is not one. D-109 is
 unchanged; this entry records its placeholders' effect on the pair. **Approved (D-139).**
+
+**Amended by D-254.** The test reads the answers themselves now (`Resets::of`, sim/resets.rs, in place of
+`resets_past_placeholders`), so a placeholder's answer that arrives behind its replica's first is explained as well.
+
 ## D-112 — The pre-vote fold reads an install's creation as a term source: a replica an install created before an isolation, whose core first states its term inside it, takes that restatement's term, where it equals the term of the stream the install completed
 
 **The number.** Off `main` at 2aab845, whose footer reads D-112. D-110 is S9's, in #180, not
@@ -48569,6 +48575,184 @@ counts as applied, or the records that the check reads. `ChangeWhileFrozen` brea
 - No replica that was deleted answered after its node had the range again (Q26), on any of the 10,000 seeds.
 - A node that comes and stands still in the middle of its move (#378) is not drawn.
 - That no variant breaks check 22 is shown by reading, and by no run.
+
+---
+
+## D-254 — What the night of pull request 416 found: a snapshot stream begins with its first file, a leader's distance from its last snapshot does not go below zero, and a placeholder's late answer is no new store (RAFT.md §1; #417; amends D-030 and D-111; decided under the owner's delegation)
+
+Decided 2026-12-26 under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Words.** A *range* is a piece of the keyspace that several servers hold. One of them, the *leader*, takes the writes,
+puts them in the range's *log* and feeds the others, its *followers*. A follower that is far behind gets a *snapshot*, a
+copy of the data at some place of the log. It travels as a *stream* of *chunks*, file by file, and the follower answers
+each. A node that hears of a range before it has a *replica* of it keeps a *placeholder*, which has no data.
+
+**Question.** The [night](https://github.com/pchrysostomou/ananke/actions/runs/51983797631) on the branch that joins
+D-249 to D-253 was red in three of its 25 jobs, each time on one seed of 10,000. What went wrong on each, and is it the
+server or the test?
+
+| | test | seed | the fault |
+|---|---|---|---|
+| 1 | `the_correct_server_passes_every_seed` (sim/tests/raft.rs) | 1268 | is in the server, and older than the branch |
+| 2 | `a_server_that_takes_any_checkpoint_breaks_the_group_on_random_schedules` (sim/tests/returning.rs) | 6221 | is in the server, but only a group that a planted fault has broken comes to it |
+| 3 | `a_leader_that_ignores_incarnations_has_an_incarnation_to_ignore_only_where_a_store_is_refused` (sim/tests/node.rs) | 901 | is in the test |
+
+The rules of D-249 to D-251 move almost every run with several servers, so that night looked at thousands of new ones.
+
+### 1. A snapshot stream could go round for ever
+
+**What happened.** Server 2 crashed, and one bit of its snapshot flipped on the disk. It led again and streamed that
+snapshot to server 1. Server 1 took the whole stream, found the damaged table and asked for the stream from its first
+byte. That is right: at the third such request the leader drops the snapshot and takes a new one. The leader's second
+pass began with the first file. Right behind it came a late copy of the first pass's last chunk. The receiver took the
+stream for complete, found files missing, and asked for a new start again. The leader had already sent the second file,
+and that came to a receiver without a stream. The receiver let any file begin one, so its new stream began with the
+second file. Then the leader's third pass came, and the receiver took the first file too. The leader sent the second
+file next. The receiver had it, refused it as a repeat, and answered with where its stream stood: at the first file. To
+the leader that says that the second file comes next, so it sent the same chunk again. The same answer came 650 times in
+4.3 s, until the run ended. Nobody asked for a new start any more, so the leader never took a new snapshot. A third
+server had lost its store and did not count yet (D-212), so every commit needed server 1, and no write completed after
+the last heal. Nothing was lost.
+
+**Decided.**
+- A stream begins with the first byte of its first file, the format record (D-060), and with nothing else. Any other
+  chunk that finds no stream stages nothing, and is answered with the request to start over.
+- Between two files the receiver takes only the first byte of a file that comes after the last one that it has. One
+  function gives the order to both sides (`place_in_stream`): the format record, and then the others by name. The
+  receiver answers everything else with where the stream stands. So the place that an answer names is always one from
+  which the leader's next chunk is taken, whatever came late.
+- A file that comes too early still leaves out the files between. The stream is refused at its last chunk and started
+  over, and that is one of the three requests, so it ends.
+- The server before this is `StreamBeginsAnywhere`, in `RAFT_AS_FOUND`.
+- The sharded server is not changed. Its answer names the end of the chunk that it answers, so two chunks cannot answer
+  each other in a circle. A test lets every later file of a stream come first, at the stream's beginning and at each
+  place where the node can have started anew. All 280 cases end installed, 72 with no restart and 208 with one
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51994839858)).
+
+### 2. A leader's tick could subtract below zero
+
+**What happened.** This test lets a node take any snapshot, which is wrong on purpose, and asks what breaks. In walk
+62,213 of its 100,000 the group lost committed entries. A leader without them made node 6 cut its log at 50, below that
+node's own last snapshot at 74. Later node 6 led again, with a log that ended at 65. A leader's tick subtracts the place
+of its last snapshot from the end of its log, to see whether a new one is due. Here that is below zero, and the node
+panicked.
+
+**Decided.** The distance counts as zero then. A leader compacts nothing past the end of its log either, as a follower
+did already, for the same group could have made it panic there. The node goes on, since it holds other ranges too, and
+the checks name what lost the entries: leader completeness, and check 23. No variant keeps the panic. The core's other
+subtractions of places in the log were read one by one, and none can go below zero: each stands behind a comparison that
+has returned, or subtracts a follower's place, which D-251 keeps within the log. This is the leader's own side of #389.
+D-251 mended the other side, a follower that answers past the end of its leader's log, and the walk of that issue is
+pinned now as well: on the cores that it was found on, follower 6 answers 68 where leader 4's log ends at 41. The leader
+says so and leaves the answer out, and the walk goes on.
+
+### 3. A placeholder's late answer looked like a new store
+
+**What happened.** An answer carries the number of the store behind it. A leader that hears another number than the last
+one forgets what it knew of that follower's log, for a store that was built anew may have lost entries (D-042). The test
+runs the correct node and asks that this happens only where a store was refused, or once for each placeholder: it
+answers 0, and the replica that takes its place answers the number that its making drew (D-111). On seed 901 no store
+was refused, and leader 1 forgot follower 2 three times in 12 ms:
+
+| time | range 46 |
+|---|---|
+| 18.9080 s | the placeholder on node 2 answers 0, for the second time |
+| 18.9089 s | node 2 applies the split and makes its replica, which draws a number |
+| 18.9140 s | the replica's first answer arrives: the leader forgets, as the test allows |
+| 18.9173 s | the placeholder's second answer arrives, behind it: the leader goes back to 0 |
+| 18.9262 s | the replica's next answer arrives: the leader goes to the replica's number again |
+
+The network keeps no order, so this can happen, and the server is right. It cannot know which of two numbers is the
+older one, and to forget a follower costs a moment and loses nothing. This one counted again after 24.4 ms.
+
+**Decided.** The test's rule reads the answers themselves now (`Resets::of`, sim/resets.rs, in place of D-111's
+`resets_past_placeholders`). A reset is explained only if every answer since the leader's last reset carried the right
+number of what stood on the follower's node when it was sent: 0 for no replica, and else the number that the replica's
+making drew. And it has to be the first one past its placeholder, from 0 to the replica's number, or one to 0, or the
+way back to the number before that 0. That is wider than before by the late answer alone. Otherwise it is stricter: a
+first reset to a number that no making drew was explained before, and is not now.
+
+Over seeds 0 to 999 of the correct node, where no store was refused, the leaders reset 236 times, on 195 seeds. The old
+rule explained 234 of them, all but the two of seed 901
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51991629598)). The new one explains all 236, and names one
+late answer, on seed 901 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51993243547); its page is red, for
+the rule's own small tests did not build there, and the next run has them).
+
+### Tests and breaks
+
+- **The first file** (crates/ananke-raft/tests/retaken.rs). Every chunk but the first comes by itself to a receiver
+  without a stream, and to one that holds two files of an older take: 32 cases. None begins a stream, and nothing is
+  staged. At the server before, 16 begin one ([run](https://github.com/pchrysostomou/ananke/actions/runs/51994275593)).
+- **Late chunks.** Every chunk of a pass that was given up comes at every place of the next pass: 292 cases, and all end
+  installed. At the server before, 9 never end (the same run).
+- **A bad wire.** A thousand draws of a network that holds, doubles and loses chunks and answers and keeps no order,
+  with a receiver that can forget its stream as after a crash. Once the wire is sound, every stream ends, the longest
+  after 788 messages. The test allows twice as many. At the server before, 8 never end
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51994639262)).
+- **The breaks.** A receiver that lets any file begin a stream is red in the first test, and one that takes any file
+  between two in the second. On the sharded server, a receiver that leaves a file which comes a second time out of its
+  answer goes round in the same circle: 11 of the first 80 cases of that test never end
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51996192530)).
+- **Seed 1268** is pinned (sim/tests/raft.rs). The server before ends in the night's words, and the same answer goes out
+  481 times after the last heal, until the run ends. With the rule, server 1 answers the second file with the request to
+  start over, and it installs the snapshot 0.3 s later. A receiver without the first-file rule fails the pin
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51995697488)).
+- **Walk 62,213** is pinned (sim/returning.rs). It ends without a panic, and leader completeness and check 23 name what
+  was lost. With the old subtraction it fails with "attempt to subtract with overflow"
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51995246716)).
+- **Six older pins** follow a run step by step, and the rule moves their runs. They run at the server before it
+  (`run_before_d_254`), and pass there with the words and steps that they had. No other test of sim/tests is red at 20
+  seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/51994190702)). One of the six is about the bound on
+  a follower's log, and has a seed on today's server too: with a follower that never compacts, seed 480 holds 833
+  entries, and the bound is 768 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51996911062)).
+- **The rule on resets.** Nine tests with answers written by hand, and six breaks of the rule, each red in the tests
+  made for it ([five](https://github.com/pchrysostomou/ananke/actions/runs/51994630279),
+  [one](https://github.com/pchrysostomou/ananke/actions/runs/52095307878)). The test fails on two broken nodes over 200
+  seeds: one that answers with another number than its replica drew has 438 resets that nothing explains, and one that
+  answers 0 now and then has 71,377 (the run of the thousand seeds).
+
+### What else that night showed
+
+One broken server is caught less often than on `main`: `SnapshotOverlapsReplica`, which installs a snapshot over another
+replica's span, on 249 of 1,000 seeds of the sharded sweep, and not 377. D-250 does it. A leader that keeps its log for
+the stream feeds fewer servers by a snapshot, 30,515 new ones in 10,000 seeds of the membership sweep and not 54,759, so
+fewer installs come to an overlap. With D-250 alone it was 21 of 100, against 31
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51961098277)). The directed shape still shows it on every
+seed.
+
+A rare moment came less often as well. A directed schedule builds it (D-050): a server is cut off just as a message with
+a higher term reaches it, while it still makes a write durable. A leader that hands over takes no writes since D-250, so
+the third server seldom has one in hand then. The moment came on 230 of 10,000 seeds and not on 2,956, and at the gate's
+20 seeds on one. Two tests run that schedule now. On the server that still takes writes, 289 of 1,000 seeds reach it,
+and every tier asserts it. On the correct one it is 23 of 1,000, and that is asserted from a thousand seeds on
+([run](https://github.com/pchrysostomou/ananke/actions/runs/52037993102)).
+
+### Costs
+
+- **A leader drops a sound snapshot more often.** A receiver without a stream asks for a new start at once, and each
+  such request is one of the three. Over 1,000 seeds of the raft sweep leaders dropped 492 snapshots at the third
+  request, against 407 at the server before. In 421 and in 337 of these no pass had been a whole and damaged one. In
+  return, passes that end with a file missing fell from 1,520 to 20
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51996633023)). Most of the drops are on seeds whose
+  schedule crashes one server 16 to 32 times in a row, so that no stream could end between two crashes. A drop costs the
+  leader a new snapshot, and nothing is lost.
+- **It is the same request, only sooner.** Where the rule first changes a run, on 48 of the first 100 seeds, the server
+  before sent the same request too on 37 of them, 6 to 13 ms later, after it had written the file and refused the
+  snapshot ([run](https://github.com/pchrysostomou/ananke/actions/runs/51996192530)).
+
+### Not covered
+
+- **While a cluster is updated.** The mend is in the receiver. A follower that is still the server before can hold a new
+  leader in the circle until it is updated.
+- **The rule between two files** is held by the test of late chunks alone. With a receiver that takes any file between
+  two, 5 of its 292 cases never end, and the thousand draws of the bad wire do not meet that order.
+- **`SharedSnapshotDir`** was caught on 2 of 10,000 seeds in the last night of `main`. A thousand seeds cannot show
+  whether this change makes that rarer. The night of the pull request can.
+- **The rule on resets.** A leader that reads the number out of an answer from an earlier term passes it, and one of its
+  two resets was named before. On 1,000 seeds no such answer carried another number than the leader had. And on paper
+  the rule can blame a correct leader, if the answer that an install is done waits in the leader's `snapshot` task
+  behind a later answer. In 1,000 seeds none waited (the same run as for the dropped snapshots).
 
 ---
 
