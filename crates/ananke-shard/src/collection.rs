@@ -181,7 +181,7 @@ pub struct RemovalProof {
     pub(crate) seq: u64,
     /// The index and the term of each entry of the range that the answer named as an open split's
     /// (SHARD.md §5). One that the replica holds and has not applied goes before the deletion.
-    // D-NNN
+    // D-262
     pub(crate) open: Vec<(Index, Term)>,
 }
 
@@ -764,7 +764,7 @@ impl Queries {
         let Reply::Outcome(Outcome::Value(Some(bytes))) = answered.response.reply else {
             return None;
         };
-        // D-NNN
+        // D-262
         let (bytes, open) = open_splits::answered(bytes).ok()?;
         let descriptor = RangeDescriptor::decode(bytes).ok()?;
         if descriptor.range != query.candidate.descriptor.range {

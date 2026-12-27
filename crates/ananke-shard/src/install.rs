@@ -165,7 +165,7 @@ pub enum SnapJob {
     /// The `raft` task's other answer to a stream that completed: the replica holds the entry of a
     /// split that the stream names, and applies it first. The range is not held, and the stream
     /// waits as it is.
-    // D-NNN
+    // D-262
     SplitFirst {
         /// The range that is to be installed.
         range: RangeId,
@@ -248,7 +248,7 @@ pub enum SnapAnswer {
         /// The snapshot.
         at: Identity,
         /// The index and the term of each entry that the stream named as an open split's.
-        // D-NNN
+        // D-262
         open: Vec<(Index, Term)>,
     },
     /// The install switched: the range's replica is replaced by the one it built.
@@ -884,7 +884,7 @@ fn switched_spans(
 pub struct SwitchOrSplit {
     state: std::sync::Mutex<Holds>,
     /// The open splits of every range here. Whoever writes a range's record holds the range.
-    // D-NNN
+    // D-262
     pub(crate) open: OpenSplits,
 }
 
@@ -1210,11 +1210,11 @@ struct Inbound {
     pending: Option<(Box<Install>, SocketAddr)>,
     /// The splits of the range that the stream named as open with the chunk that this assembly
     /// began with (SHARD.md §5). The install puts them on record here.
-    // D-NNN
+    // D-262
     open: Vec<OpenSplit>,
     /// Whether the install that is `pending` waits for the replica to apply one of those splits.
     /// The next chunk of the stream has the `raft` task look again.
-    // D-NNN
+    // D-262
     split_first: bool,
 }
 
@@ -1287,7 +1287,7 @@ pub(crate) fn leave_the_tables<E: Environment>(
     lock(descriptors).remove(&range);
     lock(applied).remove(&range);
     lock(placeholders).remove(&range);
-    // D-NNN: the record of its open splits went with its keys.
+    // D-262: the record of its open splits went with its keys.
     open.set(range, Vec::new());
 }
 
@@ -1697,7 +1697,7 @@ impl<E: Environment> Task<E> {
     ///
     /// The engine's, from the write that closes the split.
     // D-260: one way to take a replica off a node.
-    // D-NNN: and one way for its split to close.
+    // D-262: and one way for its split to close.
     async fn forget(&mut self, range: RangeId) -> io::Result<()> {
         self.as_placeholder.remove(&range);
         let staged: Vec<_> = self
@@ -1736,7 +1736,7 @@ impl<E: Environment> Task<E> {
     /// The splits of `range` that the stream from `from` named as open, but for those that this node
     /// knows to be closed: what an install of the stream puts on record here, and what the
     /// table has from then on. `None` where no split is named.
-    // D-NNN
+    // D-262
     fn named(&self, range: RangeId, from: ServerId) -> Option<Vec<OpenSplit>> {
         let unnamed = RangeVariant::OpenSplitsUnnamed;
         (!self.range_variants.contains(unnamed)).then(|| {
@@ -1750,7 +1750,7 @@ impl<E: Environment> Task<E> {
     /// The replica of `range` here is at the entry `installed`. Where a split made `range` and this
     /// node has that split open, an entry past it closes it. A write that fails here says nothing:
     /// the engine takes no other after it, and the next one that asks for its answer ends the node.
-    // D-NNN
+    // D-262
     async fn closes(&self, range: RangeId, installed: Index) {
         let _ = open_splits::close(&self.switching, &self.stores, range, installed).await;
     }
@@ -1979,7 +1979,7 @@ impl<E: Environment> Task<E> {
             return self.give_up(range, to);
         }
         let sender = match Sender::open(&self.env, &dir, to, index, term, at.term).await {
-            // D-NNN: and it says which splits behind the snapshot may not be on a majority yet, as
+            // D-262: and it says which splits behind the snapshot may not be on a majority yet, as
             // this node has them now.
             Ok(sender) => sender.of_take(take).naming(open_splits::encode(
                 &self.switching.open.up_to(range, index),
@@ -2134,7 +2134,7 @@ impl<E: Environment> Task<E> {
         {
             // The stream waits for a split of this replica's own log. Its sender asks, and so the
             // `raft` task is asked again: what it finds is this chunk's answer.
-            // D-NNN
+            // D-262
             return self.ready(range, from);
         }
         if self
@@ -2178,7 +2178,7 @@ impl<E: Environment> Task<E> {
                 by_range: range.get(),
                 by: from.0,
             });
-            // D-NNN: a stream that waited for a split of its range begins again, as any that
+            // D-262: a stream that waited for a split of its range begins again, as any that
             // gave its slot up does.
             if (self.receiving.get(&(passed, had))).is_some_and(|inbound| inbound.split_first) {
                 self.receiving.remove(&(passed, had));
@@ -2199,7 +2199,7 @@ impl<E: Environment> Task<E> {
             None
         };
         if let Some(dir) = into {
-            // D-NNN: the chunk that an assembly begins with names the open splits.
+            // D-262: the chunk that an assembly begins with names the open splits.
             let open = open_splits::decode(open);
             let refused = if offset != 0 {
                 Some(StartOver::Identity)
@@ -2328,7 +2328,7 @@ impl<E: Environment> Task<E> {
         let Some((install, _)) = &inbound.pending else {
             return;
         };
-        // D-NNN
+        // D-262
         self.plan.split_first(range, from, false);
         let open = inbound.open.iter().map(|split| (split.index, split.term));
         self.local
@@ -2687,7 +2687,7 @@ impl<E: Environment> Task<E> {
         );
         // What the stream named is this node's record from here on, and the sender's own, which the
         // files can hold, goes.
-        // D-NNN
+        // D-262
         let named = self.named(range, from);
         if let Some(named) = &named {
             open_splits::record_into(store.prefix(), named, &mut batch);
@@ -3185,7 +3185,7 @@ impl<E: Environment> Task<E> {
             &config,
             &BTreeSet::new(),
         );
-        // D-NNN
+        // D-262
         let named = self.named(range, from);
         if let Some(named) = &named {
             open_splits::record_into(&prefix, named, &mut batch);
@@ -3426,7 +3426,7 @@ impl<E: Environment> Task<E> {
     ///
     /// The stream may wait for as long as it takes, and its slot need not wait with it: a slot whose
     /// stream stands still goes to one that asks (D-238), and this one stands still.
-    // D-NNN
+    // D-262
     async fn split_first(&mut self, range: RangeId, from: ServerId) {
         let Some(inbound) = self.receiving.get_mut(&(range, from)) else {
             return;
@@ -4195,7 +4195,7 @@ pub(crate) mod tests {
     use crate::snapshot::ONCE;
 
     /// A stream that names a split which its receiver holds and has not applied.
-    // D-NNN
+    // D-262
     mod split_first;
     /// Two takes at one index, and a late message of the older one's stream.
     // D-226
@@ -6105,7 +6105,7 @@ pub(crate) mod tests {
     /// with R. The second closes with the word, in the table and on the disk: no entry of R's comes
     /// any more that would close it, and a range with an open split does not merge.
     // D-260: one way to take a replica off a node.
-    // D-NNN: and one way for its split to close.
+    // D-262: and one way for its split to close.
     #[test]
     fn a_range_that_a_merge_took_in_is_let_go_whole_before_the_word_for_its_core() {
         let files = |env: ananke_env::sim::SimEnv, dir: &'static str| async move {

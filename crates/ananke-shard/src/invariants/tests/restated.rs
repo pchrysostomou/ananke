@@ -48,6 +48,24 @@ fn split_traced() -> Vec<TraceRecord> {
     split_records(1, 2, 5, 2, b"m", b"a", b"z", 1, 6)
 }
 
+/// The other two voters have appended the entry of a split that node `on` traces, as a majority had
+/// before anybody could apply it. In one server's log alone the right half would be on that server
+/// only, which is check 26's to name.
+// D-262
+fn others_have(on: u64, parent: u64, index: u64, entry_term: u64) -> Vec<TraceRecord> {
+    let append = |server| TraceEvent::RaftAppend {
+        server,
+        range: parent,
+        index,
+        entry_term,
+        hash: 0,
+    };
+    let others = (1..=3).filter(|server| *server != on);
+    others
+        .map(|server| record(server, append(server)))
+        .collect()
+}
+
 /// No prefix of `records` stops the run.
 fn passes_at_every_prefix(records: &[TraceRecord]) {
     let mut checker = Checker::new(true);
@@ -79,6 +97,7 @@ fn a_refusal_by_a_restated_split_is_right() {
 #[test]
 fn a_second_split_on_a_restated_one_is_right() {
     let mut records = started(b"m", 2);
+    records.extend(others_have(3, 2, 8, 3));
     records.extend(split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10));
     passes_at_every_prefix(&records);
     ends_with(
@@ -145,6 +164,7 @@ fn two_writes_by_one_statement_are_right_where_the_run_ends() {
 fn a_write_first_traced_late_is_not_a_later_write() {
     let mut records = started(b"z", 1);
     records.retain(|record| !matches!(record.event, TraceEvent::RangeDescriptor { range: 6, .. }));
+    records.extend(others_have(3, 2, 6, 3));
     records.extend(split_records(3, 2, 6, 3, b"m", b"a", b"z", 1, 10));
     records.push(applied(3, 2, 7, b"b", ApplyEffect::Applied));
     records.push(applied(1, 2, 4, b"b", ApplyEffect::Applied));
@@ -308,6 +328,7 @@ fn an_installed_right_half_leaves_its_split_to_be_traced() {
 fn a_restated_right_half_splits_before_its_parents_split_is_traced() {
     let mut records = started(b"m", 2);
     records.push(leader(3, 6, 2, 5));
+    records.extend(others_have(3, 6, 8, 2));
     records.extend(split_records(3, 6, 8, 2, b"t", b"m", b"z", 2, 11));
     passes_at_every_prefix(&records);
     ends_with(
@@ -1074,6 +1095,7 @@ fn an_install_that_is_of_no_traced_split_is_a_second_use_of_the_id() {
 fn a_server_that_applies_out_of_order_is_check_4s() {
     let mut records = started(b"m", 2)[..7].to_vec();
     records.extend([1, 2, 3, 5].map(|index| applied(1, 2, index, b"c", ApplyEffect::Applied)));
+    records.extend(others_have(1, 2, 6, 2));
     records.extend(split_records(1, 2, 6, 2, b"m", b"a", b"z", 1, 6));
     records.extend([7, 4].map(|index| applied(1, 2, index, b"b", ApplyEffect::Applied)));
     assert_eq!(all(&records), Ok(()));
@@ -1174,8 +1196,10 @@ fn a_statement_that_never_lands_excuses_nothing() {
 /// overlap are still the violations that they were. Where the statement lands, both are over.
 #[test]
 fn spans_that_come_right_excuse_no_statement() {
-    let second = split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10);
+    let mut second = others_have(3, 2, 8, 3);
+    second.extend(split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10));
     let mut splits_6 = vec![leader(3, 6, 2, 5)];
+    splits_6.extend(others_have(3, 6, 8, 2));
     splits_6.extend(split_records(3, 6, 8, 2, b"t", b"m", b"z", 2, 11));
     // Node 3 says that range 6 took `[m, z)`, and the true split gives it to range 7.
     let gives_it_to_7 = split_records(1, 2, 5, 2, b"m", b"a", b"z", 1, 7);

@@ -978,7 +978,7 @@ counts the voter as it counts one that holds an R quarantined under D-130. Its n
 store, so its placeholder votes for nobody. The fourth is a replica of P that applies `s` on a
 node which has left R since (D-211, below). It makes no R either, and the exception counts its
 voter in the same way.
-Since D-NNN the first two are left for a replica whose log has no `s`, and for a split that is
+Since D-262 the first two are left for a replica whose log has no `s`, and for a split that is
 open no more: a replica whose log has `s` learns from the name of an open split that `s` is
 committed, and applies it before it is removed or installed (below).
 
@@ -1035,7 +1035,7 @@ initialised is a violation (§8). The node does not fail on it, which would stop
 of a split whose right half's id was taken twice before check 18 read the reused id (D-109,
 D-116).
 
-**A right half keeps its majority (D-NNN).** Each voter of R makes its replica when its own
+**A right half keeps its majority (D-262).** Each voter of R makes its replica when its own
 replica of P applies `s`, so the first node that does has the only copy for a while. A split
 is *open* on a node until that node knows that R has committed an entry of its own: its
 replica of R has one past the split, or the node has left R (§7). A majority of R's voters
@@ -1515,7 +1515,7 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    wake with a lease that is good by its own clock, long after another leader took `s`
    back, and a deletion cannot be undone (D-211). The answer names X's open splits as well.
    Where the log of `s` has the entry of one and has not applied it, `s` applies it and asks
-   again (§5, D-NNN). Before it deletes anything `s` makes
+   again (§5, D-262). Before it deletes anything `s` makes
    its mark of X durable: the generation of that descriptor, and its replica's last term
    and vote. X comes back to `s` only at or above that (§5). Then X's Raft state and X's
    span go in one switch of the engine's manifest. `s` traces `RangeRemoved` as soon as
@@ -1669,7 +1669,7 @@ The checks run where RAFT.md §2's do: the folds in one incremental checker, fed
 records since its last look every ten slices of fifty milliseconds and stopping the run
 at its first violation, and re-run over the whole trace at the end (D-046); the rest in
 `sim/` at the end. Checks 1 to 4 live in `ananke-raft`, over a generic group key, and
-checks 7 to 25 in `ananke-shard` (Q40). A record of one range costs a fold as much in a
+checks 7 to 26 in `ananke-shard` (Q40). A record of one range costs a fold as much in a
 run of 1 000 ranges as in one of ten. Three kinds cost more, by the number of their node's
 ranges: a crash, a refusal, and a start's `RangesRestated`. So does a record while an
 overlap waits for the record that parts it (D-224). The folds keep their state in maps that
@@ -2054,6 +2054,19 @@ only when its consequence lands.
     So is an answer that is dropped for that reason, whoever it is for: it could have gone
     back to its request's sender (§5). A request to a server that is catching up is counted
     and not judged. Cheap.
+26. **A right half keeps its majority** (§5, D-262). Fold `RaftAppend`, `RaftTruncate`,
+    `RaftApply`, `RaftSnapshot`, `RaftCommit`, `RaftRecovered`, `RaftRefused`,
+    `NodeRestarted`, `RangesRestated`, `RangeSplit`, `RangeCreated` and `RangeRemoved`, per
+    split `s` of a range P that makes R. It is asked until a record of any server shows a
+    committed entry of R's own: a commit, an apply, a snapshot, a recovery, or a split of R.
+    Two things are violations until then. A voter of R that has `s` in its log of P, and has
+    not applied it, is given P from after `s`, or deletes its replica of P. And fewer of R's
+    voters than a majority have R, or `s` in their log. A voter that lost a store with one of
+    the two in it counts for as long as it has neither again. One whose store had neither
+    does not count. A node that starts again is not judged before its `RangesRestated`, since
+    a crash can have cut its apply of `s` from the trace. Where a start states R before
+    anybody has traced the split, the split is judged from its first trace on, with all that
+    came before it. One whose R had committed by then is not judged. Cheap.
 
 **The re-add window: a named sweep assertion, the "wrong if" of Q26.** A replica is
 (range, node) and `ServerId` stays the node (Q26), so a range collected from a node and
@@ -2303,7 +2316,7 @@ are the sweep's to choose within Q39's budget, with seed shares sized so premerg
 near fifteen minutes (Q39).
 
 **What is asserted.** Every key linearizable, for the correct system on every seed,
-across the splits, merges and moves each scenario makes under its faults. Checks 7 to 25
+across the splits, merges and moves each scenario makes under its faults. Checks 7 to 26
 are the earlier and cheaper catch of every variant in §10; linearizability is the
 property SPEC names, so each variant whose named scenario can make it serve or write a
 key wrongly — `TrustStaleDescriptor`, `ApplyIgnoresSpan`, `ServeAfterSubsume`,
@@ -2559,7 +2572,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   every crash restarted, at most four moves across the cluster and one per range at
   once, at a tier chosen by measured cost within D-040's budget (Q30). It records
   without payloads or polls, raises its record cap, and runs the balance check of §8,
-  checks 7 to 25, linearizability and the re-add window assertion (D-208), but not the
+  checks 7 to 26, linearizability and the re-add window assertion (D-208), but not the
   timer check (Q39). So far it has sixty ranges on three nodes, whose leaders alone are
   spread out, and a small run on five (D-257).
 
@@ -2590,6 +2603,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `LeaseAnswersACollector` | §7, step 5 (D-211): a leader answers a collector only once a round sent at or after the question has a majority; the variant answers by its lease | check 23 at the first removal that rests on such an answer; leader completeness where the leader's clock stood still | `sim/collection.rs`, and the core's directed schedules in `sim/returning.rs` |
 | `ReturnsBelowRemoval` | §5 (D-211): a node makes no replica of a range it has left from a state of before its removal; the variant's install and split do not ask the mark | check 23 at the replica's `RangeCreated`; leader completeness where the returned replica and a voter that never heard of the removal are cut off together | `sim/collection.rs`, and the core's schedules in `sim/returning.rs` |
 | `ReturnsInTheStreamsTerm` | §5 (D-211): the replica that comes back starts in the mark's term with its vote, or in a later term; the variant's starts in the stream's term with no vote | check 23 at the replica's first term, where the one before it had stood in a later one | `sim/collection.rs` |
+| `OpenSplitsUnnamed` | §5 (D-262): a snapshot of P, and the answer by which a node deletes its replica of P, name the splits that are still open; the variant names none, so a node loses an `s` that it has in its log and has not applied | check 26 at the install or the deletion. Where the only node with R loses its store after that, nobody leads R again and no read of it is answered, which no other check of a trace names | `sim/split/first_copy.rs` |
 | `MoveNeverRetried` | §7: a rebalancer that finds the old voters after a bound traces the move abandoned and may begin it again; the variant keeps waiting on a change a leadership change abandoned (D-032), counted in flight, and traces nothing | the bound of §8 on a move being traced done or abandoned | `sim/move.rs`, a move begun again, whose leader crashes while it feeds the learner; the sharded sweep's leader crash during a learner's catch-up |
 | `RebalancerIgnoresLeaders` | SPEC §4: the rebalancer balances range count and leader count; the variant balances replicas only | the balance check of §8: leaders gathered where splits put them (Q21) stay there | `sim/balance.rs` |
 | `MetaOverwritesByArrival` | §1: the meta range keeps, per key, the descriptor of the highest generation; the variant stores each update as it arrives | check 16 at the first key whose named generation falls; the meta convergence bound of §8 when the regressed record names a range that no longer exists | `Fault::MetaReorder` |
@@ -2599,8 +2613,8 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 new replica for an old one in its way asks nothing for it, and the old one waits its ten
 timeouts, as before D-255.
 
-`OpenSplitsUnnamed` (D-NNN) is another one. A node keeps no record of its open splits, and no
-snapshot and no answer names one, as before D-NNN (§5).
+`OpenSplitsUnnamed` (D-262) is another one. A node keeps no record of its open splits, and no
+snapshot and no answer names one, as before D-262 (§5).
 
 The checks about time in §8 are bounds, not properties: chosen so the correct system
 never trips them over ten thousand seeds, as RAFT.md §5 chooses its own. A bound the
@@ -2686,7 +2700,7 @@ tree stands. A node has one engine (Q2).
 
 **Raft (`ananke-raft`) and the range layer (`ananke-shard`).** Q40 divides them:
 `ananke-shard` holds §4's node (tasks, round, batch frames, inbox), descriptors, split
-and merge, the meta state machine, the rebalancer, the range client, checks 7 to 25 and
+and merge, the meta state machine, the rebalancer, the range client, checks 7 to 26 and
 the range variants; `ananke-raft` keeps the core, the codec, the store, parameterised by
 a key prefix, snapshots, refusal and adoption, checks 1 to 4 over a generic group key,
 and its Phase 2 variants, and never names a descriptor or a span.
@@ -2747,7 +2761,7 @@ and its Phase 2 variants, and never names a descriptor or a span.
 12. *The checker keyed by range.* `invariants::Checker` keys every map by server, term
     or index (invariants.rs:253-282) and takes `1..=servers` as the first configuration
     (invariants.rs:289-295); §8's checks 1 to 4 need a group key and `RangeCreated`, and
-    checks 7 to 25 and the re-add window assertion are new, each under the incremental
+    checks 7 to 26 and the re-add window assertion are new, each under the incremental
     checker's equivalence test with a variant that trips it (sim/tests/raft.rs:2105-2189).
     The assertion needs `RaftMatchStarted` from the core and `incarnation` on
     `RangeRemoved` and `RangeCreated` (§8); today the core traces a changed incarnation
@@ -2824,7 +2838,7 @@ and its Phase 2 variants, and never names a descriptor or a span.
    message, what the checks read — range, kind, term, and for an AppendEntries or a chunk
    whether it resets a timer — in place of the frame's bytes, and a cap other than
    400 000 (sim/raft.rs:136). `sim/balance.rs` records without payloads or polls and
-   raises its record cap, and runs the balance check, checks 7 to 25 and linearizability,
+   raises its record cap, and runs the balance check, checks 7 to 26 and linearizability,
    which fold events, but not the timer check (Q39). Dropping payloads outright elsewhere
    is not open: the timer replay and other sweep checks decode `MessageSent` payloads
    with `Frame::decode` (sim/raft.rs:1264-1299, 1846-1853, 2237-2246, 2470-2482,
@@ -3630,6 +3644,8 @@ hashes in Stage B and move none here.
 - `ReturnsInTheStreamsTerm` — breaks §5's rule that the returned replica goes on in its
   mark's term (D-211); caught by check 23 at its first term; `sim/collection.rs`, where the
   old replica had stood alone; *every seed*.
+- `OpenSplitsUnnamed` — breaks §5's rule that a right half keeps its majority (D-262);
+  caught by check 26 at the install or the deletion; `sim/split/first_copy.rs`; *every seed*.
 - `MoveNeverRetried` — breaks §7 step 6's rule that a move still at the old voters after a
   bound is traced abandoned and may be begun again; caught by the move bound (§8);
   `sim/move.rs`, the move begun again, *every seed* (D-234); the sharded sweep's leader
@@ -3740,7 +3756,7 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
   `sim/merge.rs` and `sim/move.rs`; on each, every check it runs holds. `sim/shard.rs`,
   `sim/split.rs`, `sim/merge.rs` and `sim/move.rs` run checks 1 to 4 and 6 to 25 and the
   re-add window assertion. `sim/balance.rs` runs what Q39 listed — the balance check,
-  checks 7 to 25 and linearizability, not the timer check — and two things more:
+  checks 7 to 26 and linearizability, not the timer check — and two things more:
   - the state of checks 1 to 4 that checks 11, 13 and 18 fold — check 1's map, check 2's
     replayed logs, check 3's configurations and check 4's applied index
     (SHARD.md:1248-1250, 1271-1272, 1312-1313) — which is those checks' own folds, so

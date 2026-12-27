@@ -952,7 +952,7 @@ fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() 
 /// leader, and the node's proof has the index and the term of each (SHARD.md §5). An operator's
 /// read of the same descriptor hears the descriptor and nothing else, which is all that a client
 /// reads out of the answer. Under `OpenSplitsUnnamed` that is all the dropped node hears too.
-// D-NNN
+// D-262
 #[test]
 fn a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not() {
     let unnamed = RangeVariants::of(&[RangeVariant::OpenSplitsUnnamed]);

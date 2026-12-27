@@ -2089,7 +2089,7 @@ pub enum StartOver {
     /// the replica is told that the entry is committed and applies its log up to there. The stream
     /// stays as it is meanwhile, and its sender is told to wait: this counts against no bound, as
     /// [`Cap`](Self::Cap) does not.
-    // D-NNN
+    // D-262
     SplitFirst,
     /// The stream completed, and the snapshot's span overlaps another initialised
     /// replica on this node: SHARD.md §5's overlap rule (Q27), which keeps one owner per

@@ -174,7 +174,7 @@ pub enum Message {
         /// read: the range layer names the splits here whose right halves may not be on a
         /// majority yet (SHARD.md §5). It stands with the first byte of each file, for an assembly
         /// can begin at any of them, and it is empty elsewhere and where there is nothing to say.
-        // D-NNN
+        // D-262
         open: Bytes,
         /// The name of the file this chunk belongs to.
         file: Bytes,
@@ -371,7 +371,7 @@ impl Message {
             Message::AppendEntries { settled: true, .. } => 10,
             Message::AppendEntriesResponse { .. } => 6,
             Message::TimeoutNow { .. } => 7,
-            // D-NNN: the body of kind 8, and what the layer above says behind it.
+            // D-262: the body of kind 8, and what the layer above says behind it.
             Message::InstallSnapshot { open, .. } if !open.is_empty() => 11,
             Message::InstallSnapshot { .. } => 8,
             Message::InstallSnapshotResponse { .. } => 9,
@@ -802,7 +802,7 @@ impl Frame {
                     _ => return Err(bad("frame malformed")),
                 };
                 let data = bytes_field(&mut bytes)?;
-                // D-NNN: kind 11 says something, so an empty field is not what a sender writes.
+                // D-262: kind 11 says something, so an empty field is not what a sender writes.
                 let open = if tag == 11 {
                     bytes_field(&mut bytes)?
                 } else {
@@ -1430,7 +1430,7 @@ mod tests {
     /// A chunk that names something is of kind 11, with the names behind what a chunk of kind 8
     /// has; one that names nothing is what it was, byte for byte. Kind 11 with nothing behind it,
     /// or with a name cut short, is malformed.
-    // D-NNN
+    // D-262
     #[test]
     fn a_chunk_that_names_something_is_of_a_kind_of_its_own() {
         let [plain, _] = of_a_take(1);

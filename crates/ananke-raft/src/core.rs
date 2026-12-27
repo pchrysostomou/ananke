@@ -808,7 +808,7 @@ pub enum Input {
     /// goes up to it. A log that ends before it, or holds an entry of another term there, takes
     /// nothing from the word, and no commit index goes back. A leader takes nothing from it
     /// either: its commit index goes to an entry of its own term, by its own count (§5.4.2).
-    // D-NNN
+    // D-262
     Committed {
         /// The entry's index.
         index: Index,
@@ -3552,7 +3552,7 @@ impl Raft {
     }
 
     /// Takes the word that the entry `index` of `term` is committed ([`Input::Committed`]).
-    // D-NNN
+    // D-262
     fn on_committed(&mut self, index: Index, term: Term) {
         if self.role == Role::Leader || index <= self.commit || self.term_at(index) != Some(term) {
             return;

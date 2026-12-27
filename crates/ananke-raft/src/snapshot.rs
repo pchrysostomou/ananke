@@ -722,7 +722,7 @@ pub struct Sender {
     pub take: u32,
     /// What the layer above says of the state that the files hold, as
     /// [`naming`](Self::naming) was given it.
-    // D-NNN
+    // D-262
     open: Bytes,
     dir: PathBuf,
     /// The checkpoint's files in the stream's order (`place_in_stream`), each with its size.
@@ -800,7 +800,7 @@ impl Sender {
 
     /// The same stream, which says `open` of the state that its files hold: what an assembly
     /// begins with says it, the first byte of each file ([`Message::InstallSnapshot`]).
-    // D-NNN
+    // D-262
     #[must_use]
     pub fn naming(mut self, open: Bytes) -> Self {
         self.open = open;

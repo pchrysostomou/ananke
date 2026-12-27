@@ -95,7 +95,7 @@ a majority whose term is the leader's current term, and to nothing older on its 
 A new leader appends a no-op entry for its term at once (thesis §6.4), so earlier
 entries commit without waiting for a client. A server can also be told that an entry is
 committed by a node that applied it, beside the log's own messages (`Input::Committed`;
-D-NNN). A log that holds an entry of that index and term is the committed one up to there
+D-262). A log that holds an entry of that index and term is the committed one up to there
 (paper §5.3), and the commit index goes up to it. An entry of another term, or an index past
 the log, raises nothing, and no commit index goes back. A leader takes nothing from such a
 word: it commits by its own count alone.

@@ -4,6 +4,9 @@
 //! applied `s`, and it can still make R as long as it has `s` in its log. So R is safe from the
 //! loss of one store while a majority of R's voters have the one or the other. From the first
 //! commit of R's own on, a majority has R itself.
+//!
+//! [`FirstCopies`] counts that, and [`verdict`] is check 26, which judges it.
+// D-262
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ApplyEffect, Instant, RangeCause, TraceEvent};
@@ -12,6 +15,12 @@ use bytes::Bytes;
 
 #[cfg(test)]
 mod model;
+mod plain;
+mod verdict;
+pub use plain::found_plainly;
+use verdict::{Dropped, Holds, Refused};
+pub use verdict::{What, Wrong};
+
 #[cfg(test)]
 mod tests;
 
@@ -85,6 +94,12 @@ pub struct FirstCopy {
     copies: Set<u64>,
     waits: Set<u64>,
     applied: Set<u64>,
+    /// The voters that lost a store with R or `s` in it and have had neither since.
+    stores: Set<u64>,
+    /// Whether check 26 found too few at the last moment that it judged.
+    few: bool,
+    /// Whether the voters are known, and all that came before was judged.
+    judged: bool,
 }
 
 impl FirstCopy {
@@ -115,7 +130,7 @@ impl FirstCopy {
 /// Counts the copies of every right half until its first commit.
 #[derive(Clone, Debug, Default)]
 pub struct FirstCopies {
-    /// What each server has of each range's log, by server and range.
+    /// What each server has of each range's log, by range and server: a split asks its own range's.
     logs: Map<(u64, u64), Log>,
     /// The splits, by the right half.
     splits: Map<u64, FirstCopy>,
@@ -126,6 +141,17 @@ pub struct FirstCopies {
     /// The right halves whose state changed at the moment `now`.
     changed: Set<u64>,
     now: Option<Instant>,
+    /// The ranges that each node has a replica of.
+    holds: Holds,
+    /// The highest entry of each range that some record shows committed.
+    reached: Map<u64, u64>,
+    /// The nodes that have started again and have not stated yet what they hold.
+    starting: Set<u64>,
+    dropped: Vec<Dropped>,
+    refused: Vec<Refused>,
+    wrong: Vec<Wrong>,
+    halves: usize,
+    passes: usize,
 }
 
 impl FirstCopies {
@@ -155,6 +181,7 @@ impl FirstCopies {
             {
                 split.judge(at);
             }
+            self.judge_majority(*right, at);
         }
     }
 
@@ -165,6 +192,7 @@ impl FirstCopies {
             self.now = Some(record.at);
         }
         let node = record.node.map(|node| u64::from(node.get()));
+        self.before(record, node);
         match &record.event {
             TraceEvent::RaftAppend {
                 server,
@@ -173,7 +201,7 @@ impl FirstCopies {
                 entry_term,
                 ..
             } => {
-                let log = self.logs.entry((*server, *range)).or_default();
+                let log = self.logs.entry((*range, *server)).or_default();
                 if *index > log.applied {
                     log.waits.insert(*index, *entry_term);
                 }
@@ -191,7 +219,7 @@ impl FirstCopies {
                 from_index,
             } => {
                 self.logs
-                    .entry((*server, *range))
+                    .entry((*range, *server))
                     .or_default()
                     .waits
                     .cut_from(from_index);
@@ -210,7 +238,7 @@ impl FirstCopies {
                 effect,
                 ..
             } => {
-                let log = self.logs.entry((*server, *range)).or_default();
+                let log = self.logs.entry((*range, *server)).or_default();
                 (log.applied, log.term) = (*index, *entry_term);
                 log.waits.cut_through(index);
                 if let (Some(key), ApplyEffect::Applied) = (key, effect) {
@@ -230,17 +258,18 @@ impl FirstCopies {
             } => {
                 let Some(node) = node else { return };
                 if self.splits.get(right).is_none() {
-                    let log = self.logs.entry((node, *range)).or_default();
+                    let log = self.logs.entry((*range, node)).or_default();
                     // The split is traced before the apply of its entry, which waits until then.
                     let term = match log.waits.get(index) {
                         Some(term) => *term,
                         None if log.applied == *index => log.term,
                         None => 0,
                     };
-                    let has = |((server, of), log): (&(u64, u64), &Log)| {
-                        (of == range && log.waits.get(index) == Some(&term)).then_some(*server)
+                    let has = |((_, server), log): (&(u64, u64), &Log)| {
+                        (log.waits.get(index) == Some(&term)).then_some(*server)
                     };
-                    let waits = self.logs.iter().filter_map(has).collect();
+                    let of_the_range = (*range, 0)..=(*range, u64::MAX);
+                    let waits = self.logs.range(of_the_range).filter_map(has).collect();
                     self.splits.insert(
                         *right,
                         FirstCopy {
@@ -260,6 +289,9 @@ impl FirstCopies {
                             copies: Set::default(),
                             waits,
                             applied: Set::default(),
+                            stores: Set::default(),
+                            few: false,
+                            judged: false,
                         },
                     );
                     self.open.entry(*range).or_default().push(*right);
@@ -297,7 +329,7 @@ impl FirstCopies {
                 last_term,
                 taken: false,
             } => {
-                let log = self.logs.entry((*server, *range)).or_default();
+                let log = self.logs.entry((*range, *server)).or_default();
                 if log.waits.get(last_index) == Some(last_term) {
                     log.waits.cut_through(last_index);
                 } else {
@@ -306,7 +338,7 @@ impl FirstCopies {
                 (log.applied, log.term, log.cut) = (*last_index, *last_term, *last_index);
                 let leader = self.leaders.get(range).copied();
                 let cut = leader
-                    .and_then(|leader| self.logs.get(&(leader, *range)))
+                    .and_then(|leader| self.logs.get(&(*range, leader)))
                     .map(|log| log.cut);
                 self.each(*range, |split| {
                     if split.index > *last_index || !split.voters.contains(server) {
@@ -332,7 +364,7 @@ impl FirstCopies {
                 range,
                 through,
             } => {
-                self.logs.entry((*server, *range)).or_default().cut = *through;
+                self.logs.entry((*range, *server)).or_default().cut = *through;
                 let leads = self.leaders.get(range) == Some(server);
                 self.each(*range, |split| {
                     if *through > split.index && split.cut.iter().all(|(one, _)| one != server) {
@@ -347,7 +379,7 @@ impl FirstCopies {
                 last_index,
                 ..
             } => {
-                let log = self.logs.entry((*server, *range)).or_default();
+                let log = self.logs.entry((*range, *server)).or_default();
                 log.applied = *applied;
                 log.waits.cut_through(applied);
                 log.waits.cut_from(&(*last_index + 1));
@@ -363,7 +395,7 @@ impl FirstCopies {
             TraceEvent::RangesRestated { ranges, .. } => {
                 let Some(node) = node else { return };
                 self.logs
-                    .retain(|(server, range), _| *server != node || ranges.contains(range));
+                    .retain(|(range, server), _| *server != node || ranges.contains(range));
                 for (right, split) in self
                     .splits
                     .iter_mut()
@@ -381,7 +413,7 @@ impl FirstCopies {
                 }
             }
             TraceEvent::RaftRefused { server, .. } => {
-                self.logs.retain(|(one, _), _| one != server);
+                self.logs.retain(|(_, one), _| one != server);
                 let written = &self.written;
                 for (right, split) in self
                     .splits
@@ -402,7 +434,7 @@ impl FirstCopies {
             }
             TraceEvent::RangeRemoved { range, .. } => {
                 let Some(node) = node else { return };
-                self.logs.remove(&(node, *range));
+                self.logs.remove(&(*range, node));
                 self.each(*range, |split| {
                     split.waits.remove(&node);
                 });
@@ -419,23 +451,8 @@ impl FirstCopies {
                     }
                 });
             }
-            TraceEvent::RaftCommit { range, index, .. } => {
-                let Some(split) = self.splits.get_mut(range) else {
-                    return;
-                };
-                if split.committed.is_some() || *index <= split.floor {
-                    return;
-                }
-                split.committed = Some(record.at);
-                if let Some(short) = split.short.last_mut().filter(|short| short.until.is_none()) {
-                    short.until = Some(record.at);
-                }
-                let parent = split.parent;
-                if let Some(open) = self.open.get_mut(&parent) {
-                    open.retain(|right| right != range);
-                }
-            }
             _ => {}
         }
+        self.after(record);
     }
 }

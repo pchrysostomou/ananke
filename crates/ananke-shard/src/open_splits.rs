@@ -14,7 +14,7 @@
 //! **One record holds the whole list**, under one key among P's own (`KeyPrefix`). An install of P
 //! writes over the key whatever the list is, so nothing of the sender's record stays there. The
 //! record says what this node knows, as the hard state does: two replicas of P can differ in it.
-// D-NNN
+// D-262
 
 use std::collections::BTreeMap;
 use std::io;

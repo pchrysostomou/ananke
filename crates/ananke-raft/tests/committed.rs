@@ -1,6 +1,6 @@
 //! The word that an entry is committed, from beside the log ([`Input::Committed`]): what a log
 //! takes from it, and what it does not.
-// D-NNN
+// D-262
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role};

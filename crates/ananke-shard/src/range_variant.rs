@@ -79,7 +79,7 @@
 //!   [`RangeVariant::SpanBeforeRecord`] the server's.
 //!
 //! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the
-//! twenty-five instruments beside them are more than a `u32` has bits for, and the node's own set,
+//! twenty-six instruments beside them are more than a `u32` has bits for, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
 //! reach no wire frame and no trace event (D-045), so the numbering is free to change;
 //! and a variant past the sixty-fourth bit is an overflow in `RangeVariant::bit`'s
@@ -105,6 +105,7 @@
 // D-249: a client and a server as they were before a late copy of a write was looked into.
 // D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
 // D-261: `MergesByHand`, by which a run carries a merge out itself. It is no fault.
+// D-262: `OpenSplitsUnnamed`, a node as it was before it named a split whose right half has no entry.
 
 use std::fmt;
 
@@ -506,11 +507,11 @@ pub enum RangeVariant {
     // D-255: a replica that stands in the way of a new one is asked about at once.
     ReplicaInTheWayWaits,
     /// A node keeps no record of a split whose right half has committed nothing yet, and nobody
-    /// names one, as before D-NNN. A snapshot of the parent from after the split, or the word to
+    /// names one, as before D-262. A snapshot of the parent from after the split, or the word to
     /// delete the parent's replica, then takes the split's entry from a node that has not applied
     /// it, and the right half can end on one node alone. An instrument outside §10's count, for the
     /// runs that were found on it.
-    // D-NNN: a split is named until its right half has committed an entry of its own.
+    // D-262: a split is named until its right half has committed an entry of its own.
     OpenSplitsUnnamed,
 }
 
@@ -652,7 +653,7 @@ impl RangeVariant {
             RangeVariant::PlaceholderVoteNotDurable => 1 << 41,
             RangeVariant::ReplicaForgetsPromise => 1 << 42,
             RangeVariant::VoteRequestNotKept => 1 << 43,
-            // D-NNN
+            // D-262
             RangeVariant::OpenSplitsUnnamed => 1 << 44,
             // D-261
             RangeVariant::MergesByHand => 1 << 45,
@@ -916,7 +917,7 @@ mod tests {
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, D-251's four for a placeholder's
-        // vote, D-255's one for a replica in the way of a new one, and D-NNN's one for the names of
+        // vote, D-255's one for a replica in the way of a new one, and D-262's one for the names of
         // open splits, none of them §10's. Neither is D-261's one, by which a run carries a merge out
         // by hand.
         assert_eq!(RangeVariant::BUGS.len(), 47);

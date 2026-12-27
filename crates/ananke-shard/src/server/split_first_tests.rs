@@ -2,7 +2,7 @@
 //! has completed names them, and so does the answer on which a node may delete its replica. Where
 //! the replica holds such a split's entry and has not applied it, the entry goes first: the core
 //! hears that it is committed, and is held neither for the install nor for the deletion.
-// D-NNN
+// D-262
 
 use ananke_env::sim::SimEnv;
 

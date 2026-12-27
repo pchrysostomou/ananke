@@ -4,7 +4,7 @@
 //!
 //! Both ends are real `snapshot` tasks over real stores. The test stands where the receiver's
 //! `raft` task does, and says for how long the split is not applied.
-// D-NNN
+// D-262
 
 use super::takes::{AT, LEADER_DIR, TAKES, arriving, fill, name, range, small_tables, take};
 use super::*;

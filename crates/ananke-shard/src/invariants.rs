@@ -1,5 +1,5 @@
-//! SHARD.md §8's checks 7 to 10 and 14 to 25 as folds over the trace, in
-//! the range layer where Q40 puts checks 7 to 25: descriptor agreement, one owner per key
+//! SHARD.md §8's checks 7 to 10, 12 and 14 to 26 as folds over the trace, in
+//! the range layer where Q40 puts checks 7 to 26: descriptor agreement, one owner per key
 //! on a node, serving within span, owners' generations rising, meta never going back, a
 //! client refreshing on a mismatch, the lineage of range ids and splits, the ranges
 //! tiling the keyspace, a placeholder granting nothing, an install putting down what its
@@ -116,13 +116,17 @@
 //! (D-216). It is asked at a run's end. [`judged`] counts how often checks 21 and 24 and
 //! check 23's fourth clause had something to judge.
 //!
+//! **Check 26**, [`FirstCopies`]: from the commit of a split until its right half has committed an
+//! entry of its own, no voter of the right half throws the split away unapplied, and a majority of
+//! them can make the right half (#406, D-262).
+//!
 //! **Each fold has a verdict of its own** ([`Fold`], [`Checker::verdict_of`]), so that a
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
 //! check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, check 19,
-//! check 12 and check 22's clause on a merge. The last three come after every other so that a
+//! check 12, check 22's clause on a merge, and check 26. The last four come after every other so that a
 //! violation another fold names on the same records stays that fold's (PROPOSED D-140,
-//! D-256); and a catch read through it alone would
+//! D-256, D-262); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
 //! on the same write (D-106). Check 8's four clauses are a verdict each ([`Fold::Overlap`],
 //! [`Fold::RightHalf`], [`Fold::InstallSpan`], [`Fold::CreatedTwice`]), and the right half's is
@@ -154,7 +158,7 @@ mod durable;
 mod ended;
 mod factor;
 mod first_copy;
-pub use first_copy::{Fed, FirstCopies, FirstCopy, Short};
+pub use first_copy::{Fed, FirstCopies, FirstCopy, Short, What, Wrong, found_plainly};
 mod installed;
 mod judged;
 mod moves;
@@ -4766,16 +4770,21 @@ pub enum Fold {
     /// ([`Checker::ended`]) and not by [`Checker::verdict`], so it stops no run.
     // D-216
     InstalledState,
+    /// Check 26: a voter of a right half throws the split away unapplied, or too few of them can
+    /// make the right half, before its first commit.
+    // D-262
+    RightHalfMajority,
 }
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
     /// check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, then check 19, check 12 and check 22's clause on a
-    /// merge — and then check 8's right half's clause and check 24, which it does not ask ([`Fold::VERDICT`]).
+    /// merge — and then check 8's right half's clause and check 24, which it does not ask ([`Fold::VERDICT`]),
+    /// and check 26, which it asks last.
     // PROPOSED(D-140): check 19.
     // D-216: check 24.
     // D-228: check 8's clause on a non-voter.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4800,6 +4809,7 @@ impl Fold {
         Self::AttemptEnds,
         Self::RightHalf,
         Self::InstalledState,
+        Self::RightHalfMajority,
     ];
 
     /// The folds [`Checker::verdict`] asks, in its order: check 8's overlap clause and
@@ -4813,12 +4823,13 @@ impl Fold {
     /// short — the verdict names the other, and check 19 is named only where none of them
     /// sees anything (PROPOSED D-140). Check 12 and check 22's clause on a merge are last, so
     /// that a run which another fold names keeps its words (D-256), and check 12's clause on a
-    /// coordinator's proposals comes behind them.
+    /// coordinator's proposals comes behind them. Check 26 comes behind that one, for the same reason.
     // D-107
     // D-116: the created-twice clause.
     // D-228: the clause on a non-voter, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 22] = [
+    // D-262: check 26 after every other.
+    pub const VERDICT: [Self; 23] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4841,6 +4852,7 @@ impl Fold {
         Self::FreezeEnds,
         Self::ChangeWhileMerging,
         Self::AttemptEnds,
+        Self::RightHalfMajority,
     ];
 
     /// The check of SHARD.md §8 the fold is; check 8 is five folds, checks 12, 18 and 22 two each. The bound on
@@ -4870,6 +4882,7 @@ impl Fold {
             Self::FreezeEnds | Self::AttemptEnds => 12,
             Self::ChangeWhileMerging => 22,
             Self::InstalledState => 24,
+            Self::RightHalfMajority => 26,
         }
     }
 
@@ -4902,6 +4915,7 @@ impl Fold {
             Self::ChangeWhileMerging => "membership change on a merging or frozen range:",
             Self::AttemptEnds => ATTEMPT_ENDS,
             Self::InstalledState => "installed state:",
+            Self::RightHalfMajority => "a right half keeps its majority:",
         }
     }
 }
@@ -4929,7 +4943,7 @@ impl std::fmt::Display for Fold {
     }
 }
 
-/// The range layer's folds — checks 7 to 10, 12, 14 to 17 and 19 to 25, and check 18's two
+/// The range layer's folds — checks 7 to 10, 12, 14 to 17 and 19 to 26, and check 18's two
 /// clauses — as one incremental checker: fed the records since its last look, with a verdict at
 /// any prefix that is what the folds over the whole prefix report, in the same words
 /// (D-046), for each fold on its own ([`Checker::verdict_of`], check 8 a verdict per
@@ -4961,6 +4975,8 @@ pub struct Checker {
     // D-216
     durability: durable::RemovalDurability,
     installed: installed::InstalledStates,
+    // D-262
+    halves: FirstCopies,
     /// Check 15's fold, where the scenario asks it ([`Checker::for_moves`]).
     // D-168
     factor: Option<factor::ReplicationFactor>,
@@ -5027,6 +5043,7 @@ impl Checker {
         self.returning.push(record);
         self.durability.push(record, &self.descriptors);
         self.installed.push(record);
+        self.halves.push(record);
         if let Some(factor) = &mut self.factor {
             factor.push(record);
         }
@@ -5135,13 +5152,14 @@ impl Checker {
                 (self.proposals.verdict()).map_err(|fault| format!("{ATTEMPT_ENDS} {fault}"))
             }
             Fold::InstalledState => self.installed.verdict(),
+            Fold::RightHalfMajority => self.halves.verdict(),
         }
     }
 
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 24] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 25] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
@@ -5249,6 +5267,7 @@ impl Checker {
             Fold::SplitLineage => self.lineage.ended(&self.descriptors),
             Fold::Tiling => self.tiling.ended(),
             Fold::NonVoterSplit => self.nonvoters.ended(&self.lineage.history),
+            Fold::RightHalfMajority => self.halves.ended(),
             Fold::DescriptorAgreement
             | Fold::ClientRefreshes
             | Fold::RangeIds
@@ -5272,7 +5291,7 @@ impl Checker {
 
     /// Every fold's own verdict on a whole run, in [`Fold::ALL`]'s order.
     // D-224
-    pub fn ends(&self) -> [(Fold, Result<(), String>); 24] {
+    pub fn ends(&self) -> [(Fold, Result<(), String>); 25] {
         Fold::ALL.map(|fold| (fold, self.ended_of(fold)))
     }
 }
@@ -9349,7 +9368,7 @@ mod tests {
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 12
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 12, 26
             ],
             "the order the checker's verdict asks the folds in"
         );
@@ -9357,7 +9376,7 @@ mod tests {
             Fold::ALL.map(Fold::check),
             [
                 7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 12, 8,
-                24
+                24, 26
             ],
             "every fold: the verdict's, check 8's right half's clause, check 24"
         );

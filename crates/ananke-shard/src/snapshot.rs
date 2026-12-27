@@ -535,7 +535,7 @@ struct Assembly {
     /// resent (RAFT.md:200-202), and the resend must not install a second time.
     complete: Option<Identity>,
     /// Whether that install waits for the range's replica here to apply a split of its own log.
-    // D-NNN
+    // D-262
     split_first: bool,
     /// The snapshot that `furthest` is about. It outlives a start-over, as `furthest` does, so
     /// that a stream which begins again and again does not seem to get on.
@@ -1101,7 +1101,7 @@ impl Snapshots {
     /// Whether the complete stream of (range, `from`) waits for the range's replica here to apply a
     /// split of its own log. For as long as it does its slot is like any other whose stream gets no
     /// further.
-    // D-NNN
+    // D-262
     pub(crate) fn split_first(&mut self, range: RangeId, from: ServerId, waits: bool) {
         let key = self.key(range, from);
         if let Some(assembly) = self.receiving.get_mut(&key) {
@@ -1294,7 +1294,7 @@ impl Snapshots {
     /// still ([`holds`](Self::holds)). Two kinds of slot are kept however long ago their stream
     /// got further. A stream that is complete has nothing more to send, and its install waits
     /// for the range or is being made. Where it waits for a split instead, nobody can say for how
-    /// long, and its slot is not kept (D-NNN). And a chunk that waits in the node's own queue may
+    /// long, and its slot is not kept (D-262). And a chunk that waits in the node's own queue may
     /// be a step on, which the node was too busy to take.
     // D-238: a slot whose stream stands still goes to one that asks.
     fn stands_still(&self, when: &Moment<'_>) -> Option<(RangeId, ServerId)> {
@@ -2560,7 +2560,7 @@ mod tests {
 
     /// A complete stream that waits for a split of its range keeps its slot no longer than another
     /// whose stream gets no further. While its install waits for the range alone, it keeps it.
-    // D-NNN
+    // D-262
     #[test]
     fn a_stream_that_waits_for_a_split_keeps_its_slot_no_longer_than_another() {
         let mut task = both_slots_taken(NodeVariants::correct());

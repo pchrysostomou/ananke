@@ -49778,7 +49778,7 @@ record of a proposed end. §8, check 12: the two new clauses, and the two on a p
 
 ---
 
-## D-NNN — A split is named until its right half has an entry of its own (RAFT.md §1, SHARD.md §5, §7; #406; decided under the owner's delegation)
+## D-262 — A split is named until its right half has an entry of its own (RAFT.md §1, SHARD.md §5, §7; #406; decided under the owner's delegation)
 
 **In short.** After a split the new range could stand on one node alone, and when that node lost its disk, acknowledged writes were
 gone. Now a node that is behind hears of the split before anything takes it out of its log, and makes its copy of the new range first.

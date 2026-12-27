@@ -1501,7 +1501,7 @@ impl<E: Environment> ServerHost<E> {
     /// The last of the entries `open`, each a split's as a stream of `range` named it, that `core`
     /// holds in that term and the store has not applied. An install would take that entry away, and
     /// with it this node's replica of the right half.
-    // D-NNN
+    // D-262
     fn split_to_apply(
         &self,
         range: RangeId,
@@ -2205,7 +2205,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 return Some(Input::Applied(index));
             }
             Local::RangeAdded { .. } => return None,
-            // D-NNN
+            // D-262
             Local::RemovalVerified(proof) => {
                 let range = proof.candidate.descriptor.range;
                 let split = self.split_to_apply(range, core, &proof.open);
@@ -2238,7 +2238,7 @@ impl<E: Environment> Host for ServerHost<E> {
                         Some(Input::SnapshotFailed { to, retake })
                     }
                     SnapAnswer::Acked { to, .. } => Some(Input::SnapshotAcked { to }),
-                    // D-NNN: no hold was taken, and the core hears why.
+                    // D-262: no hold was taken, and the core hears why.
                     SnapAnswer::Ready { range, open, .. } => {
                         let split = self.split_to_apply(range, core, &open);
                         split.map(|(index, term)| Input::Committed { index, term })
@@ -2742,7 +2742,7 @@ impl<E: Environment> Host for ServerHost<E> {
             // A split that the answer names, and that this replica holds and has not applied, goes
             // before the deletion: the core hears that the entry is committed, and the collector
             // asks again.
-            // D-NNN
+            // D-262
             if self.split_to_apply(range, core, &proof.open).is_some() {
                 return CoreWork::Step;
             }
@@ -2780,7 +2780,7 @@ impl<E: Environment> Host for ServerHost<E> {
             // An entry that the stream names as a split's, and that this replica holds and has not
             // applied, goes before the install. The names and the log are compared here, in the step
             // that would take the hold: under the hold the log gets no entry more.
-            // D-NNN
+            // D-262
             SnapAnswer::Ready {
                 range, from, open, ..
             } if self.split_to_apply(*range, core, open).is_some() => {
@@ -3086,7 +3086,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     .await?;
                 // To a node that may delete its replica on this answer the range's open splits go
                 // along, of the version that the descriptor is of.
-                // D-NNN
+                // D-262
                 let names = collector.is_some()
                     && !self
                         .range_variants
@@ -3703,7 +3703,7 @@ impl<E: Environment> ServerApplier<E> {
         // It knows that already where it has left R, and where it holds R past the split's entry
         // or a range that R has split into since. An R whose store did not open after its install
         // says nothing: what was installed can be the state at the split's own entry.
-        // D-NNN
+        // D-262
         let applied = lock(&self.stores)
             .get(&right_id)
             .map(|right| right.applied());
@@ -4685,7 +4685,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 });
                 // An entry of the range's own past the split that made it: a majority of its
                 // voters have it, so the split is not open here any more.
-                // D-NNN
+                // D-262
                 let closed =
                     open_splits::close(&self.switching, &self.stores, range, entry.index).await;
                 if let Err(error) = closed {
@@ -5798,7 +5798,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // D-097
     let descriptors: Arc<Mutex<BTreeMap<RangeId, RangeDescriptor>>> = Arc::default();
     // The splits that the ranges here have on record as open (SHARD.md §5).
-    // D-NNN
+    // D-262
     let mut open: Vec<(RangeId, Vec<OpenSplit>)> = Vec::new();
     // The initialised replicas this start restated, for `RangesRestated` (§8).
     let mut restated: Vec<u64> = Vec::new();
@@ -5953,7 +5953,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     for (range, promise) in promises {
         switching.promised(range, promise);
     }
-    // D-NNN
+    // D-262
     open_splits::start(&switching.open, open, &stores, &marks);
     let votes = (!range_variants.contains(RangeVariant::PlaceholderNeverVotes))
         .then(|| votes::Votes::new(&env, anchor.clone(), marks.clone(), unread, &raft));
@@ -10597,7 +10597,7 @@ mod tests {
         // D-214
         here_store: Option<(Index, Term)>,
         /// The open splits of P: what its store has on record, and what the node goes by.
-        // D-NNN
+        // D-262
         open: [Vec<OpenSplit>; 2],
     }
 
@@ -11548,7 +11548,7 @@ mod tests {
     /// The node knows better where it has left R at a later generation, where it holds R past the
     /// split's entry, and where it holds a range that R has split into since, with a store or
     /// without. Under `OpenSplitsUnnamed` nothing is on record, and the node goes by nothing.
-    // D-NNN
+    // D-262
     #[test]
     fn a_split_is_on_record_as_open_until_its_node_knows_of_an_entry_of_the_right_half() {
         let case = split_case();
