@@ -150,7 +150,7 @@ pub fn questions_at_once(records: &[TraceRecord]) -> usize {
         .unwrap_or(0)
 }
 
-/// The right range is split at `k3`. Its leader is the first to apply that, and is cut off for [`LOST`]. Then the
+/// The right range is split at `k3`. Its leader is the first to apply that, and is cut off for 15 ms. Then the
 /// operator asks.
 #[must_use]
 pub fn while_split(seed: u64) -> Insisted {
