@@ -17,7 +17,7 @@ use ananke_sim::merge::behind::{Behind, VALUE, behind};
 use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
 use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, first_merge, neighbours};
 use ananke_sim::merge::crash::Moment;
-use ananke_sim::merge::late::{Late, late_copy};
+use ananke_sim::merge::late::{Late, late_copy, late_copy_of_an_entry};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
 use ananke_sim::shard::{meta_convergence_bound, meta_lags_of};
@@ -690,29 +690,27 @@ fn two_live_neighbours_become_one_range() {
     );
 }
 
-/// When the late copies came, over every seed: the soonest and the latest after the last node had taken
-/// the right half in. Every copy names the range from before the split, and the merge's generation is above.
-fn came_after(what: &str, runs: &[Late]) {
-    let after = || runs.iter().map(|late| late.after);
+/// Judges every seed's `run` of a late copy by `judge` and says when the copies came: the soonest and the latest
+/// after the last node had taken the right half in. Every copy names the range from before the split, and the
+/// merge's generation is above. No run is kept: a thousand of these traces do not fit in a runner's memory.
+fn late_copies(what: &str, run: impl Fn(u64) -> Late + Sync, judge: impl Fn(u64, &Late) + Sync) {
+    let shown = sweep(seeds(), |seed| {
+        let late = run(seed);
+        judge(seed, &late);
+        let (after, (named, gave)) = (late.after, late.generations);
+        assert!(after > Duration::ZERO, "seed {seed}: {after:?}");
+        assert!(named < gave, "seed {seed}: names {named}, the merge {gave}");
+        (after, late.run.split_open)
+    });
+    let after = || shown.iter().map(|one| one.0);
     println!(
         "{what}: {} seeds; the copy came {:?} to {:?} after the last node had merged; refused with an open \
          split {}",
-        runs.len(),
+        shown.len(),
         after().min(),
         after().max(),
-        runs.iter().map(|late| late.run.split_open).sum::<usize>()
+        shown.iter().map(|one| one.1).sum::<usize>()
     );
-    for Late {
-        run,
-        after,
-        generations: (named, gave),
-        ..
-    } in runs
-    {
-        let seed = run.seed;
-        assert!(*after > Duration::ZERO, "seed {seed}: {after:?}");
-        assert!(named < gave, "seed {seed}: names {named}, the merge {gave}");
-    }
 }
 
 /// **What the fence of a merge is for.** A range is split, and refuses a write of a key that has moved. The
@@ -722,14 +720,12 @@ fn came_after(what: &str, runs: &[Late]) {
 // D-NNN
 #[test]
 fn a_late_copy_from_before_a_merge_takes_no_effect() {
-    let runs = sweep(seeds(), |seed| late_copy(seed, RangeVariants::correct()));
-    came_after("the late copy", &runs);
-    for late in &runs {
-        let seed = late.run.seed;
+    let run = |seed| late_copy(seed, RangeVariants::correct());
+    late_copies("the late copy", run, |seed, late| {
         late.run.check().expect("the run is right");
         assert_eq!(late.effects, 1, "seed {seed}");
         assert_eq!(late.refused, (1, 1), "seed {seed}: at the split and late");
-    }
+    });
 }
 
 /// The same orders on nodes without the fence. The late copy writes a second time, and two checks say so on
@@ -738,10 +734,8 @@ fn a_late_copy_from_before_a_merge_takes_no_effect() {
 #[test]
 fn without_the_fence_a_late_copy_writes_a_second_time() {
     let without = RangeVariants::of(&[RangeVariant::MergeWithoutTheFence]);
-    let runs = sweep(seeds(), |seed| late_copy(seed, without));
-    came_after("the late copy, without the fence", &runs);
-    for late in &runs {
-        let seed = late.run.seed;
+    let run = |seed| late_copy(seed, without);
+    late_copies("the late copy, without the fence", run, |seed, late| {
         assert_eq!((late.effects, late.refused), (2, (1, 0)), "seed {seed}");
         let fence = fence(&late.run.records).verdict_of(FenceClause::TakesNoEffect);
         let fault = fence.expect_err("the fence's own check");
@@ -750,7 +744,58 @@ fn without_the_fence_a_late_copy_writes_a_second_time() {
             .linearizable()
             .expect_err("the value that was overwritten comes back");
         late.run.check().expect_err("the run's checks");
+    });
+}
+
+/// **A write that had an entry when the split applied takes effect once too** (SHARD.md §3). It was refused there,
+/// at the apply, and the client wrote again in the right half. The copy comes when that half is back. The leader
+/// remembers what it proposed for as long as the entry stands in its log, and says nothing. One that has failed since
+/// remembers nothing and has the fence, which refuses the copy. The record alone holds it as well, on nodes without the
+/// fence.
+// D-249, D-NNN
+#[test]
+fn a_late_copy_of_an_entry_that_a_split_refused_takes_no_effect() {
+    let correct = RangeVariants::correct();
+    let without = RangeVariants::of(&[RangeVariant::MergeWithoutTheFence]);
+    let shapes = [
+        ("the record and the fence", correct, false, 0),
+        ("the record alone", without, false, 0),
+        ("the fence alone", correct, true, 1),
+    ];
+    for (held_by, variants, forgotten, late_refusals) in shapes {
+        let run = |seed| late_copy_of_an_entry(seed, variants, forgotten);
+        let what = format!("the late copy of an entry, held by {held_by}");
+        late_copies(&what, run, |seed, late| {
+            let checked = late.run.check();
+            checked.unwrap_or_else(|named| panic!("held by {held_by}: {named}"));
+            assert_eq!(
+                late.proposed, 1,
+                "seed {seed}: entries of the first request"
+            );
+            assert_eq!(late.effects, 1, "seed {seed}, held by {held_by}");
+            let refused = (1, late_refusals);
+            assert_eq!(late.refused, refused, "seed {seed}, held by {held_by}");
+        });
     }
+}
+
+/// With neither of the two, that copy writes a second time on every seed, and the clients' history says so.
+// D-249, D-NNN
+#[test]
+fn without_the_record_and_the_fence_a_late_copy_of_an_entry_writes_a_second_time() {
+    let without = RangeVariants::of(&[RangeVariant::MergeWithoutTheFence]);
+    let run = |seed| late_copy_of_an_entry(seed, without, true);
+    late_copies(
+        "the late copy of an entry, held by nothing",
+        run,
+        |seed, late| {
+            let seen = (late.proposed, late.effects, late.refused);
+            assert_eq!(seen, (1, 2, (1, 0)), "seed {seed}");
+            late.run
+                .linearizable()
+                .expect_err("the value that was overwritten comes back");
+        },
+    );
 }
 
 /// How long the meta range took to name the left range as the merge left it, from the first server that had

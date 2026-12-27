@@ -417,7 +417,10 @@ next operation on the range asks meta first.
 **The fence: a range refuses the writes from before a merge** (D-NNN). A split takes a key from a
 range, the range refuses a write of it, and the client writes again in the right half. A merge can
 give the range the key back. Then a late copy of the first request finds the key and no record, and
-the write would take effect twice. So a descriptor has `since`, the generation at which its range
+the write would take effect twice. (A request whose write had an entry behind the split was refused
+where that applied. Its leader keeps the record while the entry stands in its log, and answers no copy.
+Once it has failed, it has no record either.) So a descriptor has `since`, the generation at which its
+range
 last gained keys by a merge. A write that names a lower generation is refused, whatever its key:
 
 - when it is received, by the generation in the request;
@@ -2701,7 +2704,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `RebalancerIgnoresLeaders` | SPEC §4: the rebalancer balances range count and leader count; the variant balances replicas only | the balance check of §8: leaders gathered where splits put them (Q21) stay there | `sim/balance.rs` |
 | `MetaOverwritesByArrival` | §1: the meta range keeps, per key, the descriptor of the highest generation; the variant stores each update as it arrives | check 16 at the first key whose named generation falls; the meta convergence bound of §8 when the regressed record names a range that no longer exists | `Fault::MetaReorder` |
 | `MergesByHand` | none: it is a switch and no fault, and none of the twenty-eight. A node with it carries no attempt of a merge on (§6): it makes no coordinator, and the leader of a frozen range does not ask what became of the attempt. The run brings each entry itself, so that it can hold a range frozen for as long as it wants (D-261) | nothing: every check holds under it. A test of `sim/merge.rs` says that no other run uses it | `sim/merge.rs` |
-| `MergeWithoutTheFence` | §3 (D-NNN), and none of the twenty-eight: a range refuses a write from before its last merge, when it is received and when it applies; the variant asks neither time | check 9's clause on the fence, and check 5: a write from before the merge takes effect a second time, and the value that another client overwrote comes back | `sim/merge/late.rs`; the host's tests of the fence; `once/model.rs`, which finds the second effect with neither look |
+| `MergeWithoutTheFence` | §3 (D-NNN), and none of the twenty-eight: a range refuses a write from before its last merge, when it is received and when it applies; the variant asks neither time | check 9's clause on the fence, and check 5: a write from before the merge takes effect a second time, and the value that another client overwrote comes back | `sim/merge/late.rs`, for a request refused at its receipt, and for one refused at its apply whose leader has lost the record; the host's tests of the fence; `once/model.rs`, which finds the second effect with neither look |
 | `RefusedEntryKeepsRecord` | §3 (D-NNN), and none of the twenty-eight: an entry that was refused for now leaves the record of proposals; the variant keeps it, as the server did before | nothing: the client's next try meets silence, and the write ends as pending | the host's tests of the fence, and `once/model.rs` |
 
 `ReplicaInTheWayWaits` (D-255) is an instrument outside this count. A node that refuses a
