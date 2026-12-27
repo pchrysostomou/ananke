@@ -7,6 +7,7 @@ use ananke_env::RangeState;
 use bytes::Bytes;
 
 use super::*;
+use crate::rebalance::{Action, RangeView, Settings, step};
 use crate::registry::NodeRecord;
 
 const RANGE: RangeId = RangeId(2);
@@ -41,6 +42,8 @@ struct Round {
     swaps: Option<(ServerId, ServerId)>,
     /// What the leader answers when it is asked for its descriptor, if it answers.
     held: Option<RangeDescriptor>,
+    /// The generation that the leader says it is at, if that is not the one of `held`, or 5.
+    at: Option<u64>,
     /// Whether node 4 still holds something of the range, and whether it answers at all.
     leftover: bool,
     silent: bool,
@@ -56,6 +59,7 @@ impl Round {
             changing: false,
             swaps: None,
             held: Some(described(5, [1, 2, 3])),
+            at: None,
             leftover: false,
             silent: false,
             never_retried: false,
@@ -65,6 +69,14 @@ impl Round {
     /// What is under way for the range after this round, if it is in the view, and what the task has
     /// to do.
     fn heard(self, moves: &mut Moves) -> (Option<Pending>, Vec<Next>) {
+        let (range, _, next) = self.seen(moves);
+        (range.and_then(|seen| seen.pending), next)
+    }
+
+    /// How the view has the range after this round, if it does, whether the leader was asked for its
+    /// descriptor, and what the task has to do.
+    fn seen(self, moves: &mut Moves) -> (Option<RangeView>, bool, Vec<Next>) {
+        let held_at = self.held.as_ref().map_or(5, |held| held.generation);
         let mut answers = BTreeMap::new();
         for node in 1..=5 {
             let leads = self.leader.is_some_and(|(leader, _)| leader == node);
@@ -72,7 +84,7 @@ impl Round {
             let replica = ReplicaSummary {
                 range: RANGE,
                 term: self.leader.map_or(6, |(_, term)| term),
-                generation: self.held.as_ref().map_or(5, |held| held.generation),
+                generation: self.at.unwrap_or(held_at),
                 leads,
                 quarantined: false,
                 changing: leads && self.changing,
@@ -95,6 +107,7 @@ impl Round {
         };
         let nodes = (1..=5).map(|node| (ServerId(node), record)).collect();
         let mut records: Vec<_> = self.meta.into_iter().collect();
+        moves.recall(&mut records);
         let quiet = moves.quiet(&answers, &records);
         assert!(
             quiet
@@ -105,10 +118,11 @@ impl Round {
         let held = self.held.filter(|_| asked).map(|held| (RANGE, held));
         let held = held.into_iter().collect();
         moves.correct(&mut records, &held);
+        let known = (&held, &behind(&answers, &records));
         let mut view = View::of(&nodes, &records, &answers);
         let now = Instant::ZERO + Duration::from_millis(self.now);
-        let next = moves.settle(&mut view, &answers, &held, now, self.never_retried);
-        (view.ranges.get(&RANGE).and_then(|seen| seen.pending), next)
+        let next = moves.settle(&mut view, &answers, known, now, self.never_retried);
+        (view.ranges.remove(&RANGE), asked, next)
     }
 }
 
@@ -308,10 +322,11 @@ fn a_done_move_whose_record_is_late_is_seen_as_done() {
     assert_eq!(done.heard(&mut moves), (None, ended(RebalancePhase::Done)));
     assert_eq!(moves.later.get(&RANGE), Some(&after));
     let mut records = vec![described(5, [1, 2, 3])];
-    moves.correct(&mut records, &BTreeMap::new());
+    moves.recall(&mut records);
     assert_eq!(records, std::slice::from_ref(&after));
+    assert_eq!(moves.later.get(&RANGE), Some(&after), "for the next round");
     let mut records = vec![after.clone()];
-    moves.correct(&mut records, &BTreeMap::new());
+    moves.recall(&mut records);
     assert_eq!(records, [after]);
     assert!(moves.later.is_empty(), "meta has caught up");
 }
@@ -402,4 +417,161 @@ fn a_change_without_ends_takes_up_a_slot() {
         ..Round::new(200)
     };
     assert_eq!(unnamed.heard(&mut moves), (Some(Pending::Change), vec![]));
+}
+
+/// The three voters that a range has in the view.
+fn voters_in(range: Option<&RangeView>) -> Vec<u64> {
+    let range = range.expect("the view has the range");
+    range.voters.iter().map(|voter| voter.0).collect()
+}
+
+/// The task gave a move up, and its change was done all the same. In the round in which the leader
+/// says that none is in flight, the view has the new voters. It counts the replica where it is.
+#[test]
+fn a_given_up_move_that_was_done_after_all_is_seen_in_the_round_that_ends_it() {
+    let mut moves = begun();
+    let changing = Round {
+        changing: true,
+        ..Round::new(LIMIT)
+    };
+    let given_up = (MOVING, ended(RebalancePhase::Abandoned));
+    assert_eq!(changing.heard(&mut moves), given_up);
+    let done = Round {
+        held: Some(described(6, [2, 3, 4])),
+        ..Round::new(LIMIT + 200)
+    };
+    let (range, asked, next) = done.seen(&mut moves);
+    assert!(asked, "the leader is at a later generation");
+    assert_eq!(voters_in(range.as_ref()), [2, 3, 4]);
+    // The range is left alone as after every move that was given up, and nothing more is said of it.
+    let left_alone = range.and_then(|seen| seen.pending);
+    assert_eq!((left_alone, next), (Some(Pending::HandOver), vec![]));
+}
+
+/// The leader of a move that was given up is further, and has not given its descriptor. The task does
+/// not know where the replica is, so both ends go on counting until it does.
+#[test]
+fn a_given_up_move_counts_at_both_ends_until_its_leader_has_given_the_voters() {
+    let mut moves = begun();
+    let changing = Round {
+        changing: true,
+        ..Round::new(LIMIT)
+    };
+    assert_eq!(changing.heard(&mut moves).0, MOVING);
+    for now in [LIMIT + 200, LIMIT + 400] {
+        let unheard = Round {
+            held: None,
+            at: Some(6),
+            ..Round::new(now)
+        };
+        let (range, asked, next) = unheard.seen(&mut moves);
+        assert!(asked);
+        assert_eq!(voters_in(range.as_ref()), [1, 2, 3]);
+        assert_eq!(
+            (range.and_then(|seen| seen.pending), next),
+            (MOVING, vec![])
+        );
+    }
+    let given = Round {
+        held: Some(described(6, [2, 3, 4])),
+        ..Round::new(LIMIT + 600)
+    };
+    let (range, _, _) = given.seen(&mut moves);
+    assert_eq!(voters_in(range.as_ref()), [2, 3, 4]);
+    assert_eq!(
+        moves.asked[&RANGE].stands,
+        Stands::LeftAlone(PASSED_OVER - 1)
+    );
+}
+
+/// A change ended before the office began, or before its leader's first word in it, and meta does not
+/// have it yet. The office asks the leader once, and has the new voters in that round and from then
+/// on. Where meta is as far as the leader, it asks nothing.
+#[test]
+fn a_new_office_asks_a_leader_that_is_further_than_meta() {
+    let mut moves = Moves::default();
+    let (range, asked, _) = Round::new(100).seen(&mut moves);
+    assert_eq!((voters_in(range.as_ref()), asked), (vec![1, 2, 3], false));
+    let ended = |now| Round {
+        held: Some(described(6, [2, 3, 4])),
+        ..Round::new(now)
+    };
+    for (now, first) in [(300, true), (500, false), (700, false)] {
+        let (range, asked, next) = ended(now).seen(&mut moves);
+        assert_eq!((voters_in(range.as_ref()), asked), (vec![2, 3, 4], first));
+        assert_eq!(range.and_then(|seen| seen.pending), None);
+        assert_eq!(next, vec![]);
+    }
+    // While a change is in flight the leader is not asked. The range is left alone as it is.
+    let mut moves = Moves::default();
+    let again = Round {
+        changing: true,
+        ..ended(900)
+    };
+    let (range, asked, _) = again.seen(&mut moves);
+    assert_eq!(range.and_then(|seen| seen.pending), Some(Pending::Change));
+    assert!(!asked);
+}
+
+/// Two ranges are on nodes 1, 2 and 3, and nodes 4 and 5 hold nothing. The policy begins with the
+/// first range. Where its leader is further than meta and does not give its descriptor in this
+/// round, that range is passed over, and the other one is planned.
+#[test]
+fn a_range_whose_leader_is_further_and_silent_is_passed_over_alone() {
+    let other = RangeId(3);
+    let begins = |further: bool| {
+        let replica = |range, leads| ReplicaSummary {
+            range,
+            term: 7,
+            generation: if further && range == RANGE { 6 } else { 5 },
+            leads,
+            quarantined: false,
+            changing: false,
+            swaps: None,
+            handing_over: false,
+            live: true,
+        };
+        let answers: BTreeMap<_, _> = (1..=5)
+            .map(|node| {
+                let held = [replica(RANGE, node == 2), replica(other, node == 3)];
+                let replicas = held.into_iter().filter(|_| node < 4).collect();
+                let said = NodeSummary {
+                    reseeded: false,
+                    replicas,
+                };
+                (ServerId(node), said)
+            })
+            .collect();
+        let record = NodeRecord {
+            address: "10.0.0.1:1".parse().expect("an address"),
+            draining: false,
+        };
+        let nodes = (1..=5).map(|node| (ServerId(node), record)).collect();
+        let first = described(5, [1, 2, 3]);
+        let second = RangeDescriptor {
+            range: other,
+            ..first.clone()
+        };
+        let mut records = [first, second];
+        let mut moves = Moves::default();
+        moves.recall(&mut records);
+        let asked = moves.quiet(&answers, &records);
+        assert_eq!(asked.len(), usize::from(further));
+        let nothing = BTreeMap::new();
+        moves.correct(&mut records, &nothing);
+        let known = (&nothing, &behind(&answers, &records));
+        let mut view = View::of(&nodes, &records, &answers);
+        let next = moves.settle(&mut view, &answers, known, Instant::ZERO, false);
+        assert_eq!(next, vec![]);
+        let begun = step(&view, &Settings::default()).into_iter();
+        let begun = begun.filter_map(|action| match action {
+            Action::Move { range, .. } => Some(range),
+            Action::Transfer { .. } => None,
+        });
+        begun.collect::<Vec<_>>()
+    };
+    assert_eq!(begins(false).first(), Some(&RANGE));
+    let passed_over = begins(true);
+    assert_eq!(passed_over.first(), Some(&other));
+    assert!(!passed_over.contains(&RANGE));
 }

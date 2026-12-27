@@ -56,7 +56,7 @@ use ananke_raft::types::{ServerId, Term};
 use ananke_storage::Engine;
 use bytes::Bytes;
 
-use self::moves::{Moves, Next, changes, led_by};
+use self::moves::{Moves, Next, behind, changes, led_by};
 use super::{ServerHost, lock, meta_client};
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::RangeDescriptor;
@@ -436,8 +436,10 @@ impl<E: Environment> Rebalancer<E> {
         let Some(answers) = self.ask(term, &tables.nodes).await? else {
             return Some(());
         };
-        let memory = self.memory.as_ref();
-        let quiet = memory.map(|held| held.moves.quiet(&answers, &tables.ranges));
+        let quiet = self.memory.as_mut().map(|memory| {
+            memory.moves.recall(&mut tables.ranges);
+            memory.moves.quiet(&answers, &tables.ranges)
+        });
         let Some(described) = self
             .describe(term, &tables.nodes, quiet.unwrap_or_default())
             .await?
@@ -450,12 +452,13 @@ impl<E: Environment> Rebalancer<E> {
             return Some(());
         };
         memory.moves.correct(&mut tables.ranges, &described);
+        let behind = behind(&answers, &tables.ranges);
         let mut view = View::of(&tables.nodes, &tables.ranges, &answers);
         let sees = memory.sees(&view, &answers, now);
         memory.settle(&mut view, &answers, now, limit);
         let due = memory
             .moves
-            .settle(&mut view, &answers, &described, now, never);
+            .settle(&mut view, &answers, (&described, &behind), now, never);
         for next in due {
             self.carry_on(term, &tables.nodes, next).await?;
         }
