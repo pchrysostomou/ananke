@@ -248,7 +248,7 @@ fn a_crash_inside_a_merge_leaves_both_ranges_or_the_merged_one() {
                     end,
                     state,
                     ..
-                } => Some((start.clone(), end.clone(), *state)),
+                } => Some((start.clone(), end.clone(), state.clone())),
                 _ => None,
             });
             let whole = (user_key(b"k0"), user_key(b"k9"), RangeState::Live);
