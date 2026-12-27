@@ -49465,6 +49465,12 @@ bytes by itself, and in a lean trace that outweighs the messages.
   range, term, kind, store or sender; a final chunk that is summed up; a poll that stays; a copy in
   `finish`, on the way out and for the printer; a cap that forgets the polls; each watcher without
   its refusal; a hint that grows half as fast.
+- Eleven more for what two reviews found, each red in the test that holds it (runs 52123429664,
+  52124921731): a message that does not decode and is left out in silence, a comparison that is blind
+  to that, and one that blames the frame which kept its bytes; a final chunk that no rule knows; a
+  summary without staleness or receiver; check 13 without a summary's answers, with a stale one, or
+  without the receiver's name; the ranges scenario's check that passes over a lean trace, and that
+  scenario without the switch.
 - The four tests of `lean` run the same seeds at every tier. In the nightly's table they weigh 11.4,
   1.6, 0.2 and 0.1 CPU seconds, a tenth of what they took beside the reference test on two machines
   (run 52113092447). Each goes into the lightest shard, and no other row moves.
