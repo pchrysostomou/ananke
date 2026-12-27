@@ -282,8 +282,10 @@ fn a_leader_with_a_record_that_stays_hands_the_lead_to_one_that_takes_the_reques
     let half = lock(&next.host.stores)[&range].clone();
     lock(&next.host.stores).insert(split.right, half.clone());
     next.host.env.clone().spawn("apply", async move {
-        let applied = half.apply(split.index + 1, WriteBatch::new()).await;
-        applied.expect("the right half's own entry applies");
+        for index in half.applied() + 1..=split.index + 1 {
+            let applied = half.apply(index, WriteBatch::new()).await;
+            applied.expect("the right half's own entry applies");
+        }
     });
     next.sim.run_for(Duration::from_millis(100));
     assert_eq!(ask(next, 1, &request), (false, None), "it is taken");

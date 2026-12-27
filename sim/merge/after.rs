@@ -18,6 +18,7 @@ use super::crash::{Crash, Entry, Moment, Place};
 use super::{LEFT, Pair, RIGHT, Report};
 use crate::raft::leader_of_range;
 use crate::ranges::NODES;
+use crate::shard::meta_convergence_bound;
 
 /// What a run left.
 pub struct After {
@@ -125,6 +126,8 @@ pub fn crash_at_the_merge(seed: u64) -> After {
     pair.give_the_lead(LEFT, victim);
     let led = pair.cluster.sim.trace_len();
     pair.every_key(led, |op| matches!(op, ClientOp::Get { .. }));
+    // The leader that would have told the meta range can be the node that crashed.
+    pair.run_for(meta_convergence_bound());
     After {
         run: pair.end(),
         crash: Some((node, drawn.moment)),
