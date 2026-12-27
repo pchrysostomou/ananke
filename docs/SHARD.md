@@ -2165,6 +2165,8 @@ every write (sim/raft.rs:990-998), which a wedged range beside a live one would 
 it is asked per key. Each range also has to complete its first write within that time of
 the heal (D-076). Where the clients ask for it late, and the range answers until then,
 the time runs from the asking (D-235).
+While only servers with a slow clock can win the range, the time counts by the fastest of their
+clocks, and the run goes on for it (D-NNN).
 After the last heal, meta names every key's current descriptor
 within a bound, which asks nothing of a right half §5's second exception has left with
 no possible majority (PROPOSED D-113 §6, #220; a voter quarantined under D-130's rule counted
