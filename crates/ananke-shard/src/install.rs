@@ -819,15 +819,17 @@ fn switched_spans(
 ///
 /// **What ends a split holds P for its one write** (D-262, `open_splits::close`), since an install
 /// and a deletion of P write the same record. The task that does it can hold R then, so it waits
-/// for nobody: where another has P, the split stays open until the next entry of R comes that way.
+/// for nobody: where another has P, the split stays open until the next entry of R comes that way
+/// or the node starts again.
 ///
-/// **No wait is circular.** The `apply` task is the only one that holds two ranges, the parent
-/// and then R. The `snapshot` task holds nothing while it waits for a range or for the span that
-/// an install gave up, and once it holds one it waits only for the engine and the disk, and for
-/// no job of the `apply` task: a take or a record that it needs is one that has ended. A
-/// collection waits for no hold: where another has its range or a key of its span, it ends, and
-/// the collector asks again later. The host waits for no hold, and it steps `Switched` whatever
-/// waits. The engine runs one install at a time, and an install that runs has every hold it needs.
+/// **No wait is circular.** The `apply` task is the only one that waits for a second range with one
+/// in hand: it has the parent and then R. The `snapshot` task holds nothing while it waits for a
+/// range or for the span that an install gave up, and once it holds one it waits only for the
+/// engine and the disk, and for no job of the `apply` task: a take or a record that it needs is one
+/// that has ended. A collection waits for no hold: where another has its range or a key of its
+/// span, it ends, and the collector asks again later. The host waits for no hold, and it steps
+/// `Switched` whatever waits. The engine runs one install at a time, and an install that runs has
+/// every hold it needs.
 ///
 /// The node's hold stops a range's core and not the `apply` task, so without this one an apply
 /// job queued before that hold lands while the switch runs (`Task::finish`, the re-checks).
