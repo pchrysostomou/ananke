@@ -1680,13 +1680,14 @@ const NO_WRITE_COMPLETED: &str = "no client write completed";
 const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client write";
 
 /// A seed for each arm of the write bound under `ClientIgnoresMismatch`: on the first no write
-/// completes after the heal, and on the second the first one completes 2.0017 s after it.
+/// completes after the heal, and on the second the first one completes 2.0377 s after it.
 // D-221
 // D-226: the second was seed 257.
 // D-231: they were seeds 868 and 925.
 // D-252: they were seeds 264 and 309.
-const UNWRITTEN_PINNED: u64 = 381;
-const LATE_PINNED: u64 = 524;
+// D-262: they were seeds 12 and 137.
+const UNWRITTEN_PINNED: u64 = 397;
+const LATE_PINNED: u64 = 248;
 
 /// Whether `schedule` is uniform, and what the write bound says of such a run of the seed under
 /// `ClientIgnoresMismatch`, taken to its end.
@@ -1735,8 +1736,8 @@ fn write_bound_under_a_client_that_ignores_a_mismatch(
 /// bound any more, which is asserted. The bound sees the variant as often as before: 4 of the first
 /// thousand seeds without moves trip it, 3 with no write and 1 late, and with those three decisions
 /// taken out 4 do too, 1 and 3 (D-252). **D-262 moved seeds 12 and 137**, the pins after those. They
-/// trip the bound as they were found, which is asserted, and not as things stand. 5 of the first
-/// thousand do so there, 4 with no write and 1 late.
+/// trip the bound as they were found, which is asserted, and not as things stand. 6 of the first
+/// thousand do so there, 3 with no write and 3 late, and the lowest of each is pinned.
 ///
 /// All nine pins run the schedule without moves, as they were found, and so did the counts above.
 ///
@@ -1745,7 +1746,7 @@ fn write_bound_under_a_client_that_ignores_a_mismatch(
 /// a late one (D-252). D-239 counted 2 and 8, each with no write. At the rate of now a thousand
 /// seeds would miss it about one time in 28, and three thousand about one time in 22,000. So the
 /// sweep takes three thousand at both larger tiers.
-/// With D-262 the first thousand have 4, each with no write.
+/// With D-262 the first thousand have 2 and the three thousand 13: 9 with no write and 4 with a late one.
 // D-113: §10's second catch, and the reading from the heal on a variant.
 // D-221: a pin for each arm, and the two together over the thousand.
 #[test]
