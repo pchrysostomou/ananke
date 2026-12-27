@@ -50326,17 +50326,17 @@ its own (runs 52150066182 and 52150877487).
 The four new tests have their rows in the shard list. Each ran alone at 1,000 seeds beside the reference test, on two machines (run
 52156972963). The three with drawn crashes are 43.5 to 52.8 CPU seconds of a night, the pinned seeds 0.2.
 
-**Not covered.** Each is older than this entry and is filed on its own.
-- *A crash inside a store's very first open.* The first manifest is on the disk then and `CURRENT` is not, and the next open refuses the
-  store: "CURRENT is missing while manifests or tables are on disk" (D-024). Nothing was in it, but a server takes that for the loss of its
-  store. The new sweep has no crash inside an open. A wider load, made for the review, met it on some 60 of 1,000 seeds (run 52157644456),
-  and on none once no crash fell into the first open (run 52158042983).
-- *An open does not sync the segments that it has read.* After the death of the process alone, without a loss of power, a new process goes
-  by records that may not be on the disk yet, and writes the next ones into a new segment. A loss of power can then tear the older segment.
-  The next open stops there and removes the later one, with what was acknowledged in it, and refuses nothing. The simulator's crash is
-  always a loss of power, so no run can show it.
-- *A write of the log that fails* leaves a hole in its numbers, and the open after it takes that for damage. It needs a disk that refuses a
-  write.
+**Not covered.** Each is older than this entry and has an issue of its own.
+- *A crash inside a store's very first open* (#424). The first manifest is on the disk then and `CURRENT` is not, and the next open refuses
+  the store: "CURRENT is missing while manifests or tables are on disk" (D-024). Nothing was in it, but a server takes that for the loss of
+  its store. The new sweep has no crash inside an open. A wider load, made for the review, met it on some 60 of 1,000 seeds (run
+  52157644456), and on none once no crash fell into the first open (run 52158042983).
+- *An open does not sync the segments that it has read* (#423). After the death of the process alone, without a loss of power, a new process
+  goes by records that may not be on the disk yet, and writes the next ones into a new segment. A loss of power can then tear the older
+  segment. The next open stops there and removes the later one, with what was acknowledged in it, and refuses nothing. The simulator's crash
+  is always a loss of power, so no run can show it.
+- *A write of the log that fails* (#425) leaves a hole in its numbers, and the open after it takes that for damage. It needs a disk that
+  refuses a write.
 
 ---
 
