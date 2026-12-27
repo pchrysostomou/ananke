@@ -49858,6 +49858,8 @@ node that cannot open the store of R that it was sent counted as one that has R,
 - **Check 26** (SHARD.md §8) is asked of every run. No older check names the loss, since a range without a leader answers no read. A
   second, plain form of it finds the same in the lists by hand, in these two runs and on whole nodes. 16 breaks of the check are red
   ([1](https://github.com/pchrysostomou/ananke/actions/runs/52104486180), [2](https://github.com/pchrysostomou/ananke/actions/runs/52105771248), [3](https://github.com/pchrysostomou/ananke/actions/runs/52106645926), [4](https://github.com/pchrysostomou/ananke/actions/runs/52107223298)), and so are four of guards that no test had held ([5](https://github.com/pchrysostomou/ananke/actions/runs/52119138220), [6](https://github.com/pchrysostomou/ananke/actions/runs/52119386321)).
+  Of 149 known faults, on 20 seeds each, it comes first under `ApplyBeforeCommit` alone, on 17 of 20 ([7](https://github.com/pchrysostomou/ananke/actions/runs/52115450236), [8](https://github.com/pchrysostomou/ananke/actions/runs/52123399709)). That
+  fault's own tests are green at 1,000 seeds, so no floor is touched.
 - **The server and the core.** Each part was broken alone. Each break below turned its test red by the test's own assertion, but for
 `restart` and `slot`, with which the test's story never ends.
 
@@ -49874,42 +49876,41 @@ node that cannot open the store of R that it was sent counted as one that has R,
 
 ### Figures
 
-- **With the rule off a run is the run from before it.** 78 kinds of run at 200 seeds each are the base's, hash for hash
-  ([base](https://github.com/pchrysostomou/ananke/actions/runs/52039103626), [rule off](https://github.com/pchrysostomou/ananke/actions/runs/52095864399)). With it on 49 kinds move
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52095881951)), for a split writes its record and a stream names it.
-- **The sweep comes neither to the fault nor to the rule.** Over 1,000 seeds of the sharded sweep 4,905 splits took effect ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096895133)). No
-  right half was left to fewer nodes than a majority, by copy or by a log that still has `s`, with the rule or without, and no answer
-  told a sender to wait for a split. From a split to R's first commit it takes 48 ms at the median and 1.3 s at the most. The directed
-  tests above come to the rule, and so do two runs of whole nodes, which lose R by a snapshot and by a deletion.
+- **With the rule off a run is the run from before it.** 78 kinds of run at 200 seeds each are the base's, hash for hash, D-259 to D-261
+  in both ([base](https://github.com/pchrysostomou/ananke/actions/runs/52126333353), [rule off](https://github.com/pchrysostomou/ananke/actions/runs/52126348977)). With it on 48 kinds move ([run](https://github.com/pchrysostomou/ananke/actions/runs/52126363960)), for a split writes its record.
+- **The sweep comes neither to the fault nor to the rule.** Over 1,000 seeds of it 4,905 splits took effect ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096895133), before D-259 to
+  D-261 were joined). No right half was left to fewer nodes than a majority, by copy or by a log that still has `s`, with the rule or
+  without, and no sender was told to wait. From a split to R's first commit it takes 48 ms at the median and 1.3 s at the most.
 - **The rates.** Of the shares that the tests print, with the rule and without, none fell by three standard errors: the correct sweeps'
   ([now](https://github.com/pchrysostomou/ananke/actions/runs/52039085957), [before](https://github.com/pchrysostomou/ananke/actions/runs/52110154970)) and each variant's ([now](https://github.com/pchrysostomou/ananke/actions/runs/52108255306), [before](https://github.com/pchrysostomou/ananke/actions/runs/52107554150)). The largest fall is 2.3: a placeholder's rejection is sent back on 75 of 1,000 seeds,
-  before on 105 (D-180). Nobody has found a cause in the rule, which no seed of this sweep comes to. Among the 71 shares compared,
-  chance gives about one fall of this size. No floor was lowered.
+  before on 105 (D-180). Nobody has found a cause in the rule, which no seed of this sweep comes to. Among 71 shares chance gives about
+  one fall of this size. All of this was counted before the join. No floor was lowered, and on this tree none is missed at 1,000 seeds.
 - **Costs.** A split writes one record more in a write that it makes anyway, and its end writes it again without a sync. A stream of a
   range with an open split is 24 bytes longer for each file and split. One that waits gives its place to another after D-238's patience.
 
 ### Pins
 
 Twenty pinned tests lost their run and are settled as in D-252: the old seed runs as found and is asserted to be without the situation
-as things stand, and the lowest of seeds 0 to 999 that shows it stands beside it ([search](https://github.com/pchrysostomou/ananke/actions/runs/52100086540), [rule off](https://github.com/pchrysostomou/ananke/actions/runs/52101409675)).
+as things stand, and the lowest of seeds 0 to 999 that shows it stands beside it. All of the table is of this tree (now: [1](https://github.com/pchrysostomou/ananke/actions/runs/52121803939),
+[2](https://github.com/pchrysostomou/ananke/actions/runs/52122688804), [3](https://github.com/pchrysostomou/ananke/actions/runs/52123414109); rule off: [4](https://github.com/pchrysostomou/ananke/actions/runs/52124786001), [5](https://github.com/pchrysostomou/ananke/actions/runs/52124800706); 233: [6](https://github.com/pchrysostomou/ananke/actions/runs/52126206351)).
 
 | pinned test of seed | what the run shows | as found on | now on | of 1,000: before, now |
 |---|---|---|---|---|
-| 2388, and `the_range_layers_folds_agree_one_by_one_on_the_correct_node` | a voter installed past a split gets R through its placeholder | 2388 | 460 | 1, 1 |
-| 32 | a right half past the bound of the heal, and live | 316, 468 | 20, 105 | 6, 7 |
-| 41 | an install onto a re-seeded replica keeps R beside it | 2 | 1 | 126, 158 |
-| 128, 643, 986 | no leader is left that cannot confirm a read | all three | 128 and 986 have one, and the variant is not caught there | 52, 52 |
-| 657 | a leader refuses the reads that it can never confirm | 262 | 137 | 22, 27 |
+| 2388, and `the_range_layers_folds_agree_one_by_one_on_the_correct_node` | a voter installed past a split gets R through its placeholder | 2388 | 420 | 1, 2 |
+| 32 | a right half past the bound of the heal, and live | 316, 468 | 216, 309 | 6, 5 |
+| 41 | an install onto a re-seeded replica keeps R beside it | 2 | 19 | 126, 153 |
+| 128, 643, 986 | no leader is left that cannot confirm a read | all three | 128 has one, and the variant is not caught there | 52, 49 |
+| 657 | a leader refuses the reads that it can never confirm | 262 | 137 | 22, 29 |
 | 313, 300 | the quarantine that a right half takes at its split: restated; and on a quarantined one | 313, 423, 491; 300, 546, 516 | 313; 262 | 0, 6 for the first |
-| 7745 | a rejection sent back says that no read can be confirmed | 7745, 647 | 880 | 2, 3 |
-| the write bound under `ClientIgnoresMismatch` | no write after the heal; a late one | 12, 137 | 381, 524 | 4, 5 |
-| check 16 under `MetaOverwritesByArrival` | a descriptor goes back | 159, 195 | 60, 152 | 6, 9 |
-| 12, 145 | a switch without its repair; a stall that older evidence would excuse | 720; 504 | 695; 701 | 3, 2; 2, 2 |
-| 204 and 8 under `SharedSnapshotDir` | a wedge on a whole range; on a split one | 17, 77 | 29, 176 | 24, 26; 11, 21 |
+| 7745 | a rejection sent back says that no read can be confirmed | 7745, 647 | 880, the lowest before the join | 2, 4 |
+| 522 | an install refused beside a split, before its apply; and after | 955; 229 | 58; 865 | 1, 2; 1, 1 |
+| 89 | a live install holds the timer past its bound | 755 | 246 | 1, 1 |
+| the write bound under `ClientIgnoresMismatch` | no write after the heal; a late one | 12, 137 | 397, 248 | 4, 6 |
+| check 16 under `MetaOverwritesByArrival` | a descriptor goes back | 159, 195 | 20, 146 | 6, 6 |
+| 12, 145 | a switch without its repair; a stall that older evidence would excuse | 720; 504 | 695, 720; 121 | 3, 4; 2, 4 |
+| 204 and 8 under `SharedSnapshotDir` | a wedge on a whole range; on a split one | 17, 77 | 232, 61 | 24, 18; 11, 20 |
 
-Seven show nowhere in the thousand now and run as found: 522, 89, 156, 612 and 233 (2, 1, 2, 1 and 1 seeds before), and 4377 and 1684,
-which had none before either. The wedges on a split range went from 11 to 21 of 1,000. Each of these is less than two standard errors
-of the difference, and no cause is given for it.
+Five show nowhere now and run as found: 156, 612 and 233 (2, 1 and 1 before), 4377 and 1684 (none). No row parts by two standard errors.
 
 ### Not covered
 
@@ -49919,8 +49920,7 @@ of the difference, and no cause is given for it.
   record a crash cuts from the trace, and the second sees that only where the third voter has no `s`. In the sweep of whole nodes the
   first clause had 7 cases among 4,905 right halves, so the two directed runs carry it.
 - No test shows that the record is in the split's own batch and not beside it. Nothing comes between the two in the tests.
-- `close` looks at the list a second time once it holds the range. That matters only on more than one thread, so no test of the
-  simulator can come to it.
+- `close` looks at the list again once it holds the range. That matters on more than one thread alone, which the simulator has not.
 - A new node that is given P by a node of an older build hears no name, and is as exposed as before.
 - A closed split can stay in a leader's record, always so on a leader of P that is no voter of R, and is named then. The node that
   hears it applies an entry that is committed anyway.
