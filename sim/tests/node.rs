@@ -7496,8 +7496,9 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
 /// [`whole_node_reseed`] is seen to pass a whole refusal, and to name one range refused alone
 /// (`RefuseOneRangeOnly`) and a replica that serves before its mark (`ServeBeforeRefusedMark`).
 ///
-/// **D-NNN moved the seed.** No node of it refuses a store as things stand, which is asserted, so all
-/// of this runs as it was found.
+/// **D-NNN moved the seed.** No node of it refuses a store as things stand, which is asserted. No other
+/// of seeds 0 to 999 under the variant refuses one either, and before D-NNN this seed was the only one.
+/// So all of this runs as it was found.
 // D-252
 // D-NNN: run as found.
 fn a_torn_log_refuses_node_1_whole() {
