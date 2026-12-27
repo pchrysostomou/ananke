@@ -1400,11 +1400,12 @@ range 0 leads, for as long as it leads (Q29). Two rebalancers at once — an old
 range 0 not yet deposed beside a new one — cost liveness, not safety: every move is a
 change on the moved range's leader, one change is in flight per group, and a request
 for different voters while one is under way is refused (D-029,
-DECISIONS.md:1099-1104). The rebalancer's state is volatile; a new one starts by
-reading descriptors, and treats a move it did not start as in flight for as long as the
-range's leader says that a change is (Q29). The one before it traces its open moves
-abandoned as its office ends (D-265). If its node crashed it cannot, and nobody ends those
-moves in the trace yet.
+DECISIONS.md:1099-1104). The rebalancer's state is volatile. A new one looks first: it
+asks for nothing until it has had the word of a leader of every range once, or 4 s have
+passed (D-NNN). It treats a move it did not start as in flight until the range's leader has
+said that no change is and has given its descriptor (Q29). The one before it traces its open
+moves abandoned as its office ends (D-265). If its node crashed, nobody says how they ended,
+and the bound on moves asks for the end of their changes instead (D-NNN).
 
 **A round (D-257).** A node runs the rebalancer's task only if it is configured with it.
 The host tells the task at every tick whether the node's replica of range 0 leads, and in
@@ -1495,9 +1496,11 @@ The merge is then refused or given up, and the operator asks again, which costs 
 never safety (D-208).
 
 At most four moves are in flight across the cluster, two per node and one per range (Q30,
-D-265). The rebalancer learns the voters of each range from meta, which lags by one update. It asks
-each node which replicas the node holds, which of them lead, which are quarantined, and
-where a change of voters or a hand-over is under way. The node answers from its memory, not
+D-265). The rebalancer learns the voters of each range from meta, and from the range's leader
+where that is at a later generation than meta (D-NNN). It asks
+each node which replicas the node holds, at which generation, which of them lead, which are
+quarantined, and where a change of voters or a hand-over is under way. A change is until it is
+applied, and the leader names both its ends (D-NNN). The node answers from its memory, not
 from a Raft write (D-246). A move's completion it reads from the moved range's leader (Q31).
 
 **A move, made safe by joint consensus (SPEC §4: "Uses joint consensus per move").**
@@ -3765,8 +3768,9 @@ workload (D-253).
   is out. It is no proof while the node's own L still needs that R. A server that joins
   a range which has merged another one counts as caught up only once it has applied that
   merge (§7, D-208).
-- The rebalancer (§7): on the node whose replica of range 0 leads, reading descriptors
-  when it takes over (Q29); the goal of Q30; replica sets from meta and counts from each
+- The rebalancer (§7): on the node whose replica of range 0 leads, which hears a leader of
+  every range before it begins anything (Q29); the goal of Q30; replica sets from meta, or
+  from a range's leader that is further (D-NNN), and counts from each
   node's memory (Q31); quarantined replicas moved off first, one per range (Q33); a
   removed node drained (Q8); ranges 0 and 1 never moved (Q9); Q42's starting policy, with
   no random tie-break (D-241); at most four moves across the cluster and
@@ -4246,8 +4250,9 @@ an engine that a re-seed built it does not count before it has its leader's word
 the loss is settled (RAFT.md §1, D-212).
 
 **Q29. Where the rebalancer runs.** _Tunable._ The rebalancer runs on the node whose
-replica of range 0 leads, for as long as it leads; a new leader's rebalancer reads
-descriptors and treats moves it did not start as in flight while the range's leader says so.
+replica of range 0 leads, for as long as it leads; a new leader's rebalancer begins nothing
+until it has heard from a leader of every range, or for 4 s, and treats moves it did not start
+as in flight until the range's leader says that no change is and gives its descriptor (D-NNN).
 What it remembers ends with the lead, and it traces the moves that are then open abandoned
 (D-265). A leader transfer that
 it did not ask for counts as under way for two minimum election timeouts after it first saw
