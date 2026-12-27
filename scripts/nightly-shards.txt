@@ -437,7 +437,7 @@
 18	raft	0.2	seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation	6
 18	node	0.1	seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_the_entry	5
 18	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 19: 11699.3 cpu s
+# shard 19: 11700.9 cpu s
 19	split	2733.7	every_seed_of_the_overlap_shape_passes_on_the_correct_node	5
 19	split	2295.8	a_range_with_one_store_lost_and_another_node_behind_has_a_leader_again	3
 19	raft	1763.6	a_server_without_pre_vote_is_caught	5
@@ -455,6 +455,7 @@
 19	reseed	14.7	a_refused_mark_written_unsynced_is_caught	6
 19	cores	12.9	a_leader_whose_joint_entry_goes_in_beside_an_open_fence_is_caught	2
 19	node	4.9	seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse	5
+19	scale	1.6	a_frame_for_each_message_breaks_the_rule_on_a_round	1
 19	raft	0.8	seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges	6
 19	node	0.5	seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal	5
 19	node	0.3	a_node_changes_two_of_its_ranges_at_once	4
@@ -467,7 +468,7 @@
 19	scale	0.0	an_answer_is_asked_for_the_heartbeat_that_came_to_its_node	4
 19	scale	0.0	the_answers_of_the_first_tick_are_not_asked	4
 19	scale	0.0	the_answers_of_two_ticks_may_be_less_than_a_tick_apart	4
-# shard 20: 11699.3 cpu s
+# shard 20: 11699.6 cpu s
 20	raft	2662.1	a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes	4
 20	engine	2302.2	the_range_delete_crash_test_passes_every_seed	3
 20	engine	1843.7	an_engine_that_acknowledges_before_the_log_is_caught	6
@@ -486,6 +487,7 @@
 20	install	9.4	a_receiver_silent_while_it_installs_has_its_streams_given_up	6
 20	node	0.7	seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tail	5
 20	raft	0.5	seed_687_which_the_premerge_found_stays_green	3
+20	scale	0.3	a_run_is_the_same_with_its_rounds_and_without	1
 20	shard	0.3	seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_bound	4
 20	shard	0.2	seed_9699_a_replica_restated_before_any_node_traced_its_split_may_grant	5
 # shard 21: 11699.3 cpu s
