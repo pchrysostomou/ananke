@@ -4253,7 +4253,9 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
                         found_after_d195(seed, Variants::default(), node, ranges).records
                     }
                     When::BeforeNames => {
-                        node_records(seed, &[taken[0], RangeVariant::OpenSplitsUnnamed])
+                        let ranges = ranges_before_names(RangeVariants::of(&taken));
+                        let cores = Variants::default();
+                        raft::run_on_the_node(seed, cores, before_offices(), ranges).records
                     }
                     When::BeforeOffices => {
                         let (cores, ranges) = (Variants::default(), RangeVariants::of(&taken));
@@ -7663,6 +7665,9 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
             others: &[(1, (36, false)), (5, (61, true))],
         },
     );
+    // D-NNN: as things stand the variant is not caught on seed 695, and it is again on seed 12, below.
+    checked(&buggy(695, Variant::SnapshotWithoutCurrentLast))
+        .expect("seed 695 is a catch again: run the pin there (CONTRIBUTING.md)");
     checked(&correct(695)).expect("the correct node passes seed 695");
     checked(&correct(720)).expect("the correct node passes seed 720");
     a_torn_log_refuses_node_1_whole();
@@ -9735,15 +9740,21 @@ fn is_a_half_past_the_bound_of_the_heal(
 /// range 2 completes its last write 0.52 s before `k1`'s one write is called. It is the lower of
 /// two in the first thousand; the other is 636.
 ///
-/// **D-262 moved seed 504 off that key.** It runs as it was found. As things stand it leaves `k3` and
+/// **D-262 moved seed 504 off that key.** It runs as it was found. On D-262's node it leaves `k3` and
 /// `k4` so and not `k1`, which is asserted. Seed 121 stands beside it, on `k1` and a range that no split
-/// cut: the lowest of four in the first thousand. The others are 613, 912 and 948.
+/// cut: the lowest of four in the first thousand then. The others were 613, 912 and 948.
+///
+/// **D-NNN moved seed 121 off the stall.** It runs as it was found. As things stand it leaves no key so,
+/// seed 504 leaves `k3` alone, and seed 9 leaves `k1` and `k5` with range 2 still cut by a split. All
+/// three are asserted. Seed 613 stands beside them, on `k1` and a range that no split cut: the lowest of
+/// three in the first thousand. The others are 912 and 948.
 // PROPOSED(D-127): re-pinned from seed 613, whose schedule D-127 moved.
 // PROPOSED(D-102): the exemption asks for the range shown live after the call.
 // D-109: re-pinned on the key the stall moved to.
 // D-221: seed 145 as found, and seed 9 on the node as it stands.
 // D-252: that one is seed 504, which was seed 9.
 // D-262: seed 504 as found, and seed 121.
+// D-NNN: seed 121 as found, and seed 613.
 #[test]
 fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_excuse() {
     let variant = NodeVariants::correct().with(NodeVariant::ApplyWaitsForEveryRange);
@@ -9762,12 +9773,14 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
     // D-NNN: the lowest seed as things stand, of three in the first thousand. The others are 912 and 948.
     is_a_stall_of_k1_that_older_evidence_would_excuse(613, cores, variant, ranges);
     // D-252: seed 9 leaves k1 so still, but D-249 has a split cut its range.
-    // D-262, D-NNN: and k5 beside it with the names. Both on the node of their time.
-    for (ranges, keys) in [
-        (ranges_before_names(ranges), &["k1"][..]),
-        (ranges, &["k1", "k5"]),
+    // D-262, D-NNN: and k5 beside it with the names. Both on the node of their time, and the second as
+    // things stand too.
+    for (node, ranges, keys) in [
+        (of_its_time, ranges_before_names(ranges), &["k1"][..]),
+        (of_its_time, ranges, &["k1", "k5"]),
+        (variant, ranges, &["k1", "k5"]),
     ] {
-        let nine = raft::run_on_the_node(9, cores, of_its_time, ranges);
+        let nine = raft::run_on_the_node(9, cores, node, ranges);
         assert_eq!(excused_by_older_evidence(&nine), keys, "seed 9");
         assert!(
             !splits_of(&nine, 2).is_empty(),
@@ -9775,9 +9788,10 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
         );
     }
     // D-262: and seed 504 leaves two other keys so.
-    // D-NNN: on the node of its time, and one of the two as things stand.
+    // D-NNN: on the node of its time, and one of the two as things stand. Seed 121 leaves none now.
     for (seed, node, keys) in [
         (145, variant, &[][..]),
+        (121, variant, &[]),
         (504, of_its_time, &["k3", "k4"]),
         (504, variant, &["k3"]),
     ] {

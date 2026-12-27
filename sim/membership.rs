@@ -2334,6 +2334,7 @@ mod tests {
     use ananke_raft::core::Variant;
     use ananke_raft::node::SINGLE_GROUP;
     use ananke_shard::range_variant::RangeVariant;
+    use ananke_shard::variant::NodeVariant;
 
     use super::*;
     use crate::raft::{OP_TIMEOUT, WRITE_TIMEOUT, client_addr};
@@ -2988,9 +2989,10 @@ mod tests {
     ///
     /// D-249 changed what the clients do with a refusal, so that every run of this scenario is
     /// another one again, and D-250 changed when a leader takes a snapshot and a write. The
-    /// clients and the cores are those from before as well.
+    /// clients and the cores are those from before as well. So is what a leader's stream of a snapshot
+    /// does when its office ends (D-NNN).
     // D-222: a write that no server heard is no evidence. D-223, D-230: the run as it was found.
-    // D-249, D-250: the run as it was found, as before.
+    // D-249, D-250, D-NNN: the run as it was found, as before.
     #[test]
     fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
         const RANGE: u64 = 2;
@@ -2998,7 +3000,7 @@ mod tests {
             Cluster::Node,
             4088,
             Variants::of(&[Variant::TakesWhileItStreams, Variant::WritesDuringAHandOver]),
-            NodeVariants::correct(),
+            NodeVariants::of(&[NodeVariant::StreamOfOneOffice]),
             RangeVariants::of(&[
                 RangeVariant::EntryLeavesOutAddresses,
                 RangeVariant::UnroutedAnswerDropped,
