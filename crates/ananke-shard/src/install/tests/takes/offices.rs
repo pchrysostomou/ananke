@@ -1,4 +1,5 @@
-//! A stream outlives the office that opened it: the leader's half (D-NNN, ananke#410).
+//! A stream outlives the office that opened it: the leader's half, and both halves over one stream
+//! (D-NNN, ananke#410).
 
 use super::*;
 
@@ -174,4 +175,235 @@ fn a_stream_that_no_office_uses_ends_by_its_time_and_its_checkpoint_goes_with_it
             "the core asks for another snapshot"
         );
     });
+}
+
+/// What an earlier office counted against a stream. Resends are of one office: a follower that
+/// answered none of the last one's is asked as often in the next. Restarts are of the checkpoint,
+/// whatever the office: the answer that spends their bound has the core take its snapshot anew.
+// D-NNN: a stream outlives the office that opened it.
+#[test]
+fn a_new_office_counts_its_resends_anew_and_the_restarts_of_all_offices() {
+    on_a_node(|env| async move {
+        let (mut leader, offices, raft, sent) = in_office(&env).await;
+        let named = (AT.0, AT.1, take_mark(TAKES[0]));
+        for term in [4, 6] {
+            offices.set(R2, Some(term));
+            leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+            for _ in 0..CHUNK_RESENDS {
+                env.clock().sleep(leader.chunk_timeout()).await;
+                leader.due().await;
+            }
+            let terms: Vec<_> = chunks(&arriving(&env, &sent).await)
+                .iter()
+                .map(|chunk| chunk.0)
+                .collect();
+            assert_eq!(terms, [term; 1 + CHUNK_RESENDS as usize]);
+        }
+        assert!(
+            raft.is_empty(),
+            "a new office gives the follower up at once"
+        );
+
+        for term in 8..=8 + Term::from(STREAM_RESTARTS) {
+            offices.set(R2, Some(term));
+            leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+            assert!(raft.is_empty(), "the bound is not spent yet");
+            let from_the_first = snapshot::start_over(term, named);
+            leader.response(R2, FOLLOWER, from_the_first).await;
+        }
+        assert!(leader.sending.is_empty(), "the restarts of all offices");
+        let told = raft.remove_first(|_| true);
+        assert!(
+            matches!(
+                &told,
+                Some(crate::server::Local::Snapshot(SnapAnswer::Failed {
+                    retake: true,
+                    ..
+                }))
+            ),
+            "{told:?}"
+        );
+    });
+}
+
+/// How far a stream has come for check quorum is counted from its office's begin. A follower that
+/// lost what it had between two offices takes the first chunks again, and each one that it takes
+/// keeps the leader in office.
+// D-NNN: a stream outlives the office that opened it.
+#[test]
+fn a_new_office_counts_the_chunks_that_its_follower_takes_again() {
+    on_a_node(|env| async move {
+        let (mut leader, offices, raft, sent) = in_office(&env).await;
+        let named = (AT.0, AT.1, take_mark(TAKES[0]));
+        let last = async || chunks(&arriving(&env, &sent).await).pop().expect("a chunk");
+        let ack = |(term, file, total): (Term, Bytes, u64)| snapshot::ack(term, named, file, total);
+        offices.set(R2, Some(4));
+        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+        for _ in 0..2 {
+            let answer = ack(last().await);
+            leader.response(R2, FOLLOWER, answer).await;
+        }
+        assert_eq!(raft.count(|_| true), 2, "each chunk is progress");
+
+        offices.set(R2, Some(6));
+        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+        let from_the_first = snapshot::start_over(6, named);
+        leader.response(R2, FOLLOWER, from_the_first).await;
+        let answer = ack(last().await);
+        leader.response(R2, FOLLOWER, answer).await;
+        assert_eq!(raft.count(|_| true), 3, "the first chunk, taken again");
+    });
+}
+
+/// A split of the leader's, whose entry its snapshot has behind it.
+const SPLIT: OpenSplit = OpenSplit {
+    right: R5,
+    index: AT.0 - 2,
+    term: AT.1,
+};
+
+/// Has the stream go on between its two ends until the receiver holds all of it. The place of each
+/// chunk that came to the receiver on the way: its file and its offset.
+async fn to_the_last_chunk<E: Environment>(
+    env: &E,
+    (leader, sent): (&mut Task<E>, &Follower<E>),
+    (receiver, heard): (&mut Task<E>, &Follower<E>),
+) -> Vec<(Bytes, u64)> {
+    let mut places = Vec::new();
+    loop {
+        let chunk = arriving(env, sent).await.pop().expect("a chunk");
+        let Message::InstallSnapshot { file, offset, .. } = &chunk else {
+            panic!("{chunk:?}");
+        };
+        places.push((file.clone(), *offset));
+        receiver.chunk(R2, asker(FOLLOWER), chunk).await;
+        let inbound = receiver.receiving.get(&(R2, FOLLOWER));
+        if inbound.is_some_and(|inbound| inbound.pending.is_some()) {
+            return places;
+        }
+        let answer = arriving(env, heard).await.pop().expect("an answer");
+        leader.response(R2, FOLLOWER, answer).await;
+    }
+}
+
+/// A chunk of an office that is over comes to a replica whose own term is a later one by now. It is
+/// dropped: nothing of it is staged and nothing is answered, whatever the stream is that it names.
+/// What the replica has staged stays. So the same chunk of the sender's next office goes on behind
+/// it, and no other chunk of the stream comes twice.
+// D-NNN: a stream outlives the office that opened it.
+#[test]
+fn a_chunk_of_a_term_below_the_replicas_is_dropped_and_the_next_offices_goes_on() {
+    let ((), trace) = on_a_node(|env| async move {
+        let (mut leader, offices, _raft, sent) = in_office(&env).await;
+        let (mut receiver, to, _asked, heard) =
+            receiver_at(&env, EngineVariant::Correct, 7000, Has::Replica).await;
+        offices.set(R2, Some(4));
+        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+        let first = arriving(&env, &sent).await;
+        receiver.chunk(R2, asker(FOLLOWER), first[0].clone()).await;
+        let staged = holding(&receiver.receiving[&(R2, FOLLOWER)]);
+        assert_eq!(staged, chunks(&first)[0].2, "the first file");
+
+        // Another server stands in term 6, and the replica has voted for it.
+        offices.set(R2, None);
+        let promised = ananke_raft::core::Persist {
+            term: 6,
+            vote: None,
+            truncate_from: None,
+            append: Vec::new(),
+            config: None,
+            compact_to: None,
+            settled: false,
+        };
+        to.persist(&promised).await.expect("a persist");
+        let answer = arriving(&env, &heard).await;
+        leader.response(R2, FOLLOWER, answer[0].clone()).await;
+        let late = arriving(&env, &sent).await;
+        assert_eq!(chunks(&late)[0].0, 4, "the term of the office that is over");
+        receiver.chunk(R2, asker(FOLLOWER), late[0].clone()).await;
+        assert_eq!(arriving(&env, &heard).await, [], "it is not answered");
+        assert_eq!(
+            holding(&receiver.receiving[&(R2, FOLLOWER)]),
+            staged,
+            "nothing of it is staged, and nothing goes"
+        );
+
+        offices.set(R2, Some(8));
+        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+        let places = to_the_last_chunk(&env, (&mut leader, &sent), (&mut receiver, &heard)).await;
+        assert_eq!(
+            places[0].0,
+            chunks(&late)[0].1,
+            "the chunk that was dropped"
+        );
+        let had = &chunks(&first)[0].1;
+        assert!(places.iter().all(|place| place.0 != *had), "{places:?}");
+        let once: std::collections::BTreeSet<_> = places.iter().collect();
+        assert_eq!(once.len(), places.len(), "{places:?}");
+    });
+    let anew = |event: &TraceEvent| matches!(event, TraceEvent::RaftSnapshotStartOver { .. });
+    assert!(!trace.iter().any(|record| anew(&record.event)));
+}
+
+/// The names of the open splits are the stream's and not the office's. The split closes at the
+/// leader between two offices. The stream names it to the end, also where the receiver lost its
+/// assembly between them and hears the names again. So a replica of the parent is asked to apply
+/// the split first, which it has to do anyway. A stream that begins now names none.
+// D-NNN: a stream outlives the office that opened it.
+#[test]
+fn a_stream_over_two_offices_names_the_splits_that_were_open_at_its_opening() {
+    for restarts in [false, true] {
+        on_a_node(move |env| async move {
+            let (mut leader, offices, _raft, sent) = in_office(&env).await;
+            let start = async |port| {
+                let has = Has::Replica;
+                let (mut task, _to, asked, heard) =
+                    receiver_at(&env, EngineVariant::Correct, port, has).await;
+                task.config.snapshot_chunk = 256;
+                (task, asked, heard)
+            };
+            leader.config.snapshot_chunk = 256;
+            let (mut receiver, mut asked, mut heard) = start(7000).await;
+            leader.switching.open.set(R2, vec![SPLIT]);
+            offices.set(R2, Some(4));
+            leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+            let first = arriving(&env, &sent).await;
+            receiver.chunk(R2, asker(FOLLOWER), first[0].clone()).await;
+            let answer = arriving(&env, &heard).await;
+            leader.response(R2, FOLLOWER, answer[0].clone()).await;
+            // The second chunk is lost.
+            arriving(&env, &sent).await;
+
+            offices.set(R2, None);
+            leader.switching.open.set(R2, Vec::new());
+            if restarts {
+                drop((receiver, asked, heard));
+                (receiver, asked, heard) = start(7200).await;
+            }
+            offices.set(R2, Some(6));
+            leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+            let places =
+                to_the_last_chunk(&env, (&mut leader, &sent), (&mut receiver, &heard)).await;
+            assert_ne!(places[0].1, 0, "a chunk from the middle of a file");
+            let again = chunks(&first)[0].1.clone();
+            assert_eq!(places.contains(&(again, 0)), restarts, "{places:?}");
+            let mut named = Vec::new();
+            while let Some(local) = asked.remove_first(|_| true) {
+                if let crate::server::Local::Snapshot(SnapAnswer::Ready { open, .. }) = local {
+                    named.push(open);
+                }
+            }
+            assert_eq!(named, [[(SPLIT.index, SPLIT.term)]], "restarts: {restarts}");
+
+            let (range, to) = (R2, FOLLOWER);
+            leader.job(SnapJob::Stop { range, to }).await;
+            leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+            let anew = arriving(&env, &sent).await;
+            let Message::InstallSnapshot { open, .. } = &anew[0] else {
+                panic!("{anew:?}");
+            };
+            let open = open_splits::decode(open.clone()).expect("the names");
+            assert_eq!(open, [], "a stream that begins now");
+        });
+    }
 }
