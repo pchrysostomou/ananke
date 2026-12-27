@@ -50011,41 +50011,62 @@ Five show nowhere now and run as found: 156, 612 and 233 (2, 1 and 1 before), 43
 **What was wrong.** After the last fault of a simulated run has healed, each range (one Raft group) has to complete a client's
 write within ten maximum election timeouts. That was 2 s of true time, and the run ended 2.2 s after the heal. But a server counts
 its election timeout by its own clock, and on a quarter of the seeds one server's clock runs at a quarter to 35 % of the true
-rate. Such a server needs 0.4 to 0.8 s for a timeout. Where only it can win, since another voter has lost its store and the third
-one's log is too short to be voted for, 2 s are worth two to five elections, and two lost messages fail a correct run. Seed 577 of
-the sharded scenario's plain schedule is such a run: node 2 stands three times, the network drops a message of the first two
-elections, and the run ends 0.34 s after the third is won.
+rate. Such a server needs 0.3 to 0.8 s for a timeout of 100 to 200 ms. Where only it can win, 2 s are worth two to seven elections, and
+two lost messages fail a correct run. Seed 577 of the sharded scenario's plain schedule is such a run. Node 1 has lost its store. Range
+44, which has the key `k02`, was split from range 2, and node 3 has no replica of it yet, because it has not applied the split. Node 2
+leads range 44 and can commit nothing there until node 3 has that replica, and it got it only once range 2 had a leader again. Only
+node 2 can win range 2, and its clock is slow. It stands three times, the network drops a message of the first two elections, and the
+run ends 0.34 s after the third is won.
 
 **What was decided.** Ten timeouts stay the bound. What changes is the clock that measures them.
-1. At each moment after the heal the time counts by the fastest clock among the servers that could win the range just then: a server
-   that is up and may vote, with a majority of such voters whose logs are no more up to date than its own. The majority rule
-   (SHARD.md §8) already says who is up and which voters count, and the same code answers here. Where one of the servers that can win
-   has no slow clock, true time counts, and the bound is the 2 s that it was. Where all have one, 2 s of that clock are at most 8 s.
+1. The bound asks for a completed write. So at each moment after the heal the time counts by the fastest clock among the servers that
+   could win the range just then with voters that hold a replica of it: a server that is up and may vote, with a majority of such
+   voters whose logs are no more up to date than its own. A voter without a replica may give its vote (D-251), but it acknowledges
+   no entry, so a range can have a leader by that vote and still complete nothing. The majority rule (SHARD.md §8) already says who is
+   up and which voters count, and the same code answers here.
+
+   A right half can lack nothing but such replicas. A node makes its own when it applies the split, and for that it needs the log of the
+   range that was split. So while replicas are all that is missing, the time counts by the servers that can win that range, by this
+   same rule, and so on up the line of splits. Once the missing node has that log, it can win that range itself. If its clock is not
+   slow, true time counts from then on, and a defect that keeps only the right half's replica away still fails at 2 s.
+
+   Where one of the servers that can win has no slow clock, true time counts, and the bound is the 2 s that it was. Where all have one,
+   2 s of that clock are at most 8 s. Where nobody can win, true time counts too, but for a right half that waits for its replica
+   (above).
 2. A clock is slow from 500,000 parts per million on. The draw gives 650,000 to 750,000, or 100,000 at most, and with the latter 2 s
    are still nine timeouts. The rate is the one that the run was started with.
 3. A run that ends after 2.2 s cannot say what happens at 5 s. So the driver goes on in steps of 200 ms, and the clients with it,
    while the check finds a range late and each range that it finds late has time left by rule 1. If it finds anything of a range
    without time left, the run ends at once and fails, as before.
 
-So the check asks the same question later, and never a smaller one. Every run that failed after 2.2 s either fails still or goes on
+So the check asks the same question later. It asks less of such a range in one way: a defect that keeps it silent for longer than
+2 s and for less than its longer bound no longer fails this check. And a range that loses its majority while the run goes on is asked
+nothing any more, as at the end of every run. Every run that failed after 2.2 s either fails still or goes on
 until the range has its write or its time is over. A run that passed after 2.2 s ends there and keeps its trace byte for byte. Nothing
 is drawn, so no schedule moves, and a run that goes on has the old trace as its first part.
 
 **Why not one moment.** Who can win changes after the heal. On seed 577 node 1 finds its loss 88 ms after the heal, so by the trace at
-the heal it could still win. When the run ends node 3 has received the log and could win as well. Either moment gives the wrong
-clock. Counting moment by moment needs no choice.
+the heal it could still win range 2. When the run ends node 3 has received the log of that range and could win it as well. Either
+moment gives the wrong clock. Counting moment by moment needs no choice.
 
 **Not chosen.** An excuse for a range whose elections each lost a message, which issue #401 names: it would let a range pass that never
 came back. A longer bound for every run with a slow clock: a broken server that is fast would get 8 s for what it has to do in 2.
+Every voter, with a replica or without, as the majority rule counts them: then a range that waits for a replica has a server that can
+win, and a defect that keeps the replica away gets up to 8 s, although every clock that could bring it is fast.
 
 **Which runs it concerns.** The one-group sweep, the node's and the sharded one draw their clocks with one function (`draw_clocks`)
 and go on through one function (`slow_clock::go_on`). The membership scenario draws rate errors of at most 333 parts per million, and
-the scenario of four ranges on true clocks draws none, so no server there is slow and nothing changes.
+the scenario of four ranges on true clocks draws none, so no server there is slow and nothing changes. The lease shapes draw at most 333
+as well.
 
 **What holds it.** `sim/raft/slow_clock.rs` has runs written by hand: a range that only a slow server can win fails after ten
 timeouts of that clock and not before, with a late write and with none; one that a fast server can win, or without a slow clock, fails
-at 2 s; and a run does not go on for a range that no client wrote to since the heal.
-`seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock` holds the driver. Each sweep prints the runs that went on
+at 2 s, and so does one with a voter that has no replica. A right half that waits for its replica has the longer bound beside a range that
+only a slow server can win, and 2 s beside one that a fast server can win, also when that is the missing node itself. Two splits in a
+row are read one after the other. A range that nobody can win for another reason has true time. A run does not go on for a range that no
+client wrote to since the heal, and it ends with the first range that has no time left. Each of these tests is red without its rule.
+`seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock` holds the driver, and asserts what the seed is about: when
+2 s are over range 44 has a leader and no replica on node 3, which gets it from the third election in range 2. Each sweep prints the runs that went on
 and asserts that they are few.
 
 **Measured on the correct system, seeds 0 to 999.** None of the one-group, the node's and the sharded sweep's runs goes on, and all
@@ -50062,10 +50083,11 @@ breaks the write bound on 20 of 100 seeds both times, and `ClientIgnoresMismatch
 of before and after in turn at 1,000 seeds, the CPU seconds moved by -0.4 % and -0.9 % in the one-group sweep, by +1.0 % and +1.7 % in the
 node's and by +0.1 % and 0.0 % in the sharded one.
 
-**Not covered.** A voter that holds nothing of the range yet counts as one that can vote, as in the majority rule. It grants no vote, so
-a server that needs it is taken for one that can win, and its range may keep the 2 s although it needs more. The timeouts of a slow
-leader that is in office do not count by its clock once another server could win. A range whose clients asked for a write that no
-leader took is still in no history (issue #197).
+**Not covered.** A learner that has the whole log counts as a server that can win, so a range with a fast one keeps the 2 s although only
+a slow server can win it. A node that got the range that was split by a snapshot from behind the split never applies it, and the right
+half's own leader has to bring the replica (SHARD.md §5). That node has the log, so if its clock is not slow the right half keeps the 2 s,
+although only a slow server may be able to lead it. The timeouts of a slow leader that is in office do not count by its clock once
+another server could win. A range whose clients asked for a write that no leader took is still in no history (issue #197).
 
 Decided under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
