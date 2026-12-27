@@ -330,7 +330,7 @@ impl Applies {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::{ApplyEffect, Instant, NodeId, RangeCause};
+    use ananke_env::{ApplyEffect, Instant, NodeId, RangeCause, RecoveredAs};
     use ananke_raft::apply::user_key;
     use bytes::Bytes;
 
@@ -565,14 +565,17 @@ mod tests {
     }
 
     /// A node that had no R gets it by a snapshot, and its replica has then applied as much as the
-    /// snapshot. From the freeze on that is enough for the merge, and from below it is not.
+    /// snapshot. From the freeze on that is enough for the merge, and from below it is not. A start says
+    /// how much the replica has applied since, also where a crash cut the records of that.
     // D-NNN
     #[test]
     fn a_right_replica_that_a_snapshot_made_has_applied_what_the_snapshot_has() {
-        for (floor, fault) in [
-            (FROZEN_AT - 1, true),
-            (FROZEN_AT, false),
-            (FROZEN_AT + 1, false),
+        for (floor, started, fault) in [
+            (FROZEN_AT - 1, None, true),
+            (FROZEN_AT, None, false),
+            (FROZEN_AT + 1, None, false),
+            (FROZEN_AT - 2, Some(FROZEN_AT - 1), true),
+            (FROZEN_AT - 1, Some(FROZEN_AT), false),
         ] {
             let mut records = run(Wrong::Nothing);
             let of_r = |record: &TraceRecord| {
@@ -593,11 +596,27 @@ mod tests {
             }
             records[first] = made;
             records.retain(|record| !of_r(record));
+            if let Some(applied) = started {
+                let event = TraceEvent::RaftRecovered {
+                    server: 1,
+                    range: R,
+                    term: 1,
+                    applied,
+                    last_index: applied,
+                    incarnation: 2,
+                    state: RecoveredAs::Neither,
+                };
+                records.insert(first + 1, record(1, event));
+            }
             let checker = fold(&records);
             let applies = checker.applies();
             assert_eq!((applies.judged(), applies.open()), (1, 0));
             let verdict = applies.verdict();
-            assert_eq!(verdict.is_err(), fault, "from {floor}: {verdict:?}");
+            assert_eq!(
+                verdict.is_err(),
+                fault,
+                "from {floor}, a start at {started:?}: {verdict:?}"
+            );
         }
     }
 
