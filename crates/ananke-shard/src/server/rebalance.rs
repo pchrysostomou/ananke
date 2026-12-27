@@ -24,13 +24,17 @@
 //! that never works does not take every round's one transfer. After that the word of that term
 //! counts for nothing.
 //!
+//! **A node that is to go.** The policy has every replica moved off it. The task says once in its
+//! office that the node is empty ([`Memory::emptied`]), and an operator can stop it then. Range 0's
+//! register keeps the node as one that is to go.
+//!
 //! What the task remembers ends with the office.
 // D-256
-// PROPOSED(D-NNN): the moves.
+// PROPOSED(D-NNN): the moves, and the word that a node is empty.
 
 mod moves;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
@@ -132,6 +136,8 @@ struct Memory {
     term: Term,
     hand_overs: BTreeMap<RangeId, HandOver>,
     moves: Moves,
+    /// The nodes that are to go and of which this office has said that they are empty.
+    drained: BTreeSet<ServerId>,
 }
 
 impl Memory {
@@ -190,6 +196,37 @@ impl Memory {
 
     fn asked(&mut self, range: RangeId, hand_over: HandOver) {
         self.hand_overs.insert(range, hand_over);
+    }
+
+    /// The nodes that are to go and are empty now, and of which this office has not said so yet.
+    ///
+    /// A node is empty if no range names it as a voter and it has just said that it holds nothing: no
+    /// replica that votes, and none that was removed and is not deleted yet. A silent node is not
+    /// called empty. The word waits as well while a change of voters is under way that can bring the
+    /// node a replica. That is one that began before the operator's command, or one that this task
+    /// did not ask for, since it does not know then where the replica goes.
+    // PROPOSED(D-NNN)
+    fn emptied(&mut self, view: &View, answers: &BTreeMap<ServerId, NodeSummary>) -> Vec<ServerId> {
+        let is_to_go = |node: &ServerId| view.nodes.get(node).is_some_and(|known| known.draining);
+        self.drained.retain(is_to_go);
+        let mut emptied = Vec::new();
+        for (node, answer) in answers.iter().filter(|(node, _)| is_to_go(node)) {
+            let named = view
+                .ranges
+                .values()
+                .any(|range| range.voters.contains(node));
+            let coming = view.ranges.iter().any(|(id, range)| match range.pending {
+                Some(Pending::Move { to, .. }) => to == *node,
+                Some(Pending::Change) => self.moves.goes_to(*id).is_none_or(|to| to == *node),
+                _ => false,
+            });
+            if named || !answer.replicas.is_empty() {
+                self.drained.remove(node);
+            } else if !coming && self.drained.insert(*node) {
+                emptied.push(*node);
+            }
+        }
+        emptied
     }
 }
 
@@ -419,6 +456,9 @@ impl<E: Environment> Rebalancer<E> {
         let due = memory
             .moves
             .settle(&mut view, &answers, &described, now, never);
+        for node in memory.emptied(&view, &answers) {
+            self.env.trace(TraceEvent::NodeDrained { node: node.0 });
+        }
         for next in due {
             self.carry_on(term, &tables.nodes, next).await?;
         }
@@ -721,6 +761,98 @@ mod tests {
         let (mut view, answers) = seen(term, handing_over);
         memory.settle(&mut view, &answers, at(now), LIMIT);
         view.ranges[&RANGE].pending
+    }
+
+    /// The answer of a node that holds a replica of each of `ranges`, and leads none.
+    fn holding(ranges: &[RangeId]) -> NodeSummary {
+        let replica = |range: &RangeId| ReplicaSummary {
+            range: *range,
+            term: 1,
+            leads: false,
+            quarantined: false,
+            changing: false,
+            handing_over: false,
+            live: true,
+        };
+        NodeSummary {
+            reseeded: false,
+            replicas: ranges.iter().map(replica).collect(),
+        }
+    }
+
+    /// Node 4 is to go. The word that it is empty waits for each thing that can still be there or
+    /// come there, is said once, and is said again after the node was taken back and is to go again.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_node_that_is_to_go_is_called_empty_once_and_only_when_it_is() {
+        const OTHER: RangeId = RangeId(3);
+        let (from, to) = (ServerId(1), ServerId(4));
+        // What meta says of the range's voters, what is under way for it, what node 4 answers, and
+        // whether it is to go.
+        let round = |memory: &mut Memory, voters: [u64; 3], pending, answer, draining| {
+            let (mut view, mut answers) = seen(1, false);
+            let range = view.ranges.get_mut(&RANGE).expect("the range");
+            range.voters = voters.into_iter().map(ServerId).collect();
+            range.pending = pending;
+            let known = view.nodes.entry(to).or_default();
+            known.draining = draining;
+            if let Some(answer) = answer {
+                answers.insert(to, answer);
+            }
+            memory.emptied(&view, &answers)
+        };
+        let nothing = || Some(holding(&[]));
+        let others = [1, 2, 3];
+        let mut memory = Memory::default();
+        let quiet = [
+            ("it is not to go", others, None, nothing(), false),
+            ("it is silent", others, None, None, true),
+            ("meta names it", [1, 2, 4], None, nothing(), true),
+            // A removed replica that is not deleted yet, of a range that names it no more.
+            ("it holds one", others, None, Some(holding(&[RANGE])), true),
+            // Of a range that meta does not have, as the right half of a split at first.
+            (
+                "meta lacks one",
+                others,
+                None,
+                Some(holding(&[OTHER])),
+                true,
+            ),
+            (
+                "one is on its way",
+                others,
+                Some(Pending::Move { from, to }),
+                nothing(),
+                true,
+            ),
+            (
+                "one may be on its way",
+                others,
+                Some(Pending::Change),
+                nothing(),
+                true,
+            ),
+        ];
+        for (why, voters, pending, answer, draining) in quiet {
+            let said = round(&mut memory, voters, pending, answer, draining);
+            assert_eq!(said, [], "{why}");
+        }
+        let elsewhere = Some(Pending::Move {
+            from,
+            to: ServerId(5),
+        });
+        assert_eq!(round(&mut memory, others, elsewhere, nothing(), true), [to]);
+        // Once, also where the node is silent for a while or a change begins elsewhere.
+        for (pending, answer) in [
+            (None, nothing()),
+            (None, None),
+            (Some(Pending::Change), nothing()),
+        ] {
+            assert_eq!(round(&mut memory, others, pending, answer, true), []);
+        }
+        assert_eq!(round(&mut memory, others, None, nothing(), true), []);
+        assert_eq!(round(&mut memory, others, None, nothing(), false), []);
+        assert_eq!(round(&mut memory, others, None, nothing(), true), [to]);
     }
 
     /// The task of node 1, in the office of term 3, which has asked for a move of the range from node

@@ -1732,6 +1732,14 @@ pub enum TraceEvent {
         /// The node removed.
         node: u64,
     },
+    /// A rebalancer saw that a node which is to go is empty: no range names it any more, it says
+    /// itself that it holds nothing, and nothing is on its way to it (SHARD.md §7, Q8). An operator
+    /// can stop the node then. It is said once in an office of the rebalancer.
+    // PROPOSED(D-NNN)
+    NodeDrained {
+        /// The node that is to go.
+        node: u64,
+    },
     /// A replica of range 0 applied a refill of a node's block of range ids
     /// (SHARD.md §5, Q17).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that

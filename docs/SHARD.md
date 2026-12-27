@@ -1527,10 +1527,14 @@ silently, and is issue #44 (Q33).
 
 **Node add and remove (SPEC exit criterion 2).** A node is added by `AddNode` and
 removed by `RemoveNode`, operator writes to range 0 carrying the node's id and address
-(Q8); a removed node is drained by moves before it stops. A node that crashes and stays
-down is not detected in Phase 3: the rebalancer counts it and its replicas until an
-operator removes it (Q8). A bootstrap node is never removed, and the exit criterion's
-add and remove use non-bootstrap nodes (Q9).
+(Q8); a removed node is drained by moves before it stops. The rebalancer says once in its office
+that the node is empty (`NodeDrained`, D-NNN): no descriptor in meta names it, it answers that it
+holds nothing, so what was removed there is deleted too, and no change of voters is under way that
+can bring it a replica. Then the operator can stop it. Its record in range 0 stays as it is. A
+node that crashes and stays down is not detected in Phase 3: the rebalancer counts it and its
+replicas until an operator removes it (Q8). Its replicas are then moved off although it is silent,
+and it is never called empty, since it says nothing. A bootstrap node is never removed: range 0
+refuses the command. The exit criterion's add and remove use non-bootstrap nodes (Q9).
 
 ## 8. The invariants and how the trace checks each
 
@@ -1603,6 +1607,7 @@ New events:
 | `MetaApplied` | a replica of the meta range applied a `MetaUpdate`, and at bootstrap for range 1's initial record (index 0) | `index`, and per descriptor `range`, `start`, `end`, `generation`, `voters` and the sub-intervals it won |
 | `RebalanceMove` | the rebalancer began a move, saw it done, or gave it up | `range`, `from`, `to`, `phase` |
 | `NodeAdded`, `NodeRemoved` | a replica of range 0 applied an operator's `AddNode` or `RemoveNode` | `node` |
+| `NodeDrained` | the rebalancer saw that a node which is to go is empty: no range names it, it holds nothing, and nothing is on its way to it (§7, Q8; D-NNN). Once in an office, and again if the node was taken back and is to go again | `node` |
 | `RangeIdsLeased` | a replica of range 0 applied a refill of a node's block of range ids (§5, Q17) | `node`, `run`, the nonce the refill carried, `first`, `last`, the block's first and last id, and `index` |
 | `ClientSend` | a client sent an operation's request | `client`, `seq`, `range`, `generation`, `to`, and `invoked`, the `seq` of the operation's `ClientInvoke`, which differs from `seq` on a resend after a replica's `RangeMismatch`, and on a get's resend after any (Q10, §9; D-195) |
 | `ClientMismatch` | a client received `RangeMismatch` | `client`, `seq`, `descriptors` as (range, generation, start, end) |
@@ -3867,7 +3872,8 @@ the proposal left unchecked, into range 0's state (§2).
 
 **Q8. Nodes: membership, removal, failure.** _Tunable._ Operator `AddNode`/`RemoveNode`
 records in range 0 carrying node id and address; a node removed by draining (moving its
-replicas off) before it stops; no automatic failure detection in Phase 3. Reason: SPEC's
+replicas off) before it stops, and the rebalancer says when it is empty (§7, D-NNN); no automatic
+failure detection in Phase 3. Reason: SPEC's
 exit criterion says "after node add/remove" (SPEC.md:308) and not how; liveness records
 would bring failure detection into Phase 3 (§7).
 

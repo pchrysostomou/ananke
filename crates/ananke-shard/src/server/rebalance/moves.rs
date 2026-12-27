@@ -120,6 +120,14 @@ impl Moves {
             .map(|(range, moved)| (*range, moved.from, moved.to))
     }
 
+    /// Where the replica of `range` goes, if a move of it that this task asked for can be under way.
+    pub(super) fn goes_to(&self, range: RangeId) -> Option<ServerId> {
+        let moved = self.asked.get(&range);
+        moved
+            .filter(|moved| !matches!(moved.stands, Stands::LeftAlone(_)))
+            .map(|moved| moved.to)
+    }
+
     /// The ranges whose descriptor the task has to ask for now, each with the generation that the
     /// task knows and with its leader: the task waits for a move of the range, and the leader says
     /// that no change is in flight.
