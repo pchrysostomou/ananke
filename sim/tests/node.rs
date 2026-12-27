@@ -5075,9 +5075,9 @@ const RIGHT_HALF_BEFORE_NAMES: RightHalfPin = (2388, 1, 5, 39, 30);
 // D-231: moved from seed 538.
 // D-252: moved from seed 263.
 // D-262: moved from seed 2388.
-const RIGHT_HALF_PINNED: RightHalfPin = (460, 1, 4, 51, 38);
+const RIGHT_HALF_PINNED: RightHalfPin = (420, 2, 3, 155, 14);
 
-/// The three pins with their runs: seed 2388 as it was found, and before D-262, and seed 460 on the
+/// The three pins with their runs: seed 2388 as it was found, and before D-262, and seed 420 on the
 /// node as it stands.
 // D-221, D-262
 fn right_half_runs() -> [(RightHalfPin, raft::Report); 3] {
@@ -5190,8 +5190,9 @@ fn without_the_right_half(
 /// on 263 now, which is asserted.
 ///
 /// **D-262 moved seed 2388 off the shape again.** It runs as it was found at both places. As things
-/// stand no voter is installed past a split there, which is asserted, and seed 460 has the shape: node
-/// 1 is installed past range 4's split at 51, and gets the right half 38 by its placeholder.
+/// stand no voter is installed past a split there, which is asserted, and seed 420 has the shape: node
+/// 2 is installed past range 3's split at 155, and gets the right half 14 by its placeholder. One
+/// more of the first thousand has it, seed 810.
 // D-107: the right half's clause's STOP, pinned where the thousand found it.
 // D-109: and closed by a placeholder, on the same seed.
 // PROPOSED(D-127): moved from seed 45, whose schedule D-127 moved.
@@ -5199,7 +5200,7 @@ fn without_the_right_half(
 // D-221: seed 2388 as found, and a seed on the node as it stands.
 // D-231: seed 263 is that seed, in place of 538.
 // D-252: seed 2388 is that seed again, in place of 263.
-// D-262: seed 460 is that seed, in place of 2388.
+// D-262: seed 420 is that seed, in place of 2388.
 #[test]
 fn seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder() {
     for (pin, report) in right_half_runs() {
@@ -5453,7 +5454,10 @@ fn gets_its_right_half_through_its_placeholder(
 /// refuses range 14's after it. Each is the only one of the first thousand with its order.
 ///
 /// **D-262 moved both.** Neither refuses an install beside a split as things stand, which is asserted,
-/// and none of the first thousand seeds has either order. So the two run as they were found.
+/// and the two run as they were found. The lowest seed of each order stands beside them: on seed 58
+/// node 1 refuses range 14's install before its split's apply makes the range, and on seed 865 node 2
+/// refuses range 22's after it. One more of the first thousand has the first order, seed 413, and none
+/// the second.
 // D-116
 // PROPOSED(D-127): re-pinned from seed 219, whose schedule D-127 moved.
 // D-195: run as found, until D-166.
@@ -5463,7 +5467,7 @@ fn gets_its_right_half_through_its_placeholder(
 // D-226: seeds 47 and 568, and seed 8 with its order turned.
 // D-231: seeds 1889 and 3 in their place.
 // D-252: seeds 955 and 229 in theirs, since D-249, D-250 and D-251.
-// D-262: the two run as found.
+// D-262: the two run as found, and seeds 58 and 865 beside them.
 #[test]
 fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second() {
     let (seed, node, index, right) = (522u64, 1u32, 50u64, 14u64);
@@ -5689,10 +5693,15 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
         refuses_none(&format!("seed {seed}"), &correct(seed));
     }
     // D-221: each order on the drawn schedule.
-    // D-262: as found, for no seed of the first thousand has either as things stand.
-    for (seed, node, right, after) in [(955, 3, 46, false), (229, 3, 14, true)] {
-        let found = correct_before_names(seed);
-        let (refused, at) = made_once_beside_a_refusal(&found, node, right, after);
+    // D-262: the two before it as found, and the lowest of each as things stand.
+    for (report, node, right, after) in [
+        (correct_before_names(955), 3, 46, false),
+        (correct_before_names(229), 3, 14, true),
+        (correct(58), 1, 14, false),
+        (correct(865), 2, 22, true),
+    ] {
+        let seed = report.seed;
+        let (refused, at) = made_once_beside_a_refusal(&report, node, right, after);
         println!(
             "seed {seed}: the correct node {node} created {right} once, by the split at {at}, and \
              refused its install for overlap at {refused:?}"
@@ -9366,7 +9375,7 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
 // D-226: that one is seed 612, which was seed 468.
 // D-231: that one is seed 44, which was seed 612.
 // D-252: that one is seed 316, which was seed 44, since D-249, D-250 and D-251.
-// D-262: seeds 20 and 105, which were seeds 316 and 468. Those two run as found.
+// D-262: seeds 216 and 309, which were seeds 316 and 468. Those two run as found.
 #[test]
 fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is() {
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
@@ -9382,8 +9391,8 @@ fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_
         (5, 0, false, correct_before_names(316)),
         (5, 1, false, correct_before_names(468)),
         // D-262: the lowest seed of each on the node as it stands.
-        (4, 0, false, correct(20)),
-        (14, 1, false, correct(105)),
+        (30, 0, false, correct(216)),
+        (3, 1, false, correct(309)),
     ] {
         is_a_half_past_the_bound_of_the_heal(&report, range, lost, asked_late);
     }
@@ -10843,6 +10852,25 @@ fn seed_368_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
     );
 }
 
+/// Whether the last that `before` says of `server`'s replica of `range` is that an install made it:
+/// a replica made so stood on a placeholder, and a restart or a split's apply says something else.
+// D-109, D-262
+fn fills_a_placeholder(before: &[TraceRecord], server: u64, range: u64) -> bool {
+    before.iter().rev().find_map(|r| match &r.event {
+        TraceEvent::RangeCreated {
+            range: g, cause, ..
+        } if *g == range && r.node.is_some_and(|n| u64::from(n.get()) == server) => {
+            Some(*cause == ananke_env::RangeCause::Snapshot)
+        }
+        TraceEvent::RaftRecovered {
+            server: s,
+            range: g,
+            ..
+        } if (*s, *g) == (server, range) => Some(false),
+        _ => None,
+    }) == Some(true)
+}
+
 /// The guard both absence pins keep (D-099, D-100): every live install on
 /// the run traces the state read back, the snapshot and the restatement at one
 /// instant, which is what D-091's fourth arm reads a switch by; how many there were.
@@ -10862,6 +10890,21 @@ fn live_installs_at_one_instant(seed: u64, report: &raft::Report) -> usize {
         // at the same instant; a switch follows its `RaftSnapshotState`.
         let before = &report.records[index - 1];
         if before.at == record.at && matches!(&before.event, TraceEvent::RaftTruncate { .. }) {
+            continue;
+        }
+        // D-109: an install onto a placeholder opens the range's store in between, and says what it
+        // read back after that. The node had no replica of the range, so it holds no timer of one.
+        if fills_a_placeholder(&report.records[..index], *server, *range) {
+            assert!(
+                report.records[index + 1..].iter().any(|after| matches!(
+                    &after.event,
+                    TraceEvent::RaftSnapshotState { server: s, range: g, .. }
+                        if (s, g) == (server, range)
+                )),
+                "seed {seed}: the placeholder of range {range} that server {server} filled at {:?} \
+                 never says what it read back",
+                record.at
+            );
             continue;
         }
         switches += 1;
@@ -11030,15 +11073,17 @@ fn seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
 /// held there is asserted. Seed 755 stands there, server 2's replica of range 2: the only one of
 /// the first thousand with one hold, where there was none before.
 ///
-/// **D-262 moved seed 755 off the hold.** That no stretch is held there is asserted, and none of the
-/// first thousand has one as things stand. So the seed runs as it was found.
+/// **D-262 moved seed 755 off the hold.** That no stretch is held there is asserted, and the seed runs
+/// as it was found. Seed 246 stands there, server 2's replica of range 38: the only one of the first
+/// thousand with one hold. On seed 604 a placeholder of range 46 is filled now, whose install the
+/// guard on the switches reads by its own order.
 // D-100: the hold reached, on the seed the sweep's counter named.
 // PROPOSED(D-127): moved from seed 633, whose schedule D-127 moved off the hold.
 // D-221: seed 89 as found, and one seed on the node as it stands.
 // D-226: that one is seed 604, which was seed 394.
 // D-231: that one is seed 1320, which was seed 604.
 // D-252: that one is seed 755, which was seed 1320: D-249, D-250 and D-251 moved it.
-// D-262: seed 755 runs as found.
+// D-262: seed 755 runs as found, and seed 246 stands beside it.
 #[test]
 fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
     let (cores, node, ranges) = (
@@ -11048,6 +11093,7 @@ fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
     );
     is_a_live_installs_hold(&found_after_d195(89, cores, node, ranges));
     is_a_live_installs_hold(&correct_before_names(755));
+    is_a_live_installs_hold(&correct(246));
     for seed in [89, 394, 604, 1320, 755] {
         let now = correct(seed);
         now.check()
