@@ -1398,6 +1398,7 @@ fn next_process_reads(sim: &mut Sim, node: NodeId) -> (Option<Bytes>, bool) {
 fn a_kill_leaves_what_was_pending_to_the_next_process() {
     let (mut sim, node) = half_synced(SimConfig::new(3));
     let drawn = sim.shared.lock().fs_stream.clone();
+    assert_eq!(sim.unsynced(node, Path::new(LEFT)), 1, "the second write");
     sim.kill(node);
     assert_eq!(sim.shared.lock().fs_stream, drawn, "a kill draws nothing");
     let ended = [
@@ -1409,6 +1410,11 @@ fn a_kill_leaves_what_was_pending_to_the_next_process() {
     let read = next_process_reads(&mut sim, node);
     assert_eq!(read, (Some(Bytes::from_static(b"safeleft")), true));
     assert_eq!(sim.durable_contents(node, Path::new(LEFT)), None);
+    assert_eq!(
+        sim.unsynced(node, Path::new(LEFT)),
+        1,
+        "and nobody synced it"
+    );
 }
 
 /// A crash after the kill treats what the killed process left as it treats what is pending: the
@@ -1465,6 +1471,7 @@ fn what_a_killed_process_left_is_durable_once_somebody_asked_for_it() {
         sim.crash(node);
         let kept = sim.durable_contents(node, Path::new(LEFT));
         assert_eq!(kept.as_deref(), Some(b"safeleft".as_slice()), "seed {seed}");
+        assert_eq!(sim.unsynced(node, Path::new(LEFT)), 0);
     }
 }
 

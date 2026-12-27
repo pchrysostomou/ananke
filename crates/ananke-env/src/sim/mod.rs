@@ -828,6 +828,15 @@ impl Sim {
         st.fs.get(&node)?.durable_contents(path).map(<[u8]>::to_vec)
     }
 
+    /// How many writes to the file at `path` no sync has covered yet, as a process on `node` sees
+    /// that file: what a crash right now can take of it. Zero for a file that does not exist.
+    // D-NNN
+    #[must_use]
+    pub fn unsynced(&self, node: NodeId, path: &std::path::Path) -> usize {
+        let st = self.shared.lock();
+        st.fs.get(&node).map_or(0, |fs| fs.unsynced(path))
+    }
+
     /// The file names durably in directory `dir` on `node`'s disk: the entries a
     /// crash right now would keep, the way [`durable_contents`](Self::durable_contents)
     /// is the bytes it would keep. Empty for a directory that does not exist.

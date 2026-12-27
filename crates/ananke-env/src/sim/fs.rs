@@ -661,6 +661,13 @@ impl NodeFs {
         self.inode(*id).ok().map(|inode| inode.durable.as_slice())
     }
 
+    /// For tests and the harness: how many operations on the file at `path` no sync has covered.
+    // D-NNN
+    pub(super) fn unsynced(&self, path: &Path) -> usize {
+        let inode = self.entries.get(path).and_then(|id| self.inodes.get(id));
+        inode.map_or(0, |inode| inode.pending.len())
+    }
+
     /// For tests and the harness: the file names in directory `dir` right now, in
     /// the durable namespace — the entries a crash right now would keep.
     // D-041: the crash-safe adoption and the store identity marker.

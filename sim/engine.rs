@@ -3053,17 +3053,11 @@ fn open_watched(
     sim: &mut Sim,
     node: NodeId,
     config: EngineConfig,
-) -> (
-    std::io::Result<(Db, EngineRecovery)>,
-    Option<Option<u64>>,
-) {
+) -> (std::io::Result<(Db, EngineRecovery)>, Option<Option<u64>>) {
     let opened = begin_open(sim, node, config);
     let (mut seen, mut at_the_first) = (sim.trace_len(), None);
     loop {
-        let done = opened
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let done = opened.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(done) = done {
             return (done, at_the_first);
         }

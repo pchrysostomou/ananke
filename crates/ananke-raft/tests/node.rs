@@ -485,80 +485,112 @@ fn spawn_client(
     });
 }
 
-/// The writes that three servers of one group acknowledged and do not have at the end, and how
-/// many they acknowledged. They are killed together under load, start again on what their machines'
-/// memories hold and acknowledge more. Then all three machines lose power together, and a client
-/// asks for every write.
+/// Runs on until `node` has written something into the newest segment of its log that no sync has
+/// covered yet: a server that ends now leaves a tail there.
 // D-NNN
-fn lost_after_a_kill_and_a_loss_of_power(seed: u64, log: wal::Variant) -> (Vec<u64>, usize) {
+fn run_until_its_log_has_a_tail(sim: &mut Sim, node: NodeId) {
+    for _ in 0..100_000 {
+        let names = sim.durable_names(node, Path::new(DIR));
+        let newest = names.iter().filter_map(|name| wal::segment_of(name)).max();
+        let newest = newest.map(|n| wal::segment_path(Path::new(DIR), n));
+        if newest.is_some_and(|path| sim.unsynced(node, &path) > 0) {
+            return;
+        }
+        sim.run_steps(1);
+    }
+    panic!("no moment at which the log of {node} had a tail");
+}
+
+/// The writes that three servers of one group acknowledged and do not have at the end, and how
+/// many they acknowledged. Under load each server in turn is killed four times, at a moment at
+/// which it has not synced its last write to its log, and starts again on what its machine's
+/// memory holds. Then all three machines lose power together, and a client asks for every write.
+///
+/// The loss of power leaves such a last write whole in one case of two. So a server whose starts
+/// all go by what they read, without a sync of it, keeps its log in one case of sixteen.
+// D-NNN
+fn lost_after_kills_and_a_loss_of_power(seed: u64, log: wal::Variant) -> (Vec<u64>, usize) {
     let mut sim = Sim::new(SimConfig::new(seed));
     let servers: Vec<NodeId> = (0..3).map(|_| sim.add_node()).collect();
     let clients = sim.add_node();
     for &node in &servers {
         sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(3));
     }
-    let start = |sim: &Sim| {
-        for (id, &node) in (1..).zip(&servers) {
-            let mut config = node_config(id, &[1, 2, 3]);
-            config.engine.wal_variant = log;
-            // One segment for each life of a server, and no table.
-            config.engine.memtable_bytes = 1 << 20;
-            config.engine.segment_bytes = 1 << 20;
-            spawn_server(sim, node, config);
-        }
+    let start = |sim: &Sim, server: usize| {
+        let id = u64::try_from(server).expect("small") + 1;
+        let mut config = node_config(id, &[1, 2, 3]);
+        config.engine.wal_variant = log;
+        // One segment for each life of a server, and no table.
+        config.engine.memtable_bytes = 1 << 20;
+        config.engine.segment_bytes = 1 << 20;
+        spawn_server(sim, servers[server], config);
     };
     let answers = Answers::default();
     let key = |n: u64| Bytes::from(format!("k{n}"));
-    for life in 0..2 {
-        start(&sim);
+    (0..3).for_each(|server| start(&sim, server));
+    for kills in 0..=12 {
+        // A client does not ask twice, so new ones come with each kill.
         for client in 1..=3 {
             let puts = (0..).map(move |n| {
-                let n = 100_000 * life + 1_000 * client + n;
+                let n = 100_000 * kills + 1_000 * client + n;
                 let (key, value) = (key(n), key(n));
                 (n, Command::Put { key, value })
             });
             spawn_client(&sim, clients, client, puts, answers.clone());
         }
-        sim.run_for(Duration::from_micros(700_000 + 370 * seed));
-        for &node in &servers {
-            if life == 0 {
-                sim.kill(node)
-            } else {
-                sim.crash(node)
-            }
-            sim.restart(node);
+        sim.run_for(Duration::from_micros(500_000 + 370 * seed));
+        if kills < 12 {
+            let server = usize::try_from(kills % 3).expect("small");
+            run_until_its_log_has_a_tail(&mut sim, servers[server]);
+            sim.kill(servers[server]);
+            sim.restart(servers[server]);
+            start(&sim, server);
         }
         sim.crash(clients);
         sim.restart(clients);
     }
-    start(&sim);
+    for &node in &servers {
+        sim.crash(node);
+        sim.restart(node);
+    }
+    (0..3).for_each(|server| start(&sim, server));
     let written: Vec<u64> = answers.lock().unwrap().keys().copied().collect();
-    let gets = written
-        .clone()
-        .into_iter()
-        .map(move |n| (n, Command::Get { key: key(n) }));
     let read = Answers::default();
-    spawn_client(&sim, clients, 1, gets, read.clone());
-    sim.run_for(Duration::from_secs(20));
+    for _ in 0..60 {
+        // Each second a new client asks for what has no answer yet.
+        let answered = |n: &u64| read.lock().unwrap().contains_key(n);
+        let left: Vec<u64> = written.iter().filter(|n| !answered(n)).copied().collect();
+        if left.is_empty() {
+            break;
+        }
+        let gets = left
+            .into_iter()
+            .map(move |n| (n, Command::Get { key: key(n) }));
+        spawn_client(&sim, clients, 1, gets, read.clone());
+        sim.run_for(Duration::from_secs(1));
+        sim.crash(clients);
+        sim.restart(clients);
+    }
     let read = read.lock().unwrap();
+    assert_eq!(read.len(), written.len(), "seed {seed}: answers to reads");
     let there = |n: &u64| read.get(n) == Some(&Outcome::Value(Some(key(*n))));
     let lost = written.iter().filter(|n| !there(n)).copied().collect();
     (lost, written.len())
 }
 
-/// A group whose servers are all killed, start again, acknowledge writes and then lose power
-/// together still has every write that it acknowledged. With a log whose open does not sync what
-/// it has read, the loss of power tears the older segment of a server, whose next start throws
-/// the newer one away with what was acknowledged in it.
+/// A group whose servers are killed, start again, acknowledge writes and then lose power together
+/// still has every write that it acknowledged. With a log whose open does not sync what it has
+/// read, the loss of power tears an older segment of a server, whose next start throws the newer
+/// ones away with what was acknowledged in them.
 // D-NNN
 #[test]
 fn a_group_that_is_killed_and_then_loses_power_keeps_what_it_acknowledged() {
     let runs = |log| {
-        let run = move |seed| (seed, lost_after_a_kill_and_a_loss_of_power(seed, log));
+        let run = move |seed| (seed, lost_after_kills_and_a_loss_of_power(seed, log));
         (0..16).map(run).collect::<Vec<_>>()
     };
     for (seed, (lost, written)) in runs(wal::Variant::Correct) {
-        assert!(written > 20, "seed {seed}: {written} writes");
+        assert!(written > 100, "seed {seed}: {written} writes");
         assert!(
             lost.is_empty(),
             "seed {seed}: {lost:?} of {written} are gone"
@@ -571,7 +603,7 @@ fn a_group_that_is_killed_and_then_loses_power_keeps_what_it_acknowledged() {
         "without the sync writes are gone on {} of 16 seeds: {gone:?}",
         gone.len()
     );
-    assert!(!gone.is_empty());
+    assert!(gone.len() > 8, "more than half of the seeds: {gone:?}");
 }
 
 /// The marker of a store is written in place, so a process that is killed before its sync leaves
@@ -617,6 +649,7 @@ fn a_marker_that_was_read_stays_after_a_loss_of_power() {
         "a marker that was not on the disk read whole {met} times"
     );
 }
+
 /// A leader whose own disk is slow is late too. Meanwhile ticks fall due, and the answers that
 /// keep it in office wait in its inbox. Check quorum counts its window in ticks, so if they all
 /// went first the leader would give up its office with the answers of a majority at hand. But an
