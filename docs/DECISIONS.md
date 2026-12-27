@@ -50346,4 +50346,38 @@ The four new tests have their rows in the shard list. Each ran alone at 1,000 se
 
 ---
 
+## D-NNN — An open goes by nothing that a loss of power can still take (SPEC §1.3, §2.2; after D-024, D-041 and D-266; decided under the owner's delegation)
+
+**Decided 2026-12-27** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**1. A killed process, and then a loss of power (#423).** *What it cost.* A process that is killed leaves in the machine's memory what it
+wrote and did not sync. The next process reads it like anything else. It numbered its own records behind those, in a segment of its own that
+it synced, and acknowledged them. A loss of power then tore the older segment, and the next open stopped at that record and removed the newer
+one, with what was acknowledged in it, without a refusal.
+
+*The rule.* Before an open store acknowledges or deletes anything, and before a server speaks, what it has read and a killed process may have
+left unsynced is on the disk. What an open reads, and who synced it:
+
+| what | synced by | after a kill |
+|---|---|---|
+| a table | the flush, the compaction or the install, before the manifest that lists it | on the disk |
+| a manifest, and the content of `CURRENT` | their writer, before the rename that puts them in force | on the disk |
+| the names of all these | the writer's sync of the directory, after the rename | **may be missing**: `Engine::open` syncs the directory before it reads `CURRENT` |
+| a segment of the log that has one behind it | whoever left it: a rotation, a cut, and now each open | on the disk |
+| the last segment | the group that asked for a sync | **may be missing**: `Wal::open` syncs it before it hands a record on |
+| the marker of a server's store (D-041) | its writer, in place | **may be missing**: `marker` syncs content and name before it answers |
+| the format record | its writer, before the rename | the name goes with the directory, which the engine's open syncs |
+
+*How the environment does it.* `FileSystem::sync_left_behind(path)`, for a file or a directory. On a disk it is a plain sync. The simulator
+knows what a killed process left (`Sim::kill`), and where that is nothing the call takes no time and draws nothing. What the running process
+has pending itself does not count: a server marks its store while its flusher works, and a first version that looked at everything pending moved
+128 of 200 runs of `sim/raft.rs`. So no run without a kill can tell that the call is there. A kill is recorded as `NodeKilled` and then
+`NodeCrashed`: whoever reads the second for the end of a process, and all sixty readers do, takes a kill for one.
+
+*Not chosen.* A sync of every file that an open finds: all but these were synced by their writers. A refusal of a torn record that has a
+segment behind it, as #423 also proposes: with the rule no kill and no crash leaves one, and a disk that lies about a sync does.
+
+---
+
 _Next entry: D-267. Add one before implementing anything not covered above._
