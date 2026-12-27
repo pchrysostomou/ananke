@@ -49426,6 +49426,14 @@ An early answer (rule 4) harms only until L has its next leader: until then nobo
 that L takes in the window (rule 5) does not lose the abort's record by itself. Only where its apply loses L's state too
 is R frozen for good, and the run with both breaks says so on 20 of 20 seeds.
 
+**A server that leaves R while R is frozen** (rule 6) applies its own removal on the frozen R. It is no voter any more,
+so it hears of no thaw. When it asks about its replica, R's leader answers with the same generation, span and voters,
+and says that R is live. D-166 took an answer of the replica's own generation only where the whole descriptor was
+equal, so the replica stayed until R's next split or change of voters. The state does not count any more: within a
+generation only a merge's entries move it, and they change no voter. In 1,000 runs the server left the frozen R on 353,
+and let go of its replica 7.9 s after the thaw at the latest. With the old comparison the replica was still there after
+30 s on 32 of 100 seeds (`a_server_that_left_a_frozen_range_lets_go_of_its_replica`).
+
 ### D-240's seven places, and one that a review found
 
 | Place | Test in sim/tests/merge.rs, or below | The break, and what names it |
@@ -49457,6 +49465,7 @@ no run of a correct node differs.
 | Nine breaks in the plain run; reads alone served while frozen; the doubled write; the snapshot | [51966096714](https://github.com/pchrysostomou/ananke/actions/runs/51966096714); [51983375925](https://github.com/pchrysostomou/ananke/actions/runs/51983375925); [51964082577](https://github.com/pchrysostomou/ananke/actions/runs/51964082577); [51976847621](https://github.com/pchrysostomou/ananke/actions/runs/51976847621) |
 | The window's three breaks; a third freeze, and no late entry | [51981584831](https://github.com/pchrysostomou/ananke/actions/runs/51981584831); [51981073369](https://github.com/pchrysostomou/ananke/actions/runs/51981073369) |
 | The last form: all twelve at 1,000 seeds, the library, and two breaks: any attempt may thaw a range, and a node that comes back holds the table from before its crash | [51989699952](https://github.com/pchrysostomou/ananke/actions/runs/51989699952) |
+| A server that leaves the frozen range: 1,000 seeds; the old comparison on 100, and in the library; the times | [52113939465](https://github.com/pchrysostomou/ananke/actions/runs/52113939465); [52114317058](https://github.com/pchrysostomou/ananke/actions/runs/52114317058) |
 
 A freeze lasted up to 333 ms longer than the driver held it, and a range served 295 ms after the last thaw at the
 latest, in 1,000 runs. The tests ask for 1 s and 800 ms. Where a node crashed it was 446 and 586 ms in 4,000 runs, and
@@ -49464,6 +49473,8 @@ they ask for 1 s and 1.1 s. The twelve tests have their rows in the shard list. 
 reference test on two machines ([run](https://github.com/pchrysostomou/ananke/actions/runs/51983556840)): 308 to 1,410 CPU
 seconds of a night, 10,259 together. No shard had room for that, so the rows were divided again by the table's rule. The
 two crash tests were weighed before they asked the node that came back for a change, which is one request more in a run.
+The thirteenth test, of the server that left, was weighed in the same way
+([run](https://github.com/pchrysostomou/ananke/actions/runs/52114179364)): 711 CPU seconds.
 
 ### What is not covered
 
