@@ -233,6 +233,7 @@ mod tests {
                 last_index: 11,
                 last_term: 2,
                 take: 0,
+                open: Bytes::new(),
                 file: Bytes::from_static(b"f"),
                 offset: 0,
                 total: 1,

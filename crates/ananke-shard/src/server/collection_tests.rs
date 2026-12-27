@@ -951,6 +951,107 @@ fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() 
     assert_eq!(check_14(&trace), Ok(()));
 }
 
+/// The leader applies a split of which it is no voter while it answers a dropped node: after it has
+/// read X's descriptor, and before it reads what X has open. A split was open all the time. The
+/// engine's switch has emptied the record at the version of the answer, which reads as if none
+/// were. So the leader tells nothing. Where no split comes between, the answer names the open one.
+// D-262
+#[test]
+fn an_answer_whose_reads_a_split_came_between_tells_nothing() {
+    on_a_node(|env| async move {
+        let before = described(1, &[1, 2, ASKER]);
+        let (host, applier) = server_one(&env, &before, &Queue::new()).await;
+        let mut core = dropped();
+        acknowledged(&mut core, 2, 3, now_nanos(&env));
+        apply_committed(&applier, &mut core).await;
+        let store = lock(&host.stores)[&X].clone();
+        let open = OpenSplit {
+            right: RangeId(7),
+            index: 2,
+            term: 1,
+        };
+        let mut record = WriteBatch::new();
+        open_splits::record_into(store.prefix(), &[open], &mut record);
+        let written = store.engine().write(record, true).await;
+        written.expect("the record is written");
+        applier.switching.open.set(X, vec![open]);
+        if let Some(applied) = lock(&applier.applied).get_mut(&X) {
+            applied.config = plain(&[2]);
+        }
+        // The reads of `read_ready`, one by one.
+        let index = store.applied();
+        for splits in [false, true] {
+            let version = store.engine().snapshot();
+            let of = store.prefix().descriptor_key();
+            let descriptor = store.engine().get_at(&of, &version).await;
+            let descriptor = descriptor.expect("a read").expect("a descriptor");
+            if splits {
+                let key = Bytes::from_static(b"k5");
+                let took = applier.split(X, index + 1, 1, &key, 9, &store).await;
+                took.expect("the split applies");
+            }
+            let of = open_splits::record_key(store.prefix());
+            let record = store.engine().get_at(&of, &version).await.expect("a read");
+            assert_eq!(record.is_none(), splits, "the switch empties the record");
+            let applied = store.applied_at(&version).await.expect("a read");
+            let told = open_splits::told((Some(descriptor.clone()), record, applied), index);
+            if splits {
+                assert_eq!(told, (None, None));
+            } else {
+                let (Some(descriptor), record) = told else {
+                    panic!("the three reads are of one state");
+                };
+                let answer = open_splits::answer(descriptor, record);
+                let (_, named) = open_splits::answered(answer).expect("an answer");
+                assert_eq!(named, [(2, 1)]);
+            }
+        }
+    });
+}
+
+/// The answer that proves a node removed names the splits that X has on record as open with the
+/// leader, and the node's proof has the index and the term of each (SHARD.md §5). An operator's
+/// read of the same descriptor hears the descriptor and nothing else, which is all that a client
+/// reads out of the answer. Under `OpenSplitsUnnamed` that is all the dropped node hears too.
+// D-262
+#[test]
+fn a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not() {
+    let unnamed = RangeVariants::of(&[RangeVariant::OpenSplitsUnnamed]);
+    for (variants, named) in [
+        (RangeVariants::correct(), vec![(2, 1), (3, 1)]),
+        (unnamed, Vec::new()),
+    ] {
+        on_a_node(move |env| async move {
+            let before = described(1, &[1, 2, ASKER]);
+            let (mut host, applier) = server_one(&env, &before, &Queue::new()).await;
+            host.range_variants = variants;
+            let sock = listening(&env, ASKER).await;
+            let mut core = dropped();
+            acknowledged(&mut core, 2, 3, now_nanos(&env));
+            apply_committed(&applier, &mut core).await;
+            let store = lock(&host.stores)[&X].clone();
+            let splits = [(7, 2), (8, 3)].map(|(right, index)| OpenSplit {
+                right: RangeId(right),
+                index,
+                term: 1,
+            });
+            let mut record = WriteBatch::new();
+            open_splits::record_into(store.prefix(), &splits, &mut record);
+            let written = store.engine().write(record, true).await;
+            written.expect("the record is written");
+
+            let proof = collected(&env, &host, &mut core, &before, &sock).await;
+            let proof = proof.expect("the dropped node gets a proof");
+            assert_eq!((proof.excluded_at, proof.open), (2, named), "{variants}");
+
+            let operator = request(ASKER, CLIENT, 1, Command::DescribeRange);
+            let heard = served(&env, &host, &mut core, 3, operator, &sock).await;
+            let alone = holding(&described(2, &[1, 2]));
+            assert_eq!(heard, [answer(CLIENT, 1, alone)], "{variants}");
+        });
+    }
+}
+
 /// A change of the range, an operator's or a move's, takes back every collector's descriptor
 /// read the core still holds and refuses each, whether the change names its asker or not. What
 /// the core says of one afterwards answers nobody. Every other read keeps its place: an
@@ -1266,6 +1367,7 @@ pub(super) fn dropped_from(
     RemovalProof {
         excluded_at: descriptor.generation + 1,
         seq: 1,
+        open: Vec::new(),
         candidate: RemovalCandidate {
             descriptor,
             node: host.id,
@@ -1477,7 +1579,7 @@ fn a_host_collects_on_a_durable_append_under_the_variant_alone() {
                 incarnation,
             };
             assert_eq!(order.out_at(), (0, 1), "no answer, and its own generation");
-            assert_eq!(job.work, ApplyWork::Collect(order));
+            assert_eq!(job.work, ApplyWork::Collect(Box::new(order)));
         });
         let holds = trace.iter().filter(|record| {
             matches!(record.event, TraceEvent::RangeCollectionHeld { server: 1, range }

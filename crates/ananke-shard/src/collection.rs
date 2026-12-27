@@ -27,11 +27,12 @@ use std::time::Duration;
 use ananke_env::{CollectionRefusal, Environment, File, FileSystem, Instant, OpenOptions, Socket};
 use ananke_raft::apply::{Command, Outcome, user_key_of};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::{Raft, Role, ServerId, Term};
+use ananke_raft::{Index, Raft, Role, ServerId, Term};
 use bytes::Bytes;
 
 use crate::client::{CollectionRead, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use crate::open_splits;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::round::Cores;
@@ -178,6 +179,10 @@ pub struct RemovalProof {
     /// ([`TraceEvent::RangeCollectionAnswered`](ananke_env::TraceEvent)).
     // D-211
     pub(crate) seq: u64,
+    /// The index and the term of each entry of the range that the answer named as an open split's
+    /// (SHARD.md §5). One that the replica holds and has not applied goes before the deletion.
+    // D-262
+    pub(crate) open: Vec<(Index, Term)>,
 }
 
 /// On what the `snapshot` task deletes a replica, whose core is held.
@@ -637,6 +642,7 @@ impl Candidate {
                 candidate: self.clone(),
                 excluded_at: answer.generation,
                 seq,
+                open: Vec::new(),
             })
     }
 }
@@ -758,6 +764,8 @@ impl Queries {
         let Reply::Outcome(Outcome::Value(Some(bytes))) = answered.response.reply else {
             return None;
         };
+        // D-262
+        let (bytes, open) = open_splits::answered(bytes).ok()?;
         let descriptor = RangeDescriptor::decode(bytes).ok()?;
         if descriptor.range != query.candidate.descriptor.range {
             return None;
@@ -768,7 +776,7 @@ impl Queries {
             return query
                 .candidate
                 .exclusion(&descriptor, seq)
-                .map(Observed::Proof);
+                .map(|proof| Observed::Proof(RemovalProof { open, ..proof }));
         }
         if !descriptor.contains(&query.candidate.descriptor.start) {
             return None;
@@ -1463,6 +1471,7 @@ mod tests {
                 candidate: of.clone(),
                 excluded_at,
                 seq: 18,
+                open: Vec::new(),
             })
         };
 

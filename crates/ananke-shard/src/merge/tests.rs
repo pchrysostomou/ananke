@@ -157,7 +157,7 @@ fn a_request_and_a_read_are_no_entries_and_a_torn_descriptor_is_refused() {
 #[test]
 fn a_request_is_refused_with_its_reason() {
     let ask = |left: &RangeDescriptor, right: &RangeDescriptor| {
-        request((left, false), (right, false), Some(9), ALL)
+        request((left, false), (right, false, false), Some(9), ALL)
     };
     assert_eq!(ask(&left(), &right()), Ok(begins()));
     let apart = RangeDescriptor {
@@ -177,10 +177,12 @@ fn a_request_is_refused_with_its_reason() {
     };
     assert_eq!(ask(&left(), &other), Err(voters));
     for (ours, theirs) in [(true, false), (false, true)] {
-        let answer = request((&left(), ours), (&right(), theirs), Some(9), ALL);
+        let answer = request((&left(), ours), (&right(), theirs, false), Some(9), ALL);
         assert_eq!(answer, Err(Refusal::Changing));
     }
-    let answer = request((&left(), false), (&right(), false), None, ALL);
+    let answer = request((&left(), false), (&right(), false, true), Some(9), ALL);
+    assert_eq!(answer, Err(Refusal::SplitOpen));
+    let answer = request((&left(), false), (&right(), false, false), None, ALL);
     assert_eq!(answer, Err(Refusal::NoBound));
 }
 
@@ -290,7 +292,7 @@ fn a_range_that_merges_or_is_frozen_takes_no_split_and_no_change() {
 #[test]
 fn a_look_that_was_not_taken_counts_against_going_on() {
     let answer = |question: Question, right: RangeDescriptor| {
-        let status = question.answer(right, Some(3), ALL);
+        let status = question.answer((right, false), Some(3), ALL);
         status.expect("the term is the one in which it began")
     };
     let mut question = Question::new(7, 40, 3);
@@ -318,7 +320,7 @@ fn a_question_ends_with_the_term_in_which_it_began() {
         // The node leads R in a later term, or no more.
         for term in [Some(4), None] {
             assert_eq!(question.next(term, ALL), None);
-            assert_eq!(question.answer(frozen(), term, ALL), None);
+            assert_eq!(question.answer((frozen(), false), term, ALL), None);
         }
         assert!(question.next(Some(3), ALL).is_some());
         match question.frozen {
@@ -326,7 +328,8 @@ fn a_question_ends_with_the_term_in_which_it_began() {
             Some(_) => question.saw_change(false),
         }
     }
-    assert_eq!(question.answer(frozen(), Some(3), ALL), Some(answer()));
+    let said = question.answer((frozen(), false), Some(3), ALL);
+    assert_eq!(said, Some(answer()));
 }
 
 /// The answer of R's leader that lets the merge go on.
@@ -334,6 +337,7 @@ fn answer() -> Status {
     Status {
         frozen: true,
         changing: false,
+        open: false,
         right: frozen(),
     }
 }
@@ -373,6 +377,7 @@ fn an_answer_lets_the_merge_go_on_only_with_the_r_that_was_frozen() {
         let status = Status {
             frozen,
             changing,
+            open: false,
             right,
         };
         assert_eq!(next(&status), vec![Act::Freeze(freezes())]);
@@ -388,6 +393,24 @@ fn an_answer_lets_the_merge_go_on_only_with_the_r_that_was_frozen() {
     for right in [newer, other] {
         let status = Status { right, ..answer() };
         assert_eq!(next(&status), vec![Act::Abort(aborts())]);
+    }
+    // R's leader has a split of R open. It freezes no R, and one that is frozen for this attempt goes on.
+    let another = RangeDescriptor {
+        state: frozen_for(&left, 39, 12),
+        ..right()
+    };
+    for (right, acts) in [
+        (frozen(), vec![Act::AskApplied(three())]),
+        (right(), vec![Act::Abort(aborts())]),
+        (another, vec![Act::Abort(aborts())]),
+    ] {
+        let status = Status {
+            open: true,
+            frozen: right == frozen(),
+            changing: false,
+            right,
+        };
+        assert_eq!(next(&status), acts, "{status:?}");
     }
 }
 

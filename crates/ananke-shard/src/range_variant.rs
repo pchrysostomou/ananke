@@ -79,7 +79,7 @@
 //!   [`RangeVariant::SpanBeforeRecord`] the server's.
 //!
 //! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the
-//! twenty-five instruments beside them are more than a `u32` has bits for, and the node's own set,
+//! twenty-six instruments beside them are more than a `u32` has bits for, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
 //! reach no wire frame and no trace event (D-045), so the numbering is free to change;
 //! and a variant past the sixty-fourth bit is an overflow in `RangeVariant::bit`'s
@@ -105,6 +105,7 @@
 // D-249: a client and a server as they were before a late copy of a write was looked into.
 // D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
 // D-261: `MergesByHand`, by which a run carries a merge out itself. It is no fault.
+// D-262: `OpenSplitsUnnamed`, a node as it was before it named a split whose right half has no entry.
 // D-NNN: `MergeWithoutTheFence`, by which a late copy gets into a range that has merged.
 // D-NNN: `RefusedEntryKeepsRecord`, by which a write that may go again hears nothing.
 
@@ -507,6 +508,13 @@ pub enum RangeVariant {
     /// count, for the runs that were found on it.
     // D-255: a replica that stands in the way of a new one is asked about at once.
     ReplicaInTheWayWaits,
+    /// A node keeps no record of a split whose right half has committed nothing yet, and nobody
+    /// names one, as before D-262. A snapshot of the parent from after the split, or the word to
+    /// delete the parent's replica, then takes the split's entry from a node that has not applied
+    /// it, and the right half can end on one node alone. An instrument outside §10's count, for the
+    /// runs that were found on it.
+    // D-262: a split is named until its right half has committed an entry of its own.
+    OpenSplitsUnnamed,
     /// A node that merges ranges whose replicas differ: `Merge` asks for no voter set, neither of
     /// L's configuration nor of R's (SHARD.md §6, §10).
     // D-NNN: the node's half. The coordinator goes by the correct rule under it.
@@ -581,6 +589,7 @@ impl RangeVariant {
         RangeVariant::RebalancerIgnoresLeaders,
         RangeVariant::MergesByHand,
         RangeVariant::ReplicaInTheWayWaits,
+        RangeVariant::OpenSplitsUnnamed,
         RangeVariant::MergeDivergentReplicas,
         RangeVariant::MergeBeforeRightApplied,
         RangeVariant::MergeTakesLeftGeneration,
@@ -674,6 +683,8 @@ impl RangeVariant {
             RangeVariant::PlaceholderVoteNotDurable => 1 << 41,
             RangeVariant::ReplicaForgetsPromise => 1 << 42,
             RangeVariant::VoteRequestNotKept => 1 << 43,
+            // D-262
+            RangeVariant::OpenSplitsUnnamed => 1 << 44,
             // D-261
             RangeVariant::MergesByHand => 1 << 45,
             // D-255
@@ -742,6 +753,7 @@ impl RangeVariant {
             | RangeVariant::VoteRequestNotKept
             | RangeVariant::MergesByHand
             | RangeVariant::ReplicaInTheWayWaits
+            | RangeVariant::OpenSplitsUnnamed
             | RangeVariant::MergeWithoutTheFence
             | RangeVariant::RefusedEntryKeepsRecord => false,
         }
@@ -797,6 +809,7 @@ impl RangeVariant {
             RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
             RangeVariant::MergesByHand => "MergesByHand",
             RangeVariant::ReplicaInTheWayWaits => "ReplicaInTheWayWaits",
+            RangeVariant::OpenSplitsUnnamed => "OpenSplitsUnnamed",
             RangeVariant::MergeDivergentReplicas => "MergeDivergentReplicas",
             RangeVariant::MergeBeforeRightApplied => "MergeBeforeRightApplied",
             RangeVariant::MergeTakesLeftGeneration => "MergeTakesLeftGeneration",
@@ -950,11 +963,11 @@ mod tests {
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, D-251's four for a placeholder's
-        // vote, and D-255's one for a replica in the way of a new one, none of them §10's.
-        // Neither are D-261's one, by which a run carries a merge out by hand, and D-NNN's
-        // two, by which a range does without the fence of a merge and a write that was
-        // refused for now keeps its record.
-        assert_eq!(RangeVariant::BUGS.len(), 51);
+        // vote, D-255's one for a replica in the way of a new one, and D-262's one for the names of
+        // open splits, none of them §10's. Neither are D-261's one, by which a run carries a merge out
+        // by hand, and D-NNN's two, by which a range does without the fence of a merge and a write
+        // that was refused for now keeps its record.
+        assert_eq!(RangeVariant::BUGS.len(), 52);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -1012,6 +1025,7 @@ mod tests {
                 "VoteRequestNotKept",
                 "MergesByHand",
                 "ReplicaInTheWayWaits",
+                "OpenSplitsUnnamed",
                 "MergeWithoutTheFence",
                 "RefusedEntryKeepsRecord",
             ],

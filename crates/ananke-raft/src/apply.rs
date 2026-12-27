@@ -391,6 +391,11 @@ pub enum SplitRefusal {
     /// The node was told no wait for a merge's coordinator, so it begins none (D-191).
     // D-261
     NoMergeWait,
+    /// The range has a split that is open on its leader's node (SHARD.md §5): the leader does not
+    /// know yet that a majority of the right half's voters has that half. No merge begins with such
+    /// a range, on either side.
+    // D-262
+    SplitOpen,
 }
 
 impl SplitRefusal {
@@ -404,6 +409,7 @@ impl SplitRefusal {
             SplitRefusal::NoRangeId => 4,
             SplitRefusal::SystemRange => 5,
             SplitRefusal::NoMergeWait => 6,
+            SplitRefusal::SplitOpen => 7,
         }
     }
 
@@ -417,6 +423,7 @@ impl SplitRefusal {
             4 => Some(SplitRefusal::NoRangeId),
             5 => Some(SplitRefusal::SystemRange),
             6 => Some(SplitRefusal::NoMergeWait),
+            7 => Some(SplitRefusal::SplitOpen),
             _ => None,
         }
     }
@@ -431,6 +438,7 @@ impl SplitRefusal {
             SplitRefusal::NoRangeId => "no-range-id",
             SplitRefusal::SystemRange => "system-range",
             SplitRefusal::NoMergeWait => "no-merge-wait",
+            SplitRefusal::SplitOpen => "split-open",
         }
     }
 }

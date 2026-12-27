@@ -196,6 +196,7 @@ fn ready(range: RangeId, at: Index) -> Local {
         range,
         from: FOLLOWER,
         at: identity(at),
+        open: Vec::new(),
     })
 }
 

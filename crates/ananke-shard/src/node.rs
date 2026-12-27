@@ -341,7 +341,7 @@ pub trait Applier {
 #[non_exhaustive]
 pub enum ApplyWork {
     /// After earlier entries and takes finish, hand collection to the snapshot task.
-    Collect(crate::collection::Collection),
+    Collect(Box<crate::collection::Collection>),
     /// Committed entries to apply in order.
     Entries(Vec<Entry>),
     /// Apply the `Merge` that the host parked until R's core stood still (SHARD.md §6, step 3).

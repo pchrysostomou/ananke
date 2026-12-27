@@ -737,6 +737,11 @@ impl<E: Environment> ServerHost<E> {
         if !self.may_change(range, begin, core) {
             return Err(standing(&[&left]));
         }
+        // Asked after the table: a split is on the list before the table has the range as it left it.
+        // D-262
+        if self.has_a_split_open(range) {
+            return Err(refused(SplitRefusal::SplitOpen));
+        }
         let Some(status) = status else {
             // The last range of the keyspace has none to its right.
             let Some(end) = user_key_of(&left.end).map(Bytes::copy_from_slice) else {
@@ -759,7 +764,7 @@ impl<E: Environment> ServerHost<E> {
         drop(state);
         merge::request(
             (&left, core.changing()),
-            (&status.right, status.changing),
+            (&status.right, status.changing, status.open),
             Some(wait.get()),
             Rules::ALL,
         )
@@ -767,6 +772,7 @@ impl<E: Environment> ServerHost<E> {
         .map_err(|refusal| match refusal {
             Refusal::NoBound => refused(SplitRefusal::NoMergeWait),
             Refusal::Changing => refused(SplitRefusal::ConfigurationChanging),
+            Refusal::SplitOpen => refused(SplitRefusal::SplitOpen),
             // Both ranges as they stand. They say which voters differ, so which replica to move (D-208).
             Refusal::NotAdjacent | Refusal::NotLive | Refusal::Voters { .. } => {
                 standing(&[&left, &status.right])

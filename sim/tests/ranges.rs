@@ -1844,6 +1844,7 @@ fn before_d_214() -> RangeVariants {
     RangeVariants::of(&[
         RangeVariant::SplitIgnoresHeldRightHalf,
         RangeVariant::PlaceholderNeverVotes,
+        RangeVariant::OpenSplitsUnnamed,
     ])
 }
 

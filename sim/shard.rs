@@ -1182,7 +1182,8 @@ fn asks_again(reason: SplitRefusal, opened: bool) -> bool {
         SplitRefusal::KeyOutsideSpan
         | SplitRefusal::NotLive
         | SplitRefusal::SystemRange
-        | SplitRefusal::NoMergeWait => false,
+        | SplitRefusal::NoMergeWait
+        | SplitRefusal::SplitOpen => false,
     }
 }
 

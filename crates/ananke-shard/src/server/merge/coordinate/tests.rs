@@ -10,6 +10,7 @@ use super::super::super::tests::{asked_of, client_addr, led_host};
 use super::*;
 use crate::merge::{AbortRecord, MergeAbort};
 use crate::node::Host;
+use crate::open_splits::OpenSplit;
 use crate::variant::NodeVariants;
 
 const WAIT: u64 = 20;
@@ -171,9 +172,15 @@ fn value(bytes: Bytes) -> Reply {
 }
 
 fn stands(right: &RangeDescriptor, changing: bool) -> Reply {
+    says(right, changing, false)
+}
+
+/// What R's leader says that has a split of R open, or has none.
+fn says(right: &RangeDescriptor, changing: bool, open: bool) -> Reply {
     let status = Status {
         frozen: right.state.is_subsumed(),
         changing,
+        open,
         right: right.clone(),
     };
     value(
@@ -188,7 +195,8 @@ fn stands(right: &RangeDescriptor, changing: bool) -> Reply {
 const DONE: Reply = Reply::Outcome(Outcome::Swapped(true));
 
 /// An operator hears at once that no merge begins: of or with a system range, on a node that was given no
-/// wait, during a change of L's voters, and where L does not stand still. Nobody is asked about R then.
+/// wait, during a change of L's voters, while a split of L is open, and where L does not stand still. Nobody
+/// is asked about R then.
 #[test]
 fn a_request_is_refused_where_no_merge_can_begin() {
     let mut led = led(WAIT);
@@ -211,6 +219,15 @@ fn a_request_is_refused_where_no_merge_can_begin() {
     assert!(changing.changing());
     let busy = refused(SplitRefusal::ConfigurationChanging);
     assert_eq!(ask(&led, &changing, &request), busy);
+    let split = OpenSplit {
+        right: RangeId(8),
+        index: 3,
+        term: 1,
+    };
+    led.host.switching.open.set(led.left.range, vec![split]);
+    let open = refused(SplitRefusal::SplitOpen);
+    assert_eq!(ask(&led, &led.core, &request), open);
+    led.host.switching.open.set(led.left.range, Vec::new());
     let follower = Raft::new(
         ServerId(1),
         Configuration::of(&[ServerId(1)]),
@@ -382,14 +399,16 @@ fn how_the_right_range_stands_can_refuse_a_request() {
         descriptors: vec![led.left.encode(), right.encode()],
     };
     let changing = Reply::Outcome(Outcome::Refused(SplitRefusal::ConfigurationChanging));
+    let open = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
     let frozen = led.frozen(4, 5);
     let cases = [
-        (&apart, false, both(&apart)),
-        (&moved, false, both(&moved)),
-        (&frozen, false, both(&frozen)),
-        (&live, true, changing),
+        (stands(&apart, false), both(&apart)),
+        (stands(&moved, false), both(&moved)),
+        (stands(&frozen, false), both(&frozen)),
+        (stands(&live, true), changing),
+        (says(&live, false, true), open),
     ];
-    for (seq, (right, change, expected)) in (1..).zip(cases) {
+    for (seq, (said, expected)) in (1..).zip(cases) {
         let request = Command::RequestMerge { right: RIGHT.get() };
         asked_of(&led.host, &led.core, led.left.range, seq, request.clone());
         let (_, _, look) = led.one(
@@ -400,9 +419,38 @@ fn how_the_right_range_stands_can_refuse_a_request() {
         );
         led.answers(4, look, value(live.encode()));
         let (to, _, number) = led.one(seq * 1000 + 1, &led.status(NO_ATTEMPT));
-        assert!(led.answers(to, number, stands(right, change)).is_some());
+        assert!(led.answers(to, number, said.clone()).is_some());
         let answer = asked_of(&led.host, &led.core, led.left.range, seq, request);
-        assert_eq!(answer, (false, Some(expected)), "{right:?} {change}");
+        assert_eq!(answer, (false, Some(expected)), "{said:?}");
+    }
+}
+
+/// R can have another leader than the one that answered the operator's request, and its node can have a
+/// split of R on its list that has closed elsewhere. That leader refuses the freeze and says why. The next
+/// tick gives the attempt up, long before the wait is over. Where R is frozen for the attempt, the same
+/// answer changes nothing.
+// D-262
+#[test]
+fn an_attempt_whose_right_range_has_an_open_split_is_given_up_at_once() {
+    let abort = MergeAbort {
+        right: RIGHT.get(),
+        begun: 9,
+    };
+    let abort = Some(Entry::Abort(abort).command());
+    for (freeze, expected) in [(None, abort.clone()), (Some(4), abort), (Some(9), None)] {
+        let mut led = led(WAIT);
+        led.merges(9);
+        led.tick();
+        let (to, _, seq) = led.one(0, &Entry::Subsume(led.subsume(9)).command());
+        let refused = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
+        led.answers(to, seq, refused);
+        let (to, _, seq) = led.one(1, &led.status(9));
+        let right =
+            freeze.map_or_else(|| led.right(RangeState::Live), |begun| led.frozen(begun, 5));
+        led.answers(to, seq, says(&right, false, true));
+        led.tick();
+        let proposed = led.proposal().map(|(_, command)| command);
+        assert_eq!(proposed, expected, "{freeze:?}");
     }
 }
 
@@ -642,6 +690,7 @@ fn knows_all_frozen(led: &Led) {
         right: led.frozen(9, 5),
         frozen: true,
         changing: false,
+        open: false,
     });
     attempt.applied = led.left.voters.iter().map(|voter| (*voter, 5)).collect();
 }
@@ -1117,6 +1166,7 @@ fn a_request_for_what_the_tick_wants_no_more_is_dropped() {
             right: led.frozen(9, 5),
             frozen: true,
             changing: true,
+            open: false,
         });
         state.seq = 1;
     }
@@ -1243,6 +1293,7 @@ fn the_leader_of_a_frozen_range_asks_for_the_abort_until_it_hears_of_one() {
         status: Status {
             frozen: false,
             changing: false,
+            open: false,
             right: heir.clone(),
         },
         given_up: false,
