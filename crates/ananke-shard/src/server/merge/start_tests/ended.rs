@@ -3,7 +3,7 @@
 //! was away from before the entry, holds both ranges, and gets L's snapshot when it is back.
 // D-NNN
 
-use ananke_env::RangeRemovedCause;
+use ananke_env::{MismatchAt, RangeRemovedCause};
 
 use super::*;
 
@@ -246,32 +246,43 @@ fn on_the_disk(sim: &mut Sim, node: NodeId, open: Vec<OpenSplit>) -> Left {
 /// A key of R's old span, which the late copies write.
 const LATE: &[u8] = b"k7";
 
-/// A copy of a write that went out before the merge comes to both leaders, from the node `beside`.
-/// How often the first node has refused one behind the merge by then.
-fn a_late_copy_comes(sim: &mut Sim, node: NodeId, beside: NodeId, seq: u64) -> usize {
+/// The node `beside` sends `command` to the servers `to`, for L as it was at `generation`.
+fn asks(sim: &mut Sim, beside: NodeId, to: &'static [u64], request: (u64, u64, Command)) {
     let env = sim.env(beside);
-    env.clone().spawn("a late copy", async move {
-        // The fourth node, and a port of its own for each copy.
+    let (generation, seq, command) = request;
+    env.clone().spawn("a request", async move {
+        // The fourth node, and a port of its own for each request.
         let from = SocketAddr::new(at(4).ip(), 7100 + u16::try_from(seq).expect("a port"));
         let sock = env.net().bind(from).await.expect("a bind");
         let request = RangedRequest {
             range: L,
-            generation: FIRST_GENERATION,
+            generation,
             request: Request {
                 client: 77,
                 seq,
-                command: Command::Put {
-                    key: Bytes::from_static(LATE),
-                    value: Bytes::from_static(b"late"),
-                },
+                command,
             },
         };
-        for id in [2, 3] {
-            let sent = sock.send(at(id), request.encode()).await;
+        for id in to {
+            let sent = sock.send(at(*id), request.encode()).await;
             sent.expect("a send");
         }
     });
     sim.run_for(Duration::from_secs(1));
+}
+
+/// The write of a late copy.
+fn late() -> Command {
+    Command::Put {
+        key: Bytes::from_static(LATE),
+        value: Bytes::from_static(b"late"),
+    }
+}
+
+/// A copy of a write that went out before the merge comes to both leaders, from the node `beside`.
+/// How often the first node has refused one behind the merge by then.
+fn a_late_copy_comes(sim: &mut Sim, node: NodeId, beside: NodeId, seq: u64) -> usize {
+    asks(sim, beside, &[2, 3], (FIRST_GENERATION, seq, late()));
     let fenced = |record: &&TraceRecord| {
         matches!(
             record.event,
@@ -285,6 +296,25 @@ fn a_late_copy_comes(sim: &mut Sim, node: NodeId, beside: NodeId, seq: u64) -> u
     trace_of(sim, node).iter().filter(fenced).count()
 }
 
+/// L's generation by the last descriptor that `node` has stated.
+fn on_record(sim: &Sim, node: NodeId) -> u64 {
+    let trace = trace_of(sim, node);
+    let mut stated = trace.iter().rev().filter_map(|record| match record.event {
+        TraceEvent::RangeDescriptor {
+            range: 2,
+            generation,
+            ..
+        } => Some(generation),
+        _ => None,
+    });
+    stated.next().expect("L is there")
+}
+
+/// Whether `record` applies an entry of L.
+fn applies(record: &TraceRecord) -> bool {
+    matches!(record.event, TraceEvent::RaftApply { range: 2, .. })
+}
+
 /// Four things are left of a merge in the range that took the other in: the index of the last one, by
 /// which a leader sends no older snapshot; the records of the attempts that ended, R's among them; the
 /// splits whose right halves have no entry of their own yet; and the generation that the fence asks. A
@@ -293,7 +323,8 @@ fn a_late_copy_comes(sim: &mut Sim, node: NodeId, beside: NodeId, seq: u64) -> u
 ///
 /// The fence is asked in both. The other two run without one, so a copy of a write from before the
 /// merge gets into L's log. They write it, and the first node alone refuses it, by what the snapshot
-/// brought.
+/// brought. In the end the first node gets the lead, and a copy that comes to it is refused before it is an
+/// entry. That goes by the descriptor in the node's memory, which its start read back.
 #[test]
 fn what_a_merge_leaves_comes_with_the_snapshot_and_stays_behind_a_start() {
     let open = vec![OpenSplit {
@@ -346,6 +377,36 @@ fn what_a_merge_leaves_comes_with_the_snapshot_and_stays_behind_a_start() {
     sim.run_for(Duration::from_secs(5));
     let refused = a_late_copy_comes(&mut sim, node, beside, 2);
     assert_eq!(refused, 2, "after the start");
+    let generation = on_record(&sim, node);
+    asks(
+        &mut sim,
+        beside,
+        &[2, 3],
+        (generation, 3, Command::Transfer { to: 1 }),
+    );
+    let applied = |sim: &Sim| {
+        trace_of(sim, node)
+            .iter()
+            .filter(|one| applies(one))
+            .count()
+    };
+    let entries = applied(&sim);
+    asks(&mut sim, beside, &[1], (FIRST_GENERATION, 4, late()));
+    let trace = trace_of(&sim, node);
+    let turned_away = trace.iter().filter(|record| {
+        matches!(
+            record.event,
+            TraceEvent::RangeMismatchSent {
+                range: 2,
+                client: 77,
+                seq: 4,
+                at: MismatchAt::Receipt,
+                ..
+            }
+        )
+    });
+    assert_eq!(turned_away.count(), 1, "as the leader after the start");
+    assert_eq!(applied(&sim), entries, "and no entry of L comes of it");
     assert_eq!(fed(&sim), before, "no snapshot behind the start");
     crashes(&mut sim, node);
     let started = on_the_disk(&mut sim, node, Vec::new());
