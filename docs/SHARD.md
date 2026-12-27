@@ -1126,7 +1126,10 @@ differ it refuses the merge, and its answer names both sets, so that the operato
 which replica to move (D-208). The number of a request begins one attempt at most, as a
 write's number writes once (D-249): L's leader remembers it with the entry that began the
 attempt, and a copy that comes later hears how L stands. A request under a new number is a
-new try (D-261).
+new try (D-261). All requests for one merge that wait share one question to R's leader,
+however fast they come (ananke#420). Its answer can be older than a request that came while
+it was out. A merge may begin on it, since every entry asks again where it applies. A
+refusal may not, so such a request waits for the next answer.
 
 **1. `MergeBegin { right: R, right_generation: g_R, boundary: k, voters }` in L's log.**
 Each replica of L re-checks at its apply, at index `h`, that L is `Live`, that it still

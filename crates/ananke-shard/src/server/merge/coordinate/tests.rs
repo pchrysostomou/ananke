@@ -1,6 +1,7 @@
 //! The coordinator and what its task sends and hears, on one host and without a network.
 
 use ananke_env::sim::{Sim, SimEnv};
+use ananke_raft::apply::user_key;
 use ananke_raft::client::Response;
 use ananke_raft::types::Configuration;
 use ananke_raft::{Input, Message};
@@ -83,7 +84,15 @@ impl Led {
         (sent[0].0, sent[0].1, sent[0].2)
     }
 
+    /// The one request that an answer lets go on, where it does so for any.
     fn answers(&self, server: u64, seq: u64, reply: Reply) -> Option<Local> {
+        let mut go_on = self.told(server, seq, reply);
+        assert!(go_on.len() < 2, "one request at the most waits here");
+        go_on.pop()
+    }
+
+    /// All the requests that an answer lets go on.
+    fn told(&self, server: u64, seq: u64, reply: Reply) -> Vec<Local> {
         let answer = RangedResponse {
             range: RIGHT,
             response: Response {
@@ -93,6 +102,25 @@ impl Led {
             },
         };
         lock(&self.host.merges.state).heard(&answer, |peer| peer == ServerId(server))
+    }
+
+    /// What an operator hears next, and under which number.
+    fn heard(&self) -> Option<(u64, Reply)> {
+        let (_, bytes) = self.host.answers.remove_first(|_| true)?;
+        let answer = RangedResponse::decode(bytes).expect("it decodes");
+        Some((answer.response.seq, answer.response.reply))
+    }
+
+    /// An operator asks for the merge under `seq` and hears nothing at once.
+    fn asks(&self, seq: u64) {
+        let request = Command::RequestMerge { right: RIGHT.get() };
+        let said = asked_of(&self.host, &self.core, self.left.range, seq, request);
+        assert_eq!(said, (false, None), "request {seq}");
+    }
+
+    /// How many questions are asked for operators' requests.
+    fn questions(&self) -> usize {
+        lock(&self.host.merges.state).questions.len()
     }
 
     /// Hands the core what the tick asked of it, as the node does. Whether it took it.
@@ -583,6 +611,140 @@ fn a_request_that_is_on_its_way_back_is_not_given_up() {
     }
 }
 
+/// The question to meta where L ends at `kz`.
+fn look() -> Command {
+    let key = Bytes::from_static(b"kz");
+    Command::Lookup { key }
+}
+
+/// **All who want one merge share one question**, and each hears its own answer. One that comes while the
+/// question is out sends nothing. The first to come back begins the attempt and the others hear how L stands.
+// ananke#420
+#[test]
+fn requests_for_one_merge_share_one_question_and_each_is_answered() {
+    let mut led = led(WAIT);
+    led.asks(1);
+    let (to, _, seq) = led.one(0, &look());
+    led.asks(2);
+    assert!(led.sent(1).is_empty(), "nothing goes out for the second");
+    let live = led.right(RangeState::Live);
+    assert!(led.answers(to, seq, value(live.encode())).is_none());
+    let (to, _, seq) = led.one(2, &led.status(NO_ATTEMPT));
+    led.asks(3);
+    assert!(led.sent(3).is_empty(), "nor for the third");
+    assert_eq!(led.questions(), 1);
+    let go_on = led.told(to, seq, stands(&live, false));
+    assert_eq!(led.questions(), 0, "it has its answer");
+    let began: Vec<bool> = go_on.into_iter().map(|one| led.steps(one)).collect();
+    assert_eq!(began, [true, false, false], "one attempt");
+    let own = Reply::RangeMismatch {
+        descriptors: vec![led.left.encode()],
+    };
+    assert_eq!(led.heard(), Some((2, own.clone())));
+    assert_eq!(led.heard(), Some((3, own)));
+    assert_eq!(led.heard(), None, "the entry of the first answers it");
+    assert!(lock(&led.host.merges.state).requests.is_empty());
+}
+
+/// A refusal rests on nothing that R's leader can have said before the request came. Who came while meta was
+/// asked is refused by the answer of R's leader. Who came while that one was asked waits for one more answer,
+/// also where a later request has had the next question asked before this one was back.
+// ananke#420
+#[test]
+fn no_request_is_refused_by_an_answer_that_can_be_older() {
+    let refused = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
+    for later in [false, true] {
+        let mut led = led(WAIT);
+        let (live, status) = (led.right(RangeState::Live), led.status(NO_ATTEMPT));
+        let asks_leader = |led: &Led, millis: u64| {
+            let (to, _, seq) = led.one(millis, &look());
+            assert!(led.answers(to, seq, value(live.encode())).is_none());
+            let (to, _, seq) = led.one(millis + 1, &status);
+            (to, seq)
+        };
+        led.asks(1);
+        let (to, seq) = asks_leader(&led, 0);
+        led.asks(2);
+        let go_on = led.told(to, seq, says(&live, false, true));
+        assert_eq!(go_on.len(), 2);
+        let mut next = None;
+        if later {
+            led.asks(3);
+            next = Some(asks_leader(&led, 10));
+        }
+        for one in go_on {
+            assert!(!led.steps(one));
+        }
+        assert_eq!(led.heard(), Some((1, refused.clone())));
+        assert_eq!(led.heard(), None, "the second waits, and so does a third");
+        let (to, seq) = next.unwrap_or_else(|| asks_leader(&led, 10));
+        let mut go_on = led.told(to, seq, says(&live, false, true)).into_iter();
+        assert!(!led.steps(go_on.next().expect("the second")));
+        assert_eq!(led.heard(), Some((2, refused.clone())), "later {later}");
+        assert_eq!(go_on.count(), usize::from(later));
+    }
+}
+
+/// Requests that keep coming put no deadline off, and a question lives as long as somebody waits for it: it goes with
+/// the last one, whether that is given up or its office is over.
+// ananke#420
+#[test]
+fn a_question_goes_with_the_last_request_that_waits() {
+    for keeps_office in [true, false] {
+        let led = led(WAIT);
+        let mut numbers = Vec::new();
+        for tick in 0..50 {
+            led.asks(1 + tick);
+            numbers.extend(led.sent(10 * tick).into_iter().map(|sent| sent.2));
+            led.tick();
+        }
+        assert_eq!(
+            numbers, [numbers[0]; 5],
+            "one question, once in each deadline"
+        );
+        if keeps_office {
+            for given_up in 1..=50 {
+                assert_eq!(led.questions(), 1, "request {given_up} waits");
+                while led.host.answers.is_empty() {
+                    led.tick();
+                }
+                assert_eq!(led.heard().map(|(seq, _)| seq), Some(given_up));
+            }
+        } else {
+            for asked in lock(&led.host.merges.state).requests.values_mut() {
+                asked.term -= 1;
+            }
+            led.tick();
+        }
+        assert_eq!(led.questions(), 0);
+        assert!(led.sent(2000).is_empty(), "and nobody is asked any more");
+    }
+}
+
+/// Meta knows R by the key at which L ends. Where that has moved, the next request has R looked up at the new end, for
+/// all who wait.
+// ananke#420
+#[test]
+fn a_question_follows_the_end_of_the_left_range() {
+    let mut led = led(WAIT);
+    led.asks(1);
+    let (to, _, old) = led.one(0, &look());
+    led.left.end = user_key(b"kp");
+    lock(&led.host.descriptors).insert(led.left.range, led.left.clone());
+    led.asks(2);
+    let key = Bytes::from_static(b"kp");
+    let (_, _, new) = led.one(1, &Command::Lookup { key });
+    let live = led.right(RangeState::Live);
+    assert!(led.answers(to, old, value(live.encode())).is_none());
+    assert!(
+        led.sent(2).is_empty(),
+        "an answer about the old end says nothing"
+    );
+    assert!(led.answers(to, new, value(live.encode())).is_none());
+    let (to, _, seq) = led.one(3, &led.status(NO_ATTEMPT));
+    assert_eq!(led.told(to, seq, stands(&live, false)).len(), 2);
+}
+
 /// Nothing tells the node to begin a coordinator: an attempt that applies after its leader took office has
 /// one at the next tick, each attempt has one, and a leader of a new term has a new one.
 #[test]
@@ -1048,8 +1210,8 @@ fn a_number_begins_one_attempt_however_late_a_copy_of_the_request_comes() {
             led.answers(to, seq, value(right.encode()));
         }
         let asked = led.sent(millis + 1);
-        let goes_on = |(to, _, seq, _)| led.answers(to, seq, stands(right, false));
-        asked.into_iter().filter_map(goes_on).collect()
+        let go_on = |(to, _, seq, _)| led.told(to, seq, stands(right, false));
+        asked.into_iter().flat_map(go_on).collect()
     };
     for seq in [1, 1, 2] {
         assert_eq!(ask(&led, seq), (false, None));
