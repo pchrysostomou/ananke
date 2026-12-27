@@ -61,7 +61,8 @@ pub const ANSWERED_WITHIN: Duration = Duration::from_millis(1_500);
 /// are let go for runs that nobody has seen.
 pub const MOST_OFFICES: usize = 5;
 /// The same in [`run_long`]. Seeds 0 to 9,999 have five at most, and 25 at least where an
-/// acknowledged chunk counts for nothing.
+/// acknowledged chunk counts for nothing and a stream is of one office. Where the stream outlives
+/// its office it is 17 at least, on seeds 0 to 999.
 pub const MOST_OFFICES_LONG: usize = 6;
 /// How long R's snapshot streams in [`run_long`], at least: ten windows of check quorum.
 pub const LONG_STREAM: Duration = Duration::from_secs(1);

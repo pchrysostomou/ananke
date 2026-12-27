@@ -3380,7 +3380,9 @@ fn a_long_right_half_costs_offices_where_an_acknowledged_chunk_keeps_none() {
 
 /// ananke#410: the same with a disk so slow on the node that is left that no office is sure to see
 /// a chunk acknowledged ([`SLOW_DISKS`]). On every seed R answers a write all the same, since the
-/// stream that gives it its second copy goes on from one office to the next.
+/// stream that gives it its second copy goes on from one office to the next. At 5 ms the node before
+/// answers on every seed too, within 4.7 s, so that speed is a measure and no proof. At 10 ms it
+/// answers within 12 s on 155 of 1,000 seeds.
 // D-NNN
 #[test]
 fn a_range_with_one_copy_on_a_slow_disk_comes_back_over_however_many_offices() {

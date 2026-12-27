@@ -1,6 +1,10 @@
 //! A stream outlives the office that opened it: the leader's half, and both halves over one stream
 //! (D-NNN, ananke#410).
 
+use std::collections::BTreeSet;
+
+use ananke_raft::snapshot::{Repair, repair_writes};
+
 use super::*;
 
 /// The leader's task, which streams R2's snapshot at [`AT`], and whether it is in office there.
@@ -404,5 +408,149 @@ fn a_stream_over_two_offices_names_the_splits_that_were_open_at_its_opening() {
             let open = open_splits::decode(open.clone()).expect("the names");
             assert_eq!(open, [], "a stream that begins now");
         });
+    }
+}
+
+/// How the store that a leader gets after it lost its own differs from the lost one, and what
+/// comes late.
+#[derive(Clone, Copy, Debug)]
+struct Lost {
+    /// Bytes of the first user key's value, which moves every place where a table can end.
+    first: usize,
+    /// Whether the new store has the range in one table, and so fewer files than the lost one.
+    fewer: bool,
+    /// How many chunks of the lost take the follower has.
+    had: usize,
+    /// Whether the follower's last answer about the lost take reaches the new stream.
+    late: bool,
+    /// Whether the replica left the node and was made there again. Then it is the lost store that
+    /// had been repaired once, and the new one has no such record. Otherwise the new one has it.
+    back: bool,
+}
+
+/// A leader loses its store between two of its offices and gets the range back. Its new store
+/// numbers its takes from 1 again, so its take at the same index has the name of the lost one, and
+/// the follower goes on in the assembly that it has. The tables of the two takes, how many of the
+/// range's keys the follower has in the end, and `None` where it gets none.
+async fn over_a_lost_store<E: Environment>(
+    env: E,
+    (variants, engine): (NodeVariants, EngineVariant),
+    lost: Lost,
+) -> ([Vec<u64>; 2], Option<(Index, usize)>) {
+    let has = Has::Placeholder;
+    let (mut receiver, _to, _asked, heard) = receiver_at(&env, engine, 7000, has).await;
+    receiver.variants = variants;
+    receiver.plan = Snapshots::new(receiver.engine_dir.clone(), receiver.id, 8, variants);
+    let mut tables = Vec::new();
+    let mut last = None;
+    for (dir, port, term, vote) in [
+        (LEADER_DIR, 7100, 4, None),
+        ("/anewer", 7300, 6, Some(ServerId(1))),
+    ] {
+        let anew = term == 6;
+        let mut disk = small_tables(dir);
+        if anew && lost.fewer {
+            disk = ananke_storage::EngineConfig::new(PathBuf::from(dir));
+        }
+        let (mut leader, from, _raft, sent) = task_at(&env, disk, port, R2, &[range()]).await;
+        leader.variants = variants;
+        fill(&from, lost.first).await;
+        let promised = ananke_raft::core::Persist {
+            term,
+            vote,
+            truncate_from: None,
+            append: Vec::new(),
+            config: None,
+            compact_to: None,
+            settled: false,
+        };
+        from.persist(&promised).await.expect("a persist");
+        if anew != lost.back {
+            let repair = Repair {
+                term,
+                vote,
+                tail: Vec::new(),
+                quarantined: true,
+                settled: false,
+                incarnation: 77,
+            };
+            let voters = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+            let (prefix, aside) = (from.prefix(), BTreeSet::new());
+            let batch = repair_writes(prefix, &repair, AT.0, AT.1, &voters, &aside);
+            from.engine().write(batch, true).await.expect("the repair");
+        }
+        tables.push(take(&env, &from, dir, TAKES[0]).await);
+        let offices = Offices::default();
+        offices.set(R2, Some(term));
+        leader.offices = Some(offices);
+        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+        if let Some(late) = last.take().filter(|_| lost.late) {
+            leader.response(R2, FOLLOWER, late).await;
+        }
+        for _ in 0..if anew { ROUNDS } else { lost.had } {
+            let Some(chunk) = arriving(&env, &sent).await.pop() else {
+                break;
+            };
+            receiver.chunk(R2, asker(FOLLOWER), chunk).await;
+            let Some(answer) = arriving(&env, &heard).await.pop() else {
+                break;
+            };
+            last = Some(answer.clone());
+            leader.response(R2, FOLLOWER, answer).await;
+        }
+    }
+    let tables = [tables.remove(0), tables.remove(0)];
+    (tables, installed(&receiver).await)
+}
+
+/// The name of a stream does not tell a new store's take from the lost one's, and nothing goes
+/// wrong by it: the follower ends with the whole range, and the stream ends. The new sender sends
+/// each file from its first byte. So what stays of the lost take is a table that the new one has
+/// not, which no manifest names, the end of a longer one, and the tables that a late answer has
+/// the sender pass over.
+///
+/// The last of these would lose keys: where the lost take's first table ends sooner than the new
+/// one's, what lies between is in neither. The engine refuses a table that its manifest does not
+/// describe, and the stream starts over. An engine that does not ask lets such a store in.
+///
+/// Before D-NNN the leader's term was part of the name, and kept the two apart.
+// D-NNN: a stream outlives the office that opened it. D-233: the engine compares.
+#[test]
+fn a_take_under_the_name_of_a_lost_one_is_installed_whole() {
+    let one_office = NodeVariants::of(&[NodeVariant::StreamOfOneOffice]);
+    let correct = NodeVariants::correct();
+    for (server, whole) in [
+        ((correct, EngineVariant::Correct), true),
+        ((one_office, EngineVariant::Correct), true),
+        ((correct, EngineVariant::OpenIgnoresEntry), false),
+        ((one_office, EngineVariant::OpenIgnoresEntry), true),
+    ] {
+        let (mut runs, mut differ, mut wrong) = (0, 0, Vec::new());
+        for first in (1..=80).step_by(4) {
+            for kind in 0..8 {
+                for had in 1..=4 {
+                    let lost = Lost {
+                        first,
+                        fewer: kind & 1 != 0,
+                        had,
+                        late: kind & 2 != 0,
+                        back: kind & 4 != 0,
+                    };
+                    let ((tables, end), _) =
+                        on_a_node(move |env| over_a_lost_store(env, server, lost));
+                    let [older, newer] = &tables;
+                    runs += 1;
+                    differ += usize::from(older != newer);
+                    if end.is_none_or(|(_, keys)| keys != KEYS) {
+                        assert!(lost.late && lost.back, "{server:?}: {lost:?}: {end:?}");
+                        wrong.push((lost, end));
+                    }
+                }
+            }
+        }
+        let mixed = wrong.len();
+        println!("{server:?}: {runs} runs, other tables in {differ}, not whole in {mixed}");
+        assert_eq!(differ, runs, "the two takes have other tables in every run");
+        assert_eq!(wrong.is_empty(), whole, "{server:?}: {:?}", wrong.first());
     }
 }
