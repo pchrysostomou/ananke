@@ -560,11 +560,12 @@ fn an_attempt_is_given_up_after_its_wait_and_then_the_right_range_is_freed() {
         begun: 9,
     };
     assert_eq!(command, Entry::Abort(abort).command());
-    // The core had no time for it before the next tick, which asks again. Only that one counts.
+    // The core had no time for it before the next tick, which asks again. The first one still counts,
+    // and with it the later one is done.
     led.tick();
     let (again, _) = led.proposal().expect("the core has not taken it");
-    assert!(!led.steps(local), "a later tick has asked again");
-    assert!(led.steps(again));
+    assert!(led.steps(local), "the tick wants the same");
+    assert!(!led.steps(again), "one is in the log");
     led.tick();
     assert!(led.proposal().is_none(), "once in a term");
     assert!(
@@ -798,9 +799,8 @@ fn the_trace_says_which_attempt_a_proposal_ends() {
             assert_eq!(early.term(), led.core.term());
             led.core = early;
         }
-        assert!(!led.steps(late), "the tick has asked again since");
         assert_eq!(led.ends(), []);
-        assert!(led.steps(local));
+        assert!(led.steps(late), "the tick wants the same");
         let expected = TraceEvent::RangeMergeProposed {
             server: 1,
             range: led.left.range.get(),
@@ -811,8 +811,108 @@ fn the_trace_says_which_attempt_a_proposal_ends() {
             term: led.core.term(),
             own_term_applied,
         };
+        assert_eq!(led.ends(), [expected.clone()]);
+        assert!(!led.steps(local), "one is in the log");
         assert_eq!(led.ends(), [expected]);
     }
+}
+
+/// The node has applied the abort of the attempt that froze its range.
+fn abort_is_here(led: &Led) {
+    let replica = Arc::new(Mutex::new(Replica::new()));
+    lock(&replica).given_up.push(AbortRecord {
+        left: RIGHT.get(),
+        left_start: ananke_raft::apply::user_key(b"a"),
+        begun: 4,
+    });
+    lock(&led.host.replicas).insert(RIGHT, replica);
+}
+
+/// **A busy core appends it too.** It comes to each request of the tick one tick late, and the tick has
+/// asked again by then. That goes for the abort and for the `Unfreeze` of a frozen range. Of all the
+/// requests one is appended.
+#[test]
+fn what_waits_for_longer_than_a_tick_is_appended_once() {
+    for frozen in [false, true] {
+        let mut led = led(WAIT);
+        if frozen {
+            frozen_at(&mut led);
+            abort_is_here(&led);
+        } else {
+            led.merges(9);
+        }
+        for _ in 0..=WAIT {
+            led.tick();
+        }
+        let first = led.core.last_index() + 1;
+        let taken = (0..200).position(|_| {
+            led.tick();
+            let (oldest, _) = led.proposal().expect("the tick asks for it");
+            led.steps(oldest)
+        });
+        assert!(taken.is_some(), "frozen {frozen}: none in 200 ticks");
+        assert_eq!(led.core.last_index(), first);
+        while let Some((later, _)) = led.proposal() {
+            assert!(!led.steps(later), "frozen {frozen}: one is in the log");
+        }
+        led.tick();
+        assert!(led.proposal().is_none(), "frozen {frozen}: once in a term");
+    }
+}
+
+/// Requests for one act do not stand for another. No request for `Merge` is appended once the tick asks for
+/// the abort, and none for the abort once the attempt is over.
+#[test]
+fn a_request_for_what_the_tick_wants_no_more_is_dropped() {
+    let mut led = led(WAIT);
+    led.merges(9);
+    for _ in 0..WAIT {
+        led.tick();
+    }
+    assert!(led.proposal().is_none(), "the bound has not passed");
+    let (range, term) = (led.left.range, led.core.term());
+    let merge = merge::Merge {
+        right: led.frozen(9, 5),
+        begun: 9,
+        right_index: 5,
+    };
+    {
+        // As a coordinator that completes would have asked. Its numbers go past the largest.
+        let mut state = lock(&led.host.merges.state);
+        let attempt = state.attempts.get_mut(&(range, 9)).expect("L merges");
+        let asks = Asks::with(Some(Asks::with(None, u64::MAX - 1)), 1);
+        attempt.proposal = Some((asks, Act::Merge(merge)));
+        attempt.stands.push(Status {
+            right: led.frozen(9, 5),
+            frozen: true,
+            changing: true,
+        });
+        state.seq = 1;
+    }
+    let numbers = [u64::MAX - 2, u64::MAX - 1, u64::MAX, 0, 1, 2, 3, 4];
+    let wanted = |led: &Led| -> Vec<u64> {
+        let wants = |number: &u64| led.host.merges.wants(range, term, *number);
+        numbers.into_iter().filter(wants).collect()
+    };
+    assert_eq!(wanted(&led), [u64::MAX - 1, u64::MAX, 0, 1]);
+    led.tick();
+    assert_eq!(wanted(&led), [2], "the abort in the place of `Merge`");
+    led.tick();
+    assert_eq!(wanted(&led), [2, 3]);
+    let (first, _) = led.proposal().expect("the abort");
+    let (second, _) = led.proposal().expect("the core has not taken it");
+    // The abort of an earlier leader applies in the meantime.
+    let replica = led.host.replica(range).expect("L is here");
+    lock(&replica).given_up.push(AbortRecord {
+        left: range.get(),
+        left_start: led.left.start.clone(),
+        begun: 9,
+    });
+    led.becomes(RangeState::Live);
+    led.tick();
+    assert_eq!(led.attempts(), [9], "R is to be freed");
+    assert!(!led.steps(first) && !led.steps(second), "it is over");
+    assert_eq!(led.ends(), []);
 }
 
 /// A node that was given no wait gives up at once the attempt that it finds, but not before it has
@@ -950,8 +1050,8 @@ fn the_leader_of_a_frozen_range_asks_for_the_abort_until_it_hears_of_one() {
     assert_eq!(command, thawed());
     led.tick();
     let (local, _) = led.proposal().expect("the core has not taken it");
-    assert!(!led.steps(late), "a later tick has asked again");
-    assert!(led.steps(local));
+    assert!(led.steps(late), "the tick wants the same");
+    assert!(!led.steps(local), "one is in the log");
     led.tick();
     assert!(led.proposal().is_none(), "once in a term");
     assert!(led.sent(9000).is_empty(), "nobody is asked any more");

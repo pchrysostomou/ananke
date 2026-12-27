@@ -108,6 +108,34 @@ struct State {
     thaws: BTreeMap<RangeId, Thaw>,
 }
 
+/// The numbers under which the tick has asked its own core for one act, from the first to the last.
+///
+/// The tick asks again under a new number until the core has appended the entry. A core whose persist is
+/// outstanding keeps its node's own requests in order, and each write that it takes closes that queue
+/// again. So under load a request can wait for longer than a tick. If the last number alone counted,
+/// each request would be too old when its turn comes, and the core would never append one. So all of them
+/// count for as long as the tick wants the same act.
+#[derive(Clone, Copy, Debug)]
+struct Asks {
+    first: u64,
+    last: u64,
+}
+
+impl Asks {
+    /// `number` is the last one now, after those `before` it that asked for the same.
+    fn with(before: Option<Self>, number: u64) -> Self {
+        Self {
+            first: before.map_or(number, |asks| asks.first),
+            last: number,
+        }
+    }
+
+    /// Counted from the first: a run's numbers begin anywhere, and zero follows the largest.
+    const fn contain(self, number: u64) -> bool {
+        number.wrapping_sub(self.first) <= self.last.wrapping_sub(self.first)
+    }
+}
+
 /// An attempt in the hands of this node, which leads L in `term`.
 struct Attempt {
     term: Term,
@@ -117,8 +145,8 @@ struct Attempt {
     /// How far each replica of R has said that it has applied.
     applied: Vec<(ServerId, Index)>,
     errand: Errand,
-    /// The last thing that the tick asked its own core to append, by the number of the request.
-    proposal: Option<(u64, Act)>,
+    /// What the last tick asked its own core to append, and the numbers of the requests for it.
+    proposal: Option<(Asks, Act)>,
     /// R's leader has answered the `Unfreeze`, so that has applied.
     freed: bool,
 }
@@ -147,8 +175,9 @@ struct Thaw {
     errands: Vec<Errand>,
     /// The records that the answers told of.
     records: Vec<AbortRecord>,
-    /// The number under which the tick last asked its own core to append the `Unfreeze`.
-    proposal: Option<u64>,
+    /// The numbers under which the tick has asked its own core to append the `Unfreeze`. It is the
+    /// same one for as long as this freeze lasts.
+    proposal: Option<Asks>,
     /// The core has appended it.
     proposed: bool,
 }
@@ -494,8 +523,13 @@ impl Merges {
     }
 
     /// Whether the tick still wants the proposal that it asked of its own core under `seq`, with `range`
-    /// led in `term`. One from an earlier office is dropped, and so is one that a later tick has
-    /// asked for again.
+    /// led in `term`. One that a later tick has asked for again is as good as the later one ([`Asks`]).
+    /// One from an earlier office is dropped, and so is one for an act that the last tick did not want.
+    ///
+    /// The rule is the same for every entry that the tick proposes: the abort, the `Unfreeze` of a
+    /// frozen range, and also `Merge`, which no coordinator proposes yet. Every request for it that
+    /// counts carries the entry that the last tick wanted. Once the tick asks for the abort in its
+    /// place, no request for `Merge` counts any more.
     pub(in crate::server) fn wants(&self, range: RangeId, term: Term, seq: u64) -> bool {
         let state = lock(&self.state);
         let of_a_merge = state.attempts.iter().any(|((left, _), attempt)| {
@@ -504,18 +538,18 @@ impl Merges {
                 && attempt
                     .proposal
                     .as_ref()
-                    .is_some_and(|(asked, _)| *asked == seq)
+                    .is_some_and(|(asks, _)| asks.contain(seq))
         });
-        let of_a_thaw = state
-            .thaws
-            .get(&range)
-            .is_some_and(|thaw| thaw.term == term && thaw.proposal == Some(seq));
+        let of_a_thaw = state.thaws.get(&range).is_some_and(|thaw| {
+            thaw.term == term && thaw.proposal.is_some_and(|asks| asks.contain(seq))
+        });
         of_a_merge || of_a_thaw
     }
 
     /// The core of `range` has appended what the tick asked for under `seq`. A coordinator goes by this
-    /// and not by what it asked for, since a core can refuse a proposal. Where the entry ends an
-    /// attempt, this gives back the record of that, for the trace.
+    /// and not by what it asked for, since a core can refuse a proposal. The other requests for the
+    /// same entry do not count any more, so at most one is appended. Where the entry ends an attempt,
+    /// this gives back the record of that, for the trace.
     pub(in crate::server) fn proposed(
         &self,
         range: RangeId,
@@ -526,7 +560,7 @@ impl Merges {
         let mut state = lock(&self.state);
         if let Some(thaw) = state.thaws.get_mut(&range)
             && thaw.term == term
-            && thaw.proposal.take_if(|asked| *asked == seq).is_some()
+            && thaw.proposal.take_if(|asks| asks.contain(seq)).is_some()
         {
             thaw.proposed = true;
         }
@@ -537,7 +571,7 @@ impl Merges {
                 if *left != range || attempt.term != term {
                     return None;
                 }
-                let (_, act) = attempt.proposal.take_if(|(asked, _)| *asked == seq)?;
+                let (_, act) = attempt.proposal.take_if(|(asks, _)| asks.contain(seq))?;
                 attempt.coordinator.proposed(&act);
                 Some((*begun, act))
             })?;
@@ -806,6 +840,8 @@ impl<E: Environment> ServerHost<E> {
             return;
         }
         let mut want = None;
+        // What this tick does not ask for again is not wanted any more.
+        let before = attempt.proposal.take();
         for act in acts {
             let proposal = match &act {
                 Act::Freeze(subsume) => {
@@ -825,7 +861,9 @@ impl<E: Environment> ServerHost<E> {
             };
             if let Some(entry) = proposal {
                 let number = self.append_own(state, range, entry.command());
-                attempt.proposal = Some((number, act));
+                let same = before.as_ref().filter(|(_, asked)| *asked == act);
+                let asks = Asks::with(same.map(|(asks, _)| *asks), number);
+                attempt.proposal = Some((asks, act));
             }
         }
         let wakes = attempt.errand.turn_to(want);
@@ -896,7 +934,8 @@ impl<E: Environment> ServerHost<E> {
         {
             thaw.errands.clear();
             let command = Entry::Unfreeze(unfreeze).command();
-            thaw.proposal = Some(self.append_own(state, own.range, command));
+            let number = self.append_own(state, own.range, command);
+            thaw.proposal = Some(Asks::with(thaw.proposal, number));
         }
         state.thaws.insert(own.range, thaw);
         if wakes {
