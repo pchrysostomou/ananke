@@ -65,9 +65,9 @@ fn proposed_after(run: &Report) -> Vec<Duration> {
 /// open split.
 // D-NNN
 fn waits<'a>(what: &str, runs: impl Iterator<Item = &'a Shown>) {
-    let (mut times, mut open) = (Vec::new(), 0);
+    let (mut times, mut open) = (Vec::<Duration>::new(), 0);
     for run in runs {
-        times.extend(&run.proposed);
+        times.extend(run.waited.iter().copied());
         open += run.split_open;
     }
     times.sort_unstable();
@@ -105,7 +105,7 @@ struct Shown {
     /// From the begin of each completed attempt until its coordinator proposed the `Merge`. An attempt is given
     /// up where this would be longer than the coordinator's wait.
     // D-NNN
-    proposed: Vec<Duration>,
+    waited: Vec<Duration>,
     /// How many of the operator's requests a leader refused since the range had an open split.
     // D-NNN
     split_open: usize,
@@ -231,7 +231,7 @@ fn read(Attempt { run, lost, next }: &Attempt, attempts: usize) -> Result<Shown,
         Some(nodes.values().max()?.duration_since(*at))
     };
     Ok(Shown {
-        proposed: proposed_after(run),
+        waited: proposed_after(run),
         split_open: run.split_open,
         ends: ended.values().map(|(_, end)| *end).collect(),
         ready: began.iter().filter_map(ready).collect(),
