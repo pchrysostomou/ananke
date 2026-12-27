@@ -151,6 +151,9 @@ pub(super) struct Replica {
     term: u64,
     leads: bool,
     quarantined: bool,
+    /// The generation of the last descriptor that it has applied.
+    // PROPOSED(D-NNN)
+    generation: u64,
     live: bool,
     /// Whether it has taken a change on and not proposed it yet.
     accepted: bool,
@@ -194,10 +197,12 @@ impl Replica {
             TraceEvent::RangeReplicaCreated { .. } => self.placeholder = true,
             TraceEvent::RangeCreated {
                 cause,
+                generation,
                 floor_term,
                 voters,
                 ..
             } => {
+                self.generation = *generation;
                 self.live = true;
                 self.placeholder = false;
                 self.voters.clone_from(voters);
@@ -212,7 +217,12 @@ impl Replica {
                     self.term = *floor_term;
                 }
             }
-            TraceEvent::RangeDescriptor { state, .. } => self.live = *state == RangeState::Live,
+            TraceEvent::RangeDescriptor {
+                generation, state, ..
+            } => {
+                self.generation = *generation;
+                self.live = *state == RangeState::Live;
+            }
             TraceEvent::RaftRecovered { term, state, .. } => {
                 self.held = true;
                 self.placeholder = false;
@@ -290,6 +300,7 @@ impl Replica {
         ReplicaSummary {
             range: RangeId(range),
             term: self.term,
+            generation: self.generation,
             leads: self.leads,
             quarantined: self.quarantined,
             changing: self.accepted || self.joint || self.configured_at > self.commit,
@@ -334,11 +345,17 @@ impl Replica {
                     .into_iter()
                     .filter(|(_, said, is)| said != is)
                     .map(|(what, said, is)| format!("{what}: {said}, and the trace says {is}"));
-                let term = (said.term != is.term)
-                    .then(|| format!("term {}, and the trace says {}", said.term, is.term));
+                let numbers = [
+                    ("term", said.term, is.term),
+                    ("generation", said.generation, is.generation),
+                ];
+                let numbers = numbers
+                    .into_iter()
+                    .filter(|(_, said, is)| said != is)
+                    .map(|(what, said, is)| format!("{what} {said}, and the trace says {is}"));
                 let ends = (said.swaps != is.swaps)
                     .then(|| format!("swaps {:?}, and the trace says {:?}", said.swaps, is.swaps));
-                let wrong: Vec<String> = term.into_iter().chain(flags).chain(ends).collect();
+                let wrong: Vec<String> = numbers.chain(flags).chain(ends).collect();
                 format!("says of range {range} {}", wrong.join("; "))
             }
             (Some(_), None) => format!(

@@ -699,6 +699,7 @@ mod tests {
         let follows = |range, term| ReplicaSummary {
             range: RangeId(range),
             term,
+            generation: 1,
             leads: false,
             quarantined: false,
             changing: false,

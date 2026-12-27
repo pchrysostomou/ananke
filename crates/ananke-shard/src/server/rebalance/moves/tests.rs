@@ -72,6 +72,7 @@ impl Round {
             let replica = ReplicaSummary {
                 range: RANGE,
                 term: self.leader.map_or(6, |(_, term)| term),
+                generation: self.held.as_ref().map_or(5, |held| held.generation),
                 leads,
                 quarantined: false,
                 changing: leads && self.changing,

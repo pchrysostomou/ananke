@@ -1312,15 +1312,15 @@ impl<E: Environment> ServerHost<E> {
     /// read one after the other, since another task may hold one while it waits for the other.
     // D-246
     fn summary(&self, cores: &Cores) -> NodeSummary {
-        let live = |held: &RangeDescriptor| held.state == RangeState::Live;
+        let said = |held: &RangeDescriptor| (held.generation, held.state == RangeState::Live);
         let described: BTreeMap<_, _> = lock(&self.descriptors)
             .iter()
-            .map(|(range, held)| (*range, live(held)))
+            .map(|(range, held)| (*range, said(held)))
             .collect();
         let held: BTreeSet<_> = lock(&self.stores).keys().copied().collect();
         NodeSummary::read(cores, self.on_a_reseed, |range| {
             let held = held.contains(&range);
-            held.then(|| described.get(&range).copied().unwrap_or(false))
+            held.then(|| described.get(&range).copied().unwrap_or((0, false)))
         })
     }
 

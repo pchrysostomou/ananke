@@ -11,12 +11,12 @@
 //! hand-over on the strength of it looks again before anything changes (D-163).
 //!
 //! The bytes are the node's flags (1), how many replicas follow (4), and for each replica, by
-//! ascending range id, the range's id (8), the replica's term (8) and its flags (1). Where the flags
-//! say that a change swaps one voter for another, the voter that leaves (8) and the one that comes
-//! (8) follow. Integers are little-endian. A flag that this build does not know is refused and not
-//! passed over: the asker would not know what it missed.
+//! ascending range id, the range's id (8), the replica's term (8), the generation of its descriptor
+//! (8) and its flags (1). Where the flags say that a change swaps one voter for another, the voter
+//! that leaves (8) and the one that comes (8) follow. Integers are little-endian. A flag that this
+//! build does not know is refused and not passed over: the asker would not know what it missed.
 // D-246
-// PROPOSED(D-NNN): the two ends of a change.
+// PROPOSED(D-NNN): the two ends of a change, and the generation.
 
 use std::io;
 
@@ -31,7 +31,7 @@ use crate::round::Cores;
 /// The bytes before the replicas: the node's flags and the count.
 const HEADER: usize = 1 + 4;
 /// The bytes of one replica.
-const RECORD: usize = 8 + 8 + 1;
+const RECORD: usize = 8 + 8 + 8 + 1;
 /// The bytes behind it, where a change swaps one voter for another.
 const ENDS: usize = 8 + 8;
 /// The bytes of the packet around an answer: a
@@ -39,12 +39,17 @@ const ENDS: usize = 8 + 8;
 const ENVELOPE: usize = 32;
 
 /// How many replicas one answer can name: as many as fit in the largest frame that a socket
-/// takes. SHARD.md §4's ten thousand ranges need about one hundredth of it, and twice as much if
-/// every one of them changes a voter.
+/// takes. SHARD.md §4's ten thousand ranges need 250 kB of its 16 MiB, and 410 kB if every one of
+/// them changes a voter.
 pub const MOST_REPLICAS: usize = (MAX_FRAME_LEN - ENVELOPE - HEADER) / RECORD;
 
 /// The node's one flag.
 const RESEEDED: u8 = 1;
+/// Beside it in the same byte, in every answer: the replicas have their generations. An answer without
+/// it is of the form before, 17 bytes a replica, and is refused. Its length alone would not tell: a
+/// replica with a change and one without were as long together as two are now.
+// PROPOSED(D-NNN)
+const WITH_GENERATIONS: u8 = 1 << 1;
 
 const LEADS: u8 = 1;
 const QUARANTINED: u8 = 1 << 1;
@@ -62,6 +67,10 @@ pub struct ReplicaSummary {
     /// The replica's term. Of two nodes that say they lead the range, the one with the later
     /// term is right.
     pub term: Term,
+    /// The generation of the last descriptor that it has applied, 0 where it has applied none. If
+    /// the replica leads its range, a record of the range with an earlier one is old.
+    // PROPOSED(D-NNN)
+    pub generation: u64,
     /// Whether it leads its range. It says so of itself, by its own role, and not of the leader
     /// that it last heard of.
     pub leads: bool,
@@ -137,19 +146,21 @@ fn bad(what: &str) -> io::Error {
 impl NodeSummary {
     /// What `cores` say now, on a node whose engine a re-seed built or not.
     ///
-    /// `live` is the word of the node's tables for a range: whether the last descriptor that its
-    /// replica has applied is live, false where there is none, and `None` where they have the
-    /// replica no more. Its state is deleted then, and its core is about to go.
+    /// `described` is the word of the node's tables for a range: the generation of the last
+    /// descriptor that its replica has applied, and whether that one is live. It is 0 and false where
+    /// there is none, and `None` where they have the replica no more. Its state is deleted then, and
+    /// its core is about to go.
     pub(crate) fn read(
         cores: &Cores,
         reseeded: bool,
-        live: impl Fn(RangeId) -> Option<bool>,
+        described: impl Fn(RangeId) -> Option<(u64, bool)>,
     ) -> Self {
         let replicas = cores.ranges().filter_map(|range| {
-            let live = live(range)?;
+            let (generation, live) = described(range)?;
             cores.core(range).map(|core| ReplicaSummary {
                 range,
                 term: core.term(),
+                generation,
                 leads: core.role() == Role::Leader,
                 quarantined: core.quarantined(),
                 changing: core.changing(),
@@ -176,11 +187,12 @@ impl NodeSummary {
         }
         let count = u32::try_from(self.replicas.len()).expect("a frame's replicas fit u32");
         let mut out = BytesMut::with_capacity(length);
-        out.put_u8(if self.reseeded { RESEEDED } else { 0 });
+        out.put_u8(WITH_GENERATIONS | if self.reseeded { RESEEDED } else { 0 });
         out.put_u32_le(count);
         for replica in &self.replicas {
             out.put_u64_le(replica.range.get());
             out.put_u64_le(replica.term);
+            out.put_u64_le(replica.generation);
             out.put_u8(replica.flags());
             if let Some((leaves, comes)) = replica.swaps {
                 out.put_u64_le(leaves.0);
@@ -202,7 +214,10 @@ impl NodeSummary {
             return Err(bad("node summary cut short"));
         }
         let node = bytes.get_u8();
-        if node & !RESEEDED != 0 {
+        if node & WITH_GENERATIONS == 0 {
+            return Err(bad("node summary without generations"));
+        }
+        if node & !(RESEEDED | WITH_GENERATIONS) != 0 {
             return Err(bad("node summary with an unknown flag"));
         }
         let count = bytes.get_u32_le() as usize;
@@ -217,6 +232,7 @@ impl NodeSummary {
             }
             let range = RangeId(bytes.get_u64_le());
             let term = bytes.get_u64_le();
+            let generation = bytes.get_u64_le();
             let flags = bytes.get_u8();
             if flags & !KNOWN != 0 {
                 return Err(bad("node summary with an unknown flag"));
@@ -231,6 +247,7 @@ impl NodeSummary {
             replicas.push(ReplicaSummary {
                 range,
                 term,
+                generation,
                 leads: flags & LEADS != 0,
                 quarantined: flags & QUARANTINED != 0,
                 changing: flags & CHANGING != 0,
@@ -263,11 +280,15 @@ mod tests {
 
     const ME: ServerId = ServerId(1);
     const OTHER: ServerId = ServerId(2);
+    /// What the tables of a node say of a replica whose descriptor is live at generation 7.
+    const LIVE_AT_7: Option<(u64, bool)> = Some((7, true));
 
+    /// Its generation is three more than its term.
     fn replica(range: u64, term: Term, flags: u8) -> ReplicaSummary {
         ReplicaSummary {
             range: RangeId(range),
             term,
+            generation: term + 3,
             leads: flags & LEADS != 0,
             quarantined: flags & QUARANTINED != 0,
             changing: flags & CHANGING != 0,
@@ -281,8 +302,9 @@ mod tests {
         summary.encode().expect("it fits in a frame")
     }
 
-    /// The bytes written out by hand: the node's flags, the count, then the id, the term and the
-    /// flags of each replica, and the ends of the change that swaps node 3 for node 4.
+    /// The bytes written out by hand: the node's flags, the count, then the id, the term, the
+    /// generation and the flags of each replica, and the ends of the change that swaps node 3 for
+    /// node 4.
     #[test]
     fn an_answer_has_its_bytes_and_reads_back() {
         let summary = NodeSummary {
@@ -293,10 +315,10 @@ mod tests {
                 replica(301, 7, LEADS | CHANGING | SWAPS),
             ],
         };
-        let written = b"\x01\x03\0\0\0\
-            \x01\0\0\0\0\0\0\0\x02\x01\0\0\0\0\0\0\x11\
-            \x2c\x01\0\0\0\0\0\0\x07\0\0\0\0\0\0\0\x02\
-            \x2d\x01\0\0\0\0\0\0\x07\0\0\0\0\0\0\0\x25\
+        let written = b"\x03\x03\0\0\0\
+            \x01\0\0\0\0\0\0\0\x02\x01\0\0\0\0\0\0\x05\x01\0\0\0\0\0\0\x11\
+            \x2c\x01\0\0\0\0\0\0\x07\0\0\0\0\0\0\0\x0a\0\0\0\0\0\0\0\x02\
+            \x2d\x01\0\0\0\0\0\0\x07\0\0\0\0\0\0\0\x0a\0\0\0\0\0\0\0\x25\
             \x03\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0";
         assert_eq!(bytes(&summary), &written[..]);
         // Every mix of flags, on a node with and without the mark, and a node that holds nothing.
@@ -337,6 +359,43 @@ mod tests {
         assert!(NodeSummary::decode(Bytes::from(counted)).is_err());
     }
 
+    /// An answer as it was before the generation was in it, 17 bytes a replica, is refused: with no
+    /// replica, with one or more, and where the two ends of a change make it as long as an answer
+    /// is now.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn an_answer_without_generations_is_refused() {
+        let older = |flags: &[u8]| {
+            let mut out = BytesMut::new();
+            out.put_u8(0);
+            out.put_u32_le(u32::try_from(flags.len()).expect("a few"));
+            for (range, flags) in (2..).zip(flags) {
+                out.put_u64_le(range);
+                out.put_u64_le(3);
+                out.put_u8(*flags);
+                if flags & SWAPS != 0 {
+                    out.put_u64_le(3);
+                    out.put_u64_le(4);
+                }
+            }
+            out.freeze()
+        };
+        let changes = LIVE | LEADS | CHANGING | SWAPS;
+        assert_eq!(older(&[LIVE]).len(), HEADER + 17);
+        for flags in [
+            &[][..],
+            &[LIVE],
+            &[LIVE | LEADS, LIVE, LIVE],
+            &[changes],
+            &[changes, LIVE],
+            &[LIVE, changes],
+            &[changes, changes],
+        ] {
+            assert!(NodeSummary::decode(older(flags)).is_err(), "{flags:x?}");
+        }
+        assert_eq!(older(&[changes, LIVE]).len(), HEADER + 2 * RECORD);
+    }
+
     /// Every bit that no flag has is refused, on the node and on a replica, alone and beside the
     /// ones that are known.
     #[test]
@@ -348,7 +407,8 @@ mod tests {
         let (node, first) = (0, HEADER + RECORD - 1);
         let second = first + ENDS + RECORD;
         // The second replica has no change, so the flag of one would lack the ends.
-        for (at, known) in [(node, RESEEDED), (first, KNOWN), (second, KNOWN & !SWAPS)] {
+        let of_node = RESEEDED | WITH_GENERATIONS;
+        for (at, known) in [(node, of_node), (first, KNOWN), (second, KNOWN & !SWAPS)] {
             for bit in (0..8).map(|bit| 1u8 << bit) {
                 let mut changed = whole.to_vec();
                 changed[at] |= bit;
@@ -371,7 +431,7 @@ mod tests {
     }
 
     /// The most replicas that an answer names fill the largest frame, and one more does not fit.
-    /// A node that holds more answers with no value. Three hundred take about 5 kB.
+    /// A node that holds more answers with no value. Three hundred take 7.5 kB.
     #[test]
     fn an_answer_names_as_many_replicas_as_a_frame_holds_and_no_more() {
         let packet = |replicas: usize| {
@@ -401,7 +461,7 @@ mod tests {
         let refused = RangedResponse::decode(packet(MOST_REPLICAS + 1)).unwrap();
         assert_eq!(refused.response.reply, Reply::Outcome(Outcome::Value(None)));
         assert_eq!(packet(300).len(), ENVELOPE + HEADER + 300 * RECORD);
-        assert_eq!(300 * RECORD, 5_100);
+        assert_eq!(300 * RECORD, 7_500);
     }
 
     fn core(range: RangeId, voters: &[ServerId], quarantined: bool) -> Raft {
@@ -446,14 +506,15 @@ mod tests {
         }
     }
 
-    /// What a node with this one core says of it.
-    fn said(core: Raft, live: Option<bool>) -> Option<ReplicaSummary> {
+    /// What a node with this one core says of it, with `described` as its tables' word: a
+    /// descriptor's generation, and whether it is live.
+    fn said(core: Raft, described: Option<(u64, bool)>) -> Option<ReplicaSummary> {
         let range = RangeId(core.config().range);
         let mut cores = Cores::new(NodeVariants::correct());
         cores.insert(range, core);
         let summary = NodeSummary::read(&cores, false, |asked| {
             assert_eq!(asked, range);
-            live
+            described
         });
         assert!(summary.replicas.len() <= 1);
         summary.replicas.into_iter().next()
@@ -465,12 +526,12 @@ mod tests {
         let mut follower = core(RangeId(2), &[ME, OTHER, ServerId(3)], false);
         follower.step(append(Payload::Noop, 0));
         assert_eq!(follower.leader(), Some(OTHER));
-        let said_by = said(follower, Some(true)).expect("held");
+        let said_by = said(follower, LIVE_AT_7).expect("held");
         assert_eq!((said_by.term, said_by.leads), (1, false));
         let mut leader = core(RangeId(2), &[ME], false);
         leader.step(Input::Campaign);
         assert_eq!(leader.role(), Role::Leader);
-        assert!(said(leader, Some(true)).expect("held").leads);
+        assert!(said(leader, LIVE_AT_7).expect("held").leads);
     }
 
     /// A change is under way until its last configuration is committed as the replica knows it,
@@ -483,7 +544,7 @@ mod tests {
             follower.step(append(plain(), commit));
             assert!(follower.change_in_flight().is_none());
             assert_eq!(follower.membership_index(), 1);
-            let said_by = said(follower, Some(true)).expect("held");
+            let said_by = said(follower, LIVE_AT_7).expect("held");
             assert_eq!(said_by.changing, changing, "commit {commit}");
         }
         // The other end: a leader that is still catching the new voter up.
@@ -495,7 +556,7 @@ mod tests {
         leader.step(Input::Applied(commit));
         leader.step(Input::Change(vec![ME, OTHER]));
         assert!(leader.change_in_flight().is_some());
-        assert!(said(leader, Some(true)).expect("held").changing);
+        assert!(said(leader, LIVE_AT_7).expect("held").changing);
     }
 
     /// A leader names both ends of a change of one voter while it catches the new one up, and while its
@@ -546,19 +607,20 @@ mod tests {
     fn a_replica_that_never_votes_says_so() {
         for quarantined in [false, true] {
             let voters = [ME, OTHER, ServerId(3)];
-            let said_by = said(core(RangeId(2), &voters, quarantined), Some(true));
+            let said_by = said(core(RangeId(2), &voters, quarantined), LIVE_AT_7);
             assert_eq!(said_by.expect("held").quarantined, quarantined);
         }
     }
 
     /// A replica whose state is deleted is named no more, though its core is still there. One
-    /// that has applied no descriptor is named, as not live.
+    /// that has applied no descriptor is named, as not live and at generation 0.
     #[test]
     fn a_deleted_replica_is_not_named_and_one_without_a_descriptor_is_not_live() {
         let one = || core(RangeId(2), &[ME, OTHER, ServerId(3)], false);
         assert_eq!(said(one(), None), None);
-        for live in [false, true] {
-            assert_eq!(said(one(), Some(live)).expect("held").live, live);
+        for described in [(0, false), (7, false), (8, true)] {
+            let said_by = said(one(), Some(described)).expect("held");
+            assert_eq!((said_by.generation, said_by.live), described);
         }
     }
 }

@@ -747,6 +747,7 @@ mod tests {
             replicas: vec![ReplicaSummary {
                 range: RANGE,
                 term,
+                generation: 1,
                 leads: true,
                 quarantined: false,
                 changing: false,
