@@ -7,7 +7,8 @@
 //! descriptor is a rule of [`crate::merge`]. Here is what a node reads for the rule, and what it
 //! writes and traces for the answer.
 //!
-//! The fifth entry, `Merge`, takes R in: [`ServerApplier::take_in`]. No node proposes one yet.
+//! The fifth entry, `Merge`, takes R in: [`ServerApplier::take_in`]. The coordinator on L's leader
+//! proposes it ([`coordinate`]).
 // D-NNN
 
 use std::io;

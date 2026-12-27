@@ -66,10 +66,6 @@ pub fn merge_tick_client(id: ServerId) -> u64 {
 /// An index that no entry has. Asked with it, a range says how it stands while no attempt names it.
 const NO_ATTEMPT: Index = 0;
 
-/// Whether a coordinator completes an attempt. Nothing applies `Merge` yet. So an attempt that could be
-/// completed waits for its bound, and is given up then.
-const COMPLETES: bool = false;
-
 /// How many ticks an operator's request lives, or longer where a coordinator of the node waits longer. The
 /// `merge` task has to find meta's leader for it and then R's. It asks one server after the other, each
 /// for the shortest election timeout, which is ten ticks. In the simulator that took up to six of these
@@ -555,10 +551,10 @@ impl Merges {
     /// led in `term`. One that a later tick has asked for again is as good as the later one ([`Asks`]).
     /// One from an earlier office is dropped, and so is one for an act that the last tick did not want.
     ///
-    /// The rule is the same for every entry that the tick proposes: the abort, the `Unfreeze` of a
-    /// frozen range, and also `Merge`, which no coordinator proposes yet. Every request for it that
-    /// counts carries the entry that the last tick wanted. Once the tick asks for the abort in its
-    /// place, no request for `Merge` counts any more.
+    /// The rule is the same for every entry that the tick proposes: `Merge`, the abort and the
+    /// `Unfreeze` of a frozen range. Every request for it that counts carries the entry that the last
+    /// tick wanted. So an attempt has one end: once the tick asks for the abort in the place of
+    /// `Merge`, no request for `Merge` counts any more.
     pub(in crate::server) fn wants(&self, range: RangeId, term: Term, seq: u64) -> bool {
         let state = lock(&self.state);
         let of_a_merge = state.attempts.iter().any(|((left, _), attempt)| {
@@ -866,7 +862,7 @@ impl<E: Environment> ServerHost<E> {
                     want = Some(Want::Unfreeze(unfreeze.clone()));
                     None
                 }
-                Act::Merge(entry) => COMPLETES.then(|| Entry::Merge(entry.clone())),
+                Act::Merge(entry) => Some(Entry::Merge(entry.clone())),
                 Act::Abort(entry) => Some(Entry::Abort(entry.clone())),
             };
             if let Some(entry) = proposal {

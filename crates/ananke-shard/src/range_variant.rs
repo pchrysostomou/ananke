@@ -507,10 +507,10 @@ pub enum RangeVariant {
     ReplicaInTheWayWaits,
     /// A node that merges ranges whose replicas differ: `Merge` asks for no voter set, neither of
     /// L's configuration nor of R's (SHARD.md §6, §10).
-    // D-NNN: the node's half; the coordinator's comes with `COMPLETES`.
+    // D-NNN: the node's half. The coordinator goes by the correct rule under it.
     MergeDivergentReplicas,
     /// A node that takes R in whatever its own R has applied (SHARD.md §6, §10).
-    // D-NNN: the node's half; the coordinator's comes with `COMPLETES`.
+    // D-NNN: the node's half. The coordinator goes by the correct rule under it.
     MergeBeforeRightApplied,
     /// A merged range at one generation above L's, whatever R's is (SHARD.md §1, §6, §10).
     // D-NNN

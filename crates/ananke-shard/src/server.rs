@@ -2505,12 +2505,14 @@ impl<E: Environment> Host for ServerHost<E> {
                 Some(Input::Propose(entry.encode()))
             }
             // The rest of a merge's commands (SHARD.md §6), but for the four entries that change a
-            // range's state, which are proposed as any command, and the read `MergeStatus`. Nothing
-            // applies `Merge` yet. The asker is refused at receipt, with the range as this replica
-            // has it.
+            // range's state, which are proposed as any command, and the read `MergeStatus`. Only the
+            // coordinator on L's leader can know that every replica of R has applied the freeze. So
+            // `Merge` is proposed for this node's own tick alone. Whoever else asks is refused at
+            // receipt, with the range as this replica has it.
             // D-240
             // D-259
-            Command::Merge { .. } => {
+            // D-NNN: the coordinator proposes it.
+            Command::Merge { .. } if request.client != merge_tick_client(self.id) => {
                 drop(state);
                 let own: Vec<RangeDescriptor> = lock(&self.descriptors)
                     .get(&range)
@@ -11888,15 +11890,16 @@ mod tests {
         }
     }
 
-    /// Nothing applies `Merge` yet, and this node was given no wait for a merge, so a leader
-    /// proposes neither that nor what an operator asks. The asker is told at receipt that the
-    /// command did not take effect: with the range as the replica has it, or with the reason.
-    /// Without the refusal the leader would append the entry, apply it as nothing and answer that it
-    /// was done.
+    /// A `Merge` that somebody else asks for says nothing about the replicas of R, and this node was
+    /// given no wait for a merge, so a leader proposes neither that nor what an operator asks. The
+    /// asker is told at receipt that the command did not take effect: with the range as the replica
+    /// has it, or with the reason. Without the refusal the leader would append the entry, and a range
+    /// in that attempt would take R in whatever R's replicas lack.
     // D-240
     // D-261
+    // D-NNN: the node's own coordinator is no stranger.
     #[test]
-    fn a_leader_refuses_at_receipt_what_nothing_does_for_a_merge_yet() {
+    fn a_leader_refuses_at_receipt_a_merge_that_its_coordinator_did_not_ask_for() {
         let (_sim, host, core, own) = led_host();
         let merge = Command::Merge {
             right: own.encode(),
