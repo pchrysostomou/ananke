@@ -789,6 +789,7 @@ fn a_right_half_takes_its_parents_quarantine_in_the_splits_batch() {
                     &KeyPrefix::group(RIGHT),
                     &voters,
                     40,
+                    (1, None),
                     9,
                     parent.quarantined(),
                     &mut batch,
@@ -865,7 +866,7 @@ fn opens_with_the_addresses(range: u64, writes: ananke_storage::WriteBatch) {
 fn a_right_half_is_opened_with_its_voters_addresses() {
     let mut writes = ananke_storage::WriteBatch::new();
     let (right, voters) = (KeyPrefix::group(19), voters_with_addresses());
-    ananke_raft::store::split_state_into(&right, &voters, 40, 9, false, &mut writes);
+    ananke_raft::store::split_state_into(&right, &voters, 40, (1, None), 9, false, &mut writes);
     opens_with_the_addresses(19, writes);
 }
 

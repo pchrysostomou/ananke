@@ -39,11 +39,13 @@ impl Candidate {
 /// `RaftConfig` when it *appends* a configuration entry (`Raft::adopt`, RAFT.md §1), so
 /// an entry that is later truncated and replaced at the same index was traced too, and
 /// the first `RaftConfig` traced at an index is not the one in force (issue #138). So a
-/// configuration is held with the entry that carried it — the term and hash of the
-/// `RaftAppend` its own server traced just before it — and counts at an index only when
-/// the range's first `RaftApply` there applied that entry. A `RaftConfig` traced with no
-/// such append adds nothing. It can restate the configuration at startup, after
-/// truncation, or after an install. An install replaces the replica's log and
+/// configuration is held with the entry that carried it — the term and hash of the last
+/// `RaftAppend` its own server traced at its index — and counts at an index only when
+/// the range's first `RaftApply` there applied that entry. A start traces its whole log
+/// and then the one configuration in force, so other entries can come between the two. A
+/// `RaftConfig` traced with no such append adds nothing. It can restate a snapshot's
+/// configuration at startup, or one after truncation, or after an install. An install
+/// replaces the replica's log and
 /// ends any pairing with its previous append. On the correct node the install hold
 /// prevents the old core from appending between snapshot read-back and recovery.
 /// A snapshot take replaces no entry, so the pairing survives it. The configurations
@@ -53,14 +55,15 @@ impl Candidate {
 /// reads the configuration its creation names (issue #138).
 // D-106: check 18's configuration history keyed on the configuration in force.
 // D-228: one history for check 18 and check 8, which no violation of check 18 ends.
+// D-256: a start's configuration, whatever entries lie above it in the log.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Configurations {
     /// Each range's configurations by the index they are in force from, every one
     /// traced there, with the entry that carried it.
     configs: Map<u64, Map<u64, Vec<Candidate>>>,
-    /// The entry each (range, server)'s last `RaftAppend` traced, until its next
-    /// record of that replica's log or configuration: index, term and hash.
-    appended: Map<(u64, u64), (u64, u64, u64)>,
+    /// The entries that each (range, server) traced a `RaftAppend` of since its last record of
+    /// a configuration, a truncation or an install: term and hash by index.
+    appended: Map<(u64, u64), Map<u64, (u64, u64)>>,
     /// The entry each (range, index) holding a configuration was first applied as:
     /// its term and hash, the committed entry there (check 4).
     committed: Map<(u64, u64), (u64, u64)>,
@@ -129,8 +132,8 @@ impl Configurations {
                 entry_term,
                 hash,
             } => {
-                self.appended
-                    .insert((*range, *server), (*index, *entry_term, *hash));
+                let log = self.appended.entry((*range, *server)).or_default();
+                log.insert(*index, (*entry_term, *hash));
             }
             TraceEvent::RaftTruncate { server, range, .. }
             | TraceEvent::RaftSnapshot {
@@ -150,9 +153,8 @@ impl Configurations {
                 joint,
                 ..
             } => {
-                if let Some((appended, term, hash)) = self.appended.remove(&(*range, *server))
-                    && appended == *index
-                {
+                let log = self.appended.remove(&(*range, *server));
+                if let Some((term, hash)) = log.and_then(|log| log.get(index).copied()) {
                     self.hold(
                         *range,
                         *index,

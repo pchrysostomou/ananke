@@ -42,6 +42,7 @@
 //! | `RaftReadsOutstanding`                     | `log` `ananke.raft.reads-outstanding`           |
 //! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
+//! | `RaftHandOver` / `RaftHandOverEnded` | `log` `ananke.raft.hand-over` / `.hand-over-ended` |
 //! | `RaftConfig` / `RaftSnapshot`            | `log` `ananke.raft.config` / `.snapshot`      |
 //! | `RaftCompacted` / `RaftReseeded` / `RaftSnapshotResumed` / `RaftAdopted` | `log` `ananke.raft.compacted` / `.reseeded` / `.snapshot-resumed` / `.adopted` |
 //! | `RaftProgressReset`                      | `log` `ananke.raft.progress-reset`            |
@@ -58,6 +59,8 @@
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
 //! | `RaftChangeGivenUp`                      | `log` `ananke.raft.change-given-up`           |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
+//! | `RangePromised`                         | `log` `ananke.range.promised`                 |
+//! | `RaftAnswerBeyondLog`                   | `log` `ananke.raft.answer-beyond-log`         |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
@@ -68,6 +71,7 @@
 //! | `AnswerReturned`                         | `log` `ananke.range.answer-returned`          |
 //! | `FrameUnrouted`                          | `log` `ananke.range.frame-unrouted`           |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
+//! | `RebalancerOffice` / `LeaderTransferDecided` | `log` `ananke.rebalance.office` / `.transfer` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
 //! | `ClientSend` / `ClientMismatch`          | `log` `ananke.client.send` / `.mismatch`      |
@@ -1054,6 +1058,22 @@ fn convert(
                 ("to", int(*to)),
             ])),
         ),
+        TraceEvent::RaftHandOver { server, range, to } => log(
+            "ananke.raft.hand-over",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+            ])),
+        ),
+        TraceEvent::RaftHandOverEnded { server, range, to } => log(
+            "ananke.raft.hand-over-ended",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+            ])),
+        ),
         TraceEvent::RaftQuorumLost {
             server,
             range,
@@ -1518,6 +1538,25 @@ fn convert(
                 ("matched", int(*matched)),
             ])),
         ),
+        // D-251
+        TraceEvent::RaftAnswerBeyondLog {
+            server,
+            range,
+            term,
+            follower,
+            matched,
+            last,
+        } => log(
+            "ananke.raft.answer-beyond-log",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("follower", int(*follower)),
+                ("matched", int(*matched)),
+                ("last", int(*last)),
+            ])),
+        ),
         TraceEvent::RaftLearnerRound {
             range,
             learner,
@@ -1668,6 +1707,12 @@ fn convert(
             "ananke.range.replica-created",
             Some(Json::obj(vec![("range", int(*range))])),
         ),
+        // D-251
+        TraceEvent::RangePromised { range, term, vote } => {
+            let mut fields = vec![("range", int(*range)), ("term", int(*term))];
+            fields.extend(vote.map(|vote| ("vote", int(vote))));
+            log("ananke.range.promised", Some(Json::obj(fields)))
+        }
         // D-180
         TraceEvent::PlaceholderRefusalReturned {
             server,
@@ -1939,6 +1984,27 @@ fn convert(
                 ("from", int(*from)),
                 ("to", int(*to)),
                 ("phase", Json::str(phase.as_str())),
+            ])),
+        ),
+        TraceEvent::RebalancerOffice { term, began } => log(
+            "ananke.rebalance.office",
+            Some(Json::obj(vec![
+                ("term", int(*term)),
+                ("began", Json::Bool(*began)),
+            ])),
+        ),
+        TraceEvent::LeaderTransferDecided {
+            range,
+            from,
+            to,
+            term,
+        } => log(
+            "ananke.rebalance.transfer",
+            Some(Json::obj(vec![
+                ("range", int(*range)),
+                ("from", int(*from)),
+                ("to", int(*to)),
+                ("term", int(*term)),
             ])),
         ),
         TraceEvent::NodeAdded { node } => log(
@@ -2684,6 +2750,12 @@ mod tests {
         env.trace(removed(RangeRemovedCause::Merged, None));
         env.trace(removed(RangeRemovedCause::Collected, kept(Some(3))));
         env.trace(removed(RangeRemovedCause::Collected, kept(None)));
+        env.trace(removed(RangeRemovedCause::Replaced, None));
+        let never = kept(None).map(|kept| RemovalKept {
+            excluded_at: u64::MAX,
+            ..kept
+        });
+        env.trace(removed(RangeRemovedCause::Ended, never));
         for departed in [Vec::new(), vec![(2, 5), (7, 1)]] {
             env.trace(TraceEvent::RangesRestated {
                 ranges: vec![0, 1],
@@ -2705,6 +2777,8 @@ mod tests {
                 "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"merged\"}}",
                 "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"collected\",\"answer\":18,\"excludedAt\":5,\"term\":7,\"vote\":3}}",
                 "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"collected\",\"answer\":18,\"excludedAt\":5,\"term\":7,\"vote\":null}}",
+                "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"replaced\"}}",
+                "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"ended\",\"answer\":18,\"excludedAt\":\"18446744073709551615\",\"term\":7,\"vote\":null}}",
                 "restated\",\"data\":{\"ranges\":[0,1],\"run\":6}}",
                 "restated\",\"data\":{\"ranges\":[0,1],\"run\":6,\"departed\":[{\"range\":2,\"generation\":5},{\"range\":7,\"generation\":1}]}}",
             ]

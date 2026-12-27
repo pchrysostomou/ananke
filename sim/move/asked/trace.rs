@@ -131,8 +131,8 @@ enum Fact<'a> {
     Traced(&'a TraceEvent),
     /// A request to hand over has reached the node.
     AskedToHandOver,
-    /// The node has answered that request. So its core has taken it: no event says so while the
-    /// voter that is to lead lacks entries.
+    /// The node has answered that request. If its core has begun a hand-over by it, an event says
+    /// so.
     TookTheRequest,
 }
 
@@ -163,6 +163,8 @@ pub(super) struct Replica {
     /// so a replica can say that a change is under way until its leader has told it of a commit.
     snapshot: u64,
     handing_over: bool,
+    /// Whether `TimeoutNow` has left in this term. A hand-over has no end from then on.
+    handed_over: bool,
     /// Whether a request to hand over has come and is not answered yet.
     asked: bool,
 }
@@ -176,7 +178,6 @@ impl Replica {
                 return;
             }
             Fact::TookTheRequest => {
-                self.handing_over |= self.asked && self.leads;
                 self.asked = false;
                 return;
             }
@@ -218,12 +219,14 @@ impl Replica {
                 self.leads = false;
                 self.accepted = false;
                 self.handing_over = false;
+                self.handed_over = false;
             }
             TraceEvent::RaftTerm { term, role, .. } => {
                 self.term = *term;
                 self.leads = *role == "leader";
                 self.accepted = false;
                 self.handing_over = false;
+                self.handed_over = false;
             }
             TraceEvent::RaftChangeAccepted { .. } => self.accepted = true,
             // D-245
@@ -238,7 +241,13 @@ impl Replica {
             }
             TraceEvent::RaftCommit { index, .. } => self.commit = *index,
             TraceEvent::RaftSnapshot { last_index, .. } => self.snapshot = *last_index,
-            TraceEvent::RaftTransfer { .. } => self.handing_over = true,
+            // D-250
+            TraceEvent::RaftHandOver { .. } => self.handing_over = true,
+            TraceEvent::RaftHandOverEnded { .. } => self.handing_over = self.handed_over,
+            TraceEvent::RaftTransfer { .. } => {
+                self.handing_over = true;
+                self.handed_over = true;
+            }
             _ => {}
         }
     }
@@ -348,6 +357,8 @@ fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftConfig { range, .. }
         | TraceEvent::RaftCommit { range, .. }
         | TraceEvent::RaftSnapshot { range, .. }
+        | TraceEvent::RaftHandOver { range, .. }
+        | TraceEvent::RaftHandOverEnded { range, .. }
         | TraceEvent::RaftTransfer { range, .. } => Some(*range),
         _ => None,
     }
@@ -416,6 +427,8 @@ impl Words {
                         | TraceEvent::RaftChangeGivenUp { .. }
                         | TraceEvent::RaftConfig { .. }
                         | TraceEvent::RaftCommit { .. }
+                        | TraceEvent::RaftHandOver { .. }
+                        | TraceEvent::RaftHandOverEnded { .. }
                         | TraceEvent::RaftTransfer { .. } => record.decided,
                         _ => record.at,
                     };

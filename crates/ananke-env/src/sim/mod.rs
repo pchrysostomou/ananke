@@ -615,8 +615,23 @@ impl Sim {
         frames
     }
 
-    /// Lets the frames that [`hold_frames`](Self::hold_frames) keeps between the two nodes
-    /// arrive now, in the order in which they were due, and says how many there are. A blocked
+    /// Keeps a second delivery of every frame that is under way from `from` to `to`, until
+    /// [`release_frames`](Self::release_frames), and says how many there are: a network may bring
+    /// a message twice, and the second time late. The frame itself arrives in its usual time.
+    /// This draws nothing. Recorded as `FramesHeld`, if any frame is.
+    // D-249
+    pub fn copy_frames(&mut self, from: NodeId, to: NodeId) -> usize {
+        let mut st = self.shared.lock();
+        let now = st.now;
+        let frames = st.fabric.copy(from, to, now);
+        if frames > 0 {
+            st.record(Some(from), TraceEvent::FramesHeld { from, to, frames });
+        }
+        frames
+    }
+
+    /// Lets the frames that [`hold_frames`](Self::hold_frames) and
+    /// [`copy_frames`](Self::copy_frames) keep between the two nodes arrive now, in the order in which they were due, and says how many there are. A blocked
     /// link or a receiver without a socket loses them, as it does any other frame. Recorded as
     /// `FramesReleased`, if any frame was held.
     // D-215: an answer to an append of an earlier office.

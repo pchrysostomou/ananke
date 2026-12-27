@@ -51,7 +51,7 @@ use ananke_env::{
     ApplyEffect, Instant, NodeId, RangeCause, RangeRemovedCause, RecoveredAs, RemovalKept,
     TraceEvent,
 };
-use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction};
+use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction, Variant, Variants};
 use ananke_raft::invariants::{self, Answer, Checker, IncomingJudged, Traced};
 use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
@@ -82,6 +82,11 @@ pub struct Rules {
     /// no answer from before the change ends it.
     // D-216
     pub noop: bool,
+    /// The cores are the ones of before D-250: a leader takes a snapshot while it streams the last
+    /// one, and it takes writes while it hands over. The walks that this file's tests name by
+    /// their number were found on them, and go as they went then.
+    // D-250
+    pub as_found: bool,
 }
 
 impl Rules {
@@ -92,6 +97,7 @@ impl Rules {
         vote: true,
         by_lease: false,
         noop: true,
+        as_found: false,
     };
 }
 
@@ -294,6 +300,11 @@ impl Group {
                 max_batch: 4,
                 snapshot_threshold: threshold,
                 round_before_the_noop: !rules.noop,
+                variants: if rules.as_found {
+                    Variants::of(&[Variant::TakesWhileItStreams, Variant::WritesDuringAHandOver])
+                } else {
+                    Variants::correct()
+                },
                 ..RaftConfig::default()
             },
             servers: BTreeMap::new(),
@@ -1862,6 +1873,13 @@ mod tests {
 
     use super::*;
 
+    /// The rules of the walks that are named by their number.
+    // D-250
+    const AS_FOUND: Rules = Rules {
+        as_found: true,
+        ..Rules::CORRECT
+    };
+
     /// The first record after `after` that is a `what`. How a walk goes is a chain of these.
     fn next(
         trace: &[TraceRecord],
@@ -1887,12 +1905,12 @@ mod tests {
     #[test]
     fn a_learner_that_lost_its_log_while_its_leader_stood_still_fails_the_strict_question_alone() {
         const WALK: u64 = 44_239;
-        let own = walk_with_leaders_that_stand_still(WALK, Rules::CORRECT);
+        let own = walk_with_leaders_that_stand_still(WALK, AS_FOUND);
         assert_eq!(own.broken, None);
         assert_eq!(own.returned_wrongly, None);
 
         // The same trace by the strict question.
-        let group = played(WALK, Rules::CORRECT, true);
+        let group = played(WALK, AS_FOUND, true);
         let named = "incoming voters: leader 5 added 3 to group 2 in term 16 when the learner's \
                      own log no longer held its round target 51";
         assert_eq!(group.strictly().as_deref(), Some(named));
@@ -1983,9 +2001,9 @@ mod tests {
     #[test]
     fn a_plain_walk_that_the_strict_question_fails_passes_by_the_answers() {
         const WALK: u64 = 2_581_982;
-        let own = walk(WALK, Rules::CORRECT);
+        let own = walk(WALK, AS_FOUND);
         assert_eq!((own.broken, own.returned_wrongly), (None, None));
-        let strictly = played(WALK, Rules::CORRECT, false).strictly();
+        let strictly = played(WALK, AS_FOUND, false).strictly();
         let lost = "when the learner's own log no longer held its round target";
         assert!(strictly.is_some_and(|why| why.contains(lost)));
     }
@@ -2003,7 +2021,7 @@ mod tests {
         const WALK: u64 = 885_718;
         let any_checkpoint = Rules {
             generation: false,
-            ..Rules::CORRECT
+            ..AS_FOUND
         };
         let group = played(WALK, any_checkpoint, false);
         let named = "incoming voters: leader 1 added 3 to group 2 in term 4 when the learner's \
@@ -2097,5 +2115,113 @@ mod tests {
             );
             assert!(!fills || record.node != Some(NodeId::new(3)), "{record:?}");
         }
+    }
+
+    /// Walk 362 414 with any checkpoint let in, on the cores that it was found on (#389). Follower
+    /// 6 answers leader 4 of term 23 that it holds the log through 68, and the leader's own ends at
+    /// 41. The leader's tick subtracted one from the other, and the node stopped. Since D-251 the
+    /// leader leaves the answer out and says both places, so the walk goes on and is judged.
+    // D-254
+    #[test]
+    fn an_answer_beyond_the_leaders_log_ends_no_walk() {
+        const WALK: u64 = 362_414;
+        let any_checkpoint = Rules {
+            generation: false,
+            ..AS_FOUND
+        };
+        // The walk ended in a panic inside this call.
+        let whole = walk(WALK, any_checkpoint);
+        let lost = "leader completeness: index 28 of group 2 (term 7) was committed in term 7 but \
+                    server 3, leader of term 18, does not hold it";
+        assert_eq!(whole.broken.as_deref(), Some(lost));
+        let trace = played(WALK, any_checkpoint, false).trace;
+        let beyond: Vec<&TraceEvent> = trace
+            .iter()
+            .map(|record| &record.event)
+            .filter(|event| matches!(event, TraceEvent::RaftAnswerBeyondLog { .. }))
+            .collect();
+        let said = TraceEvent::RaftAnswerBeyondLog {
+            server: 4,
+            range: 2,
+            term: 23,
+            follower: 6,
+            matched: 68,
+            last: 41,
+        };
+        assert_eq!(beyond, [&said]);
+    }
+
+    /// Walk 62 213 with any checkpoint let in, on which a ten-thousand-seed night ended in a panic.
+    /// A leader counts how far its log is past its last snapshot, and here a leader's log ends
+    /// before that snapshot. Since D-254 the count stops at zero, so the walk goes on and is judged.
+    ///
+    /// The fault is the node's, and check 23 names it: node 2 makes a replica from a checkpoint
+    /// from before its removal. Leader completeness is lost with it, at index 50. Leader 6 of term
+    /// 15 has a snapshot through 74 by then. A later leader cuts 6's log at 50, and 6 leads term 24
+    /// with a log through 65.
+    // D-254
+    #[test]
+    fn a_leader_whose_log_ends_before_its_last_snapshot_ends_no_walk() {
+        const WALK: u64 = 62_213;
+        let any_checkpoint = Rules {
+            generation: false,
+            ..Rules::CORRECT
+        };
+        // The walk ended in a panic inside this call.
+        let whole = walk(WALK, any_checkpoint);
+        let lost = "leader completeness: index 50 of group 2 (term 8) was committed in term 8 but \
+                    server 5, leader of term 19, does not hold it";
+        assert_eq!(whole.broken.as_deref(), Some(lost));
+        let back = "return after removal: node 2 made a replica of range 2 at generation 2 \
+                    (cause: snapshot), and it had left the range at generation 3";
+        assert_eq!(whole.returned_wrongly.as_deref(), Some(back));
+
+        let trace = played(WALK, any_checkpoint, false).trace;
+        let taken = next(&trace, "snapshot through 74", 0, |node, event| {
+            matches!(
+                event,
+                TraceEvent::RaftSnapshot {
+                    last_index: 74,
+                    taken: true,
+                    ..
+                } if node == 6
+            )
+        });
+        let cut = next(
+            &trace,
+            "cut at 50",
+            taken,
+            |node, event| matches!(event, TraceEvent::RaftTruncate { from_index: 50, .. } if node == 6),
+        );
+        let leads = next(
+            &trace,
+            "leader 6 after the cut",
+            cut,
+            |node, event| matches!(event, TraceEvent::RaftLeader { .. } if node == 6),
+        );
+        assert!(
+            matches!(
+                trace[leads].event,
+                TraceEvent::RaftLeader {
+                    term: 24,
+                    last_index: 65,
+                    ..
+                }
+            ),
+            "leader 6 begins with another log: {:?}",
+            trace[leads]
+        );
+        // The snapshot through 74 is still its last one, in the same life of the same replica.
+        let another = trace[taken + 1..leads].iter().find(|record| {
+            record.node == Some(NodeId::new(6))
+                && matches!(
+                    record.event,
+                    TraceEvent::RaftSnapshot { .. }
+                        | TraceEvent::RaftRecovered { .. }
+                        | TraceEvent::RangeCreated { .. }
+                        | TraceEvent::RangeRemoved { .. }
+                )
+        });
+        assert!(another.is_none(), "{another:?}");
     }
 }

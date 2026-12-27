@@ -617,6 +617,39 @@ fn a_record_of_a_move_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at
     the_range_checks_cost_the_same(legal::Run::moves);
 }
 
+/// The same of a run in which every other range begins merges with the next one and gives them up.
+// D-256
+#[test]
+fn a_record_of_a_merge_given_up_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
+    the_range_checks_cost_the_same(legal::Run::attempts);
+}
+
+/// The same of that run with a merge of each two ranges.
+// D-256
+#[test]
+fn a_record_of_a_merge_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
+    the_range_checks_cost_the_same(legal::Run::merges);
+}
+
+/// The same of the folds of a merge alone, where no other check hides what they cost, and each
+/// freeze of that run has its end.
+// D-256
+#[test]
+fn a_record_of_a_merge_costs_its_folds_the_same_at_a_thousand_ranges_as_at_ten() {
+    let mut now = Vec::new();
+    for ranges in RANGES {
+        let records = recorded(legal::Run::new(ranges, 8).merges());
+        let mut folds = range_checks::merge::Merges::default();
+        let push = |record: &TraceRecord| folds.push(record);
+        now.push(cost(&records, |record| &record.event, push));
+        assert_eq!((folds.verdict(), folds.change_verdict()), (Ok(()), Ok(())));
+        let ended = folds.freezes().filter(|freeze| freeze.ended.is_some());
+        assert_eq!(ended.count() as u64, ranges / 2 * 3, "{ranges} ranges");
+    }
+    let grown = what_grows(&now, RANGES.map(|ranges| ranges / RANGES[0]), &[]);
+    assert!(grown.is_empty(), "{grown:#?}");
+}
+
 fn the_range_checks_cost_the_same(run: Written) {
     let mut now = Vec::new();
     for ranges in RANGES {
