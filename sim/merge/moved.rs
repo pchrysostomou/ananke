@@ -38,6 +38,11 @@ pub enum Ending {
     Back,
 }
 
+/// Why a range left the server, and the generation of the mark that the record names.
+pub type Gone = (RangeRemovedCause, Option<u64>);
+/// The ranges that a start states, and the marks that it reads back, each with its range and its generation.
+pub type Restated = (Vec<u64>, Vec<(u64, u64)>);
+
 /// What a run left.
 pub struct Moved {
     /// The run.
@@ -46,9 +51,8 @@ pub struct Moved {
     pub server: u64,
     /// Whether its right range was live when it was back, and never frozen on it in the whole run.
     pub held_live: bool,
-    /// How the left range left it and how the right one did, each time: why, and the generation of the mark
-    /// that the record names.
-    pub gone: [Vec<(RangeRemovedCause, Option<u64>)>; 2],
+    /// How the left range left it and how the right one did, each time.
+    pub gone: [Vec<Gone>; 2],
     /// From the end of the cut until the right range had left it.
     pub took: Duration,
     /// What clients that ask it first got of the two keys that were written behind the merge. `None` where
@@ -63,9 +67,8 @@ pub struct Moved {
     pub caught_up: Vec<(u64, bool)>,
     /// The merge's index in the left range's log.
     pub merge: u64,
-    /// The ranges that it states at its next start, and its marks with their generations. Only
-    /// [`Ending::Outside`] starts it again.
-    pub restated: Option<(Vec<u64>, Vec<(u64, u64)>)>,
+    /// What its next start states. Only [`Ending::Outside`] starts it again.
+    pub restated: Option<Restated>,
 }
 
 /// One run on nodes with `variants`.

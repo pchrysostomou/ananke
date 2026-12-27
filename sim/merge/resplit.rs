@@ -1,4 +1,4 @@
-//! **Split again behind the merge** (SHARD.md §5, §6, Q27). As in [`across`](super::across), a server that
+//! **Split again behind the merge** (SHARD.md §5, §6, Q27). As in [`across`], a server that
 //! holds the right range frozen is cut off before the merge applies there. Then the merged range is split at
 //! the old boundary or below it, so a new range has all the keys of the right one. The server gets two
 //! snapshots when it is back, one of each range, and only the new range's proves that the right one has ended.
