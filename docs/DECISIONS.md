@@ -50027,7 +50027,8 @@ What happens on a node when it comes to `Merge`, the entry at `m` in L's log tha
 - A crash before the write leaves both ranges, and the start comes to the entry again. A crash after it leaves L alone.
 
 **The rules, each with its test and with the break that turns the test red.** T is `server/switch_tests/parked/taken.rs`, P is
-`server/switch_tests/parked.rs`, S `server/merge/start_tests.rs`, M `server/merge/tests.rs`, C `server/merge/coordinate/tests.rs`.
+`server/switch_tests/parked.rs`, S `server/merge/start_tests.rs`, M `server/merge/tests.rs`, C `server/merge/coordinate/tests.rs`. The
+breaks were red in runs 52101785687, 52104321282, 52105693239, 52106113489, 52136286329, 52142977211 and 52144754924.
 
 1. The shared checks come first, and one that fails ends the attempt. M `a_merge_that_fails_a_check_ends_its_attempt_as_an_abort_does`;
    the abort left out, and an abort that the coordinator's list does not get.
