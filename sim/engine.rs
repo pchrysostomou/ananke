@@ -13,7 +13,7 @@
 //! recovery must equal the model folded over exactly the records that survived, and
 //! every live read during the run must return what the model holds for a key with no
 //! write in flight. Every [`Variant`] runs through the same checks; the correct
-//! engine must pass every seed and each buggy one must fail some (CLAUDE.md).
+//! engine must pass every seed and each buggy one must fail some (CONTRIBUTING.md).
 //!
 //! With [`Schedule::install`] it is the live install's crash test (Q2, D-054): a task
 //! checkpoints random spans and installs each over its span a little later, every
