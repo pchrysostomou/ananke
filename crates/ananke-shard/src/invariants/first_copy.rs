@@ -130,7 +130,7 @@ impl FirstCopy {
 /// Counts the copies of every right half until its first commit.
 #[derive(Clone, Debug, Default)]
 pub struct FirstCopies {
-    /// What each server has of each range's log, by server and range.
+    /// What each server has of each range's log, by range and server: a split asks its own range's.
     logs: Map<(u64, u64), Log>,
     /// The splits, by the right half.
     splits: Map<u64, FirstCopy>,
@@ -201,7 +201,7 @@ impl FirstCopies {
                 entry_term,
                 ..
             } => {
-                let log = self.logs.entry((*server, *range)).or_default();
+                let log = self.logs.entry((*range, *server)).or_default();
                 if *index > log.applied {
                     log.waits.insert(*index, *entry_term);
                 }
@@ -219,7 +219,7 @@ impl FirstCopies {
                 from_index,
             } => {
                 self.logs
-                    .entry((*server, *range))
+                    .entry((*range, *server))
                     .or_default()
                     .waits
                     .cut_from(from_index);
@@ -238,7 +238,7 @@ impl FirstCopies {
                 effect,
                 ..
             } => {
-                let log = self.logs.entry((*server, *range)).or_default();
+                let log = self.logs.entry((*range, *server)).or_default();
                 (log.applied, log.term) = (*index, *entry_term);
                 log.waits.cut_through(index);
                 if let (Some(key), ApplyEffect::Applied) = (key, effect) {
@@ -258,17 +258,18 @@ impl FirstCopies {
             } => {
                 let Some(node) = node else { return };
                 if self.splits.get(right).is_none() {
-                    let log = self.logs.entry((node, *range)).or_default();
+                    let log = self.logs.entry((*range, node)).or_default();
                     // The split is traced before the apply of its entry, which waits until then.
                     let term = match log.waits.get(index) {
                         Some(term) => *term,
                         None if log.applied == *index => log.term,
                         None => 0,
                     };
-                    let has = |((server, of), log): (&(u64, u64), &Log)| {
-                        (of == range && log.waits.get(index) == Some(&term)).then_some(*server)
+                    let has = |((_, server), log): (&(u64, u64), &Log)| {
+                        (log.waits.get(index) == Some(&term)).then_some(*server)
                     };
-                    let waits = self.logs.iter().filter_map(has).collect();
+                    let of_the_range = (*range, 0)..=(*range, u64::MAX);
+                    let waits = self.logs.range(of_the_range).filter_map(has).collect();
                     self.splits.insert(
                         *right,
                         FirstCopy {
@@ -328,7 +329,7 @@ impl FirstCopies {
                 last_term,
                 taken: false,
             } => {
-                let log = self.logs.entry((*server, *range)).or_default();
+                let log = self.logs.entry((*range, *server)).or_default();
                 if log.waits.get(last_index) == Some(last_term) {
                     log.waits.cut_through(last_index);
                 } else {
@@ -337,7 +338,7 @@ impl FirstCopies {
                 (log.applied, log.term, log.cut) = (*last_index, *last_term, *last_index);
                 let leader = self.leaders.get(range).copied();
                 let cut = leader
-                    .and_then(|leader| self.logs.get(&(leader, *range)))
+                    .and_then(|leader| self.logs.get(&(*range, leader)))
                     .map(|log| log.cut);
                 self.each(*range, |split| {
                     if split.index > *last_index || !split.voters.contains(server) {
@@ -363,7 +364,7 @@ impl FirstCopies {
                 range,
                 through,
             } => {
-                self.logs.entry((*server, *range)).or_default().cut = *through;
+                self.logs.entry((*range, *server)).or_default().cut = *through;
                 let leads = self.leaders.get(range) == Some(server);
                 self.each(*range, |split| {
                     if *through > split.index && split.cut.iter().all(|(one, _)| one != server) {
@@ -378,7 +379,7 @@ impl FirstCopies {
                 last_index,
                 ..
             } => {
-                let log = self.logs.entry((*server, *range)).or_default();
+                let log = self.logs.entry((*range, *server)).or_default();
                 log.applied = *applied;
                 log.waits.cut_through(applied);
                 log.waits.cut_from(&(*last_index + 1));
@@ -394,7 +395,7 @@ impl FirstCopies {
             TraceEvent::RangesRestated { ranges, .. } => {
                 let Some(node) = node else { return };
                 self.logs
-                    .retain(|(server, range), _| *server != node || ranges.contains(range));
+                    .retain(|(range, server), _| *server != node || ranges.contains(range));
                 for (right, split) in self
                     .splits
                     .iter_mut()
@@ -412,7 +413,7 @@ impl FirstCopies {
                 }
             }
             TraceEvent::RaftRefused { server, .. } => {
-                self.logs.retain(|(one, _), _| one != server);
+                self.logs.retain(|(_, one), _| one != server);
                 let written = &self.written;
                 for (right, split) in self
                     .splits
@@ -433,7 +434,7 @@ impl FirstCopies {
             }
             TraceEvent::RangeRemoved { range, .. } => {
                 let Some(node) = node else { return };
-                self.logs.remove(&(node, *range));
+                self.logs.remove(&(*range, node));
                 self.each(*range, |split| {
                     split.waits.remove(&node);
                 });

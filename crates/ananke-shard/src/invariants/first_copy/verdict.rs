@@ -249,7 +249,7 @@ impl FirstCopies {
     /// The first clause: the log of `range` on `what`'s node loses its entries through `through`.
     fn drops(&mut self, range: u64, through: u64, at: Instant, what: What) {
         let node = what.node();
-        let entries: Vec<(u64, u64)> = self.logs.get(&(node, range)).map_or(Vec::new(), |log| {
+        let entries: Vec<(u64, u64)> = self.logs.get(&(range, node)).map_or(Vec::new(), |log| {
             let waits = log.waits.iter().map(|(index, term)| (*index, *term));
             waits.filter(|(index, _)| *index <= through).collect()
         });
@@ -286,9 +286,9 @@ impl FirstCopies {
                 split.term = term;
                 let has = self
                     .logs
-                    .iter()
-                    .filter(|((_, of), log)| *of == range && log.waits.get(&index) == Some(&term));
-                split.waits = has.map(|((server, _), _)| *server).collect();
+                    .range((range, 0)..=(range, u64::MAX))
+                    .filter(|(_, log)| log.waits.get(&index) == Some(&term));
+                split.waits = has.map(|((_, server), _)| *server).collect();
                 self.changed.insert(right);
             }
         }
@@ -334,7 +334,7 @@ impl FirstCopies {
             TraceEvent::RaftRefused { server, .. } => {
                 self.starting.remove(server);
                 let mut waits = Vec::new();
-                for ((_, range), log) in self.logs.iter().filter(|((one, _), _)| one == server) {
+                for ((range, _), log) in self.logs.iter().filter(|((_, one), _)| one == server) {
                     waits.extend(
                         log.waits
                             .iter()
