@@ -67,8 +67,8 @@ pub const MOST_OFFICES_LONG: usize = 6;
 pub const LONG_STREAM: Duration = Duration::from_secs(1);
 /// How long each operation of its disk takes on the node that is left, in the runs with a slow disk
 /// there ([`run_slow_disk`]), and how long after the loss a client has its first answer to a write
-/// there, at most: one pair for each seed, in turn. Each bound is about twice the longest of seeds 0
-/// to 199: 2.3 s, 5.7 s and 17.4 s.
+/// there, at most: one pair for each seed, in turn. The longest of seeds 0 to 999 took 2.6 s, 5.6 s
+/// and 19.7 s.
 ///
 /// At 30 ms the node cannot lead at all. An office's first entry is on the disk after 114 ms, and
 /// check quorum asks after 100 ms who has answered. A whole range has another server that leads.

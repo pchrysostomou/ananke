@@ -3418,7 +3418,7 @@ fn a_range_with_one_copy_on_a_slow_disk_comes_back_over_however_many_offices() {
 /// The same under `StreamOfOneOffice`, the node before D-NNN, at the slowest of [`SLOW_DISKS`]: every
 /// office opens the stream anew, and few see it through. On no more than a quarter of the seeds does
 /// R answer a write in the time in which it always does now.
-// D-NNN: 4 of seeds 0 to 199.
+// D-NNN: 18 of seeds 0 to 999.
 #[test]
 fn a_range_with_one_copy_on_a_slow_disk_seldom_came_back_where_a_stream_was_of_one_office() {
     let one_office = NodeVariants::of(&[NodeVariant::StreamOfOneOffice]);
