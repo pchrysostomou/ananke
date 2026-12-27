@@ -200,6 +200,7 @@ fn recovered(server: u64, applied: u64, last_index: u64) -> (u64, TraceEvent) {
         applied,
         last_index,
         incarnation: 1,
+        state: ananke_env::RecoveredAs::Neither,
     };
     (server, event)
 }
