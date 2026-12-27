@@ -339,7 +339,8 @@ pub(super) type LastBeguns<E> = Arc<Mutex<BTreeMap<RangeId, LastBegun<E>>>>;
 // D-NNN
 pub(super) struct LastBegun<E: Environment> {
     at: Index,
-    /// Whether it is a `Merge` at which the replica stands still.
+    /// Whether the replica stands still there: at a `Merge`, or at an entry that failed with a
+    /// `Merge` behind it.
     stands: bool,
     /// The replica's store: one that comes back after it had left the node has another.
     of: Weak<RaftStore<E>>,
@@ -355,7 +356,7 @@ impl<E: Environment> LastBegun<E> {
     }
 }
 
-/// Whether this replica of `range` stood still at a `Merge` that its store is past now. Only an
+/// Whether this replica of `range` stood still at an entry that its store is past now. Only an
 /// install brings it there.
 // D-NNN
 pub(super) fn is_past_where_it_stood<E: Environment>(
@@ -415,7 +416,8 @@ impl<E: Environment> ServerApplier<E> {
         self.note(range, at, store, false);
     }
 
-    /// This replica of `range` stands still at the `Merge` at `at` from here on.
+    /// This replica of `range` stands still from here on, until an install has the entry at `at`: the
+    /// `Merge`, or one before it that failed.
     // D-NNN
     pub(super) fn stands_still_at(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
         self.note(range, at, store, true);

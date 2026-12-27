@@ -972,6 +972,45 @@ fn a_merge_behind_an_entry_that_failed_leaves_the_reason_to_it() {
     }
 }
 
+/// An entry of L fails, and the `Merge` behind it stands still. An install ends between the two. L stood
+/// still at the entry that failed, and the snapshot has that one, so L goes on: the new core names what
+/// lies behind the snapshot, the `Merge` too, and all of it applies.
+// D-NNN
+#[test]
+fn an_install_between_an_entry_that_failed_and_a_merge_lets_the_range_go_on() {
+    let failed = MERGE - 1;
+    let run = move |env: SimEnv| async move {
+        let local = Queue::new();
+        let (host, applier) = holding_both(&env, &local).await;
+        let store = lock(&host.stores)[&L].clone();
+        applier.begins(L, failed, &store);
+        let [merge] = &log(L, failed, MERGE)[..] else {
+            panic!("one entry");
+        };
+        let work = ApplyWork::Merge {
+            entry: merge.clone(),
+            right: R,
+            held: false,
+        };
+        applier.run(ApplyJob { range: L, work }).await;
+        assert_eq!(store.applied(), BEFORE, "it stands still");
+        let snapshot = store.apply(failed, WriteBatch::new()).await;
+        snapshot.expect("the store moves on");
+        host.installed_past(L, failed);
+        host.hand_over(job(L, failed, LAST_OF_L));
+        run_all(&host, &applier).await;
+        let question = local.remove_first(|_| true).expect("a question");
+        let held = host.local_core(&question, &core(R));
+        assert!(matches!(held, CoreWork::Hold(HeldFor::Merge)));
+        run_all(&host, &applier).await;
+        store.applied()
+    };
+    let (applied, trace) = crate::install::tests::on_a_node_with_a_disk(run);
+    assert_eq!(applied, LAST_OF_L, "L applies what the new core named");
+    let fails = |record: &TraceRecord| matches!(record.event, TraceEvent::RaftServerFailed { .. });
+    assert!(!trace.iter().any(fails));
+}
+
 /// A split of L stands right before the `Merge` and makes the range that the entry takes in. R's
 /// core is asked for when the split has applied. So it is held, and for the entry alone.
 // D-260: a merge gets the core of R from the `raft` task.

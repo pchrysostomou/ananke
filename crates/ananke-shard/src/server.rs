@@ -4561,10 +4561,12 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 }
                 if entry.index != applied + 1 {
                     // The entry that failed has said why, and that is the reason. The merge behind
-                    // it would only say that an entry is missing.
+                    // it would only say that an entry is missing. The replica stands still at the
+                    // one that failed: an install that ends between the two has that one, and its
+                    // core names the merge again.
                     // D-NNN
                     if merges && self.failed_before(range, &store) {
-                        self.stands_still_at(range, entry.index, &store);
+                        self.stands_still_at(range, applied + 1, &store);
                         return;
                     }
                     self.env.trace(TraceEvent::RaftServerFailed {

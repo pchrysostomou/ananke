@@ -32,7 +32,8 @@
 //! Where the node cannot take R in, L stands still at the `Merge`. What waited behind it is handed
 //! over all the same, and the `apply` task drops it (`ServerApplier::stands_at_a_merge`), up to the
 //! marker that an install past the `Merge` puts behind it ([`ApplyWork::PastTheMerge`]). The core
-//! that the install builds names all of it again, what is parked here too.
+//! that the install builds names every entry of it again, those parked here too. A take or a record
+//! that waits here goes with the core that asked for it.
 // D-260: a merge gets the core of R from the `raft` task.
 
 use std::collections::VecDeque;
@@ -179,9 +180,9 @@ impl<E: Environment> ServerHost<E> {
     ///
     /// Where the replica stood still, it does so until the `apply` task comes to the marker. That
     /// task has dropped a part of what the core before the install had named, so the rest would only
-    /// say that an entry is missing. It is in the queue or parked here, and the new core names all of
-    /// it once more. A question for R's core that is out already finds nothing parked, or the same
-    /// entry, parked again.
+    /// say that an entry is missing. It is in the queue or parked here, and the new core names every
+    /// entry of it once more. A question for R's core that is out already finds nothing parked, or the
+    /// same entry, parked again.
     ///
     /// So a stall ends in this order. The new core is built. No word tells it that the stall is
     /// over: the word that it began ([`Local::Stalled`]) was for the core before, and one that
