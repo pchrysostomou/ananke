@@ -330,7 +330,7 @@ impl Applies {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::{Instant, NodeId, RangeCause};
+    use ananke_env::{ApplyEffect, Instant, NodeId, RangeCause, RecoveredAs};
     use ananke_raft::apply::user_key;
     use bytes::Bytes;
 
@@ -389,6 +389,40 @@ mod tests {
         record(node, event)
     }
 
+    /// The voters of `range` are being changed: node 1 applies the first half of that at 2, and nothing
+    /// ends it.
+    fn changing(range: u64) -> [TraceRecord; 3] {
+        let (server, index, entry_term, hash) = (1, 2, 1, 7);
+        [
+            TraceEvent::RaftAppend {
+                server,
+                range,
+                index,
+                entry_term,
+                hash,
+            },
+            TraceEvent::RaftConfig {
+                server,
+                range,
+                index,
+                old: vec![1, 2, 3],
+                new: vec![1, 2, 4],
+                joint: true,
+                learners: Vec::new(),
+            },
+            TraceEvent::RaftApply {
+                server,
+                range,
+                index,
+                entry_term,
+                hash,
+                key: None,
+                effect: ApplyEffect::Took,
+            },
+        ]
+        .map(|event| record(1, event))
+    }
+
     /// What a run can have wrong.
     #[derive(Clone, Copy, PartialEq)]
     enum Wrong {
@@ -397,8 +431,14 @@ mod tests {
         StatedAlone,
         NoFreeze,
         OtherAttempt,
+        /// The freeze is for a merge into another range.
+        OtherInto,
+        /// The merge gives R a generation that its freeze did not have.
+        OtherGeneration,
         Gap,
         OtherVoters,
+        /// Both ranges are in the same change of their voters.
+        BothChanging,
         RaisedBefore,
         RaisedAfter,
         SaysBehind,
@@ -419,6 +459,9 @@ mod tests {
             records.push(created(node, L, left, &[1, 2, 3]));
             records.push(created(node, R, right, voters));
         }
+        if wrong == Wrong::BothChanging {
+            records.extend([L, R].into_iter().flat_map(changing));
+        }
         let merging = RangeState::Merging {
             right: R,
             right_generation: 1,
@@ -430,8 +473,9 @@ mod tests {
         } else {
             BEGUN
         };
+        let into = if wrong == Wrong::OtherInto { 9 } else { L };
         let subsumed = RangeState::Subsumed {
-            into: L,
+            into,
             into_start: Bytes::from_static(b"a"),
             begun,
             index: FROZEN_AT,
@@ -440,7 +484,7 @@ mod tests {
         if !matches!(wrong, Wrong::NoFreeze | Wrong::StatedAlone) {
             let event = TraceEvent::RangeSubsumed {
                 range: R,
-                into: L,
+                into,
                 begun,
                 index: FROZEN_AT,
                 generation: 1,
@@ -465,7 +509,7 @@ mod tests {
             begun: BEGUN,
             index: MERGED_AT,
             right_index: FROZEN_AT,
-            right_generation: 1,
+            right_generation: 1 + u64::from(wrong == Wrong::OtherGeneration),
             right_applied: FROZEN_AT - u64::from(wrong == Wrong::SaysBehind),
         };
         records.push(record(1, merged));
@@ -495,8 +539,11 @@ mod tests {
             (Wrong::StatedAlone, None),
             (Wrong::NoFreeze, Some(Frozen)),
             (Wrong::OtherAttempt, Some(Frozen)),
+            (Wrong::OtherInto, Some(Frozen)),
+            (Wrong::OtherGeneration, Some(Frozen)),
             (Wrong::Gap, Some(Adjacent)),
             (Wrong::OtherVoters, Some(SameVoters)),
+            (Wrong::BothChanging, Some(SameVoters)),
             (Wrong::RaisedBefore, Some(NothingAfter)),
             (Wrong::RaisedAfter, Some(NothingAfter)),
             (Wrong::SaysBehind, Some(RightApplied)),
@@ -518,14 +565,17 @@ mod tests {
     }
 
     /// A node that had no R gets it by a snapshot, and its replica has then applied as much as the
-    /// snapshot. From the freeze on that is enough for the merge, and from below it is not.
+    /// snapshot. From the freeze on that is enough for the merge, and from below it is not. A start says
+    /// how much the replica has applied since, also where a crash cut the records of that.
     // D-NNN
     #[test]
     fn a_right_replica_that_a_snapshot_made_has_applied_what_the_snapshot_has() {
-        for (floor, fault) in [
-            (FROZEN_AT - 1, true),
-            (FROZEN_AT, false),
-            (FROZEN_AT + 1, false),
+        for (floor, started, fault) in [
+            (FROZEN_AT - 1, None, true),
+            (FROZEN_AT, None, false),
+            (FROZEN_AT + 1, None, false),
+            (FROZEN_AT - 2, Some(FROZEN_AT - 1), true),
+            (FROZEN_AT - 1, Some(FROZEN_AT), false),
         ] {
             let mut records = run(Wrong::Nothing);
             let of_r = |record: &TraceRecord| {
@@ -546,11 +596,27 @@ mod tests {
             }
             records[first] = made;
             records.retain(|record| !of_r(record));
+            if let Some(applied) = started {
+                let event = TraceEvent::RaftRecovered {
+                    server: 1,
+                    range: R,
+                    term: 1,
+                    applied,
+                    last_index: applied,
+                    incarnation: 2,
+                    state: RecoveredAs::Neither,
+                };
+                records.insert(first + 1, record(1, event));
+            }
             let checker = fold(&records);
             let applies = checker.applies();
             assert_eq!((applies.judged(), applies.open()), (1, 0));
             let verdict = applies.verdict();
-            assert_eq!(verdict.is_err(), fault, "from {floor}: {verdict:?}");
+            assert_eq!(
+                verdict.is_err(),
+                fault,
+                "from {floor}, a start at {started:?}: {verdict:?}"
+            );
         }
     }
 

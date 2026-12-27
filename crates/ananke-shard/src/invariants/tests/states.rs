@@ -302,6 +302,26 @@ fn a_frozen_range_refuses_and_no_other_does() {
     );
 }
 
+/// The fence of a merge refuses a key that the range serves. A key outside its span is refused as that, and any
+/// key of a frozen range as frozen.
+// D-NNN
+#[test]
+fn a_range_refuses_as_from_before_a_merge_only_what_it_serves() {
+    for (state, key, fault) in [
+        (RangeState::Live, b"b", false),
+        (merging(4), b"b", false),
+        (RangeState::Live, b"x", true),
+        (frozen(4), b"b", true),
+    ] {
+        let mut records = cut(&state, &RangeState::Live);
+        records.truncate(records.len() - 5);
+        records.extend(five_entries(&[2], &state));
+        records.push(applied(2, 2, 6, key, ApplyEffect::Fenced));
+        let said = folded(&records).verdict_of(Fold::ServingWithinSpan);
+        assert_eq!(said.is_err(), fault, "{key:?}, {state:?}: {said:?}");
+    }
+}
+
 /// What node 1 does after its start has to agree with what it stated, whatever the map says.
 #[test]
 fn a_replica_that_acts_against_the_state_it_stated_is_named_at_once() {
