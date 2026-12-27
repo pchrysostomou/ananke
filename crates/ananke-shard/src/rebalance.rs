@@ -287,6 +287,10 @@ struct Plan<'a> {
     per_node: usize,
     /// How many more transfers may be asked for.
     transfers: usize,
+    /// Whether a replica moves: a change of voters is under way, or this step begins one or the
+    /// hand-over before it. A hand-over that an earlier step asked for does not count, since the
+    /// view does not say what it was for.
+    moving: bool,
     actions: Vec<Action>,
 }
 
@@ -296,6 +300,7 @@ impl<'a> Plan<'a> {
         let mut leaders = replicas.clone();
         let mut in_flight = 0;
         let mut busy = BTreeMap::new();
+        let mut moving = false;
         for range in view.ranges.values() {
             for voter in &range.voters {
                 count(&mut replicas, *voter);
@@ -315,6 +320,7 @@ impl<'a> Plan<'a> {
                 Some(Pending::Change) => None,
                 _ => continue,
             };
+            moving = true;
             if settings.counts {
                 in_flight += 1;
                 take_part(&mut busy, range.leader, to);
@@ -329,6 +335,7 @@ impl<'a> Plan<'a> {
             busy,
             per_node: settings.per_node,
             transfers: settings.transfers,
+            moving,
             actions: Vec::new(),
         }
     }
@@ -413,6 +420,10 @@ impl<'a> Plan<'a> {
     /// such ways between two nodes that are [`APART`] the shortest is taken, and the step asks for
     /// its first hand-over. Then the shortest way is one hand-over shorter, or the two are even. So
     /// the policy comes to rest, as evenly as the voters allow.
+    ///
+    /// A way of more than one hand-over is taken only while no replica moves. A move changes who
+    /// votes where, so such a way could be gone before its second hand-over, and a straight one may
+    /// open by itself.
     // PROPOSED(D-NNN): the ways of more than one hand-over.
     fn even_leaders(&mut self) -> bool {
         let pairs = self.apart(&self.leaders);
@@ -437,6 +448,9 @@ impl<'a> Plan<'a> {
             if let Some((from, (range, to))) = found {
                 self.transfer(range, from, to);
                 return true;
+            }
+            if self.moving {
+                return false;
             }
             // Then those of one more, each time.
             let mut longer = BTreeMap::new();
@@ -550,6 +564,7 @@ impl<'a> Plan<'a> {
             Some(leader)
         };
         take_part(&mut self.busy, sends, Some(to));
+        self.moving = true;
         self.slots = self.slots.saturating_sub(1);
         shift(&mut self.replicas, from, to);
         true
@@ -1151,6 +1166,28 @@ mod tests {
         assert_eq!(next_of_leaders(&view), []);
     }
 
+    /// A longer way is not taken while a move is under way, or a change whose ends nobody knows,
+    /// nor in a step that begins a move. It is once the replicas rest. A straight hand-over waits
+    /// for none of that.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_leader_goes_through_a_node_between_only_while_no_replica_moves() {
+        for pending in [Pending::Move { from: N3, to: N4 }, Pending::Change] {
+            let mut view = two_apart_with_a_node_between();
+            under_way(&mut view, 4, pending);
+            assert_eq!(next_of_leaders(&view), [], "{pending:?}");
+            let mut straight = view.clone();
+            change(&mut straight, 2, |range| {
+                range.voters = [N1, N2, N4].into();
+            });
+            assert_eq!(next_of_leaders(&straight), [hands(2, N1, N4)]);
+            change(&mut view, 4, |range| range.pending = None);
+            assert_eq!(next_of_leaders(&view), [hands(2, N1, N2)]);
+        }
+        let begins = next(&two_apart_with_a_node_between());
+        assert_eq!(begins, [moves(4, N1, N4), moves(5, N1, N4)]);
+    }
+
     /// Every order of steps, ends, failures, crashes, lost stores, freezes, additions and removals
     /// that the small clusters below allow. Each step keeps every rule, and each run ends.
     #[test]
@@ -1227,8 +1264,9 @@ mod tests {
         }
     }
 
-    /// The same for leaders that have to go through a node between, with no replica to move: a
-    /// hand-over that fails, a node that crashes, and a range that is frozen on the way.
+    /// The same for leaders that have to go through a node between. First with no replica to move:
+    /// a hand-over that fails, a node that crashes, and a range that is frozen on the way. Then
+    /// with replicas that move, in every order in which the moves and the hand-overs end.
     // PROPOSED(D-NNN)
     #[test]
     fn leaders_that_go_through_a_node_between_come_to_rest_whatever_the_order_of_events() {
@@ -1244,6 +1282,9 @@ mod tests {
         };
         let states = every_order(two_apart_with_a_node_between(), events, &settings);
         println!("a node between: {states} states");
+        let (none, settings) = (Events::default(), Settings::default());
+        let states = every_order(two_apart_with_a_node_between(), none, &settings);
+        println!("a node between, and replicas that move: {states} states");
     }
 
     /// The ten nodes and the thousand ranges of SPEC §4's second exit criterion, with moves that
