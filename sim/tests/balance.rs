@@ -158,6 +158,22 @@ fn grown_share() -> u64 {
 /// open for 20.7 of its 21.7 s. In the shortest, seed 378, they led none of them, and it took 11.7 s.
 const GROWN_BOUND: Duration = Duration::from_secs(30);
 
+/// The same where a first node loses its store. It took 28.4 s at most and 19.7 s in the mean on 896
+/// seeds (52174178791), so the bound is a quarter longer than that. Where it takes long, the last ten
+/// moves or so are of ranges that nodes 4 and 5 lead: they go two at a time, and slowly, since both nodes
+/// install other ranges without a pause (seed 14, 52179346992;
+/// [ananke#428](https://github.com/pchrysostomou/ananke/issues/428)).
+// PROPOSED(D-NNN)
+const STORE_BOUND: Duration = Duration::from_secs(36);
+
+/// The bound on the rest of `shape`, which says how long its runs go on too.
+const fn bound(shape: grown::Shape) -> Duration {
+    match shape {
+        grown::Shape::Store => STORE_BOUND,
+        _ => GROWN_BOUND,
+    }
+}
+
 /// How many moves the run without a fault may give up. It was four at most, on one of 1,000 seeds,
 /// and none on 538 (52096316403). Since a change is under way until it is applied it is four at most
 /// too, on one of 600 seeds, and none on 317 (52148916566). The bound is half as much again.
@@ -425,7 +441,7 @@ fn a_range_with_two_replicas_on_lost_stores_goes_before_one_with_one() {
 /// The runs in which nodes lose their stores.
 fn replaced(shape: grown::Shape) {
     let runs = sweep(grown_share(), |seed| {
-        let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let report = grown::run(seed, shape, RangeVariants::correct(), bound(shape) + REST);
         let took = report.replacing();
         let given_up: Vec<_> = report.given_up_after().collect();
         println!(
@@ -444,7 +460,7 @@ fn replaced(shape: grown::Shape) {
             grown::Shape::TwoStores => report.replaced_once(),
             _ => Ok(()),
         };
-        report.check(GROWN_BOUND).and_then(|()| once())
+        report.check(bound(shape)).and_then(|()| once())
     });
     verdict(&runs).expect("what may not vote is replaced first and the others rest");
 }
