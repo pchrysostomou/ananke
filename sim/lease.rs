@@ -1013,7 +1013,7 @@ mod tests {
                 id: MessageId::new(ms),
                 from: server_addr(from),
                 to: server_addr(to),
-                payload: frame.encode(),
+                payload: frame.encode().into(),
             },
         )
     }

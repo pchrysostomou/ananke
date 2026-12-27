@@ -393,7 +393,7 @@ fn chunk_answered(record: &TraceRecord, leader: u64) -> Option<usize> {
             messages_of(payload)[..],
             [(FIRST_RANGE, Message::InstallSnapshotResponse { ref file, .. })] if table(file)
         ))
-    .then(|| payload.len())
+    .then(|| payload.wire_len())
 }
 
 /// Whether X's leader sends node 4 the end of the table in X's snapshot in `record`.

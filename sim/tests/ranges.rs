@@ -338,16 +338,16 @@ fn no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server() {
         if let TraceEvent::MessageSent { payload, .. } = &record.event {
             // A client's packet is neither: it carries its range in the envelope
             // this slice added, and is told from a frame by its first byte.
-            if ananke_shard::is_ranged(payload) {
+            if ananke_shard::is_ranged(payload.bytes()) {
                 continue;
             }
             payloads += 1;
             assert!(
-                ananke_raft::message::Frame::decode(payload.clone()).is_err(),
+                ananke_raft::message::Frame::decode(payload.bytes().clone()).is_err(),
                 "a batch frame parses as a one-group frame: {payload:?}"
             );
             assert!(
-                ananke_shard::decode(payload).is_ok(),
+                ananke_shard::decode(payload.bytes()).is_ok(),
                 "a frame this node sent is not a batch frame: {payload:?}"
             );
         }

@@ -3259,7 +3259,7 @@ impl Report {
             let TraceEvent::MessageSent { payload, .. } = &record.event else {
                 continue;
             };
-            if ananke_shard::is_ranged(payload) {
+            if ananke_shard::is_ranged(payload.bytes()) {
                 continue;
             }
             let carried = messages_of(payload);
@@ -9613,7 +9613,7 @@ impl Report {
                     if let (Some(from), Some(to), Ok(frame)) = (
                         server_of(*from),
                         server_of(*to),
-                        Frame::decode(payload.clone()),
+                        Frame::decode(payload.bytes().clone()),
                     ) {
                         progress.sent(from, to, &frame.message);
                         sent.insert(*id, (from, to, frame.message));
@@ -14004,7 +14004,7 @@ mod tests {
                 id: ananke_env::MessageId::new(7),
                 from: addr(2),
                 to: addr(1),
-                payload: chunk(5),
+                payload: chunk(5).into(),
             },
         );
         let delivered = record(
@@ -14163,7 +14163,7 @@ mod tests {
                         id: ananke_env::MessageId::new(id),
                         from: addr(2),
                         to: addr(1),
-                        payload,
+                        payload: payload.into(),
                     },
                 ),
                 record(
@@ -14356,7 +14356,7 @@ mod tests {
                 id,
                 from: addr(2),
                 to: addr(1),
-                payload,
+                payload: payload.into(),
             },
         );
         let delivered = record(
@@ -14591,7 +14591,7 @@ mod tests {
             id,
             from,
             to,
-            payload: append.encode(),
+            payload: append.encode().into(),
         };
         let delivered = TraceEvent::MessageDelivered {
             id,
@@ -16257,7 +16257,7 @@ mod tests {
                     id,
                     from,
                     to,
-                    payload: append.encode(),
+                    payload: append.encode().into(),
                 },
             ),
             record(
@@ -19848,7 +19848,7 @@ mod tests {
                     id,
                     from,
                     to,
-                    payload,
+                    payload: payload.into(),
                 },
             ),
         ];

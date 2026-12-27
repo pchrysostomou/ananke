@@ -480,10 +480,10 @@ impl Report {
             let TraceEvent::MessageSent { payload, .. } = &record.event else {
                 continue;
             };
-            if ananke_shard::is_ranged(payload) {
+            if ananke_shard::is_ranged(payload.bytes()) {
                 continue;
             }
-            let Ok(decoded) = ananke_shard::decode(payload) else {
+            let Ok(decoded) = ananke_shard::decode(payload.bytes()) else {
                 continue;
             };
             *messages.entry(decoded.messages.len()).or_default() += 1;
@@ -527,6 +527,8 @@ impl Report {
             let TraceEvent::MessageSent { payload, .. } = &record.event else {
                 continue;
             };
+            // D-NNN
+            let payload = payload.whole("the check of the node's frames")?;
             if ananke_shard::is_ranged(payload) {
                 continue;
             }
@@ -1175,10 +1177,10 @@ pub fn refusal(records: &[TraceRecord]) -> Refusal {
             // themselves, so what counts is what the node actually sent and not what
             // the scenario believes it sent.
             TraceEvent::MessageSent { payload, .. } => {
-                if ananke_shard::is_ranged(payload) {
+                if ananke_shard::is_ranged(payload.bytes()) {
                     continue;
                 }
-                let Ok(decoded) = ananke_shard::decode(payload) else {
+                let Ok(decoded) = ananke_shard::decode(payload.bytes()) else {
                     continue;
                 };
                 for tagged in decoded.messages {
@@ -1230,10 +1232,10 @@ pub fn first_campaigns(records: &[TraceRecord]) -> BTreeMap<u64, Instant> {
         let TraceEvent::MessageSent { payload, .. } = &record.event else {
             continue;
         };
-        if ananke_shard::is_ranged(payload) {
+        if ananke_shard::is_ranged(payload.bytes()) {
             continue;
         }
-        let Ok(decoded) = ananke_shard::decode(payload) else {
+        let Ok(decoded) = ananke_shard::decode(payload.bytes()) else {
             continue;
         };
         for tagged in decoded.messages {

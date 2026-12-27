@@ -319,7 +319,7 @@ mod tests {
             id,
             from,
             to,
-            payload,
+            payload: payload.into(),
         };
         let there = TraceEvent::MessageDelivered {
             id,

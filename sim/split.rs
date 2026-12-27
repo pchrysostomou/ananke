@@ -481,7 +481,7 @@ impl Report {
                     if crate::raft::server_of(*to) == Some(self.x)
                         && chunks_in(payload).contains(&range) =>
                 {
-                    Some(payload.len())
+                    Some(payload.wire_len())
                 }
                 _ => None,
             })
@@ -2100,7 +2100,7 @@ impl LateCopy {
             {
                 answered.replies.push(CopyReply {
                     from: *from,
-                    response: RangedResponse::decode(payload.clone()).ok(),
+                    response: RangedResponse::decode(payload.bytes().clone()).ok(),
                     delivered: after[at..].iter().any(|later| {
                         matches!(&later.event, TraceEvent::MessageDelivered { id: got, to, .. }
                             if got == id && *to == copier)

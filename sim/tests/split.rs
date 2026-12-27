@@ -2779,7 +2779,7 @@ fn lookups_at_the_next_route(report: &split::UnheldClient, n: u64) -> usize {
         .iter()
         .filter(|record| match &record.event {
             TraceEvent::MessageSent { from, payload, .. } if *from == raft::client_addr(n) => {
-                RangedRequest::decode(payload.clone())
+                RangedRequest::decode(payload.bytes().clone())
                     .is_ok_and(|asked| matches!(asked.request.command, Command::Lookup { .. }))
             }
             _ => false,

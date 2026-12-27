@@ -1445,7 +1445,7 @@ mod tests {
                 id,
                 from,
                 to,
-                payload,
+                payload: payload.into(),
             };
             let dup = false;
             let there = TraceEvent::MessageDelivered {

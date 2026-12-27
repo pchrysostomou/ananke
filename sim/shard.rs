@@ -4945,7 +4945,7 @@ mod tests {
                         id,
                         from: server_addr(1),
                         to: server_addr(2),
-                        payload: answer,
+                        payload: answer.into(),
                     },
                 ),
                 record(

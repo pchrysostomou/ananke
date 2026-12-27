@@ -5724,7 +5724,7 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
         .iter()
         .filter_map(|record| match &record.event {
             TraceEvent::MessageSent { from, payload, .. } if *from == admin => {
-                let ask = RangedRequest::decode(payload.clone()).expect("a split's ask");
+                let ask = RangedRequest::decode(payload.bytes().clone()).expect("a split's ask");
                 Some((record.at, ask.request.seq))
             }
             _ => None,
@@ -6645,10 +6645,10 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
         let TraceEvent::MessageSent { from, payload, .. } = event else {
             return None;
         };
-        if *from != raft::server_addr(NODE) || !is_ranged(payload) {
+        if *from != raft::server_addr(NODE) || !is_ranged(payload.bytes()) {
             return None;
         }
-        let request = CollectionRead::decode(payload.clone()).ok()?.request;
+        let request = CollectionRead::decode(payload.bytes().clone()).ok()?.request;
         matches!(&request.command, Command::Lookup { key } if key == OLD_KEY)
             .then_some((request.client, request.seq))
     };
@@ -6690,7 +6690,7 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
                 to,
                 payload,
                 ..
-            } if *to == raft::server_addr(NODE) => RangedResponse::decode(payload.clone())
+            } if *to == raft::server_addr(NODE) => RangedResponse::decode(payload.bytes().clone())
                 .is_ok_and(|answer| (answer.response.client, answer.response.seq) == id)
                 .then_some(*message),
             _ => None,

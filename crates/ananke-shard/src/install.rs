@@ -5786,7 +5786,7 @@ pub(crate) mod tests {
             });
             // Whom each frame that names a server is for, and where it went.
             let back = sent.filter_map(|(at, payload)| {
-                let decoded = crate::frame::decode(payload).ok()?;
+                let decoded = crate::frame::decode(payload.bytes()).ok()?;
                 let to = decoded.to?;
                 let [answer] = &decoded.messages[..] else {
                     panic!("one answer to one chunk: {decoded:?}");
@@ -5837,7 +5837,7 @@ pub(crate) mod tests {
                 _ => None,
             })
             .filter_map(|(at, payload)| {
-                let decoded = crate::frame::decode(payload).ok()?;
+                let decoded = crate::frame::decode(payload.bytes()).ok()?;
                 assert_eq!(decoded.to, Some(to), "no route names that server");
                 match &decoded.messages[..] {
                     [answer] => match answer.frame.message {

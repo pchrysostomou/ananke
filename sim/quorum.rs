@@ -1269,7 +1269,7 @@ impl NodeReport {
                     if i <= refusal {
                         continue;
                     }
-                    let Ok(decoded) = ananke_shard::frame::decode(payload) else {
+                    let Ok(decoded) = ananke_shard::frame::decode(payload.bytes()) else {
                         continue;
                     };
                     for tagged in decoded.messages {
@@ -2152,7 +2152,7 @@ impl Report {
                             hold.writes.entry(operation).or_insert((r.at, None));
                         }
                     }
-                    let Ok(frame) = Frame::decode(payload.clone()) else {
+                    let Ok(frame) = Frame::decode(payload.bytes().clone()) else {
                         continue;
                     };
                     if frame.from.0 != refused {
@@ -2469,7 +2469,7 @@ mod tests {
             id,
             from,
             to,
-            payload,
+            payload: payload.into(),
         };
         let heard = TraceEvent::MessageDelivered {
             id,

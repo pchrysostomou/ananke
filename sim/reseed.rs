@@ -1080,10 +1080,10 @@ pub fn read(records: &[TraceRecord], victim: u64, node_of: BTreeMap<NodeId, u64>
             // its acknowledgement are the re-seed stream, which (c) excludes by name;
             // everything else is an answer.
             TraceEvent::MessageSent { payload, .. } if is_victim(record) => {
-                if ananke_shard::is_ranged(payload) {
+                if ananke_shard::is_ranged(payload.bytes()) {
                     continue;
                 }
-                let Ok(decoded) = ananke_shard::decode(payload) else {
+                let Ok(decoded) = ananke_shard::decode(payload.bytes()) else {
                     continue;
                 };
                 for tagged in decoded.messages {

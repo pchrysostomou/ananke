@@ -335,7 +335,7 @@ mod tests {
                 id,
                 from: server_addr(FOLLOWER),
                 to: server_addr(LEADER),
-                payload: batch.finish(),
+                payload: batch.finish().into(),
             };
             self.then(FOLLOWER, sent);
             id
