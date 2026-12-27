@@ -31,6 +31,7 @@ type Freeze = (u64, u64);
 
 pub mod applies;
 pub mod fence;
+pub mod joins;
 pub mod proposals;
 
 /// The clauses of check 12. Each keeps its own first violation (D-191).
