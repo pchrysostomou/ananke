@@ -1015,6 +1015,10 @@ pub struct ServerHost<E: Environment> {
     /// alone looks here.
     // D-260: a merge gets the core of R from the `raft` task.
     parked: Mutex<BTreeMap<RangeId, parked::Parked>>,
+    /// Shared with the `apply` task: whether a replica stood still at a `Merge` that an install has
+    /// brought it past.
+    // D-267
+    last_begun: merge::LastBeguns<E>,
     /// What this node keeps of the ranges that it has left. One that has ended for good gets no
     /// placeholder.
     // D-260: one way to take a replica off a node.
@@ -3549,10 +3553,11 @@ struct ServerApplier<E: Environment> {
     // D-225
     configured: Arc<BTreeMap<RangeId, RangeDescriptor>>,
     /// Of each range's replica the last entry that this task has begun, and whether the replica
-    /// stands still at it: a `Merge`, and this node could not take R in, or the apply failed. Only
-    /// this task looks here. It is not on the disk, so a start comes to the entry once more.
+    /// stands still at it: a `Merge`, and this node could not take R in, or the apply failed. The
+    /// `raft` task looks here where an install has switched. It is not on the disk, so a start comes
+    /// to the entry once more.
     // D-267: the entry applies.
-    failed_merges: Mutex<BTreeMap<RangeId, merge::LastBegun<E>>>,
+    last_begun: merge::LastBeguns<E>,
     /// Where the marks of the ranges that this node has left are written.
     // D-267: a merge raises R's.
     base_dir: PathBuf,
@@ -4429,6 +4434,8 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     return;
                 }
                 (None, _) => return,
+                // D-267
+                (_, ApplyWork::PastTheMerge) => return self.goes_on(range),
                 (Some(store), ApplyWork::Entries(_) | ApplyWork::Merge { .. })
                     if self.stands_at_a_merge(range, &store) =>
                 {
@@ -6236,6 +6243,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         stores: stores.clone(),
         left_records: Mutex::default(),
         parked: Mutex::default(),
+        last_begun: Arc::default(),
         replicas: replicas.clone(),
         jobs: Queue::new(),
         answers: Queue::new(),
@@ -6343,7 +6351,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let jobs = host.jobs.clone();
     env.spawn("apply", {
         let applier = ServerApplier {
-            failed_merges: Mutex::default(),
+            last_begun: host.last_begun.clone(),
             base_dir: base_dir.clone(),
             placeholders: placeholders.clone(),
             env: env.clone(),
@@ -7080,7 +7088,7 @@ pub(crate) async fn split_tried<E: Environment>(
         .expect("a bind");
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
-        failed_merges: Mutex::default(),
+        last_begun: Arc::default(),
         base_dir: PathBuf::from("/n1"),
         placeholders: Arc::default(),
         env: env.clone(),
@@ -7145,7 +7153,7 @@ pub(crate) async fn take_made<E: Environment>(
 ) {
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
-        failed_merges: Mutex::default(),
+        last_begun: Arc::default(),
         base_dir: PathBuf::from("/n1"),
         placeholders: Arc::default(),
         env,
@@ -7449,7 +7457,7 @@ mod tests {
                     .expect("a bind");
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
-                    failed_merges: Mutex::default(),
+                    last_begun: Arc::default(),
                     base_dir: PathBuf::from("/n1"),
                     placeholders: Arc::default(),
                     env: env.clone(),
@@ -8060,6 +8068,7 @@ mod tests {
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             left_records: Mutex::default(),
             parked: Mutex::default(),
+            last_begun: Arc::default(),
             replicas: Arc::default(),
             jobs: Queue::new(),
             answers: Queue::new(),
@@ -10008,6 +10017,7 @@ mod tests {
             stores: Arc::default(),
             left_records: Mutex::default(),
             parked: Mutex::default(),
+            last_begun: Arc::default(),
             replicas: Arc::default(),
             jobs: Queue::new(),
             answers: Queue::new(),
@@ -10235,6 +10245,7 @@ mod tests {
             stores: Arc::default(),
             left_records: Mutex::default(),
             parked: Mutex::default(),
+            last_begun: Arc::default(),
             replicas: Arc::new(Mutex::new(
                 [(R2, Arc::new(Mutex::new(Replica::new())))].into(),
             )),
@@ -10733,7 +10744,7 @@ mod tests {
                     .expect("a bind");
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
-                    failed_merges: Mutex::default(),
+                    last_begun: Arc::default(),
                     base_dir: PathBuf::from("/n1"),
                     placeholders: Arc::default(),
                     env: env.clone(),
@@ -11103,7 +11114,7 @@ mod tests {
                     .await
                     .expect("a bind");
                 let applier = ServerApplier {
-                    failed_merges: Mutex::default(),
+                    last_begun: Arc::default(),
                     base_dir: PathBuf::from("/n1"),
                     placeholders: Arc::default(),
                     env: env.clone(),

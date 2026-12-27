@@ -41,6 +41,10 @@ const POINTS: u32 = 120;
 /// Longer than any of the other work takes.
 const LONGEST: Duration = Duration::from_millis(100);
 
+/// How long the job of L's last entry waits in [`Other::InstallOfLBeforeAJob`]. An install of L that
+/// comes to a replica that stands still has switched about 160 ms after it came to stand.
+const LATE: Duration = Duration::from_millis(200);
+
 /// What else wants the core of R, or that of L.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Other {
@@ -61,6 +65,9 @@ enum Other {
     InstallOfL,
     /// An install of L to a snapshot right below the `Merge`, on which L is in the attempt.
     InstallOfLBelow,
+    /// An install of L to a snapshot at the `Merge`. The job of L's last entry alone comes to the
+    /// `apply` task [`LATE`] after the one before it, as behind a long job of another range.
+    InstallOfLBeforeAJob,
 }
 
 /// What a run with a `Merge` that can take R in needs beside.
@@ -302,7 +309,7 @@ async fn both_come(
             comes.push(ready(R, SNAPSHOT_OF_R));
         }
         Other::CollectionOfR => comes.push(Local::RemovalVerified(proof)),
-        Other::InstallOfL => {
+        Other::InstallOfL | Other::InstallOfLBeforeAJob => {
             comes.push(streamed(env, &mut task, &left(), 2, MERGE, None).await);
             floor_of_l = MERGE;
         }
@@ -325,8 +332,18 @@ async fn both_come(
         .spawn("snapshot", async move { task.run().await });
     let (jobs, snaps, stores) = (host.jobs.clone(), host.snaps.clone(), host.stores.clone());
     env.clone().spawn("apply", {
-        let jobs = jobs.clone();
-        async move { apply(&jobs, &applier, NodeVariants::correct()).await }
+        let (env, jobs) = (env.clone(), jobs.clone());
+        async move {
+            if other != Other::InstallOfLBeforeAJob {
+                return apply(&jobs, &applier, NodeVariants::correct()).await;
+            }
+            while let Some(next) = jobs.pop().await {
+                if next == job(L, LAST_OF_L - 1, LAST_OF_L) {
+                    env.clock().sleep(LATE).await;
+                }
+                applier.run(next).await;
+            }
+        }
     });
     let inbox = Inbox::new(1 << 20);
     env.clone().spawn("the other work", {
@@ -358,6 +375,10 @@ async fn both_come(
         async move {
             env.clock().sleep(after).await;
             let all = log(L, BEFORE, LAST_OF_L);
+            if other == Other::InstallOfLBeforeAJob {
+                // The last entry commits by itself, and so it has a job of its own.
+                let _ = inbox.admit(append(&env, L, BEFORE, all.clone(), LAST_OF_L - 1));
+            }
             let _ = inbox.admit(append(&env, L, BEFORE, all, LAST_OF_L));
             for (range, floor, last) in [(L, floor_of_l, LAST_OF_L), (R, floor_of_r, LAST_OF_R)] {
                 for _ in 0..50 {
@@ -669,23 +690,126 @@ fn a_merge_that_cannot_take_r_in_stands_still() {
     }
 }
 
-/// What stands behind a `Merge` at which L stands still applies once the store is past the entry, as
-/// an install of a snapshot that has it leaves it.
+/// Runs every job that the `raft` task has handed over, in its order.
+async fn run_all(host: &ServerHost<SimEnv>, applier: &ServerApplier<SimEnv>) {
+    while let Some(next) = host.jobs.remove_first(|_| true) {
+        applier.run(next).await;
+    }
+}
+
+/// L stands still at a `Merge`, and its core goes on naming entries. The `apply` task drops what comes
+/// to it. An install brings L past the entry, and the core that it built names all of that again. A job
+/// of the core before can wait until then. It finds a gap, since what stood before it was dropped, and
+/// that is none: the node says nothing of it, whether the task comes to the job behind the word that
+/// the `raft` task has for the install, or in between the switch and that word. A gap in what the new
+/// core names is one.
 // D-267: the entry applies.
 #[test]
 fn a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it() {
-    crate::install::tests::on_a_node_with_a_disk(|env| async move {
-        let (host, applier) = holding_both(&env, &Queue::new()).await;
-        let store = lock(&host.stores)[&L].clone();
-        let at = BEFORE + 1;
-        applier.stands_still_at(L, at, &store);
-        applier.run(job(L, BEFORE, at)).await;
-        assert_eq!(store.applied(), BEFORE, "it stands still");
-        let snapshot = store.apply(at, WriteBatch::new()).await;
-        snapshot.expect("the store moves on");
-        applier.run(job(L, BEFORE, at + 1)).await;
-        assert_eq!(store.applied(), at + 1, "it goes on");
-    });
+    let at = BEFORE + 1;
+    // The entries behind `from` through `through`, none of them a `Merge`.
+    let puts = |from: Index, through: Index| {
+        let entries = (from + 1..=through).map(|index| Entry {
+            term: TERM,
+            index,
+            payload: Payload::Command(put().encode()),
+        });
+        ApplyJob {
+            range: L,
+            work: ApplyWork::Entries(entries.collect()),
+        }
+    };
+    for (in_between, gap) in [(false, false), (true, false), (false, true), (true, true)] {
+        let run = move |env: SimEnv| async move {
+            let (host, applier) = holding_both(&env, &Queue::new()).await;
+            let store = lock(&host.stores)[&L].clone();
+            applier.stands_still_at(L, at, &store);
+            host.hand_over(puts(at, at + 1));
+            run_all(&host, &applier).await;
+            assert_eq!(store.applied(), BEFORE, "it stands still");
+            host.hand_over(puts(at + 1, at + 2));
+            let snapshot = store.apply(at, WriteBatch::new()).await;
+            snapshot.expect("the store moves on");
+            if in_between {
+                run_all(&host, &applier).await;
+            }
+            host.installed_past(L, at);
+            host.hand_over(puts(at + u64::from(gap), at + 3));
+            run_all(&host, &applier).await;
+            store.applied()
+        };
+        let (applied, trace) = crate::install::tests::on_a_node_with_a_disk(run);
+        let said: Vec<&str> = trace
+            .iter()
+            .filter_map(|record| match &record.event {
+                TraceEvent::RaftServerFailed { reason, .. } => Some(reason.as_str()),
+                _ => None,
+            })
+            .collect();
+        let missing = format!("range {}: apply of {} after {at}", L.get(), at + 2);
+        let (goes, says) = match gap {
+            false => (at + 3, vec![]),
+            true => (at, vec![missing.as_str()]),
+        };
+        assert_eq!((applied, said), (goes, says), "{in_between}, {gap}");
+    }
+}
+
+/// An install that brings L past the `Merge` at which it stood still takes back what the core before it
+/// had left here: a later `Merge` that waits for the core of R, and what waits behind that. The new
+/// core names those again. A `Merge` for which R's core was held already is dropped in the queue, and
+/// R's core has its word. Where L stood still nowhere, nothing is taken back and nothing is pushed.
+// D-267
+#[test]
+fn an_install_past_a_stall_takes_back_what_waits_for_the_core_of_r() {
+    for stood in [true, false] {
+        crate::install::tests::on_a_node_with_a_disk(move |env| async move {
+            let local = Queue::new();
+            let (host, applier) = holding_both(&env, &local).await;
+            let store = lock(&host.stores)[&L].clone();
+            let at = BEFORE + 1;
+            if stood {
+                applier.stands_still_at(L, at, &store);
+            }
+            // Entry `at + 1` is the later `Merge`.
+            host.hand_over(job(L, at, at + 2));
+            assert!(host.waits(L, at + 1), "it waits for R's core");
+            let asks = host.jobs.remove_first(|_| true).expect("the question");
+            assert!(matches!(asks.work, ApplyWork::AsksForRight { .. }));
+            let [merge] = &log(L, at, at + 1)[..] else {
+                panic!("one entry");
+            };
+            host.jobs.push(ApplyJob {
+                range: L,
+                work: ApplyWork::Merge {
+                    entry: merge.clone(),
+                    right: R,
+                    held: true,
+                },
+            });
+            let snapshot = store.apply(at, WriteBatch::new()).await;
+            snapshot.expect("the store moves on");
+            host.installed_past(L, at);
+            assert_eq!(host.waits(L, at + 1), !stood, "stood still: {stood}");
+            let held = host.jobs.remove_first(|_| true).expect("the merge");
+            let marker = host.jobs.remove_first(|_| true).map(|marker| marker.work);
+            assert_eq!(marker, stood.then_some(ApplyWork::PastTheMerge));
+            assert!(host.jobs.remove_first(|_| true).is_none());
+            if stood {
+                applier.run(held).await;
+                assert_eq!(store.applied(), at, "it is dropped");
+                let word = local.remove_first(|_| true);
+                let let_go = matches!(
+                    word,
+                    Some(Local::MergeFinished {
+                        range: R,
+                        result: Ok(false)
+                    })
+                );
+                assert!(let_go, "R's core is let go");
+            }
+        });
+    }
 }
 
 /// A replica of L stands still at a `Merge` and leaves the node. One that comes back from below that entry
