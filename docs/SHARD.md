@@ -599,9 +599,10 @@ adds 8 bytes to each message (Q10): 61 and 74 bytes.
 If a step costs `c`, an idle tick costs 500 `c` at 1 000 ranges and 5 000 `c` at 10 000, and
 the task falls behind its ticker once that exceeds a tick of 10 ms: at 10 000 ranges, once
 `c` passes 2 µs. A core alone steps in 27 to 373 ns while its range is idle (D-073). On a
-whole simulated node that holds a thousand replicas a tick takes 0.8 to 1.3 ms, with
-everything around the cores. Three such nodes send each other the 200 frames a second for
-each ordered pair, and 14.3 MB a second in all (D-NNN).
+whole simulated node that holds a thousand replicas a tick takes 0.8 to 1.3 ms, with what
+the `raft` task does around its cores, and without the reading of the frames that come,
+which is another task's. Three such nodes send each other the 200 frames a second for each
+ordered pair, and 14.3 MB a second in all (D-NNN).
 
 **The loaded case.** Suppose some ranges on a node take writes. Under Q41's round a
 core's sends wait only on its own persist: the sends of a core that persisted nothing,
@@ -2807,8 +2808,9 @@ the stage that first pins Phase 3 seeds (Q13).
   never trips it over ten thousand seeds (§10). Two scenarios are excepted by name.
   `sim/balance.rs` has its tiers set by its measured cost (Q30), stated under Stage E.
   `sim/scale.rs`, Stage E's run of the node with many ranges that do not move, has two
-  forms (D-208): the one with a hundred ranges runs at every tier as this rule asks, and
-  the one with a thousand on counts set by its measured cost, which in CI is never none.
+  forms (D-208): the one with a hundred ranges runs at every tier, on a tenth of its seeds
+  and on twenty at the least, a share that its measured cost sets, and the one with a
+  thousand on counts set by its measured cost, which in CI is never none.
 - Before a stage is tagged, the nightly at ten thousand seeds runs on the stage's branch
   and is green: every sweep and directed scenario the stage runs, the correct system on
   every seed and every variant to its standard, `sim/balance.rs` and the
@@ -3112,8 +3114,9 @@ Q13's method under the cores' seeds; and questions 1 to 3 approved.
     `RaftApply` of it, per range, under the sweep's client load, in virtual time, which
     the sweep's disk latencies drive. Q14's grouped applies are built if the median lag
     exceeds one heartbeat interval, 20 ms (§4), a threshold this plan proposes. With a
-    thousand ranges it is 2.2 ms while clients work. At a start, when every range brings its
-    first entries at once, it is 2.1 s (D-NNN; issue #427).
+    thousand ranges it is 2.2 ms for the clients' ranges and the root while clients work. At
+    a start, when every range brings its first entries at once, it is 2.1 s (D-NNN; issue
+    #427).
   - How long one range's take holds the node's other ranges' applies (D-036). Grouping
     applies does not shorten a take, which holds applies whichever way they are batched;
     this figure is recorded for §11's storage 6 and goes to the owner if it exceeds a
