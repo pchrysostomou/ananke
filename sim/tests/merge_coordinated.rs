@@ -22,7 +22,7 @@ use ananke_sim::merge::late::{Late, late_copy};
 use ananke_sim::merge::moved::{Ending, Moved, moved};
 use ananke_sim::merge::resplit::{Hears, Resplit, resplit};
 use ananke_sim::merge::stalled::stalled;
-use ananke_sim::merge::whole::{Whole, leaderless, taken_in};
+use ananke_sim::merge::whole::{leaderless, taken_in};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
 use ananke_sim::shard::{meta_convergence_bound, meta_lags_of};
@@ -1049,9 +1049,8 @@ fn a_server_that_was_moved_out_before_the_merge_is_fed_when_it_is_taken_in_again
 // D-NNN, D-208
 #[test]
 fn a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes() {
-    let runs = sweep(seeds(), stalled);
-    for one in &runs {
-        let seed = one.run.seed;
+    let runs = sweep(seeds(), |seed| {
+        let one = stalled(seed);
         one.run.check().expect("the run is right");
         let (below, at, past) = (one.below, one.at, one.past);
         assert!(
@@ -1060,20 +1059,15 @@ fn a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_com
         );
         // A start says it again, unless a snapshot was there first.
         assert!(one.said >= 1, "seed {seed}: it said so {} times", one.said);
-    }
-    let again = runs.iter().filter(|one| one.said > 1).count();
+        (one.said, one.stood)
+    });
+    let again = runs.iter().filter(|(said, _)| *said > 1).count();
     println!(
         "without the right range: {} seeds; the server stood still for {:?}, and said so again after a start on \
          {again}",
         runs.len(),
-        span(runs.iter().map(|one| one.stood).collect()),
+        span(runs.iter().map(|(_, stood)| *stood).collect()),
     );
-}
-
-/// How long a server stood still at the merge, over the runs of a sweep: the longest, and the median.
-// D-NNN
-fn stood(runs: &[Whole]) -> (Option<Duration>, Option<Duration>) {
-    span(runs.iter().map(|run| run.stood.1 - run.stood.0).collect())
 }
 
 /// **Taken in again by the log.** The same, but no leader ever cut its log, so the entries lead the server to
@@ -1082,9 +1076,8 @@ fn stood(runs: &[Whole]) -> (Option<Duration>, Option<Duration>) {
 // D-NNN, D-208
 #[test]
 fn a_server_that_the_log_leads_to_the_merge_becomes_a_voter_only_behind_it() {
-    let runs = sweep(seeds(), taken_in);
-    for run in &runs {
-        let seed = run.run.seed;
+    let stood = sweep(seeds(), |seed| {
+        let run = taken_in(seed);
         run.run.check().expect("the run is right");
         assert!(!run.joined.is_empty(), "seed {seed}: nobody took it in");
         assert!(
@@ -1095,11 +1088,12 @@ fn a_server_that_the_log_leads_to_the_merge_becomes_a_voter_only_behind_it() {
         );
         let value = || Some(Some(Bytes::from_static(across::VALUE.as_bytes())));
         assert_eq!(run.read, [value(), value()], "seed {seed}");
-    }
+        run.stood.1 - run.stood.0
+    });
     println!(
-        "taken in again by the log: {} seeds; the server stood still for {:?}",
-        runs.len(),
-        stood(&runs)
+        "taken in again by the log: {} seeds; the server stood still for {:?} at most and in the median",
+        stood.len(),
+        span(stood)
     );
 }
 
@@ -1110,9 +1104,8 @@ fn a_server_that_the_log_leads_to_the_merge_becomes_a_voter_only_behind_it() {
 // D-NNN, D-208
 #[test]
 fn a_voter_that_stands_still_at_a_merge_neither_votes_nor_stands() {
-    let runs = sweep(seeds(), leaderless);
-    for run in &runs {
-        let seed = run.run.seed;
+    let runs = sweep(seeds(), |seed| {
+        let run = leaderless(seed);
         assert!(
             run.joined.first() == Some(&false),
             "seed {seed}: it is no voter before the merge: {:?}",
@@ -1135,14 +1128,15 @@ fn a_voter_that_stands_still_at_a_merge_neither_votes_nor_stands() {
             "seed {seed}: {fault}"
         );
         run.run.linearizable().expect("no answer was wrong");
-    }
-    let asked: Vec<usize> = runs.iter().map(|run| run.votes.len()).collect();
+        (run.votes.len(), run.stood.1 - run.stood.0)
+    });
+    let asked = || runs.iter().map(|(asked, _)| asked);
     println!(
         "a voter that stands still: {} seeds; asked for its vote {:?} to {:?} times; it stood still for {:?}",
         runs.len(),
-        asked.iter().min(),
-        asked.iter().max(),
-        stood(&runs)
+        asked().min(),
+        asked().max(),
+        span(runs.iter().map(|(_, stood)| *stood).collect())
     );
 }
 
