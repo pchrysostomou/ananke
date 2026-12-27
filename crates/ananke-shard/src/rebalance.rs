@@ -1290,38 +1290,57 @@ mod tests {
     /// The ten nodes and the thousand ranges of SPEC §4's second exit criterion, with moves that
     /// all go well: what an added and a removed node cost.
     ///
-    /// Node 5 has 273 replicas when it is to go. With two moves for a node one move more is begun:
-    /// range 2 goes from node 1 to node 9. The order in which the ranges leave is why, and the move
-    /// is needed. The last seven on node 5 vote on node 9 too, so none of them can go there, and
-    /// it would rest with two replicas fewer than others. The cap alone costs such a move as well,
-    /// but for another node: 275 moves where node 8 goes with 274. What a node costs beyond its
-    /// replicas is two moves at most, for each of nodes 4 to 11 and with one to four for a node.
+    /// Node 5 has 273 replicas when it is to go. With two moves for a node two moves more are
+    /// begun: node 1 gives one replica to node 7 and one to node 9. Both are needed. The last 13
+    /// ranges on node 5 vote on nodes 7 and 9 too, so none of them can go there. With the replicas
+    /// of node 5 alone, those two would rest with 299 and the other eight with 301.
+    ///
+    /// Which ranges are the last depends on who leads what when node 5 is to go: those that it leads
+    /// wait for a hand-over each, and a step asks for one. So these numbers change with the rule that
+    /// evens out leaders. With straight hand-overs alone the ten nodes before it rest with 99 to 101
+    /// leaders and not with 100 or 101. Then node 9 alone is two short, and 274 moves are begun.
+    /// The cap alone costs a move more as well, where node 8 goes. It is two at most for each of
+    /// nodes 4 to 11, with one to four moves for a node.
     #[test]
     fn a_thousand_ranges_with_moves_that_all_go_well() {
-        let two = Settings::default();
-        let cap_alone = Settings {
-            per_node: two.moves,
-            ..two
-        };
-        for (settings, to_go) in [(cap_alone, 273), (two, 274)] {
+        for per_node in 1..=Settings::default().moves {
+            let settings = Settings {
+                per_node,
+                ..Settings::default()
+            };
             let mut run = Run::new(as_splits_leave_it(10, 1000), settings, IDEAL, 0);
             let phase = |run: &mut Run, what: &str| {
                 let before = run.begun;
                 let ticks = run.rest();
                 let cost = (run.begun.0 - before.0, run.begun.1 - before.1);
                 println!(
-                    "{what}, {} for a node: {} moves, {} transfers, {ticks} steps",
-                    settings.per_node, cost.0, cost.1
+                    "{what}, {per_node} for a node: {} moves, {} transfers, {ticks} steps",
+                    cost.0, cost.1
                 );
                 cost
             };
             phase(&mut run, "ten nodes from three");
             run.add();
             assert_eq!(phase(&mut run, "an eleventh node").0, 273);
-            assert_eq!(loads(&run.view)[&N5].0, 273);
-            run.remove(5);
-            assert_eq!(phase(&mut run, "node 5 is to go").0, to_go);
-            assert_eq!(loads(&run.view)[&N5], (0, 0));
+            for to_go in 4..=11 {
+                let mut run = Run::new(run.view.clone(), settings, IDEAL, 0);
+                let (held, _) = loads(&run.view)[&ServerId(to_go)];
+                run.remove(to_go);
+                let cost = phase(&mut run, &format!("node {to_go} is to go"));
+                assert!(
+                    (held..=held + 2).contains(&cost.0),
+                    "node {to_go} had {held} replicas and cost {} moves",
+                    cost.0
+                );
+                assert_eq!(loads(&run.view)[&ServerId(to_go)], (0, 0));
+                match (to_go, per_node) {
+                    (5, 2) => assert_eq!((held, cost), (273, (275, 155))),
+                    // The cap alone.
+                    (5, 4) => assert_eq!((held, cost), (273, (273, 146))),
+                    (8, 4) => assert_eq!((held, cost.0), (274, 275)),
+                    _ => {}
+                }
+            }
         }
     }
 
