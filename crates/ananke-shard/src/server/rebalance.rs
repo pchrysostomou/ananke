@@ -723,6 +723,80 @@ mod tests {
         view.ranges[&RANGE].pending
     }
 
+    /// The task of node 1, in the office of term 3, which has asked for a move of the range from node
+    /// 2 to node 4, and has sent nothing yet.
+    async fn with_a_move<E: Environment>(env: E) -> (Rebalancer<E>, Office) {
+        let listen = SocketAddr::from(([10, 0, 0, 1], 7_000));
+        let office = Office::default();
+        let mut task = Rebalancer {
+            env: env.clone(),
+            id: ServerId(1),
+            sock: Arc::new(env.net().bind(listen).await.expect("a socket")),
+            stores: Arc::default(),
+            descriptors: Arc::default(),
+            office: office.clone(),
+            answers: Queue::new(),
+            config: RebalanceConfig::default(),
+            timeout: LIMIT,
+            settings: Settings::default(),
+            never_retried: false,
+            seq: 0,
+            memory: None,
+        };
+        office.set(Some(3));
+        assert_eq!(task.in_office(), Some(3));
+        let described = RangeDescriptor {
+            range: RANGE,
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"b"),
+            generation: 1,
+            voters: [1, 2, 3].map(ServerId).to_vec(),
+            state: RangeState::Live,
+        };
+        let memory = task.memory.as_mut().expect("an office");
+        let now = env.clock().now();
+        memory.moves.ask(&described, ServerId(2), ServerId(4), now);
+        (task, office)
+    }
+
+    /// The task looks at its office before a request goes out again, as before each thing that it
+    /// sends. The number of its last request says how many have gone out.
+    #[test]
+    fn a_move_is_not_asked_for_again_once_the_office_has_ended() {
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("rebalancer", async move {
+            let (mut task, office) = with_a_move(env).await;
+            let record = NodeRecord {
+                address: SocketAddr::from(([10, 0, 0, 3], 7_000)),
+                draining: false,
+            };
+            let nodes = BTreeMap::from([(ServerId(3), record)]);
+            let again = Next::Again {
+                range: RANGE,
+                leader: ServerId(3),
+                generation: 1,
+                from: ServerId(2),
+                to: ServerId(4),
+            };
+            for (term, sent) in [(Some(3), 1), (Some(4), 1), (None, 1)] {
+                office.set(term);
+                assert_eq!(task.carry_on(3, &nodes, again).await, Some(()));
+                assert_eq!(task.seq, sent, "in the office of {term:?}");
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        let ends =
+            |event: &TraceEvent| matches!(event, TraceEvent::RebalancerOffice { began: false, .. });
+        let ended = sim
+            .trace()
+            .iter()
+            .filter(|record| ends(&record.event))
+            .count();
+        assert_eq!(ended, 2, "the task ran to its end");
+    }
+
     /// A node that loses range 0 with a move open says that it gives the move up, and then that its
     /// office has ended, also where it leads again at once in a later term. The next office knows
     /// nothing of the move and does not name it.
@@ -732,36 +806,7 @@ mod tests {
         let node = sim.add_node();
         let env = sim.env(node);
         env.clone().spawn("rebalancer", async move {
-            let listen = SocketAddr::from(([10, 0, 0, 1], 7_000));
-            let office = Office::default();
-            let mut task = Rebalancer {
-                env: env.clone(),
-                id: ServerId(1),
-                sock: Arc::new(env.net().bind(listen).await.expect("a socket")),
-                stores: Arc::default(),
-                descriptors: Arc::default(),
-                office: office.clone(),
-                answers: Queue::new(),
-                config: RebalanceConfig::default(),
-                timeout: LIMIT,
-                settings: Settings::default(),
-                never_retried: false,
-                seq: 0,
-                memory: None,
-            };
-            office.set(Some(3));
-            assert_eq!(task.in_office(), Some(3));
-            let described = RangeDescriptor {
-                range: RANGE,
-                start: Bytes::from_static(b"a"),
-                end: Bytes::from_static(b"b"),
-                generation: 1,
-                voters: [1, 2, 3].map(ServerId).to_vec(),
-                state: RangeState::Live,
-            };
-            let memory = task.memory.as_mut().expect("an office");
-            let now = env.clock().now();
-            memory.moves.ask(&described, ServerId(2), ServerId(4), now);
+            let (mut task, office) = with_a_move(env).await;
             for term in [Some(4), None] {
                 office.set(term);
                 assert_eq!(task.in_office(), term);
