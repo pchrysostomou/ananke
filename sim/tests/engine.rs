@@ -871,7 +871,7 @@ fn a_span_checkpoint_without_syncs_is_caught() {
 #[test]
 fn a_crash_alone_never_costs_a_store() {
     let runs = sweep(seeds(), |seed| {
-        let run = engine::run_crash_alone(seed, Variant::Correct);
+        let run = engine::run_crash_alone(seed, Variant::Correct, wal::Variant::Correct);
         (run.check(), run.torn())
     });
     let torn = runs.iter().filter(|(_, torn)| *torn > 0).count();
@@ -886,23 +886,46 @@ fn a_crash_alone_never_costs_a_store() {
     assert!(torn > 0);
 }
 
-/// The pair of the test above.
-// D-266
-#[test]
-fn a_flush_ahead_of_the_log_costs_a_store_at_a_crash_alone() {
+/// Why the store was refused on each seed of [`engine::run_crash_alone`] on which it was, and that
+/// this is so on one seed in `one_in` at least.
+fn refused_after_a_crash_alone(
+    variant: Variant,
+    wal_variant: wal::Variant,
+    one_in: u64,
+) -> Vec<String> {
     let refused: Vec<String> = sweep(seeds(), |seed| {
-        engine::run_crash_alone(seed, Variant::FlushAheadOfTheLog).refused
+        engine::run_crash_alone(seed, variant, wal_variant).refused
     })
     .into_iter()
     .flatten()
     .collect();
-    println!(
-        "the store was refused on {} of {} seeds: {:?}",
-        refused.len(),
-        seeds(),
-        refused.first()
-    );
-    assert!(!refused.is_empty());
+    let (of, count) = (seeds(), refused.len() as u64);
+    let first = refused.first();
+    println!("{variant:?} {wal_variant:?}: refused on {count} of {of} seeds: {first:?}");
+    assert!(count >= of / one_in, "refused on {count} of {of} seeds");
+    refused
+}
+
+/// The first half of the pair of the test above. A flush that does not ask the log has its manifest
+/// name a record that the crash can still tear. The store was refused on 386 of 1,000 seeds, on 42
+/// of 100 and on 12 of 20.
+// D-266
+#[test]
+fn a_flush_ahead_of_the_log_costs_a_store_at_a_crash_alone() {
+    let variant = Variant::FlushAheadOfTheLog;
+    refused_after_a_crash_alone(variant, wal::Variant::Correct, 8);
+}
+
+/// The second half. A log that takes any torn first record for damage refuses the write that the
+/// crash cut short. The store was refused on 96 of 1,000 seeds and on 6 of 100. That is too few to
+/// ask for one in 20 seeds (D-061).
+// D-266
+#[test]
+fn a_torn_first_record_taken_for_damage_costs_a_store_at_a_crash_alone() {
+    let log = wal::Variant::TornFirstRecordIsDamage;
+    let refused = refused_after_a_crash_alone(Variant::Correct, log, 40);
+    let first = |why: &String| why.contains("offset 0 (torn-record)");
+    assert!(refused.iter().all(first), "{refused:?}");
 }
 
 fn is_caught(variant: Variant) {

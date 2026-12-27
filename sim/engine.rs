@@ -3050,6 +3050,8 @@ pub struct CrashAlone {
     pub seed: u64,
     /// The engine.
     pub variant: Variant,
+    /// Its log.
+    pub wal_variant: wal::Variant,
     /// Why the store was refused at an open after a crash, which ends the run.
     pub refused: Option<String>,
     /// What an open did not hold, which ends the run too.
@@ -3066,7 +3068,10 @@ impl CrashAlone {
     ///
     /// What was not so, with the seed and the engine.
     pub fn check(&self) -> Result<(), String> {
-        let of = format!("seed {} {:?}", self.seed, self.variant);
+        let of = format!(
+            "seed {} {:?} {:?}",
+            self.seed, self.variant, self.wal_variant
+        );
         if let Some(refused) = &self.refused {
             return Err(format!("{of}: a crash alone cost the store: {refused}"));
         }
@@ -3101,18 +3106,27 @@ struct Written {
 /// drawn moment, and a crash tears what was not synced. Each open after it has to succeed, and to
 /// hold the writes in their order up to one, which is not before the last synced one.
 ///
-/// The pauses between the writes and the size of the log's segments are drawn for each run. Under
-/// a dense load and with small segments the next synced write or the next rotation nearly always
-/// covers a memtable's last record before its manifest is written, and no crash meets the moment
-/// that this is about.
+/// Two moments are what this is about, and the load is drawn so that crashes meet both. In the
+/// first a manifest names a record that no sync has covered. Under a dense load the next synced
+/// write covers it before that, and with small segments the next rotation does. In the second
+/// the log holds nothing but the write that the crash cuts short, because a flush has deleted
+/// every segment before it. In half of the runs each write or two therefore has a memtable and a
+/// segment of its own, and the pauses are long enough that a flush ends before the next write.
 #[must_use]
-pub fn run_crash_alone(seed: u64, variant: Variant) -> CrashAlone {
+pub fn run_crash_alone(seed: u64, variant: Variant, wal_variant: wal::Variant) -> CrashAlone {
     let mut harness = moirae_sched::stream(seed, "harness");
     let one_in = 1 + harness.below(16);
+    let (memtable_bytes, segment_bytes, gap_max_us) = if harness.below(2) == 0 {
+        (64, 64, 12_800)
+    } else {
+        let segment_bytes = 1024 << (6 * harness.below(2));
+        (512, segment_bytes, 100 << harness.below(8))
+    };
     let schedule = Schedule {
-        memtable_bytes: 512,
-        segment_bytes: 1024 << (6 * harness.below(2)),
-        gap_max_us: 100 << harness.below(6),
+        memtable_bytes,
+        segment_bytes,
+        gap_max_us,
+        wal_variant,
         ..Schedule::default()
     };
     let mut config = SimConfig::new(seed);
@@ -3155,6 +3169,7 @@ pub fn run_crash_alone(seed: u64, variant: Variant) -> CrashAlone {
     CrashAlone {
         seed,
         variant,
+        wal_variant,
         refused,
         lost,
         records: sim.trace(),
