@@ -2627,6 +2627,10 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   node asks at its first refusal, deletes the old one on the answer and has the new one
   within 1 s, or within 2 s where the first answer is lost. Where the new range needs the
   node for its majority, that is 1.3 s and 2.5 s (D-255).
+- `sim/takes.rs`, directed, every seed, on four nodes: one of the three that start leads twelve
+  ranges, each with a client that writes all the time, and all twelve get a voter on node 4 at
+  once. No node crashes and no link fails. That node is without an apply for at most 120 ms, and no
+  client waits longer than 200 ms (§4, Q14; D-NNN).
 - `sim/balance.rs`: a thousand ranges made by driver splits (Q18) on ten nodes, an
   eleventh added and a non-bootstrap node removed, under Phase 2's network faults with
   every crash restarted, at most four moves across the cluster and one per range at
