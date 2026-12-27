@@ -76,6 +76,7 @@ use bytes::Bytes;
 
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
+use crate::merge::{self, Rules};
 use crate::open_splits::{self, OpenSplit, OpenSplits};
 use crate::promise::Promise;
 use crate::range::RangeId;
@@ -1686,7 +1687,11 @@ impl<E: Environment> Task<E> {
             range: range.get(),
             generation: descriptor.generation,
             incarnation: order.incarnation(),
-            cause: ananke_env::RangeRemovedCause::Collected,
+            cause: if order.heir().is_some() {
+                ananke_env::RangeRemovedCause::Ended
+            } else {
+                ananke_env::RangeRemovedCause::Collected
+            },
             kept: Some(ananke_env::RemovalKept {
                 seq,
                 excluded_at: mark.excluded_at,
@@ -1709,6 +1714,12 @@ impl<E: Environment> Task<E> {
                 return Err(error);
             }
             return Ok(false);
+        }
+        // Who waits here is told of the range that has the keys now, as after a merge.
+        // D-NNN
+        let waited_for = lock(&self.replicas).get(&range).cloned();
+        if let (Some(heir), Some(replica)) = (order.heir(), waited_for) {
+            lock(&replica).replaced_by(heir, descriptor);
         }
         leave_the_tables(
             range,
@@ -1827,18 +1838,28 @@ impl<E: Environment> Task<E> {
     /// more when the mark is durable. What the collector asked of the leader's answer is asked
     /// again: an answer of a generation below the replica's own is behind what it applied, and
     /// one of the same generation proves nothing for a replica whose own descriptor still names
-    /// this node. No leader may have been heard since. A configuration that was only appended is
-    /// asked nothing ([`RangeVariant::GcBeforeRemovalCommitted`]).
+    /// this node. The answer of another range is asked the whole second proof, with the replicas that
+    /// the node has now: one of the left range may still need this one ([`merge::second_proof`]). No
+    /// leader may have been heard since. A configuration that was only appended is asked nothing
+    /// ([`RangeVariant::GcBeforeRemovalCommitted`]).
     // D-166
     // D-229: one place for both times, and the variant.
     fn may_delete(&self, order: &Collection) -> bool {
         let descriptor = order.descriptor();
         let out = match order {
             Collection::Proven(proof) => {
+                let proves = match &proof.heir {
+                    Some(heir) => {
+                        merge::second_proof(self.id, descriptor, heir, &self.holds(), Rules::ALL)
+                    }
+                    None => {
+                        proof.excluded_at >= descriptor.generation
+                            && !(proof.excluded_at == descriptor.generation
+                                && descriptor.voters.contains(&self.id))
+                    }
+                };
                 self.id == proof.candidate.node
-                    && proof.excluded_at >= descriptor.generation
-                    && !(proof.excluded_at == descriptor.generation
-                        && descriptor.voters.contains(&self.id))
+                    && proves
                     && self
                         .quiet
                         .as_ref()
@@ -5454,6 +5475,7 @@ pub(crate) mod tests {
                         excluded_at,
                         seq: 18,
                         open: Vec::new(),
+                        heir: None,
                         candidate: Candidate {
                             descriptor: held.clone(),
                             node: ServerId(1),
@@ -5519,6 +5541,7 @@ pub(crate) mod tests {
             excluded_at: 4,
             seq: 18,
             open: Vec::new(),
+            heir: None,
             candidate: Candidate {
                 descriptor: held.clone(),
                 node: ServerId(1),
@@ -9119,6 +9142,7 @@ pub(crate) mod tests {
                     excluded_at: 5,
                     seq: 18,
                     open: Vec::new(),
+                    heir: None,
                     candidate: Candidate {
                         descriptor: part,
                         node: ServerId(1),
@@ -9461,6 +9485,7 @@ pub(crate) mod tests {
                     excluded_at: 5,
                     seq: 18,
                     open: Vec::new(),
+                    heir: None,
                     candidate: Candidate {
                         descriptor: held,
                         node: ServerId(1),

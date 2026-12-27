@@ -1368,6 +1368,7 @@ pub(super) fn dropped_from(
         excluded_at: descriptor.generation + 1,
         seq: 1,
         open: Vec::new(),
+        heir: None,
         candidate: RemovalCandidate {
             descriptor,
             node: host.id,

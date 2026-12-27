@@ -127,15 +127,7 @@ impl<E: Environment> Task<E> {
         let (Admission::Overlaps, false, Some(streamed)) = (admitted, made, streamed) else {
             return (admitted, Vec::new());
         };
-        let applied = |own: RangeId| lock(&self.stores).get(&own).map_or(0, |own| own.applied());
-        let mut held: Vec<Held> = table
-            .into_values()
-            .map(|descriptor| Held {
-                applied: applied(descriptor.range),
-                initialised: true,
-                descriptor,
-            })
-            .collect();
+        let mut held = self.held_in(table);
         held.sort_by(|one, other| one.descriptor.start.cmp(&other.descriptor.start));
         let Ok(ended) = merge::replaced(streamed, &held, Rules::ALL) else {
             return (admitted, Vec::new());
@@ -143,6 +135,22 @@ impl<E: Environment> Task<E> {
         let own = held.into_iter().map(|held| held.descriptor);
         let ended = own.filter(|own| ended.contains(&own.range)).collect();
         (Admission::Install, ended)
+    }
+
+    /// Every replica that this node has, as the rules of a merge ask for them.
+    pub(super) fn holds(&self) -> Vec<Held> {
+        let table = lock(&self.descriptors).clone();
+        self.held_in(table)
+    }
+
+    fn held_in(&self, table: BTreeMap<RangeId, RangeDescriptor>) -> Vec<Held> {
+        let applied = |own: RangeId| lock(&self.stores).get(&own).map_or(0, |own| own.applied());
+        let held = table.into_values().map(|descriptor| Held {
+            applied: applied(descriptor.range),
+            initialised: true,
+            descriptor,
+        });
+        held.collect()
     }
 
     /// Puts the install of `range` aside and asks for the core of `right`.

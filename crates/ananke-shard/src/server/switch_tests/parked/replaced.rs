@@ -5,7 +5,8 @@ use ananke_env::RangeRemovedCause;
 use ananke_raft::store::PURPOSE_ABORTS;
 
 use super::*;
-use crate::collection::NEVER;
+use crate::collection::tests::told;
+use crate::collection::{Candidate, NEVER, QuietRanges};
 use crate::install::tests::{completed_again, makes, one_job, streams_of, takes_as_a_placeholder};
 use crate::invariants::Fold;
 
@@ -162,15 +163,45 @@ fn states(held: &RangeDescriptor, at: Index) -> TraceEvent {
 /// its own right before its end, and clients wait at it as they do before a merge. A range that the
 /// node has no replica of has never been there. The core of a third, [`taken::Q`], is on its way.
 fn fed(held: Vec<RangeDescriptor>, streams: Vec<Stream>) -> Fed {
-    let first = held
-        .iter()
-        .map(|held| states(held, BEFORE))
-        .collect::<Vec<_>>();
+    fed_and_told(held, streams, None)
+}
+
+/// The nonce of the run whose collector asks, and the number of its second question.
+const ASKS: (u64, u64) = (17, 19);
+
+/// As [`fed`], where the node's collector has the word of `heir`'s leader about R.
+fn fed_and_told(
+    held: Vec<RangeDescriptor>,
+    streams: Vec<Stream>,
+    heir: Option<RangeDescriptor>,
+) -> Fed {
+    let states_all = held.iter().map(|held| states(held, BEFORE));
+    let starts = heir.iter().map(|_| TraceEvent::RangesRestated {
+        ranges: held.iter().map(|held| held.range.get()).collect(),
+        run: ASKS.0,
+        departed: Vec::new(),
+    });
+    let first = states_all.chain(starts).collect::<Vec<_>>();
     let shown = streams.iter().map(|one| states(&one.held, one.at));
-    let shown = shown.collect::<Vec<_>>();
+    let answers = heir.iter().flat_map(|heir| {
+        let answer = TraceEvent::RangeCollectionAnswered {
+            server: 101,
+            range: heir.range.get(),
+            asker: 1,
+            seq: ASKS.1,
+            index: MERGE,
+            lease: false,
+            applied: MERGE,
+            generation: Some(heir.generation),
+            voters: heir.voters.iter().map(|voter| voter.0).collect(),
+        };
+        [states(heir, MERGE), answer]
+    });
+    let shown = shown.chain(answers).collect::<Vec<_>>();
+    let says = first.clone();
     let run = move |env: SimEnv| async move {
         let local = Queue::new();
-        let (host, mut applier) = holding_both(&env, &local).await;
+        let (mut host, mut applier) = holding_both(&env, &local).await;
         let store = lock(&host.stores)[&L].clone();
         let mut state = WriteBatch::new();
         let abort = KeyPrefix::group(R.get()).key(PURPOSE_ABORTS, &taken::ABORT);
@@ -210,6 +241,20 @@ fn fed(held: Vec<RangeDescriptor>, streams: Vec<Stream>) -> Fed {
         if held.iter().any(|held| held.range == R) {
             taken::clients_wait(&host, &local, &env);
         }
+        if let Some(heir) = heir {
+            let last_contact = env.clock().now();
+            let quiet = QuietRanges::silent_since(R, last_contact);
+            host.quiet = Some(Arc::new(Mutex::new(quiet)));
+            task.quiet = host.quiet.clone();
+            let candidate = Candidate {
+                descriptor: lock(&host.descriptors)[&R].clone(),
+                node: host.id,
+                incarnation: lock(&host.stores)[&R].incarnation(),
+                last_contact,
+            };
+            let proof = told(&candidate, &heir, &heir).expect("a proof");
+            local.push(Local::RemovalVerified(proof));
+        }
         let before = taken::disk(&store).await;
         // Every snapshot is ready before the first stream comes, and the first stream of each range
         // is there with all its files.
@@ -248,8 +293,8 @@ fn fed(held: Vec<RangeDescriptor>, streams: Vec<Stream>) -> Fed {
             });
         }
         let start = env.clock().now();
-        for held in &held {
-            env.trace(states(held, BEFORE));
+        for own in says {
+            env.trace(own);
         }
         let streams = Arc::new(Mutex::new(Vec::new()));
         env.clone().spawn("snapshot", {
@@ -360,6 +405,12 @@ impl Fed {
     /// table is on the disk, and no key of its span but those of the ranges that are here. No check
     /// that reads the trace finds a fault.
     fn has(&self, table: &[(RangeDescriptor, Option<usize>)], what: &str) {
+        self.is_faultless(what);
+        self.holds(table, what);
+    }
+
+    /// No check that reads the trace finds a fault.
+    fn is_faultless(&self, what: &str) {
         let mut checker = crate::invariants::Checker::new(true);
         checker.extend(&self.trace);
         // The merge and the split are the leaders' and not on this trace. So check 19, which follows the span
@@ -372,6 +423,10 @@ impl Fed {
                 verdict.map(|fault| (fold, fault))
             });
         assert_eq!(faults.collect::<Vec<_>>(), [], "{what}");
+    }
+
+    /// What [`Self::has`] says, but for the checks.
+    fn holds(&self, table: &[(RangeDescriptor, Option<usize>)], what: &str) {
         let ranges: Vec<_> = table.iter().map(|(own, _)| own.range).collect();
         let own: Vec<_> = table.iter().map(|(own, _)| own.clone()).collect();
         assert_eq!(self.table, own, "{what}");
@@ -609,4 +664,60 @@ fn an_install_that_lacks_one_core_lets_the_other_go() {
     let of_r = of_r.collect::<Vec<_>>();
     assert_eq!(of_r, ["held", "let go"]);
     assert_eq!(fed.heard(7).len() as u64, taken::ASKED);
+}
+
+/// The range that has R's first key says that R has ended, and leaves this node out. R goes for good, and
+/// who waits at it is told of that range, however far R has come. Where L's replica here may still need R,
+/// it stays as it is.
+#[test]
+fn a_collector_lets_r_go_on_its_heirs_word_unless_l_still_needs_it() {
+    let heir = RangeDescriptor {
+        voters: vec![ServerId(2), ServerId(3), ServerId(4)],
+        ..whole()
+    };
+    let of_l = || Some(first_descriptor(&left()));
+    let frozen = || taken::frozen_at(BEFORE);
+    for (what, of_l, of_r, goes) in [
+        ("L is past the attempt", of_l(), frozen(), true),
+        ("no L is here", None, frozen(), true),
+        ("R is behind its freeze", of_l(), live(), true),
+        (
+            "L is in the attempt",
+            Some(taken::merging()),
+            frozen(),
+            false,
+        ),
+        ("L is below the attempt", of_l(), frozen_ahead_of_l(), false),
+    ] {
+        let held = of_l.iter().cloned().chain([of_r.clone()]).collect();
+        let fed = fed_and_told(held, Vec::new(), Some(heir.clone()));
+        fed.is_faultless(what);
+        let gone = fed.trace.iter().filter_map(|record| match record.event {
+            TraceEvent::RangeRemoved { cause, kept, .. } => {
+                Some((cause, kept.map(|kept| (kept.seq, kept.excluded_at))))
+            }
+            _ => None,
+        });
+        let gone: Vec<_> = gone.collect();
+        if goes {
+            assert_eq!(
+                gone,
+                [(RangeRemovedCause::Ended, Some((ASKS.1, NEVER)))],
+                "{what}"
+            );
+            let left: Vec<_> = of_l.into_iter().map(|own| (own, None)).collect();
+            fed.holds(&left, what);
+            let named = Reply::RangeMismatch {
+                descriptors: vec![heir.encode()],
+            };
+            let told = fed.answers.iter().any(|one| one.reply == named);
+            assert!(told, "{what}: who waits at R");
+        } else {
+            assert_eq!(gone, [], "{what}");
+            assert!(fed.table.contains(&of_r), "{what}");
+            assert_eq!(fed.mark, None, "{what}");
+        }
+        let let_go = |record: &TraceRecord| matches!(record.event, TraceEvent::RangeCollectionReleased { range, .. } if range == R.get());
+        assert_eq!(fed.trace.iter().any(let_go), !goes, "{what}: R's core");
+    }
 }

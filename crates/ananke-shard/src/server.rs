@@ -1454,7 +1454,8 @@ impl<E: Environment> ServerHost<E> {
     /// stands there. That can be its effect, so nothing is said of it either. A read has no effect,
     /// and every one is refused.
     ///
-    /// A replica that a collection ends has nobody to name, and its clients hear nothing.
+    /// A replica that its own range dropped has nobody to name, and its clients hear nothing. One whose
+    /// range has ended was collected on the word of another range, which is named here.
     // D-NNN
     fn refuse_waiting(&self, range: RangeId, replica: &mut Replica) {
         let Some((by, frozen_at)) = replica.taken_by.take() else {
@@ -8023,6 +8024,7 @@ mod tests {
                 excluded_at: descriptor.generation + 1,
                 seq: 1,
                 open: Vec::new(),
+                heir: None,
                 candidate: RemovalCandidate {
                     node: host.id,
                     incarnation: lock(&host.stores)[&range].incarnation(),
