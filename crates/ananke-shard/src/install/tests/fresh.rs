@@ -135,3 +135,129 @@ fn a_range_without_a_merge_in_its_log_streams_what_it_has() {
     assert!(!asked(Some(&[0xff; 8])), "an index above the snapshot's");
     assert!(!asked(Some(&[0; 7])), "an index that cannot be read");
 }
+
+/// Puts R2's snapshot at `at` on the disk, whole, as its take 1.
+async fn on_the_disk<E: Environment>(env: &E, at: Index) {
+    let version = PathBuf::from(format!("/n1/snap-r2-{at}-1"));
+    checkpoint_of(env, R2, at, Some(&before()), &version).await;
+    ananke_raft::format::write_checkpoint_record(env, &version)
+        .await
+        .expect("the version's format record");
+}
+
+/// The next thing that the cores hear.
+fn heard(local: &Queue<crate::server::Local>) -> Option<(ServerId, bool)> {
+    match local.remove_first(|_| true)? {
+        crate::server::Local::Snapshot(SnapAnswer::Failed { range, to, retake }) => {
+            assert_eq!(range, R2);
+            Some((to, retake))
+        }
+        _ => panic!("a word that is no stream's end"),
+    }
+}
+
+/// An office opened a stream before the merge, and the next one asks for the same snapshot behind it.
+/// It is told to take another, and the old stream is not its own: it stays in the term of the office
+/// that is over, and ends when the core asks for the snapshot that it has taken since.
+// D-270: a stream outlives the office that opened it.
+#[test]
+fn a_later_office_takes_no_stream_over_that_began_before_the_merge() {
+    on_a_node(|env| async move {
+        let (mut task, store, local, _follower) = task_on(&env, R2, &[before()]).await;
+        let offices = Offices::default();
+        task.offices = Some(offices.clone());
+        on_the_disk(&env, MERGE - 1).await;
+        offices.set(R2, Some(2));
+        task.open(R2, FOLLOWER, MERGE - 1, 2).await;
+        let stream = |task: &Task<_>| {
+            let sender = &task.sending[&(R2, FOLLOWER)].sender;
+            (sender.last_index, sender.term)
+        };
+        assert_eq!(stream(&task), (MERGE - 1, 2), "the first office's");
+
+        offices.set(R2, None);
+        merges(&store, &MERGE.to_be_bytes()).await;
+        lock(&task.descriptors).insert(R2, after());
+        offices.set(R2, Some(4));
+        task.open(R2, FOLLOWER, MERGE - 1, 2).await;
+        assert_eq!(heard(&local), Some((FOLLOWER, true)), "a new take");
+        assert_eq!(stream(&task), (MERGE - 1, 2), "nobody took it over");
+        assert!(task.waits(R2, FOLLOWER), "and it waits");
+
+        on_the_disk(&env, MERGE + 1).await;
+        task.open(R2, FOLLOWER, MERGE + 1, 4).await;
+        assert_eq!(stream(&task), (MERGE + 1, 4), "the second office's");
+        assert_eq!(heard(&local), None);
+    });
+}
+
+/// Four streams of R2, and then a merge has ended R9, which a split of R2 had made. The streams that
+/// began while that split was open name R9, and they end. The core that asked for one of them hears
+/// that it was given up, and what it asks for next names the splits that are open now. The other one's
+/// office was over, so nobody hears of that. A stream that names another range goes on, and so does
+/// one that names none, though both began before the merge.
+// D-262, D-270
+#[test]
+fn a_stream_that_names_a_range_ends_with_the_range() {
+    const MADE_R9: OpenSplit = OpenSplit {
+        right: R9,
+        index: 20,
+        term: 1,
+    };
+    const LATER: OpenSplit = OpenSplit {
+        right: RangeId(7),
+        index: 25,
+        term: 1,
+    };
+    let [waits, named, other, none] = [2, 3, 4, 5].map(ServerId);
+    on_a_node(move |env| async move {
+        let (mut task, store, local, _follower) = task_on(&env, R2, &[before()]).await;
+        let offices = Offices::default();
+        task.offices = Some(offices.clone());
+        on_the_disk(&env, 30).await;
+        for (term, to, open) in [
+            (2, waits, vec![MADE_R9, LATER]),
+            (4, named, vec![MADE_R9, LATER]),
+            (4, other, vec![LATER]),
+            (4, none, vec![]),
+        ] {
+            offices.set(R2, Some(term));
+            task.switching.open.set(R2, open);
+            task.open(R2, to, 30, 2).await;
+        }
+        let to = |task: &Task<_>| task.sending.keys().map(|key| key.1).collect::<Vec<_>>();
+        assert_eq!(to(&task), [waits, named, other, none]);
+        assert_eq!(heard(&local), None);
+
+        // This node's own record can have the split open to the end.
+        let mut batch = ananke_storage::WriteBatch::new();
+        open_splits::record_into(store.prefix(), &[MADE_R9, LATER], &mut batch);
+        store.engine().write(batch, true).await.expect("on record");
+        task.switching.open.set(R2, vec![MADE_R9, LATER]);
+        let mark = Mark {
+            excluded_at: crate::collection::NEVER,
+            term: 2,
+            vote: None,
+        };
+        let (dir, variants) = (task.base_dir.clone(), RangeVariants::correct());
+        let raised = task.marks.raise(&env, &dir, R9, mark, variants).await;
+        raised.expect("the mark is durable");
+        task.job(SnapJob::TakenIn(R9)).await;
+
+        assert_eq!(to(&task), [other, none], "what names R9 has ended");
+        assert_eq!(task.plan.meters().sending, 2);
+        assert_eq!(heard(&local), Some((named, false)), "its core asks again");
+        assert!(matches!(
+            local.remove_first(|_| true),
+            Some(crate::server::Local::MergeFinished {
+                range: R9,
+                result: Ok(true)
+            })
+        ));
+        assert_eq!(heard(&local), None, "nobody asked for the other one");
+
+        task.open(R2, named, 30, 2).await;
+        let anew = task.sending[&(R2, named)].sender.named().clone();
+        assert_eq!(open_splits::decode(anew).expect("a list"), [LATER]);
+    });
+}

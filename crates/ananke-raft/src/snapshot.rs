@@ -807,6 +807,14 @@ impl Sender {
         self
     }
 
+    /// What the stream says of the state that its files hold, as [`naming`](Self::naming) was given
+    /// it.
+    // D-272
+    #[must_use]
+    pub fn named(&self) -> &Bytes {
+        &self.open
+    }
+
     /// The chunk to send now: at the current position, or the final chunk again
     /// when everything was sent and the answer is still owed.
     ///

@@ -51038,6 +51038,11 @@ it, comes to `m` without R and stands still there. The merge's batch writes its 
 checkpoint before each stream and takes a new one if the checkpoint is older. In 1,000 runs of the first shape below it was asked 3,518
 times behind the merge, and 124 times it had an old one (run 52146241899).
 
+A stream that is open when the merge comes goes on. Its server can have the frozen R that the merge takes, and then the log leads it on.
+There are two exceptions. A later office of the leader does not take such a stream over (D-270): it takes a new snapshot, and the old
+stream ends. And a stream that names R ends with R. The split that made R was open when the stream began (D-262), so a server that has
+not applied that split would first make a replica of R, which has ended.
+
 **What a snapshot of L takes along:** the index of the last merge, the records of attempts that ended, the names of open splits (D-262)
 and `since`, the index below which the fence refuses a write (the entry of `Merge`). They stand in L's table or in its descriptor, so
 nothing had to be built. A start reads `since` and the open splits into memory. The other two are read from the disk at each use.
@@ -51067,7 +51072,9 @@ nothing had to be built. A start reads `since` and the open splits into memory. 
    node's tables, and L stated before R goes. P `a_snapshot_that_ends_inside_r_leaves_nothing_of_r_behind_its_end`; R's span left. P
    `a_wider_snapshot_comes_to_a_node_that_has_no_r`; L's old span alone.
 6. Who waits is told. `whoever_waits_for_the_range_that_a_snapshot_ended_is_told_of_the_other`; nobody told.
-7. No old stream. F `a_leader_streams_no_snapshot_from_before_its_ranges_last_merge`; the old take sent, and the index one less.
+7. No old stream. F `a_leader_streams_no_snapshot_from_before_its_ranges_last_merge`; the old take sent, and the index one less. F
+   `a_later_office_takes_no_stream_over_that_began_before_the_merge`; the old stream taken over. F
+   `a_stream_that_names_a_range_ends_with_the_range`; none ends, all end, and the word to the core always or never (run @@RUN@@).
 8. Only a confirmed leader's word. `server/collection_tests.rs` `a_lease_does_not_answer_for_a_range_that_has_ended_either`; the lease of
    a range that has merged answers (run 52150305480).
 9. What comes along. S `what_a_merge_leaves_comes_with_the_snapshot_and_stays_behind_a_start` reads the four after the install and after

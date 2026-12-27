@@ -1320,9 +1320,11 @@ that R. A snapshot of L at or above `m` always has one. The install first gets R
 and the holds of both spans. Then the node's mark of R becomes *never* (D-211), and one
 switch puts the snapshot in the place of L's old table and span, R's table and R's whole
 span. The trace has `RangeRemoved { cause: replaced }` for R before L's new descriptor,
-and a client that waits at R is told of L. No leader streams a checkpoint from before
-the last merge that it has applied, since the log behind it would lead a node without R
-to `m`. The stall is chosen over refusing the whole node as RAFT.md §3 refuses a store,
+and a client that waits at R is told of L. No leader opens a stream of a checkpoint from
+before the last merge that it has applied, since the log behind it would lead a node
+without R to `m`. A stream that is open at the merge goes on, unless it names R among
+the open splits (§5): that one ends with R, for its receiver would first make a replica
+of R. The stall is chosen over refusing the whole node as RAFT.md §3 refuses a store,
 which with one engine per node would quarantine every replica on it (D-035) although
 nothing was lost (Q24).
 

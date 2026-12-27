@@ -1629,9 +1629,37 @@ impl<E: Environment> Task<E> {
             !lock(&self.stores).contains_key(&range),
             "a range taken in has left the tables"
         );
+        self.end_what_names(range);
         let result = self.forget(range).await.map(|()| true);
         self.local
             .push(crate::server::Local::MergeFinished { range, result });
+    }
+
+    /// Ends each stream that names the split which made `right`, now that `right` has ended. The
+    /// split was open when the stream began. A follower that has not applied it does so before it
+    /// installs, and it would make a replica of a range that is no more.
+    ///
+    /// The core that asked for the stream hears that it was given up. It asks again, and that stream
+    /// names what is open then. No core hears of a stream that waits for an office.
+    ///
+    /// A stream from before the merge that does not name `right` goes on. Its follower can have the
+    /// frozen replica of `right` that the merge takes, and then the log leads it past the merge.
+    // D-272: a stream outlives its office (D-270) and may not outlive what it names (D-262).
+    fn end_what_names(&mut self, right: RangeId) {
+        let names = |out: &Outbound| {
+            let open = open_splits::decode(out.sender.named().clone()).unwrap_or_default();
+            open.iter().any(|split| split.right == right)
+        };
+        let of_it = self.sending.iter().filter(|(_, out)| names(out));
+        let ended: Vec<_> = of_it.map(|(&key, _)| key).collect();
+        for (range, to) in ended {
+            let waits = self.waits(range, to);
+            self.sending.remove(&(range, to));
+            self.plan.sent(range, to);
+            if !waits {
+                self.give_up(range, to);
+            }
+        }
     }
 
     /// The apply queue drained before this job and the Raft core remains held.
@@ -1985,7 +2013,9 @@ impl<E: Environment> Task<E> {
         if self.overlapped.contains_key(&(range, to)) {
             return;
         }
-        // A snapshot from before the range's last merge is as good as missing (`fresh`).
+        // A snapshot from before the range's last merge is as good as missing (`fresh`). This is
+        // asked first, so no later office takes a stream over that an earlier one opened before the
+        // merge. That stream ends where the core asks for the new snapshot.
         // D-272, D-208
         if self.before_its_merge(range, index, &store).await {
             return self.retake(range, to);
