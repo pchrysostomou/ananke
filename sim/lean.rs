@@ -415,6 +415,7 @@ mod tests {
             last_index: 7,
             last_term: 2,
             take: 1,
+            open: Bytes::new(),
             file: Bytes::from_static(b"data"),
             offset: 0,
             total: 3,
