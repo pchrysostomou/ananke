@@ -258,17 +258,23 @@ pub struct NodeRecord {
     pub address: SocketAddr,
     /// Whether the operator requested removal.
     pub draining: bool,
+    /// How many commands have changed the record: 1 for a node that was added once. A command names
+    /// the count that it was made for, so an old copy of one changes nothing any more.
+    // D-NNN
+    pub changes: u64,
 }
 
 impl NodeRecord {
-    /// Active records have the bootstrap format used since D-096.
+    /// Active records have the bootstrap format used since D-096. The count stands behind the address
+    /// where it is not 1, so a record from before the count is read as one with 1.
     #[must_use]
     pub fn encode(self) -> Bytes {
-        if self.draining {
-            Bytes::from(format!("draining {}", self.address))
-        } else {
-            Bytes::from(self.address.to_string())
-        }
+        let mark = if self.draining { "draining " } else { "" };
+        let count = match self.changes {
+            1 => String::new(),
+            count => format!(" {count}"),
+        };
+        Bytes::from(format!("{mark}{}{count}", self.address))
     }
 
     /// Read a record stored in range 0 or returned by a root lookup.
@@ -277,12 +283,22 @@ impl NodeRecord {
     ///
     /// An invalid stored address or record.
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
-        let draining_address = bytes.strip_prefix(b"draining ");
-        let address = parse_address(draining_address.unwrap_or(bytes))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid node record"))?;
+        let marked = bytes.strip_prefix(b"draining ");
+        let mut parts = marked.unwrap_or(bytes).splitn(2, |byte| *byte == b' ');
+        let address = parts.next().and_then(parse_address);
+        // D-NNN
+        let changes = parts.next().map_or(Some(1), |count| {
+            let count: u64 = std::str::from_utf8(count).ok()?.parse().ok()?;
+            (count > 1).then_some(count)
+        });
+        let (Some(address), Some(changes)) = (address, changes) else {
+            let invalid = io::Error::new(io::ErrorKind::InvalidData, "invalid node record");
+            return Err(invalid);
+        };
         Ok(Self {
             address,
-            draining: draining_address.is_some(),
+            draining: marked.is_some(),
+            changes,
         })
     }
 
@@ -317,11 +333,23 @@ async fn address_in_use<E: Environment>(
     Ok(false)
 }
 
+/// What a registration does to the record of `node`, and the record after it: none where the command
+/// is refused.
+///
+/// A record that is what the command asks for is the answer, since an operator repeats a command until
+/// it is answered. Any other change is made only for the record that the command names by its count
+/// (`replaces`, [`NodeRecord::changes`]). The network can hold a copy of an `AddNode` until after a
+/// later `RemoveNode`, and one of that until after the next `AddNode`. The leader that proposed the
+/// command drops its copy (`Replica::proposed`, server.rs), and the next leader proposes it anew.
+// D-NNN: the count.
 async fn registration_effect<E: Environment>(
     engine: &Engine<E>,
     node: ServerId,
-    requested: NodeRecord,
-) -> io::Result<ApplyEffect> {
+    address: SocketAddr,
+    draining: bool,
+    replaces: Option<u64>,
+) -> io::Result<(ApplyEffect, Option<NodeRecord>)> {
+    const REFUSED: (ApplyEffect, Option<NodeRecord>) = (ApplyEffect::Refused, None);
     let version = engine.snapshot();
     let key = system::node_key(node);
     let prior = engine
@@ -331,10 +359,14 @@ async fn registration_effect<E: Environment>(
         .map(NodeRecord::decode)
         .transpose()?;
     match prior {
-        Some(held) if held == requested => return Ok(ApplyEffect::None),
-        Some(held) if held.address != requested.address => return Ok(ApplyEffect::Refused),
-        None if requested.draining => return Ok(ApplyEffect::Refused),
+        Some(held) if held.address != address => return Ok(REFUSED),
+        Some(held) if held.draining == draining => return Ok((ApplyEffect::None, prior)),
+        None if draining => return Ok(REFUSED),
         _ => {}
+    }
+    let changes = prior.map_or(0, |held| held.changes);
+    if replaces.map_or(changes > 1, |count| count != changes) {
+        return Ok(REFUSED);
     }
     // Ranges 0 and 1 have the same fixed voters, stored at bootstrap.
     let bootstrap = meta::meta_descriptor(engine, &version)
@@ -343,11 +375,16 @@ async fn registration_effect<E: Environment>(
             io::Error::new(io::ErrorKind::InvalidData, "missing bootstrap descriptor")
         })?;
     if bootstrap.voters.contains(&node)
-        || (prior.is_none() && address_in_use(engine, &version, requested.address).await?)
+        || (prior.is_none() && address_in_use(engine, &version, address).await?)
     {
-        return Ok(ApplyEffect::Refused);
+        return Ok(REFUSED);
     }
-    Ok(ApplyEffect::Took)
+    let record = NodeRecord {
+        address,
+        draining,
+        changes: changes + 1,
+    };
+    Ok((ApplyEffect::Took, Some(record)))
 }
 
 /// Apply a registration with its log index. A successful retry returns the
@@ -358,23 +395,19 @@ pub(crate) async fn apply<E: Environment>(
     node: ServerId,
     address: &[u8],
     draining: bool,
+    replaces: Option<u64>,
 ) -> io::Result<(ApplyEffect, Option<Bytes>)> {
     let mut batch = WriteBatch::new();
-    let mut reply = None;
-    let effect = if let Some(address) = parse_address(address) {
-        let desired = NodeRecord { address, draining };
-        let effect = registration_effect(store.engine(), node, desired).await?;
-        if effect != ApplyEffect::Refused {
-            let bytes = desired.encode();
-            if effect == ApplyEffect::Took {
-                batch.put(system::node_key(node), bytes.clone());
-            }
-            reply = Some(bytes);
+    let (effect, record) = match parse_address(address) {
+        Some(address) => {
+            registration_effect(store.engine(), node, address, draining, replaces).await?
         }
-        effect
-    } else {
-        ApplyEffect::Refused
+        None => (ApplyEffect::Refused, None),
     };
+    let reply = record.map(NodeRecord::encode);
+    if let (ApplyEffect::Took, Some(bytes)) = (effect, &reply) {
+        batch.put(system::node_key(node), bytes.clone());
+    }
     store.apply(index, batch).await?;
     Ok((effect, reply))
 }
@@ -435,6 +468,31 @@ mod tests {
         );
         assert_eq!(asked(), 2, "a node with a route asks nothing");
         assert_eq!(route(&nothing, None, LEADER, now()), None);
+    }
+
+    /// The count of a record stands behind its address where it is not 1. A record from before the count
+    /// is one with 1, and bytes with a count that no record has are none.
+    // D-NNN
+    #[test]
+    fn a_record_carries_its_count_and_one_from_before_it_has_one_change() {
+        for (bytes, draining, changes) in [
+            ("10.0.0.4:7000", false, 1),
+            ("draining 10.0.0.4:7000", true, 1),
+            ("draining 10.0.0.4:7000 2", true, 2),
+            ("10.0.0.4:7000 3", false, 3),
+        ] {
+            let record = NodeRecord {
+                address: address(4),
+                draining,
+                changes,
+            };
+            assert_eq!(NodeRecord::decode(bytes.as_bytes()).unwrap(), record);
+            assert_eq!(record.encode(), bytes);
+            assert_eq!(record.address_alone(), "10.0.0.4:7000");
+        }
+        for bytes in ["", "10.0.0.4:7000 ", "10.0.0.4:7000 1", "10.0.0.4:7000 x"] {
+            assert!(NodeRecord::decode(bytes.as_bytes()).is_err(), "{bytes:?}");
+        }
     }
 
     /// A configuration's addresses are routes from the moment the node reads it, and nothing

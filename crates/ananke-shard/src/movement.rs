@@ -220,7 +220,8 @@ impl<E: Environment> MoveDriver<E> {
     /// Registers `id` at `address` in range 0 (SHARD.md §2, Q8), which a move onto a node outside
     /// the bootstrap needs: the leader puts the address from there into the configuration that
     /// takes the node in. Says whether range 0 answered with that very record. No answer leaves it
-    /// open, and to ask again does no harm.
+    /// open, and to ask again does no harm. The record is read first, since the command names the count
+    /// that it is made for ([`NodeRecord::changes`]).
     ///
     /// # Errors
     ///
@@ -228,9 +229,19 @@ impl<E: Environment> MoveDriver<E> {
     // D-239
     pub async fn register_node(&mut self, id: ServerId, address: SocketAddr) -> io::Result<bool> {
         let roots = self.roots.values().copied().collect();
+        // D-NNN
+        let lookup = Command::LookupNode { node: id.0 };
+        let Some((_, held)) = self
+            .read(&roots, ROOT_RANGE, FIRST_GENERATION, lookup)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let held = held.map(|bytes| NodeRecord::decode(&bytes)).transpose()?;
         let command = Command::AddNode {
             node: id.0,
             address: Bytes::from(address.to_string()),
+            replaces: Some(held.map_or(0, |record| record.changes)),
         };
         let Some((_, Some(value))) = self
             .read(&roots, ROOT_RANGE, FIRST_GENERATION, command)

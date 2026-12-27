@@ -738,6 +738,7 @@ mod tests {
         let record = |id: ServerId| NodeRecord {
             address: ([127, 0, 0, 1], 7000 + u16::try_from(id.0).unwrap()).into(),
             draining: id == N4,
+            changes: 1,
         };
         let nodes = [N1, N2, N3, N4, N5].map(|id| (id, record(id))).into();
         let described = |range, voters: &[ServerId]| RangeDescriptor {

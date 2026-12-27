@@ -323,9 +323,21 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
             ("op", Json::str(op)),
         ];
         match &request.command {
-            Command::AddNode { node, address } | Command::RemoveNode { node, address } => {
+            Command::AddNode {
+                node,
+                address,
+                replaces,
+            }
+            | Command::RemoveNode {
+                node,
+                address,
+                replaces,
+            } => {
                 fields.push(("node", int(*node)));
                 fields.push(("address", text(address)));
+                if let Some(count) = replaces {
+                    fields.push(("replaces", int(*count)));
+                }
             }
             Command::MoveReplica {
                 generation,

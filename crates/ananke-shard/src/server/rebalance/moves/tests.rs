@@ -98,6 +98,7 @@ impl Round {
         let record = |node| NodeRecord {
             address,
             draining: self.draining && node == 4,
+            changes: 1,
         };
         let nodes = (1..=5).map(|node| (ServerId(node), record(node)));
         let nodes = nodes.collect();
@@ -325,6 +326,7 @@ fn a_range_whose_leadership_comes_back_each_time_holds_up_no_other() {
     let record = |node| NodeRecord {
         address,
         draining: node == 1,
+        changes: 1,
     };
     let nodes = (1..=5).map(|node| (ServerId(node), record(node)));
     let nodes = nodes.collect();

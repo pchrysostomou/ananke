@@ -574,7 +574,8 @@ impl Replica {
     /// Takes back the work in flight because the step refused it.
     ///
     /// An operator reading the range descriptor gets the leader hint, as a proposal
-    /// or change does. Other refused reads time out at the client. Their
+    /// or change does. A node that asks a leader where another node is gets the address
+    /// ([`Replica::refused_lookup`]). Other refused reads time out at the client. Their
     /// registration is taken back here because the core will never name its id again.
     ///
     /// `leave_the_read` is [`NodeVariant::RefusedReadLeft`], the node as it was: the
@@ -849,10 +850,12 @@ pub(crate) fn collection_client(id: ServerId) -> u64 {
 /// Both may apply twice. A refill advances range 0's counter at every apply (`ids::grant`),
 /// so a second block shares no id with the first, and the node adopts each block at most once
 /// (SHARD.md §5, Q17). The meta range stores a descriptor only over an older generation
-/// (`meta::merge`), so a second apply of an update stores nothing (§1). No other command may:
-/// a client's write that applies twice is two writes (D-026), and a copy of an `AddNode`
-/// that applies after a `RemoveNode` undoes the removal.
+/// (`meta::merge`), so a second apply of an update stores nothing (§1). No client's write may, since
+/// one that applies twice is two writes (D-026). A copy of an `AddNode` or `RemoveNode` that comes to
+/// range 0's next leader is proposed there, and applies as nothing where the record has changed since
+/// (`registry.rs`, `registration_effect`).
 // D-210
+// D-NNN: the copy that the next leader proposes.
 fn asked_until_answered(command: &Command) -> bool {
     matches!(command, Command::Refill { .. } | Command::MetaUpdate { .. })
 }
@@ -4101,12 +4104,16 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     _ => None,
                 };
                 let registration = match applied_command {
-                    Some(Command::AddNode { node, address }) => {
-                        Some((ServerId(*node), address, false))
-                    }
-                    Some(Command::RemoveNode { node, address }) => {
-                        Some((ServerId(*node), address, true))
-                    }
+                    Some(Command::AddNode {
+                        node,
+                        address,
+                        replaces,
+                    }) => Some((ServerId(*node), address, false, *replaces)),
+                    Some(Command::RemoveNode {
+                        node,
+                        address,
+                        replaces,
+                    }) => Some((ServerId(*node), address, true, *replaces)),
                     _ => None,
                 };
                 let config = match &entry.payload {
@@ -4145,7 +4152,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             return;
                         }
                     }
-                } else if let Some((node, address, draining)) = registration {
+                } else if let Some((node, address, draining, replaces)) = registration {
                     // The record is read from the state before this entry. A root
                     // snapshot switch and this read/write must see one another in order.
                     let _hold = if late {
@@ -4157,7 +4164,15 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         continue;
                     }
                     let result = if range == ROOT_RANGE {
-                        crate::registry::apply(&store, entry.index, node, address, draining).await
+                        crate::registry::apply(
+                            &store,
+                            entry.index,
+                            node,
+                            address,
+                            draining,
+                            replaces,
+                        )
+                        .await
                     } else {
                         store
                             .apply(entry.index, WriteBatch::new())
@@ -11311,6 +11326,7 @@ mod tests {
                 Command::AddNode {
                     node: 4,
                     address: Bytes::from_static(b"10.0.0.4:7000"),
+                    replaces: Some(1),
                 },
             ),
             (
@@ -11318,6 +11334,7 @@ mod tests {
                 Command::RemoveNode {
                     node: 4,
                     address: Bytes::from_static(b"10.0.0.4:7000"),
+                    replaces: Some(1),
                 },
             ),
         ];

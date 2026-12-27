@@ -1,6 +1,6 @@
 //! Q8 operator requests through the node's normal socket and Raft apply paths.
 
-use super::fixture::{Cluster, MoveResult, add, config, remove, start, start_move};
+use super::fixture::{Cluster, MoveResult, add, config, register, remove, start, start_move};
 use super::*;
 
 impl Cluster {
@@ -19,10 +19,35 @@ impl Cluster {
         self.sim.trace().iter().any(|r| matches!(r.event,
             TraceEvent::RaftSnapshot { server, range: FIRST_RANGE, taken: false, .. } if server == node))
     }
+
+    /// Has range 0 led by the next voter, which then gets a copy of request `seq` that the network
+    /// held: the same bytes from the same socket. That leader has not proposed the request, so it
+    /// proposes the copy, and its answer is what the apply of that entry says. A copy that is not
+    /// proposed has no answer, which fails the run.
+    // D-NNN
+    fn late_copy(&mut self, seq: u64, command: Command) -> Reply {
+        let to = raft::leader_of_range(&self.sim, ROOT_RANGE) % NODES + 1;
+        self.call(ROOT_RANGE, Command::Transfer { to });
+        self.sim.run_for(Duration::from_secs(1));
+        assert_eq!(raft::leader_of_range(&self.sim, ROOT_RANGE), to);
+        let last = std::mem::replace(&mut self.seq, seq - 1);
+        let answer = self.call(ROOT_RANGE, command);
+        self.seq = last;
+        answer
+    }
 }
 
 fn value(bytes: impl ToString) -> Reply {
     Reply::Outcome(Outcome::Value(Some(Bytes::from(bytes.to_string()))))
+}
+
+/// `command`, a registration, for a record with `count` changes. `None` is one from before the count.
+// D-NNN
+fn made_for(mut command: Command, count: Option<u64>) -> Command {
+    if let Command::AddNode { replaces, .. } | Command::RemoveNode { replaces, .. } = &mut command {
+        *replaces = count;
+    }
+    command
 }
 
 #[test]
@@ -31,7 +56,7 @@ fn the_root_retains_a_draining_nodes_address_across_restart() {
     let addr = server_addr(4);
     let absent = Reply::Outcome(Outcome::Value(None));
     let active = value(addr);
-    let draining = value(format!("draining {addr}"));
+    let draining = value(format!("draining {addr} 2"));
     let lookup = Command::LookupNode { node: 4 };
     assert_eq!(cluster.call(ROOT_RANGE, lookup.clone()), absent);
     assert!(matches!(
@@ -63,7 +88,9 @@ fn the_root_retains_a_draining_nodes_address_across_restart() {
         cluster.call(ROOT_RANGE, Command::LookupNode { node: 1 }),
         value(server_addr(1))
     );
-    assert_eq!(cluster.call(ROOT_RANGE, add(4, addr)), active);
+    let again = made_for(add(4, addr), Some(2));
+    let active = value(format!("{addr} 3"));
+    assert_eq!(cluster.call(ROOT_RANGE, again), active);
     let trace = cluster.sim.trace();
     raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
     for (node, _) in &cluster.nodes {
@@ -78,6 +105,72 @@ fn the_root_retains_a_draining_nodes_address_across_restart() {
             .collect();
         assert_eq!(events, [(4, true), (4, false), (4, true)]);
     }
+}
+
+/// The network brings a copy of an operator's command after a newer one, to a leader of range 0 that
+/// has not seen the first. The copy names a record that was changed since, so it applies as nothing: an
+/// `AddNode` does not take back a later `RemoveNode`, nor that one a later `AddNode`.
+// D-NNN
+#[test]
+fn a_late_copy_of_a_registration_undoes_no_newer_one() {
+    let mut cluster = Cluster::new((1..=NODES).map(config));
+    let addr = server_addr(4);
+    let absent = Reply::Outcome(Outcome::Value(None));
+    let lookup = || Command::LookupNode { node: 4 };
+    let draining = value(format!("draining {addr} 2"));
+    let active = value(format!("{addr} 3"));
+    assert_eq!(cluster.call(ROOT_RANGE, add(4, addr)), value(addr));
+    let added = cluster.seq;
+    assert_eq!(cluster.call(ROOT_RANGE, remove(4, addr)), draining);
+    let removed = cluster.seq;
+
+    let copy = cluster.late_copy(added, add(4, addr));
+    assert_eq!(cluster.call(ROOT_RANGE, lookup()), draining, "it is to go");
+    assert_eq!(copy, absent, "the copy of the first command is refused");
+
+    let again = made_for(add(4, addr), Some(2));
+    assert_eq!(cluster.call(ROOT_RANGE, again), active);
+    let copy = cluster.late_copy(removed, remove(4, addr));
+    assert_eq!(cluster.call(ROOT_RANGE, lookup()), active, "it is to stay");
+    assert_eq!(copy, absent, "the copy of the second command is refused");
+}
+
+/// A command that says no count is from before the count. It is taken where the record was changed at
+/// most once, and refused where it was changed since, and so is one that names another count.
+// D-NNN
+#[test]
+fn a_registration_without_a_count_is_refused_where_the_record_was_changed_since() {
+    let mut cluster = Cluster::new((1..=NODES).map(config));
+    let addr = server_addr(4);
+    let absent = Reply::Outcome(Outcome::Value(None));
+    let draining = value(format!("draining {addr} 2"));
+    let first = made_for(add(4, addr), None);
+    assert_eq!(cluster.call(ROOT_RANGE, first.clone()), value(addr));
+    let second = made_for(remove(4, addr), None);
+    assert_eq!(cluster.call(ROOT_RANGE, second), draining);
+    assert_eq!(cluster.call(ROOT_RANGE, first), absent, "no count");
+    for count in [0, 1, 3] {
+        let another = made_for(add(4, addr), Some(count));
+        assert_eq!(cluster.call(ROOT_RANGE, another), absent, "count {count}");
+    }
+    let lookup = Command::LookupNode { node: 4 };
+    assert_eq!(cluster.call(ROOT_RANGE, lookup), draining);
+}
+
+/// The operator's driver names the count that the record has, so it adds a node again that was to go.
+// D-NNN
+#[test]
+fn the_operator_adds_a_node_again_that_was_to_go() {
+    let mut cluster = Cluster::new((1..=NODES).map(config));
+    let addr = server_addr(4);
+    for command in [add(4, addr), remove(4, addr)] {
+        cluster.call(ROOT_RANGE, command);
+    }
+    let added = register(&mut cluster, 4);
+    cluster.sim.run_for(Duration::from_secs(1));
+    assert_eq!(*added.lock().unwrap(), Some(true));
+    let lookup = Command::LookupNode { node: 4 };
+    assert_eq!(cluster.call(ROOT_RANGE, lookup), value(format!("{addr} 3")));
 }
 
 #[test]

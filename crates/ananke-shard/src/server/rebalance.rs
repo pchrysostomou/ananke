@@ -905,6 +905,7 @@ mod tests {
             let record = NodeRecord {
                 address: SocketAddr::from(([10, 0, 0, 3], 7_000)),
                 draining: false,
+                changes: 1,
             };
             let nodes = BTreeMap::from([(ServerId(3), record)]);
             let again = Next::Again {

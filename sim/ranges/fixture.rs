@@ -31,7 +31,7 @@ pub(crate) struct Cluster {
     pub(crate) sim: Sim,
     pub(crate) nodes: Vec<(NodeId, ServerConfig)>,
     pub(crate) operator: NodeId,
-    seq: u64,
+    pub(crate) seq: u64,
 }
 
 /// Runs `node` on what its disk holds, at its first start or after a restart. A node that
@@ -201,20 +201,22 @@ pub(crate) fn config(node: u64) -> ServerConfig {
     )
 }
 
-/// The operator's registration of `node` at `address` in range 0 (Q8).
+/// The operator's registration of `node`, which is not in the register, at `address` in range 0 (Q8).
 pub(crate) fn add(node: u64, address: impl ToString) -> Command {
     Command::AddNode {
         node,
         address: Bytes::from(address.to_string()),
+        replaces: Some(0),
     }
 }
 
-/// The operator's word that `node` at `address` is to go (Q8).
+/// The operator's word that `node` at `address`, which was added once, is to go (Q8).
 // PROPOSED(D-NNN)
 pub(crate) fn remove(node: u64, address: impl ToString) -> Command {
     Command::RemoveNode {
         node,
         address: Bytes::from(address.to_string()),
+        replaces: Some(1),
     }
 }
 
@@ -251,6 +253,26 @@ pub(crate) fn start_move(
             .await
             .unwrap_or_else(|why| panic!("seed {seed}: the move of {from} to {to}: {why}"));
         *finished.lock().unwrap() = Some(ended);
+    });
+    observed
+}
+
+/// Has an operator's driver register `node`, and says whether range 0 answered with its record.
+// D-NNN
+#[cfg(test)]
+pub(crate) fn register(cluster: &mut Cluster, node: u64) -> Arc<Mutex<Option<bool>>> {
+    cluster.seq += 1;
+    let (seq, env) = (cluster.seq, cluster.operator());
+    let roots = (1..=NODES).map(|id| (ServerId(id), server_addr(id)));
+    let roots = roots.collect();
+    let observed = Arc::new(Mutex::new(None));
+    let registered = observed.clone();
+    env.clone().spawn("operator registers", async move {
+        let (at, wait) = (raft::admin_addr(seq), Duration::from_millis(100));
+        let driver = MoveDriver::bind(env, at, 800 + seq, roots, wait).await;
+        let mut driver = driver.expect("the operator's socket");
+        let answer = driver.register_node(ServerId(node), server_addr(node));
+        *registered.lock().unwrap() = Some(answer.await.expect("range 0 answers"));
     });
     observed
 }
