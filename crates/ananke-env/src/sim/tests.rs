@@ -2500,12 +2500,14 @@ fn a_node_that_leaves_a_running_simulation_for_good_replays() {
     }
 }
 
-/// The length of a run is guessed from its nodes, its ranges and its time. Without ranges it is
-/// the number that the scenarios with pinned traces were given, so none of them moves.
+/// The length of a run is guessed from its nodes, its ranges and its time. With one range it is
+/// the number that the scenarios with pinned traces were given, so none of them moves. With more
+/// it is never below what was measured: change points for a run shorter than the real one would
+/// all fall into its first part.
 // D-NNN
 #[test]
 fn the_hint_for_a_runs_length_counts_its_ranges() {
-    let minute = Duration::from_secs(60);
+    let (ten, minute) = (Duration::from_secs(10), Duration::from_secs(60));
     assert_eq!(SimConfig::new(0).run_length_hint, 10_000);
     assert_eq!(SimConfig::run_length_hint_for(5, minute), 300_000);
     assert_eq!(SimConfig::run_length_hint_for(3, Duration::ZERO), 3);
@@ -2513,8 +2515,21 @@ fn the_hint_for_a_runs_length_counts_its_ranges() {
         let hint = SimConfig::run_length_hint_with(5, ranges, minute);
         assert_eq!(hint, 300_000, "{ranges} ranges");
     }
+    // Three nodes that stood still for ten seconds: their ranges, their polls and the hint.
+    for (ranges, polls, expected) in [
+        (1, 14_936, 30_000),
+        (100, 26_972, 45_000),
+        (300, 61_376, 75_000),
+    ] {
+        let hint = SimConfig::run_length_hint_with(3, ranges, ten);
+        assert_eq!(hint, expected, "{ranges} ranges");
+        assert!(hint >= polls, "{ranges} ranges: {hint} for {polls} polls");
+    }
+    // Whole polls: 3 and 3 x 299 / 200 make 7, and not 7.485.
+    let short = SimConfig::run_length_hint_with(3, 299, Duration::from_millis(1));
+    assert_eq!(short, 7);
     let thousand = SimConfig::run_length_hint_with(5, 1_000, minute);
-    assert_eq!(thousand, 300_000_000);
+    assert_eq!(thousand, 1_800_000);
     let endless = SimConfig::run_length_hint_with(5, u64::MAX, minute);
     assert_eq!(endless, u64::MAX);
 }

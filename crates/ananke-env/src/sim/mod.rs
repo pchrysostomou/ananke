@@ -201,17 +201,28 @@ impl SimConfig {
         Self::run_length_hint_with(nodes, 1, duration)
     }
 
-    /// The hint for a scenario in which each node holds `ranges` ranges: one poll per node,
-    /// range and millisecond. With one range, or none, it is
-    /// [`run_length_hint_for`](Self::run_length_hint_for)'s number, which every scenario
-    /// with a pinned trace was given.
-    // D-NNN: a run's length grows with its ranges.
+    /// The hint for a scenario in which each node holds `ranges` ranges: `ranges` / 200 polls more
+    /// per node and millisecond, rounded down to whole polls. With one range, or none, it is
+    /// [`run_length_hint_for`](Self::run_length_hint_for)'s number, which every scenario with a
+    /// pinned trace was given.
+    ///
+    /// A node's polls do not grow in step with its ranges, since the heartbeats of all its ranges
+    /// to one node travel in one frame. Three nodes that stand still were polled 14,936 times in
+    /// ten seconds with 1 range, 26,972 times with 100 and 61,376 times with 300. The hint is
+    /// 30,000, 45,000 and 75,000 there: above each of them, and by less as the ranges grow.
+    // D-NNN: measured in run 52101479536. Beyond 300 ranges it goes on in a straight line, which
+    // nothing has measured.
     #[must_use]
     pub fn run_length_hint_with(nodes: u32, ranges: u64, duration: Duration) -> u64 {
+        const RANGES_PER_POLL: u128 = 200;
         let millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-        u64::from(nodes)
-            .saturating_mul(ranges.max(1))
-            .saturating_mul(millis.max(1))
+        let nodes_alone = u64::from(nodes).saturating_mul(millis.max(1));
+        if ranges <= 1 {
+            return nodes_alone;
+        }
+        let of_ranges =
+            u128::from(nodes_alone).saturating_mul(u128::from(ranges)) / RANGES_PER_POLL;
+        nodes_alone.saturating_add(u64::try_from(of_ranges).unwrap_or(u64::MAX))
     }
 }
 
