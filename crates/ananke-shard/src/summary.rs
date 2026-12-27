@@ -27,6 +27,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::descriptor::RangeDescriptor;
 use crate::range::RangeId;
+use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::round::Cores;
 
 /// The bytes before the replicas: the node's flags and the count.
@@ -181,6 +182,7 @@ impl NodeSummary {
     pub(crate) fn read(
         cores: &Cores,
         reseeded: bool,
+        variants: RangeVariants,
         mut described: impl FnMut(RangeId) -> Option<Described>,
     ) -> Self {
         let replicas = cores.ranges().filter_map(|range| {
@@ -189,13 +191,15 @@ impl NodeSummary {
                 live,
                 voters,
             } = described(range)?;
+            let unsaid = variants.contains(RangeVariant::LeaderNamesNoGeneration);
+            let by_commit = variants.contains(RangeVariant::ChangeOverAtItsCommit);
             cores.core(range).map(|core| ReplicaSummary {
                 range,
                 term: core.term(),
-                generation,
+                generation: if unsaid { 0 } else { generation },
                 leads: core.role() == Role::Leader,
                 quarantined: core.quarantined(),
-                changing: core.changing() || core.membership_index() > core.applied(),
+                changing: core.changing() || !by_commit && core.membership_index() > core.applied(),
                 swaps: swapped(core, &voters),
                 handing_over: core.handing_over(),
                 live,
@@ -551,7 +555,7 @@ mod tests {
         let range = RangeId(core.config().range);
         let mut cores = Cores::new(NodeVariants::correct());
         cores.insert(range, core.clone());
-        let summary = NodeSummary::read(&cores, false, |asked| {
+        let summary = NodeSummary::read(&cores, false, RangeVariants::correct(), |asked| {
             assert_eq!(asked, range);
             described.clone()
         });

@@ -30,9 +30,9 @@
 //! **A new office begins nothing blind.** Moves of the office before it can be in flight. Only the
 //! leader of a range knows of a change there, and right after a crash some ranges have none. So the
 //! task looks, and asks for no move and no hand-over, until it has had the word of a leader of every
-//! range once, or [`MOVE_BOUND`] has passed since the office began. By then what the old office
-//! began is over wherever a leader could be reached. What it finds in flight counts as a move of its
-//! own does ([`moves`]).
+//! range once, or [`MOVE_BOUND`] has passed since the office began. A range that is still unheard
+//! then has no leader that this node knows, and the policy asks for nothing there. What it finds in
+//! flight counts as a move of its own does ([`moves`]).
 // D-257
 // D-265: the moves.
 // PROPOSED(D-NNN): what a new office waits for.

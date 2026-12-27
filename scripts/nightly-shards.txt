@@ -525,7 +525,7 @@
 23	echo	0.1	trace_hash_matches_the_pinned_golden	3
 23	wal	0.1	same_seed_gives_byte_identical_trace	6
 # shard 24: 10955.9 cpu s
-24	balance	2367.7	a_rebalancer_that_is_soon_back_finds_what_it_had_begun	6
+24	balance	2367.7	a_rebalancer_that_is_soon_back_leaves_no_change_without_an_end	6
 24	node	2333.3	the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset	4
 24	engine	1843.7	an_engine_that_acknowledges_before_the_log_is_caught	6
 24	engine	1222.6	the_seek_crash_test_passes_every_seed	3

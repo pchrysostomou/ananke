@@ -22,7 +22,8 @@
 //!
 //! **What it does not see.** A move that no office asked for, an operator's, is not counted. A
 //! request that a leader takes after the rebalancer gave the move up, because it was long on its
-//! way, counts for nobody.
+//! way, counts for nobody. One office alone may have eight under way while a change of an earlier
+//! one goes on, though a right one counts that change among its own four (rule 2 of D-NNN).
 //!
 //! **What it names though nothing is wrong.** A leader says that no change is in flight and then
 //! takes a request that was long on its way, and the rebalancer, whose patience ends in that round,

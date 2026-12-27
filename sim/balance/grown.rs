@@ -522,6 +522,7 @@ impl Grown {
     /// change had replaced: it counts a replica where it was, has another one moved between nodes that
     /// are even already, and after that one goes back. A leader that says that no change is under way
     /// says at which generation its descriptor is, so its rebalancer has the voters in force (D-NNN).
+    /// A range that comes back to a node from a third one is not named.
     ///
     /// # Errors
     ///

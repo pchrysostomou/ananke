@@ -364,25 +364,37 @@ fn a_rebalancer_that_crashes_leaves_no_change_without_an_end() {
 /// It crashes and is back within half a second. It knows nothing of its moves then, and may lead range
 /// 0 again.
 #[test]
-fn a_rebalancer_that_is_soon_back_finds_what_it_had_begun() {
+fn a_rebalancer_that_is_soon_back_leaves_no_change_without_an_end() {
     another_takes_over(grown::Shape::Back, |_| true);
 }
 
 /// Whether a round is one that a pinned run is there for.
 type Moment<'a> = &'a (dyn Fn(&Round) -> bool + Sync);
 
+/// A seed that is fixed: the right code comes to the moment, and the broken one fails there in these
+/// words.
+struct Pin<'a> {
+    shape: grown::Shape,
+    seed: u64,
+    moment: Moment<'a>,
+    broken: RangeVariant,
+    says: &'static str,
+}
+
 /// Three runs in which meta is behind a range's leader in the very round in which a rebalancer begins
 /// a move. The leader's word is what it goes by, and every check of the shape holds. A share of a tier
 /// can miss these moments, so the seeds are fixed. Each comes to its moment in 1, 5 and 22 rounds of its
-/// 308 to 384, and without the leader's word each is caught there (52157418172):
+/// 308 to 384. Where the leader's word is spoiled, each fails for what it is pinned for:
 ///
 /// - on seed 6 of the crash it moves a range whose change is over, and meta has the voters from before
-///   that change. Going by those it would ask for a move from a node that has no replica any more;
+///   that change. If no leader names a generation, it goes by those and asks for a move from a node
+///   that has no replica any more;
 /// - on seed 4 a leader has committed the last configuration of a change and not applied it yet. The
-///   change is still under way then, and only other ranges are moved;
+///   change is still under way then, and only other ranges are moved. If a leader calls it over at the
+///   commit, that range is moved too, by the voters of before;
 /// - on seed 49 with nothing in the way one replica more is where the leader says and not where meta
-///   does. Going by meta two even nodes look uneven, and a replica goes there and later back, as on
-///   62 of 890 seeds (52148899446).
+///   does. If no leader names a generation, two even nodes look uneven, and a replica goes there and
+///   later back, as on 62 of 890 seeds (52148899446).
 #[test]
 fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
     let itself = |round: &Round| {
@@ -394,18 +406,55 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
         let other = ahead.any(|(range, how)| *how == what && !round.began.contains(range));
         other && !round.began.is_empty()
     };
-    let pins: [(grown::Shape, u64, Moment<'_>); 3] = [
-        (grown::Shape::Crash, 6, &itself),
-        (grown::Shape::Crash, 4, &|round| {
-            beside(round, Ahead::Unapplied)
-        }),
-        (grown::Shape::Calm, 49, &|round| {
-            beside(round, Ahead::Generation)
-        }),
+    let pins = [
+        Pin {
+            shape: grown::Shape::Crash,
+            seed: 6,
+            moment: &itself,
+            broken: RangeVariant::LeaderNamesNoGeneration,
+            says: "a move of range 3 began",
+        },
+        Pin {
+            shape: grown::Shape::Crash,
+            seed: 4,
+            moment: &|round| beside(round, Ahead::Unapplied),
+            broken: RangeVariant::ChangeOverAtItsCommit,
+            says: "a move of range 2 began",
+        },
+        Pin {
+            shape: grown::Shape::Calm,
+            seed: 49,
+            moment: &|round| beside(round, Ahead::Generation),
+            broken: RangeVariant::LeaderNamesNoGeneration,
+            says: "a replica goes back",
+        },
     ];
+    let of = |pin: u64| &pins[usize::try_from(pin).expect("three pins")];
+    let spoiled = sweep(pins.len() as u64, |pin| {
+        let Pin {
+            shape,
+            seed,
+            broken,
+            says,
+            ..
+        } = of(pin);
+        let variants = RangeVariants::of(&[*broken]);
+        let said = grown::run(*seed, *shape, variants, GROWN_BOUND + REST).check(GROWN_BOUND);
+        println!("L {shape:?} {seed} with {broken}: {said:?}");
+        let named = said.as_ref().is_err_and(|said| said.contains(*says));
+        let why = || format!("{shape:?}, seed {seed} with {broken}: {said:?}");
+        named.then_some(()).ok_or_else(why)
+    });
+    verdict(&spoiled)
+        .expect("a spoiled word of a leader is caught on the seed that is pinned for it");
     let runs = sweep(pins.len() as u64, |pin| {
-        let (shape, seed, comes_to_it) = pins[usize::try_from(pin).expect("three pins")];
-        let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let Pin {
+            shape,
+            seed,
+            moment: comes_to_it,
+            ..
+        } = of(pin);
+        let report = grown::run(*seed, *shape, RangeVariants::correct(), GROWN_BOUND + REST);
         let rounds = report.rounds();
         let there: Vec<_> = rounds.iter().filter(|round| comes_to_it(round)).collect();
         let held = report.check(GROWN_BOUND);

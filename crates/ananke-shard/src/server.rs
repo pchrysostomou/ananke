@@ -1396,7 +1396,7 @@ impl<E: Environment> ServerHost<E> {
             .map(|(range, held)| (*range, Described::from(held)))
             .collect();
         let held: BTreeSet<_> = lock(&self.stores).keys().copied().collect();
-        NodeSummary::read(cores, self.on_a_reseed, |range| {
+        NodeSummary::read(cores, self.on_a_reseed, self.range_variants, |range| {
             let held = held.contains(&range);
             held.then(|| described.remove(&range).unwrap_or_default())
         })

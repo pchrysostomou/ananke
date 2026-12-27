@@ -50277,6 +50277,7 @@ which a node leads range 0.
 3. *The leader's word goes before meta's.* A node's summary (D-246) has the generation of each replica's descriptor.
    Where the leader's is later than the one that the rebalancer knows, it asks that leader for the descriptor and plans
    with the new voters in the same round. A range whose leader does not give it in time is passed over in that round.
+   An answer of the form before is refused, so a node of an older build counts as silent.
 4. *A change is over when it is applied.* Until then the leader says that it is in flight and names its two ends.
 5. *The checks ask for an end and invent no word.* For a move whose rebalancer crashed, the bound on moves asks that its
    change be over within the same 4 s: by its last configuration, by the leader's word that it gives the change up, or
@@ -50313,7 +50314,7 @@ over, then given up; its place is free from that round on, which is the first of
 | 5 | `what_an_office_leaves_behind_counts_for_the_cluster_until_its_change_is_over` | it is forgotten with the office | 52121261747 |
 | 5 | `the_cluster_may_have_what_two_offices_may_and_no_more` | three offices may have twelve | 52121261747 |
 | 5 | `an_office_that_ended_aloud_and_an_operator_are_asked_for_a_word` | an office that ended aloud is not asked for a word | 52121261747 |
-| 3, 4 | `a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind`, three pinned runs on the cluster | no generation is told (crash 6, calm 49); a change is over at its commit (crash 4) | 52157418172 |
+| 3, 4 | `a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind`, three pinned runs on the cluster; it asks for both breaks itself | no generation is told (`LeaderNamesNoGeneration`: crash 6, calm 49); a change is over at its commit (`ChangeOverAtItsCommit`: crash 4) | 52157418172 by patches; 52170562160 in the test |
 | frozen | `a_move_of_a_range_that_is_frozen_is_given_up_and_its_slot_is_free` | the task waits until the range is live | 52146687451 |
 
 `a_node_says_what_the_trace_says_that_it_holds` holds the summary against the trace (D-246), now with the generation and
@@ -50332,7 +50333,7 @@ over 480 ms after the strike at most. The cluster rests after the last fault wit
 
 **As found is the base.** With nobody configured, 18,400 runs of 92 families have the base's trace record for record
 (52150066182, 52150877487; 52151633432, 52151937216). **The night.** The three new tests, and the office's, which asks
-more now, cost 6,221 CPU seconds of 262,949, by the slower of two machines that differ by up to 45 % (52153206733).
+more now, cost 6,221 CPU seconds of 262,943, by the slower of two machines that differ by up to 45 % (52153206733).
 
 **What a late apply costs** ([ananke#421](https://github.com/pchrysostomou/ananke/issues/421)). By rule 4 a change lasts
 until its leader has applied it. After the crash that came more than 1 s after the commit on 131 of 200 seeds, 4.0 s at
@@ -50341,8 +50342,12 @@ took seven snapshots in a row, 0.5 s each, and every range that it led waited (5
 long and, by reading, is given up if its 2 s end first.
 
 **Not covered.** D-265's list stands, but for its first point and for the changes of the office before, which count now.
+So a change that a leader calls in flight for good no longer loses its place with the office: each later office counts it
+too, at both its ends. In rule 1 every range means every one that the node's own replica of meta has. A range that is
+not in that replica yet, as the right half of a new split, is not waited for, and a change there is not counted.
 Rules 1 and 2 have unit tests alone: of the four changes at most two still go on when the next office first acts
-(52163238759, 60 seeds of each shape). With the wait gone, or what was found forgotten, no check was red on 100 seeds of
+(52163238759, 60 seeds of each shape). The test of rule 1 asks for the condition. With the lines gone that make the task
+heed it, no unit test is red. With the wait gone, or what was found forgotten, no check was red on 100 seeds of
 each (52159023126), and that office still began no move with more than three in flight. Without rule 3 some check was
 red on 25, 14 and 17 of the 100, without rule 4 on 9, 10 and 9 (52159418089, 52159023126). No run has an office that
 waits its whole 4 s or a move of a frozen range (a unit test each), or two such crashes in a row.

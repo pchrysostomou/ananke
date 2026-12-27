@@ -2682,6 +2682,11 @@ moves in flight across the cluster and two per node. For the variant nothing in 
 every round fills every slot. The check of the cap in `sim/balance.rs` names the first moment at
 which one rebalancer has a fifth move under way.
 
+Two more spoil what a leader tells the rebalancer of its range (D-NNN), and three pinned runs of
+`sim/balance.rs` fail with them. `LeaderNamesNoGeneration`: no answer says at which generation a
+replica is, so the rebalancer goes by meta where that is behind. `ChangeOverAtItsCommit`: a leader
+calls a change of voters over before it has applied it.
+
 The checks about time in §8 are bounds, not properties: chosen so the correct system
 never trips them over ten thousand seeds, as RAFT.md §5 chooses its own. A bound the
 correct system trips is a model error to fix, not a bound to widen (D-030, D-039;
