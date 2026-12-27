@@ -6,11 +6,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use ananke_env::{ClientOp, Instant, RangeState, TraceEvent};
+use ananke_env::{ClientOp, Instant, RangeRemovedCause, RangeState, TraceEvent};
 use ananke_shard::invariants::merge::applies::Precondition;
 use ananke_shard::invariants::merge::fence::{FenceClause, fence};
 use ananke_shard::invariants::{Checker, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_sim::merge::across::{self, Across, across};
 use ananke_sim::merge::apart::{Apart, apart};
 use ananke_sim::merge::behind::{Behind, VALUE, behind};
 use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
@@ -20,6 +21,7 @@ use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
 use ananke_sim::shard::{meta_convergence_bound, meta_lags_of};
 use ananke_sim::{seeds, sweep};
+use bytes::Bytes;
 
 /// The longest that it may take from the begin of an attempt, or of a freeze that came after it, until
 /// both ranges serve again, where every leader stays. The most of 1,000 runs was 2.45 s with a late begin,
@@ -786,6 +788,41 @@ fn a_merged_range_below_the_one_that_it_took_in_is_seen() {
     // As measured over 1,000 seeds: meta on every one, and check 10 on 288, where a client writes in time.
     assert_eq!(unnamed, shown.len(), "the bound on the meta range");
     assert!(writes > 0, "check 10 on some seed");
+}
+
+/// **Cut off across the merge.** A server held the right range frozen while the others merged and cut the
+/// log. The snapshot that it gets ends that replica, and as the leader the server then answers both halves
+/// with what was written while it was away.
+// D-NNN
+#[test]
+fn a_server_that_was_away_across_the_merge_is_fed_and_serves_both_halves() {
+    let took = sweep(seeds(), |seed| {
+        let Across {
+            run,
+            held_frozen,
+            causes,
+            took,
+            read,
+            answered,
+            ..
+        } = across(seed, RangeVariants::correct());
+        run.check().expect("the run is right");
+        assert!(held_frozen, "seed {seed}: the right range is there, frozen");
+        assert_eq!(causes, [RangeRemovedCause::Replaced], "seed {seed}");
+        let value = || Some(Some(Bytes::from_static(across::VALUE.as_bytes())));
+        assert_eq!(read, [value(), value()], "seed {seed}");
+        (took, answered)
+    });
+    let itself = took
+        .iter()
+        .filter(|(_, answered)| *answered == [true, true]);
+    println!(
+        "cut off across the merge: {} seeds; the right range left the server at most {:?} after the cut; it \
+         answered both reads itself in {}",
+        took.len(),
+        took.iter().map(|(took, _)| took).max(),
+        itself.count()
+    );
 }
 
 /// **Shape (b) of SHARD.md §10.** One replica of the right range is behind, so the attempt is given up and
