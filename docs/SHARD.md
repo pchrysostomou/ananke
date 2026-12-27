@@ -1315,10 +1315,10 @@ and the holds of both spans. Then the node's mark of R becomes *never* (D-211), 
 switch puts the snapshot in the place of L's old table and span, R's table and R's whole
 span. The trace has `RangeRemoved { cause: replaced }` for R before L's new descriptor,
 and a client that waits at R is told of L. No leader streams a checkpoint from before
-its range's last merge, since the log behind it would lead a node without R to `m`.
-The stall is chosen over refusing the whole node as RAFT.md §3 refuses a store, which
-with one engine per node would quarantine every replica on it (D-035) although nothing
-was lost (Q24).
+the last merge that it has applied, since the log behind it would lead a node without R
+to `m`. The stall is chosen over refusing the whole node as RAFT.md §3 refuses a store,
+which with one engine per node would quarantine every replica on it (D-035) although
+nothing was lost (Q24).
 
 **A replica of R that the merge left behind.** L can be split again after the merge, at
 `k` or below it. A node that was cut off all the while has a frozen R, and the snapshot

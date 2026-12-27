@@ -31,6 +31,9 @@ const WRITER: u64 = 8;
 const READER: u64 = 108;
 /// A leader takes a snapshot, and cuts its log there, once it has outgrown the last one by so many entries.
 const THRESHOLD: u64 = 16;
+/// How often the operator asks for the merge at most. One attempt can be given up where the network loses too
+/// much. So many in a row are no accident.
+const ATTEMPTS: usize = 10;
 
 /// What a run left.
 pub struct Across {
@@ -120,9 +123,9 @@ fn key(key: &str) -> Bytes {
 
 impl Pair {
     /// The operator asks for the merge until a coordinator has proposed its last entry. An attempt can be
-    /// given up, where the network loses too much. Then he asks again.
+    /// given up, where the network loses too much. Then he asks again, [`ATTEMPTS`] times in all.
     pub(super) fn asks_until_the_merge_is_proposed(&mut self) {
-        loop {
+        for _ in 0..ATTEMPTS {
             let from = self.cluster.sim.trace_len();
             self.asks();
             let end = self.until(from, "the end of the attempt", |record| {
@@ -138,6 +141,7 @@ impl Pair {
             }
             self.run_for(Duration::from_secs(1));
         }
+        self.give_up("every attempt was given up")
     }
 
     /// The merge applies while `away` is cut off, and two clients write [`KEYS`]. Then each other server cuts

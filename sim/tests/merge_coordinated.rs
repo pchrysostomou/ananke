@@ -981,7 +981,7 @@ fn moved_out(seed: u64, ending: Ending) -> Moved {
 /// question goes to `meta` and then to the leader of the range that has the keys now. That is four messages,
 /// and one message in twenty is lost, so about one question in five comes to nothing. Over 1,000 seeds the
 /// range was there still after 2 s in 443, after 4 s in 104, after 6 s in 14 and after 8 s in 3, and 8.22 s
-/// was the longest. As each two seconds leave a fifth of them, about one run in twenty million crosses this.
+/// was the longest. As each two seconds leave a fifth of them, about one in a hundred million crosses this.
 const ENDS: Duration = Duration::from_secs(24);
 /// How long it stays in all but one run in 200. About one in 1,500 takes longer.
 const MOSTLY_ENDS: Duration = Duration::from_secs(10);
