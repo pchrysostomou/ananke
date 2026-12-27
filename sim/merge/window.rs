@@ -93,7 +93,7 @@ pub struct Left {
     pub after: Duration,
 }
 
-/// As [`asked_in_the_window`] of R's leader, and on until [`OUT`] has let go of its replica of R.
+/// As [`asked_in_the_window`] of R's leader, and on until `OUT` has let go of its replica of R.
 ///
 /// It leaves R by the change that ends on the frozen R. If it applies that, it holds R as frozen for
 /// good: it is no voter any more, so it hears of no thaw. R's leader tells it later that R is live,
@@ -101,7 +101,7 @@ pub struct Left {
 ///
 /// # Panics
 ///
-/// If the replica is still there after [`LETS_GO`], and where [`asked_in_the_window`] does.
+/// If the replica is still there after `LETS_GO`, and where [`asked_in_the_window`] does.
 #[must_use]
 pub fn left_in_the_window(seed: u64) -> Left {
     let mut attempt = Attempt::up_to(seed, Entry::Freeze);
