@@ -1,5 +1,5 @@
-//! SHARD.md §8's checks 7 to 10 and 14 to 25 as folds over the trace, in
-//! the range layer where Q40 puts checks 7 to 25: descriptor agreement, one owner per key
+//! SHARD.md §8's checks 7 to 10 and 14 to 26 as folds over the trace, in
+//! the range layer where Q40 puts checks 7 to 26: descriptor agreement, one owner per key
 //! on a node, serving within span, owners' generations rising, meta never going back, a
 //! client refreshing on a mismatch, the lineage of range ids and splits, the ranges
 //! tiling the keyspace, a placeholder granting nothing, an install putting down what its
