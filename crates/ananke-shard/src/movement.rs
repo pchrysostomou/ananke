@@ -238,8 +238,9 @@ impl<E: Environment> MoveDriver<E> {
         else {
             return Ok(false);
         };
-        let held = NodeRecord::decode(&value)?;
-        Ok(held.address == address && !held.draining)
+        // Range 0 answers with the record that the command asks for or with nothing, so no answer to
+        // an `AddNode` says that the node is to go.
+        Ok(NodeRecord::decode(&value)?.address == address)
     }
 
     /// The descriptor that the meta range has of the range which holds `key`, a key as a client
@@ -365,6 +366,9 @@ impl<E: Environment> MoveDriver<E> {
         let Some(target) = self.lookup(to).await? else {
             return Ok(MoveStart::Unavailable);
         };
+        // The one look at whether the node is to go. A `RemoveNode` that takes effect after it is not
+        // seen, and the node gets a replica. A rebalancer moves that one off again, and says anew that
+        // the node is empty (SHARD.md §7).
         if target.draining {
             return Ok(MoveStart::Ineligible);
         }
