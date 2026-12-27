@@ -346,16 +346,33 @@ impl MoveBound {
         (self.voters.get(&range)).is_some_and(|(_, voters)| voters.contains(&node))
     }
 
+    /// Whether nothing passes between `a` and `b`, in either direction: both ways of their link are cut,
+    /// or the network has fallen apart between them.
+    // D-NNN
+    fn apart(&self, a: u64, b: u64) -> bool {
+        let cut = |from, to| self.blocked.contains(&(from, to));
+        let one_of_them = |group: &Set<u64>| group.contains(&a) != group.contains(&b);
+        (cut(a, b) && cut(b, a)) || self.groups.iter().any(one_of_them)
+    }
+
     /// Whether a leader of `range` that reaches `server` has to come: `server` is up, a majority of the
-    /// voters can elect a leader, and no link among these and `server` has a fault. As for an operator, a
-    /// voter that is cut off counts as such a fault, and one that cannot vote is left out.
+    /// voters can elect a leader, and no link among these and `server` has a fault. A voter that cannot
+    /// vote is left out. So is one that is cut off, both ways, from `server` and from every other voter
+    /// that can vote: it leads nobody. One that is cut off from some of these alone counts as a fault, as
+    /// for an operator, since it may be the leader that the others still follow. What is left out counts
+    /// as gone: the rest have to be a majority of all the voters.
     // D-NNN
     pub(super) fn a_leader_reaches(&self, range: u64, server: u64) -> bool {
         let Some((_, voters)) = self.voters.get(&range) else {
             return false;
         };
-        let able = voters.iter().filter(|node| self.votes(range, **node));
-        let mut core: Set<u64> = able.copied().collect();
+        let able = |node: &u64| self.votes(range, *node);
+        let able: Set<u64> = voters.iter().copied().filter(able).collect();
+        let alone = |node: &u64| {
+            let mut others = able.iter().chain([&server]).filter(|other| *other != node);
+            *node != server && others.all(|other| self.apart(*node, *other))
+        };
+        let mut core: Set<u64> = able.iter().copied().filter(|node| !alone(node)).collect();
         let majority = 2 * core.len() > voters.len();
         core.insert(server);
         majority && self.up(server) && self.whole(&core)

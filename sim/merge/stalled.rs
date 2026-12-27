@@ -9,6 +9,11 @@
 //! and the log leads the fifth to the entry. It has no right range at all, and stands still there until a
 //! snapshot from the entry or later comes. On every other seed it starts again in between.
 //!
+//! The bound on a stall (§8) runs while the left range has a leader that reaches the server. The right
+//! range's leader is a voter of the left one too. So the server gets it back as soon as it has carried the
+//! merge out, when it leads no right range any more. The first node is cut off again then, until the server
+//! has the merged range: it leads nobody, and the bound counts it as gone.
+//!
 //! Five and not three, so that each range keeps its leader all along. Of three the two others are a majority
 //! only with each other, and then either the merge commits at once, or a leader loses its lead before the server is fed.
 //!
@@ -21,10 +26,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{ClientOp, Environment, TraceEvent};
+use ananke_env::{ClientOp, Environment, NodeId, TraceEvent};
 use ananke_raft::apply::Command;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::server::ServerConfig;
+use bytes::Bytes;
 
 use super::coordinated::STUCK;
 use super::{FAULTS, LEFT, Pair, RIGHT, Report, SLICE};
@@ -120,20 +126,16 @@ pub fn stalled(seed: u64) -> Stalled {
         pair.cluster.sim.crash(node);
         pair.start_again(server);
     }
+    pair.until(from, "the merge on the right range's leader", |record| {
+        has_merged(record, r, &end, at)
+    });
+    pair.cluster.sim.heal();
+    pair.cluster.isolate(last);
     let (past, ended) = pair.until(from, "a snapshot from the merge or later", |record| {
         install(record).filter(|(last, _)| *last >= at)
     });
     pair.until(from, "the merged range on the server", |record| {
-        let TraceEvent::RangeDescriptor {
-            range: LEFT,
-            end: to,
-            applied,
-            ..
-        } = &record.event
-        else {
-            return None;
-        };
-        (record.node == Some(node) && *to == end && *applied >= at).then_some(())
+        has_merged(record, node, &end, at)
     });
     pair.cluster.sim.heal();
     let whole = pair.cluster.sim.trace_len();
@@ -149,6 +151,20 @@ pub fn stalled(seed: u64) -> Stalled {
         stood: ended - began,
         run,
     }
+}
+
+/// Whether `record` says that `node` has the left range as it is from the merge at `at` on, up to `end`.
+fn has_merged(record: &TraceRecord, node: NodeId, end: &Bytes, at: u64) -> Option<()> {
+    let TraceEvent::RangeDescriptor {
+        range: LEFT,
+        end: to,
+        applied,
+        ..
+    } = &record.event
+    else {
+        return None;
+    };
+    (record.node == Some(node) && to == end && *applied >= at).then_some(())
 }
 
 impl Pair {

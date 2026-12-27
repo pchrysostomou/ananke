@@ -2243,10 +2243,13 @@ the merge by an install, or removed, within 4 s, unless its node crashes. That i
 maximum election timeouts in which a range has a leader again, and as many for the
 snapshot, which is what one install may hold a core. It runs from its first
 `RangeMergeStalled` since its node's start, or from the last fault that came or went at
-its server or at a voter if that is later. It runs only while the server is in contact
-with a majority of the voters, each of them up and able to vote. A voter that stands still
-itself counts as able, so a range that has no leader for that reason is named. The timer
-check asks this bound too, since it excuses such a replica from its election (D-NNN); a
+its server or at a voter if that is later. It runs only while the server and a majority of
+the voters, each of them up and able to vote, are all in contact with one another. A voter
+that is cut off from all of these, both ways, leads nobody and counts as gone. One that is
+cut off from some of them alone may be the leader that the others follow, so the time
+stands still. A voter that stands still itself counts as able, so a range that has no
+leader for that reason is named. The timer check asks this bound too, since it excuses
+such a replica from its election (D-NNN); a
 subsumed range is merged or unfrozen within a bound, asked
 of each freeze by itself and counted from the later of its first record and the last heal
 (each bound measured on the correct system before it is asserted, Q39).

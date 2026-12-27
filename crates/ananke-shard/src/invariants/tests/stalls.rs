@@ -1,7 +1,7 @@
 //! §8's bound on a stall, on traces written by hand (D-NNN).
 //!
-//! Range 6 has the voters 1, 2 and 3, and each holds a replica of it. Server 3 stands still with it at
-//! 1 s, before the merge at index 21.
+//! Range 6 has the voters 1, 2 and 3, and in two of the tests 4 and 5 as well. Each holds a replica of it.
+//! Server 3 stands still with it at 1 s, before the merge at index 21.
 
 use std::time::Duration;
 
@@ -34,19 +34,19 @@ fn stands_still(on: u64) -> (u64, u64, TraceEvent) {
     (after(0), on, event)
 }
 
-/// What the bound says of the stall of server 3 and of what follows, each event at so many
-/// milliseconds of the run and on so many a node. The run ends at `end` milliseconds.
-fn judged(events: Vec<(u64, u64, TraceEvent)>, end: u64) -> Result<(), String> {
-    let start = [1, 2, 3].map(|on| created(on, 6, b"a", b"z", 5, &[1, 2, 3]));
+/// What the bound says of the stall of server 3, one of `voters`, and of what follows, each event at so
+/// many milliseconds of the run and on so many a node. The run ends at `end` milliseconds.
+fn judged(voters: &[u64], events: &[(u64, u64, TraceEvent)], end: u64) -> Result<(), String> {
+    let start = (voters.iter()).map(|on| created(*on, 6, b"a", b"z", 5, voters));
     let nothing = TraceEvent::NodeRestarted { node: node(8) };
-    let mut events = [vec![stands_still(3)], events, vec![(end, 8, nothing)]].concat();
+    let mut events = [&[stands_still(3)][..], events, &[(end, 8, nothing)]].concat();
     events.sort_by_key(|(ms, _, _)| *ms);
     let events = events.into_iter().map(|(ms, on, event)| {
         let mut record = record(on, event);
         record.at = Instant::from_nanos(ms * 1_000_000);
         record
     });
-    let records: Vec<TraceRecord> = start.into_iter().chain(events).collect();
+    let records: Vec<TraceRecord> = start.chain(events).collect();
     let said = folded(&records).verdict_of(Fold::StallBound);
     assert_eq!(
         stall_bound(&records).map(|_| ()),
@@ -57,9 +57,9 @@ fn judged(events: Vec<(u64, u64, TraceEvent)>, end: u64) -> Result<(), String> {
 }
 
 /// Nothing is said up to `ms`, and a millisecond later the bound names server 3.
-fn is_late_after(events: &[(u64, u64, TraceEvent)], ms: u64, what: &str) {
-    assert_eq!(judged(events.to_vec(), ms), Ok(()), "{what}: not yet");
-    let said = judged(events.to_vec(), ms + 1).expect_err(what);
+fn late_among(voters: &[u64], events: &[(u64, u64, TraceEvent)], ms: u64, what: &str) {
+    assert_eq!(judged(voters, events, ms), Ok(()), "{what}: not yet");
+    let said = judged(voters, events, ms + 1).expect_err(what);
     assert!(
         said.starts_with(
             "stall bound: server 3 stands still with range 6 before the merge at index 21"
@@ -68,8 +68,16 @@ fn is_late_after(events: &[(u64, u64, TraceEvent)], ms: u64, what: &str) {
     );
 }
 
+fn never_late_among(voters: &[u64], events: &[(u64, u64, TraceEvent)], what: &str) {
+    assert_eq!(judged(voters, events, after(60_000)), Ok(()), "{what}");
+}
+
+fn is_late_after(events: &[(u64, u64, TraceEvent)], ms: u64, what: &str) {
+    late_among(&[1, 2, 3], events, ms, what);
+}
+
 fn is_never_late(events: &[(u64, u64, TraceEvent)], what: &str) {
-    assert_eq!(judged(events.to_vec(), after(60_000)), Ok(()), "{what}");
+    never_late_among(&[1, 2, 3], events, what);
 }
 
 fn restated(ms: u64, applied: u64) -> (u64, u64, TraceEvent) {
@@ -86,6 +94,17 @@ fn cut(ms: u64, from: u64, to: u64) -> (u64, u64, TraceEvent) {
 fn healed(ms: u64, from: u64, to: u64) -> (u64, u64, TraceEvent) {
     let (from, to) = (node(from), node(to));
     (ms, 0, TraceEvent::LinkUnblocked { from, to })
+}
+
+const FIVE: [u64; 5] = [1, 2, 3, 4, 5];
+
+/// Cuts each of `alone` off from the others of the five, both ways, at `ms`.
+fn isolated(ms: u64, alone: &[u64]) -> Vec<(u64, u64, TraceEvent)> {
+    let links = |on: &u64| FIVE.map(|other| (*on, other));
+    let links = (alone.iter().flat_map(links)).filter(|(on, other)| on != other);
+    links
+        .flat_map(|(on, other)| [cut(ms, on, other), cut(ms, other, on)])
+        .collect()
 }
 
 fn crashes(ms: u64, on: u64) -> (u64, u64, TraceEvent) {
@@ -160,6 +179,36 @@ fn the_time_of_a_stall_runs_from_when_a_leader_can_reach_the_server() {
     let groups = vec![vec![node(1), node(2)], vec![node(3)]];
     let split = [(after(300), 0, TraceEvent::PartitionStarted { groups })];
     is_never_late(&split, "the server is on the other side of a partition");
+}
+
+/// One of five is cut off from everybody, and leads nobody. The leader of the four others reaches the
+/// server. As long as a single way of one link is left, that voter may lead, and the time stands still.
+#[test]
+fn a_voter_that_is_cut_off_from_everybody_keeps_no_leader_from_the_server() {
+    let before = isolated(500, &[1]);
+    late_among(&FIVE, &before, after(bound()), "cut off before the stall");
+    let away = isolated(after(300), &[1]);
+    late_among(&FIVE, &away, after(300 + bound()), "cut off in the stall");
+    let groups = vec![vec![node(1)], [2, 3, 4, 5].map(node).to_vec()];
+    let split = [(after(300), 0, TraceEvent::PartitionStarted { groups })];
+    late_among(&FIVE, &split, after(300 + bound()), "alone in a partition");
+    for left in 0..away.len() {
+        let mut away = away.clone();
+        let (_, _, way) = away.remove(left);
+        never_late_among(&FIVE, &away, &format!("all but one way is cut: {way:?}"));
+    }
+}
+
+/// Who is cut off from everybody counts as gone. Of five, three have to be left.
+#[test]
+fn voters_that_are_cut_off_from_everybody_are_missing_in_the_majority() {
+    let two = isolated(after(300), &[1, 2]);
+    late_among(&FIVE, &two, after(300 + bound()), "three of five are left");
+    let three = isolated(after(300), &[1, 2, 4]);
+    never_late_among(&FIVE, &three, "two of five are left");
+    let back = [(4, 3), (3, 4), (4, 5), (5, 4)].map(|(from, to)| healed(after(9_000), from, to));
+    let back = [three, back.to_vec()].concat();
+    late_among(&FIVE, &back, after(9_000 + bound()), "one is back");
 }
 
 /// Two of three voters stand still. They elect nobody, and no fault of the network's is why.
