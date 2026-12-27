@@ -49564,7 +49564,7 @@ clients' writes wait until 8.7 s. A node applies one entry at a time for all its
 new leader brings a first entry and one more for the meta range. So Q14's median wait of an entry, 20 ms, from which
 on the plan wants the applies of several ranges in one batch, is kept while clients work (2.2 ms at 1,000 ranges) and
 is not kept at a start (2.1 s). That is issue #427. It is not mended here: nothing is lost by it, and in Stage E's
-exit the ranges come by splits.
+exit the ranges come by splits. One seed for each size:
 
 | ranges | every range has a leader | every node knows where all are | operations of three clients in the second after |
 |---|---|---|---|
@@ -49572,8 +49572,6 @@ exit the ranges come by splits.
 | 100 | 0.5 s | 1.0 s | 82 |
 | 300 | 0.9 s | 2.7 s | 72 |
 | 1,000 | 2.4 s | 8.7 s | 82 |
-
-One seed for each size.
 
 **The timer check was the one slow reader.** It asked after every record every replica of the trace whether it had
 been silent for too long. With 100 ranges that took 2.7 times as long as the run, with 300 it took 5.1 times (run
@@ -49618,8 +49616,7 @@ its virtual time. A cap for large runs comes with the first one that has moves a
   not told of. Two of them are red on whole runs. The other two are never reached there, and are red in the runs
   written by hand of `sim/raft.rs`, where every replay is held against the old walk (run
   [52133581350](https://github.com/pchrysostomou/ananke/actions/runs/52133581350)). They are the two red cases of run
-  52168685250. Its page says cancelled, because a third case took all of a thousand seeds for the comparison, could
-  not end within its hour and was stopped.
+  52168685250, whose page says cancelled: a third case could not end within its hour and was stopped.
 
 **Rows of the night's table.** Twelve, weighed on two machines at a thousand seeds (run
 [52169351482](https://github.com/pchrysostomou/ananke/actions/runs/52169351482)). The sweep over a hundred ranges
