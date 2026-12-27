@@ -845,7 +845,7 @@ fn the_trace_says_which_attempt_a_proposal_ends() {
             term: led.core.term(),
             own_term_applied,
         };
-        assert_eq!(led.ends(), [expected.clone()]);
+        assert_eq!(led.ends(), std::slice::from_ref(&expected));
         assert!(!led.steps(local), "one is in the log");
         assert_eq!(led.ends(), [expected]);
     }
