@@ -169,11 +169,16 @@ impl Pair {
     /// An operator asks [`LEFT`]'s leader to take [`RIGHT`] in, again after every [`AGAIN`] until the
     /// attempt has begun. Returns its index.
     pub(super) fn asks(&mut self) -> u64 {
-        let from = self.cluster.sim.trace_len();
+        self.asks_every(AGAIN)
+    }
+
+    /// The same, after every `pause`. Each request has a number of its own.
+    pub(super) fn asks_every(&mut self, pause: Duration) -> u64 {
         let limit = self.cluster.sim.now() + STUCK;
         while self.cluster.sim.now() < limit {
+            let from = self.cluster.sim.trace_len();
             self.send(LEFT, Command::RequestMerge { right: RIGHT });
-            let begun = watch(&mut self.cluster.sim, from, AGAIN, SLICE, begins);
+            let begun = watch(&mut self.cluster.sim, from, pause, SLICE, begins);
             if let Some(begun) = begun {
                 return begun;
             }

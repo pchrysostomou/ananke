@@ -17,6 +17,9 @@ use ananke_shard::merge::Rule;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::merge::changed::{Changed, changed};
 use ananke_sim::merge::found::{FREEZE_BOUND, Found, found};
+use ananke_sim::merge::insists::{
+    Insisted, closed_and_taken, questions_at_once, while_cut_off, while_split,
+};
 use ananke_sim::merge::unapplied::{Unapplied, unapplied};
 use ananke_sim::merge::unaware::{Unaware, unaware};
 use ananke_sim::merge::unheard::{Unheard, unheard};
@@ -468,4 +471,88 @@ fn a_right_range_that_is_freed_above_a_merge_is_seen() {
         count(1),
         shown[0].0
     );
+}
+
+/// What the checks say of the runs of an operator who insists, and whether each request of his was answered.
+fn all_is_well(runs: &[(u64, usize, usize, Option<String>)]) {
+    for (seed, asked, unanswered, wrong) in runs {
+        assert_eq!(wrong, &None, "seed {seed}");
+        assert_eq!(*unanswered, 0, "seed {seed}: of {asked} requests");
+    }
+}
+
+fn of_the_run(seed: u64, shape: &Insisted) -> (u64, usize, usize, Option<String>) {
+    (seed, shape.asked, shape.unanswered, shape.run.check().err())
+}
+
+/// **All who want one merge share one question** (SHARD.md §6). An operator asks every 5 ms while nobody hears the
+/// right range's leader, so what that server is asked waits there until its office ends. One question is out at
+/// any moment, to meta or to the right range. Each request is answered, and the merge begins in the end.
+// ananke#420
+#[test]
+fn requests_for_one_merge_share_one_question_also_to_a_leader_that_is_cut_off() {
+    let shown = sweep(seeds(), |seed| {
+        let shape = while_cut_off(seed);
+        let most = questions_at_once(&shape.run.records);
+        (most, of_the_run(seed, &shape))
+    });
+    let most = shown.iter().map(|(most, _)| *most).max().unwrap_or(0);
+    let over = shown.iter().filter(|(most, _)| *most > 1).count();
+    let runs: Vec<_> = shown.into_iter().map(|one| one.1).collect();
+    let asked = runs.iter().map(|run| run.1);
+    let few = asked.clone().min();
+    println!(
+        "asked every 5 ms: {} seeds, {few:?} to {:?} requests, at most {most} questions at once",
+        runs.len(),
+        asked.max()
+    );
+    assert_eq!(
+        over,
+        0,
+        "seeds of {} have more than one at once, and up to {most}",
+        runs.len()
+    );
+    all_is_well(&runs);
+}
+
+/// **No range freezes while a split of it is open** (SHARD.md §6, D-262). The right range has just been split, and
+/// the new one has no leader yet. An operator who asks for the merge is refused until the new range has an entry
+/// of its own, and then the merge begins.
+#[test]
+fn a_merge_that_is_asked_for_while_a_split_is_open_waits_for_its_end() {
+    let shown = sweep(seeds(), |seed| {
+        let shape = while_split(seed);
+        let refused = shape.run.split_open;
+        (
+            closed_and_taken(&shape.run),
+            refused,
+            of_the_run(seed, &shape),
+        )
+    });
+    let early = |(closed, taken): (Option<Duration>, Option<Duration>)| {
+        taken.is_some() && closed.is_none_or(|closed| taken < Some(closed))
+    };
+    let too_early = shown.iter().filter(|one| early(one.0)).count();
+    let refused = shown.iter().map(|one| one.1);
+    println!(
+        "asked while a split is open: {} seeds, {:?} to {:?} refusals, too early on {too_early}; {:?}",
+        shown.len(),
+        refused.clone().min(),
+        refused.max(),
+        shown[0].0
+    );
+    assert_eq!(
+        too_early,
+        0,
+        "seeds of {} began while the split was open",
+        shown.len()
+    );
+    let met = shown.iter().filter(|one| one.1 > 0).count();
+    assert_eq!(
+        met,
+        shown.len(),
+        "seeds had a request refused for the open split"
+    );
+    let runs: Vec<_> = shown.into_iter().map(|one| one.2).collect();
+    all_is_well(&runs);
 }

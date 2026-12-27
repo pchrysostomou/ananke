@@ -52,6 +52,7 @@ pub mod coordinated;
 pub mod crash;
 pub mod fed;
 pub mod found;
+pub mod insists;
 pub mod late;
 mod placed;
 pub mod told;
