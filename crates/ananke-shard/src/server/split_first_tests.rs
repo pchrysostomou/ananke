@@ -121,7 +121,10 @@ fn the_last_split_that_a_stream_names_and_the_replica_has_not_applied_goes_befor
                 applies(&host, &mut core, index).await;
             }
             let work = host.local_core(&ready(), &core);
-            assert!(matches!(work, CoreWork::Hold), "{what}: the core is held");
+            assert!(
+                matches!(work, CoreWork::Hold(HeldFor::Install)),
+                "{what}: the core is held"
+            );
             assert!(
                 matches!(told()[..], [SnapJob::Finish { range: X, .. }]),
                 "{what}: the stream is installed"
@@ -149,7 +152,10 @@ fn a_replica_is_deleted_only_after_the_split_that_the_answer_names() {
             let told = host
                 .jobs
                 .remove_first(|job| matches!(job.work, ApplyWork::Collect(_)));
-            (matches!(work, CoreWork::Hold), told.is_some())
+            (
+                matches!(work, CoreWork::Hold(HeldFor::Removal)),
+                told.is_some(),
+            )
         };
         assert_eq!(asked(&unnamed, &core), (true, true), "no split is named");
         assert_eq!(asked(&named, &core), (false, false), "the split goes first");

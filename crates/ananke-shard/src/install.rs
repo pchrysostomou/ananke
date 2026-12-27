@@ -6163,7 +6163,7 @@ pub(crate) mod tests {
                 (&parent, R9, made_r.clone()),
                 (&store, R2, vec![split(RangeId(7), 25)]),
             ] {
-                let mut batch = WriteBatch::new();
+                let mut batch = ananke_storage::WriteBatch::new();
                 open_splits::record_into(of.prefix(), &open, &mut batch);
                 of.engine().write(batch, true).await.expect("on record");
                 task.switching.open.set(range, open);
