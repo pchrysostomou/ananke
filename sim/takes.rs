@@ -55,6 +55,15 @@ const RESEND: Duration = Duration::from_secs(20);
 /// The first of the clients' numbers, and of their sockets.
 const CLIENTS: u64 = 200;
 
+/// How long the full node may apply nothing while the moves go on. The longest of 1 000 seeds is
+/// 92 ms. With its takes in a row it is from 85 to 537 ms.
+// D-NNN
+pub const STILL: Duration = Duration::from_millis(120);
+/// How long a client may wait for the outcome of a write while the moves go on. The longest of
+/// 1 000 seeds is 137 ms. With takes in a row it is from 510 to 624 ms.
+// D-NNN
+pub const WAIT: Duration = Duration::from_millis(200);
+
 /// One write of a client: when it was first sent, and when its outcome came.
 #[derive(Clone, Copy, Debug)]
 pub struct Write {
@@ -79,6 +88,8 @@ pub struct Report {
     pub asked: Instant,
     /// When the last of them had ended.
     pub ended: Instant,
+    /// When the run was over.
+    pub over: Instant,
     /// How many of the moves the ranges' leaders gave up.
     pub abandoned: usize,
     /// The clients' writes.
@@ -97,7 +108,15 @@ async fn write<E: Environment>(
     let range = FIRST_RANGE + n;
     let mut seq = 0;
     loop {
-        let sent = env.clock().now();
+        let this = {
+            let mut writes = writes.lock().unwrap();
+            writes.push(Write {
+                range,
+                sent: env.clock().now(),
+                answered: None,
+            });
+            writes.len() - 1
+        };
         loop {
             seq += 1;
             let request = RangedRequest {
@@ -136,11 +155,7 @@ async fn write<E: Environment>(
             }
             env.clock().sleep(PAUSE).await;
         }
-        writes.lock().unwrap().push(Write {
-            range,
-            sent,
-            answered: Some(env.clock().now()),
-        });
+        writes.lock().unwrap()[this].answered = Some(env.clock().now());
         env.clock().sleep(PAUSE).await;
     }
 }
@@ -246,6 +261,7 @@ pub fn run(seed: u64, variants: RangeVariants) -> Report {
         full,
         asked,
         ended,
+        over: cluster.sim.now(),
         abandoned,
         writes,
     }
@@ -286,16 +302,14 @@ impl Report {
     }
 
     /// The longest time that a client waited for a write's outcome, of the writes that waited while
-    /// the moves went on.
+    /// the moves went on. A write that had none when the run was over waited until then.
     #[must_use]
     pub fn longest_wait(&self) -> Duration {
         self.writes
             .iter()
-            .filter_map(|write| {
-                let answered = write.answered?;
-                (answered >= self.asked && write.sent <= self.ended)
-                    .then(|| answered.duration_since(write.sent))
-            })
+            .map(|write| (write.sent, write.answered.unwrap_or(self.over)))
+            .filter(|(sent, until)| *until >= self.asked && *sent <= self.ended)
+            .map(|(sent, until)| until.duration_since(sent))
             .max()
             .unwrap_or_default()
     }
@@ -314,6 +328,26 @@ impl Report {
             }
         }
         (takes, most)
+    }
+
+    /// Which of the two bounds the run is beyond, in words: [`STILL`] and [`WAIT`].
+    // D-NNN
+    #[must_use]
+    pub fn beyond(&self) -> Vec<String> {
+        let (still, wait) = (self.longest_without_an_apply(), self.longest_wait());
+        let mut beyond = Vec::new();
+        if still > STILL {
+            let full = self.full;
+            beyond.push(format!(
+                "node {full} applied nothing for {still:?}, over {STILL:?}"
+            ));
+        }
+        if wait > WAIT {
+            beyond.push(format!(
+                "a client waited {wait:?} for a write, over {WAIT:?}"
+            ));
+        }
+        beyond
     }
 
     /// The figures of the run, for a measurement.

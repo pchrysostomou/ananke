@@ -177,9 +177,9 @@ fn before_d250(cores: impl Into<Variants>) -> Variants {
         .fold(cores.into(), |set, variant| set.with(*variant))
 }
 
-/// The range set of a pin's run whose seed was found after D-231 and before D-249: what D-249, D-251
-/// and D-262 changed is off, and nothing else.
-// D-252, D-262
+/// The range set of a pin's run whose seed was found after D-231 and before D-249: what D-249, D-251,
+/// D-262 and D-NNN changed is off, and nothing else.
+// D-252, D-262, D-NNN
 fn ranges_before_d249(range: RangeVariants) -> RangeVariants {
     [
         // D-249
@@ -189,6 +189,8 @@ fn ranges_before_d249(range: RangeVariants) -> RangeVariants {
         RangeVariant::PlaceholderNeverVotes,
         // D-262
         RangeVariant::OpenSplitsUnnamed,
+        // D-NNN
+        RangeVariant::TakesInARow,
     ]
     .iter()
     .fold(range, |set, variant| set.with(*variant))
@@ -218,11 +220,13 @@ fn correct_before_d249(seed: u64) -> raft::Report {
     )
 }
 
-/// The range set of a pin's run whose seed was found after D-252 and before D-262: what D-262 changed
-/// is off, and nothing else.
-// D-262
+/// The range set of a pin's run whose seed was found after D-252 and before D-262: what D-262 and
+/// D-NNN changed is off, and nothing else.
+// D-262, D-NNN
 fn ranges_before_names(range: RangeVariants) -> RangeVariants {
-    range.with(RangeVariant::OpenSplitsUnnamed)
+    [RangeVariant::OpenSplitsUnnamed, RangeVariant::TakesInARow]
+        .iter()
+        .fold(range, |set, variant| set.with(*variant))
 }
 
 /// [`correct`] as a seed of it was found before D-262 ([`ranges_before_names`]).
@@ -4213,9 +4217,14 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
                         let node = NodeVariants::correct();
                         found_after_d195(seed, Variants::default(), node, ranges).records
                     }
-                    When::BeforeNames => {
-                        node_records(seed, &[taken[0], RangeVariant::OpenSplitsUnnamed])
-                    }
+                    When::BeforeNames => node_records(
+                        seed,
+                        &[
+                            taken[0],
+                            RangeVariant::OpenSplitsUnnamed,
+                            RangeVariant::TakesInARow,
+                        ],
+                    ),
                     When::Now => node_records(seed, &taken),
                 },
             )

@@ -3022,9 +3022,9 @@ fn as_it_stands() -> Sets {
 }
 
 /// The sets of a pin's run whose seed was found before D-249, and on all that came before it: what
-/// D-249, D-250, D-251 and D-262 changed is off, and nothing else. Each of the four moves such a run
-/// by itself, so a seed that was found before them needs all six variants.
-// D-252, D-262
+/// D-249, D-250, D-251, D-262 and D-NNN changed is off, and nothing else. Each of the five moves such
+/// a run by itself, so a seed that was found before them needs all seven variants.
+// D-252, D-262, D-NNN
 fn before_d249() -> Sets {
     let cores = [
         // D-250
@@ -3039,6 +3039,8 @@ fn before_d249() -> Sets {
         RangeVariant::PlaceholderNeverVotes,
         // D-262
         RangeVariant::OpenSplitsUnnamed,
+        // D-NNN
+        RangeVariant::TakesInARow,
     ];
     (
         cores
@@ -3063,12 +3065,12 @@ fn before_d231() -> Sets {
     (cores, range)
 }
 
-/// The sets of a pin's run whose seed was found after D-252 and before D-262: what D-262 changed is
-/// off, and nothing else.
-// D-262
+/// The sets of a pin's run whose seed was found after D-252 and before D-262: what D-262 and D-NNN
+/// changed is off, and nothing else.
+// D-262, D-NNN
 fn before_names() -> Sets {
-    let unnamed = RangeVariants::of(&[RangeVariant::OpenSplitsUnnamed]);
-    (Variants::default(), unnamed)
+    let range = [RangeVariant::OpenSplitsUnnamed, RangeVariant::TakesInARow];
+    (Variants::default(), RangeVariants::of(&range))
 }
 
 /// [`pinned`] with these sets.
@@ -6796,9 +6798,9 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
     };
     let committed = |event: &TraceEvent| matches!(event, TraceEvent::RaftCommit { range: NEW, .. });
 
-    // D-262: both runs as they were found.
-    let waits = RangeVariants::of(&[RangeVariant::ReplicaInTheWayWaits]);
-    let found = ran(waits.with(RangeVariant::OpenSplitsUnnamed));
+    // D-262, D-NNN: both runs as they were found.
+    let waits = RangeVariant::ReplicaInTheWayWaits;
+    let found = ran(before_names().1.with(waits));
     let why = found.check().unwrap_err();
     assert!(
         why.contains("no client write to k07 completed after the last heal"),
@@ -6850,6 +6852,7 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
     );
 
     // D-262: as things stand the seed fails no check without D-255's rule.
+    let waits = RangeVariants::of(&[waits]);
     ran(waits).check().unwrap_or_else(|why| {
         panic!("seed {SEED} fails without D-255's rule again: run the pin there (CONTRIBUTING.md): {why}")
     });
