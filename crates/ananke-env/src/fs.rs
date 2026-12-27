@@ -109,7 +109,8 @@ pub trait FileSystem: Send + Sync + 'static {
         options: OpenOptions,
     ) -> impl Future<Output = io::Result<Self::File>> + Send;
 
-    /// Creates `path` and any missing parents. Succeeds if it already exists.
+    /// Creates `path` and any missing parents, each with its name on the disk: a loss of power
+    /// takes none of them. Succeeds if it already exists.
     fn create_dir_all(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
 
     /// The names of the entries directly inside `path`, sorted so that iteration order

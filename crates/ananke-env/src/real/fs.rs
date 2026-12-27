@@ -63,7 +63,7 @@ impl FileSystem for RealFs {
     fn create_dir_all(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
         let path = path.to_path_buf();
         let handle = self.handle.clone();
-        async move { blocking(&handle, move || std::fs::create_dir_all(path)).await }
+        async move { blocking(&handle, move || make_dirs(&path, sync_path)).await }
     }
 
     fn read_dir(&self, path: &Path) -> impl Future<Output = io::Result<Vec<PathBuf>>> + Send {
@@ -96,13 +96,69 @@ impl FileSystem for RealFs {
     fn sync_dir(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
         let path = path.to_path_buf();
         let handle = self.handle.clone();
-        async move { blocking(&handle, move || std::fs::File::open(path)?.sync_all()).await }
+        async move { blocking(&handle, move || sync_path(&path)).await }
     }
 
     fn sync_left_behind(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
         // A file is opened and synced as a directory is.
         self.sync_dir(path)
     }
+}
+
+/// Syncs the file or the directory at `path`.
+fn sync_path(path: &Path) -> io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+/// The directory that holds the name of `path`.
+fn holder_of(path: &Path) -> Option<&Path> {
+    let holder = path.parent()?;
+    Some(if holder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        holder
+    })
+}
+
+/// Creates `path` and what is missing above it, the uppermost first, and gives `sync` the directory
+/// that holds each name before it makes the next. Without that a loss of power takes a new store
+/// with everything in it, however much of that was synced.
+///
+/// A process that was killed here leaves at most the lowest directory that is there with its name
+/// unsynced. So that one's comes first, also where nothing is missing.
+// D-NNN
+fn make_dirs(path: &Path, mut sync: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+    let (mut lowest, mut missing) = (path, Vec::new());
+    while !lowest.is_dir() {
+        missing.push(lowest);
+        let Some(holder) = holder_of(lowest) else {
+            break;
+        };
+        lowest = holder;
+    }
+    if let Some(holder) = holder_of(lowest) {
+        match sync(holder) {
+            // No earlier process of ours made anything in a directory that this one may not read,
+            // or that nobody can write.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) => {}
+            synced => synced?,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match std::fs::create_dir(dir) {
+            // Somebody else made it meanwhile.
+            Err(_) if dir.is_dir() => {}
+            made => made?,
+        }
+        if let Some(holder) = holder_of(dir) {
+            sync(holder)?;
+        }
+    }
+    Ok(())
 }
 
 /// An open file on the real filesystem. Clones share the same descriptor.
@@ -157,5 +213,49 @@ impl File for RealFile {
         let file = self.file.clone();
         let handle = self.handle.clone();
         async move { blocking(&handle, move || file.sync_all()).await }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each new directory has its name synced before the next one is made in it. The lowest one
+    /// that was there has its name synced first, since a process that was killed may have made it.
+    /// The syncs are real ones, on a real disk, and are counted.
+    // D-NNN
+    #[test]
+    fn a_new_directory_has_its_name_on_the_disk() {
+        let base = std::env::temp_dir().join(format!("ananke-dirs-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        let [a, b, c] = ["a", "a/b", "a/b/c"].map(|name| base.join(name));
+        // Every sync, with how many of the three directories there were.
+        let synced = |path: &Path| {
+            let mut synced = Vec::new();
+            let made = make_dirs(path, |dir| {
+                let there = [&a, &b, &c].iter().filter(|dir| dir.is_dir()).count();
+                synced.push((dir.to_path_buf(), there));
+                sync_path(dir)
+            });
+            made.map(|()| synced)
+        };
+        let above = base.parent().unwrap().to_path_buf();
+        let all = vec![
+            (above, 0),
+            (base.clone(), 1),
+            (a.clone(), 2),
+            (b.clone(), 3),
+        ];
+        assert_eq!(synced(&c).unwrap(), all);
+        assert_eq!(synced(&c).unwrap(), vec![(b.clone(), 3)]);
+        std::fs::remove_dir(&c).unwrap();
+        assert_eq!(synced(&c).unwrap(), vec![(a.clone(), 2), (b.clone(), 3)]);
+        // A file in the way is an error, and so is a sync that fails.
+        std::fs::write(base.join("file"), b"").unwrap();
+        assert!(synced(&base.join("file/under")).is_err());
+        let failed = make_dirs(&base.join("new"), |_| Err(io::Error::other("no disk")));
+        assert_eq!(failed.unwrap_err().to_string(), "no disk");
+        assert!(!base.join("new").exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
