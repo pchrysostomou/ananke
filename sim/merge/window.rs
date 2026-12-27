@@ -33,8 +33,13 @@ use super::{AGAIN, FINE, LEFT, Pair, RIGHT, Report, SLICE, STEP};
 use crate::raft::{leader_of_range, server_addr};
 use crate::split::watch;
 
-/// The voters that the operator asks for: the third server leaves the range.
+/// The voters that the operator asks for: [`OUT`] leaves the range.
 const STAY: [u64; 2] = [1, 2];
+/// The server that leaves.
+const OUT: u64 = 3;
+/// How long R's thaw may be past when [`OUT`] lets go of its replica. A node asks two seconds after it last
+/// heard R's leader, and every two seconds again, and the network loses questions and answers.
+const LETS_GO: Duration = Duration::from_secs(30);
 /// How long the network keeps the followers' answers at most. A leader that hears from nobody for an
 /// election timeout leaves its office, and that is 100 ms at least.
 const OPEN: Duration = Duration::from_millis(60);
@@ -63,14 +68,7 @@ pub struct Asked {
 pub fn asked_in_the_window(seed: u64, entry: Entry) -> Asked {
     let mut attempt = Attempt::up_to(seed, entry);
     let from = attempt.pair.cluster.sim.trace_len();
-    let change = Command::Change {
-        voters: STAY.to_vec(),
-    };
-    let (leader, _, answer) = attempt.asks_in_the_window(entry, &change, |answers, _| {
-        answers
-            .into_iter()
-            .find(|one| !matches!(one, Reply::NotLeader { .. }))
-    });
+    let (leader, answer) = attempt.asks_that_they_stay(entry);
     if entry == Entry::Begin {
         if !names_a_live_range(&answer) {
             attempt.goes_on_with_others(leader, &answer, from);
@@ -83,6 +81,68 @@ pub fn asked_in_the_window(seed: u64, entry: Entry) -> Asked {
         attempt.is_frozen_with_others(leader, &answer, from);
     }
     attempt.serves_on()
+}
+
+/// How a server let go of its replica of R after it had left R.
+pub struct Left {
+    /// The run.
+    pub run: Report,
+    /// Whether it had applied its own removal while R was frozen. If not, it never heard of it.
+    pub while_frozen: bool,
+    /// How long after R's thaw the replica went.
+    pub after: Duration,
+}
+
+/// As [`asked_in_the_window`] of R's leader, and on until [`OUT`] has let go of its replica of R.
+///
+/// It leaves R by the change that ends on the frozen R. If it applies that, it holds R as frozen for
+/// good: it is no voter any more, so it hears of no thaw. R's leader tells it later that R is live,
+/// at the same generation and with the same voters.
+///
+/// # Panics
+///
+/// If the replica is still there after [`LETS_GO`], and where [`asked_in_the_window`] does.
+#[must_use]
+pub fn left_in_the_window(seed: u64) -> Left {
+    let mut attempt = Attempt::up_to(seed, Entry::Freeze);
+    let from = attempt.pair.cluster.sim.trace_len();
+    let (leader, answer) = attempt.asks_that_they_stay(Entry::Freeze);
+    attempt.is_frozen_with_others(leader, &answer, from);
+    let thawed = attempt.pair.cluster.sim.now();
+    let out = attempt.pair.cluster.node(OUT).0;
+    let mut left_as = None;
+    let gone = watch(
+        &mut attempt.pair.cluster.sim,
+        from,
+        LETS_GO,
+        SLICE,
+        |record| match &record.event {
+            TraceEvent::RangeDescriptor {
+                range: RIGHT,
+                voters,
+                state,
+                ..
+            } if record.node == Some(out) && voters[..] == STAY => {
+                left_as = Some(state.clone());
+                None
+            }
+            TraceEvent::RangeRemoved { range: RIGHT, .. } if record.node == Some(out) => {
+                Some(record.at)
+            }
+            _ => None,
+        },
+    );
+    let Some(gone) = gone else {
+        attempt.pair.give_up(&format!(
+            "server {OUT}, which had left R as {left_as:?}, still had its replica {LETS_GO:?} \
+             after the thaw"
+        ));
+    };
+    Left {
+        run: attempt.pair.end(),
+        while_frozen: left_as.is_some_and(|state| state.is_subsumed()),
+        after: gone.duration_since(thawed),
+    }
 }
 
 /// One attempt at a merge that is given up while the clients work. R's leader is asked for a split of R
@@ -153,6 +213,20 @@ fn names_a_live_range(answer: &Reply) -> bool {
 }
 
 impl Attempt {
+    /// Asks the leader of `entry`'s range, in the window of `entry`, for [`STAY`] as its voters. The leader
+    /// and its answer.
+    fn asks_that_they_stay(&mut self, entry: Entry) -> (u64, Reply) {
+        let change = Command::Change {
+            voters: STAY.to_vec(),
+        };
+        let (leader, _, answer) = self.asks_in_the_window(entry, &change, |answers, _| {
+            answers
+                .into_iter()
+                .find(|one| !matches!(one, Reply::NotLeader { .. }))
+        });
+        (leader, answer)
+    }
+
     /// Sends `entry`, and `asks` from the leader's proposal of the entry on, until `heard` finds what it
     /// looks for in the answers to that or in the records since. The leader, the entry's index and
     /// what `heard` found.

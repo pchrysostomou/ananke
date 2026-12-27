@@ -7,7 +7,9 @@ use std::time::Duration;
 use ananke_sim::merge::crash::{Entry, Moment, crash_at};
 use ananke_sim::merge::fed::fed;
 use ananke_sim::merge::told::asked_as_it_aborts;
-use ananke_sim::merge::window::{Asked, asked_in_the_window, split_in_the_window};
+use ananke_sim::merge::window::{
+    Asked, asked_in_the_window, left_in_the_window, split_in_the_window,
+};
 use ananke_sim::merge::{LEFT, RIGHT, Report, doubled_write, frozen_and_freed_twice};
 use ananke_sim::{seeds, sweep};
 
@@ -398,6 +400,37 @@ fn a_change_of_ls_voters_is_refused_from_the_proposal_of_the_merge_on() {
 #[test]
 fn a_change_of_rs_voters_that_was_taken_before_the_freeze_leaves_r_frozen() {
     a_change_in_the_window(Entry::Freeze);
+}
+
+/// **A server that left R while R was frozen lets go of its replica once R is free again** (SHARD.md §7).
+/// It holds R as frozen and hears of no thaw, and R's leader answers its question with a descriptor
+/// that is live. On a third of the seeds or so the server applies its removal while R is frozen; on
+/// the others it never hears of it.
+#[test]
+fn a_server_that_left_a_frozen_range_lets_go_of_its_replica() {
+    let seeds = seeds();
+    let shown = sweep(seeds, |seed| {
+        let left = left_in_the_window(seed);
+        left.run.check()?;
+        Ok::<_, String>((left.while_frozen, left.after))
+    });
+    let failed: Vec<&String> = shown.iter().filter_map(|one| one.as_ref().err()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    let [frozen, other] = [true, false].map(|while_frozen| {
+        let of = |one: &&(bool, Duration)| one.0 == while_frozen;
+        let after = shown.iter().flatten().filter(of).map(|one| one.1);
+        (after.clone().count(), after.max())
+    });
+    println!(
+        "{seeds} seeds: the server left the frozen range on {} and let go {:?} after the thaw at the \
+         latest; it never heard that it had left on {}, {:?}",
+        frozen.0, frozen.1, other.0, other.1
+    );
+    assert!(
+        frozen.0 as u64 >= seeds / 10,
+        "the server applied its removal on a frozen range on {} of {seeds} seeds",
+        frozen.0
+    );
 }
 
 /// **A split of R that its leader took before the freeze applied does not cut the frozen range**

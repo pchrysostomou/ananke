@@ -1484,10 +1484,12 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
 5. `s`'s replica is collected only once some replica of X has applied a descriptor that
    excludes `s`: one at a higher generation than `s`'s own, or `s`'s own where that already
    excludes it, because it applied its removal itself or was a learner whose change was given
-   up after its install (D-166). Applied means committed, so that is proof `C_new`
-   committed. For a range that was merged into another one there is a second proof, from
-   that range's descriptor (§6, D-208). Until then its state stays: `s` can be the one
-   server that is able to finish the change (RAFT.md §1, D-213), and a truncation that
+   up after its install (D-166). At `s`'s own generation the state may be another one, since
+   only a merge's entries move it there: `s` can have left a frozen range, and it hears of no
+   thaw (D-259). Applied means committed, so that is proof `C_new` committed. For a range
+   that was merged into another one there is a second proof, from that range's descriptor
+   (§6, D-208). Until then its state stays: `s` can be the one server that is able to finish
+   the change (RAFT.md §1, D-213), and a truncation that
    reverts `C_new` makes it a voter again. A replica emptied early is a placeholder on
    its node, which a leader of X re-seeds (§5), and what it had promised would be gone:
    the entries it had acknowledged, which may have committed on its word, and its vote
