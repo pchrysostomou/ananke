@@ -2289,6 +2289,59 @@ mod tests {
         assert_eq!(buggy.meters().displaced, 0);
     }
 
+    /// A stream goes on in the assembly that it has when its sender leads again: the bytes of both
+    /// offices are of one snapshot, a late chunk of the earlier office costs nothing, and the
+    /// install is of the term of the last chunk. The last chunk again, in a later office still, is
+    /// answered as installed. The sender's next take is another stream, in whatever term.
+    ///
+    /// The node before took the next office's stream for another one, and emptied the directory.
+    // D-NNN: a stream outlives the office that opened it.
+    #[test]
+    fn a_chunk_of_its_senders_next_office_goes_on_in_the_same_assembly() {
+        let at = |term| Identity { term, ..AT };
+        let staged = |landing: Landing| match landing {
+            Landing::Staged { staged, .. } => staged,
+            other => panic!("{other:?}"),
+        };
+        let mut task = correct();
+        assert_eq!(staged(receive(&mut task, R1, S1, at(4))), 16);
+        assert_eq!(staged(receive(&mut task, R1, S1, at(6))), 32);
+        assert_eq!(staged(receive(&mut task, R1, S1, at(4))), 48);
+        assert!(!task.begins(R1, S1));
+        let last = task.on_chunk(R1, S1, at(7), 16, true, &ONCE);
+        assert!(
+            matches!(&last, Landing::Complete(install) if install.at == at(7)),
+            "{last:?}"
+        );
+        let again = task.on_chunk(R1, S1, at(9), 16, true, &ONCE);
+        assert_eq!(again, Landing::Installed { at: at(9) });
+        let anew = Identity { take: 1, ..at(9) };
+        let next = receive(&mut task, R1, S1, anew);
+        assert!(matches!(next, Landing::Restarted { .. }), "{next:?}");
+
+        let mut before = buggy(NodeVariant::StreamOfOneOffice);
+        assert_eq!(staged(receive(&mut before, R1, S1, at(4))), 16);
+        let next = receive(&mut before, R1, S1, at(6));
+        assert!(matches!(next, Landing::Restarted { .. }), "{next:?}");
+    }
+
+    /// A stream that goes on in a later office of its sender has got further, so its slot is not
+    /// one that stands still.
+    // D-NNN: a stream outlives the office that opened it.
+    #[test]
+    fn a_stream_gets_further_over_two_offices_of_its_sender() {
+        let mut task = both_slots_taken(NodeVariants::correct());
+        for range in [RangeId(1), RangeId(2)] {
+            task.holds(range, S1, 16, after(10).now);
+            let next = Identity { term: 6, ..AT };
+            let landing = task.on_chunk(range, S1, next, 16, false, &after(400));
+            assert!(matches!(landing, Landing::Staged { .. }), "{landing:?}");
+            task.holds(range, S1, 32, after(400).now);
+        }
+        assert_eq!(asks(&mut task, 3, &after(800)), (false, None));
+        assert_eq!(asks(&mut task, 3, &after(901)), (true, Some(RangeId(1))));
+    }
+
     /// A slot has the term of the last chunk that came for it, also where nothing of that chunk
     /// is staged. So a leader that leads again keeps its slot against a late chunk of the leader
     /// between its two terms, and gives it to the next one.
@@ -2299,7 +2352,8 @@ mod tests {
         let mut task = Snapshots::new("/n1", ME, 1, NodeVariants::correct());
         task.host(R1, spans(R1));
         task.on_chunk(R1, S1, at(4), 16, false, &ONCE);
-        let again = task.on_chunk(R1, S1, at(6), 16, false, &ONCE);
+        let anew = Identity { take: 1, ..at(6) };
+        let again = task.on_chunk(R1, S1, anew, 16, false, &ONCE);
         assert!(matches!(again, Landing::Restarted { .. }), "{again:?}");
         let late = task.on_chunk(R1, S2, at(5), 16, false, &ONCE);
         assert_eq!(late, Landing::Waiting { ahead: 0 });
@@ -2462,6 +2516,10 @@ mod tests {
             (
                 NodeVariant::InstallsADuplicateLastChunk,
                 "a_resent_last_chunk_installs_once",
+            ),
+            (
+                NodeVariant::StreamOfOneOffice,
+                "a_chunk_of_its_senders_next_office_goes_on_in_the_same_assembly",
             ),
         ];
         for (variant, _) in caught {
