@@ -154,19 +154,35 @@ pub fn counts(reply: &Reply, from_target: bool, names_range: bool) -> bool {
 /// final. Neither is the refusal of a replica that lags behind the descriptor that the client went
 /// by: it holds the key once it has caught up.
 ///
-/// **This holds while no merge applies.** One that gives a range a key back which it had lost by a
-/// split ends it for the requests from before that split, so the range has to refuse those from
-/// then on. That comes with the merge itself.
+/// **A merge can give the range the key back** which a split had taken. It holds all the same: the
+/// range refuses the requests from before the merge from then on ([`is_from_before`]), and that
+/// refusal is final as well, though the range holds the key and also where it is frozen.
 // D-NNN
 #[must_use]
 pub fn is_final(refusal: &[RangeDescriptor], range: RangeId, generation: u64, key: &[u8]) -> bool {
     refusal.iter().any(|held| {
         if held.range == range {
-            held.generation >= generation && !held.contains(key)
+            held.generation >= generation
+                && (!held.contains(key) || is_from_before(held, generation))
         } else {
             held.generation > generation && held.contains(key)
         }
     })
+}
+
+/// Whether a write that names its range at `generation` is from before the last merge that gave the
+/// range keys. A replica refuses it then, whatever its key: when it receives it, and again when its
+/// entry applies, since a leader can propose it before it has applied the merge.
+///
+/// It is what a copy needs that comes late. A split took the key away, and the client wrote again in
+/// the right half, under a new number. The merge brings the key back, and with it a range that holds
+/// the key and has no record of the copy.
+///
+/// The refusal is final ([`is_final`]): `since` never falls, so the replica refuses every copy.
+// D-NNN
+#[must_use]
+pub const fn is_from_before(own: &RangeDescriptor, generation: u64) -> bool {
+    generation < own.since
 }
 
 /// The servers that a request has been sent to under its current number.
@@ -221,6 +237,7 @@ mod tests {
                 generation,
                 voters: Vec::new(),
                 state: Live,
+                since: 0,
             };
         let frozen = RangeDescriptor {
             state: Subsumed {

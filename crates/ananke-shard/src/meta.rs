@@ -123,6 +123,7 @@ pub fn merge(
                 range: descriptor.range,
                 generation: descriptor.generation,
                 voters: descriptor.voters.clone(),
+                since: descriptor.since,
             },
         );
     }
@@ -227,6 +228,7 @@ pub async fn lookup<E: Environment>(
         generation: record.generation,
         voters: record.voters,
         state: RangeState::Live,
+        since: record.since,
     }))
 }
 
@@ -261,6 +263,7 @@ mod tests {
             generation,
             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
             state: RangeState::Live,
+            since: 0,
         }
     }
 

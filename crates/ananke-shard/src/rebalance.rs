@@ -530,6 +530,7 @@ mod tests {
             generation: 3,
             voters: voters.to_vec(),
             state: RangeState::Live,
+            since: 0,
         };
         let on_123 = [N1, N2, N3];
         let meta = [

@@ -274,6 +274,7 @@ impl Says {
             generation,
             voters: Vec::new(),
             state: RangeState::Live,
+            since: 0,
         };
         match self {
             Says::Span if merge => vec![held(RangeId(1), b"a", b"z", 2)],

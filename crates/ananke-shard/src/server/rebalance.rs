@@ -227,6 +227,7 @@ impl Tables {
                 voters: record.voters,
                 // Meta never has a range's state (§7). The range's leader says it.
                 state: RangeState::Live,
+                since: 0,
             };
             let held = ranges.get(&described.range);
             if held.is_none_or(|held| held.generation < described.generation) {

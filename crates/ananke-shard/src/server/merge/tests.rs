@@ -39,6 +39,7 @@ fn here(state: RangeState) -> RangeDescriptor {
         generation: GENERATION,
         voters: voters(),
         state,
+        since: 0,
     }
 }
 
@@ -653,6 +654,7 @@ fn a_merge_that_passes_every_check_is_an_error_and_writes_nothing() {
             begun: FIRST,
             index: BEGUN,
         },
+        since: 0,
     };
     let left = applied(Start::at(RangeState::Live), &[begin(), merge(taken, FIRST)]);
     let stopped = |event: &TraceEvent| {

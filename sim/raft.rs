@@ -839,6 +839,7 @@ pub fn root_descriptor() -> RangeDescriptor {
         generation: FIRST_GENERATION,
         voters: (1..=SERVERS).map(ServerId).collect(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -1254,6 +1255,7 @@ pub fn stale_descriptor() -> RangeDescriptor {
         generation: 0,
         voters: (1..=SERVERS).map(ServerId).collect(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -1274,6 +1276,7 @@ pub fn node_descriptors() -> Vec<RangeDescriptor> {
                 generation: FIRST_GENERATION,
                 voters: (1..=SERVERS).map(ServerId).collect(),
                 state: RangeState::Live,
+                since: 0,
             }
         })
         .collect()
@@ -21460,6 +21463,7 @@ mod refusers {
             generation: 2,
             voters: voters.iter().map(|v| ServerId(*v)).collect(),
             state: RangeState::Live,
+            since: 0,
         }
     }
 

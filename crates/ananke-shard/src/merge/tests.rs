@@ -28,6 +28,7 @@ fn left() -> RangeDescriptor {
         generation: 4,
         voters: three(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -40,6 +41,7 @@ fn right() -> RangeDescriptor {
         generation: 6,
         voters: three(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 

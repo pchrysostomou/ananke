@@ -79,6 +79,7 @@ fn first_descriptor(range: &Range) -> RangeDescriptor {
         generation: FIRST_GENERATION,
         voters: servers(&[1, 2, 3]),
         state: RangeState::Live,
+        since: 0,
     }
 }
 

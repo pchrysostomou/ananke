@@ -334,6 +334,7 @@ pub fn bootstrap_descriptor(range: &Range, bootstrap: &[ServerId]) -> RangeDescr
         generation: FIRST_GENERATION,
         voters: bootstrap.to_vec(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -400,6 +401,7 @@ pub fn meta_state_into(
             range: range.id,
             generation: FIRST_GENERATION,
             voters: bootstrap.to_vec(),
+            since: 0,
         };
         batch.put(system::meta_record_key(&span.end), record.encode());
         meta_descriptors.push(MetaDescriptor {
@@ -3598,6 +3600,9 @@ impl<E: Environment> ServerApplier<E> {
             generation,
             voters: parent.voters.clone(),
             state: RangeState::Live,
+            // The right half has a new id, which no request from before this split names.
+            // D-NNN
+            since: parent.since,
         };
         // R starts at the split key; `SplitLeavesGap` starts it one key past it, the key
         // followed by a zero byte, and leaves the key itself in no range.
@@ -3616,6 +3621,7 @@ impl<E: Environment> ServerApplier<E> {
             generation,
             voters: config.voters.clone(),
             state: RangeState::Live,
+            since: 0,
         };
         // Only a voter of the parent makes R. `SplitCreatesRightOnNonVoter` makes it on every
         // replica that applies the split.
@@ -7143,6 +7149,7 @@ mod tests {
             generation: FIRST_GENERATION,
             voters: voters.clone(),
             state: RangeState::Live,
+            since: 0,
         };
         let beside = RangeDescriptor {
             range: RangeId(5),
@@ -7151,6 +7158,7 @@ mod tests {
             generation: FIRST_GENERATION,
             voters: voters.clone(),
             state: RangeState::Live,
+            since: 0,
         };
         let left = RangeDescriptor {
             end: user_key(b"k5"),
@@ -7164,6 +7172,7 @@ mod tests {
             generation: FIRST_GENERATION + 1,
             voters,
             state: RangeState::Live,
+            since: 0,
         };
         SplitCase {
             r,
@@ -7434,6 +7443,7 @@ mod tests {
             generation: 2,
             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
             state: RangeState::Live,
+            since: 0,
         };
         let config = Configuration::of(&[ServerId(4), ServerId(5)]);
         assert_eq!(created_from(Some(&split), &config), (2, vec![1, 2, 3]));
@@ -7645,6 +7655,7 @@ mod tests {
             generation: FIRST_GENERATION,
             voters: voters.clone(),
             state: RangeState::Live,
+            since: 0,
         };
         let sock = env
             .net()
@@ -7945,6 +7956,7 @@ mod tests {
             generation,
             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
             state: RangeState::Live,
+            since: 0,
         };
         let (wide, narrow) = (of("k9", 1), of("k5", 2));
         let cases: [(Option<RangeDescriptor>, Read); 3] = [
@@ -8536,6 +8548,7 @@ mod tests {
                     generation: FIRST_GENERATION,
                     voters: voters.clone(),
                     state: RangeState::Live,
+                    since: 0,
                 };
                 let (m, z) = (user_key(b"m"), user_key(b"z"));
                 let mut batch = WriteBatch::new();
@@ -9593,6 +9606,7 @@ mod tests {
             generation: 2,
             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
             state: RangeState::Live,
+            since: 0,
         };
         let host = ServerHost {
             marks: Marks::default(),
@@ -9819,6 +9833,7 @@ mod tests {
             generation: FIRST_GENERATION,
             voters: vec![ServerId(1), ServerId(2)],
             state: RangeState::Live,
+            since: 0,
         };
         let host = ServerHost {
             marks: Marks::default(),
@@ -11440,6 +11455,7 @@ mod tests {
             generation: FIRST_GENERATION,
             voters: vec![ServerId(1)],
             state: RangeState::Live,
+            since: 0,
         };
         lock(&host.descriptors).insert(R2, span.clone());
         assert!(lock(&host.ids).adopt(
@@ -11665,6 +11681,7 @@ mod tests {
             generation: FIRST_GENERATION,
             voters: vec![ServerId(1)],
             state: RangeState::Live,
+            since: 0,
         };
         lock(&host.replicas).insert(own.range, Arc::new(Mutex::new(Replica::new())));
         lock(&host.descriptors).insert(own.range, own.clone());
@@ -12248,6 +12265,7 @@ mod tests {
                 generation: FIRST_GENERATION,
                 voters: vec![ServerId(4)],
                 state: RangeState::Live,
+                since: 0,
             },
         })
     }

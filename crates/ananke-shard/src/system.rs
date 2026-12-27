@@ -173,10 +173,14 @@ pub struct MetaRecord {
     pub generation: u64,
     /// Its voters.
     pub voters: Vec<ServerId>,
+    /// The descriptor's `since`: a client that goes by this record names its generation if the
+    /// range has gained keys by a merge.
+    // D-NNN
+    pub since: u64,
 }
 
 impl MetaRecord {
-    /// The record's bytes.
+    /// The record's bytes. `since` is there only where it is not zero, as the last eight.
     #[must_use]
     pub fn encode(&self) -> Bytes {
         let mut out = BytesMut::with_capacity(32 + self.start.len());
@@ -187,6 +191,9 @@ impl MetaRecord {
         out.put_u32_le(u32::try_from(self.voters.len()).expect("voters fit u32"));
         for voter in &self.voters {
             out.put_u64_le(voter.0);
+        }
+        if self.since != 0 {
+            out.put_u64_le(self.since);
         }
         out.freeze()
     }
@@ -209,15 +216,21 @@ impl MetaRecord {
         let range = RangeId(bytes.get_u64_le());
         let generation = bytes.get_u64_le();
         let n = bytes.get_u32_le() as usize;
-        if bytes.len() != n * 8 {
+        let fenced = bytes.len() == n * 8 + 8;
+        if bytes.len() != n * 8 && !fenced {
             return Err(bad());
         }
         let voters = (0..n).map(|_| ServerId(bytes.get_u64_le())).collect();
+        let since = if fenced { bytes.get_u64_le() } else { 0 };
+        if fenced && since == 0 {
+            return Err(bad());
+        }
         Ok(Self {
             start,
             range,
             generation,
             voters,
+            since,
         })
     }
 }
@@ -296,8 +309,19 @@ mod tests {
             range: RangeId(2),
             generation: FIRST_GENERATION,
             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
+            since: 0,
         };
         assert_eq!(MetaRecord::decode(record.encode()).unwrap(), record);
+        // D-NNN: eight bytes more after a merge, and none before one.
+        let fenced = MetaRecord {
+            since: 5,
+            ..record.clone()
+        };
+        let longer = [&record.encode()[..], b"\x05\0\0\0\0\0\0\0"].concat();
+        assert_eq!(fenced.encode(), longer);
+        assert_eq!(MetaRecord::decode(Bytes::from(longer)).unwrap(), fenced);
+        let zero = [&record.encode()[..], &[0; 8]].concat();
+        assert!(MetaRecord::decode(Bytes::from(zero)).is_err());
         assert!(MetaRecord::decode(Bytes::from_static(b"\x09")).is_err());
     }
 

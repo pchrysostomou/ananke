@@ -503,6 +503,8 @@ pub fn merge(
         end: entry.right.end.clone(),
         generation: above + 1,
         state: RangeState::Live,
+        // D-NNN
+        since: above + 1,
         ..left.clone()
     })
 }

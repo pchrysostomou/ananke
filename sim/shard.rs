@@ -721,6 +721,7 @@ fn bootstrap_descriptor(generation: u64) -> RangeDescriptor {
         generation,
         voters: (1..=BOOTSTRAP).map(ServerId).collect(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
