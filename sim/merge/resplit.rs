@@ -63,16 +63,13 @@ pub struct Resplit {
     pub answered: [bool; 2],
 }
 
-/// One run on nodes with `variants`.
-#[must_use]
-pub fn resplit(seed: u64, hears: Hears, variants: RangeVariants) -> Resplit {
+/// A run on nodes with `variants` until the cut is to end, the server that is cut off, and the new range.
+pub(super) fn cut_off(seed: u64, variants: RangeVariants) -> (Pair, u64, u64) {
     let mut pair = Pair::of(seed, FAULTS, 1..=NODES, across::config(variants));
     pair.clients_work();
     pair.run_for(Duration::from_millis(300));
     pair.asks_until_the_merge_is_proposed();
     let server = pair.one_is_down();
-    let node = pair.cluster.node(server).0;
-    let own = |record: &TraceRecord| record.node == Some(node);
     let new = pair.splits_at(AT[usize::from(seed % 4 > 1)]);
     pair.goes_on_without(server);
     // Each of the two others leads one of the ranges.
@@ -80,43 +77,24 @@ pub fn resplit(seed: u64, hears: Hears, variants: RangeVariants) -> Resplit {
     let other = (1..=NODES).find(|one| ![server, leader].contains(one));
     let other = other.expect("three servers");
     pair.leads(new, other);
-    let records = pair.cluster.sim.trace_from(0);
-    let stated = records.iter().rev().find_map(|record| match &record.event {
-        TraceEvent::RangeDescriptor {
-            range: RIGHT,
-            state,
-            ..
-        } if own(record) => Some(state.clone()),
-        _ => None,
-    });
-    let held_frozen = matches!(stated, Some(RangeState::Subsumed { .. }));
+    (pair, server, new)
+}
+
+/// One run on nodes with `variants`.
+#[must_use]
+pub fn resplit(seed: u64, hears: Hears, variants: RangeVariants) -> Resplit {
+    let (mut pair, server, new) = cut_off(seed, variants);
+    let node = pair.cluster.node(server).0;
+    let own = |record: &TraceRecord| record.node == Some(node);
+    let held_frozen = matches!(pair.holds_right(server), Some(RangeState::Subsumed { .. }));
 
     let from = pair.cluster.sim.trace_len();
     let back = pair.cluster.sim.now();
-    let (silent, led) = match hears {
-        Hears::Left => (LEFT, new),
-        Hears::New => (new, LEFT),
-    };
-    let late = raft::leader_of_range(&pair.cluster.sim, led);
-    let late = pair.cluster.node(late).0;
-    pair.cluster.sim.heal();
-    pair.cluster.sim.partition(&[node], &[late]);
-    let waited_for = format!("the first word of range {silent}'s snapshot");
-    pair.until(from, &waited_for, |record| match &record.event {
-        // The left range goes on on the server, in no merge any more.
-        TraceEvent::RangeDescriptor {
-            range: LEFT,
-            state: RangeState::Live,
-            ..
-        } if hears == Hears::Left && own(record) => Some(()),
-        TraceEvent::RaftSnapshotOverlapped { range, to, .. }
-            if hears == Hears::New && *range == new && *to == server =>
-        {
-            Some(())
-        }
-        _ => None,
-    });
-    pair.cluster.sim.heal();
+    if !pair.hears_first(server, new, hears) {
+        pair.give_up(&format!(
+            "nothing came of the snapshot that is to be first, {hears:?}"
+        ));
+    }
     let left = |record: &TraceRecord| match record.event {
         TraceEvent::RangeRemoved {
             range: RIGHT,
@@ -169,6 +147,41 @@ pub fn resplit(seed: u64, hears: Hears, variants: RangeVariants) -> Resplit {
 }
 
 impl Pair {
+    /// The cut of `server` ends, but one of the two leaders does not reach it until the first word of the other
+    /// one's snapshot, as `hears` says. Returns whether that word came. If not, that leader still does not
+    /// reach the server.
+    pub(super) fn hears_first(&mut self, server: u64, new: u64, hears: Hears) -> bool {
+        let node = self.cluster.node(server).0;
+        let from = self.cluster.sim.trace_len();
+        let led = match hears {
+            Hears::Left => new,
+            Hears::New => LEFT,
+        };
+        let late = raft::leader_of_range(&self.cluster.sim, led);
+        let late = self.cluster.node(late).0;
+        let sim = &mut self.cluster.sim;
+        sim.heal();
+        sim.partition(&[node], &[late]);
+        let word = watch(sim, from, STUCK, SLICE, |record| match &record.event {
+            // The left range goes on on the server, in no merge any more.
+            TraceEvent::RangeDescriptor {
+                range: LEFT,
+                state: RangeState::Live,
+                ..
+            } if hears == Hears::Left && record.node == Some(node) => Some(()),
+            TraceEvent::RaftSnapshotOverlapped { range, to, .. }
+                if hears == Hears::New && *range == new && *to == server =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+        if word.is_some() {
+            sim.heal();
+        }
+        word.is_some()
+    }
+
     /// The operator asks [`LEFT`]'s leader for a split at `key`, again until it has applied, which it does
     /// only once the merge has. Returns the new range.
     fn splits_at(&mut self, key: &str) -> u64 {

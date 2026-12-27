@@ -128,8 +128,8 @@ fn run(seed: u64, variants: RangeVariants, cuts_the_leader: bool) -> Whole {
         pair.run_for(LEADERLESS);
         cut = Some(begun..pair.cluster.sim.trace_len());
         pair.cluster.sim.heal();
-    } else {
-        pair.takes_back();
+    } else if !pair.takes_back(STUCK).1 {
+        pair.give_up("the merged range did not take the server in again");
     }
     pair.until(from, "a snapshot from the merge or later", installs);
     pair.leads_next(server);

@@ -29,6 +29,9 @@ use crate::raft;
 use crate::ranges::{NODES, ROOT_RANGE, fixture};
 use crate::split::watch;
 
+/// How long a run looks for the end of the right range on a server that nobody wants back.
+pub const WAITS: Duration = Duration::from_secs(26);
+
 /// How the server comes back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
@@ -71,31 +74,50 @@ pub struct Moved {
     pub restated: Option<Restated>,
 }
 
-/// One run on nodes with `variants`.
-#[must_use]
-pub fn moved(seed: u64, ending: Ending, variants: RangeVariants) -> Moved {
+/// A run until the cut is to end.
+pub(super) struct Away {
+    pub(super) pair: Pair,
+    /// The server that was moved out.
+    pub(super) server: u64,
+    /// How long the trace was when it was cut off.
+    cut: usize,
+    /// The merge's index in the left range's log.
+    merge: u64,
+}
+
+/// A run on nodes with `variants` until the cut is to end.
+pub(super) fn away(seed: u64, variants: RangeVariants) -> Away {
     let mut pair = Pair::of(seed, FAULTS, 1..=AWAY, across::config(variants));
     pair.registers(AWAY);
     pair.clients_work();
     pair.run_for(Duration::from_millis(300));
     let cut = pair.cluster.sim.trace_len();
     let server = pair.one_is_down();
-    let (node, config) = pair.cluster.node(server);
-    let own = |record: &TraceRecord| record.node == Some(node);
     for range in [LEFT, RIGHT] {
         pair.moves(range, server, AWAY);
     }
     pair.asks_until_the_merge_is_proposed();
     let merge = pair.goes_on_without(server);
-    let records = pair.cluster.sim.trace_from(0);
-    let stated = records.iter().rev().find_map(|record| match &record.event {
-        TraceEvent::RangeDescriptor {
-            range: RIGHT,
-            state,
-            ..
-        } if own(record) => Some(state.clone()),
-        _ => None,
-    });
+    Away {
+        pair,
+        server,
+        cut,
+        merge,
+    }
+}
+
+/// One run on nodes with `variants`.
+#[must_use]
+pub fn moved(seed: u64, ending: Ending, variants: RangeVariants) -> Moved {
+    let Away {
+        mut pair,
+        server,
+        cut,
+        merge,
+    } = away(seed, variants);
+    let (node, config) = pair.cluster.node(server);
+    let own = |record: &TraceRecord| record.node == Some(node);
+    let stated = pair.holds_right(server);
     let from = pair.cluster.sim.trace_len();
     let gone_from = |of: u64| {
         move |record: &TraceRecord| match &record.event {
@@ -114,8 +136,9 @@ pub fn moved(seed: u64, ending: Ending, variants: RangeVariants) -> Moved {
             back = pair.cluster.sim.now();
             pair.cluster.sim.heal();
             (read, answered) = pair.both_are_read_at(server);
-            pair.until(from, waited_for, gone_from(RIGHT));
-            pair.until(
+            pair.until_within(WAITS, from, waited_for, gone_from(RIGHT));
+            pair.until_within(
+                WAITS,
                 from,
                 "the end of the left range on that server",
                 gone_from(LEFT),
@@ -139,7 +162,11 @@ pub fn moved(seed: u64, ending: Ending, variants: RangeVariants) -> Moved {
             pair.run_for(Duration::from_secs(1));
         }
         Ending::Back => {
-            back = pair.takes_back();
+            let taken;
+            (back, taken) = pair.takes_back(STUCK);
+            if !taken {
+                pair.give_up("the merged range did not take the server in again");
+            }
             pair.until(from, waited_for, gone_from(RIGHT));
             pair.leads_next(server);
             (read, answered) = pair.both_are_read_at(server);
@@ -201,16 +228,16 @@ impl Pair {
         self.give_up("nobody registered the fourth node")
     }
 
-    /// The operator takes the server that was cut off into the merged range again, in [`AWAY`]'s place. The
-    /// cut ends as soon as a leader has begun the change, so that no leader tells the server any more that it is out.
-    /// Returns when that was.
+    /// The operator takes the server that was cut off into the merged range again, in [`AWAY`]'s place, and asks
+    /// for `long` at most. The cut ends as soon as a leader has begun the change, so that no leader tells the
+    /// server any more that it is out. Returns when that was, and whether the change was carried out.
     ///
     /// The driver of a move would ask the server first, and hear that it holds a replica of the range still
     /// (D-234). So the operator asks the range's leader for the voters themselves, and nothing stands between
     /// the old replica and the change.
-    pub(super) fn takes_back(&mut self) -> Instant {
+    pub(super) fn takes_back(&mut self, long: Duration) -> (Instant, bool) {
         let before: Vec<u64> = (1..=NODES).collect();
-        let limit = self.cluster.sim.now() + STUCK;
+        let limit = self.cluster.sim.now() + long;
         let mut back = None;
         while self.cluster.sim.now() < limit {
             let from = self.cluster.sim.trace_len();
@@ -236,9 +263,12 @@ impl Pair {
                 .then_some(())
             });
             if ended.is_some() {
-                return back.expect("the cut has ended");
+                return (back.expect("the cut has ended"), true);
             }
         }
-        self.give_up("the merged range did not take the server in again")
+        match back {
+            Some(back) => (back, false),
+            None => self.give_up("no leader began to take the server in again"),
+        }
     }
 }
