@@ -38,7 +38,7 @@
 //!
 //! The [`Variant`] enum carries the correct log and four with known bugs. The crash
 //! sweep in `sim/wal.rs` must pass the first and catch the next three; that pair is
-//! what shows the fault model works (CLAUDE.md). The fourth,
+//! what shows the fault model works (CONTRIBUTING.md). The fourth,
 //! [`Variant::TrustsAStaleSegment`], is reached on far too few seeds to assert at any
 //! tier (D-061), so it is caught instead by hand-built segments in `tests/wal.rs`, and
 //! the sweep asserts the shape it needs is reached. Production uses the default,

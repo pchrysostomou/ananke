@@ -324,6 +324,15 @@ pub enum Variant {
     /// itself (#299).
     // D-250: a leader takes no new write while it hands over.
     WritesDuringAHandOver,
+    /// Any file of a snapshot begins a stream at its receiver, and between two files the
+    /// receiver takes any file that it does not have: the server before D-254. A chunk that
+    /// comes late, after the leader has started the stream over, can then begin it with a file
+    /// from its middle. The leader starts again from the first file and comes to one that the
+    /// receiver has. The receiver refuses that one as a repeat and names the file before it, and
+    /// the leader sends the same chunk again. So the two go round for ever, and the follower is
+    /// never fed.
+    // D-254: a snapshot stream begins with its first file and goes on in one order.
+    StreamBeginsAnywhere,
 }
 
 impl Variant {
@@ -372,6 +381,7 @@ impl Variant {
         Variant::SilentServerHoldsTheChange,
         Variant::TakesWhileItStreams,
         Variant::WritesDuringAHandOver,
+        Variant::StreamBeginsAnywhere,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -421,6 +431,7 @@ impl Variant {
             Variant::SilentServerHoldsTheChange => 1 << 37,
             Variant::TakesWhileItStreams => 1 << 38,
             Variant::WritesDuringAHandOver => 1 << 40,
+            Variant::StreamBeginsAnywhere => 1 << 41,
         }
     }
 }
@@ -790,6 +801,19 @@ pub enum Input {
     SnapshotAcked {
         /// The follower.
         to: ServerId,
+    },
+    /// The entry `index` of `term` is committed: the word of a node that applied it, or that was
+    /// given a state from after it. It came beside the log's own messages. A log that holds this
+    /// very entry holds everything before it as well (Log Matching, §5.3), so the commit index
+    /// goes up to it. A log that ends before it, or holds an entry of another term there, takes
+    /// nothing from the word, and no commit index goes back. A leader takes nothing from it
+    /// either: its commit index goes to an entry of its own term, by its own count (§5.4.2).
+    // D-262
+    Committed {
+        /// The entry's index.
+        index: Index,
+        /// The entry's term.
+        term: Term,
     },
 }
 
@@ -1504,6 +1528,14 @@ impl Raft {
         self.applied
     }
 
+    /// Whether this server leads and has applied an entry of its own term. Only then has it applied
+    /// every entry that an earlier leader left in its log and that can commit (Q23, D-208).
+    // D-261
+    #[must_use]
+    pub fn applied_own_term(&self) -> bool {
+        self.role == Role::Leader && self.applied >= self.first_of_term
+    }
+
     /// The log's tail past the compacted prefix (all of it while nothing is
     /// compacted).
     #[must_use]
@@ -1774,6 +1806,7 @@ impl Raft {
             } => self.on_snapshot_installed(to, index, incarnation),
             Input::SnapshotFailed { to, retake } => self.on_snapshot_failed(to, retake),
             Input::SnapshotAcked { to } => self.on_snapshot_acked(to),
+            Input::Committed { index, term } => self.on_committed(index, term),
             Input::Message { from, message, now } => self.on_message(from, message, now),
         }
         self.finish()
@@ -2351,10 +2384,16 @@ impl Raft {
                 // follower that needs the snapshot sooner gets one on demand
                 // through `replicate`.
                 let taken = self.taken.map_or(0, |(i, _)| i);
+                // D-254: below zero only where the group has lost committed entries. A server
+                // takes a snapshot of what it has applied, and what it applied stays in its
+                // log, unless a later leader without those entries makes it cut them off. If it
+                // then leads again, its log can end before its own last snapshot. The checks
+                // name what lost the entries, and the node goes on, for it hosts other ranges.
+                let past_the_take = self.last_index().saturating_sub(taken);
                 if self.leader_ticks >= 2 * self.config.election_ticks.0
                     && !self.take_pending
                     && self.applied > taken
-                    && self.last_index() - taken > self.config.snapshot_threshold
+                    && past_the_take > self.config.snapshot_threshold
                     // D-250: the server that is being fed the last one needs the entries
                     // behind it next.
                     && !self.waits_for_a_stream(|streamed| streamed == taken)
@@ -3076,6 +3115,20 @@ impl Raft {
         if index <= self.snap_index {
             return;
         }
+        if index > self.last_index() {
+            // Unreachable on the correct system: a snapshot is recorded at the
+            // applied index, the applied index never passes the commit index, and a
+            // committed entry is never truncated — so the entry the record names is
+            // still in the log. `ApplyBeforeCommit` breaks the middle step, and a
+            // group that has lost committed entries the last one, on a leader too
+            // (D-254). This keeps the broken server compacting nothing rather than
+            // panicking in `drain`, so the sweep catches it with the violation it is
+            // there to catch it with, not with a crash. What the correct system must
+            // hold is asserted over the trace: every `RaftCompacted` is at or below
+            // that server's commit index (`sim/raft.rs`,
+            // `compaction_stays_committed`).
+            return;
+        }
         if self.role == Role::Leader {
             let blocked = self
                 .progress
@@ -3084,18 +3137,6 @@ impl Raft {
             if blocked || self.waits_for_a_stream(|streamed| streamed < index) {
                 return;
             }
-        } else if index > self.last_index() {
-            // Unreachable on the correct system: a follower's record is written
-            // at its applied index, its applied index never passes its commit
-            // index, and a committed entry is never truncated — so the entry the
-            // record names is still in the log. `ApplyBeforeCommit` breaks the
-            // middle step, and this keeps the broken server compacting nothing
-            // rather than panicking in `drain`, so the sweep catches the variant
-            // with the violation it is there to catch it with, not with a crash.
-            // What the correct system must hold is asserted over the trace:
-            // every `RaftCompacted` is at or below that server's commit index
-            // (`sim/raft.rs`, `compaction_stays_committed`).
-            return;
         }
         // The prefix may swallow the configuration entry in force: keep the
         // configuration at the new prefix's end as the revert floor (D-029).
@@ -3508,6 +3549,22 @@ impl Raft {
             self.trace(round);
         }
         self.propose_joint();
+    }
+
+    /// Takes the word that the entry `index` of `term` is committed ([`Input::Committed`]).
+    // D-262
+    fn on_committed(&mut self, index: Index, term: Term) {
+        if self.role == Role::Leader || index <= self.commit || self.term_at(index) != Some(term) {
+            return;
+        }
+        self.commit = index;
+        self.trace(TraceEvent::RaftCommit {
+            server: self.id.0,
+            range: self.config.range,
+            term: self.term,
+            index,
+        });
+        self.outputs.push(Output::Apply { through: index });
     }
 
     /// What a leader's advancing commit index obliges of a change (thesis §4.3):

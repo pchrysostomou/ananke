@@ -105,6 +105,15 @@
 //! the new one. That holds after the return too, since it can leave X once more. [`Back`] has the
 //! schedules, among them the one in which a leader whose clock all but stands still may not tell a
 //! voter that it is out (D-211).
+//!
+//! **An old replica in the way of a new one** ([`Shape::InTheWay`], D-255). X splits while `n` is
+//! cut off, and moves off it. At the heal `n` still holds X as it was before the split, so it
+//! refuses the right half, which its leader streams to it. It asks at once whether X dropped it,
+//! deletes the old replica on the answer and takes the right half. Where the right half's other
+//! follower is down, the right half commits nothing until then. In two of the four arms the first
+//! answer to `n` after the heal is lost, and `n` asks again. In [`Shape::PromiseInTheWay`] the right
+//! half's leader crashes once `n` has refused its stream. `n` votes for the next one while it has no
+//! replica yet, and the replica that it gets has to stand by that vote.
 // D-166
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,7 +147,9 @@ use crate::ranges::{FIRST_RANGE, HOSTED, META_RANGE, ROOT_RANGE};
 use crate::split;
 
 mod back;
+mod in_the_way;
 pub use back::Back;
+pub use in_the_way::BeforeTheReplica;
 
 /// The nodes: three bootstrap nodes and one that joins.
 pub const NODES: u64 = split::NODES;
@@ -306,11 +317,41 @@ pub enum Shape {
     /// A range that comes back to a node that left it (#346).
     // D-211
     Back(Back),
+    /// An old replica that stands in the way of a new one.
+    // D-255
+    InTheWay {
+        /// The new range's leader commits nothing without its replica there: its other follower
+        /// is down.
+        needed: bool,
+        /// The first answer to the node's question is lost.
+        lost: bool,
+    },
+    /// The same, and the new range's leader crashes once the node has refused its stream: the next
+    /// leader needs the node's vote.
+    // D-255
+    PromiseInTheWay,
 }
 
 impl Shape {
     /// Every shape.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 35] = [
+        Shape::InTheWay {
+            needed: false,
+            lost: false,
+        },
+        Shape::InTheWay {
+            needed: false,
+            lost: true,
+        },
+        Shape::InTheWay {
+            needed: true,
+            lost: false,
+        },
+        Shape::InTheWay {
+            needed: true,
+            lost: true,
+        },
+        Shape::PromiseInTheWay,
         Shape::Dropped(Dropped::Leader),
         Shape::Dropped(Dropped::LeaderRestarted),
         Shape::Dropped(Dropped::LeaderUnapplied),
@@ -368,6 +409,13 @@ impl Shape {
             Shape::Unheld => "collection-unheld",
             Shape::HeldSuccess => "collection-held-success",
             Shape::Back(how) => how.name(),
+            Shape::InTheWay { needed, lost } => match (needed, lost) {
+                (false, false) => "collection-in-the-way",
+                (false, true) => "collection-in-the-way-lost",
+                (true, false) => "collection-in-the-way-needed",
+                (true, true) => "collection-in-the-way-needed-lost",
+            },
+            Shape::PromiseInTheWay => "collection-in-the-way-promise",
         }
     }
 
@@ -557,14 +605,14 @@ fn sent_of_x(record: &TraceRecord, from: u64, to: u64) -> Option<(&Bytes, Vec<Me
     else {
         return None;
     };
-    if *by != server_addr(from) || *at != server_addr(to) || is_ranged(payload) {
+    if *by != server_addr(from) || *at != server_addr(to) || is_ranged(payload.bytes()) {
         return None;
     }
     let messages = raft::messages_of(payload)
         .into_iter()
         .filter_map(|(range, message)| (range == X).then_some(message))
         .collect();
-    Some((payload, messages))
+    Some((payload.bytes(), messages))
 }
 
 /// What `record` says a leader made of a read of `asker`'s collector for `range`.
@@ -1375,6 +1423,8 @@ pub fn run_on(
         Shape::Unheld => bench.unheld(),
         Shape::HeldSuccess => bench.held_success(),
         Shape::Back(how) => bench.back(how),
+        Shape::InTheWay { needed, lost } => bench.in_the_way(needed, lost),
+        Shape::PromiseInTheWay => bench.promise_in_the_way(),
     };
     bench.pump();
     bench.report.unbuilt = driven.err();
@@ -1955,8 +2005,8 @@ impl Bench {
             };
             (*from == server_addr(asker)
                 && *to == server_addr(leader)
-                && is_ranged(payload)
-                && CollectionRead::decode(payload.clone()).is_ok_and(|read| {
+                && is_ranged(payload.bytes())
+                && CollectionRead::decode(payload.bytes().clone()).is_ok_and(|read| {
                     read.range == RangeId(range) && read.request.command == Command::DescribeRange
                 }))
             .then_some(())

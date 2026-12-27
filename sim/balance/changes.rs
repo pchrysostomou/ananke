@@ -1,18 +1,24 @@
 //! What became of the changes of voters in a run. Each one that a leader took is over at the end: it
 //! came to its last configuration, its leader gave it up (D-245), or it went with its leader (D-032).
-//! And no range is left under a leader whose configuration is joint.
+//! No leader takes one while another one of the range is not over. And no range is left under a leader
+//! whose configuration is joint.
+//!
+//! A leader that was replaced and does not know it yet can take a change too. That one is lost as it is
+//! taken.
 //!
 //! A leader traces a change as taken as often as it is asked for it. So one whose voters are in force
 //! at that leader already, or are the new ones of its joint configuration, is no new change.
 //!
 //! The configurations of other servers than the leader are not judged at the end: one that has left
 //! the range may never learn of the last one.
-// PROPOSED(D-NNN)
+//!
+//! [`asked_for`] holds the changes against what the rebalancers say of their moves.
+// D-265
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, TraceEvent};
+use ananke_env::{Instant, RebalancePhase, TraceEvent};
 
 /// The configuration in force on a server, as it traced it last.
 #[derive(Clone, Debug)]
@@ -63,6 +69,8 @@ pub struct Changes {
     lost: usize,
     /// Those that are over, in the order in which they ended.
     pub over: Vec<Over>,
+    /// The first change that a leader took while another one of the range was not over.
+    broken: Option<String>,
 }
 
 impl Changes {
@@ -98,7 +106,10 @@ impl Changes {
                     let heads_for = config.new.as_ref().unwrap_or(&config.old);
                     heads_for == voters
                 });
-                if !known {
+                let replaced = self.leaders.get(range).is_some_and(|(_, led)| led > term);
+                if !known && replaced {
+                    self.lost += 1;
+                } else if !known {
                     let taken = Taken {
                         by,
                         term: *term,
@@ -106,7 +117,15 @@ impl Changes {
                         applied: *applied,
                         at: record.at,
                     };
-                    self.open.insert(*range, taken);
+                    let before = self.open.insert(*range, taken);
+                    let before = before.filter(|open| open.voters != *voters);
+                    if let (Some(open), None) = (before, &self.broken) {
+                        self.broken = Some(format!(
+                            "range {range}: node {by} took a change to {voters:?} in term {term}, and \
+                             the one to {:?} that node {} took in term {} was not over",
+                            open.voters, open.by, open.term
+                        ));
+                    }
                 }
             }
             TraceEvent::RaftChangeGivenUp { range, voters, .. } => {
@@ -187,12 +206,16 @@ impl Changes {
         at.map(|at| self.in_flight(at).len()).max().unwrap_or(0)
     }
 
-    /// Whether every change is over, and no range rests between two configurations.
+    /// Whether every change is over, none was taken before the one before it was over, and no range
+    /// rests between two configurations.
     ///
     /// # Errors
     ///
     /// The first range of which that is not so.
     pub fn verdict(&self) -> Result<(), String> {
+        if let Some(broken) = &self.broken {
+            return Err(broken.clone());
+        }
         if let Some((range, open)) = self.open.first_key_value() {
             let Taken { by, at, voters, .. } = open;
             return Err(format!(
@@ -207,6 +230,58 @@ impl Changes {
             None => Ok(()),
         }
     }
+}
+
+/// Whether each change of voters that a leader took in `records` belongs to a move that a rebalancer
+/// had begun by then, and leaves that leader among the voters.
+///
+/// It is for runs in which nobody but the rebalancers asks for a change of voters. There a change
+/// without a move is one that the rebalancer did not say, and every check that reads its word misses
+/// it. And a rebalancer has a leader hand over first and asks none to take itself out (SHARD.md §7).
+///
+/// A move that was given up counts too: its request can arrive later.
+///
+/// # Errors
+///
+/// The first change of which that is not so.
+pub fn asked_for(records: &[TraceRecord]) -> Result<(), String> {
+    let mut begun: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
+    for record in records {
+        match &record.event {
+            TraceEvent::RebalanceMove {
+                range,
+                from,
+                to,
+                phase: RebalancePhase::Began,
+            } => {
+                begun.insert((*range, *from, *to));
+            }
+            TraceEvent::RaftChangeAccepted {
+                range,
+                voters,
+                term,
+                ..
+            } => {
+                let by = record.node.map_or(0, |node| u64::from(node.get()));
+                let said = format!(
+                    "range {range}: at {:?} node {by}, its leader in term {term}, took a change to \
+                     {voters:?}",
+                    record.at
+                );
+                let is_it = |(of, from, to): &(u64, u64, u64)| {
+                    of == range && voters.contains(to) && !voters.contains(from)
+                };
+                if !begun.iter().any(is_it) {
+                    return Err(format!("{said}, and no rebalancer had begun such a move"));
+                }
+                if !voters.contains(&by) {
+                    return Err(format!("{said}, which takes itself out"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -344,6 +419,69 @@ mod tests {
             last(3),
         ];
         assert_eq!(judged(&again), ([1, 0, 1], Ok(())));
+    }
+
+    /// A leader that was replaced and does not know it yet takes a change. It has gone with that
+    /// leader, and what the later one took is still to end.
+    #[test]
+    fn a_change_that_a_replaced_leader_takes_is_lost() {
+        let stale = [leads(2, 1), leads(3, 2), taken(2, 1)];
+        assert_eq!(judged(&stale), ([0, 0, 1], Ok(())));
+        let mut both = vec![leads(2, 1), leads(3, 2), taken(3, 2), taken(2, 1)];
+        assert!(judged(&both).1.is_err());
+        both.extend([joint(3), last(3)]);
+        assert_eq!(judged(&both), ([1, 0, 1], Ok(())));
+    }
+
+    /// A leader takes a second change while its first has no end. The second one's end does not hide
+    /// that.
+    #[test]
+    fn a_change_before_the_last_one_is_over_is_named() {
+        let first = TraceEvent::RaftChangeAccepted {
+            range: RANGE,
+            voters: vec![1, 3, 4],
+            applied: 9,
+            term: 1,
+        };
+        let hidden = [leads(2, 1), at(2, first), taken(2, 1), joint(2), last(2)];
+        let (ended, said) = judged(&hidden);
+        assert_eq!(ended, [1, 0, 0]);
+        let said = said.expect_err("the first has no end");
+        assert!(said.contains("the one to [1, 3, 4] that node 2 took in term 1 was not over"));
+    }
+
+    /// A move of the range from node 1 to node 4 that the rebalancer on node 5 says it began.
+    fn begun(range: u64) -> TraceRecord {
+        let event = TraceEvent::RebalanceMove {
+            range,
+            from: 1,
+            to: 4,
+            phase: RebalancePhase::Began,
+        };
+        at(5, event)
+    }
+
+    #[test]
+    fn each_change_belongs_to_a_move_that_was_begun() {
+        assert_eq!(asked_for(&[begun(RANGE), taken(2, 1), taken(3, 2)]), Ok(()));
+        for unsaid in [
+            vec![taken(2, 1)],
+            vec![begun(RANGE + 1), taken(2, 1)],
+            vec![taken(2, 1), begun(RANGE)],
+        ] {
+            let said = asked_for(&unsaid).expect_err("nobody said it");
+            assert!(
+                said.contains("no rebalancer had begun such a move"),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_leader_that_takes_itself_out_is_named() {
+        let said = asked_for(&[begun(RANGE), taken(1, 1)]).expect_err("node 1 leaves");
+        assert!(said.contains("node 1, its leader in term 1"), "{said}");
+        assert!(said.contains("takes itself out"), "{said}");
     }
 
     /// A server that lags behind and only now takes in an old configuration with the same voters

@@ -10,8 +10,9 @@
 //! that has sent `TimeoutNow` in vain has no lease until its term ends (D-215).
 //!
 //! A round begins every [`RebalanceConfig::every`]. It reads the register of nodes from this node's
-//! replica of range 0 and the ranges from its replica of range 1, both as they are applied here and
-//! perhaps old. It asks every registered node which replicas it holds (D-246), and waits until all
+//! replica of range 0 and the user ranges from its replica of range 1, both as they are applied
+//! here and perhaps old. Ranges 0 and 1 have no record there, so it takes them from the node's own
+//! descriptors. It asks every registered node which replicas it holds (D-246), and waits until all
 //! have answered or one minimum election timeout has passed. A node that has not answered by then
 //! is silent for this round. Nothing is read through a Raft log, and nothing is written. Then the
 //! policy ([`crate::rebalance::step`]) names at most one hand-over, and as many moves as there are
@@ -32,8 +33,9 @@
 //! range once, or [`MOVE_BOUND`] has passed since the office began. By then what the old office
 //! began is over wherever a leader could be reached. What it finds in flight counts as a move of its
 //! own does ([`moves`]).
-// D-256
-// PROPOSED(D-NNN): the moves.
+// D-257
+// D-265: the moves.
+// PROPOSED(D-NNN): what a new office waits for.
 
 mod moves;
 
@@ -83,7 +85,7 @@ pub struct RebalanceConfig {
     pub wait: Duration,
     /// How many moves of replicas may be in flight at once, across the cluster (Q30). With none
     /// the rebalancer hands leaders over and moves nothing.
-    // PROPOSED(D-NNN)
+    // D-265
     pub moves: usize,
 }
 
@@ -397,7 +399,7 @@ impl<E: Environment> Rebalancer<E> {
             // How a move ends is no longer this office's to learn, so the task stops waiting for each
             // that is open and says so, as it does of one that takes too long. The change may go on.
             // Whoever has the next office hears of it from the range's leader.
-            // PROPOSED(D-NNN)
+            // D-265
             if let Some(ended) = self.memory.take() {
                 for (range, from, to) in ended.moves.open() {
                     self.said(range, from, to, RebalancePhase::Abandoned);
@@ -801,6 +803,80 @@ mod tests {
         assert!(next.sees(&view, &of_one, at(bound)));
     }
 
+    /// The task of node 1, in the office of term 3, which has asked for a move of the range from node
+    /// 2 to node 4, and has sent nothing yet.
+    async fn with_a_move<E: Environment>(env: E) -> (Rebalancer<E>, Office) {
+        let listen = SocketAddr::from(([10, 0, 0, 1], 7_000));
+        let office = Office::default();
+        let mut task = Rebalancer {
+            env: env.clone(),
+            id: ServerId(1),
+            sock: Arc::new(env.net().bind(listen).await.expect("a socket")),
+            stores: Arc::default(),
+            descriptors: Arc::default(),
+            office: office.clone(),
+            answers: Queue::new(),
+            config: RebalanceConfig::default(),
+            timeout: LIMIT,
+            settings: Settings::default(),
+            never_retried: false,
+            seq: 0,
+            memory: None,
+        };
+        office.set(Some(3));
+        assert_eq!(task.in_office(), Some(3));
+        let described = RangeDescriptor {
+            range: RANGE,
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"b"),
+            generation: 1,
+            voters: [1, 2, 3].map(ServerId).to_vec(),
+            state: RangeState::Live,
+        };
+        let memory = task.memory.as_mut().expect("an office");
+        let now = env.clock().now();
+        memory.moves.ask(&described, ServerId(2), ServerId(4), now);
+        (task, office)
+    }
+
+    /// The task looks at its office before a request goes out again, as before each thing that it
+    /// sends. The number of its last request says how many have gone out.
+    #[test]
+    fn a_move_is_not_asked_for_again_once_the_office_has_ended() {
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("rebalancer", async move {
+            let (mut task, office) = with_a_move(env).await;
+            let record = NodeRecord {
+                address: SocketAddr::from(([10, 0, 0, 3], 7_000)),
+                draining: false,
+            };
+            let nodes = BTreeMap::from([(ServerId(3), record)]);
+            let again = Next::Again {
+                range: RANGE,
+                leader: ServerId(3),
+                generation: 1,
+                from: ServerId(2),
+                to: ServerId(4),
+            };
+            for (term, sent) in [(Some(3), 1), (Some(4), 1), (None, 1)] {
+                office.set(term);
+                assert_eq!(task.carry_on(3, &nodes, again).await, Some(()));
+                assert_eq!(task.seq, sent, "in the office of {term:?}");
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        let ends =
+            |event: &TraceEvent| matches!(event, TraceEvent::RebalancerOffice { began: false, .. });
+        let ended = sim
+            .trace()
+            .iter()
+            .filter(|record| ends(&record.event))
+            .count();
+        assert_eq!(ended, 2, "the task ran to its end");
+    }
+
     /// A node that loses range 0 with a move open says that it gives the move up, and then that its
     /// office has ended, also where it leads again at once in a later term. The next office knows
     /// nothing of the move and does not name it.
@@ -810,36 +886,7 @@ mod tests {
         let node = sim.add_node();
         let env = sim.env(node);
         env.clone().spawn("rebalancer", async move {
-            let listen = SocketAddr::from(([10, 0, 0, 1], 7_000));
-            let office = Office::default();
-            let mut task = Rebalancer {
-                env: env.clone(),
-                id: ServerId(1),
-                sock: Arc::new(env.net().bind(listen).await.expect("a socket")),
-                stores: Arc::default(),
-                descriptors: Arc::default(),
-                office: office.clone(),
-                answers: Queue::new(),
-                config: RebalanceConfig::default(),
-                timeout: LIMIT,
-                settings: Settings::default(),
-                never_retried: false,
-                seq: 0,
-                memory: None,
-            };
-            office.set(Some(3));
-            assert_eq!(task.in_office(), Some(3));
-            let described = RangeDescriptor {
-                range: RANGE,
-                start: Bytes::from_static(b"a"),
-                end: Bytes::from_static(b"b"),
-                generation: 1,
-                voters: [1, 2, 3].map(ServerId).to_vec(),
-                state: RangeState::Live,
-            };
-            let memory = task.memory.as_mut().expect("an office");
-            let now = env.clock().now();
-            memory.moves.ask(&described, ServerId(2), ServerId(4), now);
+            let (mut task, office) = with_a_move(env).await;
             for term in [Some(4), None] {
                 office.set(term);
                 assert_eq!(task.in_office(), term);
@@ -873,7 +920,7 @@ mod tests {
     /// A hand-over that this task asked for is under way for its limit, then its range is left
     /// alone for [`PASSED_OVER`] rounds, and then the leader's word of that term counts for
     /// nothing. A later office of the range ends all of it.
-    // D-256
+    // D-257
     #[test]
     fn a_hand_over_that_comes_to_nothing_ends_after_its_limit() {
         let mut memory = Memory::new(0, Instant::ZERO);
@@ -906,7 +953,7 @@ mod tests {
 
     /// The word of a hand-over that another rebalancer asked for is under way from the round in
     /// which this task first saw it, and has the same limit.
-    // D-256
+    // D-257
     #[test]
     fn a_word_that_this_task_did_not_ask_for_has_the_same_limit() {
         let mut memory = Memory::new(0, Instant::ZERO);
@@ -923,7 +970,7 @@ mod tests {
 
     /// A range whose leader says that its voters are changing is left alone, whatever the task
     /// remembers of a hand-over of it: before the limit, at it and long after it.
-    // D-256
+    // D-257
     #[test]
     fn a_change_of_voters_stands_before_a_hand_over() {
         let mut memory = Memory::new(0, Instant::ZERO);
@@ -945,7 +992,7 @@ mod tests {
     }
 
     /// The task's number is its node's alone, and none of the node's other tasks has it.
-    // D-256
+    // D-257
     #[test]
     fn the_rebalancer_asks_under_a_number_of_its_own() {
         for id in [ServerId(1), ServerId(5)] {

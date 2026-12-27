@@ -30,9 +30,9 @@
 //! | `0 / g / 2 / config` | `index: u64 \| configuration` |
 //! | `0 / g / 3 / snapshot` | the last snapshot's index, term, configuration, checkpoint directory |
 //!
-//! Purposes 4 and up are unassigned, so a later session table (#21, Q11) or a
-//! range descriptor takes one inside the group's interval and moves no key
-//! (PROPOSED D-060). User data is tenant 2 ([`crate::apply::USER_TENANT`]);
+//! Purposes 4 and 5 are the range layer's: the range's descriptor (D-096) and its open splits
+//! (D-262). Purposes 6 and up are unassigned, so a later session table (#21, Q11) takes one
+//! inside the group's interval and moves no key (PROPOSED D-060). User data is tenant 2 ([`crate::apply::USER_TENANT`]);
 //! tenant 1 is the system tenant, which nothing in Stage A writes.
 //!
 //! Which layout a directory holds is recorded in a file beside the store marker,
@@ -107,6 +107,16 @@ pub const PURPOSE_SNAPSHOT: u64 = 3;
 /// other state so the whole of a replica is one key interval.
 // D-096: the descriptor beside the replica's Raft state.
 pub const PURPOSE_DESCRIPTOR: u64 = 4;
+/// The purpose the records of merges that were given up live under (SHARD.md §6): one key for
+/// each, written in the batch of the entry that gave the merge up. As with the descriptor, the
+/// range layer says what they hold.
+// D-259
+pub const PURPOSE_ABORTS: u64 = 5;
+/// The purpose the range's open splits live under (SHARD.md §5): the splits whose right halves
+/// may be on too few nodes still, as this node knows. The content is the range layer's
+/// (`ananke_shard`'s `open_splits`), as the descriptor's is.
+// D-262
+pub const PURPOSE_OPEN_SPLITS: u64 = 6;
 const NO_VOTE: u64 = u64::MAX;
 
 /// A key under `tenant` and `table`, SPEC §2.6's encoding.

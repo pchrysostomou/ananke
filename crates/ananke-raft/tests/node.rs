@@ -159,7 +159,7 @@ fn sent_by(id: u64, event: &TraceEvent) -> Option<Message> {
     let TraceEvent::MessageSent { from, payload, .. } = event else {
         return None;
     };
-    let frame = Frame::decode(payload.clone()).ok()?;
+    let frame = Frame::decode(payload.bytes().clone()).ok()?;
     (*from == addr(id)).then_some(frame.message)
 }
 

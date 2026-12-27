@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::{Instant, NodeId, TaskId};
+use crate::{Instant, NodeId, Payload, TaskId};
 
 /// Identifies one message from its send to its delivery or drop, within one
 /// environment. Assigned at send; the same id appears on the receiving side, so the
@@ -105,8 +105,9 @@ pub enum TraceEvent {
         from: SocketAddr,
         /// The destination address.
         to: SocketAddr,
-        /// The payload, so the trace can be decoded later; `Bytes` is reference-counted.
-        payload: Bytes,
+        /// The payload, so the trace can be decoded later, or a summary of it where the
+        /// trace is lean (D-264).
+        payload: Payload,
     },
     /// A message reached the destination socket's receive queue.
     MessageDelivered {
@@ -1547,7 +1548,7 @@ pub enum TraceEvent {
         index: u64,
         /// The merge's right generation.
         generation: u64,
-        /// The voters at the subsume.
+        /// The voters that the entry names. They are the range's own, or it takes no effect.
         voters: Vec<u64>,
     },
     /// A replica of L applied a `Merge` that took effect (SHARD.md §6).
@@ -1594,6 +1595,28 @@ pub enum TraceEvent {
         right: u64,
         /// The index it stopped below.
         index: u64,
+    },
+    /// The coordinator of a merge, which is L's leader, proposed the end of an attempt: its core
+    /// has appended the entry (SHARD.md §6, "When a coordinator may propose"). Traced right after
+    /// the entry's [`TraceEvent::RaftProposed`], which does not say what the entry is.
+    // D-261
+    RangeMergeProposed {
+        /// The proposer.
+        server: u64,
+        /// The left range, in whose log the entry stands.
+        range: u64,
+        /// The right range.
+        right: u64,
+        /// The merge attempt's index.
+        begun: u64,
+        /// Which of the two entries it is.
+        end: MergeEnd,
+        /// The entry's index.
+        index: u64,
+        /// The term in which the proposer led.
+        term: u64,
+        /// Whether the proposer had applied an entry of that term by then.
+        own_term_applied: bool,
     },
     /// A replica of R applied an `Unfreeze` that took effect (SHARD.md §6).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
@@ -1698,7 +1721,7 @@ pub enum TraceEvent {
     /// A node's rebalancer took or lost its office, which is the lead of range 0 (SHARD.md §7,
     /// Q29). The rebalancer traces it when it learns of it. So a node that has lost range 0 and
     /// has not heard of the later term yet has traced no end.
-    // D-256
+    // D-257
     RebalancerOffice {
         /// The term in which the node leads range 0, or led it.
         term: u64,
@@ -1707,7 +1730,7 @@ pub enum TraceEvent {
     },
     /// The rebalancer decided on a hand-over and asks the range's leader for it (SHARD.md §7,
     /// Q42). It says nothing of whether the leader hands over.
-    // D-256
+    // D-257
     LeaderTransferDecided {
         /// The range.
         range: u64,
@@ -2062,6 +2085,13 @@ pub enum StartOver {
     /// anything was admitted: it took no slot under the cap and disturbed no assembly.
     /// The sender starts over and finds the range where it now lives (D-075).
     NotHosted,
+    /// The stream completed, and it names a split whose entry this replica holds and has not
+    /// applied (SHARD.md §5). The install would take the entry away, and the right half with it. So
+    /// the replica is told that the entry is committed and applies its log up to there. The stream
+    /// stays as it is meanwhile, and its sender is told to wait: this counts against no bound, as
+    /// [`Cap`](Self::Cap) does not.
+    // D-262
+    SplitFirst,
     /// The stream completed, and the snapshot's span overlaps another initialised
     /// replica on this node: SHARD.md §5's overlap rule (Q27), which keeps one owner per
     /// key on a node (check 8). Nothing was installed and the staged bytes are cleared.
@@ -2092,6 +2122,7 @@ impl StartOver {
             StartOver::Cap => "cap",
             StartOver::Unusable => "unusable",
             StartOver::NotHosted => "not-hosted",
+            StartOver::SplitFirst => "split-first",
             StartOver::Overlaps => "overlaps",
             StartOver::Outdated => "outdated",
         }
@@ -2111,11 +2142,11 @@ pub enum RangeRemovedCause {
     Collected,
     /// The range was merged away, and a snapshot of the range that took it in, or of an heir of
     /// that one, has replaced the replica (SHARD.md §6, the two exceptions to the overlap rule).
-    // D-255: no node writes it before a server merges.
+    // D-256: no node writes it before a server merges.
     Replaced,
     /// The range was merged away, and the node has collected its replica on the word of the range
     /// that holds its first key now (SHARD.md §6, the second proof of D-208).
-    // D-255: no node writes it before a server merges.
+    // D-256: no node writes it before a server merges.
     Ended,
 }
 
@@ -2143,7 +2174,7 @@ pub struct RemovalKept {
     /// The generation of the descriptor in that answer. The node makes no replica of the range
     /// from a state below it. It is `u64::MAX`, which stands for *never*, where the range has
     /// ended. A generation grows by one at a time and does not come there.
-    // D-255: never.
+    // D-256: never.
     pub excluded_at: u64,
     /// The last term that the replica stood in. The next one starts in no lower term.
     pub term: u64,
@@ -2288,6 +2319,28 @@ impl RebalancePhase {
             RebalancePhase::Began => "began",
             RebalancePhase::Done => "done",
             RebalancePhase::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// The entry that ends an attempt at a merge, one way or the other:
+/// [`TraceEvent::RangeMergeProposed`].
+// D-261
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MergeEnd {
+    /// `Merge`: the left range takes the right one in.
+    Merge,
+    /// `MergeAbort`: the attempt is given up.
+    Abort,
+}
+
+impl MergeEnd {
+    /// The name the moirae bridge writes.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MergeEnd::Merge => "merge",
+            MergeEnd::Abort => "abort",
         }
     }
 }

@@ -19,7 +19,7 @@
 //! the name of a leader that is gone for one timeout more; a leader that an answer
 //! deposes waits the election timeout that it had drawn, also where its own configuration
 //! leaves it out (D-219); and the buggy variant that counts one merged majority is shown
-//! breaking its rule at the core level, before the simulator sees it (CLAUDE.md, the pair
+//! breaking its rule at the core level, before the simulator sees it (CONTRIBUTING.md, the pair
 //! rule).
 
 use std::collections::{BTreeMap, BTreeSet};

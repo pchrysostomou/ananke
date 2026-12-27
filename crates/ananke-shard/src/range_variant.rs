@@ -1,4 +1,4 @@
-//! The range layer's known-buggy variants (SHARD.md §10, §13 Q37; CLAUDE.md's pair rule).
+//! The range layer's known-buggy variants (SHARD.md §10, §13 Q37; CONTRIBUTING.md's pair rule).
 //!
 //! A node is configured with three sets of known bugs, one per layer, and each is read
 //! only by the layer whose rule its members break:
@@ -29,7 +29,7 @@
 //!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110),
 //!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168),
 //!   [`RangeVariant::MoveNeverRetried`] (the same, D-234),
-//!   [`RangeVariant::RebalancerIgnoresLeaders`] (the rebalancer, D-256),
+//!   [`RangeVariant::RebalancerIgnoresLeaders`] (the rebalancer, D-257),
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169),
 //!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166),
 //!   [`RangeVariant::RemovalNotDurable`] (the same, D-167),
@@ -78,10 +78,10 @@
 //!   [`RangeVariant::ClientTakesAnyRefusal`] the client's half, and
 //!   [`RangeVariant::SpanBeforeRecord`] the server's.
 //!   [`RangeVariant::RebalancerIgnoresTheCap`] counts nothing that is in flight, and is the
-//!   instrument of the check of the cap on moves (D-NNN).
+//!   instrument of the check of the cap on moves (D-265).
 //!
-//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the twenty
-//! instruments beside them are more than a `u32` has bits for, and the node's own set,
+//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the
+//! twenty-six instruments beside them are more than a `u32` has bits for, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
 //! reach no wire frame and no trace event (D-045), so the numbering is free to change;
 //! and a variant past the sixty-fourth bit is an overflow in `RangeVariant::bit`'s
@@ -106,6 +106,8 @@
 // D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
 // D-249: a client and a server as they were before a late copy of a write was looked into.
 // D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
+// D-261: `MergesByHand`, by which a run carries a merge out itself. It is no fault.
+// D-262: `OpenSplitsUnnamed`, a node as it was before it named a split whose right half has no entry.
 
 use std::fmt;
 
@@ -227,7 +229,7 @@ pub enum RangeVariant {
     /// Here a refill sent while range 0 has no leader, or lost, is the last. D-092's per-seed
     /// assertion (`sim/shard.rs`'s `retries_take_effect`) sees an asker's retries after the
     /// heal end unanswered. A test instrument outside §10's count: §10 has no variant for
-    /// D-092's rule, and the check needs one (CLAUDE.md's pair rule).
+    /// D-092's rule, and the check needs one (CONTRIBUTING.md's pair rule).
     // D-113
     RefillNotResent,
     /// A node whose block of range ids a split has found empty in this run refuses every
@@ -465,7 +467,7 @@ pub enum RangeVariant {
     /// moves put them (SHARD.md §10): the policy with
     /// [`Settings::leaders`](crate::rebalance::Settings::leaders) off. It breaks SPEC §4's
     /// balance of the leader count, and the balance check of §8 catches it.
-    // D-256
+    // D-257
     RebalancerIgnoresLeaders,
     /// A node drops an answer that it has no route for, as before D-230, but for a placeholder's
     /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
@@ -492,10 +494,31 @@ pub enum RangeVariant {
     /// for a whole election timeout. An instrument outside §10's count.
     // D-251
     VoteRequestNotKept,
+    /// **No fault, but a run by hand.** The node carries no attempt of a merge on: it makes no
+    /// coordinator for a range that it leads, and the leader of a frozen range does not ask what became
+    /// of the attempt (SHARD.md §6). It applies the entries of a merge as every node does. Whoever
+    /// drives the run brings each of them. It exists for the freeze's own tests, `sim/merge.rs`, which
+    /// hold a range frozen for a time that they choose and bring entries late: a coordinator would act
+    /// in between. No other run may use it, and a test there says so.
+    // D-261
+    MergesByHand,
+    /// A node that refuses to make a replica for an old one of its own over that span asks nothing
+    /// for it, as before D-255. The old one is asked about after ten longest election timeouts of
+    /// silence, and until then the new range has no replica there. An instrument outside §10's
+    /// count, for the runs that were found on it.
+    // D-255: a replica that stands in the way of a new one is asked about at once.
+    ReplicaInTheWayWaits,
+    /// A node keeps no record of a split whose right half has committed nothing yet, and nobody
+    /// names one, as before D-262. A snapshot of the parent from after the split, or the word to
+    /// delete the parent's replica, then takes the split's entry from a node that has not applied
+    /// it, and the right half can end on one node alone. An instrument outside §10's count, for the
+    /// runs that were found on it.
+    // D-262: a split is named until its right half has committed an entry of its own.
+    OpenSplitsUnnamed,
     /// The rebalancer counts nothing that is in flight: neither against the moves that it may have at
     /// once, nor against those of one node (SHARD.md §7, Q30, Q31). So every round begins as many
     /// moves as if none were under way. Outside §10's count.
-    // PROPOSED(D-NNN)
+    // D-265
     RebalancerIgnoresTheCap,
 }
 
@@ -547,6 +570,9 @@ impl RangeVariant {
         RangeVariant::VoteRequestNotKept,
         RangeVariant::RebalancerIgnoresTheCap,
         RangeVariant::RebalancerIgnoresLeaders,
+        RangeVariant::MergesByHand,
+        RangeVariant::ReplicaInTheWayWaits,
+        RangeVariant::OpenSplitsUnnamed,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -625,7 +651,7 @@ impl RangeVariant {
             RangeVariant::SplitCreatesRightOnNonVoter => 1 << 23,
             // D-234
             RangeVariant::MoveNeverRetried => 1 << 36,
-            // D-256
+            // D-257
             RangeVariant::RebalancerIgnoresLeaders => 1 << 37,
             // D-249
             RangeVariant::ClientTakesAnyRefusal => 1 << 38,
@@ -635,6 +661,12 @@ impl RangeVariant {
             RangeVariant::PlaceholderVoteNotDurable => 1 << 41,
             RangeVariant::ReplicaForgetsPromise => 1 << 42,
             RangeVariant::VoteRequestNotKept => 1 << 43,
+            // D-262
+            RangeVariant::OpenSplitsUnnamed => 1 << 44,
+            // D-261
+            RangeVariant::MergesByHand => 1 << 45,
+            // D-255
+            RangeVariant::ReplicaInTheWayWaits => 1 << 46,
             RangeVariant::RebalancerIgnoresTheCap => 1 << 47,
         }
     }
@@ -689,6 +721,9 @@ impl RangeVariant {
             | RangeVariant::PlaceholderVoteNotDurable
             | RangeVariant::ReplicaForgetsPromise
             | RangeVariant::VoteRequestNotKept
+            | RangeVariant::MergesByHand
+            | RangeVariant::ReplicaInTheWayWaits
+            | RangeVariant::OpenSplitsUnnamed
             | RangeVariant::RebalancerIgnoresTheCap => false,
         }
     }
@@ -741,6 +776,9 @@ impl RangeVariant {
             RangeVariant::PlaceholderVoteNotDurable => "PlaceholderVoteNotDurable",
             RangeVariant::ReplicaForgetsPromise => "ReplicaForgetsPromise",
             RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
+            RangeVariant::MergesByHand => "MergesByHand",
+            RangeVariant::ReplicaInTheWayWaits => "ReplicaInTheWayWaits",
+            RangeVariant::OpenSplitsUnnamed => "OpenSplitsUnnamed",
             RangeVariant::RebalancerIgnoresTheCap => "RebalancerIgnoresTheCap",
         }
     }
@@ -881,7 +919,7 @@ mod tests {
         // and for how the node comes back, D-167's one for the deletion itself, D-181's one
         // for a split's batch, D-228's one for a split on a learner, D-229's one for a
         // deletion on an entry that has not committed, D-234's one for a move that came to
-        // nothing, and D-256's one for a rebalancer without leaders, all of them §10's; and
+        // nothing, and D-257's one for a rebalancer without leaders, all of them §10's; and
         // the two instruments PROPOSED D-108 moved here from the node's set, D-113's one for D-092's
         // refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
@@ -889,9 +927,11 @@ mod tests {
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address,
-        // D-230's one for an answer without a route, and D-251's four for a placeholder's
-        // vote, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 45);
+        // D-230's one for an answer without a route, D-251's four for a placeholder's
+        // vote, D-255's one for a replica in the way of a new one, D-262's one for the names of
+        // open splits, and D-265's one for a cap that counts nothing in flight, none of them §10's.
+        // Neither is D-261's one, by which a run carries a merge out by hand.
+        assert_eq!(RangeVariant::BUGS.len(), 48);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -912,8 +952,9 @@ mod tests {
         // (the right halves a restart drops), D-165's repeated incarnation, D-195's
         // client as built and K3 as first ruled, D-214's split as built, D-210's and
         // D-209's, which keep the `meta` task and its commands as they were, D-223's
-        // three for a voter's address, D-230's one for an answer without a route, and D-251's
-        // three for a placeholder's vote.
+        // three for a voter's address, D-230's one for an answer without a route, D-251's
+        // four for a placeholder's vote, D-255's one for a replica in the way of a new one,
+        // and D-261's for a merge by hand, which breaks no rule.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -946,6 +987,9 @@ mod tests {
                 "ReplicaForgetsPromise",
                 "VoteRequestNotKept",
                 "RebalancerIgnoresTheCap",
+                "MergesByHand",
+                "ReplicaInTheWayWaits",
+                "OpenSplitsUnnamed",
             ],
             "the range layer's instruments outside §10's count"
         );

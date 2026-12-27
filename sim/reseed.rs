@@ -1080,10 +1080,10 @@ pub fn read(records: &[TraceRecord], victim: u64, node_of: BTreeMap<NodeId, u64>
             // its acknowledgement are the re-seed stream, which (c) excludes by name;
             // everything else is an answer.
             TraceEvent::MessageSent { payload, .. } if is_victim(record) => {
-                if ananke_shard::is_ranged(payload) {
+                if ananke_shard::is_ranged(payload.bytes()) {
                     continue;
                 }
-                let Ok(decoded) = ananke_shard::decode(payload) else {
+                let Ok(decoded) = ananke_shard::decode(payload.bytes()) else {
                     continue;
                 };
                 for tagged in decoded.messages {
@@ -1213,6 +1213,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         snapshot_cap: RECEIVE_CAP,
         id_block: crate::ranges::ID_BLOCK,
         refill_at: crate::ranges::REFILL_AT,
+        merge_wait: None,
         node,
         // D-105: no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),

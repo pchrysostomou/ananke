@@ -68,7 +68,7 @@ pub(super) fn planned(records: &[TraceRecord]) -> Result<(), String> {
             }
             TraceEvent::NodeCrashed { .. } => begun.retain(|(by, _)| *by != node),
             TraceEvent::MessageSent { payload, .. } if begun.iter().any(|(by, _)| *by == node) => {
-                let Ok(asked) = RangedRequest::decode(payload.clone()) else {
+                let Ok(asked) = RangedRequest::decode(payload.bytes().clone()) else {
                     continue;
                 };
                 let (range, generation) = (asked.range.get(), asked.generation);

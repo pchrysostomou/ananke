@@ -103,6 +103,9 @@ pub(super) struct State {
     pub(super) fabric: Fabric,
     pub(super) fs: BTreeMap<NodeId, NodeFs>,
     pub(super) trace: Vec<TraceRecord>,
+    /// The polls that a lean trace leaves out ([`SimConfig::lean`]).
+    // D-264
+    pub(super) polls_left_out: usize,
 }
 
 impl State {
@@ -130,6 +133,7 @@ impl State {
             fabric: Fabric::default(),
             fs: BTreeMap::new(),
             trace: Vec::new(),
+            polls_left_out: 0,
         }
     }
 

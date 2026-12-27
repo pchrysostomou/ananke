@@ -29,7 +29,7 @@
 # settings.
 #
 # Why. The record goes to GitHub, in a public artifact and in the proof's report, and
-# AGENTS.md §3 forbids copying environment dumps, tokens or home-directory paths there.
+# CONTRIBUTING.md forbids copying environment dumps, tokens or home-directory paths there.
 # Holding back paths and tokens is not enough: a free-form flag or profile setting can
 # carry private text in ordinary letters and digits, so no value outside the vocabulary is
 # written at all (Astra's reviews: #266, 7892160908; PR #339, 7894139024 and 7894198197).

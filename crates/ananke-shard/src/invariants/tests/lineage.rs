@@ -1,10 +1,11 @@
-//! What check 18 says of a range whose state changes, and of one that takes another in (D-255),
+//! What check 18 says of a range whose state changes, and of one that takes another in (D-256),
 //! on traces written by hand.
 //!
 //! Range 2 is `[a, z)`, or `[a, m)` where it takes range 3 in, which is `[m, z)`. A node can have
 //! a change of the state on its disk when it crashes, and go on from it before any replica has
 //! traced it.
 
+use super::restated::others_have;
 use super::states::{frozen, judged, merging};
 use super::*;
 
@@ -163,7 +164,11 @@ fn waits(mut records: Vec<TraceRecord>, end: Result<usize, &str>, rest: Vec<Trac
 
 #[test]
 fn a_split_or_new_voters_above_a_cut_abort_or_unfreeze_wait_for_it() {
-    let split = |generation| split_records(1, 2, 8, 3, b"m", b"a", b"z", generation, 6);
+    let split = |generation| {
+        let mut records = others_have(1, 2, 8, 3);
+        records.extend(split_records(1, 2, 8, 3, b"m", b"a", b"z", generation, 6));
+        records
+    };
     let voters = |of: &[u64]| {
         let mut records = a_committed_configuration(7, 77, &[1, 2, 3], &[1, 2, 4], true);
         records.extend(a_committed_configuration(8, 88, &[1, 2, 4], &[], false));

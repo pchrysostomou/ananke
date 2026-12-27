@@ -150,7 +150,7 @@ pub(crate) fn assert_nothing_left(view: &View, settings: &Settings) {
 
 /// Asserts that no way of hand-overs leads from a node to one that leads two ranges fewer. A range
 /// goes from its leader to another of its voters, which may hand one of its own on.
-// PROPOSED(D-NNN)
+// D-265
 fn assert_no_leader_left(view: &View, loads: &BTreeMap<ServerId, (usize, usize)>) {
     let usable = |id: &ServerId| !view.nodes[id].draining && !view.nodes[id].reseeded;
     let ranges = view.ranges.iter();

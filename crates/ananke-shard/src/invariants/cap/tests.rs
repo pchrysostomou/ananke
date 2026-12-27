@@ -1,6 +1,6 @@
 //! The cap on moves, on traces written by hand. Node 1 is in office and may have one move at once,
 //! so a second one is a violation as long as the first counts.
-// PROPOSED(D-NNN)
+// D-265
 
 use std::time::Duration;
 

@@ -9,6 +9,11 @@
 //! - Once the leader says that none is, the task asks it for the range's descriptor. With the new
 //!   voters the move is done. With the old ones the same request goes out again, if the node that
 //!   the replica goes to has said in this round that it holds nothing of the range.
+//! - No leader is asked to take itself out. Where the node that the replica is to leave leads the
+//!   range by then and says that no change is in flight, the move is abandoned at once. The range is
+//!   left alone like one whose patience has ended, and then the policy has it handed over first.
+//!   Without that pause a cluster in which the leadership comes back each time would have the same
+//!   range handed over for ever, and no other one.
 //! - A move that is not done within [`PATIENCE`] is abandoned, also where nobody answers for the
 //!   range. This says only that the task stopped waiting. The change can still be in flight, so the
 //!   range goes on taking up one of the slots until its leader has said that none is. Then the range
@@ -28,7 +33,8 @@
 //! that the task has not seen the end of: one that it gave up, or one of an office before this one.
 //! It asks the leader for the descriptor and plans with the new voters in the same round. A range
 //! whose leader does not give it in time is passed over in that round, and the others are not.
-// PROPOSED(D-NNN)
+// D-265
+// PROPOSED(D-NNN): the changes that it did not ask for, and the generations.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -195,6 +201,7 @@ impl Moves {
             let led = led_by(answers, *id);
             let quiet = led.is_some_and(|(_, said)| !said.changing);
             let (from, to) = (moved.from, moved.to);
+            let by_itself = quiet && led.is_some_and(|(leader, _)| leader == from);
             let ended = |phase| Next::Ended {
                 range: *id,
                 from,
@@ -207,7 +214,7 @@ impl Moves {
                     next.push(ended(RebalancePhase::Done));
                     return false;
                 }
-                if !never_retried && now >= moved.began + PATIENCE {
+                if !never_retried && (by_itself || now >= moved.began + PATIENCE) {
                     next.push(ended(RebalancePhase::Abandoned));
                     moved.stands = Stands::GivenUp;
                 } else if !never_retried

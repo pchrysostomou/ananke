@@ -356,6 +356,14 @@ pub enum SplitRefusal {
     /// The range is a system range, which neither splits nor merges in Phase 3
     /// (SHARD.md §1).
     SystemRange,
+    /// The node was told no wait for a merge's coordinator, so it begins none (D-191).
+    // D-261
+    NoMergeWait,
+    /// The range has a split that is open on its leader's node (SHARD.md §5): the leader does not
+    /// know yet that a majority of the right half's voters has that half. No merge begins with such
+    /// a range, on either side.
+    // D-262
+    SplitOpen,
 }
 
 impl SplitRefusal {
@@ -368,6 +376,8 @@ impl SplitRefusal {
             SplitRefusal::ConfigurationChanging => 3,
             SplitRefusal::NoRangeId => 4,
             SplitRefusal::SystemRange => 5,
+            SplitRefusal::NoMergeWait => 6,
+            SplitRefusal::SplitOpen => 7,
         }
     }
 
@@ -380,6 +390,8 @@ impl SplitRefusal {
             3 => Some(SplitRefusal::ConfigurationChanging),
             4 => Some(SplitRefusal::NoRangeId),
             5 => Some(SplitRefusal::SystemRange),
+            6 => Some(SplitRefusal::NoMergeWait),
+            7 => Some(SplitRefusal::SplitOpen),
             _ => None,
         }
     }
@@ -393,6 +405,8 @@ impl SplitRefusal {
             SplitRefusal::ConfigurationChanging => "configuration-changing",
             SplitRefusal::NoRangeId => "no-range-id",
             SplitRefusal::SystemRange => "system-range",
+            SplitRefusal::NoMergeWait => "no-merge-wait",
+            SplitRefusal::SplitOpen => "split-open",
         }
     }
 }
@@ -590,6 +604,14 @@ impl Command {
             Command::NodeSummary => out.put_u8(23),
         }
         out.freeze()
+    }
+
+    /// Whether `encoded` is a [`Merge`](Self::Merge). Its first byte alone tells, so the question
+    /// decodes nothing.
+    // D-260: a node looks for a merge in every entry that it hands to its state machine.
+    #[must_use]
+    pub fn encodes_merge(encoded: &[u8]) -> bool {
+        encoded.first() == Some(&18)
     }
 
     /// Parses a command.
@@ -806,7 +828,8 @@ pub async fn apply_command<E: Environment>(
         | Some(Command::ProbeReplica)
         | Some(Command::NodeSummary)
         | Some(Command::MoveReplica { .. })
-        // No server proposes a merge's command yet, so none is in a log (D-240).
+        // The range layer applies a merge's entries itself, and no server proposes `Merge` yet
+        // (D-240, D-259). This is the one-group server's, which refuses them all.
         | Some(Command::MergeBegin { .. })
         | Some(Command::Subsume { .. })
         | Some(Command::Merge { .. })

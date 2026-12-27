@@ -84,7 +84,7 @@ pub(super) fn answers(
             TraceEvent::MessageSent {
                 id, from, payload, ..
             } if *from == asker => {
-                let question = RangedRequest::decode(payload.clone())
+                let question = RangedRequest::decode(payload.bytes().clone())
                     .map_err(|why| format!("a question that nobody can read: {why}"))?;
                 sent.insert(*id, question.request.seq);
             }
@@ -97,7 +97,7 @@ pub(super) fn answers(
                 from, to, payload, ..
             } if *to == asker => {
                 let node = servers[from];
-                let answer = RangedResponse::decode(payload.clone())
+                let answer = RangedResponse::decode(payload.bytes().clone())
                     .map_err(|why| format!("node {node}'s answer: {why}"))?
                     .response;
                 let says = match answer.reply {
@@ -468,7 +468,7 @@ impl Words {
                     to,
                     payload,
                 } if servers.contains_key(to) && !servers.contains_key(from) => {
-                    if let Ok(asked) = RangedRequest::decode(payload.clone())
+                    if let Ok(asked) = RangedRequest::decode(payload.bytes().clone())
                         && matches!(asked.request.command, Command::Transfer { .. })
                     {
                         sent.insert(*id, asked);
@@ -485,7 +485,7 @@ impl Words {
                 TraceEvent::MessageSent {
                     from, to, payload, ..
                 } if servers.contains_key(from) && !servers.contains_key(to) => {
-                    if let Ok(answer) = RangedResponse::decode(payload.clone())
+                    if let Ok(answer) = RangedResponse::decode(payload.bytes().clone())
                         && let Some(at) =
                             open.remove(&(answer.response.client, answer.response.seq))
                     {

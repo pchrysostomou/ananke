@@ -7,20 +7,32 @@
 //! trace, with its messages decoded (D-198).
 
 use std::panic::{AssertUnwindSafe, resume_unwind};
+use std::time::Duration;
 
-use ananke_env::sim::catch_sim_panic;
+use ananke_env::TraceEvent;
+use ananke_env::sim::{TraceRecord, catch_sim_panic};
 use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
+use ananke_sim::balance::{self, five};
+use ananke_sim::cores::schedules;
+use ananke_sim::far_behind::{self, Order};
 use ananke_sim::r#move::collecting::{Leaves, crash_collecting};
-use ananke_sim::r#move::superseded;
+use ananke_sim::r#move::{replaying, retried, silent, superseded};
 use ananke_sim::raft::Cluster;
+use ananke_sim::ranges::addresses::{self, Outage, TheTwo};
 use ananke_sim::ranges::held::{self, Case};
 use ananke_sim::ranges::left::{self, Back};
 use ananke_sim::ranges::placeholder::{self, Arm, Third};
+use ananke_sim::ranges::slots::{self, Fate};
+use ananke_sim::ranges::waits::{self, End};
+use ananke_sim::ranges::{lags, queued, ways};
+use ananke_sim::returning::{self, Claim, Ending, Rules};
+use ananke_sim::split::placeholder::{Between, run_long, run_lost_and_behind, run_two_candidates};
+use ananke_sim::split::twice::{self, Refuser};
 use ananke_sim::{
     collection, echo, engine, install, lease, left_out, membership, r#move, quorum, raft, ranges,
-    reseed, shard, split, sweep, wal,
+    reseed, reseed_cut_short, shard, split, sweep, wal,
 };
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
@@ -66,14 +78,27 @@ fn a_seed_inside_the_driver_gives_the_sequential_trace() {
     the_shapes_of_a_lease_inside_the_driver(Cluster::OneGroup);
 }
 
-/// The three shapes of `sim/lease.rs`, each a scenario of its own.
+/// The shapes of `sim/lease.rs`, each a scenario of its own.
 // D-215
 fn the_shapes_of_a_lease_inside_the_driver(cluster: Cluster) {
     type Shape = fn(Cluster, u64, Variants) -> lease::Report;
-    let shapes: [(&str, Shape); 3] = [
+    let shapes: [(&str, Shape); 7] = [
         ("a read at a leader that handed over", lease::hand_over),
         ("a read after a follower's restart", lease::restart),
         ("a hand-over that is lost", lease::lost_hand_over),
+        ("a voter that stood still", |cluster, seed, cores| {
+            lease::late_voter(cluster, seed, cores, lease::Late::StoodStill)
+        }),
+        ("a voter whose write is slow", |cluster, seed, cores| {
+            lease::late_voter(cluster, seed, cores, lease::Late::SlowWrite)
+        }),
+        ("an answer to an earlier office", lease::earlier_office),
+        (
+            "a group whose first append comes late",
+            |cluster, seed, cores| {
+                lease::late_first_append(cluster, seed, cores).expect("the group commits")
+            },
+        ),
     ];
     for (name, shape) in shapes {
         same_inside_the_driver(&format!("{name}, {cluster:?}"), |seed| {
@@ -95,8 +120,13 @@ fn same_inside_the_driver(name: &str, trace: impl Fn(u64) -> String + Sync + Sen
     });
     let (own, left) = &together[2];
     assert!(*own == alone, "{name}");
+    let reads = if WITHOUT_A_PEER.contains(&name) {
+        left.contains(r#""type":"client.request""#)
+    } else {
+        reads_like(name, left, own)
+    };
     assert!(
-        reads_like(name, left, own),
+        reads,
         "{name}: a panic after the report leaves a trace that reads otherwise"
     );
     let unread = left.lines().find(|line| line.contains(r#"malformed""#));
@@ -117,6 +147,19 @@ fn with_what_a_panic_leaves(trace: impl FnOnce() -> String) -> (String, String) 
         .expect("the scenario ran a simulation");
     (own, left.jsonl().expect("the trace exports to moirae v2"))
 }
+
+/// The scenarios of one node whose peers never start. Its batches go to addresses that nobody
+/// ever bound, and the export has no lane for such a message: it writes a line that shows no
+/// packet (`ananke.net.unmapped`). So these runs show no `shard.batch`. The packets that they
+/// show are those that the node sends to itself: the requests of its own client, the `meta`
+/// task, and the answers to them. The type of a request says that the run named its decoder.
+// D-198
+const WITHOUT_A_PEER: [&str; 4] = [
+    "one node alone",
+    "a node refused whole",
+    "a node refused whole, started again",
+    "a node refused whole twice",
+];
 
 /// Whether `left`, the trace of a panic after the report, reads like `own`, the scenario's.
 fn reads_like(name: &str, left: &str, own: &str) -> bool {
@@ -149,12 +192,13 @@ fn reads_like(name: &str, left: &str, own: &str) -> bool {
 ///
 /// A scenario's directed runs join it beside its sweep, each on the correct system. Each
 /// builds a shape of its own and its tests sweep it or pin seeds of it, so it is a scenario
-/// of its own here (SHARD.md §11, env 7). The sharded sweep joins on each of the three
-/// schedules `shard::Schedule` builds, since its pins run all three: the one its sweep draws
-/// (`shard::run`); `shard::Schedule::shaped`, the sweep's before `Fault::MetaReorder`, which
-/// the pins found there run (`shaped_of` in `sim/tests/shard.rs`); and
-/// `shard::Schedule::plain`, which the pins found on the schedule with no shape run (`pinned`
-/// and `pinned_of` there).
+/// of its own here (SHARD.md §11, env 7). The sharded sweep joins on each of the five
+/// schedules `shard::Schedule` builds, since its pins run all of them: the one its sweep draws
+/// (`shard::run`); `shard::Schedule::moving_plainly` and `shard::Schedule::without_moves`, the
+/// sweep's before the harder moves and before any move; `shard::Schedule::shaped`, the sweep's
+/// before `Fault::MetaReorder`, which the pins found there run (`shaped_of` in
+/// `sim/tests/shard.rs`); and `shard::Schedule::plain`, which the pins found on the schedule
+/// with no shape run (`pinned` and `pinned_of` there).
 // D-113: the node scenarios join the driver's proof.
 // SHARD.md §11, env 7: the directed runs Stage C added join it (#162's S13).
 #[test]
@@ -327,10 +371,257 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
         );
     }
     same_inside_the_driver("the sharded sweep", |seed| shard::run(seed).jsonl());
+    same_inside_the_driver("the sharded sweep with plain moves alone", |seed| {
+        let schedule = shard::Schedule::moving_plainly(seed);
+        shard::run_with(seed, schedule, cores, node, range).jsonl()
+    });
+    same_inside_the_driver("the sharded sweep without a move", |seed| {
+        shard::run_without_moves(seed, cores, node, range).jsonl()
+    });
     same_inside_the_driver("the sharded sweep on the shaped schedule", |seed| {
         shard::run_with(seed, shard::Schedule::shaped(seed), cores, node, range).jsonl()
     });
     same_inside_the_driver("the sharded sweep on the plain schedule", |seed| {
         shard::run_with(seed, shard::Schedule::plain(seed), cores, node, range).jsonl()
+    });
+}
+
+/// [`same_inside_the_driver`] for a run whose report keeps its records and no moirae header.
+fn same_records_inside_the_driver(
+    name: &str,
+    records: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send,
+) {
+    same_inside_the_driver(name, |seed| format!("{:?}", records(seed)));
+}
+
+/// The directed runs of a move and of a split that have a file of their own under `sim/move/`
+/// and `sim/split/`, with `restart_receiver` of `sim/move.rs`. Each builds a shape of its own
+/// that its tests sweep, on the correct system, so each is a scenario of its own.
+// SHARD.md §11, env 7; §12, what every stage's exit asks.
+#[test]
+fn a_seed_of_a_directed_move_or_split_inside_the_driver_gives_the_sequential_trace() {
+    let (cores, node, range) = (
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
+    same_records_inside_the_driver("the move's receiver restarted", |seed| {
+        r#move::restart_receiver(seed, range).records
+    });
+    same_records_inside_the_driver("the move begun again", |seed| {
+        retried::crash_feeding(seed, range).records
+    });
+    same_records_inside_the_driver("the move's learner that replays a split", |seed| {
+        replaying::replay_a_split(seed, range).records
+    });
+    same_records_inside_the_driver("the move's incoming node crashed", |seed| {
+        silent::crash_incoming(seed, cores).records
+    });
+    for hidden in [false, true] {
+        same_records_inside_the_driver(
+            &format!("the move that completes late, its leader hidden: {hidden}"),
+            |seed| silent::complete_late(seed, hidden).records,
+        );
+    }
+    for held in [false, true] {
+        same_records_inside_the_driver(
+            &format!("the move that only meta tells of, its answers held: {held}"),
+            |seed| silent::leave_only_meta(seed, held).records,
+        );
+    }
+    same_records_inside_the_driver("the move to a slow server", |seed| {
+        silent::feed_slowly(seed).records
+    });
+    same_records_inside_the_driver("the split's crash at its apply", |seed| {
+        split::crash::crash_splitting(seed, range).records
+    });
+    same_records_inside_the_driver("the split's crash before its trace", |seed| {
+        split::restated::crash_before_the_trace(seed).records
+    });
+    same_records_inside_the_driver("the split's placeholder, lost and behind", |seed| {
+        run_lost_and_behind(seed, range).records
+    });
+    same_records_inside_the_driver("the split's placeholder over a long time", |seed| {
+        run_long(seed, cores).records
+    });
+    for between in [Between::Restart, Between::TheSplit] {
+        same_records_inside_the_driver(
+            &format!("the split's two candidates, {between:?}"),
+            |seed| run_two_candidates(seed, range, between).records,
+        );
+    }
+    for refuser in [Refuser::Proposer, Refuser::Follower, Refuser::LastTarget] {
+        same_inside_the_driver(
+            &format!("split's late copy of a write sent twice, {refuser:?}"),
+            |seed| twice::run(seed, (range, node), refuser).jsonl(),
+        );
+    }
+}
+
+/// The directed runs of the node's ranges and of its re-seed, as the test above has those of a
+/// move and of a split.
+// SHARD.md §11, env 7; §12, what every stage's exit asks.
+#[test]
+fn a_seed_of_a_directed_run_of_the_node_inside_the_driver_gives_the_sequential_trace() {
+    let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+    let short = Duration::from_millis(600);
+    same_records_inside_the_driver("one node alone", |seed| ranges::alone(seed, short));
+    same_records_inside_the_driver("a node refused whole", |seed| {
+        ranges::refused_whole(seed, short, node, range)
+    });
+    same_records_inside_the_driver("a node refused whole, started again", |seed| {
+        ranges::refused_whole_restarted(seed, short, node, range).0
+    });
+    // D-225
+    same_records_inside_the_driver("a node refused whole twice", |seed| {
+        ranges::refused_whole_twice(seed, Duration::from_secs(2), node)
+    });
+    same_inside_the_driver("the node scenario with snapshots", |seed| {
+        ranges::asking_for_snapshots(seed, 12).checked.jsonl()
+    });
+    same_records_inside_the_driver("three streams at one receive slot", |seed| {
+        let run = placeholder::three_streams_at_one_slot(seed);
+        run.expect("the streams are opened").records
+    });
+    for fate in [Fate::Leave, Fate::Stay] {
+        same_records_inside_the_driver(&format!("a third stream's slot, {fate:?}"), |seed| {
+            let run = slots::third(seed, node, fate);
+            run.expect("the third stream is opened").records
+        });
+    }
+    for outage in [
+        Outage::NobodyMayLead,
+        Outage::AllDown,
+        Outage::RightHalfAlone,
+    ] {
+        same_records_inside_the_driver(&format!("joiners' addresses, {outage:?}"), |seed| {
+            let run = addresses::restarted(seed, outage, range);
+            run.expect("the restart is built").records
+        });
+    }
+    same_records_inside_the_driver("joiners' addresses in the leader's file", |seed| {
+        let run = addresses::restarted_where_the_leaders_file_names_them(seed, range);
+        run.expect("the restart is built").records
+    });
+    for the_two in [TheTwo::RunOn, TheTwo::StartAgain] {
+        same_records_inside_the_driver(
+            &format!("joiners fed a live install, {the_two:?}"),
+            |seed| {
+                let run = addresses::fed_a_live_install(seed, the_two, range);
+                run.expect("the install is built").records
+            },
+        );
+    }
+    same_records_inside_the_driver("a replica that lags", |seed| {
+        lags::lagging(seed, range)
+            .expect("the lag is built")
+            .records
+    });
+    same_records_inside_the_driver("a queue at a receive slot", |seed| {
+        queued::queued(seed, node)
+            .expect("the queue is built")
+            .records
+    });
+    for end in [End::Answered, End::LeadMoved] {
+        same_records_inside_the_driver(&format!("a wait that ends, {end:?}"), |seed| {
+            let run = waits::waited(seed, end, range);
+            run.expect("the wait is built").records
+        });
+    }
+    for case in [
+        ways::Case::Values,
+        ways::Case::Outside,
+        ways::Case::Described,
+        ways::Case::Worse,
+        ways::Case::Later,
+    ] {
+        same_records_inside_the_driver(&format!("a way to a replica, {case:?}"), |seed| {
+            ways::traced(seed, case, node).expect("the way is built").1
+        });
+    }
+    // D-212
+    same_records_inside_the_driver("the re-seed cut short", |seed| {
+        reseed_cut_short::run(seed, reseed_cut_short::Crash::of(seed), node).records
+    });
+    same_records_inside_the_driver("the re-seed whose end is forgotten", |seed| {
+        reseed::run_forgetting_the_end(seed).records
+    });
+    for order in [Order::LossFirst, Order::AwayFirst] {
+        same_records_inside_the_driver(&format!("a server far behind, {order:?}"), |seed| {
+            far_behind::run(seed, order).records
+        });
+    }
+}
+
+/// The runs of the rebalancer, one shape for each case, and the one whose leaders go to nodes
+/// that were registered later. Two seconds are enough here: by then a rebalancer has decided a
+/// hand-over in each of them.
+// SHARD.md §11, env 7; §12, what every stage's exit asks. D-257
+#[test]
+fn a_seed_of_the_rebalancer_inside_the_driver_gives_the_sequential_trace() {
+    let afterwards = Duration::from_secs(2);
+    let decided = |records: &[TraceRecord]| {
+        let of_a_rebalancer =
+            |record: &TraceRecord| matches!(record.event, TraceEvent::LeaderTransferDecided { .. });
+        records.iter().any(of_a_rebalancer)
+    };
+    for shape in balance::Shape::ALL {
+        same_records_inside_the_driver(&format!("the rebalancer, {shape:?}"), |seed| {
+            let run = balance::run(seed, shape, RangeVariants::correct(), afterwards);
+            assert!(
+                decided(&run.records),
+                "seed {seed}, {shape:?}: no hand-over"
+            );
+            run.records
+        });
+    }
+    same_records_inside_the_driver("the rebalancer with five nodes", |seed| {
+        let run = five::run(seed, afterwards);
+        assert!(decided(&run.records), "seed {seed}: no hand-over");
+        run.records
+    });
+}
+
+/// Eight walks of a scenario that drives the cores with no simulator give inside the driver
+/// what they give alone. Such a walk leaves no trace, so `walk` is what it says of itself as
+/// text: every step of a schedule, or what the walk counted and where it ended.
+fn same_walks_inside_the_driver(name: &str, walk: impl Fn(u64) -> String + Sync + Send) {
+    let alone: Vec<String> = (0..8).map(&walk).collect();
+    let together = sweep(8, &walk);
+    assert!(alone == together, "{name}");
+}
+
+/// The scenarios that drive the cores with no simulator: `sim/cores/schedules.rs`,
+/// `sim/returning.rs` and the worlds of `sim/left_out.rs`.
+// SHARD.md §11, env 7; §12, what every stage's exit asks.
+#[test]
+fn a_walk_over_the_cores_inside_the_driver_is_the_sequential_walk() {
+    for world in schedules::WORLDS {
+        same_walks_inside_the_driver(world.name, |number| {
+            schedules::replay(world, Variants::default(), number)
+        });
+    }
+    same_walks_inside_the_driver("the worlds of servers that are out", |seed| {
+        format!("{:?}", left_out::worlds(seed, Variants::default()))
+    });
+    same_walks_inside_the_driver("a replica that returns", |seed| {
+        format!("{:?}", returning::walk(seed, Rules::CORRECT))
+    });
+    same_walks_inside_the_driver("a replica that returns to a leader that stands", |seed| {
+        let ended = returning::walk_with_leaders_that_stand_still(seed, Rules::CORRECT);
+        format!("{ended:?}")
+    });
+    for claim in [Claim::AddedBack, Claim::TakenInTheMove] {
+        for ending in [Ending::Cut, Ending::Crash, Ending::Fed, Ending::Kept] {
+            same_walks_inside_the_driver(&format!("{claim:?}, {ending:?}"), |seed| {
+                format!(
+                    "{:?}",
+                    returning::claimed(seed, Rules::CORRECT, claim, ending)
+                )
+            });
+        }
+    }
+    same_walks_inside_the_driver("a claim of a leader that stands", |seed| {
+        format!("{:?}", returning::suspended(seed, Rules::CORRECT))
     });
 }

@@ -42,6 +42,9 @@ struct Round {
     live: bool,
     /// The two ends of the change, if the leader names them.
     swaps: Option<(ServerId, ServerId)>,
+    /// A node that was replaced as the leader and does not know it yet, and its term. It says that
+    /// no change is in flight.
+    replaced: Option<(u64, u64)>,
     /// What the leader answers when it is asked for its descriptor, if it answers.
     held: Option<RangeDescriptor>,
     /// The generation that the leader says it is at, if that is not the one of `held`, or 5.
@@ -49,6 +52,9 @@ struct Round {
     /// Whether node 4 still holds something of the range, and whether it answers at all.
     leftover: bool,
     silent: bool,
+    /// Whether node 4 is to go, and whether a re-seed built its engine.
+    draining: bool,
+    reseeded: bool,
     never_retried: bool,
 }
 
@@ -61,10 +67,13 @@ impl Round {
             changing: false,
             live: true,
             swaps: None,
+            replaced: None,
             held: Some(described(5, [1, 2, 3])),
             at: None,
             leftover: false,
             silent: false,
+            draining: false,
+            reseeded: false,
             never_retried: false,
         }
     }
@@ -84,11 +93,12 @@ impl Round {
         for node in 1..=5 {
             let leads = self.leader.is_some_and(|(leader, _)| leader == node);
             let holds = node < 4 || leads || (node == 4 && self.leftover);
+            let replaced = self.replaced.filter(|(leader, _)| *leader == node);
             let replica = ReplicaSummary {
                 range: RANGE,
-                term: self.leader.map_or(6, |(_, term)| term),
+                term: replaced.or(self.leader).map_or(6, |(_, term)| term),
                 generation: self.at.unwrap_or(held_at),
-                leads,
+                leads: leads || replaced.is_some(),
                 quarantined: false,
                 changing: leads && self.changing,
                 swaps: self.swaps.filter(|_| leads && self.changing),
@@ -96,7 +106,7 @@ impl Round {
                 live: self.live,
             };
             let said = NodeSummary {
-                reseeded: false,
+                reseeded: self.reseeded && node == 4,
                 replicas: holds.then_some(replica).into_iter().collect(),
             };
             if !(self.silent && node == 4) {
@@ -104,11 +114,12 @@ impl Round {
             }
         }
         let address = "10.0.0.1:1".parse().expect("an address");
-        let record = NodeRecord {
+        let record = |node| NodeRecord {
             address,
-            draining: false,
+            draining: self.draining && node == 4,
         };
-        let nodes = (1..=5).map(|node| (ServerId(node), record)).collect();
+        let nodes = (1..=5).map(|node| (ServerId(node), record(node)));
+        let nodes = nodes.collect();
         let mut records: Vec<_> = self.meta.into_iter().collect();
         moves.recall(&mut records);
         let quiet = moves.quiet(&answers, &records);
@@ -212,7 +223,7 @@ fn a_request_that_was_lost_is_sent_again_until_the_patience_ends() {
 }
 
 /// The change went with its leader. The next one is asked, unless node 4 has something of the range
-/// left or does not answer.
+/// left, does not answer, is to go itself, or has an engine that a re-seed built.
 #[test]
 fn a_change_that_was_lost_is_asked_of_the_next_leader() {
     let mut moves = begun();
@@ -239,6 +250,18 @@ fn a_change_that_was_lost_is_asked_of_the_next_leader() {
         ..Round::new(400)
     };
     assert_eq!(silent.heard(&mut moves), (MOVING, vec![]));
+    let to_go = Round {
+        leader,
+        draining: true,
+        ..Round::new(420)
+    };
+    assert_eq!(to_go.heard(&mut moves), (MOVING, vec![]), "node 4 is to go");
+    let rebuilt = Round {
+        leader,
+        reseeded: true,
+        ..Round::new(440)
+    };
+    assert_eq!(rebuilt.heard(&mut moves), (MOVING, vec![]), "re-seeded");
     let next = Round {
         leader,
         ..Round::new(500)
@@ -260,6 +283,124 @@ fn a_change_that_was_lost_is_asked_of_the_next_leader() {
         ..Round::new(700)
     };
     assert_eq!(other.heard(&mut moves).1, vec![]);
+}
+
+/// Two nodes say that they lead. The one of the later term is heard: the other one, which was
+/// replaced, is not asked again, and its word frees no place.
+#[test]
+fn of_two_leaders_the_one_of_the_later_term_is_heard() {
+    let mut moves = begun();
+    let two = |now, changing| Round {
+        leader: Some((3, 8)),
+        replaced: Some((2, 7)),
+        changing,
+        ..Round::new(now)
+    };
+    assert_eq!(two(100, true).heard(&mut moves), (MOVING, vec![]));
+    assert_eq!(two(200, false).heard(&mut moves), (MOVING, again(3, 5)));
+    let given_up = (MOVING, ended(RebalancePhase::Abandoned));
+    assert_eq!(two(LIMIT, true).heard(&mut moves), given_up);
+    assert_eq!(two(LIMIT + 100, true).heard(&mut moves), (MOVING, vec![]));
+}
+
+/// The change went with its leader, and node 1 leads next, whose replica is to go. It is not asked:
+/// the move ends in that round and takes up no slot. With the change in its log it goes on with it.
+#[test]
+fn a_leader_is_not_asked_to_take_itself_out() {
+    let mut moves = begun();
+    let leads = |now, changing| Round {
+        leader: Some((1, 8)),
+        changing,
+        ..Round::new(now)
+    };
+    assert_eq!(leads(100, true).heard(&mut moves), (MOVING, vec![]));
+    let (pending, next) = leads(200, false).heard(&mut moves);
+    assert_eq!(next, ended(RebalancePhase::Abandoned));
+    assert_eq!(pending, Some(Pending::HandOver), "it takes up no slot");
+    // That round was the first of those in which the range is left alone.
+    for now in 1..u64::from(PASSED_OVER) {
+        let heard = leads(200 + now, false).heard(&mut moves);
+        assert_eq!(heard, (Some(Pending::HandOver), vec![]));
+    }
+    assert_eq!(leads(300, false).heard(&mut moves), (None, vec![]));
+}
+
+/// Why the range is left alone after that. Node 1 is to go and leads ranges 2 and 3. Node 2 wins
+/// range 2 each time that it is handed over, and loses it to node 1 again before anything of a
+/// change is in a log. The policy takes the lowest range first, so without the pause range 2 would
+/// take the only slot in every round, and range 3 would never leave node 1.
+#[test]
+fn a_range_whose_leadership_comes_back_each_time_holds_up_no_other() {
+    let mut moves = Moves::default();
+    let settings = Settings {
+        moves: 1,
+        ..Settings::default()
+    };
+    let address = "10.0.0.1:1".parse().expect("an address");
+    let record = |node| NodeRecord {
+        address,
+        draining: node == 1,
+    };
+    let nodes = (1..=5).map(|node| (ServerId(node), record(node)));
+    let nodes = nodes.collect();
+    let mut three = described(5, [1, 3, 5]);
+    three.range = RangeId(3);
+    let mut ranges = [described(5, [1, 2, 3]), three];
+    let mut leaders = [ServerId(1); 2];
+    let mut asked = 0;
+    for round in 0..60 {
+        let now = Instant::ZERO + Duration::from_millis(100 * round);
+        let says = |node: ServerId| {
+            let held = ranges.iter().zip(&leaders);
+            let held = held.filter(|(range, _)| range.voters.contains(&node));
+            let replicas = held.map(|(range, leader)| ReplicaSummary {
+                range: range.range,
+                term: 7,
+                generation: range.generation,
+                leads: *leader == node,
+                quarantined: false,
+                changing: false,
+                swaps: None,
+                handing_over: false,
+                live: true,
+            });
+            NodeSummary {
+                reseeded: false,
+                replicas: replicas.collect(),
+            }
+        };
+        let answers = (1..=5).map(|node| (ServerId(node), says(ServerId(node))));
+        let answers = answers.collect();
+        let held = ranges.iter().map(|range| (range.range, range.clone()));
+        let held = held.collect();
+        let known = (&held, &behind(&answers, &ranges));
+        let mut view = View::of(&nodes, &ranges, &answers);
+        moves.settle(&mut view, &answers, known, now, false);
+        for action in step(&view, &settings) {
+            let (Action::Move { range, .. } | Action::Transfer { range, .. }) = action;
+            let at = usize::from(range == RangeId(3));
+            match action {
+                Action::Transfer { to, .. } => leaders[at] = to,
+                Action::Move { from, to, .. } => {
+                    moves.ask(&ranges[at], from, to, now);
+                    if leaders[at] == ServerId(2) {
+                        leaders[at] = ServerId(1);
+                        asked += 1;
+                    } else {
+                        let voters = ranges[at].voters.iter_mut();
+                        voters.for_each(|voter| *voter = if *voter == from { to } else { *voter });
+                        ranges[at].generation += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(asked > 2, "range 2 goes round: {asked}");
+    assert!(ranges[0].voters.contains(&ServerId(1)));
+    assert!(
+        !ranges[1].voters.contains(&ServerId(1)),
+        "range 3 is held up"
+    );
 }
 
 /// Where nobody answers for the range, the move is abandoned too. The range takes up its slot until

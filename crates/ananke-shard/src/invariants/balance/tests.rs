@@ -932,7 +932,7 @@ fn the_cap_alone() -> Settings {
 /// as long whatever else its nodes do. On the server a node does one job of a move after the other.
 /// There one empty node beside three gets its share in 17 s with two moves at once and in 25 s with
 /// four, and two empty nodes get theirs in 18 s and 15 s (the middle of a hundred seeds).
-// PROPOSED(D-NNN)
+// D-265
 const TWO_AT_ONCE: u64 = 2_000;
 
 /// SPEC §4's second exit criterion on the model: ten nodes and a thousand ranges.

@@ -360,7 +360,7 @@ pub enum Start<E: Environment> {
 }
 
 /// The order a start runs its checks in: the correct one, or a known-buggy one a
-/// directed test must catch beside it (CLAUDE.md's pair rule). Not a
+/// directed test must catch beside it (CONTRIBUTING.md's pair rule). Not a
 /// [`Variant`]: no sweep reaches an old-format store or runs a start in another
 /// order, so §10's sweep standards do not apply to these.
 // PROPOSED(D-060)
@@ -2030,6 +2030,7 @@ async fn snapshot_task<E: Environment>(
                         last_index,
                         last_term,
                         take,
+                        open: _,
                         file,
                         offset,
                         total,
@@ -2448,6 +2449,7 @@ async fn reseed<E: Environment>(
                 last_index,
                 last_term,
                 take,
+                open: _,
                 file,
                 offset,
                 total,

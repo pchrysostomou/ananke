@@ -573,6 +573,7 @@ fn ready_cluster_to(
     chunk: usize,
 ) -> Cluster {
     let mut simulation = SimConfig::new(seed);
+    simulation.lean = crate::lean::chosen();
     simulation.fs.latency_min = Duration::from_micros(100);
     simulation.fs.latency_max = Duration::from_millis(2);
     let mut cluster = Cluster::with_sim(

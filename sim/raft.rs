@@ -56,7 +56,7 @@
 //! which the commit-by-current-term fold reports.
 //!
 //! Every fault-model test runs a known-buggy variant beside the correct one
-//! (CLAUDE.md): each [`Variant`] of RAFT.md §5 that this stage ships must be caught
+//! (CONTRIBUTING.md): each [`Variant`] of RAFT.md §5 that this stage ships must be caught
 //! by one of these checks on some seed, and the correct server must pass every seed.
 //!
 //! The disk honours `fsync` here (`p_durable = 1`): a disk that acknowledges a sync
@@ -78,10 +78,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::moirae::{Decoder, Export};
-use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
+use ananke_env::sim::{RunHeader, Sim, SimConfig, Trace, TraceRecord};
 use ananke_env::{
     ApplyEffect, ClientOp, ClientResult, Clock, Either, Environment, Instant, MessageId,
-    MismatchAt, Network, NodeId, RangeState, Rng, Socket, TraceEvent, race,
+    MismatchAt, Network, NodeId, Payload, RangeState, Rng, Socket, TraceEvent, race,
 };
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, user_key};
 use ananke_raft::client::{Reply, Request, Response};
@@ -90,7 +90,7 @@ use ananke_raft::message::{self, Frame, Message};
 use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::store::LOST_STATE;
 use ananke_raft::{NodeConfig, ServerId, invariants, run as run_server};
-use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
+use ananke_shard::client::{Cache, REFUSED_WAIT, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::invariants::ClientRefreshes;
 use ananke_shard::once;
@@ -2434,6 +2434,10 @@ pub struct ClientStats {
     /// server was open: they sent nothing more and waited, as the ones above did (#327).
     // D-249
     pub refused_with_a_send_open: u64,
+    /// Refusals by a range that is frozen for a merge, after which the client waited (SHARD.md
+    /// §6). None in a run without merges.
+    // D-259
+    pub refused_frozen: u64,
 }
 
 impl ClientStats {
@@ -2451,6 +2455,7 @@ impl ClientStats {
         self.waited_out += other.waited_out;
         self.returned_waiting += other.returned_waiting;
         self.refused_with_a_send_open += other.refused_with_a_send_open;
+        self.refused_frozen += other.refused_frozen;
     }
 }
 
@@ -2469,8 +2474,9 @@ pub struct Report {
     pub policy: Policy,
     /// The faults it ran.
     pub schedule: Schedule,
-    /// The trace as records.
-    pub records: Vec<TraceRecord>,
+    /// The trace as records: the run's own, which whoever prints a panic of a check shares.
+    // D-264
+    pub records: Trace,
     /// What the moirae export needs besides [`Report::records`]:
     /// [`Report::jsonl`] writes the trace from the two when it is asked for.
     // PROPOSED(D-052): a scenario's moirae JSONL is written when it is asked for.
@@ -2629,7 +2635,7 @@ pub(crate) fn heard(
             TraceEvent::MessageSent {
                 id, from, payload, ..
             } if server_of(*from).is_none() => {
-                if let Some(request) = cluster.decode_request(payload.clone())
+                if let Some(request) = cluster.decode_request(payload.bytes().clone())
                     && let Some(invoked) = sends.get(&(request.client, request.seq))
                 {
                     under_way.insert(*id, (request.client, *invoked));
@@ -2687,8 +2693,9 @@ pub struct Run {
     pub policy: Policy,
     /// What the moirae export needs besides the records.
     pub header: RunHeader,
-    /// The trace as records.
-    pub records: Vec<TraceRecord>,
+    /// The trace as records: the run's own, which whoever prints a panic of a check shares.
+    // D-264
+    pub records: Trace,
     /// When the run's last fault healed.
     pub last_heal: Instant,
     /// Where the run's simulation stopped ([`Report::ended`]).
@@ -3257,7 +3264,7 @@ impl Report {
             let TraceEvent::MessageSent { payload, .. } = &record.event else {
                 continue;
             };
-            if ananke_shard::is_ranged(payload) {
+            if ananke_shard::is_ranged(payload.bytes()) {
                 continue;
             }
             let carried = messages_of(payload);
@@ -3744,7 +3751,9 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
 /// neither — a client's request, a packet the network mangled — carries none.
 // PROPOSED(D-076): the trace's checks read a batch frame's messages.
 #[must_use]
-pub fn messages_of(payload: &Bytes) -> Vec<(u64, Message)> {
+#[track_caller]
+pub fn messages_of(payload: &Payload) -> Vec<(u64, Message)> {
+    let payload = payload.bytes();
     // The one-group frame is tried first, and the order is not a preference: the two
     // codecs' first bytes collide. A batch frame's version is 1 and `ananke-raft`'s
     // tag 1 is a pre-vote, so a pre-vote frame — 33 bytes of `1 | from | term |
@@ -6644,6 +6653,11 @@ impl Report {
                         let Some(delivered_at) = pending.remove(id) else {
                             continue;
                         };
+                        // D-264: a frame with a final chunk has its bytes in a lean trace too
+                        // (`crate::lean::sum_up`), so one that is summed up has none.
+                        if payload.summary().is_some() {
+                            continue;
+                        }
                         let stream =
                             messages_of(payload)
                                 .into_iter()
@@ -6689,7 +6703,7 @@ impl Report {
     /// A replica that starts to owe one is measured from there. A removed replica owes
     /// none from its `RangeRemoved` until the node holds the range again. One that stands still at
     /// a merge owes none from its `RangeMergeStalled` until an install brings it to the merge's
-    /// index, or its node crashes (SHARD.md §6, D-255). A frozen range's owe theirs. A re-seeded
+    /// index, or its node crashes (SHARD.md §6, D-256). A frozen range's owe theirs. A re-seeded
     /// server is exempt: it never campaigns on that store, by design (RAFT.md §3,
     /// D-035). So is a placeholder, from its `RangeReplicaCreated` to its range's
     /// `RangeCreated` on that node: it has no core and runs no timer (SHARD.md §8,
@@ -6974,7 +6988,7 @@ impl Report {
         // in global time, and the bound scales with its rate. The clock is the
         // node's, so every replica on it measures the same bound.
         let bound_for = |server: u64| self.timer_bound(server);
-        let mut payloads: BTreeMap<ananke_env::MessageId, Bytes> = BTreeMap::new();
+        let mut payloads: BTreeMap<ananke_env::MessageId, Payload> = BTreeMap::new();
         // Every set below is keyed by the replica, (range, server), not the server:
         // one node runs a group per range and each has its own election timer
         // (SHARD.md §8).
@@ -7016,7 +7030,7 @@ impl Report {
         // that it stopped below. The install that brings a replica there ends the wait, and its
         // restatement starts the clock. A crash ends it too: the replica applies its log again,
         // up to the merge, and says so again. A second word of one wait begins nothing.
-        // D-255: the timer check skips a stalled replica.
+        // D-256: the timer check skips a stalled replica.
         let mut stalled: BTreeMap<(u64, u64), u64> = BTreeMap::new();
         let mut terms: BTreeMap<(u64, u64), u64> = BTreeMap::new();
         let mut clocks = TimerClocks::default();
@@ -7094,7 +7108,7 @@ impl Report {
                 }
                 _ => {}
             }
-            // D-255: the wait of a stalled replica.
+            // D-256: the wait of a stalled replica.
             let on = record.node.map(|node| u64::from(node.get()));
             match &record.event {
                 TraceEvent::RangeMergeStalled { range, index, .. } => {
@@ -7161,16 +7175,16 @@ impl Report {
                     if let Some(server) = server_of(*to)
                         && let Some(payload) = payloads.get(id)
                     {
-                        for (range, message) in messages_of(payload) {
-                            if message.term() < terms.get(&(range, server)).copied().unwrap_or(0) {
+                        for (range, term, kind) in crate::lean::from_leaders(payload) {
+                            if term < terms.get(&(range, server)).copied().unwrap_or(0) {
                                 continue;
                             }
-                            match message {
-                                Message::AppendEntries { .. } => clocks.reset((range, server), at),
-                                Message::InstallSnapshot { .. } if resets.install_snapshot => {
+                            match kind {
+                                "append-entries" => clocks.reset((range, server), at),
+                                "install-snapshot" if resets.install_snapshot => {
                                     clocks.reset((range, server), at);
                                 }
-                                Message::InstallSnapshot { .. } => {
+                                "install-snapshot" => {
                                     *clocks.installs.entry((range, server)).or_default() += 1;
                                 }
                                 _ => {}
@@ -7625,7 +7639,7 @@ pub struct TimerSkips {
     /// Replicas whose state their node deleted.
     pub removed: BTreeSet<(u64, u64)>,
     /// Replicas that stood still at a merge which their node could not apply.
-    // D-255
+    // D-256
     pub stalled: BTreeSet<(u64, u64)>,
 }
 
@@ -8405,7 +8419,7 @@ pub enum TimerRemoval {
     },
 }
 
-/// The trace predicates the pinned seeds assert (CLAUDE.md: a pinned seed asserts
+/// The trace predicates the pinned seeds assert (CONTRIBUTING.md: a pinned seed asserts
 /// its mechanism, never just green). Each names the situation a seed was pinned
 /// for as a function of the trace alone — [`Report::records`], with server-to-server
 /// payloads decoded by [`Frame::decode`], and [`Report::schedule`] and
@@ -9609,7 +9623,7 @@ impl Report {
                     if let (Some(from), Some(to), Ok(frame)) = (
                         server_of(*from),
                         server_of(*to),
-                        Frame::decode(payload.clone()),
+                        Frame::decode(payload.bytes().clone()),
                     ) {
                         progress.sent(from, to, &frame.message);
                         sent.insert(*id, (from, to, frame.message));
@@ -10306,6 +10320,7 @@ pub fn config(seed: u64, schedule: &Schedule) -> SimConfig {
 /// rot: what `sim/shard.rs` runs under too. The run-length hint is each caller's own.
 pub(crate) fn faults_config(seed: u64, bitrot: f64) -> SimConfig {
     let mut config = SimConfig::new(seed);
+    config.lean = crate::lean::chosen();
     config.net.p_drop = 0.05;
     config.net.p_duplicate = 0.05;
     config.net.delay_min = Duration::from_millis(1);
@@ -10433,6 +10448,7 @@ pub fn node_server_config(
         snapshot_cap: crate::ranges::SNAPSHOT_CAP,
         id_block: crate::ranges::ID_BLOCK,
         refill_at: crate::ranges::REFILL_AT,
+        merge_wait: None,
         node,
         range_variants,
         rebalance: None,
@@ -11188,9 +11204,19 @@ async fn wait_out<E: Environment>(
 /// a write keeps its number and moves on whatever its earlier sends were answered, and
 /// never waits at such a refusal.
 ///
+/// **A refusal from a range that is frozen for a merge** (SHARD.md §3, §6). The operation waits
+/// for [`REFUSED_WAIT`], as after the refusal of a replica that lags. A get then asks meta where
+/// the key is, and goes under a fresh number to the next voter of the range that the cache names.
+/// A write keeps its number and the range, since the refusal is not final ([`once::is_final`]),
+/// and goes back to the server that refused it. It goes on under a new number only by that
+/// server's final refusal, if every send went there. Either goes again until its deadline, a write
+/// with [`WRITE_TIMEOUT`] up to three times in all, and is sent nowhere after it. A write is
+/// abandoned as pending then, and the client's next operation on the range asks meta first.
+///
 /// A [`Scripted`] operation's first send goes to the server it names, where it names
 /// one, in place of the hint or the draw.
 // D-195
+// D-259: the frozen range.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn client_with<E: Environment>(
     cluster: Cluster,
@@ -11312,6 +11338,8 @@ pub(crate) async fn client_with<E: Environment>(
         let mut refusers = Refusers::default();
         // D-249: a write that a replica refused while a send to another server is open.
         let mut open = false;
+        // D-259: the number that a frozen range refused last, if one did.
+        let mut unfinished: Option<u64> = None;
         loop {
             // D-195: K4, no send past the deadline once a node with no replica refused.
             if refusers.met() && env.clock().now() >= deadline {
@@ -11463,9 +11491,16 @@ pub(crate) async fn client_with<E: Environment>(
                         target = target % servers + 1;
                         continue;
                     }
+                    // D-259: whether the server refuses every later copy of the request too.
+                    let last =
+                        once::is_final(&decoded, RangeId(range), generation, &user_key(&key));
+                    // D-259: the server that refused the write while its range was frozen has
+                    // no replica of it now, and names the range that took it in. The write goes
+                    // on there, or waits if another server had it too, as after a split below.
+                    let taken_in = unfinished == Some(seq) && last;
                     // D-195: K2-K5, a refusal from a node with no replica of the range:
                     // definite for this delivery alone.
-                    if !as_built && !decoded.iter().any(|d| d.range.get() == range) {
+                    if !as_built && !taken_in && !decoded.iter().any(|d| d.range.get() == range) {
                         stats.lock().unwrap().unheld_refused += 1;
                         refusers.refused.insert((target, range));
                         refusers.refused_unheld();
@@ -11508,6 +11543,42 @@ pub(crate) async fn client_with<E: Environment>(
                             Some(next) => target = next,
                             None => exhausted = true,
                         }
+                    } else if op.is_write() && !as_found && !last {
+                        // D-259: the range holds the key and is frozen for a merge, or the
+                        // replica lags. The write may still take effect there under this
+                        // number, so it keeps both. It waits, taking its outcome from any
+                        // server as K3's wait does, and looks nothing up, which could drop that
+                        // outcome (K6). From a frozen range it goes back to the server that
+                        // refused it: only that one's final refusal can end the number.
+                        for descriptor in &decoded {
+                            cache.learn(descriptor);
+                            if descriptor.range.get() == range {
+                                generation = generation.max(descriptor.generation);
+                            }
+                        }
+                        let frozen = cache.frozen(RangeId(range), &decoded);
+                        if frozen {
+                            stats.lock().unwrap().refused_frozen += 1;
+                        }
+                        let until = deadline.min(now + REFUSED_WAIT);
+                        let (ours, at) = ((process, seq), (target, range));
+                        match wait_out(cluster, &env, &sock, ours, at, until).await {
+                            Ok(Some(result)) => {
+                                outcome = Some(result);
+                                break;
+                            }
+                            Ok(None) if until < deadline => {}
+                            Ok(None) => break,
+                            Err(()) => return,
+                        }
+                        if frozen {
+                            unfinished = Some(seq);
+                        } else {
+                            match refusers.next(&cache, range, servers, target) {
+                                Some(next) => target = next,
+                                None => exhausted = true,
+                            }
+                        }
                     } else if refusers.met() && op.is_write() {
                         // D-195: a write whose number was kept past a refusal from a node
                         // with no replica, refused by a replica whose span no longer
@@ -11539,6 +11610,20 @@ pub(crate) async fn client_with<E: Environment>(
                         for descriptor in &decoded {
                             cache.learn(descriptor);
                         }
+                        // D-259: a range that is frozen for a merge still holds the key. The
+                        // operation waits before it asks meta and goes again, and ends at its
+                        // deadline if that comes first.
+                        let frozen = cache.frozen(RangeId(range), &decoded);
+                        if frozen {
+                            stats.lock().unwrap().refused_frozen += 1;
+                            env.clock()
+                                .sleep_until(deadline.min(now + REFUSED_WAIT))
+                                .await;
+                            if env.clock().now() >= deadline {
+                                break;
+                            }
+                        }
+                        let bounded = refusers.met() || frozen;
                         (range, generation) = route_on(
                             cluster,
                             &env,
@@ -11550,17 +11635,18 @@ pub(crate) async fn client_with<E: Environment>(
                             &key,
                             &stats,
                             keys.fallback,
-                            refusers.met().then_some(deadline),
+                            bounded.then_some(deadline),
                         )
                         .await;
+                        if frozen && env.clock().now() >= deadline {
+                            break;
+                        }
                         target = match cache.hint(RangeId(range)) {
                             Some(leader) if !refusers.has_refused(leader.0, range) => leader.0,
-                            _ if refusers.met() => {
-                                match refusers.next(&cache, range, servers, target) {
-                                    Some(next) => next,
-                                    None => break,
-                                }
-                            }
+                            _ if bounded => match refusers.next(&cache, range, servers, target) {
+                                Some(next) => next,
+                                None => break,
+                            },
                             _ => target % servers + 1,
                         };
                     }
@@ -12588,7 +12674,7 @@ pub fn run_on_engine(
     // when its event lands, and an arm skips its tail when its wait ran out, so the
     // schedule's total is not this (D-102).
     let ended = sim.now();
-    let records = sim.trace();
+    let (run, records) = sim.finish();
     let refused: Vec<(u64, String)> = records
         .iter()
         .filter_map(|r| match &r.event {
@@ -12604,9 +12690,9 @@ pub fn run_on_engine(
     Report {
         seed,
         variants,
-        policy: sim.policy(),
+        policy: run.policy(),
         schedule,
-        run: sim.run_header(),
+        run,
         records,
         last_heal,
         ended,
@@ -12707,8 +12793,9 @@ fn install_landing(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bo
     if watch.stopped.is_some() {
         return false;
     }
+    crate::lean::refuse(&sim.run_header(), "The watch for an install's last chunk");
     let step = Duration::from_millis(5);
-    let mut payloads: BTreeMap<ananke_env::MessageId, Bytes> = BTreeMap::new();
+    let mut payloads: BTreeMap<ananke_env::MessageId, Payload> = BTreeMap::new();
     // Only deliveries from here on count: a done-chunk of some earlier stream
     // must not draw the crash. Sends are scanned a slice further back, so a
     // chunk sent just before the watch began still decodes when it lands.
@@ -12722,12 +12809,8 @@ fn install_landing(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bo
     while waited < INSTALL_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12780,12 +12863,8 @@ fn install_completed(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
     while waited < INSTALL_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12823,12 +12902,8 @@ fn stream_opened(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bool
     while waited < STREAM_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12862,6 +12937,10 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
     if watch.stopped.is_some() {
         return false;
     }
+    crate::lean::refuse(
+        &sim.run_header(),
+        "The watch for a message that raises a term",
+    );
     let mut term = sim
         .trace()
         .iter()
@@ -12871,7 +12950,7 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
             _ => None,
         })
         .unwrap_or(0);
-    let mut payloads: BTreeMap<ananke_env::MessageId, Bytes> = BTreeMap::new();
+    let mut payloads: BTreeMap<ananke_env::MessageId, Payload> = BTreeMap::new();
     let mut scanned = sim.trace_len();
     for record in sim.trace_from(scanned.saturating_sub(2000)).iter().rev() {
         if let TraceEvent::MessageSent { id, payload, .. } = &record.event {
@@ -12882,12 +12961,8 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
     while waited < TERM_RAISE_WAIT_BUDGET {
         sim.run_for(TERM_RAISE_STEP);
         waited += TERM_RAISE_STEP;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12904,7 +12979,7 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
                     if server_of(*to) == Some(victim) && server_of(*from).is_some() =>
                 {
                     if let Some(payload) = payloads.get(id)
-                        && let Ok(frame) = Frame::decode(payload.clone())
+                        && let Ok(frame) = Frame::decode(payload.bytes().clone())
                         && frame.message.term() > term
                     {
                         return true;
@@ -12961,12 +13036,8 @@ fn flush_in_flight(sim: &mut Sim, watch: &mut Watch, victim: u64) {
     while waited < FLUSH_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return;
         }
         let records = sim.trace_from(scanned);
@@ -13036,12 +13107,8 @@ fn adoption_change(sim: &mut Sim, watch: &mut Watch, victim: u64) {
     while waited < budget {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return;
         }
         if before.is_empty() {
@@ -13114,12 +13181,8 @@ pub(crate) fn advance_with(
         sim.run_for(step);
         left -= step;
         watch.slices += 1;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return;
         }
         if watch.slices.is_multiple_of(CHECK_EVERY) {
@@ -13310,7 +13373,7 @@ mod tests {
             variants: Variants::from(Variant::Correct),
             policy: Policy::Uniform,
             schedule,
-            records,
+            records: records.into(),
             run: sim.run_header(),
             last_heal: Instant::from_nanos(0),
             ended,
@@ -13982,6 +14045,7 @@ mod tests {
                     last_index: 72,
                     last_term: 2,
                     take: 0,
+                    open: Bytes::new(),
                     file: bytes::Bytes::from_static(b"snapshot"),
                     offset: 0,
                     total: 1,
@@ -13999,7 +14063,7 @@ mod tests {
                 id: ananke_env::MessageId::new(7),
                 from: addr(2),
                 to: addr(1),
-                payload: chunk(5),
+                payload: chunk(5).into(),
             },
         );
         let delivered = record(
@@ -14123,6 +14187,7 @@ mod tests {
             last_index,
             last_term: 2,
             take: 0,
+            open: Bytes::new(),
             file: bytes::Bytes::from_static(b"snapshot"),
             offset: 0,
             total: 1,
@@ -14158,7 +14223,7 @@ mod tests {
                         id: ananke_env::MessageId::new(id),
                         from: addr(2),
                         to: addr(1),
-                        payload,
+                        payload: payload.into(),
                     },
                 ),
                 record(
@@ -14324,6 +14389,7 @@ mod tests {
                 last_index: 72,
                 last_term: 2,
                 take: 0,
+                open: Bytes::new(),
                 file: bytes::Bytes::from_static(b"snapshot"),
                 offset: 0,
                 total: 1,
@@ -14351,7 +14417,7 @@ mod tests {
                 id,
                 from: addr(2),
                 to: addr(1),
-                payload,
+                payload: payload.into(),
             },
         );
         let delivered = record(
@@ -14586,7 +14652,7 @@ mod tests {
             id,
             from,
             to,
-            payload: append.encode(),
+            payload: append.encode().into(),
         };
         let delivered = TraceEvent::MessageDelivered {
             id,
@@ -16252,7 +16318,7 @@ mod tests {
                     id,
                     from,
                     to,
-                    payload: append.encode(),
+                    payload: append.encode().into(),
                 },
             ),
             record(
@@ -16280,7 +16346,7 @@ mod tests {
                 variants: Variants::default(),
                 policy: Policy::Uniform,
                 header: sim.run_header(),
-                records,
+                records: records.into(),
                 last_heal: ended,
                 ended,
                 isolations: Vec::new(),
@@ -16914,13 +16980,13 @@ mod tests {
     }
 
     /// No replica owes an election.
-    // D-255
+    // D-256
     const NOBODY: [Instant; 0] = [];
 
     /// When the timer check began to measure each gap of server 1's replica of `OTHER`. The replica
     /// has a term at 0 and hears nobody, and each event of `then` comes to its node at its time in
     /// milliseconds. The node's other replica votes all the while. The trace ends at 1 500 ms.
-    // D-255
+    // D-256
     fn silent_since(then: &[(u64, TraceEvent)]) -> Vec<Instant> {
         let follows = |range| (0, term_of(1, range, 1, "follower"));
         let votes = (1..=15).map(|tenth| (tenth * 100, vote_in(1, SINGLE_GROUP)));
@@ -16941,7 +17007,7 @@ mod tests {
     /// merge's index or past it. From that restatement on it does (SHARD.md §6 and §8). A second
     /// word of the wait changes nothing. A crash ends it, and so does the replica's removal, for one
     /// that is made later. The wait is the left range's alone: the frozen one elects as ever.
-    // D-255: the timer check skips a stalled replica.
+    // D-256: the timer check skips a stalled replica.
     #[test]
     fn a_replica_stalled_at_a_merge_owes_no_election_until_a_snapshot_brings_it_there() {
         let stall = |at, range, right, index| {
@@ -17009,7 +17075,7 @@ mod tests {
 
     /// A crash can cut the record of the removal that a merge made. The next start states the range
     /// no more, so no replica of it owes an election from there. One that the start states does.
-    // D-255
+    // D-256
     #[test]
     fn a_replica_that_a_merge_took_owes_no_election_after_a_start_without_it() {
         let node = NodeId::new(1);
@@ -18046,7 +18112,7 @@ mod tests {
     /// old reading carried — a range that is slow to become writable — moves to the
     /// per-range reading, where no client's choice of key can lengthen it.
     ///
-    /// The pair (CLAUDE.md:52-57) is the second history here: a range that takes
+    /// The pair (CONTRIBUTING.md) is the second history here: a range that takes
     /// 2.5 s after the heal to complete any write, while every *individual* write
     /// that completes is quick, passes the per-key reading and is caught by the
     /// per-range one. Neither bound is widened: both are `election_max() * 10`.
@@ -18132,7 +18198,7 @@ mod tests {
     /// write hides every slow one behind; the maximum is what asks the bound of
     /// every post-heal write there is.
     ///
-    /// The pair (CLAUDE.md:52-57) is the history the review planted: a key asked
+    /// The pair (CONTRIBUTING.md) is the history the review planted: a key asked
     /// for 10 ms after the heal and served at 2.9 s, with a second write to it
     /// served in 10 ms, beside a key of the same range served throughout. The
     /// quickest reading passes it at 10 ms and the per-range reading passes it at
@@ -19843,7 +19909,7 @@ mod tests {
                     id,
                     from,
                     to,
-                    payload,
+                    payload: payload.into(),
                 },
             ),
         ];
@@ -19975,9 +20041,10 @@ mod tests {
         // descriptor of the refusal is not.
         for (generation, verdict) in [(1, says), (2, Ok(()))] {
             let mut busy = run(&[read(100), read(1500)], 2100, 2140);
-            busy.records
-                .extend(sent_again_after_a_refusal(HEAL + 50, generation));
-            busy.records.sort_by_key(|record| record.at);
+            busy.records = busy.records.with(|records| {
+                records.extend(sent_again_after_a_refusal(HEAL + 50, generation));
+                records.sort_by_key(|record| record.at);
+            });
             assert_eq!(busy.liveness(), verdict, "generation {generation}");
             assert_eq!(
                 busy.liveness_by_final_range(),
@@ -20626,14 +20693,16 @@ mod tests {
                 &[],
                 vec![put_at("k0", 100, Some(150)), put_at("k1", 200, None)],
             );
+            let mut records = run.records.to_vec();
             for server in 1..=2 {
-                run.records.push(record(
+                records.push(record(
                     ms(300),
                     ms(300),
                     Some(server),
                     TraceEvent::RaftReseeded { server, range },
                 ));
             }
+            run.records = records.into();
             run
         };
         let right_short = with_quarantined(SPLIT_RIGHT);
@@ -21354,8 +21423,8 @@ pub(crate) mod run_end {
         assert_eq!(node.check(), Ok(()));
         assert_eq!(sharded.check(), Ok(()));
         let records = sharded.checked.records.clone();
-        node.records = left_waiting(&node.records);
-        sharded.checked.records = left_waiting(&records);
+        node.records = left_waiting(&node.records).into();
+        sharded.checked.records = left_waiting(&records).into();
         for why in [node.check(), sharded.check()] {
             let why = why.expect_err("a descriptor still waits");
             assert!(
@@ -21363,7 +21432,7 @@ pub(crate) mod run_end {
                 "{why}"
             );
         }
-        sharded.checked.records = two_voters_in_force(&records);
+        sharded.checked.records = two_voters_in_force(&records).into();
         let why = sharded.check().expect_err("two voters are too few");
         assert!(why.starts_with("seed 0: replication factor: "), "{why}");
     }
@@ -22297,6 +22366,219 @@ mod refusers {
             assert_eq!((counted.completed, counted.abandoned), (1, 1));
             assert_eq!(writes_keep_their_seq(&records), Ok(()));
         }
+    }
+
+    /// The range asked for as a replica has it that is frozen for the merge into range 3.
+    fn frozen() -> RangeDescriptor {
+        RangeDescriptor {
+            generation: 2,
+            state: ananke_env::RangeState::Subsumed {
+                into: 3,
+                into_start: Bytes::from_static(b"a"),
+                begun: 7,
+                index: 9,
+            },
+            ..descriptor(ASKED, &[1, 2, 3])
+        }
+    }
+
+    /// **A frozen range** (SHARD.md §6): the client waits for [`REFUSED_WAIT`]. Then a put goes back
+    /// to the server that refused it, and a get asks meta and goes to another voter. The voters are
+    /// servers 1 to 3, and server 4 leads the meta range and answers nothing but lookups.
+    /// - The range serves again: the put returns by its second send, and the get by its third.
+    /// - The range stays frozen: the put is sent three times and the get eleven times, each until its
+    ///   deadline and not after it, and the operation behind it asks meta first.
+    /// - A get sent first to the leader that the client had heard of, which refuses it: it goes to
+    ///   the other voters before it comes back.
+    /// - A get where the range has been taken in since: meta names the range that took it in.
+    /// - A get that is refused, and nobody answers its lookup: it is sent nowhere else.
+    /// - A put where the range has been taken in since: that server's refusal is final now, and the
+    ///   put goes on in the range that took it in, under a new number. Where another server had the
+    ///   put too, it keeps its number and waits out its deadline (D-249).
+    // D-259
+    #[test]
+    fn a_client_waits_for_a_frozen_range_and_asks_meta_before_it_goes_again() {
+        const INTO: u64 = 3;
+        fn refused() -> Reply {
+            Reply::RangeMismatch {
+                descriptors: vec![frozen().encode()],
+            }
+        }
+        fn named(descriptor: &RangeDescriptor) -> Reply {
+            Reply::Outcome(Outcome::Value(Some(descriptor.encode())))
+        }
+        fn into() -> RangeDescriptor {
+            RangeDescriptor {
+                range: RangeId(INTO),
+                generation: 3,
+                ..descriptor(ASKED, &[1, 2, 3])
+            }
+        }
+        fn frozen_at_first(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let reply = match (server, nth) {
+                (4, _) => named(&descriptor(ASKED, &[1, 2, 3])),
+                (_, 0) => refused(),
+                _ => Reply::Outcome(Outcome::Value(None)),
+            };
+            vec![(0, reply)]
+        }
+        fn frozen_for_good(server: u64, _: usize) -> Vec<(u64, Reply)> {
+            let reply = match server {
+                4 => named(&descriptor(ASKED, &[1, 2, 3])),
+                _ => refused(),
+            };
+            vec![(0, reply)]
+        }
+        fn taken_in_meanwhile(server: u64, _: usize) -> Vec<(u64, Reply)> {
+            let reply = match server {
+                4 => named(&into()),
+                2 => refused(),
+                _ => Reply::Outcome(Outcome::Value(None)),
+            };
+            vec![(0, reply)]
+        }
+        fn nobody_answers_the_lookup(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            if (server, nth) == (2, 0) {
+                vec![(0, refused())]
+            } else {
+                Vec::new()
+            }
+        }
+        fn taken_in_by_the_second(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let reply = match (server, nth) {
+                (2, 0) => refused(),
+                (2, 1) => Reply::RangeMismatch {
+                    descriptors: vec![into().encode()],
+                },
+                (1, 0) => Reply::NotLeader {
+                    leader: Some(ServerId(2)),
+                },
+                _ => Reply::Outcome(Outcome::Done),
+            };
+            vec![(0, reply)]
+        }
+        let run = |answers: Answers, hint: Option<u64>, script: Script| {
+            let meta = ananke_shard::system::META_RANGE;
+            let mut cache = holding_the_range(hint);
+            cache.learn(&RangeDescriptor {
+                range: meta,
+                start: Bytes::new(),
+                end: Bytes::from_static(b"\x01"),
+                ..descriptor(ASKED, &[4])
+            });
+            assert!(
+                cache
+                    .lookup(&user_key(KEY))
+                    .is_some_and(|at| at.range.get() == ASKED)
+            );
+            cache.set_hint(meta, ServerId(4));
+            let (records, counted) = client_from(7, cache, answers, script);
+            let ran = operations(&records);
+            let sent: Vec<Instant> = records
+                .iter()
+                .filter(|record| matches!(record.event, TraceEvent::ClientSend { .. }))
+                .map(|record| record.at)
+                .collect();
+            (records, counted, ran, sent)
+        };
+        let first_to = |first| Scripted {
+            op: get(),
+            first: Some(first),
+        };
+        // A message takes a millisecond and a little: a refusal is there after two, and a lookup
+        // takes two.
+        let round = Duration::from_millis(2);
+        let takes = |from: Instant, to: Instant, long: Duration| {
+            let took = to.duration_since(from);
+            assert!(
+                took >= long && took < long + Duration::from_millis(1),
+                "{took:?} and not {long:?}"
+            );
+        };
+
+        let script = vec![put_first_to(1), first_to(2)];
+        let (records, counted, _, sent) = run(frozen_at_first, None, script);
+        assert_eq!(
+            sends(&records),
+            [
+                (0, ASKED, 1),
+                (0, ASKED, 1),
+                (1, ASKED, 2),
+                (2, ASKED, 3),
+                (3, ASKED, 1)
+            ],
+            "the put twice at one server under its number, and the get at each voter in turn, each \
+             time under a number of its own"
+        );
+        takes(sent[0], sent[1], round + REFUSED_WAIT);
+        // The put is answered, and the get's first route asks meta.
+        takes(sent[1], sent[2], round + OP_GAP + round);
+        for pair in sent[2..].windows(2) {
+            takes(pair[0], pair[1], round + REFUSED_WAIT + round);
+        }
+        assert_eq!(
+            (counted.refused_frozen, counted.lookups, counted.waited_out),
+            (3, 3, 0),
+            "{counted:?}"
+        );
+        assert_eq!((counted.completed, counted.abandoned), (2, 0));
+
+        let script = vec![put_first_to(1), first_to(2), first_to(3)];
+        let (records, counted, ran, sent) = run(frozen_for_good, None, script);
+        assert_eq!(ran[0].1, [1; 3], "{:?}", sends(&records));
+        assert_eq!(ran[1].1, [2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3]);
+        for pair in sent[..3].windows(2) {
+            takes(pair[0], pair[1], round + REFUSED_WAIT);
+        }
+        // Each ends at its deadline, and the next one's first route asks meta.
+        takes(ran[0].0, ran[1].0, WRITE_TIMEOUT + OP_GAP + round);
+        takes(ran[1].0, ran[2].0, OP_TIMEOUT + OP_GAP + round);
+        assert_eq!((counted.completed, counted.abandoned), (0, 3));
+        assert_eq!(writes_keep_their_seq(&records), Ok(()));
+
+        let (records, _, ran, _) = run(frozen_at_first, Some(2), vec![Scripted::op(get())]);
+        assert_eq!(ran[0].1, [2, 3, 1, 2], "{:?}", sends(&records));
+
+        let (records, counted, _, sent) =
+            run(taken_in_meanwhile, Some(2), vec![Scripted::op(get())]);
+        assert_eq!(sends(&records), [(0, ASKED, 2), (1, INTO, 3)]);
+        takes(sent[0], sent[1], round + REFUSED_WAIT + round);
+        assert_eq!((counted.completed, counted.lookups), (1, 1));
+
+        let (records, _, ran, _) = run(
+            nobody_answers_the_lookup,
+            None,
+            vec![first_to(2), first_to(1)],
+        );
+        assert_eq!(ran[0].1, [2], "{:?}", sends(&records));
+        assert_eq!(ran[1].0.duration_since(ran[0].0), OP_TIMEOUT + OP_GAP);
+
+        let (records, counted, ..) = run(taken_in_by_the_second, None, vec![put_first_to(2)]);
+        assert_eq!(
+            sends(&records),
+            [(0, ASKED, 2), (0, ASKED, 2), (1, INTO, 3)]
+        );
+        assert_eq!((counted.completed, counted.abandoned), (1, 0));
+
+        let script = vec![put_first_to(1), first_to(3)];
+        let (records, counted, ran, _) = run(taken_in_by_the_second, None, script);
+        assert_eq!(
+            ran[0].1,
+            [1, 2, 2],
+            "the put keeps its number: {:?}",
+            sends(&records)
+        );
+        assert_eq!(ran[1].0.duration_since(ran[0].0), WRITE_TIMEOUT + OP_GAP);
+        assert_eq!(
+            (
+                counted.completed,
+                counted.refused_with_a_send_open,
+                counted.waited_out
+            ),
+            (1, 1, 1),
+            "{counted:?}"
+        );
+        assert_eq!(writes_keep_their_seq(&records), Ok(()));
     }
 
     /// **K4's deadline** (SHARD.md §3; D-195, K4): once a node with no replica has refused an

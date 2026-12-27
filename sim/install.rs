@@ -335,7 +335,7 @@ impl Report {
     /// assert of a scenario built to reach one.
     ///
     /// A run that took no snapshot streamed nothing, and every assertion after it
-    /// would pass against a silence — the failure mode CLAUDE.md's pinned-seed rule
+    /// would pass against a silence — the failure mode CONTRIBUTING.md's pinned-seed rule
     /// exists for and the one `sim/tests/node.rs` guards from the other side.
     ///
     /// # Errors
@@ -580,6 +580,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         snapshot_cap: SNAPSHOT_CAP,
         id_block: crate::ranges::ID_BLOCK,
         refill_at: crate::ranges::REFILL_AT,
+        merge_wait: None,
         node,
         // D-105: no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),

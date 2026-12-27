@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Every check CI runs, in sequence, as one local command. CI green on a pull request's exact
-# head is the gate (CLAUDE.md); run this to check a change before it is pushed. `set -e`
+# head is the gate (CONTRIBUTING.md); run this to check a change before it is pushed. `set -e`
 # stops at the first failure and `pipefail` makes a failing pipeline count, so a red step
 # can never be scrolled past. The tests build in the sweep profile (D-205): release with debug
 # assertions and overflow checks on (D-197). In CI the workspace group also builds every

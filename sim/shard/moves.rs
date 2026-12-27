@@ -1111,12 +1111,13 @@ mod tests {
         let mut report = run(0);
         report.schedule.moves = vec![drawn];
         report.driver.moves = vec![fate(Last::Open)];
-        report.checked.records = moved_with(&[1, 2, 3]);
+        report.checked.records = moved_with(&[1, 2, 3]).into();
         // Node 3 is a voter of the range as the move begins, and node 5 has nothing to do with it.
-        report
+        let returns = [back(1_000, 3), back(2_000, 5)];
+        report.checked.records = report
             .checked
             .records
-            .extend([back(1_000, 3), back(2_000, 5)]);
+            .with(|records| records.extend(returns));
         report.checked.ended = healed + MOVE_BOUND;
         assert_eq!(
             report.moves_without_an_end(),
@@ -1132,9 +1133,15 @@ mod tests {
         );
         // One voter of three cannot vote: the other two elect a leader.
         let refused = |server| TraceEvent::RaftReplicaRefused { server, range: 2 };
-        report.checked.records.push(record(500, 1, refused(1)));
+        report.checked.records = report
+            .checked
+            .records
+            .with(|records| records.push(record(500, 1, refused(1))));
         assert!(report.moves_without_an_end().is_err());
-        report.checked.records.push(record(500, 2, refused(2)));
+        report.checked.records = report
+            .checked
+            .records
+            .with(|records| records.push(record(500, 2, refused(2))));
         assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::Leaderless]));
         // Voter 2 is back long after the last fault, and the bound's time runs from there.
         let back = Instant::from_nanos(3_000_000_000);
@@ -1147,7 +1154,10 @@ mod tests {
             incarnation: 1,
             state: ananke_env::RecoveredAs::Neither,
         };
-        report.checked.records.push(record(3_000, 2, recovered));
+        report.checked.records = report
+            .checked
+            .records
+            .with(|records| records.push(record(3_000, 2, recovered)));
         report.checked.ended = back + MOVE_BOUND;
         assert_eq!(
             report.moves_without_an_end(),
@@ -1164,10 +1174,10 @@ mod tests {
             phase: RebalancePhase::Done,
         };
         records.push(record(110, 1, done));
-        report.checked.records = records;
+        report.checked.records = records.into();
         report.driver.moves = vec![fate(Last::Done)];
         assert_eq!(report.moves_without_an_end(), Ok(Vec::new()));
-        report.checked.records.clear();
+        report.checked.records = ananke_env::sim::Trace::default();
         report.driver.moves = vec![fate(Last::OutOfTime)];
         assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::OutOfTime]));
         // One that is still at work when the run is over has said nothing at all.
@@ -1200,14 +1210,14 @@ mod tests {
         let began = Instant::from_nanos(20_000_000);
         let late = began + MOVE_BOUND + Duration::from_nanos(1);
         for holders in [&[1, 2][..], &[1, 3], &[2, 3]] {
-            report.checked.records = moved_with(holders);
+            report.checked.records = moved_with(holders).into();
             report.checked.ended = late;
             let said = report.moves_without_an_end().expect_err("two can elect");
             assert!(said.contains("the move of range 2 from node 3"), "{said}");
             assert!(report.moves_let_go().is_err(), "{holders:?}");
         }
         for holder in 1..=3 {
-            report.checked.records = moved_with(&[holder]);
+            report.checked.records = moved_with(&[holder]).into();
             report.checked.ended = late;
             let why = Ok(vec![Unended::Placeholders]);
             assert_eq!(report.moves_without_an_end(), why, "node {holder}");
@@ -1230,7 +1240,7 @@ mod tests {
                 created(3_000, second, &[1, 2, 3])
             };
             let back = given.at + MOVE_BOUND;
-            report.checked.records.push(given);
+            report.checked.records = report.checked.records.with(|records| records.push(given));
             report.checked.ended = back;
             assert_eq!(report.moves_without_an_end(), why, "node {holder}");
             report.checked.ended = back + Duration::from_nanos(1);
@@ -1266,12 +1276,12 @@ mod tests {
             called(1_700, put(16)),
         ];
         for holder in 1..=3 {
-            report.checked.records = [moved_with(&[holder]), calls.to_vec()].concat();
+            report.checked.records = [moved_with(&[holder]), calls.to_vec()].concat().into();
             let named = report.ranges_nobody_can_lead();
             assert_eq!(named, BTreeMap::from([(2, 2)]), "node {holder}");
         }
         for holders in [[1, 2], [1, 3], [2, 3]] {
-            report.checked.records = [moved_with(&holders), calls.to_vec()].concat();
+            report.checked.records = [moved_with(&holders), calls.to_vec()].concat().into();
             assert!(report.ranges_nobody_can_lead().is_empty(), "{holders:?}");
         }
     }
@@ -1284,7 +1294,7 @@ mod tests {
         let mut report = run(0);
         report.driver.moves.clear();
         report.schedule.moves.clear();
-        report.checked.records = moved_with(&[1, 2, 3]);
+        report.checked.records = moved_with(&[1, 2, 3]).into();
         let events = [
             (
                 500,
@@ -1304,7 +1314,10 @@ mod tests {
             ),
         ];
         let events = events.map(|(ms, node, event)| record(ms, node, event));
-        report.checked.records.extend(events);
+        report.checked.records = report
+            .checked
+            .records
+            .with(|records| records.extend(events));
         report.checked.ended = Instant::from_nanos(20_000_000_000);
         // The other checks about time go on counting node 2, whose replica the bootstrap made.
         let why = Ok(vec![Unended::Placeholders]);
@@ -1320,7 +1333,10 @@ mod tests {
         };
         let recovered = record(3_000, 1, recovered);
         let back = recovered.at + MOVE_BOUND;
-        report.checked.records.push(recovered);
+        report.checked.records = report
+            .checked
+            .records
+            .with(|records| records.push(recovered));
         report.checked.ended = back;
         assert_eq!(report.moves_without_an_end(), why);
         report.checked.ended = back + Duration::from_nanos(1);
@@ -1429,7 +1445,7 @@ mod tests {
                 id,
                 from,
                 to,
-                payload,
+                payload: payload.into(),
             };
             let dup = false;
             let there = TraceEvent::MessageDelivered {
@@ -1485,7 +1501,10 @@ mod tests {
             let event = &record.event;
             matches!(event, TraceEvent::RaftLearnerRound { caught_up, .. } if *caught_up)
         };
-        report.checked.records.retain(|record| !done(record));
+        report.checked.records = report
+            .checked
+            .records
+            .with(|records| records.retain(|record| !done(record)));
         let hasty = report.check().expect_err("nobody has caught up");
         let words = "without a completed catch-up round";
         assert!(hasty.contains(words), "{hasty}");
@@ -1499,7 +1518,7 @@ mod tests {
     fn a_leader_that_counts_a_voter_whose_store_is_gone_is_named() {
         let mut report = crate::shard::run(0);
         let mut says = |round, answer| {
-            report.checked.records = counted(round, answer);
+            report.checked.records = counted(round, answer).into();
             report.new_voters()
         };
         let judged = |answers| IncomingJudged {

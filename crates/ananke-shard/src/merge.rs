@@ -352,6 +352,9 @@ pub enum Refusal {
     NotLive,
     /// One of the two has a change of its voters in flight.
     Changing,
+    /// R has a split that is open on its leader's node (SHARD.md §5).
+    // D-262
+    SplitOpen,
     /// The voter sets differ. The operator learns both, and so which replica to move (D-208).
     Voters {
         /// L's voters.
@@ -371,12 +374,15 @@ pub enum Refusal {
 /// that takes effect first moves L's end or raises R's generation, so [`begin`] or [`subsume`] applies as
 /// nothing.
 ///
+/// A split that has taken effect can still be open (SHARD.md §5), and then the range neither merges nor is
+/// frozen. `right_open` says so of R. L's leader asks its own node of L before it asks anybody of R.
+///
 /// # Errors
 ///
 /// Why not.
 pub fn request(
     (left, left_changing): (&RangeDescriptor, bool),
-    (right, right_changing): (&RangeDescriptor, bool),
+    (right, right_changing, right_open): (&RangeDescriptor, bool, bool),
     bound: Option<u64>,
     rules: Rules,
 ) -> Result<MergeBegin, Refusal> {
@@ -391,6 +397,9 @@ pub fn request(
     }
     if left_changing || right_changing {
         return Err(Refusal::Changing);
+    }
+    if right_open {
+        return Err(Refusal::SplitOpen);
     }
     if rules.hold(Rule::SameVoters) && !same(&left.voters, &right.voters) {
         return Err(Refusal::Voters {
@@ -702,14 +711,21 @@ impl Question {
         self.changing = Some(changing);
     }
 
-    /// The answer, with R's descriptor as it stands, or nothing where the question has ended. `term` is the
-    /// one in which that read was confirmed, or nothing where this node leads R no more. A look that was
-    /// not taken counts against going on.
+    /// The answer, with R's descriptor as it stands, or nothing where the question has ended. `open` says
+    /// whether the leader's node has a split of R open, looked at after the descriptor: so it speaks of every
+    /// split that the descriptor has behind it. `term` is the one in which that read was confirmed, or
+    /// nothing where this node leads R no more. A look that was not taken counts against going on.
     #[must_use]
-    pub fn answer(self, right: RangeDescriptor, term: Option<u64>, rules: Rules) -> Option<Status> {
+    pub fn answer(
+        self,
+        (right, open): (RangeDescriptor, bool),
+        term: Option<u64>,
+        rules: Rules,
+    ) -> Option<Status> {
         self.goes_on(term, rules).then(|| Status {
             frozen: self.frozen.unwrap_or(false),
             changing: self.changing.unwrap_or(true),
+            open,
             right,
         })
     }
@@ -722,8 +738,66 @@ pub struct Status {
     pub frozen: bool,
     /// After that look, the leader's core had a change in flight.
     pub changing: bool,
+    /// The leader's node had a split of R open (SHARD.md §5).
+    // D-262
+    pub open: bool,
     /// R's descriptor after both looks.
     pub right: RangeDescriptor,
+}
+
+/// A range's whole answer to `MergeStatus`. The range cannot tell whether it is asked as R, or as the one
+/// that holds L's records, since the read names the attempt alone. So it says both.
+// D-259
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Standing {
+    /// How the range stands as R.
+    pub status: Status,
+    /// Whether its table holds the record that the attempt was given up ([`AbortRecord`]).
+    pub given_up: bool,
+}
+
+impl Standing {
+    /// The answer's bytes: one for the four facts, and the descriptor.
+    #[must_use]
+    pub fn encode(&self) -> Bytes {
+        let facts = [
+            self.status.frozen,
+            self.status.changing,
+            self.given_up,
+            self.status.open,
+        ];
+        let facts = facts
+            .iter()
+            .rev()
+            .fold(0, |byte, fact| (byte << 1) | u8::from(*fact));
+        let mut bytes = vec![facts];
+        bytes.extend_from_slice(&self.status.right.encode());
+        bytes.into()
+    }
+
+    /// The answer in `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidData` where the bytes are no answer of this kind.
+    pub fn decode(mut bytes: Bytes) -> io::Result<Self> {
+        let facts = match bytes.first() {
+            Some(&facts) if facts < 16 => facts,
+            _ => {
+                let what = "no answer to how a range stands in a merge";
+                return Err(io::Error::new(io::ErrorKind::InvalidData, what));
+            }
+        };
+        Ok(Self {
+            status: Status {
+                frozen: facts & 1 != 0,
+                changing: facts & 2 != 0,
+                open: facts & 8 != 0,
+                right: RangeDescriptor::decode(bytes.split_off(1))?,
+            },
+            given_up: facts & 4 != 0,
+        })
+    }
 }
 
 /// What a coordinator does next. It repeats a command until it reads the effect. A copy applies as
@@ -779,7 +853,7 @@ pub struct Coordinator {
     index: Option<u64>,
     /// R's descriptor at `f`, once an answer lets the merge go on.
     frozen: Option<RangeDescriptor>,
-    /// R was read with another generation or other voters.
+    /// R was read with another generation or other voters, or with a split open before it was frozen.
     refused: bool,
     merge_proposed: bool,
     abort_proposed: bool,
@@ -835,6 +909,11 @@ impl Coordinator {
     /// in flight after that, and is still what `MergeBegin` named. An R with another generation or other
     /// voters never comes back to them, so the attempt is given up. On any other answer the coordinator
     /// asks again.
+    ///
+    /// Nor does it go on where R's leader has a split of R open. That leader proposes no `Subsume`, and the
+    /// split can stay open there for as long as it leads. It can be so only where another node leads R than
+    /// the one that answered L's leader before the attempt. If R is frozen for this attempt the answer does
+    /// not count: whoever proposed the `Subsume` knew that the split had closed, and to close is for good.
     pub fn heard(&mut self, status: &Status, left: &RangeDescriptor, rules: Rules) {
         let right = &status.right;
         let mut frozen_here = false;
@@ -847,7 +926,7 @@ impl Coordinator {
         let as_named = right.range.get() == self.right
             && right.generation == self.right_generation
             && (!rules.hold(Rule::SameVoters) || same(&right.voters, &left.voters));
-        if !as_named {
+        if !as_named || (status.open && !frozen_here) {
             self.refused = true;
         } else if frozen_here && status.frozen && !status.changing {
             self.frozen = Some(right.clone());

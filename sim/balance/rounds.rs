@@ -114,7 +114,7 @@ impl Round {
                 TraceEvent::MessageSent {
                     from, to, payload, ..
                 } => {
-                    let asked = RangedRequest::decode(payload.clone());
+                    let asked = RangedRequest::decode(payload.bytes().clone());
                     if asked.is_ok_and(|asked| asked.request.command == Command::NodeSummary) {
                         let last = open.get(from).map(|(at, _): &(usize, _)| rounds[*at].at);
                         if last.is_none_or(|last| record.at >= last + EVERY / 2) {
@@ -132,7 +132,7 @@ impl Round {
                         continue;
                     };
                     let round = &mut rounds[*at];
-                    let Some(told) = summary(payload.clone()) else {
+                    let Some(told) = summary(payload.bytes().clone()) else {
                         continue;
                     };
                     for said in told.replicas.iter().filter(|said| said.leads) {

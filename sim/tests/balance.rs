@@ -2,11 +2,12 @@
 //! the leaders spread out from one node, whatever happens to range 0's leader or to another node
 //! meanwhile, and then the cluster rests. And on five nodes, two of them empty at first: replicas and
 //! leaders spread out to those (Q30).
-// D-256
+// D-257
 
 use std::time::Duration;
 
 use ananke_env::RebalancePhase;
+use ananke_shard::movement::PATIENCE;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::balance::rounds::{Ahead, Round};
 use ananke_sim::balance::{Report, Shape, five, grown, run};
@@ -126,10 +127,10 @@ fn a_leader_goes_to_a_node_that_was_no_bootstrap_node() {
 }
 
 /// How many seeds each run on a cluster that has grown has: a fortieth of the tier, and at the gate
-/// all twenty. The night runs 250. One seed takes 3.6 to 6.6 CPU seconds (52111666920), so with a
-/// tenth of the tier these five tests would add an eighth to the night. The bounds below were
-/// measured on more: on 1,000 seeds of each shape, and where the destination crashes on 945, the
-/// first 600 among them (52110530047).
+/// all twenty. The night runs 250. One seed takes 3.6 to 6.6 CPU seconds (52111666920), and 0.6 where
+/// the run ends early (52128130140), so with a tenth of the tier these six tests would add an eighth
+/// to the night. The bounds below were measured on more: on 1,000 seeds of each shape, and where the
+/// destination crashes on 945, the first 600 among them (52110530047).
 fn grown_share() -> u64 {
     (seeds() / 40).max(seeds().min(20))
 }
@@ -147,8 +148,8 @@ fn grown_share() -> u64 {
 /// | it crashes, and is back after 10 s | 15.6 s | 12.1 s |
 /// | it crashes, and is back within half a second | 20.8 s | 16.4 s |
 ///
-/// On 1,000 seeds with an earlier rebalancer the first four took 21.7, 20.1, 22.1 and 20.1 s at most
-/// (52096316403). The bound is 35 % longer than the longest of all.
+/// On 1,000 seeds with an earlier rebalancer the first four took 21.7, 19.7, 22.1 and 20.1 s at most
+/// (52096316403, 52123411539). The bound is 35 % longer than the longest of all.
 ///
 /// A run takes long if nodes 4 and 5 lead ranges early (52110530047). A move of such a range takes
 /// part at both nodes, and each of them takes part in two at most, so fewer than four go at once. In
@@ -165,6 +166,16 @@ const GIVEN_UP: usize = 6;
 /// were done where the node was away for 1.5 s at most, and none from 1.9 s on, and no more than
 /// three seeds in a row had the same end (52096316403, 52110530047).
 const BOTH_ENDS: usize = 10;
+
+/// From how many seeds on both others have led the range next where its leader crashes. The move was
+/// done on 496 of 1,000 seeds and given up on 504, and no more than nine in a row had the same end
+/// (52123411539).
+const BOTH_LEAD: usize = 20;
+
+/// How long the run of a rebalancer that never asks again goes on after the node's return. The bound
+/// on a move is 4 s (D-234). On each of 1,000 seeds they began to run at the node's return
+/// (52123411539), and the trace's next record after them names the move.
+const NEVER: Duration = Duration::from_millis(4_100);
 
 /// Two empty nodes join three that hold everything: each of the five ends with 36 replicas and 12
 /// leaders, give or take one, and rests.
@@ -202,10 +213,11 @@ fn struck(
         let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
         let (moved, taken) = (report.struck_move(), report.taken());
         println!(
-            "S {shape:?} {seed} settled {:?} moves {} given up {} taken in {taken:?} {moved:?}",
+            "S {shape:?} {seed} settled {:?} moves {} given up {} taken in {taken:?} left {} {moved:?}",
             report.settled_in().map(|after| after.as_millis()),
             report.moves().len(),
             report.abandoned(),
+            moved.is_some_and(|moved| has_left(&report, &moved)),
         );
         let why = || format!("seed {seed}: {shape:?} struck {moved:?}, taken in {taken:?}");
         let struck_as_said = || also(&report).then_some(()).ok_or_else(why);
@@ -218,29 +230,83 @@ fn struck(
     ends
 }
 
-/// A leader crashes that has just taken a move, and the change goes with it (D-032). The task asks
-/// the range's next leader for the same move, and it is done.
-#[test]
-fn a_move_that_went_with_its_leader_is_asked_for_again() {
-    struck(grown::Shape::Leader, |report| {
-        let done = |moved: grown::Moved| matches!(moved.ended, Some((_, RebalancePhase::Done)));
-        let taken = report.taken();
-        let twice = taken.len() == 2 && taken[0] < taken[1];
-        report.struck_move().is_some_and(done) && twice && report.lost() > 0
-    });
+/// Whether the replica that `moved` was to take away is gone from its node at the end of the run.
+fn has_left(report: &grown::Grown, moved: &grown::Moved) -> bool {
+    let voters = report.voters();
+    let voters = voters.get(&moved.range);
+    voters.is_some_and(|voters| !voters.contains(&moved.from))
 }
 
-/// The node that a replica goes to crashes while it is fed. The move is done if the node is back
-/// soon, and given up if it is not, and the runs show both.
+/// Some of the moves that `shape` struck were done and others were given up, from `enough` seeds on.
+fn both_ends(shape: grown::Shape, ends: &[Option<RebalancePhase>], enough: usize) {
+    let count = |how| ends.iter().filter(|end| **end == Some(how)).count();
+    let done = count(RebalancePhase::Done);
+    let given_up = count(RebalancePhase::Abandoned);
+    println!("S {shape:?} in all: done {done}, given up {given_up}");
+    let both = done > 0 && given_up > 0;
+    assert!(
+        both || ends.len() < enough,
+        "{shape:?}: {done} moves done and {given_up} given up"
+    );
+}
+
+/// A leader crashes that has just taken a move, and the change goes with it (D-032). One of the two
+/// others leads next, and which one decides how the move ends. The voter that stays is asked for the
+/// same move, takes it, and it is done. The one whose replica is to go is not asked to take itself
+/// out: the move is given up at once, and the range has to be handed over first.
+#[test]
+fn a_move_that_went_with_its_leader_is_asked_for_again() {
+    let ends = struck(grown::Shape::Leader, |report| {
+        let Some(moved) = report.struck_move() else {
+            return false;
+        };
+        let taken = report.taken();
+        let as_led = match moved.ended {
+            Some((_, RebalancePhase::Done)) => taken.len() == 2 && taken[0] < taken[1],
+            Some((at, RebalancePhase::Abandoned)) => {
+                let at_once = at < moved.began + PATIENCE;
+                taken.len() == 1 && at_once && report.led_at_its_end() == Some(moved.from)
+            }
+            _ => false,
+        };
+        as_led && report.lost() > 0
+    });
+    both_ends(grown::Shape::Leader, &ends, BOTH_LEAD);
+}
+
+/// SHARD.md §10's `MoveNeverRetried` in the same runs: the rebalancer waits without end for the
+/// change that went with its leader, and the bound on a move (D-234) names that move.
+#[test]
+fn a_rebalancer_that_never_asks_again_is_caught() {
+    let variants = RangeVariants::of(&[RangeVariant::MoveNeverRetried]);
+    let runs = sweep(grown_share(), |seed| {
+        let report = grown::run(seed, grown::Shape::Leader, variants, NEVER);
+        let moved = report.struck_move().expect("the shape struck a move");
+        let taken = report.taken();
+        let said = report.check(GROWN_BOUND).err().unwrap_or_default();
+        println!(
+            "N {seed} calm {:?} taken in {taken:?} {moved:?}",
+            report.calm
+        );
+        let grown::Moved {
+            range, from, to, ..
+        } = moved;
+        let it = format!("began to move range {range} from node {from} to node {to} at");
+        let named = said.contains("move bound: ") && said.contains(&it);
+        let waits = taken.len() == 1 && moved.ended.is_none();
+        let why = || format!("seed {seed}: taken in {taken:?}, {moved:?}: {said}");
+        (named && waits).then_some(()).ok_or_else(why)
+    });
+    verdict(&runs).expect("the bound on a move names the one that went with its leader");
+}
+
+/// The node that a replica goes to crashes while it is fed: it has made the replica, and has no data
+/// of the range yet. The move is done if the node is back soon, and given up if it is not, and the
+/// runs show both.
 #[test]
 fn a_move_to_a_node_that_crashes_has_an_end() {
-    let ends = struck(grown::Shape::Destination, |report| {
-        report.struck_move().is_some()
-    });
-    for how in [RebalancePhase::Done, RebalancePhase::Abandoned] {
-        let seen = ends.contains(&Some(how));
-        assert!(seen || ends.len() < BOTH_ENDS, "no move ended as {how:?}");
-    }
+    let ends = struck(grown::Shape::Destination, grown::Grown::was_fed);
+    both_ends(grown::Shape::Destination, &ends, BOTH_ENDS);
 }
 
 /// Range 0's leader goes with four changes in flight, as `shape` says. Another node's rebalancer takes
@@ -248,7 +314,8 @@ fn a_move_to_a_node_that_crashes_has_an_end() {
 /// each change is over within the bound on a move, and the next office begins something. The bound is
 /// 4 s (D-234), and the last of the four was over 480 ms after the strike at most, on 600 seeds of each
 /// shape (52134889927, 52136788065, 52136962199).
-fn another_takes_over(shape: grown::Shape) {
+/// And `also` is asked of the run.
+fn another_takes_over(shape: grown::Shape, also: impl Fn(&grown::Grown) -> bool + Sync) {
     let runs = sweep(grown_share(), |seed| {
         let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
         let struck = report.struck.expect("the office is struck");
@@ -267,30 +334,41 @@ fn another_takes_over(shape: grown::Shape) {
         );
         report.check(GROWN_BOUND)?;
         let said = |what| format!("seed {seed}: {what}");
-        report.taken_over().map_err(said)
+        report.taken_over().map_err(said)?;
+        let (moved, went) = (report.struck_move(), report.office_went());
+        let why =
+            || format!("seed {seed}: {shape:?} struck {moved:?}, and the office went {went:?}");
+        also(&report).then_some(()).ok_or_else(why)
     });
     verdict(&runs).expect("another rebalancer takes over, and the cluster rests");
 }
 
 /// It is cut off, and goes on as the old office until it learns that it leads no more. Then it says
-/// that it gives its moves up.
+/// that its office has ended and that it gives its moves up, the last one that it began among them.
 #[test]
 fn an_office_that_ends_leaves_no_move_without_an_end() {
-    another_takes_over(grown::Shape::Office);
+    another_takes_over(grown::Shape::Office, |report| {
+        let ended = report.struck_move().and_then(|moved| moved.ended);
+        let given_up = matches!(ended, Some((_, RebalancePhase::Abandoned)));
+        given_up && report.office_went().is_some()
+    });
 }
 
 /// It crashes and stays away. Nobody says how its moves end.
 #[test]
 fn a_rebalancer_that_crashes_leaves_no_change_without_an_end() {
-    another_takes_over(grown::Shape::Crash);
+    another_takes_over(grown::Shape::Crash, |_| true);
 }
 
 /// It crashes and is back within half a second. It knows nothing of its moves then, and may lead range
 /// 0 again.
 #[test]
 fn a_rebalancer_that_is_soon_back_finds_what_it_had_begun() {
-    another_takes_over(grown::Shape::Back);
+    another_takes_over(grown::Shape::Back, |_| true);
 }
+
+/// Whether a round is one that a pinned run is there for.
+type Moment<'a> = &'a (dyn Fn(&Round) -> bool + Sync);
 
 /// Three runs in which meta is behind a range's leader in the very round in which a rebalancer begins
 /// a move. The leader's word is what it goes by, and every check of the shape holds. A share of a tier
@@ -315,7 +393,7 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
         let other = ahead.any(|(range, how)| *how == what && !round.began.contains(range));
         other && !round.began.is_empty()
     };
-    let pins: [(grown::Shape, u64, &(dyn Fn(&Round) -> bool + Sync)); 3] = [
+    let pins: [(grown::Shape, u64, Moment<'_>); 3] = [
         (grown::Shape::Crash, 6, &itself),
         (grown::Shape::Crash, 4, &|round| {
             beside(round, Ahead::Unapplied)

@@ -356,7 +356,7 @@ fn a_replica_is_there_at_the_next_start_or_was_left() {
 /// Clause 6 behind a removal that the trace has: every later start of node 4 finds its mark of
 /// range 6 at never, and the node has no replica of the range again, made or found. The loss of
 /// its engine takes nothing of that.
-// D-255
+// D-256
 #[test]
 fn a_range_that_has_ended_does_not_come_back() {
     let start = |ranges: &[u64], at: u64| restated_leaving(4, ranges, &[(6, at)]);
@@ -410,7 +410,7 @@ fn a_range_that_has_ended_does_not_come_back() {
 /// Clause 6 where a crash comes between the mark at never and the deletion: the replica stands
 /// beside its mark, at one start or at many, until it goes. From there on it is gone for good. A
 /// node that lost its engine meanwhile has lost the replica with it, and its start makes none.
-// D-255
+// D-256
 #[test]
 fn a_replica_beside_its_mark_at_never_waits_for_its_removal() {
     let start = |ranges: &[u64]| [crashed(4), restated_leaving(4, ranges, &[(6, NEVER)])];
@@ -440,7 +440,7 @@ fn a_replica_beside_its_mark_at_never_waits_for_its_removal() {
 /// node 4, and the start states it over range 6's keys. Then range 6 has ended, and the mark that
 /// the start names is at never. A lower one is that of a collection, which leaves range 5 as it
 /// was.
-// D-255
+// D-256
 #[test]
 fn a_start_that_shows_a_cut_merge_finds_the_mark_at_never() {
     let starts = |what: &str, stands: &[TraceRecord], breaks: Option<(u64, u64)>| {
