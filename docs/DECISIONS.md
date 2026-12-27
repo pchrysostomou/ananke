@@ -36401,6 +36401,9 @@ before the hold. The whole hold may be no longer than an install's (D-237).
 **Amended by D-255.** A replica that stands in the way of a new one is asked about after one
 timeout, and not after ten.
 
+**Amended by D-259.** An answer of the replica's own generation is proof in any state. Only a
+merge's entries move the state within a generation, and they change no voter.
+
 ---
 
 ## D-214 — A split's apply leaves what its node already holds of the right half, and an install into a placeholder asks the overlap rule once more before its switch (SHARD.md §5, §8; #248, window 1; amends D-107, D-109, D-116, D-138, D-141 and D-142; decided under the owner's delegation)
