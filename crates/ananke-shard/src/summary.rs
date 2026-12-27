@@ -68,7 +68,8 @@ pub struct ReplicaSummary {
     /// term is right.
     pub term: Term,
     /// The generation of the last descriptor that it has applied, 0 where it has applied none. If
-    /// the replica leads its range, a record of the range with an earlier one is old.
+    /// the replica leads its range, a record of the range with an earlier one is old. If it is not
+    /// `changing` either, that descriptor has the voters in force.
     // PROPOSED(D-NNN)
     pub generation: u64,
     /// Whether it leads its range. It says so of itself, by its own role, and not of the leader
@@ -76,9 +77,12 @@ pub struct ReplicaSummary {
     pub leads: bool,
     /// Whether it is quarantined: a re-seed built its store, and it never votes (D-035).
     pub quarantined: bool,
-    /// Whether a change of voters is under way as this replica knows it
-    /// ([`Raft::changing`](ananke_raft::Raft::changing)). A follower that is behind can say so
-    /// after the change has ended.
+    /// Whether a change of voters is under way as this replica knows it: until it has applied the
+    /// change's last configuration. [`Raft::changing`](ananke_raft::Raft::changing) ends with the
+    /// commit, and the descriptor moves only with the apply, which is a task of its own. An answer
+    /// between the two would say that nothing is under way, at the generation of the voters before.
+    /// A follower that is behind can say so after the change has ended.
+    // PROPOSED(D-NNN): until the apply, and not until the commit.
     pub changing: bool,
     /// The voter that leaves and the one that comes in its place, if the replica leads its range and
     /// the change under way swaps one for the other. A leader does not know the first any more once
@@ -163,7 +167,7 @@ impl NodeSummary {
                 generation,
                 leads: core.role() == Role::Leader,
                 quarantined: core.quarantined(),
-                changing: core.changing(),
+                changing: core.changing() || core.membership_index() > core.applied(),
                 swaps: swapped(core),
                 handing_over: core.handing_over(),
                 live,
@@ -534,18 +538,23 @@ mod tests {
         assert!(said(leader, LIVE_AT_7).expect("held").leads);
     }
 
-    /// A change is under way until its last configuration is committed as the replica knows it,
-    /// long after its leader has put the joint entry in the log and is catching nobody up.
+    /// A change is under way until the replica has applied its last configuration, long after its
+    /// leader has put the joint entry in the log and is catching nobody up. The commit is not the
+    /// end of it: the descriptor, and with it the generation in the answer, moves with the apply.
     #[test]
-    fn a_change_is_under_way_until_its_last_configuration_is_committed() {
+    fn a_change_is_under_way_until_its_last_configuration_is_applied() {
         let plain = || Payload::Config(Configuration::of(&[ME, OTHER, ServerId(4)]));
-        for (commit, changing) in [(0, true), (1, false)] {
+        for (commit, applied, changing) in [(0, 0, true), (1, 0, true), (1, 1, false)] {
             let mut follower = core(RangeId(2), &[ME, OTHER, ServerId(3)], false);
             follower.step(append(plain(), commit));
+            follower.step(Input::Applied(applied));
             assert!(follower.change_in_flight().is_none());
             assert_eq!(follower.membership_index(), 1);
+            // The core itself, which a split and a next change ask, goes by the commit.
+            assert_eq!(follower.changing(), commit == 0);
             let said_by = said(follower, LIVE_AT_7).expect("held");
-            assert_eq!(said_by.changing, changing, "commit {commit}");
+            let at = format!("commit {commit}, applied {applied}");
+            assert_eq!(said_by.changing, changing, "{at}");
         }
         // The other end: a leader that is still catching the new voter up.
         let mut leader = core(RangeId(2), &[ME], false);

@@ -34,6 +34,11 @@ const INSTALLS: Duration = Duration::from_millis(118);
 /// is traced at the deletion's switch, and the node's tables are changed when the engine has
 /// ended it. Asked every millisecond on 20 seeds, a node named it for up to 4.98 ms.
 const LEAVES: Duration = Duration::from_millis(7);
+/// How long after the event of its apply the node may still say that a change is under way whose
+/// last configuration it was: the `apply` task tells the core, which takes it in a step of its own.
+/// The generation has moved by then.
+// PROPOSED(D-NNN)
+const TELLS: Duration = Duration::from_millis(0);
 
 /// One answer of a node.
 pub(super) struct Told {
@@ -165,6 +170,10 @@ pub(super) struct Replica {
     configured_at: u64,
     voters: Vec<u64>,
     commit: u64,
+    applied: u64,
+    /// When it applied the configuration in force, and so the last one of a change.
+    // PROPOSED(D-NNN)
+    over: Option<Instant>,
     /// The last index of the snapshot that it has. A start takes no more than that as committed,
     /// so a replica can say that a change is under way until its leader has told it of a commit.
     snapshot: u64,
@@ -223,11 +232,17 @@ impl Replica {
                 self.generation = *generation;
                 self.live = *state == RangeState::Live;
             }
-            TraceEvent::RaftRecovered { term, state, .. } => {
+            TraceEvent::RaftRecovered {
+                term,
+                applied,
+                state,
+                ..
+            } => {
                 self.held = true;
                 self.placeholder = false;
                 self.term = *term;
                 self.commit = self.snapshot;
+                self.applied = *applied;
                 self.quarantined = *state != RecoveredAs::Neither;
                 self.leads = false;
                 self.accepted = false;
@@ -261,7 +276,16 @@ impl Replica {
                 self.configured_at = *index;
             }
             TraceEvent::RaftCommit { index, .. } => self.commit = *index,
-            TraceEvent::RaftSnapshot { last_index, .. } => self.snapshot = *last_index,
+            TraceEvent::RaftApply { index, .. } => {
+                self.applied = *index;
+                if self.configured_at == *index {
+                    self.over = Some(at);
+                }
+            }
+            TraceEvent::RaftSnapshot { last_index, .. } => {
+                self.snapshot = *last_index;
+                self.applied = self.applied.max(*last_index);
+            }
             // D-250
             TraceEvent::RaftHandOver { .. } => self.handing_over = true,
             TraceEvent::RaftHandOverEnded { .. } => self.handing_over = self.handed_over,
@@ -303,7 +327,9 @@ impl Replica {
             generation: self.generation,
             leads: self.leads,
             quarantined: self.quarantined,
-            changing: self.accepted || self.joint || self.configured_at > self.commit,
+            changing: self.accepted
+                || self.joint
+                || self.configured_at > self.commit.min(self.applied),
             swaps: self.swaps(),
             handing_over: self.handing_over,
             live: self.live,
@@ -311,7 +337,8 @@ impl Replica {
     }
 
     /// Whether `said` is what the node should say of it at `at`. While a request to hand over is in
-    /// the node, either word is right. So it is for [`MAKES`], [`INSTALLS`] and [`LEAVES`].
+    /// the node, either word is right. So it is for [`MAKES`], [`INSTALLS`], [`LEAVES`] and
+    /// [`TELLS`].
     fn agrees(&self, range: u64, said: Option<ReplicaSummary>, at: Instant) -> bool {
         let just = |since: Option<(Instant, Duration)>| {
             since.is_some_and(|(since, within)| at.duration_since(since) <= within)
@@ -322,12 +349,13 @@ impl Replica {
         if self.gone() && said == Some(self.named(range)) {
             return just(self.left.map(|left| (left, LEAVES)));
         }
-        let word = self.word(range);
-        let took = word.map(|word| ReplicaSummary {
-            handing_over: true,
+        let told = just(self.over.map(|over| (over, TELLS)));
+        let either = |(word, said): (ReplicaSummary, ReplicaSummary)| ReplicaSummary {
+            handing_over: word.handing_over || (self.asked && said.handing_over),
+            changing: word.changing || (told && said.changing),
             ..word
-        });
-        word == said || (self.asked && took == said)
+        };
+        self.word(range).zip(said).map(either) == said
     }
 
     /// How `said` differs from what the node should say of it at `at`.
@@ -400,6 +428,7 @@ fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftChangeGivenUp { range, .. }
         | TraceEvent::RaftConfig { range, .. }
         | TraceEvent::RaftCommit { range, .. }
+        | TraceEvent::RaftApply { range, .. }
         | TraceEvent::RaftSnapshot { range, .. }
         | TraceEvent::RaftHandOver { range, .. }
         | TraceEvent::RaftHandOverEnded { range, .. }
