@@ -48131,8 +48131,9 @@ above. What follows held on all of 1,000 seeds, and the test's bounds on
 
 - **#220 itself.** R's leader loses its store, another voter is behind the split, and the one that is left has R. It leads R 149 ms after
 the loss at the median and 206 ms at most, with a placeholder's vote. A client's first write to R is answered after 574 ms at the median and
-766 ms at most. On the 10,000 seeds the longest are 208 ms and 806 ms. The test asserts 500 ms and 1,500 ms. Under `PlaceholderNeverVotes` R
-has no leader in the eight seconds that the run goes on.
+766 ms at most. On the 10,000 seeds the longest are 208 ms and 806 ms, and on the tree that joins D-249 to D-254 209 ms and 777 ms ([the
+night](https://github.com/pchrysostomou/ananke/actions/runs/52097981830)). The test asserts 500 ms and 1,500 ms. Under
+`PlaceholderNeverVotes` R has no leader in the eight seconds that the run goes on.
 - **A vote that is lost.** Two candidates ask one placeholder in one term, with a restart of its node between them, or the split's apply.
 The correct node votes for the first alone. Under `PlaceholderVoteNotDurable` and `ReplicaForgetsPromise` two servers lead R in one term.
 Under the second one, on 8 of the 1,000 seeds, the first of the two led before the crash. On seed 83 node 1 led term 2 by the vote of node 2's
@@ -48506,6 +48507,18 @@ Seeds 0 to 9,999, the full check ([run](https://github.com/pchrysostomou/ananke/
 | d, back | 1,079 | 705 | 1,274 | 1,500 |
 | c, a split refused | not drawn | | 1,156 | 216,000 |
 
+On the tree that joins D-249 to D-254 the same seeds draw the same moves, and reach them so ([the
+night](https://github.com/pchrysostomou/ananke/actions/runs/52097981830)):
+
+| | drawn on | reached on | on all seeds | a hundred seeds miss it once in |
+|---|---|---|---|---|
+| a, after a split | 2,229 | 1,033 | 1,562 | 54,000 |
+| b, the leader lost | 1,073 | 849 | 1,354 | 7,100 |
+| d, back | 1,079 | 712 | 1,176 | 1,600 |
+| c, a split refused | not drawn | | 910 | 14,000 |
+
+(c) came on 78 of the first 1,000 seeds there, and not on 104. That is still above the bar of 67, so it needs no draw.
+
 On (d) the table counts both ways to it. A plain move never brings a range back, so it reaches (d) only by a move that
 came to nothing and was begun again. Of the 105 seeds below 1,000 that draw `Kind::Back`, 67 come to (d): 58 give the
 range back to the node that it had left, and 9 only begin a failed move again
@@ -48548,7 +48561,13 @@ seconds at 10,000 seeds, by D-206's recipe on three machines
   so 41.9 ms are left. But **one hold on a seed that is not asked is past the bound**: 382.2 ms, on seed 2614. Its
   node held range 43 at 8,513.9 ms. The turn is 8,528.0, where a take from before the hold ended. Two takes that began
   in the hold stood before the deletion too, and ended at 8,679.3 and 8,819.3. The deletion came at 8,910.0. The node
-  did nothing wrong, and #412 describes this case.
+  did nothing wrong, and #412 describes this case. On the tree that joins D-249 to D-254 the night has 7,104 holds, and
+  294 of them waited behind another job. Seed 1549's hold lasts 169.8 ms from its turn there, and seed 2614 has none
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52107411256)). The longest is 469.0 ms by the node's
+  clock, on seed 1962, which the check is not asked of either. That node held range 35 at 8,715.8 ms, and its turn is
+  8,726.5. Takes of four other ranges stood before the deletion and ended at 8,804.0, 8,876.7, 8,958.6 and 9,034.6. The
+  deletion came at 9,073.9. The clock runs 35 % fast, so in true time it is 347 ms. It is the case of #412 again. How
+  much room is left on the seeds that are asked, the night does not print. All of them are within the 300 ms.
 - **The variants**, at 1,000 seeds with the plain move and with these
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51958723401)): of the thirteen that print a rate none is
   caught clearly less often. `RefuseOneRangeOnly` lost the most, from 314 to 306, and `RefillNotResent` gained the
@@ -48758,8 +48777,12 @@ alone, for the tier before a merge runs this file at 100
   leader in the circle until it is updated.
 - **The rule between two files** is held by the test of late chunks alone. With a receiver that takes any file between
   two, 5 of its 292 cases never end, and the thousand draws of the bad wire do not meet that order.
-- **`SharedSnapshotDir`** was caught on 2 of 10,000 seeds in the last night of `main`. A thousand seeds cannot show
-  whether this change makes that rarer. The night of the pull request can.
+- **`SharedSnapshotDir`** was caught on 2 of 10,000 seeds of the raft sweep in the last night of `main`, on 5 in the
+  first night of this branch, which had D-249 to D-253 and not this rule, and on 1 with it, seed 3404 ([the
+  night](https://github.com/pchrysostomou/ananke/actions/runs/52097981830)). So few catches do not show whether the rule
+  makes it rarer. What fell is the sign of D-043, the same answer over and over after such a stream: 16,480 times, then
+  492, and now 58. The node's sweep is what catches this variant: on 287 of 1,000 seeds, and on 330 in `main`'s night,
+  which is 2.1 standard errors.
 - **The rule on resets.** A leader that reads the number out of an answer from an earlier term passes it, and one of its
   two resets was named before. On 1,000 seeds no such answer carried another number than the leader had. And on paper
   the rule can blame a correct leader, if the answer that an install is done waits in the leader's `snapshot` task
