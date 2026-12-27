@@ -50833,4 +50833,66 @@ than a thousand ranges were run, and on three nodes and not ten. The costs are f
 
 ---
 
-_Next entry: D-271. Add one before implementing anything not covered above._
+## D-NNN — A node says what each of its rounds was, if it is asked to, and a round makes one frame for a node and one more for each persist (Stage E, L5; SHARD.md §4, §8, §12 and Q12; follows D-073, D-248, D-264 and the entry before this one; decided under the owner's delegation)
+
+Whatever a node has for another one at one moment leaves in one frame, however many ranges have something to say.
+That is what Phase 3 has in place of coalesced heartbeats (Q12). The entry before this one reads it off the wire, in a
+window in which nobody writes. Q12 asks for it in every round of a node's loop, and no trace said what a round was:
+the node counted the frames of its rounds for its unit tests alone (D-073).
+
+**The event** is `NodeRound`, with the node, the persists that the round submitted, and the frames that it made for
+each other node. A round is a tick's steps, or the messages that had come. It is traced once the last of its persists
+has resolved, so what left behind them is in it. A round that sent nothing and wrote nothing is not traced, and
+neither is one that a crash cuts off. A snapshot's chunks are in no round: another task sends them.
+
+**Only a node that is asked to traces its rounds** (`ServerConfig::trace_rounds`, off everywhere else). At rest it has
+three hundred of them a second, whatever number of ranges it holds, so three nodes add 900 records to the 3,310 of a
+lean second. The scenario with many ranges asks for them always. Every other run is record for record what it was: 200
+seeds each of 185 kinds of run have one hash before and after, 37,000 in all (before: run
+[52182376061](https://github.com/pchrysostomou/ananke/actions/runs/52182376061), after: runs
+[52180727185](https://github.com/pchrysostomou/ananke/actions/runs/52180727185) and
+[52181033728](https://github.com/pchrysostomou/ananke/actions/runs/52181033728)).
+
+**The rule** (`invariants/rounds.rs`), asked wherever a trace has the event: *a round makes at most one frame for a
+node, and one more for each persist that it submitted.* A round flushes once before its sync and once more as each of
+its persists resolves (Q41), and a flush makes one frame for a node. What does not fit under the limit of a frame
+waits for the next flush, so the rule has no exception. On the scenario the count is held against the wire too: in the
+quiet window the rounds of each node made just as many frames for each other node as went over the network.
+
+**The instrument** is `FrameForEachMessage`, a node that gives each message a frame of its own. The rule names it on
+every seed. All 64 bits of the node's set were taken, so `NodeVariants` and `RangeVariants` are 128 bits wide now, in
+a commit of its own.
+
+**What the rounds of a node are.** Three nodes, lean traces, ten seeds for each size and four for the largest (run
+[52179890278](https://github.com/pchrysostomou/ananke/actions/runs/52179890278)):
+
+| ranges | rounds of a node in a second at rest | records of a run | rounds among them | those that wrote | persists of one round, at most | rounds with more than one frame for a node |
+|---|---|---|---|---|---|---|
+| 10 | 200 to 250 | 19,182 to 21,723 | 2,842 to 3,365 | 291 to 345 | 2 to 3 | 2 to 5 |
+| 100 | 300 | 37,663 to 39,621 | 4,804 to 4,973 | 949 to 1,015 | 10 to 15 | 17 to 24 |
+| 300 | 300 | 88,351 to 92,374 | 7,596 to 7,684 | 2,547 to 2,607 | 31 to 41 | 21 to 35 |
+| 1,000 | 300 | 405,667 to 421,043 | 17,306 to 17,529 | 8,171 to 8,215 | 109 to 113 | 26 to 45 |
+
+- *At rest no round writes*, and a node makes 200 frames a second for each other one, half of them heartbeats. So the
+  figure of SHARD.md §4 holds round by round.
+- *A round that writes much sends much.* With a thousand ranges one round submits up to 113 persists. Each of them
+  resolves by itself and has a flush of its own, and the most frames that a round made for one node are as many as the
+  most persists of a round. That is what §4 left to be measured. It is rare: 26 to 45 rounds of the 17,000 of such a
+  run made more than one frame for a node at all, and none came to the one more that the rule allows.
+
+**The proof.** In the node: P `a_traced_round_says_its_persists_and_its_frames`, four breaks (runs
+[52175558358](https://github.com/pchrysostomou/ananke/actions/runs/52175558358) and
+[52180345411](https://github.com/pchrysostomou/ananke/actions/runs/52180345411)). The fold:
+`a_round_has_a_frame_for_a_peer_for_each_of_its_flushes`, two breaks (run
+[52179859448](https://github.com/pchrysostomou/ananke/actions/runs/52179859448)). On whole runs
+(`sim/tests/scale.rs`): P `a_run_is_the_same_with_its_rounds_and_without`, which takes the rounds out and compares
+every other record; T `a_frame_for_each_message_breaks_the_rule_on_a_round`. The two rows of the night's table were
+weighed in run [52181017777](https://github.com/pchrysostomou/ananke/actions/runs/52181017777) (0.6 and 3.2 s of a
+processor, whatever the tier).
+
+**What is not covered.** Only the scenario with many ranges traces rounds. In every other run the rule has nothing to
+read, and the instrument is seen in none of them. The rule counts frames and not what is in them. A message that the
+outbox drops, because too much waits for one node, is counted in the node and is in no trace (D-073).
+---
+
+_Next entry: D-272. Add one before implementing anything not covered above._
