@@ -50263,4 +50263,123 @@ of D-257's, so with a tenth they would add an eighth to the night. All six are n
 
 ---
 
+## D-NNN — A snapshot stream outlives the office of the leader that opened it (RAFT.md §1, SHARD.md §4, §5; #410; amends D-043, D-049, D-226, D-251 and D-262; after D-238; decided under the owner's delegation)
+
+**What was wrong.** A leader feeds a follower that has no data with a snapshot, in chunks, one of which is outstanding at a time. An
+*office* is the time from a leader's election to the end of its leadership. A follower with no data cannot answer an append, so an
+acknowledged chunk is all that keeps its leader in office (D-049). A stream was known by its leader's term among other things. The
+next office of the same node was therefore another stream: the follower threw away what it had, and the leader opened its files
+anew. After a split one node can hold the only copy of the new range. On a slow disk its office is over before the opening is
+(116 ms against 72 ms at 10 ms a file operation), and so is every office after it. The range never answered again. It lost
+nothing and served nothing stale.
+
+**Decided** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
+
+1. **A stream is known by its range, its sender, the snapshot's last index and term, and the take (D-226).** The leader's term is
+   beside that and says who may send: a replica drops a chunk of a term below its own, as before. A receive slot keeps the term of
+   the last chunk that came for it, and gives way to a leader of a later one, as before.
+2. **What a leader has opened outlives its office.** Of a stream whose office is over nothing is resent, and nothing is counted
+   against the bound on resends. An answer that comes meanwhile moves it and has the next chunk sent, in the term of the office that
+   is over: for the follower that is a chunk which was late on its way, and it drops one of a term below its own. It does nothing
+   to the follower's election timer: the `net` task hands each chunk to the `snapshot` task, and no core sees one. The leader's
+   heartbeats put an election off, and they end with the office.
+   The `snapshot` task sends the chunks and cannot see a core's role, which is the `raft` task's. The node's list of its replicas
+   (D-246) is no help: it is read from the cores each time that a node is asked for it. So the cores write the ranges that they
+   lead, each with its term, into a table that the `snapshot` task reads (`offices.rs`).
+3. **The next office takes the stream over when its core asks for the same snapshot to the same follower.** The chunk that is
+   outstanding goes out at once in the new term, from memory. The follower's answer says where it stands, and one that has no
+   assembly any more says `Restart`. The count of resends begins again. The count of restarts stays, so a checkpoint that no
+   follower can use is still found out, in however many offices. How far the stream has come *for check quorum* begins again too, as
+   it did with a stream of its own: a follower that lost its assembly between two offices keeps the leader in office while it takes
+   the first chunks again.
+4. **An ask that the task comes to after its office is over has one chunk sent all the same,** in the term of that office: it led
+   when it asked. So each office that asks moves the stream by a chunk at least. The task does one thing at a time, and the leader of
+   a range with one copy asks for two streams at once. The first form of this change left the chunk ready for the next office. At
+   30 ms an operation that gave none of 200 seeds a second copy in 30 s, where 15 had one before the change and 33 have one now. At
+   20 ms the last of 200 seeds answered after 26.7 s then, and after 17.4 s now.
+5. **A stream that waits ends** when its replica leaves the node, when a core asks for another snapshot, when the leader gives the
+   server up (D-245), or when no office has used it for ten longest election timeouts, which is 2 s here and the time of D-166 and
+   D-245, counted from its last chunk. Until then it pins its checkpoint as a running one does. Then the checkpoint goes, if nothing else reads it. No core is
+   told, because none that leads now has asked for the stream.
+6. **An answer from before this office moves the stream and is no evidence.** It does not count for check quorum. One that says
+   `Installed` is left: this office's own chunk is answered the same a round trip later, in this office's term.
+7. **The one-group server stays as it is.** It has one range, whose data is on one server alone only where a majority has lost its
+   stores (#44). Otherwise its leader has another voter, which keeps it in office.
+
+**What follows for the names of open splits (D-262).** Each first byte of a file carries the names of the splits that were open at
+the sender when it opened the stream, and a stream that outlives its office keeps them. For one state the list only gets shorter. A
+name too many lets a replica of the parent apply a split first which it has to apply anyway.
+
+**What follows for D-049.** With the rule that an acknowledged chunk counts for nothing (`RefusedNeverCounts`) the range with a long
+stream comes back now, over many offices, where it never did. The test that held the rule by that runs with `StreamOfOneOffice`
+beside it, and the rule alone is held by the number of offices.
+
+**What it does not mend: an office that is over before its first entry is on the disk.** At 30 ms an operation the leader's first
+entry is durable 114 ms after its election, and check quorum asks after 100 ms who has answered. The append goes out in the same
+instant in which the office ends, so nobody can have. A leader on such a disk serves no range, whole or not. A whole range serves
+all the same (200 of 200 seeds, after 1.1 s at most), because another server leads it. A wounded one has none: 33 of 200 seeds had a
+second copy within 30 s, because R's take is asked for only in an office that lasts for a round trip. When
+the first window of check quorum ought to begin is another question (an issue of its own, filed with this change).
+
+**What was not chosen.** A longer office while the leader opens the stream: it moves the threshold and does not take it away.
+A stream that goes on under the next office unasked: a later office's core may have found that the follower needs none.
+
+**The variant** is `StreamOfOneOffice`: the node before this entry, on both ends. With it every run is the run of the
+base, record for record: 200 seeds of each of 100 scenarios, 20,000 runs (the base
+[1](https://github.com/pchrysostomou/ananke/actions/runs/52150066182), [2](https://github.com/pchrysostomou/ananke/actions/runs/52150877487) and
+[3](https://github.com/pchrysostomou/ananke/actions/runs/52156749096), [this change](https://github.com/pchrysostomou/ananke/actions/runs/52156779686)). On an earlier
+base, in 71 scenarios of the node, 132,323 streams were opened, 37,304 installed and 1,954 lost with the office that had opened
+them, so the runs reach what the variant undoes.
+
+**Pins.** The change moves every run in which a stream meets the end of an office. Nineteen tests with pinned seeds were red. Each runs
+its seeds as they were found, with the variant in their list, and asks what they do as things stand. Where one of the first thousand
+seeds has the situation now, the lowest stands beside them. One situation has left the thousand with this change: a voter installed
+past a split that restates it, which 420 and 810 [had](https://github.com/pchrysostomou/ananke/actions/runs/52156719640) and none
+[has](https://github.com/pchrysostomou/ananke/actions/runs/52151667499). A range not asked for a write after the heal is built from seed 1973 now.
+
+**A longer trace for one pair of faults.** `IgnoreIncarnation` with `SharedSnapshotDir` wedges a range, and the run waits to the end of
+the last bound. A stream that outlives its office lets seed 846 live 3.3 s longer: 418,599 records in 33.0 s, over the cap of 400,000.
+Of 1,000 seeds 63 write more than 300,000, and no other more than 400,000
+([run](https://github.com/pchrysostomou/ananke/actions/runs/52151918748)). It is no loop, and 79 % of the records are polls and steps of the clock.
+So this pair has a cap of its own, `PAIR_TRACE_CAP`, 500,000. Every other run keeps the old one.
+
+**What holds it.** Each break is one rule taken out, and is red in the test beside it for that rule's words
+([1](https://github.com/pchrysostomou/ananke/actions/runs/52133731360),
+[2](https://github.com/pchrysostomou/ananke/actions/runs/52135091938), which has every test as it is as well,
+[3](https://github.com/pchrysostomou/ananke/actions/runs/52136100567),
+[4](https://github.com/pchrysostomou/ananke/actions/runs/52140602464)). The tests are of
+`ananke-shard`, the leader's in `install/tests/takes/offices.rs`.
+
+| Rule | Test | Breaks |
+|---|---|---|
+| 1: the term is no part of a stream's name | `a_chunk_of_its_senders_next_office_goes_on_in_the_same_assembly` | the term is part of it; the last chunk is known in one office only |
+| 1: a stream that goes on gets further | `a_stream_gets_further_over_two_offices_of_its_sender` | its slot stands still in the next office |
+| 1: a chunk below the replica's term is dropped | `a_chunk_of_a_term_below_the_replicas_is_dropped_and_the_next_offices_goes_on` | it is staged and answered |
+| 2: the task knows which offices last | `the_table_of_offices_is_as_new_as_the_cores` | no office is ever over; a range that left the node is still led |
+| 2: a stream that waits | `the_next_office_takes_a_stream_over_without_a_file_operation` | it is resent; an answer has nothing sent |
+| 3: the next office takes it over | the same | it is opened anew; its chunk keeps the term it was read in |
+| 3: what an office counts | `a_new_office_counts_its_resends_anew_and_the_restarts_of_all_offices` | the resends of all offices; the restarts of one |
+| 3: how far it has come | `a_new_office_counts_the_chunks_that_its_follower_takes_again` | as far as in the office before |
+| 4: an ask after its office | `an_ask_that_comes_after_its_office_has_one_chunk_sent` | nothing is sent; the store's term in place of the office's |
+| 5: its end | `a_stream_that_no_office_uses_ends_by_its_time_and_its_checkpoint_goes_with_it` | it waits for ever; its checkpoint stays; it goes on for another snapshot |
+| 6: an earlier answer is no evidence | `the_next_office_takes_a_stream_over_without_a_file_operation` | it is; an earlier `Installed` is told |
+| The names of open splits stay the stream's | `a_stream_over_two_offices_names_the_splits_that_were_open_at_its_opening` | a restart of the stream forgets them |
+
+**What it shows.** On 1,000 seeds with one copy on a slow disk, a third at each speed, R answers on every one: after 2.6 s, 5.6 s and 19.7 s at most, at 5, 10
+and 20 ms an operation. On the node before, at 20 ms, it answers within 35 s on 18 of 1,000. A whole range answers on every seed
+within 3.4 s, at 30 ms too ([run](https://github.com/pchrysostomou/ananke/actions/runs/52157930550)). In the sharded sweep, 1,000 seeds, 63 streams were installed in a later office of the node that had
+opened them, on 55 seeds. With the variant 13 were, on 12 seeds. Of all streams 10,031 of
+14,451 were installed, and 9,861 of 14,296 with the variant ([run](https://github.com/pchrysostomou/ananke/actions/runs/52157988390)).
+
+**Not covered.** Before its first answer a leader with one copy can take the same snapshot twice (on 94 of 200 seeds at 10 ms an
+operation, and on 119 on the node before). In the two records read, one missing checkpoint was answered twice, once for each follower,
+and the second answer had the core ask again. No stream has a part in it, and one goes on past it, since the index is the same (an
+issue of its own, filed with this change). A sender whose process restarts begins its streams anew, because a
+stream is in memory. On the commit where #410 was found the node that had lost its store was without the
+*left* half on 17 of 200 seeds after 8 s. f98333be, the first base of this change, does not show that
+(0 of 200 seeds at 5 and at 10 ms).
+
+---
+
 _Next entry: D-266. Add one before implementing anything not covered above._
