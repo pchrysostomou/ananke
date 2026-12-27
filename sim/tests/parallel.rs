@@ -28,7 +28,10 @@ use ananke_sim::ranges::slots::{self, Fate};
 use ananke_sim::ranges::waits::{self, End};
 use ananke_sim::ranges::{lags, queued, ways};
 use ananke_sim::returning::{self, Claim, Ending, Rules};
-use ananke_sim::split::placeholder::{Between, run_long, run_lost_and_behind, run_two_candidates};
+use ananke_sim::split::placeholder::{
+    Between, SLOW_DISKS, SLOWEST_DISK, run_long, run_lost_and_behind, run_slow_disk,
+    run_slow_disk_whole, run_two_candidates,
+};
 use ananke_sim::split::twice::{self, Refuser};
 use ananke_sim::{
     collection, echo, engine, install, lease, left_out, membership, r#move, quorum, raft, ranges,
@@ -442,8 +445,19 @@ fn a_seed_of_a_directed_move_or_split_inside_the_driver_gives_the_sequential_tra
         run_lost_and_behind(seed, range).records
     });
     same_records_inside_the_driver("the split's placeholder over a long time", |seed| {
-        run_long(seed, cores).records
+        run_long(seed, cores, node).records
     });
+    // D-NNN: a stream that goes on over several offices of its sender.
+    for (disk, lasts) in SLOW_DISKS {
+        same_records_inside_the_driver(
+            &format!("the split's right half with one copy, on a disk of {disk:?} an operation"),
+            |seed| run_slow_disk(seed, node, disk, lasts).records,
+        );
+    }
+    same_records_inside_the_driver(
+        "the split's right half with two copies, one on such a disk",
+        |seed| run_slow_disk_whole(seed, SLOWEST_DISK).records,
+    );
     for between in [Between::Restart, Between::TheSplit] {
         same_records_inside_the_driver(
             &format!("the split's two candidates, {between:?}"),
