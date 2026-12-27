@@ -733,6 +733,7 @@ fn a_range_whose_leader_is_further_and_silent_is_passed_over_alone() {
         let record = NodeRecord {
             address: "10.0.0.1:1".parse().expect("an address"),
             draining: false,
+            changes: 1,
         };
         let nodes = (1..=5).map(|node| (ServerId(node), record)).collect();
         let first = described(5, [1, 2, 3]);
