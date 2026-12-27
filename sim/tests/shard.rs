@@ -3003,27 +3003,75 @@ fn pinned(seed: u64) -> shard::Report {
     )
 }
 
-/// Seed 577 on the plain schedule (issue #401). Node 1 loses its store 88 ms after the last heal,
-/// node 3 lacks a part of the log, and node 2, the only one that can win the range of `k02`, has a
-/// clock at a quarter of the true rate. The network drops a message of each of its first two
-/// elections. It wins the third 1.8 s after the heal, and the range completes no write before the
-/// two seconds are over. The run goes on for two steps, until none of the range's keys is late, and
-/// passes. Range 2 gets its first write since the heal later still. No reading asks for that one,
-/// so the run does not wait for it.
+/// Seed 577 on the plain schedule (issue #401). Node 1 has lost its store. Range 44, which has the
+/// key `k02`, was split from range 2, and node 3 has no replica of it yet, because it has not applied
+/// the split. Node 2 leads range 44 and can commit nothing there until node 3 has that replica, and it
+/// gets it only once range 2 has a leader again. Only node 2 can win range 2, since node 3 asks for
+/// votes with a log that is too short, and its clock runs at a quarter of the true rate. It stands
+/// three times, since the network drops a message of the first two elections. When two seconds are over `k02` has no write. The run goes on for two steps, until none
+/// of the range's keys is late, and passes. Range 2 gets its first write since the heal later still.
+/// No reading asks for that one, so the run does not wait for it.
 // D-NNN
 #[test]
 fn seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock() {
     let report = pinned(577);
-    let heal = report.checked.last_heal;
-    let first = report.checked.time_to_write_after_heal_of(b"k02");
+    let checked = &report.checked;
+    let after_the_heal = |at: Instant| at.checked_duration_since(checked.last_heal);
+    let first = checked.time_to_write_after_heal_of(b"k02");
+    let mut replicas = Vec::new();
+    let mut roles = Vec::new();
+    let mut stands = Vec::new();
+    let mut won = Vec::new();
+    for record in &checked.records {
+        match &record.event {
+            TraceEvent::RangeCreated { range: 44, .. } => {
+                let node = record.node.expect("a node makes it").get();
+                replicas.push((node, after_the_heal(record.at)));
+            }
+            TraceEvent::RaftTerm {
+                server: 2,
+                range: 44,
+                role,
+                ..
+            } => roles.push((*role, after_the_heal(record.at))),
+            TraceEvent::RaftTerm {
+                server: 2,
+                range: 2,
+                role: "pre-candidate",
+                ..
+            } => stands.extend(after_the_heal(record.at)),
+            TraceEvent::RaftLeader {
+                server, range: 2, ..
+            } => won.extend(after_the_heal(record.at).map(|at| (*server, at))),
+            _ => {}
+        }
+    }
+    let ended = after_the_heal(checked.ended).expect("a run ends after its last heal");
     println!(
-        "seed 577: the last heal at {heal:?}, the first write to k02 {first:?} after it, the run went on for {:?}",
-        report.checked.went_on
+        "seed 577: the last heal at {:?}, the first write to k02 {first:?} after it, the run went on for {:?} \
+         and ended {ended:?} after it; replicas of range 44: {replicas:?}; node 2 in it: {roles:?}; node 2 \
+         stands for range 2 after the heal: {stands:?}; who wins it: {won:?}",
+        checked.last_heal, checked.went_on
     );
     assert_eq!(report.check(), Ok(()));
+    let over = raft::election_max() * raft::LIVENESS_TIMEOUTS;
     let first = first.expect("k02 is written");
-    assert!(first > raft::election_max() * raft::LIVENESS_TIMEOUTS);
-    assert_eq!(report.checked.went_on, raft::election_max() * 2);
+    assert!(first > over);
+    assert_eq!(checked.went_on, raft::election_max() * 2);
+    // Node 2 leads range 44 over all of the two seconds, and node 3 gets its replica after them.
+    assert!(matches!(roles.last(), Some(("leader", None))), "{roles:?}");
+    let made: Vec<Duration> = (replicas.iter())
+        .filter(|(node, _)| *node == 3)
+        .map(|(_, at)| at.expect("not before the heal"))
+        .collect();
+    assert_eq!(made.len(), 1);
+    assert!(over < made[0] && made[0] < first);
+    // It gets it from the third election of node 2 in range 2, the first that anybody wins there.
+    assert_eq!(stands.len(), 3);
+    assert_eq!(won.len(), 1);
+    let (winner, at) = won[0];
+    assert_eq!(winner, 2);
+    assert!(stands[2] < at && at < made[0] && first < ended);
 }
 
 /// A pin's run under the three sets, on the schedule it was found on.
