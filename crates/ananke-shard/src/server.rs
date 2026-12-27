@@ -2408,7 +2408,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 held.get(&range)
                     .filter(|own| {
                         !own.contains(key)
-                            || own.state.is_subsumed()
+                            || merge::is_closed(own, self.range_variants)
                             || (fence && once::is_fenced(own, &request.command, generation))
                     })
                     .map(|own| descriptors_for(&held, Some(own), key))
@@ -2447,7 +2447,12 @@ impl<E: Environment> Host for ServerHost<E> {
                 if core.role() == Role::Leader
                     && !self.may_change(range, state.begin, core)
                     && !(matches!(request.command, Command::Transfer { .. })
-                        && self.range_variants.contains(RangeVariant::MergesByHand)) =>
+                        && self.range_variants.contains(RangeVariant::MergesByHand))
+                    // `ChangeWhileFrozen` (§10) takes a change, and no hand-over.
+                    && (matches!(request.command, Command::Transfer { .. })
+                        || !self
+                            .range_variants
+                            .contains(RangeVariant::ChangeWhileFrozen)) =>
             {
                 drop(state);
                 let own = lock(&self.descriptors)
@@ -3376,7 +3381,7 @@ impl<E: Environment> Host for ServerHost<E> {
             drop(version);
             let encoded = user_key(&key);
             if let Some(own) = descriptor
-                && (!own.contains(&encoded) || own.state.is_subsumed())
+                && (!own.contains(&encoded) || merge::is_closed(&own, self.range_variants))
             {
                 let descriptors = descriptors_for(&lock(&self.descriptors), Some(&own), &encoded);
                 let waiting = self
@@ -4531,7 +4536,9 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         };
                         held.and_then(|bytes| RangeDescriptor::decode(bytes).ok())
                             .filter(|own| {
-                                !own.contains(&encoded) || own.state.is_subsumed() || fenced(own)
+                                !own.contains(&encoded)
+                                    || merge::is_closed(own, self.range_variants)
+                                    || fenced(own)
                             })
                     }
                     _ => None,

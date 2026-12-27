@@ -36,7 +36,7 @@ use super::rules_under;
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::merge::{
-    self, AbortRecord, Act, Coordinator, Entry, MergeBegin, Refusal, Rules, Standing, Status,
+    self, AbortRecord, Act, Coordinator, Entry, MergeBegin, Refusal, Rule, Rules, Standing, Status,
     Subsume, Unfreeze, View,
 };
 use crate::range::RangeId;
@@ -491,7 +491,12 @@ impl State {
         if self.attempts.contains_key(&name) {
             return;
         }
-        if let Some(coordinator) = Coordinator::of(left, true, self.now, rules) {
+        // Who began it makes a difference to the variant `MergeNotResumed` alone, which carries on what its own
+        // office began: there the entry of `MergeBegin` has the term of the office.
+        // D-NNN
+        let found = rules.hold(Rule::Resume) || core.term_at(begun) != Some(core.term());
+        if let Some(mut coordinator) = Coordinator::of(left, found, self.now, rules) {
+            coordinator.asked(self.now);
             let attempt = Attempt {
                 term: core.term(),
                 coordinator,

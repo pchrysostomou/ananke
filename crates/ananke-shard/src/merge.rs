@@ -966,7 +966,10 @@ impl Coordinator {
         }
         let gated = rules.hold(Rule::Gate);
         if self.abort_proposed || (self.merge_proposed && gated) {
-            return Vec::new();
+            // Without the rule it asks for the unfreeze from the abort's proposal on, and again until R's
+            // leader has answered, as a correct one does from the record on.
+            let early = self.abort_proposed && !rules.hold(Rule::UnfreezeOnRecord);
+            return unfreeze.filter(|_| early).into_iter().collect();
         }
         let may_propose = view.own_term_applied || !gated;
         let waited = match (view.bound, self.since) {

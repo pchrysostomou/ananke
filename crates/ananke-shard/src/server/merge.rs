@@ -57,6 +57,14 @@ pub(super) fn refused_as(own: &RangeDescriptor) -> ApplyEffect {
     }
 }
 
+/// Whether a node with `variants` serves no key of `own` for a freeze: neither a read nor a write, when it
+/// receives one, before it answers it, and when its entry applies (SHARD.md §6). All three ask here, so
+/// every replica does the same with an entry. The variant `ServeAfterSubsume` serves it all the same.
+// D-NNN
+pub(super) fn is_closed(own: &RangeDescriptor, variants: RangeVariants) -> bool {
+    own.state.is_subsumed() && !variants.contains(RangeVariant::ServeAfterSubsume)
+}
+
 /// Where a range's table holds the record that the attempt `begun` of the range `left` was given
 /// up. The id is in the key because `begun` is an index of L's log: a range that takes L in keeps
 /// L's records beside those of its own attempts. The value is L's start key, by which a split
@@ -635,6 +643,13 @@ fn rules_under(variants: RangeVariants) -> Rules {
             RangeVariant::MergeTakesLeftGeneration,
             Rule::HigherGeneration,
         ),
+        // The coordinator's wait for the abort to take effect, before it frees R.
+        (
+            RangeVariant::UnfreezeBeforeAbortCommitted,
+            Rule::UnfreezeOnRecord,
+        ),
+        // The next leader's care for an attempt that it finds.
+        (RangeVariant::MergeNotResumed, Rule::Resume),
     ]
     .into_iter()
     .filter(|(variant, _)| variants.contains(*variant))
