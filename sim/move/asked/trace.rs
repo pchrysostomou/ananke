@@ -34,6 +34,12 @@ const INSTALLS: Duration = Duration::from_millis(118);
 /// is traced at the deletion's switch, and the node's tables are changed when the engine has
 /// ended it. Asked every millisecond on 20 seeds, a node named it for up to 4.98 ms.
 const LEAVES: Duration = Duration::from_millis(7);
+/// How long after a replica has applied the last configuration of a change the node may still say
+/// that the change is under way: the core hears of the apply in a step of its own, which waits while
+/// what an earlier step wrote is not durable. Asked every millisecond on 1,000 seeds, a node said so
+/// in 9 answers, for up to 2.51 ms (52130205894). The bound is half as long again.
+// PROPOSED(D-NNN)
+const TELLS: Duration = Duration::from_micros(3_770);
 
 /// One answer of a node.
 pub(super) struct Told {
@@ -166,11 +172,10 @@ pub(super) struct Replica {
     configured_at: u64,
     voters: Vec<u64>,
     commit: u64,
-    /// The last index that it has applied. Its core is told of it in a step of its own, and at the
-    /// same instant: asked every millisecond on 200 seeds, no node said of a change that it had
-    /// applied that it was under way, in 13 770 760 answers. So there is no allowance for it here.
-    // PROPOSED(D-NNN)
     applied: u64,
+    /// When it applied the configuration in force, and so the last one of a change.
+    // PROPOSED(D-NNN)
+    over: Option<Instant>,
     /// The last index of the snapshot that it has. A start takes no more than that as committed,
     /// so a replica can say that a change is under way until its leader has told it of a commit.
     snapshot: u64,
@@ -278,7 +283,12 @@ impl Replica {
                 self.configured_at = *index;
             }
             TraceEvent::RaftCommit { index, .. } => self.commit = *index,
-            TraceEvent::RaftApply { index, .. } => self.applied = *index,
+            TraceEvent::RaftApply { index, .. } => {
+                self.applied = *index;
+                if self.configured_at == *index {
+                    self.over = Some(at);
+                }
+            }
             TraceEvent::RaftSnapshot { last_index, .. } => {
                 self.snapshot = *last_index;
                 self.applied = self.applied.max(*last_index);
@@ -339,7 +349,8 @@ impl Replica {
     }
 
     /// Whether `said` is what the node should say of it at `at`. While a request to hand over is in
-    /// the node, either word is right. So it is for [`MAKES`], [`INSTALLS`] and [`LEAVES`].
+    /// the node, either word is right. So it is for [`MAKES`], [`INSTALLS`], [`LEAVES`] and
+    /// [`TELLS`].
     fn agrees(&self, range: u64, said: Option<ReplicaSummary>, at: Instant) -> bool {
         let just = |since: Option<(Instant, Duration)>| {
             since.is_some_and(|(since, within)| at.duration_since(since) <= within)
@@ -350,12 +361,13 @@ impl Replica {
         if self.gone() && said == Some(self.named(range)) {
             return just(self.left.map(|left| (left, LEAVES)));
         }
-        let word = self.word(range);
-        let took = word.map(|word| ReplicaSummary {
-            handing_over: true,
+        let told = just(self.over.map(|over| (over, TELLS)));
+        let either = |(word, said): (ReplicaSummary, ReplicaSummary)| ReplicaSummary {
+            handing_over: word.handing_over || (self.asked && said.handing_over),
+            changing: word.changing || (told && said.changing),
             ..word
-        });
-        word == said || (self.asked && took == said)
+        };
+        self.word(range).zip(said).map(either) == said
     }
 
     /// How `said` differs from what the node should say of it at `at`.
