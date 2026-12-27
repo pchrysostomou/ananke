@@ -126,18 +126,18 @@ fn a_leader_goes_to_a_node_that_was_no_bootstrap_node() {
 }
 
 /// How many seeds each run on a cluster that has grown has: a fortieth of the tier, and at the gate
-/// all twenty. The night runs 250. One seed takes 3.6 to 6.6 CPU seconds (52111666920), so with a
-/// tenth of the tier these five tests would add an eighth to the night. The bounds below were
-/// measured on more: on 1,000 seeds of each shape, and where the destination crashes on 945, the
-/// first 600 among them (52110530047).
+/// all twenty. The night runs 250. One seed takes 3.6 to 6.6 CPU seconds (52111666920), and 0.6 where
+/// the run ends early (52128130140), so with a tenth of the tier these six tests would add an eighth
+/// to the night. The bounds below were measured on more: on 1,000 seeds of each shape, and where the
+/// destination crashes on 945, the first 600 among them (52110530047).
 fn grown_share() -> u64 {
     (seeds() / 40).max(seeds().min(20))
 }
 
 /// How long after the last thing that was done to it a cluster that has grown rests. Measured up to
-/// the end of the last move (52096316403): 21.7 s at most with nothing in the way, 22.1 s where the
-/// destination crashes, and 20.1 s where a leader crashes and where the office ends. For the last two
-/// the bound is half as long again, for the first two 38 and 35 % longer.
+/// the end of the last move (52096316403, 52123411539): 21.7 s at most with nothing in the way, 22.1 s
+/// where the destination crashes, 19.7 s where a leader crashes and 20.1 s where the office ends. For
+/// the last two the bound is half as long again, for the first two 38 and 35 % longer.
 ///
 /// A run takes long if nodes 4 and 5 lead ranges early (52110530047). A move of such a range takes
 /// part at both nodes, and each of them takes part in two at most, so fewer than four go at once. In
@@ -154,7 +154,9 @@ const GIVEN_UP: usize = 6;
 /// three seeds in a row had the same end (52096316403, 52110530047).
 const BOTH_ENDS: usize = 10;
 
-/// From how many seeds on both others have led the range next where its leader crashes.
+/// From how many seeds on both others have led the range next where its leader crashes. The move was
+/// done on 496 of 1,000 seeds and given up on 504, and no more than nine in a row had the same end
+/// (52123411539).
 const BOTH_LEAD: usize = 20;
 
 /// How long the run of a rebalancer that never asks again goes on after the node's return. The bound
