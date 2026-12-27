@@ -5,6 +5,7 @@ use std::time::Duration;
 use ananke_env::{ApplyEffect, Instant, NodeId, RangeCause, TraceEvent};
 
 use super::*;
+use crate::invariants::{Checker, Fold};
 
 const P: u64 = 1;
 const R: u64 = 2;
@@ -145,9 +146,9 @@ fn a_right_half_with_a_second_copy_to_come_is_not_short() {
     );
 }
 
-/// Check 26 in both its forms over `events`, each at a moment of its own: they agree.
-fn judged(events: Vec<(u64, TraceEvent)>) -> Vec<What> {
-    let records: Vec<TraceRecord> = (1..)
+/// The trace of `events`, each at a moment of its own.
+fn traced(events: Vec<(u64, TraceEvent)>) -> Vec<TraceRecord> {
+    (1..)
         .zip(events)
         .map(|(ms, (node, event))| {
             let at = Instant::from_nanos(Duration::from_millis(ms).as_nanos() as u64);
@@ -158,7 +159,12 @@ fn judged(events: Vec<(u64, TraceEvent)>) -> Vec<What> {
                 event,
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Check 26 in both its forms over `events`, each at a moment of its own: they agree.
+fn judged(events: Vec<(u64, TraceEvent)>) -> Vec<What> {
+    let records = traced(events);
     let found = FirstCopies::found(&records);
     assert_eq!(found, found_plainly(&records));
     found.into_iter().map(|wrong| wrong.what).collect()
@@ -261,6 +267,71 @@ fn a_lost_store_excuses_itself_alone() {
     let mut events = split();
     events.extend([starts(3), refused(3), restated(3, &[]), installs(2, 6)]);
     assert_eq!(judged(events).len(), 2, "the store of 3 had nothing");
+}
+
+/// A lost store with the split in it excuses its node for as long as it has neither the split nor R
+/// again. Here 2 gets the split again and is then given P from after it. Two wrongs are named: the
+/// install, and that 1 alone is left with R.
+#[test]
+fn a_lost_store_excuses_nothing_once_its_node_has_the_split_again() {
+    let mut events = split();
+    events.extend([starts(2), refused(2), restated(2, &[])]);
+    assert_eq!(judged(events.clone()), [], "the store of 2 had the split");
+    events.push(has(2, 5));
+    assert_eq!(judged(events.clone()), [], "1 and 2 have it");
+    events.push(installs(2, 6));
+    let fed = What::Installed {
+        node: 2,
+        through: 6,
+    };
+    let few = What::Few {
+        having: vec![1],
+        lost: vec![],
+        voters: vec![1, 2, 3],
+    };
+    assert_eq!(judged(events), [fed, few]);
+}
+
+/// The split is the entry at its index that has its term. A voter with an entry of an older term
+/// there never had the split, and an install from after it takes nothing from that voter.
+#[test]
+fn an_older_entry_at_the_splits_index_is_not_the_split() {
+    let mut events = split();
+    for (_, event) in &mut events {
+        if let TraceEvent::RaftLeader { term, .. }
+        | TraceEvent::RaftAppend {
+            entry_term: term, ..
+        }
+        | TraceEvent::RaftApply {
+            entry_term: term, ..
+        } = event
+        {
+            *term = 2;
+        }
+    }
+    events.extend([has(3, 5), installs(3, 6)]);
+    assert_eq!(judged(events), []);
+}
+
+/// What the last record leaves is judged when the run ends, and not before: until then more can
+/// happen at the same moment.
+#[test]
+fn what_a_runs_last_record_leaves_is_judged_at_its_end() {
+    let mut events = split();
+    events.push(removed(1, R));
+    let records = traced(events);
+    let found = FirstCopies::found(&records);
+    let few = What::Few {
+        having: vec![2],
+        lost: vec![],
+        voters: vec![1, 2, 3],
+    };
+    assert_eq!((found.len(), &found[0].what), (1, &few));
+    let mut checker = Checker::new(true);
+    records.iter().for_each(|record| checker.push(record));
+    assert_eq!(checker.verdict_of(Fold::RightHalfMajority), Ok(()));
+    let ended = checker.ended_of(Fold::RightHalfMajority);
+    assert_eq!(ended, Err(found[0].to_string()));
 }
 
 /// A crash cuts the trace of 2's apply. Its start recovers P past the split first and states R
