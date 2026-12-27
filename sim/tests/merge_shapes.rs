@@ -390,6 +390,20 @@ fn the_merge_wins(seed: u64, run: &Report) {
     );
 }
 
+/// Node 1 led the left range from `began` on with the `Merge` below it, and its wait was over at `over`. It proposed
+/// no end of the attempt all the same and applied the `Merge` in the same office. The merge won.
+fn waits_for_the_merge(seed: u64, shape: &Unapplied, (began, over): (Instant, Instant)) {
+    let (same, office) = leads_below_the_merge(seed, shape);
+    assert_eq!(same, began, "seed {seed}: one schedule");
+    let end = &shape.run.records[office.end];
+    assert!(
+        over < end.at && matches!(end.event, TraceEvent::RangeMerged { .. }),
+        "seed {seed}: the wait was over at {over:?}, and the office below the `Merge` ended with {end:?}"
+    );
+    assert_eq!(proposed_by_one(shape), [], "seed {seed}");
+    the_merge_wins(seed, &shape.run);
+}
+
 /// A leader that has the `Merge` in its log and has applied nothing of its own term proposes no end of the attempt,
 /// though its wait is over. The same run without that rule says when that is, since the two are one until then:
 /// there node 1 appends an abort above the `Merge` on every seed, and the check of the proposals names it. The
@@ -416,15 +430,7 @@ fn a_new_leader_proposes_nothing_above_a_merge_that_it_has_not_applied() {
 
         let shape = unapplied(seed, RangeVariants::correct(), None);
         shape.run.check().expect("the run is right");
-        let (same, office) = leads_below_the_merge(seed, &shape);
-        assert_eq!(same, began, "seed {seed}: one schedule");
-        let end = &shape.run.records[office.end];
-        assert!(
-            over < end.at && matches!(end.event, TraceEvent::RangeMerged { .. }),
-            "seed {seed}: the wait was over at {over:?}, and the office below the `Merge` ended with {end:?}"
-        );
-        assert_eq!(proposed_by_one(&shape), [], "seed {seed}");
-        the_merge_wins(seed, &shape.run);
+        waits_for_the_merge(seed, &shape, (began, over));
         named.expect_err("the rule on proposals on every seed")
     });
     println!(
@@ -436,14 +442,19 @@ fn a_new_leader_proposes_nothing_above_a_merge_that_it_has_not_applied() {
 
 /// Without the rule, and with the right range freed at the abort's proposal: it is free on node 2 or 3 while node 1
 /// leads the left range and has yet to take it in. Check 12's first clause names it on every seed, and
-/// so does its second, since node 1 takes that range in all the same. What else sees it is counted.
+/// so does its second, since node 1 takes that range in all the same. What else sees it is counted. With the rule in
+/// place the same node frees nothing: it proposes nothing, and every check holds.
 #[test]
 fn a_right_range_that_is_freed_above_a_merge_is_seen() {
     let early = RangeVariants::of(&[RangeVariant::UnfreezeBeforeAbortCommitted]);
     let shown = sweep(seeds(), |seed| {
         let shape = unapplied(seed, early, Some(Rule::Gate));
-        let (_, office) = leads_below_the_merge(seed, &shape);
-        aborts_above(seed, &shape, &office);
+        let (began, office) = leads_below_the_merge(seed, &shape);
+        let over = aborts_above(seed, &shape, &office);
+        let held = unapplied(seed, early, None);
+        held.run.check().expect("the rule holds it");
+        waits_for_the_merge(seed, &held, (began, over));
+
         let run = &shape.run;
         let freed = first(
             run,

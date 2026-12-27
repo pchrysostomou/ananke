@@ -14,7 +14,8 @@
 //!
 //! A correct node proposes no end of the attempt in all that time. One without that rule appends an abort above the
 //! `Merge`. The checks at apply hold all the same, and the merge wins. If that node also frees the right range with
-//! its proposal, both ranges have the right one's keys.
+//! its proposal, both ranges have the right one's keys. With the rule in place it frees nothing, since it proposes
+//! nothing.
 // D-NNN
 
 use std::collections::BTreeSet;
@@ -104,7 +105,9 @@ pub fn unapplied(seed: u64, variants: RangeVariants, without: Option<Rule>) -> U
     pair.cluster.sim.heal();
     pair.cluster.sim.block(two, one);
     let least = pair.cluster.sim.now() + HOLD;
-    let mut freed = !variants.contains(RangeVariant::UnfreezeBeforeAbortCommitted);
+    // With the rule in place nothing is to be waited for.
+    let mut freed =
+        without.is_none() || !variants.contains(RangeVariant::UnfreezeBeforeAbortCommitted);
     while !freed || pair.cluster.sim.now() < least {
         assert!(
             pair.cluster.sim.now() < least + TAKES,
