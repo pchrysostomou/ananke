@@ -650,6 +650,54 @@ fn a_marker_that_was_read_stays_after_a_loss_of_power() {
     );
 }
 
+/// A server that loses its power inside the first open of its store, at whatever step before it
+/// begins to mark that store as its own, comes up as one that starts for the first time: it takes
+/// the half-made store neither for a lost one nor for one that it knew. It has told nobody
+/// anything by then: it speaks once its store is open and marked.
+// D-NNN
+#[test]
+fn a_server_that_loses_power_in_its_first_open_starts_for_the_first_time() {
+    let mut unmarked_without_current = 0;
+    for seed in 0..8 {
+        for steps in 1.. {
+            let mut sim = Sim::new(SimConfig::new(seed));
+            let node = sim.add_node();
+            sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(1));
+            spawn_server(&sim, node, node_config(1, &[1]));
+            sim.run_steps(steps);
+            let marker = marker_path(Path::new(DIR));
+            if sim.unsynced(node, &marker) > 0 {
+                break;
+            }
+            sim.crash(node);
+            sim.restart(node);
+            let names = sim.durable_names(node, Path::new(DIR));
+            let has = |name: &str| names.iter().any(|n| n == Path::new(name));
+            unmarked_without_current += u32::from(has("MANIFEST-000001") && !has("CURRENT"));
+            let crashed = sim.trace_len();
+            spawn_server(&sim, node, node_config(1, &[1]));
+            sim.run_for(Duration::from_secs(2));
+            let after = sim.trace_from(crashed);
+            let refused = after.iter().find(|record| {
+                matches!(
+                    record.event,
+                    TraceEvent::RaftRefused { .. } | TraceEvent::RaftServerFailed { .. }
+                )
+            });
+            assert!(refused.is_none(), "seed {seed}, {steps} steps: {refused:?}");
+            let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
+            let on_disk = sim.durable_contents(node, &marker);
+            assert!(
+                on_disk.is_some_and(|bytes| Marker::of(Some(&bytes)) == Marker::Whole)
+                    && after.iter().any(|record| leads(&record.event)),
+                "seed {seed}, {steps} steps: the server did not come up"
+            );
+        }
+    }
+    println!("a first manifest without a CURRENT: {unmarked_without_current} times");
+    assert!(unmarked_without_current >= 8);
+}
+
 /// A leader whose own disk is slow is late too. Meanwhile ticks fall due, and the answers that
 /// keep it in office wait in its inbox. Check quorum counts its window in ticks, so if they all
 /// went first the leader would give up its office with the answers of a majority at hand. But an

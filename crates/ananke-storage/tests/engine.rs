@@ -12,9 +12,9 @@ use ananke_env::{
     Clock, Environment, File, FileSystem, OpenOptions, RangeRemovedCause, TraceEvent,
 };
 use ananke_storage::engine::{self, Variant};
-use ananke_storage::manifest::{current_path, sst_path};
+use ananke_storage::manifest::{self, Manifest, current_path, sst_path};
 use ananke_storage::sst::{BLOCK_BYTES, SstWriter};
-use ananke_storage::{Engine, EngineConfig, EngineRecovery, Rejected, Value, wal};
+use ananke_storage::{Engine, EngineConfig, EngineRecovery, OpenRefused, Rejected, Value, wal};
 use bytes::Bytes;
 
 mod failing;
@@ -2941,4 +2941,170 @@ fn a_fallback_passes_over_a_manifest_whose_table_is_not_the_one_listed() {
         "the first manifest lists no table"
     );
     assert_eq!(fell_back(Variant::OpenIgnoresEntry), (3, vec![]));
+}
+
+/// A store whose first open is cut short, at whatever step and by a loss of power or by a kill, is
+/// one that was never open: the next open begins it again, and what is acknowledged then is there
+/// after another loss of power. Where the first process had come so far that it acknowledged a
+/// write, that write is there.
+// D-NNN
+#[test]
+fn a_first_open_that_is_cut_short_begins_again() {
+    let ms = Duration::from_millis(1);
+    let write = |key: &'static str, out: &Out<()>| {
+        let out = out.clone();
+        move |env: SimEnv| async move {
+            let (db, _) = Engine::open(env, config(4096)).await.unwrap();
+            db.put(b(key), b("v")).await.unwrap();
+            *out.lock().unwrap() = Some(());
+            // The process stays, and its store with it.
+            std::future::pending::<()>().await;
+            drop(db);
+        }
+    };
+    let mut without_current = [0, 0];
+    for (seed, power) in (0..16).flat_map(|seed| [(seed, true), (seed, false)]) {
+        for steps in 1.. {
+            let mut sim = Sim::new(SimConfig::new(seed));
+            let node = sim.add_node();
+            sim.set_disk_delay(node, ms, ms);
+            let first = Out::<()>::default();
+            let env = sim.env(node);
+            env.clone().spawn("first", write("first", &first)(env));
+            sim.run_steps(steps);
+            let acknowledged = first.lock().unwrap().is_some();
+            if power {
+                sim.crash(node);
+                let names = sim.durable_names(node, Path::new("/db"));
+                let has = |name: &str| names.iter().any(|n| n == Path::new(name));
+                let manifest = manifest::manifest_path(Path::new(""), 1);
+                if has(manifest.to_str().unwrap()) && !has("CURRENT") {
+                    let bytes = sim.durable_contents(node, &Path::new("/db").join(manifest));
+                    let whole = Manifest::decode(&bytes.unwrap()).is_ok();
+                    without_current[usize::from(whole)] += 1;
+                }
+            } else {
+                sim.kill(node);
+            }
+            sim.restart(node);
+            let second = Out::<()>::default();
+            let env = sim.env(node);
+            env.clone().spawn("second", write("second", &second)(env));
+            sim.run_for(200 * ms);
+            assert!(
+                second.lock().unwrap().is_some(),
+                "seed {seed}, power lost: {power}, {steps} steps: the second open or its write"
+            );
+            sim.crash(node);
+            sim.restart(node);
+            let there = on_node_for(&mut sim, node, 200 * ms, |env| {
+                Box::pin(async move {
+                    let (db, _) = Engine::open(env, config(4096)).await.unwrap();
+                    let first = db.get(b"first").await.unwrap().is_some();
+                    (first, db.get(b"second").await.unwrap().is_some())
+                })
+            });
+            assert!(
+                there.1 && (there.0 || !acknowledged),
+                "seed {seed}, power lost: {power}, {steps} steps: {there:?} of {acknowledged}"
+            );
+            if acknowledged {
+                break;
+            }
+        }
+    }
+    println!("a first manifest without a CURRENT, torn and whole: {without_current:?}");
+    assert!(without_current.iter().all(|&met| met > 0));
+}
+
+/// What is no first open that was cut short keeps its refusal where its `CURRENT` is gone: a
+/// table, a segment of the log, a later manifest, and a first one that says that it holds
+/// something. What a first open can have left begins again.
+// D-NNN
+#[test]
+fn only_what_a_first_open_leaves_begins_again_without_a_current() {
+    let empty = Manifest {
+        number: 1,
+        ..Manifest::empty()
+    };
+    let later = Manifest {
+        number: 2,
+        ..Manifest::empty()
+    };
+    let flushed = Manifest {
+        flushed_seq: 7,
+        ..empty.clone()
+    };
+    let dir = Path::new("/db");
+    let first = manifest::manifest_path(dir, 1);
+    let torn = empty.encode().slice(..5);
+    let left = [
+        ("nothing", vec![], true),
+        (
+            "a first manifest, empty",
+            vec![(first.clone(), Bytes::new())],
+            true,
+        ),
+        ("a first manifest, torn", vec![(first.clone(), torn)], true),
+        (
+            "a first manifest, whole",
+            vec![(first.clone(), empty.encode())],
+            true,
+        ),
+        (
+            "a CURRENT that has not got its name",
+            vec![
+                (first.clone(), empty.encode()),
+                (dir.join("CURRENT.tmp"), manifest::encode_current(1)),
+            ],
+            true,
+        ),
+        (
+            "a table",
+            vec![(manifest::sst_path(dir, 1), Bytes::new())],
+            false,
+        ),
+        (
+            "a segment",
+            vec![(wal::segment_path(dir, 1), Bytes::new())],
+            false,
+        ),
+        (
+            "a second manifest",
+            vec![(manifest::manifest_path(dir, 2), later.encode())],
+            false,
+        ),
+        (
+            "a first manifest that counts writes",
+            vec![(first, flushed.encode())],
+            false,
+        ),
+    ];
+    for (what, files, begins_again) in left {
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let names: Vec<_> = files.iter().map(|(path, _)| path.clone()).collect();
+        let opened = on_node(&mut sim, node, |env| {
+            Box::pin(async move {
+                env.fs().create_dir_all(Path::new("/db")).await.unwrap();
+                for (path, bytes) in files {
+                    let options = OpenOptions::new().write(true).create(true);
+                    let file = env.fs().open(&path, options).await.unwrap();
+                    file.write_at(0, bytes).await.unwrap();
+                }
+                let opened = Engine::open(env, config(400)).await;
+                opened.map(|(_, recovery)| (recovery.manifest, recovery.replayed))
+            })
+        });
+        if begins_again {
+            assert_eq!(opened.unwrap(), (1, 0), "{what}");
+        } else {
+            let refused = OpenRefused::from_io(&opened.unwrap_err());
+            assert_eq!(refused, Some(OpenRefused::CurrentMissing), "{what}");
+            let kept = sim.trace().iter().all(|record| {
+                !matches!(&record.event, TraceEvent::OrphanRemoved { path } if names.contains(path))
+            });
+            assert!(kept, "{what}: a refusal takes nothing away");
+        }
+    }
 }
