@@ -863,7 +863,6 @@ fn a_span_checkpoint_without_syncs_is_caught() {
     );
 }
 
-/// The negative controls: each known bug is caught on some seed.
 /// A crash with nothing else wrong tears records that no sync covered, and never one that a
 /// manifest names as flushed: the store opens after every crash, and holds what was synced. The
 /// engine whose flush does not ask the log for a sync loses the whole store to a crash alone.
@@ -928,6 +927,7 @@ fn a_torn_first_record_taken_for_damage_costs_a_store_at_a_crash_alone() {
     assert!(refused.iter().all(first), "{refused:?}");
 }
 
+/// The negative controls: each known bug is caught on some seed.
 fn is_caught(variant: Variant) {
     let caught: Vec<String> = sweep(released_seeds(), |seed| {
         engine::run(seed, variant)

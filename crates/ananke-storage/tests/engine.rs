@@ -1103,6 +1103,56 @@ fn a_flush_syncs_the_log_through_its_memtable_before_its_manifest() {
     assert!(manifests.iter().all(|(flushed, synced)| flushed > synced));
 }
 
+/// A deletion and an install of spans raise the manifest's number to records of their own, which
+/// hold no write. No flush asks for these, so each is appended with a sync and waited for. Here
+/// every write had its sync already, and nothing else would bring one.
+#[test]
+fn a_deletion_and_an_install_of_a_span_sync_their_records_before_their_manifest() {
+    use ananke_storage::{SpanSource, WriteBatch};
+    let mut sim = Sim::new(SimConfig::new(38));
+    let node = sim.add_node();
+    // Kept to the end of the run, for its close syncs too.
+    let _db = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(1 << 20)).await.unwrap();
+            for key in ["a", "b", "c", "d"] {
+                write_one(&db, key, 40, true).await;
+            }
+            let deleted = db.delete_range(b("a")..b("b")).await.unwrap();
+            assert_eq!(deleted.seq, 5);
+            // An install that carries a repair takes two records.
+            let mut repair = WriteBatch::new();
+            repair.put(b("c"), b("repaired"));
+            let installed = db.install_spans(vec![b("b")..b("d")], SpanSource::empty(), repair);
+            assert_eq!(
+                (installed.seq(), installed.repair_seq()),
+                (Some(6), Some(7))
+            );
+            installed.await.unwrap();
+            db
+        })
+    });
+    // Of each manifest that names a record, what the log had synced by then.
+    let (mut synced, mut manifests) = (0, Vec::new());
+    for record in sim.trace() {
+        match record.event {
+            TraceEvent::WalSynced { up_to, .. } => synced = up_to,
+            TraceEvent::ManifestWritten { flushed_seq, .. } if flushed_seq > 0 => {
+                manifests.push((flushed_seq, synced));
+            }
+            _ => {}
+        }
+    }
+    for own in [5, 7] {
+        assert!(
+            manifests.iter().any(|(flushed, _)| *flushed == own),
+            "{manifests:?}"
+        );
+    }
+    let synced_first = |(flushed, synced): &(u64, u64)| flushed <= synced;
+    assert!(manifests.iter().all(synced_first), "{manifests:?}");
+}
+
 /// A sync of the log that fails is the end of the flush, as a manifest is that cannot be written:
 /// the flusher stops, no manifest names the table, and the memtables serve on.
 #[test]
