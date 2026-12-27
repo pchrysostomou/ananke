@@ -32,7 +32,7 @@ use crate::split::watch;
 /// range frozen a second longer.
 pub const WAIT: NonZeroU64 = NonZeroU64::new(100).unwrap();
 /// The most that one step of an attempt may take before the run is given up as stuck.
-const STUCK: Duration = Duration::from_secs(10);
+pub(super) const STUCK: Duration = Duration::from_secs(10);
 
 /// A step of an attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +127,7 @@ impl Pair {
     }
 
     /// Runs until `found` finds something in a record from `from` on.
-    fn until<T>(
+    pub(super) fn until<T>(
         &mut self,
         from: usize,
         waited_for: &str,
@@ -143,7 +143,7 @@ impl Pair {
     /// on them, or have no [`RIGHT`] any more, since [`LEFT`] took it in. Where a leader is lost, the
     /// attempt `begun` can be given up before it froze the range anywhere. Then it is over once `free`
     /// nodes have applied its abort.
-    fn freed(&mut self, from: usize, begun: u64, free: usize) {
+    pub(super) fn freed(&mut self, from: usize, begun: u64, free: usize) {
         let mut ended: BTreeSet<Option<NodeId>> = BTreeSet::new();
         let mut aborted: BTreeSet<Option<NodeId>> = BTreeSet::new();
         let mut froze = false;
@@ -168,7 +168,7 @@ impl Pair {
 
     /// An operator asks [`LEFT`]'s leader to take [`RIGHT`] in, again after every [`AGAIN`] until the
     /// attempt has begun. Returns its index.
-    fn asks(&mut self) -> u64 {
+    pub(super) fn asks(&mut self) -> u64 {
         let from = self.cluster.sim.trace_len();
         let limit = self.cluster.sim.now() + STUCK;
         while self.cluster.sim.now() < limit {
@@ -192,14 +192,16 @@ impl Pair {
         }
     }
 
-    /// Cuts a server off that leads neither range. No attempt can be completed then.
+    /// Cuts a server off that leads neither range, and says which. No attempt can be completed then.
     // D-NNN
-    fn one_is_down(&mut self) {
+    pub(super) fn one_is_down(&mut self) -> u64 {
         let leads = [LEFT, RIGHT].map(|range| raft::leader_of_range(&self.cluster.sim, range));
         let servers = 1..=self.cluster.nodes.len() as u64;
         let mut idle = servers.filter(|server| !leads.contains(server));
-        let node = self.cluster.node(idle.next().expect("two leaders at most"));
+        let idle = idle.next().expect("two leaders at most");
+        let node = self.cluster.node(idle);
         self.cluster.isolate(node.0);
+        idle
     }
 
     /// Cuts the leader of `range` off from the other servers once the attempt `begun` has come to `at`.

@@ -7,13 +7,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::{ClientOp, Instant, RangeState, TraceEvent};
+use ananke_shard::invariants::merge::applies::Precondition;
 use ananke_shard::invariants::merge::fence::{FenceClause, fence};
+use ananke_shard::invariants::{Checker, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_sim::merge::apart::{Apart, apart};
+use ananke_sim::merge::behind::{Behind, VALUE, behind};
 use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
 use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, first_merge, neighbours};
 use ananke_sim::merge::late::{Late, late_copy};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
+use ananke_sim::shard::{meta_convergence_bound, meta_lags_of};
 use ananke_sim::{seeds, sweep};
 
 /// The longest that it may take from the begin of an attempt, or of a freeze that came after it, until
@@ -664,4 +669,182 @@ fn without_the_fence_a_late_copy_writes_a_second_time() {
             .expect_err("the value that was overwritten comes back");
         late.run.check().expect_err("the run's checks");
     }
+}
+
+/// How long the meta range took to name the left range as the merge left it, from the first server that had
+/// taken the right one in. `None` if it never did, or if nothing merged.
+// D-NNN
+fn meta_names_it_after(run: &Report) -> Option<Duration> {
+    let merged = |event: &TraceEvent| matches!(event, TraceEvent::RangeMerged { .. });
+    let first = run.records.iter().find(|record| merged(&record.event))?;
+    let lags = meta_lags_of(&run.records, first.at);
+    lags.iter().find(|lag| lag.range == LEFT)?.lag()
+}
+
+/// The folds as they stand right behind the first server that takes the right range in.
+// D-NNN
+fn at_the_first_merge(run: &Report) -> Checker {
+    let mut checker = Checker::new(true);
+    for record in &run.records {
+        checker.push(record);
+        if matches!(record.event, TraceEvent::RangeMerged { .. }) {
+            return checker;
+        }
+    }
+    panic!("seed {}: nothing merged", run.seed)
+}
+
+/// **Shape (a) of SHARD.md §10.** With the right range's replica moved away, the leader refuses the merge and
+/// says how both ranges stand. With it back, two generations higher, the merge is completed. The meta range
+/// names the left one for all its keys within the bound that every other change of it has.
+// D-NNN
+#[test]
+fn ranges_whose_voters_are_apart_merge_once_they_are_brought_together() {
+    let runs = sweep(seeds(), |seed| apart(seed, RangeVariants::correct()));
+    let named: Vec<_> = (runs
+        .iter()
+        .map(|Apart { run, .. }| meta_names_it_after(run)))
+    .collect();
+    println!(
+        "shape (a): {} seeds; meta names the merged range after at most {:?}; refused with an open split {}",
+        runs.len(),
+        named.iter().max(),
+        runs.iter().map(|apart| apart.run.split_open).sum::<usize>()
+    );
+    for (apart, named) in runs.iter().zip(named) {
+        let (run, seed) = (&apart.run, apart.run.seed);
+        run.check().expect("the run is right");
+        let (left, right) = apart
+            .refused
+            .as_ref()
+            .expect("the first request is refused");
+        let voters = |one: &ananke_shard::descriptor::RangeDescriptor| {
+            one.voters
+                .iter()
+                .map(|voter| voter.0)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(voters(left), BTreeSet::from([1, 2, 3]), "seed {seed}");
+        assert_eq!(voters(right), BTreeSet::from([1, 2, 4]), "seed {seed}");
+        let (left, right) = apart.generations;
+        assert_eq!(right, left + 2, "seed {seed}: one for each move");
+        let folds = run.folds();
+        let applies = folds.applies();
+        assert_eq!((applies.judged(), applies.open()), (3, 0), "seed {seed}");
+        assert!(
+            named.is_some_and(|after| after <= meta_convergence_bound()),
+            "seed {seed}: meta names the merged range after {named:?}"
+        );
+    }
+}
+
+/// Without any check of the voters the first request goes through, and check 11 names the merge at the first
+/// server that carries it out, on every seed.
+// D-NNN
+#[test]
+fn a_merge_of_ranges_whose_voters_are_apart_is_seen() {
+    let divergent = RangeVariants::of(&[RangeVariant::MergeDivergentReplicas]);
+    let runs = sweep(seeds(), |seed| apart(seed, divergent));
+    println!("shape (a), divergent replicas: {} seeds", runs.len());
+    for Apart { run, refused, .. } in &runs {
+        let seed = run.seed;
+        assert!(refused.is_none(), "seed {seed}: the first request begins");
+        let folds = at_the_first_merge(run);
+        let voters = folds.applies().verdict_of(Precondition::SameVoters);
+        let fault = voters.expect_err("check 11 at the first merge");
+        assert!(fault.contains("had the voters"), "seed {seed}: {fault}");
+        folds.verdict_of(Fold::MergeApplies).expect_err("check 11");
+    }
+}
+
+/// A merged range that takes only its own generation up stands below the right one, which two moves have
+/// raised. Check 18 names that at the merge on every seed. Two more see what comes of it, each asked
+/// by itself: check 10, where a client writes a key that the right range wrote, and the bound on the meta range,
+/// which keeps the right range's record.
+// D-NNN
+#[test]
+fn a_merged_range_below_the_one_that_it_took_in_is_seen() {
+    let low = RangeVariants::of(&[RangeVariant::MergeTakesLeftGeneration]);
+    let runs = sweep(seeds(), |seed| apart(seed, low));
+    let of = |fold: Fold| {
+        let speaks = |apart: &&Apart| apart.run.folds().verdict_of(fold).is_err();
+        runs.iter().filter(speaks).count()
+    };
+    let unnamed = runs
+        .iter()
+        .filter(|apart| meta_names_it_after(&apart.run).is_none());
+    let (lineage, writes, unnamed) = (
+        of(Fold::SplitLineage),
+        of(Fold::GenerationsRise),
+        unnamed.count(),
+    );
+    println!(
+        "shape (a), the left generation: {} seeds; check 18 speaks on {lineage}, check 10 on {writes}, and meta \
+         never names the merged range on {unnamed}",
+        runs.len()
+    );
+    assert_eq!(lineage, runs.len(), "check 18");
+    assert!(runs.iter().all(|apart| apart.refused.is_some()));
+}
+
+/// **Shape (b) of SHARD.md §10.** One replica of the right range is behind, so the attempt is given up and
+/// the right range is freed. The server that was behind leads the left range later and has every write.
+// D-NNN
+#[test]
+fn a_right_replica_that_is_behind_ends_the_attempt() {
+    let runs = sweep(seeds(), |seed| behind(seed, RangeVariants::correct()));
+    println!(
+        "shape (b): {} seeds; the server that was behind answers the read on {}; refused with an open split {}",
+        runs.len(),
+        runs.iter().filter(|behind| behind.answered).count(),
+        runs.iter()
+            .map(|behind| behind.run.split_open)
+            .sum::<usize>()
+    );
+    for Behind { run, read, .. } in &runs {
+        let seed = run.seed;
+        run.check().expect("the run is right");
+        let at = |which: fn(&TraceEvent) -> bool| {
+            run.records.iter().position(|record| which(&record.event))
+        };
+        let aborted = at(|event| matches!(event, TraceEvent::RangeMergeAborted { .. }));
+        let freed = at(|event| matches!(event, TraceEvent::RangeUnfrozen { .. }));
+        assert!(
+            aborted.is_some() && aborted < freed,
+            "seed {seed}: {aborted:?} {freed:?}"
+        );
+        assert_eq!(
+            read.clone().flatten().as_deref(),
+            Some(VALUE.as_bytes()),
+            "seed {seed}"
+        );
+    }
+}
+
+/// A coordinator that takes a majority for all completes the attempt, and the server that was behind takes in
+/// a right range that lacks a write. Check 11 names it on every seed. The clients' history shows it where that
+/// server answers the read.
+// D-NNN
+#[test]
+fn a_merge_before_every_right_replica_has_come_to_the_freeze_is_seen() {
+    let early = RangeVariants::of(&[RangeVariant::MergeBeforeRightApplied]);
+    let runs = sweep(seeds(), |seed| behind(seed, early));
+    let lost = |behind: &&Behind| behind.run.linearizable().is_err();
+    let (answered, lost) = (
+        runs.iter().filter(|behind| behind.answered).count(),
+        runs.iter().filter(lost).count(),
+    );
+    println!(
+        "shape (b), before the right one has applied: {} seeds; the server that was behind answers the read on \
+         {answered}; the clients' history shows a lost write on {lost}",
+        runs.len()
+    );
+    for Behind { run, server, .. } in &runs {
+        let folds = run.folds();
+        let applied = folds.applies().verdict_of(Precondition::RightApplied);
+        let fault = applied.expect_err("check 11 on every seed");
+        let named = format!("node {server} took");
+        assert!(fault.contains(&named), "seed {}: {fault}", run.seed);
+    }
+    assert!(lost > 0, "a lost write is read on some seed");
 }
