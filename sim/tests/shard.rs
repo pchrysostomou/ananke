@@ -3350,12 +3350,12 @@ fn a_right_half_installed_before_its_parent(report: &shard::Report) -> bool {
 ///
 /// **Re-audited under D-252**: that run refuses two stores again, node 2's and then node 1's, and
 /// installs no right half on either before the range that it was split from. Other seeds do as
-/// things stand, 158 of the first thousand. Seed 1 is the first of them. It is asserted beside, and
+/// things stand, 153 of the first thousand. Seed 19 is the first of them. It is asserted beside, and
 /// it passes every check: the install of the range takes no key of the right half beside it. Seed 2
 /// was the first until D-262 moved it. It has the situation as it was found, and not as things stand.
 // D-195: run as found; the situation asserted absent from the correct node's run.
 // D-252: and asserted of seed 2 as things stand.
-// D-262: of seed 1, and of seed 2 as it was found.
+// D-262: of seed 19, and of seed 2 as it was found.
 #[test]
 fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
     let report = pinned_as_found(41);
@@ -3369,7 +3369,7 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
         a_right_half_installed_before_its_parent,
     );
     // D-252, D-262: the situation as things stand, and on the seed before as it was found.
-    for (seed, sets) in [(2, before_names()), (1, as_it_stands())] {
+    for (seed, sets) in [(2, before_names()), (19, as_it_stands())] {
         let has_it = pinned_with(seed, sets);
         assert!(
             a_right_half_installed_before_its_parent(&has_it),
@@ -3430,10 +3430,10 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
 /// so. That is asserted for this seed (D-252).
 ///
 /// **D-262 moves all three.** The three run as they were found, with everything above asserted there. As
-/// things stand 643 leaves no leader so. 128 has two stores refused again, and a leader refuses reads
-/// that no round can confirm; 986 has none refused, and a leader that cannot confirm a read. Neither
-/// is this pin's mechanism in full, for a server that keeps such reads (`UnconfirmableReadKept`)
-/// passes both. Seed 657's pin holds that, on seed 137 as things stand.
+/// things stand 643 and 986 refuse no store and leave no leader so. 128 has two stores refused again,
+/// and a leader refuses reads that no round can confirm. That is not this pin's mechanism in full, for
+/// a server that keeps such reads (`UnconfirmableReadKept`) passes there. Seed 657's pin holds that, on
+/// seed 137 as things stand.
 // PROPOSED(D-127): no store refused on any of the three.
 // D-221: one on seed 643, and one leaves no leader so.
 // D-252: two on seed 128, and no leader after the second.
@@ -3486,7 +3486,7 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
         now.check().unwrap();
         assert_eq!(
             leaves_a_read_no_round_can_confirm(&now),
-            seed != 643,
+            seed == 128,
             "seed {seed}: a read that no round can confirm, as things stand: re-audit the pin \
              (CLAUDE.md)"
         );
