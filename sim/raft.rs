@@ -14780,6 +14780,53 @@ mod tests {
         ]
     }
 
+    /// A lean trace has the summary of a chunk of a snapshot that is not the last one. The timer
+    /// check reads the same in it as in the chunk's bytes: a word of a leader, which resets the
+    /// follower's clock, or which it counts where only appends reset it.
+    // D-264: no other test asks `crate::lean::from_leaders` for a chunk.
+    #[test]
+    fn a_chunk_of_a_snapshot_tells_the_timer_check_the_same_in_its_summary() {
+        let mut chunk = append_at(ms(300));
+        if let TraceEvent::MessageSent { payload, .. } = &mut chunk[0].event {
+            let message = Message::InstallSnapshot {
+                term: 1,
+                last_index: 7,
+                last_term: 1,
+                take: 1,
+                file: bytes::Bytes::from_static(b"snapshot"),
+                offset: 0,
+                total: 2,
+                done: false,
+                data: bytes::Bytes::from_static(b"x"),
+            };
+            let from = ServerId(2);
+            *payload = Frame { from, message }.encode().into();
+        }
+        let mut whole = vec![record(ms(0), ms(0), Some(1), term(1, 1, "follower", None))];
+        whole.extend(chunk);
+        whole.push(silence(ms(1_000)));
+        let lean = crate::lean::summed_up(&whole);
+        assert_ne!(whole, lean, "the chunk's frame has no summary");
+        for (records, from) in [(whole, "its bytes"), (lean, "its summary")] {
+            let run = report(records, Vec::new());
+            let silent = |resets| -> Vec<(Instant, usize)> {
+                let gaps = run.timer_gaps(resets);
+                gaps.iter().map(|gap| (gap.since, gap.installs)).collect()
+            };
+            assert_eq!(
+                silent(TimerResets::ALL),
+                [(ms(300), 0)],
+                "a chunk, from {from}"
+            );
+            let appends = silent(TimerResets::APPEND_ENTRIES_ONLY);
+            assert_eq!(
+                appends,
+                [(ms(0), 1)],
+                "a chunk that is counted, from {from}"
+            );
+        }
+    }
+
     /// What the exemption covers, in both directions — issue #65's first hole, which
     /// no seed holds. The arm is written for a *completed install*, which ends the
     /// incarnation (`Next::Reinstall`, `crates/ananke-raft/src/node.rs`) and leaves
@@ -17101,6 +17148,12 @@ mod tests {
     /// milliseconds. The node's other replica votes all the while. The trace ends at 1 500 ms.
     // D-256
     fn silent_since(then: &[(u64, TraceEvent)]) -> Vec<Instant> {
+        silent_since_by(TimerResets::ALL, then)
+    }
+
+    /// [`silent_since`], as the check reads it with these arms.
+    // D-NNN
+    fn silent_since_by(resets: TimerResets, then: &[(u64, TraceEvent)]) -> Vec<Instant> {
         let follows = |range| (0, term_of(1, range, 1, "follower"));
         let votes = (1..=15).map(|tenth| (tenth * 100, vote_in(1, SINGLE_GROUP)));
         let mut events = vec![follows(SINGLE_GROUP), follows(OTHER)];
@@ -17109,7 +17162,7 @@ mod tests {
         let records = (events.into_iter())
             .map(|(at, event)| record(ms(at), ms(at), Some(1), event))
             .collect();
-        let gaps = report(records, Vec::new()).timer_gaps(TimerResets::ALL);
+        let gaps = report(records, Vec::new()).timer_gaps(resets);
         for gap in &gaps {
             assert_eq!((gap.range, gap.server), (OTHER, 1), "{gaps:?}");
         }
@@ -17158,6 +17211,16 @@ mod tests {
             since(&[stated(600, 12)]),
             [ms(600)],
             "a snapshot at the merge"
+        );
+        // Without the arm for a restatement the install resets no clock. It ends the wait all the
+        // same, and by then the replica has been silent past the bound.
+        // D-NNN
+        let no_reset = TimerResets::WITHOUT_RESTATEMENT;
+        let silent = silent_since_by(no_reset, &[waits.clone(), stated(600, 12)]);
+        assert_eq!(
+            silent,
+            [ms(0)],
+            "a snapshot at the merge that resets no clock"
         );
         assert_eq!(since(&[stated(600, 13)]), [ms(600)], "a later one");
         assert_eq!(since(&[stated(600, 11)]), NOBODY, "an older one");
