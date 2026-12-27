@@ -217,6 +217,9 @@ impl Moves {
                 // move is still to be said.
                 return moved.stands == Stands::Open;
             };
+            if moved.stands == Stands::GivenUp {
+                view.given_up.insert(*id);
+            }
             match &mut moved.stands {
                 Stands::Open | Stands::GivenUp => {
                     let as_before = range.voters.contains(&from) && !range.voters.contains(&to);

@@ -115,6 +115,12 @@ impl Round {
         let mut view = View::of(&nodes, &records, &answers);
         let now = Instant::ZERO + Duration::from_millis(self.now);
         let next = moves.settle(&mut view, &answers, &held, now, self.never_retried);
+        let given_up = moves.asked.get(&RANGE).map(|moved| moved.stands) == Some(Stands::GivenUp);
+        assert_eq!(
+            view.given_up.contains(&RANGE),
+            given_up && view.ranges.contains_key(&RANGE),
+            "the policy hears which places are kept for a move that was given up"
+        );
         (view.ranges.get(&RANGE).and_then(|seen| seen.pending), next)
     }
 }

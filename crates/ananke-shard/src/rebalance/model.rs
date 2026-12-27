@@ -47,6 +47,7 @@ pub(crate) fn as_splits_leave_it(nodes: u64, user: u64) -> View {
         ranges: (0..user + 2)
             .map(|id| (RangeId(id), range.clone()))
             .collect(),
+        given_up: BTreeSet::new(),
     }
 }
 
