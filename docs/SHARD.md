@@ -1191,9 +1191,8 @@ on.
 
 **A limit.** A leader that holds no replica of the split's right half, and never did,
 does not learn that the split has closed. It refuses every merge of the range for as
-long as it leads. No merge takes effect yet, so this costs nothing today. The question
-that ends it comes with the merge itself: when the right half's leader answers a
-confirmed read, that half has an entry of its own.
+long as it leads. The question that would end it is not built yet: when the right half's
+leader answers a confirmed read, that half has an entry of its own.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a
