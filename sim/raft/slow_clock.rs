@@ -13,7 +13,7 @@
 //! of them have one, ten of their timeouts are up to 8 s.
 //!
 //! A run that ends 2.2 s after the heal cannot say what happens at 5 s. So the driver goes on
-//! ([`go_on`]) while such a range has time left. That asks the same question later. It is no
+//! (`go_on`) while such a range has time left. That asks the same question later. It is no
 //! excuse: a range that has no write when its time is over fails as before.
 // D-NNN
 
