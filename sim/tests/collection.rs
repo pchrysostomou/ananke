@@ -32,8 +32,8 @@ use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::collection::{
-    self, Abandoned, Back, Collection, Dropped, JOINER, Mark, Moved, Report, Ruling, Shape,
-    SplitBorn,
+    self, Abandoned, Back, BeforeTheReplica, Collection, Dropped, JOINER, Mark, Moved, Report,
+    Ruling, Shape, SplitBorn,
 };
 use ananke_sim::r#move::{departed, departures};
 use ananke_sim::raft::{self, Judged};
@@ -2064,12 +2064,16 @@ fn an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once() {
 #[test]
 fn a_vote_given_behind_an_old_replica_binds_the_replica_that_comes_after_it() {
     let shape = Shape::PromiseInTheWay;
-    let promised = correct(shape, Report::promise_in_the_way);
-    let gave = promised.iter().flatten().count();
+    let did = correct(shape, Report::promise_in_the_way);
+    let count = |what| did.iter().filter(|did| **did == what).count();
+    let voted = count(BeforeTheReplica::Voted);
     println!(
-        "{}: on {gave} of {} seeds the node voted between the refusal and its replica",
+        "{}: on {voted} of {} seeds the node voted between the refusal and its replica, on {} it \
+         refused and did not vote, on {} the old replica was gone before the stream",
         shape.name(),
-        promised.len()
+        did.len(),
+        count(BeforeTheReplica::DidNotVote),
+        count(BeforeTheReplica::NothingInTheWay)
     );
     let forgets = RangeVariants::of(&[RangeVariant::ReplicaForgetsPromise]);
     let named = swept(shape, forgets, |report| {
@@ -2087,11 +2091,16 @@ fn a_vote_given_behind_an_old_replica_binds_the_replica_that_comes_after_it() {
         named.len()
     );
     assert!(
-        gave * 2 >= promised.len(),
-        "the node voted on {gave} seeds only"
+        voted * 2 >= did.len(),
+        "the node voted on {voted} seeds only"
     );
+    let few = if named.len() >= 100 {
+        named.len() / 10
+    } else {
+        0
+    };
     assert!(
-        caught > 0,
-        "check 20 named no replica that had forgotten its promise"
+        caught > few,
+        "check 20 named a replica that had forgotten its promise on {caught} seeds only"
     );
 }

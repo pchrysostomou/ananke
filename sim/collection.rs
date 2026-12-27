@@ -149,6 +149,7 @@ use crate::split;
 mod back;
 mod in_the_way;
 pub use back::Back;
+pub use in_the_way::BeforeTheReplica;
 
 /// The nodes: three bootstrap nodes and one that joins.
 pub const NODES: u64 = split::NODES;

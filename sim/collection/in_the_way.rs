@@ -25,6 +25,17 @@ pub struct InTheWay {
     pub answered: Duration,
 }
 
+/// What the node that waits did for the right half before it had a replica of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeforeTheReplica {
+    /// The old replica was gone before the first stream came, so the node refused none.
+    NothingInTheWay,
+    /// It refused the stream, and voted for nobody after that.
+    DidNotVote,
+    /// It refused the stream, and voted for a next leader after that.
+    Voted,
+}
+
 /// X's first key, which its descriptor has from the bootstrap on: the split leaves it to X.
 fn first_key() -> Bytes {
     let spans = crate::ranges::ranges();
@@ -88,15 +99,14 @@ impl Report {
 }
 
 impl Report {
-    /// The last vote that `n` gave in the right half's group between its first refusal and its
-    /// replica, in a run of [`Shape::PromiseInTheWay`]: the term and the candidate. None if it gave
-    /// none.
+    /// What `n` did for the right half before it had its replica, in a run of
+    /// [`Shape::PromiseInTheWay`].
     ///
     /// # Errors
     ///
-    /// A vote of the replica that goes back on it: one of an earlier term, or one of the same term
-    /// for another server.
-    pub fn promise_in_the_way(&self) -> Result<Option<(u64, u64)>, String> {
+    /// A vote of the replica that goes back on the last one before it: one of an earlier term, or
+    /// one of the same term for another server.
+    pub fn promise_in_the_way(&self) -> Result<BeforeTheReplica, String> {
         let events = || {
             let mine = |record: &&TraceRecord| node_of(record) == Some(self.asker);
             self.records.iter().filter(mine).map(|record| &record.event)
@@ -119,8 +129,11 @@ impl Report {
             matches!(event, TraceEvent::RaftSnapshotStartOver { reason, .. }
                 if *reason == StartOver::Overlaps)
         });
+        let Some(refused) = refused.filter(|refused| *refused < made) else {
+            return Ok(BeforeTheReplica::NothingInTheWay);
+        };
         let mut promised = None;
-        for (at, event) in events().enumerate() {
+        for (at, event) in events().enumerate().skip(refused) {
             let (term, candidate) = match event {
                 TraceEvent::RaftVote {
                     range,
@@ -133,9 +146,7 @@ impl Report {
                 _ => continue,
             };
             if at < made {
-                if refused.is_some_and(|refused| at > refused) {
-                    promised = Some((term, candidate));
-                }
+                promised = Some((term, candidate));
             } else if let Some((given, whom)) = promised
                 && (term < given || (term == given && candidate != whom))
             {
@@ -146,7 +157,10 @@ impl Report {
                 ));
             }
         }
-        Ok(promised)
+        Ok(match promised {
+            Some(_) => BeforeTheReplica::Voted,
+            None => BeforeTheReplica::DidNotVote,
+        })
     }
 }
 
@@ -199,16 +213,26 @@ impl Bench {
     pub(super) fn promise_in_the_way(&mut self) -> Result<(), String> {
         let Cast { l, m, n, right } = self.stands_in_the_way()?;
         let healed = self.heals_in_the_way();
-        self.until(healed, silence(), "the node refuses the stream", |record| {
-            (node_of(record) == Some(n)
-                && matches!(&record.event, TraceEvent::RaftSnapshotStartOver { reason, .. }
-                    if *reason == StartOver::Overlaps))
-            .then_some(())
+        let what = "the node refuses the stream or takes it";
+        let (_, refused) = self.until(healed, silence() * 4, what, |record| {
+            match (node_of(record), &record.event) {
+                (Some(node), _) if node != n => None,
+                (_, TraceEvent::RaftSnapshotStartOver { reason, .. }) => {
+                    (*reason == StartOver::Overlaps).then_some(true)
+                }
+                (_, TraceEvent::RangeCreated { range, .. }) => (*range == right).then_some(false),
+                _ => None,
+            }
         })?;
-        self.sim.crash(self.node(l));
+        let mut up = vec![m];
+        if refused {
+            self.sim.crash(self.node(l));
+        } else {
+            up.push(l);
+        }
         self.gets_the_right_half(healed, n, right)?;
-        self.writes(X, &[m, 4])?;
-        self.writes(right, &[m, n])?;
+        self.writes(X, &[up.as_slice(), &[4]].concat())?;
+        self.writes(right, &[up.as_slice(), &[n]].concat())?;
         Ok(())
     }
 
