@@ -36,6 +36,14 @@ impl Offices {
         lock(&self.0).remove(&range);
     }
 
+    /// What a directed test says of `range`.
+    #[cfg(test)]
+    pub(crate) fn set(&self, range: RangeId, office: Option<Term>) {
+        let mut offices = lock(&self.0);
+        offices.remove(&range);
+        offices.extend(office.map(|term| (range, term)));
+    }
+
     /// The term in which this node leads `range`, or `None` where it does not.
     pub(crate) fn of(&self, range: RangeId) -> Option<Term> {
         lock(&self.0).get(&range).copied()

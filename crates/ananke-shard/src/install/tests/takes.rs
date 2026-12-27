@@ -1581,4 +1581,5 @@ fn a_file_that_comes_ahead_does_not_keep_a_nodes_stream_from_its_end() {
     }
 }
 
+mod offices;
 mod slots;
