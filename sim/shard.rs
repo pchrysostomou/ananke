@@ -771,6 +771,7 @@ pub fn server_config(
         id_block: ID_BLOCK,
         refill_at: REFILL_AT,
         merge_wait: None,
+        merge_without: None,
         node,
         range_variants,
         rebalance: None,

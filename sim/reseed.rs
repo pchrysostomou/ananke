@@ -1214,6 +1214,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         id_block: crate::ranges::ID_BLOCK,
         refill_at: crate::ranges::REFILL_AT,
         merge_wait: None,
+        merge_without: None,
         node,
         // D-105: no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),

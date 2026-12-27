@@ -926,13 +926,7 @@ impl Coordinator {
     /// not count: whoever proposed the `Subsume` knew that the split had closed, and to close is for good.
     pub fn heard(&mut self, status: &Status, left: &RangeDescriptor, rules: Rules) {
         let right = &status.right;
-        let mut frozen_here = false;
-        if let RangeState::Subsumed { index, .. } = right.state
-            && right.state == frozen_for(left, self.begun, index)
-        {
-            self.index = Some(index);
-            frozen_here = true;
-        }
+        let frozen_here = self.finds_the_freeze(right, left);
         let as_named = right.range.get() == self.right
             && right.generation == self.right_generation
             && (!rules.hold(Rule::SameVoters) || same(&right.voters, &left.voters));
@@ -940,6 +934,29 @@ impl Coordinator {
             self.refused = true;
         } else if frozen_here && status.frozen && !status.changing {
             self.frozen = Some(right.clone());
+        }
+    }
+
+    /// Whether `right` is frozen for this attempt. Then the coordinator knows the freeze's index.
+    fn finds_the_freeze(&mut self, right: &RangeDescriptor, left: &RangeDescriptor) -> bool {
+        let RangeState::Subsumed { index, .. } = right.state else {
+            return false;
+        };
+        let frozen_here = right.state == frozen_for(left, self.begun, index);
+        if frozen_here {
+            self.index = Some(index);
+        }
+        frozen_here
+    }
+
+    /// The node's own replica of R, as its table has it. A coordinator that keeps
+    /// [`Rule::UnfreezeOnRecord`] never looks at it: it knows of the freeze what R's leader has said. One that
+    /// does not frees R by what it sees here, in the same round in which it proposes the abort, whether or
+    /// not it has heard from R's leader (SHARD.md §10, `UnfreezeBeforeAbortCommitted`).
+    // D-NNN
+    pub fn saw_own(&mut self, right: &RangeDescriptor, left: &RangeDescriptor, rules: Rules) {
+        if !rules.hold(Rule::UnfreezeOnRecord) {
+            self.finds_the_freeze(right, left);
         }
     }
 

@@ -764,6 +764,7 @@ pub fn server_config_of(
         id_block: ID_BLOCK,
         refill_at: REFILL_AT,
         merge_wait: None,
+        merge_without: None,
         node,
         // D-105: the range layer's set beside the node's.
         // PROPOSED(D-108): the sweep and the scenarios beside it run none; the

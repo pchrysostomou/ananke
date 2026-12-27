@@ -182,7 +182,7 @@ pub(super) async fn server_over(
         office: None,
         switching: applier.switching.clone(),
         votes: None,
-        merges: Merges::new(super::tests::client_addr(), None),
+        merges: Merges::new(super::tests::client_addr(), None, None),
     };
     (host, applier)
 }
@@ -2227,6 +2227,7 @@ fn left_by_the_start_after_a_cut_removal(never: bool) -> Vec<PathBuf> {
         id_block: 8,
         refill_at: 2,
         merge_wait: None,
+        merge_without: None,
         node: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
         rebalance: None,
@@ -2371,6 +2372,7 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
                 id_block: 8,
                 refill_at: 2,
                 merge_wait: None,
+                merge_without: None,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
                 rebalance: None,

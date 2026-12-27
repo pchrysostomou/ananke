@@ -31,7 +31,7 @@ fn led(wait: u64) -> Led {
     let (sim, mut host, mut core, mut left) = led_host();
     left.voters = vec![ServerId(1), ServerId(2), ServerId(3)];
     lock(&host.descriptors).insert(left.range, left.clone());
-    host.merges = Merges::new(client_addr(), NonZeroU64::new(wait));
+    host.merges = Merges::new(client_addr(), NonZeroU64::new(wait), None);
     core.step(Input::Applied(core.last_index()));
     Led {
         sim,
@@ -243,7 +243,7 @@ fn a_request_is_refused_where_no_merge_can_begin() {
     };
     assert_eq!(ask(&led, &led.core, &request), (false, Some(own)));
     led.becomes(RangeState::Live);
-    led.host.merges = Merges::new(client_addr(), None);
+    led.host.merges = Merges::new(client_addr(), None, None);
     let none = refused(SplitRefusal::NoMergeWait);
     assert_eq!(ask(&led, &led.core, &request), none);
 }

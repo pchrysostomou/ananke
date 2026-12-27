@@ -107,6 +107,9 @@ pub(in crate::server) struct Merges {
     /// How many ticks a coordinator waits (D-191). A node that was given none begins no merge, and
     /// gives up at once an attempt that it finds.
     wait: Option<NonZeroU64>,
+    /// A rule that its coordinators do without, in a test
+    /// ([`ServerConfig::merge_without`](super::super::ServerConfig::merge_without)).
+    without: Option<Rule>,
     /// Wakes the `merge` task: there is something new to send.
     wake: Queue<()>,
     /// What the `merge` task's requests were answered, and by whom.
@@ -566,10 +569,15 @@ impl State {
 }
 
 impl Merges {
-    pub(in crate::server) fn new(own: SocketAddr, wait: Option<NonZeroU64>) -> Arc<Self> {
+    pub(in crate::server) fn new(
+        own: SocketAddr,
+        wait: Option<NonZeroU64>,
+        without: Option<Rule>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             own,
             wait,
+            without,
             wake: Queue::new(),
             answers: Queue::new(),
             state: Mutex::default(),
@@ -862,7 +870,8 @@ impl<E: Environment> ServerHost<E> {
     /// What comes next for one attempt, by the rules.
     fn go_on(&self, state: &mut State, name: (RangeId, Index), core: &Raft) {
         let (range, now) = (name.0, state.now);
-        let rules = rules_under(self.range_variants);
+        let without = self.merges.without.into_iter();
+        let rules = without.fold(rules_under(self.range_variants), Rules::and_without);
         let left = lock(&self.descriptors).get(&range).cloned();
         let records = self
             .replica(range)
@@ -872,6 +881,9 @@ impl<E: Environment> ServerHost<E> {
         };
         for status in std::mem::take(&mut attempt.stands) {
             attempt.coordinator.heard(&status, &left, rules);
+        }
+        if let Some(right) = lock(&self.descriptors).get(&attempt.errand.right) {
+            attempt.coordinator.saw_own(right, &left, rules);
         }
         let view = View {
             left: &left,

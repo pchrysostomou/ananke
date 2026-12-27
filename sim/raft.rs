@@ -10454,6 +10454,7 @@ pub fn node_server_config(
         id_block: crate::ranges::ID_BLOCK,
         refill_at: crate::ranges::REFILL_AT,
         merge_wait: None,
+        merge_without: None,
         node,
         range_variants,
         rebalance: None,
