@@ -358,7 +358,8 @@ fn what_was_on_a_lost_store_is_replaced_before_anything_is_evened_out() {
 }
 
 /// Two nodes lose their stores one after the other while a third leads every range. The ranges with
-/// two replicas that may not vote are moved before those with one, which have the lowest ids.
+/// two replicas that may not vote are moved before those with one, which have the lowest ids, and no
+/// replica is moved twice.
 #[test]
 fn a_range_with_two_replicas_on_lost_stores_goes_before_one_with_one() {
     replaced(grown::Shape::TwoStores);
@@ -368,17 +369,25 @@ fn a_range_with_two_replicas_on_lost_stores_goes_before_one_with_one() {
 fn replaced(shape: grown::Shape) {
     let runs = sweep(grown_share(), |seed| {
         let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let took = report.replacing();
+        let given_up: Vec<_> = report.given_up_after().collect();
         println!(
-            "Q {shape:?} {seed} {:?} off after {:?} settled {:?} moves {} given up {}",
+            "Q {shape:?} {seed} {:?} off after {:?} each in {:?} {:?} settled {:?} moves {} given up {} {given_up:?}",
             report.lost,
             report
                 .replaced()
                 .map(|after| after.map(|after| after.as_millis())),
+            took.get(took.len() / 2).map(Duration::as_millis),
+            took.last().map(Duration::as_millis),
             report.settled_in().map(|after| after.as_millis()),
             report.moves().len(),
             report.abandoned(),
         );
-        report.check(GROWN_BOUND)
+        let once = || match shape {
+            grown::Shape::TwoStores => report.replaced_once(),
+            _ => Ok(()),
+        };
+        report.check(GROWN_BOUND).and_then(|()| once())
     });
     verdict(&runs).expect("what may not vote is replaced first and the others rest");
 }

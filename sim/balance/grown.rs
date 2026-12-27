@@ -41,13 +41,25 @@ use crate::ranges::{
 pub const WAIT: Duration = Duration::from_secs(3);
 
 /// How long after the nodes' start they begin in the run of `shape`. In [`Shape::TwoStores`] both
-/// stores are lost by then. That takes long: one leader feeds the first node 52 replicas again, and
-/// 35 to 37 of them were counted after 20 s.
+/// stores are lost by then: the third node feeds the first one its replicas again before the second
+/// goes, which was back after 22.8 to 23.7 s (199 seeds, 52169460203).
 #[must_use]
 pub const fn wait(shape: Shape) -> Duration {
     match shape {
-        Shape::TwoStores => Duration::from_secs(60),
+        Shape::TwoStores => Duration::from_secs(30),
         _ => WAIT,
+    }
+}
+
+/// How many user ranges there are in the run of `shape`. In [`Shape::TwoStores`] nearly every range
+/// has two replicas to replace, 64 in all with 36 ranges. The last move ended 16.3 to 19.8 s after the
+/// rebalancers began (199 seeds, 52169460203). With 40 ranges it took up to 26.6 s, and with 58 more
+/// than the 30 s that the run had.
+#[must_use]
+pub const fn ranges(shape: Shape) -> u64 {
+    match shape {
+        Shape::TwoStores => 36,
+        _ => USER_RANGES,
     }
 }
 
@@ -193,7 +205,7 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
     simulation.fs.latency_max = Duration::from_millis(2);
     let configs = (1..=ALL).map(|id| {
         let (raft, node) = (Variants::correct(), NodeVariants::correct());
-        let ranges = user_ranges();
+        let ranges = user_ranges(ranges(shape));
         let mut config = server_config_of(id, raft, node, variants, ranges, SNAPSHOT_THRESHOLD);
         config.rebalance = Some(RebalanceConfig {
             every: EVERY,
@@ -344,14 +356,25 @@ fn lose_one(driver: &mut Driver) -> Lost {
 fn lose_two(driver: &mut Driver, began: Instant) -> Vec<Lost> {
     let seed = driver.cluster.sim.seed();
     let [stays, first, second] = [0, 1, 2].map(|n| 1 + (seed + n) % NODES);
-    let ranges = FIRST_RANGE + USER_RANGES;
-    driver.gather(0..ranges, stays, began);
+    let end = FIRST_RANGE + ranges(Shape::TwoStores);
+    driver.gather(0..end, stays, began);
     // Two at a time, as a rebalancer would.
-    let moved = usize::try_from(ONE_LEFT).expect("small");
-    for pair in user_ranges()[..moved].chunks(2) {
+    for pair in user_ranges(ONE_LEFT).chunks(2) {
         let asked = pair.iter().map(|range| {
             let key = range.start.clone();
-            let known = driver.cluster.call(META_RANGE, Command::Lookup { key });
+            // Meta takes the descriptor of every range whose leader has just changed, so an answer can
+            // take longer than the 300 ms that `call` waits (seed 37 with 36 ranges).
+            let at = server_addr(driver.leader(META_RANGE));
+            let lookup = Command::Lookup { key };
+            let (_, answer) = driver.cluster.send_at(META_RANGE, lookup, at);
+            let mut waits = 0..10;
+            let known = loop {
+                driver.cluster.sim.run_for(Duration::from_millis(300));
+                if let Some(known) = answer.lock().unwrap().take() {
+                    break known;
+                }
+                assert!(waits.next().is_some(), "seed {seed}: meta is silent");
+            };
             let Reply::Outcome(Outcome::Value(Some(known))) = known else {
                 panic!("seed {seed}: meta has no {range:?}");
             };
@@ -367,7 +390,7 @@ fn lose_two(driver: &mut Driver, began: Instant) -> Vec<Lost> {
         }
     }
     let one = lose(driver, first);
-    let back = usize::try_from(ranges - ONE_LEFT).expect("small");
+    let back = usize::try_from(end - ONE_LEFT).expect("small");
     until(
         driver,
         back,
@@ -605,6 +628,14 @@ impl Grown {
         counted(self.voters().into_values().flatten())
     }
 
+    /// How many user ranges each node votes on at the run's end.
+    #[must_use]
+    pub fn user_replicas(&self) -> BTreeMap<u64, usize> {
+        let voters = self.voters().into_iter();
+        let user = voters.filter(|(range, _)| *range >= FIRST_RANGE);
+        counted(user.flat_map(|(_, voters)| voters))
+    }
+
     /// How many ranges each node leads at the run's end.
     #[must_use]
     pub fn leads(&self) -> BTreeMap<u64, usize> {
@@ -642,6 +673,76 @@ impl Grown {
     pub fn abandoned(&self) -> usize {
         let gave_up = |moved: &Moved| matches!(moved.ended, Some((_, RebalancePhase::Abandoned)));
         self.moves().iter().filter(|moved| gave_up(moved)).count()
+    }
+
+    /// The moves that a rebalancer gave up, because they were not done within its patience, and that
+    /// it had begun once nothing was done to the cluster any more.
+    pub fn given_up_after(&self) -> impl Iterator<Item = Moved> + use<'_> {
+        let gave_up = |moved: &Moved| matches!(moved.ended, Some((_, RebalancePhase::Abandoned)));
+        let moves = self.moves().into_iter();
+        moves.filter(move |moved| moved.began >= self.calm && gave_up(moved))
+    }
+
+    /// The node that led `range` at `at`.
+    fn led_by(&self, range: u64, at: Instant) -> Option<u64> {
+        let before = self.records.iter().filter(|record| record.at <= at);
+        let led = before.filter_map(|record| match record.event {
+            TraceEvent::RaftLeader {
+                server, range: of, ..
+            } if of == range => Some(server),
+            _ => None,
+        });
+        led.last()
+    }
+
+    /// Whether every replica that was on a lost store when the rebalancers began was moved once.
+    ///
+    /// A rebalancer may give such a move up, but only one of a range that is led by a node which
+    /// joined, and its change is done all the same: a second move of the range would be one too many.
+    /// Such a leader feeds the other node that joined, and both are given replicas without a pause. A
+    /// node's one install task takes no chunk and no answer while it installs, which takes about
+    /// 0.4 s, so each step of that stream waits for an install and five of them take the 2 s that a
+    /// rebalancer waits (seed 2 with 32 ranges, 52170639469).
+    ///
+    /// # Errors
+    ///
+    /// What does not hold.
+    pub fn replaced_once(&self) -> Result<(), String> {
+        let lost = |node: &u64| self.lost.iter().any(|lost| lost.node == *node);
+        let held = self.voters_at(self.calm).into_iter();
+        let held = held.filter(|(range, _)| *range >= FIRST_RANGE);
+        let waited: usize = held
+            .map(|(_, voters)| voters.iter().filter(|node| lost(node)).count())
+            .sum();
+        let moves = self.moves().into_iter();
+        let moved = moves.filter(|moved| moved.began >= self.calm).count();
+        if moved != waited {
+            let seed = self.seed;
+            return Err(format!(
+                "seed {seed}: {moved} moves for {waited} replicas on lost stores"
+            ));
+        }
+        let mut given_up = self.given_up_after();
+        let joined = |node: Option<u64>| node.is_some_and(|node| node > NODES);
+        let other = given_up.find(|moved| !joined(self.led_by(moved.range, moved.began)));
+        let why = |moved| format!("seed {}: a move was given up: {moved:?}", self.seed);
+        other.map_or(Ok(()), |moved| Err(why(moved)))
+    }
+
+    /// How long each move of a replica off a node that had lost its store took, from when its
+    /// rebalancer began it until it saw it done, the shortest first.
+    #[must_use]
+    pub fn replacing(&self) -> Vec<Duration> {
+        let lost = |node: u64| self.lost.iter().any(|lost| lost.node == node);
+        let done = |moved: Moved| match moved.ended {
+            Some((at, RebalancePhase::Done)) if lost(moved.from) && moved.began >= self.calm => {
+                Some(at.duration_since(moved.began))
+            }
+            _ => None,
+        };
+        let mut took: Vec<_> = self.moves().into_iter().filter_map(done).collect();
+        took.sort_unstable();
+        took
     }
 
     /// How many changes of voters went with the leader that had taken them (D-032).
@@ -887,11 +988,18 @@ impl Grown {
         rests(&self.records, ALL, [self.began, self.calm], bound).map_err(said)?;
         self.emptied().map_err(said)?;
         self.replaced().map_err(said)?;
-        let mut held = self.replicas();
         let gone = self.gone.iter().map(|gone| gone.node);
-        for node in gone.chain(self.lost.iter().map(|lost| lost.node)) {
-            held.remove(&node);
-        }
+        let out: BTreeSet<u64> = gone.chain(self.lost.iter().map(|lost| lost.node)).collect();
+        let left = (1..=ALL).filter(|node| !out.contains(node)).count();
+        // Where only three nodes are left, each has a replica of every user range, as
+        // [`replaced`](Self::replaced) asks. The system ranges are never moved, so nothing could even
+        // out what they add there, and only the user ranges count.
+        let mut held = if u64::try_from(left).is_ok_and(|left| left == NODES) {
+            self.user_replicas()
+        } else {
+            self.replicas()
+        };
+        held.retain(|node, _| !out.contains(node));
         let apart = || {
             said(format!(
                 "a node rests with two replicas more than another: {held:?}"

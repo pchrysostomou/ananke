@@ -429,9 +429,9 @@ fn capped(records: &[TraceRecord], at_once: usize) -> Result<(), String> {
     cap.verdict()
 }
 
-/// The user ranges: `k00` to `k01`, `k01` to `k02` and so on.
-fn user_ranges() -> Vec<Range> {
-    let ranges = (0..USER_RANGES).map(|n| Range {
+/// The first `count` user ranges: `k00` to `k01`, `k01` to `k02` and so on.
+fn user_ranges(count: u64) -> Vec<Range> {
+    let ranges = (0..count).map(|n| Range {
         id: RangeId(FIRST_RANGE + n),
         start: Bytes::from(format!("k{n:02}")),
         end: Bytes::from(format!("k{:02}", n + 1)),
@@ -447,7 +447,7 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
     simulation.fs.latency_max = Duration::from_millis(2);
     let configs = (1..=NODES).map(|id| {
         let (raft, node) = (Variants::correct(), NodeVariants::correct());
-        let ranges = user_ranges();
+        let ranges = user_ranges(USER_RANGES);
         let mut config = server_config_of(id, raft, node, variants, ranges, SNAPSHOT_THRESHOLD);
         config.rebalance = Some(RebalanceConfig {
             every: EVERY,
