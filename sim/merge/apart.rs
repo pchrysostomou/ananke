@@ -86,7 +86,7 @@ impl Pair {
 
     /// The operator moves [`RIGHT`]'s replica from `from` to `to`. A replica that leads is not moved, so its
     /// range gets another leader first. While `to` still holds what an earlier move left there the
-    /// operator is told so, and tries again.
+    /// operator is told so, and tries again, as he does where nobody answers him.
     fn moves(&mut self, from: u64, to: u64) {
         let limit = self.cluster.sim.now() + STUCK;
         while self.cluster.sim.now() < limit {
@@ -96,7 +96,7 @@ impl Pair {
                 continue;
             }
             let initial = self.descriptor(RIGHT);
-            let ended = fixture::start_move(&mut self.cluster, initial, from, to);
+            let ended = fixture::ask_for_move(&mut self.cluster, initial, from, to);
             let result = loop {
                 if let Some(result) = *ended.lock().unwrap() {
                     break result;

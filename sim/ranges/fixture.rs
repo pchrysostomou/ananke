@@ -208,6 +208,10 @@ pub(crate) enum MoveResult {
     /// The range's leader has another descriptor.
     // D-234
     Changed,
+    /// The range's leader or the destination gave no answer, and nothing has begun. Only an operator who
+    /// asks again hears of it ([`ask_for_move`]): under [`start_move`] it fails the run.
+    // D-NNN
+    Unavailable,
 }
 
 /// Runs the operator's move on a socket of its own, and hands back where its result will
@@ -219,6 +223,26 @@ pub(crate) fn start_move(
     from: u64,
     to: u64,
 ) -> Arc<Mutex<Option<MoveResult>>> {
+    move_by_an_operator(cluster, initial, (from, to), false)
+}
+
+/// As [`start_move`], for an operator who asks again where nobody answers.
+// D-NNN
+pub(crate) fn ask_for_move(
+    cluster: &mut Cluster,
+    initial: RangeDescriptor,
+    from: u64,
+    to: u64,
+) -> Arc<Mutex<Option<MoveResult>>> {
+    move_by_an_operator(cluster, initial, (from, to), true)
+}
+
+fn move_by_an_operator(
+    cluster: &mut Cluster,
+    initial: RangeDescriptor,
+    (from, to): (u64, u64),
+    asks_again: bool,
+) -> Arc<Mutex<Option<MoveResult>>> {
     cluster.seq += 1;
     let (seq, seed) = (cluster.seq, cluster.sim.seed());
     let variants = cluster.nodes[0].1.range_variants;
@@ -226,7 +250,7 @@ pub(crate) fn start_move(
     let observed = Arc::new(Mutex::new(None));
     let finished = observed.clone();
     env.clone().spawn("operator move", async move {
-        let ended = drive_move(env, seq, variants, &initial, (from, to))
+        let ended = drive_move(env, seq, variants, &initial, (from, to), asks_again)
             .await
             .unwrap_or_else(|why| panic!("seed {seed}: the move of {from} to {to}: {why}"));
         *finished.lock().unwrap() = Some(ended);
@@ -242,6 +266,7 @@ async fn drive_move<E: Environment>(
     variants: RangeVariants,
     initial: &RangeDescriptor,
     (from, to): (u64, u64),
+    asks_again: bool,
 ) -> io::Result<MoveResult> {
     let roots = (1..=NODES)
         .map(|id| (ServerId(id), server_addr(id)))
@@ -263,6 +288,7 @@ async fn drive_move<E: Environment>(
         MoveStart::Ineligible => return Ok(MoveResult::Ineligible),
         MoveStart::Occupied => return Ok(MoveResult::Occupied),
         MoveStart::Changed => return Ok(MoveResult::Changed),
+        MoveStart::Unavailable if asks_again => return Ok(MoveResult::Unavailable),
         MoveStart::Unavailable => {
             return Err(io::Error::other(
                 "the operator could not reach the range or destination",

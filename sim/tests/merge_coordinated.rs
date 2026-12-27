@@ -788,15 +788,15 @@ fn a_merged_range_below_the_one_that_it_took_in_is_seen() {
 }
 
 /// **Shape (b) of SHARD.md §10.** One replica of the right range is behind, so the attempt is given up and
-/// the right range is freed. The server that was behind leads the left range later and has every write.
+/// the right range is freed. It still serves the key that was written while the server was cut off, although
+/// that server leads the left range now.
 // D-NNN
 #[test]
 fn a_right_replica_that_is_behind_ends_the_attempt() {
     let runs = sweep(seeds(), |seed| behind(seed, RangeVariants::correct()));
     println!(
-        "shape (b): {} seeds; the server that was behind answers the read on {}; refused with an open split {}",
+        "shape (b): {} seeds; refused with an open split {}",
         runs.len(),
-        runs.iter().filter(|behind| behind.answered).count(),
         runs.iter()
             .map(|behind| behind.run.split_open)
             .sum::<usize>()
