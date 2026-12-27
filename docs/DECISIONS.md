@@ -50276,8 +50276,8 @@ leader ends in (c), and what it is asked; (d) blocks node 2's link once node 2 h
 five, node 3 starts again at once, and what it sends arrives when R is free; the row of `MergeWithoutTheFence` names both late copies, and
 that of `ChangeWhileFrozen` its run. README.md: 56 faults of the range layer.
 
-**The night.** The fourteen new tests take every seed of their tier. They were weighed on two machines (run 52161848083): 14,045 CPU
-seconds at 10,000 seeds, 5.3 % more than the night had. The night's rows are divided again, 11,651 s for each of its 24 shards.
+**The night.** The fourteen new tests take every seed of their tier. They were weighed on two machines (52161848083; 52181350410 for the one
+with two runs of (e)): 14,699 CPU seconds at 10,000 seeds, 5.5 % more than the night had. Its rows are divided again, 11,678 s a shard.
 
 ---
 
