@@ -50437,7 +50437,26 @@ D-266's test `a_sync_that_fails_covers_no_record` held the old rule, that the ne
 `the_first_write_or_sync_that_fails_ends_the_log` stands in its place.
 
 **What holds it.** Each test is green, and red for its own words with the break beside it.
-@@HOLDS@@
+- *A kill, then a loss of power.* The sweep `a_kill_and_then_a_crash_never_cost_an_acknowledged_write` (sim/tests/engine.rs), and behind it two
+  tests that catch an open without the sync of the segment and one without the directory's. Three servers of one group: without the rule
+  writes are gone on 14 of 16 seeds, with it on none (run 52181566528). The marker, without the sync of its content or of its name
+  (run 52176383065). A new directory, without the sync of the one that holds it (runs 52181210617, 52184293144).
+- *A first open cut short.* `a_first_open_that_is_cut_short_begins_again`, with a crash and a kill at each step on 16 seeds; nine directories,
+  one for each clause; and a server at each step before its mark. Five breaks: the old rule, and a table, a segment, a later manifest or a
+  first one that holds something passed over (runs 52181805481, 52182101729).
+- *The log's end.* `the_first_write_or_sync_that_fails_ends_the_log`, red where an append or a wait for a sync does not ask whether the log has
+  ended (run 52185209978). An engine whose disk refuses its log something at each of ten places, with three ways to end, on 16 seeds. With
+  the old writer it is wrong at nine of them (run 52184809365); at the tenth, the name of a new segment, every later rotation fails too.
+- *The servers.* With one group 128 runs lose nothing, and with the old writer 25 of them do (run 52184293144). Three nodes of many ranges, 32
+  runs: each node stops with the disk's error, and all that was acknowledged is read (run 52187394935). In 24 runs an apply met the refusal
+  on one node, which went on until the others were back. With the old writer the test is red on its first run, where two of the three never
+  stop. In one of 32 runs of a first version none did, and after the loss of power no server answered for any of the 30 writes that had
+  been acknowledged (run 52186941190).
+- *What an open writes again.* `a_loss_of_power_inside_an_open_costs_no_record` ends an open every 20 microseconds, 58 times with the torn end
+  synced and not cut. It is red without the sync, and with one that writes nothing again (run 52188131610), as the test on a real file is
+  (run 52185209978).
+- *Nothing else moved.* The base 5ec5a847 and this change give the same trace, record for record, in all 97 families of 200 seeds, 19,400 runs
+  (runs 52187264335 and 52187896547 of the base, 52188633051).
 
 **Not covered**
 - A server whose apply failed goes on leading and applies nothing until its next append (#@APPLY@). That is older than this entry.
