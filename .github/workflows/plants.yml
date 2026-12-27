@@ -8,7 +8,7 @@ name: Plants
 #
 # scripts/plants-dispatch.sh builds the inputs from a manifest and starts the run.
 # scripts/plant.sh runs one case. It is no check of a pull request: CI, the premerge and
-# the nightly are (AGENTS.md, section 6.5).
+# the nightly are (CONTRIBUTING.md, "Merging").
 run-name: "plants on ${{ github.ref_name }}: ${{ inputs.title }}"
 
 on:

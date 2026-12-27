@@ -428,7 +428,6 @@ scripts/             gate.sh, premerge.sh, nightly.sh, the nightly's shard table
 | [docs/devlog/](docs/devlog/) | One post per phase, with the bugs and their traces |
 | [docs/BACKLOG.md](docs/BACKLOG.md) | Where deferred ideas go: the issue tracker, by phase |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | The working agreements, for anyone sending a change |
-| [CLAUDE.md](CLAUDE.md) | The same agreements, as an agent session reads them |
 
 ## Contributing
 

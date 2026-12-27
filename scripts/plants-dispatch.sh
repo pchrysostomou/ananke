@@ -49,7 +49,7 @@
 #   "test" sets it.
 #
 # The run is public, as the repository is. A manifest or a patch that holds the path of the
-# home directory is refused (AGENTS.md, section 3). The patch of a binary file is compressed,
+# home directory is refused (CONTRIBUTING.md). The patch of a binary file is compressed,
 # so a path in that file is not seen.
 set -euo pipefail
 

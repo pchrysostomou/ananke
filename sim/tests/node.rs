@@ -247,8 +247,8 @@ fn buggy_before_names(seed: u64, variants: impl Into<Variants>) -> raft::Report 
 /// its seed was found ([`as_found`]), where the pin asserts its mechanism and `reaches` must hold
 /// first, since a predicate false there would assert no absence at all; `now` is the same run on
 /// the node as it stands, where the situation is asserted absent, so that the day it is reached
-/// again this says so (CLAUDE.md). The same is asked of the pins that D-209 to D-220 moved, with
-/// [`found_after_d195`]'s run (D-221).
+/// again this says so (CONTRIBUTING.md). The same is asked of the pins that D-209 to D-220 moved,
+/// with [`found_after_d195`]'s run (D-221).
 // D-195
 fn moved_by_d195(
     seed: u64,
@@ -264,7 +264,7 @@ fn moved_by_d195(
     );
     assert!(
         !reaches(now),
-        "seed {seed} reaches {what} again on the node as it stands: run the pin there (CLAUDE.md)"
+        "seed {seed} reaches {what} again on the node as it stands: run the pin there (CONTRIBUTING.md)"
     );
 }
 
@@ -279,7 +279,7 @@ fn ranges() -> Vec<u64> {
 ///
 /// Both halves are the same rule, which is why they sit together. A variant whose
 /// situation the run cannot reach is a test that passes because nothing was injected,
-/// the one failure mode a sweep cannot report on its own (CLAUDE.md). Until PROPOSED
+/// the one failure mode a sweep cannot report on its own (CONTRIBUTING.md). Until PROPOSED
 /// D-083 the node had no `snapshot` task, so this function asserted the *absence* of a
 /// snapshot action and of the condition behind one, naming the slice that owed the
 /// path. The path is wired now and this slice puts the four stream variants of §10
@@ -2073,7 +2073,7 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     // installed (#170; 0 of the first 20, 1 of the first 100), and a placeholder's
     // install refused as overlapping its node's parent on 10 (Q27; 0 of the first 100).
     // Both are asserted from the thousand (D-061), and their miss rates there are not
-    // CLAUDE.md's 10^-13 for 3 %: at 15 in 1 000 a thousand see no install about 3 times
+    // CONTRIBUTING.md's 10^-13 for 3 %: at 15 in 1 000 a thousand see no install about 3 times
     // in 10^7 (0.985^1000), and at 10 in 1 000 no refusal about once in 23 000
     // (0.99^1000, 4.3e-5). The second is within D-061's letter and is the weakest
     // assertion here (#173's review, N3).
@@ -2559,7 +2559,7 @@ fn an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_nod
 ///
 /// On a cluster of three, every node is a bootstrap node and the variant has nothing
 /// to do: its run is byte-identical to the correct node's, which is the absence
-/// asserted with its reason (CLAUDE.md), rather than a sweep passed by injecting
+/// asserted with its reason (CONTRIBUTING.md), rather than a sweep passed by injecting
 /// nothing.
 ///
 /// The variant is a range-layer instrument outside §10's count since PROPOSED D-108,
@@ -4174,7 +4174,7 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
         assert_eq!(
             words,
             Ok(()),
-            "seed {seed} trips check 16 again: compare it there (CLAUDE.md)"
+            "seed {seed} trips check 16 again: compare it there (CONTRIBUTING.md)"
         );
     }
     // D-221: the seeds as they were found, and the node as it stands.
@@ -4227,7 +4227,7 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
                 "seed {seed}: check 16 did not trip under MetaOverwritesByArrival, where it was \
                  pinned for a resend applied at an index above the split's update: a schedule \
                  move took it off that shape, so re-audit the pin to the shape's absence with \
-                 its reason (CLAUDE.md)"
+                 its reason (CONTRIBUTING.md)"
             )
         });
         assert!(
@@ -4473,7 +4473,7 @@ fn the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_reseed_makes_
 /// other half is the correct node's fold-by-fold test on the same `range_folds_compared()`
 /// seeds (`the_range_layers_folds_agree_one_by_one_on_the_correct_node`), which asserts the
 /// clause absent on every one of them, as the sibling instruments' tests leave it
-/// (CLAUDE.md's pair rule; review F6).
+/// (CONTRIBUTING.md's pair rule; review F6).
 ///
 /// Check 23's fourth clause trips too, at the first start that leaves out a replica which
 /// node 1's own records had shown, whoever is a voter of what (D-211, D-216).
@@ -4804,7 +4804,7 @@ fn the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_nod
                  AnyFreshNodeBootstraps on the membership scenario, where it was pinned for \
                  two clusters' replicas of range 0 granting the block 6..=13 at index 2 to \
                  two runs: a schedule move took it off that shape, so re-audit the pin to the \
-                 shape's absence with its reason (CLAUDE.md)"
+                 shape's absence with its reason (CONTRIBUTING.md)"
             )
         });
         let granted = grants_at_index_2_of(words);
@@ -5226,7 +5226,7 @@ fn seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_plac
         assert!(
             checker.owners().installed_voters().is_empty(),
             "seed {seed} installs a voter past a split again on the node as it stands: run the pin \
-             there (CLAUDE.md): {:?}",
+             there (CONTRIBUTING.md): {:?}",
             checker.owners().installed_voters()
         );
     }
@@ -5408,7 +5408,7 @@ fn gets_its_right_half_through_its_placeholder(
 /// words; the overlap clause green; and the raft checker, fed the same way, first in
 /// violation after that record. On the correct node: green, the refusal for overlap
 /// before the split's apply, and 62 created on node 3 once. The day a schedule moves
-/// the seed off either, this says which, and the pin is re-audited (CLAUDE.md).
+/// the seed off either, this says which, and the pin is re-audited (CONTRIBUTING.md).
 ///
 /// **Pinned on seed 219 until PROPOSED D-127**, whose answers to the chunks a node holds moved
 /// every node schedule and that seed off the shape. Seed 522 carries it on D-127's tree, the
@@ -5432,9 +5432,9 @@ fn gets_its_right_half_through_its_placeholder(
 /// the split at index 54, which is asserted, and none of the first thousand seeds gives the
 /// variant a second creation of any range. With every fault as drawn, and the quiet before the
 /// first split cut from 608 to 1.5 ms, the node as it stands reaches the shape by the split at
-/// index 50, so the pin runs there and no longer as found (CLAUDE.md). With 12.5 ms the variant
-/// makes the range twice too, and the correct node refuses the install before the split's apply,
-/// as on seed 219.
+/// index 50, so the pin runs there and no longer as found (CONTRIBUTING.md). With 12.5 ms the
+/// variant makes the range twice too, and the correct node refuses the install before the split's
+/// apply, as on seed 219.
 ///
 /// **D-214 took the situation out of the node.** A split leaves a right half that is here, and an
 /// install into a placeholder asks once more, right before its switch, whether its range is here.
@@ -5551,7 +5551,7 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
             .unwrap_or_else(|| {
                 panic!(
                     "seed {seed} under SnapshotOverlapsReplica: node {node} never traced {what}; \
-                     the schedule has moved off the pin's shape, so re-audit it (CLAUDE.md)"
+                     the schedule has moved off the pin's shape, so re-audit it (CONTRIBUTING.md)"
                 )
             })
     };
@@ -5680,7 +5680,7 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
             refused_beside_a_split(now),
             BTreeSet::new(),
             "{what}: a node refuses an install of a range that its split makes again: run the \
-             correct half there (CLAUDE.md)"
+             correct half there (CONTRIBUTING.md)"
         );
     };
     let mut refusals = Vec::new();
@@ -6758,7 +6758,7 @@ fn a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario()
     );
 }
 
-/// The node's own variant beside the correct node (the pair rule, CLAUDE.md):
+/// The node's own variant beside the correct node (the pair rule, CONTRIBUTING.md):
 /// `RefuseOneRangeOnly` (D-077) marks down only the range whose store open failed,
 /// where a loss in the shared engine is every replica's.
 ///
@@ -7505,7 +7505,7 @@ fn a_server_that_installs_without_current_last_is_caught_on_the_node() {
 ///
 /// Until PROPOSED D-118 the restatement traced `taken: false`, the floor rose to the snapshot,
 /// the applied index needed no log, and such a run was green. The correct node on the same seed
-/// passes: the pair (CLAUDE.md).
+/// passes: the pair (CONTRIBUTING.md).
 ///
 /// **Pinned on seed 91 until the Stage C integration** (D-118 beside PROPOSED D-127, whose
 /// answers to the chunks a node holds moved every node schedule): on seed 91 the variant is no
@@ -7518,7 +7518,7 @@ fn a_server_that_installs_without_current_last_is_caught_on_the_node() {
 /// D-195). Until D-231 it asserted the catch absent from the variant's run on the node as it stands.
 ///
 /// **D-231 brought the shape back**: a leader serves a confirmed read after a rejection too, and the
-/// run parts at the first such read. So the pin is upgraded (CLAUDE.md) and asserts the same
+/// run parts at the first such read. So the pin is upgraded (CONTRIBUTING.md) and asserts the same
 /// mechanism on the node as it stands, with that run's numbers: node 1 crashes at 12.814 s with range
 /// 3's switch to index 61 durable and untraced, and its restart restates that record beside those of
 /// ranges 1 and 2.
@@ -7633,7 +7633,7 @@ fn a_torn_log_refuses_node_1_whole() {
     let refuses = |r: &TraceRecord| matches!(r.event, TraceEvent::RaftRefused { .. });
     assert!(
         !now.records.iter().any(refuses),
-        "seed 233 refuses a store again: run the pin there (CLAUDE.md)"
+        "seed 233 refuses a store again: run the pin there (CONTRIBUTING.md)"
     );
     let report = run(NodeVariants::correct());
     checked(&report).expect("the re-seed keeps D-077's promise, and the variant is not caught");
@@ -8356,7 +8356,7 @@ fn seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal() {
     assert_eq!(
         correct(4377).first_writes_asked_late(),
         [],
-        "seed 4377 asks a range late again: run the pin there (CLAUDE.md)"
+        "seed 4377 asks a range late again: run the pin there (CONTRIBUTING.md)"
     );
 }
 
@@ -8613,7 +8613,7 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
             splits_of(&now, range),
             Vec::<String>::new(),
             "seed 76 leaves {key} pending on a range that a split cut again: its shape may be back, \
-             so re-audit the pin (CLAUDE.md)"
+             so re-audit the pin (CONTRIBUTING.md)"
         );
     }
     // D-252: seed 4 carried the second until D-249, D-250 and D-251. It leaves k2 pending so still,
@@ -8626,7 +8626,7 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
     assert!(
         reported.contains("no client write to k0 completed"),
         "seed 4 reports another wedge than k0's, so its shape may be back: re-audit the pin \
-         (CLAUDE.md): {reported}"
+         (CONTRIBUTING.md): {reported}"
     );
     // D-262: as things stand it leaves keys of ranges 2 and 5 so, which no split cut. The liveness
     // clause reports k0's wedge, and not the read bound, so it is not the first shape either.
@@ -8645,7 +8645,7 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
         assert!(
             tails.is_empty(),
             "seed {seed} leaves {tails:?} pending inside the bound of the end again under the \
-             variant: its shape may be back, so re-audit the pin (CLAUDE.md)"
+             variant: its shape may be back, so re-audit the pin (CONTRIBUTING.md)"
         );
     }
 }
@@ -8833,7 +8833,7 @@ fn seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_i
     assert!(report.uniform(), "seed 137 is a uniform schedule");
     let (left, right) = a_split_leaves_a_wedged_half_beside_its_live_sibling(&report).expect(
         "seed 137 no longer leaves a half wedged beside its live sibling: assert the absence, with \
-         its reason, and run the pin as it was found (CLAUDE.md)",
+         its reason, and run the pin as it was found (CONTRIBUTING.md)",
     );
     let live = report.ranges_with_a_majority_up();
     assert!(
@@ -8920,7 +8920,7 @@ fn seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_i
 /// the heal fails range 2 too now. So the pin runs the seed as it was found ([`as_found`]: such a
 /// request dropped, as before D-195), and asserts a half alone failing the per-range answer under
 /// the variant absent from the correct node's run on the same schedule, so that the day that run
-/// reaches it again this says so and the pin is upgraded back to it (CLAUDE.md).
+/// reaches it again this says so and the pin is upgraded back to it (CONTRIBUTING.md).
 // PROPOSED(D-121): `liveness`'s per-range answer, where the starting map's passes.
 // D-195: run as found; the situation asserted absent from the correct node's run.
 #[test]
@@ -9333,7 +9333,7 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
         assert!(
             moved.is_none(),
             "seed {seed} has the shape again on the cores as they stand: run the pin there \
-             (CLAUDE.md): {moved:?}"
+             (CONTRIBUTING.md): {moved:?}"
         );
     }
 
@@ -9677,7 +9677,7 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
         assert_eq!(excused_by_older_evidence(&nine), keys, "seed 9");
         assert!(
             !splits_of(&nine, 2).is_empty(),
-            "seed 9 no longer splits range 2: run the pin there (CLAUDE.md)"
+            "seed 9 no longer splits range 2: run the pin there (CONTRIBUTING.md)"
         );
     }
     // D-262: and seed 504 leaves two other keys so.
@@ -10709,7 +10709,7 @@ fn a_server_whose_refusal_is_not_durable_is_not_re_asserted_on_the_node_yet() {
 /// its core for the **live** install of that range.
 ///
 /// **Since D-096 the situation is absent on both seeds, and that is what
-/// this pins — asserted, with its reason, not a bare green** (CLAUDE.md). The
+/// this pins — asserted, with its reason, not a bare green** (CONTRIBUTING.md). The
 /// bootstrap put two more replicas on every node — the root and the meta range, six
 /// Raft groups where there were four — and with them every node's schedule moved:
 /// every incarnation and timeout is a later draw of the node's generator, every
@@ -11290,7 +11290,7 @@ fn membership_node(seed: u64, variants: impl Into<Variants>) -> membership::Repo
 ///
 /// The two clauses here are the ones a single-range world could not have made, and
 /// each is stated per seed because a floor over a tier cannot see a seed that reached
-/// nothing (CLAUDE.md): a run where the four changes never overlapped, or where the
+/// nothing (CONTRIBUTING.md): a run where the four changes never overlapped, or where the
 /// joiners were admitted to one range and not four, has not run the scenario this
 /// binary claims to run, and must say so rather than pass.
 ///

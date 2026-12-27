@@ -49387,6 +49387,61 @@ on the reviewed head, before the join.
 
 ---
 
+## D-263 — The working agreements stand in one file, CONTRIBUTING.md, and the two files for tool sessions leave the repository (decided by the owner)
+
+**Decided by the owner on 2026-12-27.** CLAUDE.md and AGENTS.md leave the repository. The rules that
+the code and the tests cite go to CONTRIBUTING.md. The labels `agent:claude` and `agent:astra` are
+deleted. What was written before stays as it is: the history of git, this file's older entries, and
+the signatures in old issues, pull requests and comments.
+
+**Context.** Three files held the working agreements. CONTRIBUTING.md had them in short. CLAUDE.md
+had them in full, and AGENTS.md added how two sessions shared the work and how a pull request is
+reviewed and merged. Some 130 places in the code, the tests and the documents cite the full ones,
+25 of them by the lines of an older CLAUDE.md, where something else stands today. A fourth list, of
+five points, stands in docs/BOOTSTRAP_PROMPT.md. It is left as it is; where it says less or something
+else, CONTRIBUTING.md holds.
+
+**What holds now.**
+
+1. CONTRIBUTING.md has every rule of the two files that binds a change, and none is weaker than it
+   was. Where an older entry, comment or text names one of the two files, read:
+
+   | Named before | In CONTRIBUTING.md |
+   |---|---|
+   | CLAUDE.md:18-20, a design question | "Before you write code" |
+   | CLAUDE.md, the gate, the tiers, the commands | "The gate", "The four tiers" |
+   | CLAUDE.md:50-57, 52-57, 52-67, the pair rule | "Every fault-model test comes as a pair" |
+   | CLAUDE.md:58-67, a pinned seed | "A pinned seed asserts its mechanism" |
+   | CLAUDE.md, a rate under 5 % (D-061) | "An assertion belongs where the statistics support it" |
+   | CLAUDE.md:66-67, a schedule that moves | "A pinned seed asserts its mechanism" |
+   | CLAUDE.md, a transition that is traced, a hash that moves | "Every state transition emits a trace event" |
+   | AGENTS.md §3, what is never copied to GitHub | "What never goes into a public text" |
+   | AGENTS.md §4, an entry's number; the checks after a merge | "Before you write code"; "Merging" |
+   | AGENTS.md §5, who may change CI, and whose commits | "A pull request's life" |
+   | AGENTS.md §6.1 to §6.4 | "A pull request's life" |
+   | AGENTS.md §6.5 | "Merging" |
+   | AGENTS.md §6.6 | "Several approved pull requests in one" |
+   | AGENTS.md §7 | "Reporting a bug" |
+
+   In the code, the tests and the documents the names are turned already, and no line number is left.
+2. New issues, pull requests and comments carry no signature. This ends what D-202 (item 4) and D-207
+   (item 1) say of signatures. In their place: no text on GitHub is a ruling by itself, whoever's
+   account it comes from. A ruling is an entry here.
+3. The rest of AGENTS.md spoke of sessions and of one laptop: who takes which work, the status board,
+   the lock for heavy runs. It binds no change and is not in the repository any more.
+4. A comment in `.github/workflows/nightly.yml` and one in `plants.yml` named AGENTS.md, and name
+   CONTRIBUTING.md now. This entry names that change, as changes of a workflow need. No step of a
+   workflow differs.
+
+**Not chosen.** To keep the two files under other names: two copies of a rule drift apart, as these
+had. To turn the names in older entries: an entry says what was true on its day, and its line numbers
+are those of that day's file.
+
+**What was checked.** Each line of Rust that differs is a comment or the text of a message, but for
+one call that rustfmt wrapped. D-259 to D-262 are held by work that is not merged yet.
+
+---
+
 ## D-259 — A merge begins, freezes its right range and frees it again (SHARD.md §3, §6, §8; Stage E, M4; after D-026, D-208, D-240, D-243, D-244, D-249 and D-256; decided under the owner's delegation)
 
 **Question.** A merge takes a range L and the range R to its right into one. D-208 has its order and D-240 its bytes,
@@ -49930,4 +49985,4 @@ Five show nowhere now and run as found: 156, 612 and 233 (2, 1 and 1 before), 43
 
 ---
 
-_Next entry: D-263. Add one before implementing anything not covered above._
+_Next entry: D-264. Add one before implementing anything not covered above._

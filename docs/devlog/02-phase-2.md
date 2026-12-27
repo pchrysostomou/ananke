@@ -108,7 +108,7 @@ the live table, and `AdoptionAsBuilt` and `RefusalNotDurable` pass their seeds t
 wedges, pins the wedge now. Part of this was on record: the pins for 5909 and 687 said
 they held a seed green rather than replaying it. The audit added the measurement.
 
-The rule is in CLAUDE.md now. A pinned seed asserts its mechanism: the buggy variant
+The rule is in CONTRIBUTING.md now. A pinned seed asserts its mechanism: the buggy variant
 still fails it, and the correct server's trace still reaches the situation the fix
 handles; or, where the schedule has moved away, the pin asserts that situation absent,
 with the reason in its comment, so the day it returns the test says so. Each of the six

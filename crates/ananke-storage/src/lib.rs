@@ -10,7 +10,7 @@
 //!
 //! Every piece of this crate ships with a [`wal::Variant`]-style pair: the correct
 //! code and known-buggy versions of it. The crash sweeps in `sim/` must pass the
-//! former and catch the latter; either alone proves nothing (CLAUDE.md).
+//! former and catch the latter; either alone proves nothing (CONTRIBUTING.md).
 
 pub mod compaction;
 pub mod crc32c;

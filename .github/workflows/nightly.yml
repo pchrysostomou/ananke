@@ -123,7 +123,7 @@ jobs:
           # which scripts/nightly.sh takes itself, after its own export, into the file
           # PREMERGE_ENV_RECORD names, as scripts/premerge.sh takes the local run's (D-154).
           # It gives values only from a fixed vocabulary, and names alone for the rest,
-          # since the artifact is public and AGENTS.md §3 keeps environment dumps and
+          # since the artifact is public and CONTRIBUTING.md keeps environment dumps and
           # tokens off GitHub. A record that cannot be taken or written fails nightly.sh.
           { echo "shard $SHARD"; git rev-parse HEAD 'HEAD^{tree}'; echo "$settings"; } > "$streams/settings.txt"
           # Each stream reaches its file and the log through a copy of its own, and the
