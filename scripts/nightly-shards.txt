@@ -352,7 +352,8 @@
 15	ranges	0.2	a_seed_replays_to_the_same_trace	2
 15	split	0.2	a_crash_behind_the_flush_of_a_splits_end_costs_no_store	6
 15	ranges	0.1	a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_again	2
-# shard 16: 10754.1 cpu s
+# shard 16: 14537.9 cpu s
+16	takes	3783.8	a_node_applies_what_waits_between_two_takes_of_snapshots	6
 16	node	2794.0	an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_node	2
 16	raft	1989.3	a_server_without_pre_vote_is_caught_on_the_term_raise_schedule	4
 16	split	1562.6	every_seed_of_the_vote_shape_waits_for_the_crashed_node_where_no_placeholder_votes	1
@@ -374,7 +375,7 @@
 16	parallel	0.4	a_walk_over_the_cores_inside_the_driver_is_the_sequential_walk	4
 16	steps	0.3	a_record_of_a_move_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten	2
 16	ranges	0.1	a_second_loss_names_every_range_and_makes_ranges_0_and_1_again	6
-# shard 17: 10754.1 cpu s
+# shard 17: 11142.0 cpu s
 17	split	2733.7	every_seed_of_the_overlap_shape_passes_on_the_correct_node	5
 17	raft	2026.1	the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one	5
 17	node	1579.1	a_node_that_applied_its_removal_crashes_at_its_collection_and_stays_without_the_replica	1
@@ -382,6 +383,7 @@
 17	merge	979.1	a_range_is_frozen_and_freed_twice_while_clients_write_to_both	5
 17	merge	644.7	an_abort_is_told_only_once_the_trace_has_it	4
 17	split	490.1	a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed	5
+17	takes	387.9	a_node_that_takes_its_snapshots_in_a_row_holds_up_every_range	2
 17	shard	366.7	a_learner_that_makes_a_right_half_is_caught_by_check_8_on_the_sharded_sweep	4
 17	shard	260.5	a_meta_range_that_stores_updates_as_they_arrive_is_caught_on_the_sharded_sweep	4
 17	collection	176.9	a_mark_outlives_the_return_of_its_range	1

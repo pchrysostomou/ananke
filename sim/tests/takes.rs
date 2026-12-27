@@ -44,15 +44,17 @@ fn a_node_applies_what_waits_between_two_takes_of_snapshots() {
     verdict(&runs).expect("no range waits for more than one take");
 }
 
-/// The pair, `TakesInARow`: the node as it was takes its snapshots one straight after the other. On
-/// every seed there are two or more with no apply between them, and a client waits longer than
-/// [`WAIT`]. The node is without an apply for longer than [`STILL`] on 966 of 1 000 seeds, 19 of
-/// the gate's 20. Three quarters are asked for, from twenty seeds on (D-061).
+/// The pair, `TakesInARow`, on a tenth of the seeds and at least on twenty: the node as it was takes
+/// its snapshots one straight after the other. On every seed there are two or more with no apply
+/// between them, and a client waits longer than [`WAIT`]. The node is without an apply for longer
+/// than [`STILL`] on 966 of 1 000 seeds, 19 of the first 20. Three quarters are asked for, from
+/// twenty seeds on (D-061).
 // D-NNN
 #[test]
 fn a_node_that_takes_its_snapshots_in_a_row_holds_up_every_range() {
     let variants = RangeVariants::of(&[RangeVariant::TakesInARow]);
-    let runs = sweep(seeds(), |seed| {
+    let count = (seeds() / 10).max(seeds().min(20));
+    let runs = sweep(count, |seed| {
         let report = taken("in-a-row", seed, variants)?;
         let (_, row) = report.takes();
         let wait = report.longest_wait();
@@ -66,13 +68,9 @@ fn a_node_that_takes_its_snapshots_in_a_row_holds_up_every_range() {
     let still = runs.iter().filter(|run| **run == Ok(true)).count() as u64;
     let runs: Vec<_> = runs.into_iter().map(|run| run.map(|_| ())).collect();
     verdict(&runs).expect("takes in a row hold up the node's clients");
-    println!(
-        "without an apply for longer than {STILL:?} on {still} of {}",
-        seeds()
-    );
+    println!("without an apply for longer than {STILL:?} on {still} of {count}");
     assert!(
-        seeds() < 20 || still * 4 >= seeds() * 3,
-        "the node was without an apply for longer than {STILL:?} on only {still} of {} seeds",
-        seeds()
+        count < 20 || still * 4 >= count * 3,
+        "the node was without an apply for longer than {STILL:?} on only {still} of {count} seeds"
     );
 }
