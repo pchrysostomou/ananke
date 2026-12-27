@@ -33,7 +33,10 @@ pub enum BeforeTheReplica {
     /// It refused the stream, and voted for nobody after that.
     DidNotVote,
     /// It refused the stream, and voted for a next leader after that.
-    Voted,
+    Voted {
+        /// The old replica still stood when it gave its last vote.
+        behind: bool,
+    },
 }
 
 /// X's first key, which its descriptor has from the bootstrap on: the split leaves it to X.
@@ -132,7 +135,10 @@ impl Report {
         let Some(refused) = refused.filter(|refused| *refused < made) else {
             return Ok(BeforeTheReplica::NothingInTheWay);
         };
-        let mut promised = None;
+        let gone = events().position(
+            |event| matches!(event, TraceEvent::RangeRemoved { range, .. } if *range == X),
+        );
+        let (mut promised, mut behind) = (None, false);
         for (at, event) in events().enumerate().skip(refused) {
             let (term, candidate) = match event {
                 TraceEvent::RaftVote {
@@ -147,6 +153,7 @@ impl Report {
             };
             if at < made {
                 promised = Some((term, candidate));
+                behind = gone.is_none_or(|gone| at < gone);
             } else if let Some((given, whom)) = promised
                 && (term < given || (term == given && candidate != whom))
             {
@@ -158,7 +165,7 @@ impl Report {
             }
         }
         Ok(match promised {
-            Some(_) => BeforeTheReplica::Voted,
+            Some(_) => BeforeTheReplica::Voted { behind },
             None => BeforeTheReplica::DidNotVote,
         })
     }

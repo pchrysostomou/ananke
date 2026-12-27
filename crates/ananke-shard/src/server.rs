@@ -6528,6 +6528,9 @@ mod votes;
 mod collection_tests;
 
 #[cfg(test)]
+mod promise_tests;
+
+#[cfg(test)]
 mod switch_tests;
 
 #[cfg(test)]
