@@ -1,7 +1,7 @@
 //! A node that crashes while a `Merge` takes R into L, and starts again from its disk (SHARD.md §6,
-//! step 3). The node is the whole server, and the only voter of its ranges, so it leads them and
-//! commits what their logs hold. No server proposes a `Merge` yet. The test puts one into L's log
-//! while the node is down, with the states of both ranges that come before it.
+//! step 3). It is one of three whole servers. No server proposes a `Merge` yet. The test puts one into
+//! L's log on each while all are down, with the states of both ranges that come before it, and L's
+//! next leader commits it.
 // D-NNN
 
 use ananke_env::NodeId;
@@ -31,8 +31,8 @@ fn span(id: RangeId, start: &'static [u8], end: &'static [u8]) -> Range {
     }
 }
 
-/// Runs the server on `node` until it is stopped.
-fn starts(sim: &mut Sim, node: NodeId, made: Made) {
+/// Runs server `id` on `node` until it is stopped.
+fn starts(sim: &mut Sim, node: NodeId, id: u64, made: Made) {
     let env = sim.env(node);
     let ranges = match made {
         Made::ByConfiguration => vec![span(L, b"k0", b"k5"), span(R, b"k5", b"k9")],
@@ -40,11 +40,11 @@ fn starts(sim: &mut Sim, node: NodeId, made: Made) {
     };
     env.clone().spawn("node", async move {
         let config = ServerConfig {
-            id: ServerId(1),
-            listen: at(1),
-            servers: vec![(ServerId(1), at(1))],
+            id: ServerId(id),
+            listen: at(id),
+            servers: [1, 2, 3].map(|id| (ServerId(id), at(id))).to_vec(),
             ranges,
-            bootstrap: servers(&[1]),
+            bootstrap: servers(&[1, 2, 3]),
             raft: RaftConfig::default(),
             engine: EngineConfig::new(PathBuf::from("/n1")),
             inbox_bytes: 1 << 20,
@@ -135,23 +135,37 @@ async fn into_the_attempt(env: SimEnv, made: Made) {
     written.expect("a write");
 }
 
-/// A node that has the entry in its log and is down, on a disk whose every operation takes a
-/// millisecond or two.
-fn before_the_entry(made: Made) -> (Sim, NodeId) {
+/// Three nodes that have the entry in their logs and are down, on disks whose every operation takes
+/// a millisecond or two.
+fn before_the_entry(made: Made) -> (Sim, [NodeId; 3]) {
     let mut config = SimConfig::new(5);
     config.fs.latency_min = Duration::from_millis(1);
     config.fs.latency_max = Duration::from_millis(2);
     let mut sim = Sim::new(config);
-    let node = sim.add_node();
-    starts(&mut sim, node, made);
+    let nodes = [1, 2, 3].map(|_| sim.add_node());
+    all_start(&mut sim, nodes, made);
     sim.run_for(Duration::from_secs(5));
-    crashes(&mut sim, node);
-    let env = sim.env(node);
-    env.clone()
-        .spawn("the attempt", into_the_attempt(env, made));
+    nodes.map(|node| crashes(&mut sim, node));
+    for node in nodes {
+        let env = sim.env(node);
+        env.clone()
+            .spawn("the attempt", into_the_attempt(env, made));
+    }
     sim.run_for(Duration::from_secs(1));
-    crashes(&mut sim, node);
-    (sim, node)
+    nodes.map(|node| crashes(&mut sim, node));
+    (sim, nodes)
+}
+
+fn all_start(sim: &mut Sim, nodes: [NodeId; 3], made: Made) {
+    for (node, id) in nodes.into_iter().zip(1..) {
+        starts(sim, node, id, made);
+    }
+}
+
+/// What the trace has of `node`.
+fn trace_of(sim: &Sim, node: NodeId) -> Vec<TraceRecord> {
+    let own = |record: &TraceRecord| record.node == Some(node);
+    sim.trace().into_iter().filter(own).collect()
 }
 
 fn merged(record: &TraceRecord) -> bool {
@@ -182,7 +196,7 @@ fn stated(trace: &[TraceRecord]) -> (bool, bool) {
     said.expect("the start states its ranges")
 }
 
-/// The node crashes at every point from the question for R's core to the end of the merge. Whatever
+/// The first node crashes at every point from the question for R's core to the end of the merge. Whatever
 /// the disk has then, the next start goes on from it, and in the end L has R's span and R is gone
 /// for good.
 ///
@@ -193,11 +207,11 @@ fn stated(trace: &[TraceRecord]) -> (bool, bool) {
 #[test]
 fn a_crash_inside_a_merge_leaves_both_ranges_or_the_merged_one() {
     for made in [Made::ByConfiguration, Made::BySplit] {
-        let (mut sim, node) = before_the_entry(made);
+        let (mut sim, nodes) = before_the_entry(made);
         let began = sim.now();
-        starts(&mut sim, node, made);
+        all_start(&mut sim, nodes, made);
         sim.run_for(Duration::from_secs(5));
-        let trace = sim.trace();
+        let trace = trace_of(&sim, nodes[0]);
         let when = |what: &dyn Fn(&TraceRecord) -> bool| {
             let found = trace
                 .iter()
@@ -224,15 +238,17 @@ fn a_crash_inside_a_merge_leaves_both_ranges_or_the_merged_one() {
         let step = (end - held) / 80;
         let (mut marked, mut cut) = (0, 0);
         for point in 0..=80 {
-            let (mut sim, node) = before_the_entry(made);
-            starts(&mut sim, node, made);
+            let (mut sim, nodes) = before_the_entry(made);
+            let node = nodes[0];
+            all_start(&mut sim, nodes, made);
             sim.run_for(held + step * point);
-            let told = sim.trace().iter().filter(|record| merged(record)).count();
+            let before = trace_of(&sim, node);
+            let told = before.iter().filter(|record| merged(record)).count();
             crashes(&mut sim, node);
-            let from = sim.trace().len();
-            starts(&mut sim, node, made);
+            let from = trace_of(&sim, node).len();
+            starts(&mut sim, node, 1, made);
             sim.run_for(Duration::from_secs(5));
-            let trace = sim.trace();
+            let trace = trace_of(&sim, node);
             let (has_r, never) = stated(&trace[from..]);
             let what = format!("{made:?}, {point}: told {told}, R {has_r}, never {never}");
             assert!(!(told > 0 && has_r), "what is told is on the disk: {what}");
