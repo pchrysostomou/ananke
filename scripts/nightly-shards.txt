@@ -227,7 +227,7 @@
 10	raft	0.5	seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it	6
 10	raft	0.3	seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing_as_built	6
 10	shard	0.2	seed_368_a_grant_whose_answer_has_not_landed_still_refuses_a_split	5
-# shard 11: 9451.1 cpu s
+# shard 11: 9462.5 cpu s
 11	split	3619.7	a_long_right_half_with_one_store_lost_loses_no_office_to_the_length_of_its_stream	2
 11	ranges	1871.4	a_node_that_leaves_a_refused_reads_registration_behind_is_caught	5
 11	engine	1235.5	the_correct_engine_passes_every_seed	4
@@ -241,12 +241,13 @@
 11	collection	45.9	a_leader_that_answers_the_node_it_is_adding_back_is_caught_on_every_seed	4
 11	node	25.6	the_range_layers_folds_agree_one_by_one_and_check_20_trips_under_uninitialised_replica_votes	4
 11	reseed	13.9	a_node_that_queues_no_compaction_record_is_caught	4
+11	lean	11.4	a_broken_variant_is_caught_the_same_on_a_lean_trace	1
 11	node	3.8	the_node_names_the_same_tied_read_peak_with_one_worker_and_four	3
 11	raft	0.6	same_seed_gives_byte_identical_trace	6
 11	raft	0.4	the_seed_42_trace_is_written_for_the_studio	3
 11	raft	0.2	seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation	6
 11	node	0.1	the_nodes_arms_aim_at_every_range_and_not_at_one	4
-# shard 12: 9451.1 cpu s
+# shard 12: 9452.7 cpu s
 12	node	3540.1	every_seed_passes_the_membership_scenario_on_the_correct_node	3
 12	raft	1906.2	a_server_whose_adoption_is_as_built_is_caught	6
 12	silent	1246.3	an_operator_that_reaches_meta_alone_gives_no_move_up_that_is_under_way	2
@@ -261,11 +262,12 @@
 12	reseed	27.6	a_start_that_opens_an_unfinished_reseed_is_caught	2
 12	cores	12.2	a_leader_that_tells_a_follower_before_its_fence_is_committed_is_caught	2
 12	balance	3.5	a_leader_goes_to_a_node_that_was_no_bootstrap_node	2
+12	lean	1.6	a_run_of_each_sweep_is_the_same_with_a_lean_trace	3
 12	shard	0.7	seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound	3
 12	parallel	0.4	a_walk_over_the_cores_inside_the_driver_is_the_sequential_walk	4
 12	engine	0.2	seed_3123_which_the_nightly_found_supersedes_a_resurrected_segment	3
 12	shard	0.2	seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge	5
-# shard 13: 9451.1 cpu s
+# shard 13: 9451.3 cpu s
 13	split	3363.0	a_checkpoint_refused_for_overlap_from_before_its_ranges_split_is_retaken_on_every_seed	6
 13	raft	1933.7	a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_is_excused	5
 13	raft	1258.3	a_leader_that_commits_an_older_terms_entry_by_count_is_caught	5
@@ -283,9 +285,10 @@
 13	parallel	4.5	a_seed_inside_the_driver_gives_the_sequential_trace	4
 13	raft	0.6	seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the_variant	6
 13	reseed	0.4	an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer	6
+13	lean	0.2	a_reader_that_needs_the_bytes_refuses_a_lean_trace	3
 13	raft	0.2	seed_5909_which_the_nightly_found_stays_green	1
 13	ranges	0.1	a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it	2
-# shard 14: 9451.1 cpu s
+# shard 14: 9451.2 cpu s
 14	split	3295.4	a_long_right_half_never_comes_back_where_an_acknowledged_chunk_keeps_no_office	1
 14	split	1934.1	a_range_with_one_store_lost_and_another_node_behind_was_lost_without_a_placeholders_vote	6
 14	node	1273.6	a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told	3
@@ -305,6 +308,7 @@
 14	raft	0.4	seed_164_which_a_local_ten_thousand_seed_run_found_stays_green	1
 14	engine	0.2	seed_420_which_the_first_nightly_found_stays_green	1
 14	shard	0.2	seed_8934_a_placeholders_answer_overtaken_by_the_new_stores_begins_the_tracking_afresh	5
+14	lean	0.1	a_watcher_that_looks_records_back_refuses_a_lean_run	3
 # shard 15: 9451.1 cpu s
 15	split	3202.1	a_leader_that_never_retakes_after_an_overlap_refusal_leaves_x_without_its_right_half	3
 15	node	1939.8	a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start	6
