@@ -2553,11 +2553,13 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   (d) the coordinator, L's leader, on node 1 and R's leader on node 2; from before
   `Subsume` commits node 3 is cut off from node 2, so node 3's replica of R stays below
   `f` and the coordinator's wait cannot end, while R commits through node 1 and L
-  through both. One heartbeat interval before the wait's bound ends, that cut heals,
-  node 1 is cut off from node 3, and node 2's link to node 1 is blocked one way, so the
-  coordinator hears from neither other replica of L and still leads when it gives up,
+  through both. One heartbeat interval before the wait's bound ends, that cut heals and
+  node 1 is cut off from node 3. The coordinator gives up and appends `MergeAbort`. Once
+  node 2 has the abort in its log its link to node 1 is blocked one way, so the abort cannot
+  commit there. The coordinator hears from neither other replica of L then and still leads,
   since check quorum ends an office only at a window with no majority heard
-  ([RAFT.md:375–378][raft-step-down]). It appends `MergeAbort`, which cannot commit; R, led from node 2,
+  ([RAFT.md:375–378][raft-step-down]). (With that link blocked from the heal on, the abort took
+  effect nowhere on 24 of 1 000 seeds.) R, led from node 2,
   still commits through node 3, which catches up past `f`. Node 2 holds the abort in its
   log, so once check quorum ends node 1's office node 2 is elected L's leader with
   node 3's vote and commits the abort. After a hold every cut heals. The scenario

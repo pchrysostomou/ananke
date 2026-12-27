@@ -6,9 +6,11 @@
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{NodeId, RangeState, TraceEvent};
+use ananke_env::{MergeEnd, NodeId, RangeState, TraceEvent};
+use ananke_shard::invariants::merge::FreezeClause;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::merge::found::{FREEZE_BOUND, Found, found};
+use ananke_sim::merge::unheard::{Unheard, unheard};
 use ananke_sim::merge::{LEFT, Report};
 use ananke_sim::{seeds, sweep};
 
@@ -108,5 +110,67 @@ fn an_attempt_that_the_next_leader_leaves_alone_is_seen() {
         "shape (f), left alone: {} seeds; the next leader had applied the begin on {}",
         shown.len(),
         shown.iter().filter(|knew| **knew).count()
+    );
+}
+
+/// **What shape (d) is about**, on every seed: node 1 proposes the abort while it leads the left range, and the abort
+/// takes effect nowhere before that office has ended.
+fn gives_up_unheard(seed: u64, Unheard { run, begun }: &Unheard) {
+    let proposed = first(run, |record| {
+        matches!(record.event, TraceEvent::RangeMergeProposed { server: 1, begun: of, end: MergeEnd::Abort, .. }
+            if of == *begun)
+    });
+    let ended = first(run, |record| {
+        matches!(
+            record.event,
+            TraceEvent::RaftQuorumLost {
+                server: 1,
+                range: LEFT,
+                ..
+            }
+        )
+    });
+    let aborted = first(
+        run,
+        |record| matches!(record.event, TraceEvent::RangeMergeAborted { begun: of, .. } if of == *begun),
+    );
+    assert!(
+        proposed.is_some() && proposed < ended && ended < aborted,
+        "seed {seed}: proposed at {proposed:?}, office ended at {ended:?}, took effect at {aborted:?}"
+    );
+}
+
+/// The right range is freed once the next leader has committed the abort, and not before.
+#[test]
+fn a_right_range_stays_frozen_until_an_abort_takes_effect() {
+    let shown = sweep(seeds(), |seed| {
+        let shape = unheard(seed, RangeVariants::correct());
+        shape.run.check().expect("the run is right");
+        gives_up_unheard(seed, &shape);
+        frozen_for(&shape.run)
+    });
+    println!(
+        "shape (d): {} seeds; frozen for {:?} at most",
+        shown.len(),
+        shown.iter().max()
+    );
+}
+
+/// A coordinator that frees the right range with its proposal of the abort: check 12's first clause names it on
+/// every seed.
+#[test]
+fn a_right_range_that_is_freed_before_the_abort_is_seen() {
+    let early = RangeVariants::of(&[RangeVariant::UnfreezeBeforeAbortCommitted]);
+    let shown = sweep(seeds(), |seed| {
+        let shape = unheard(seed, early);
+        gives_up_unheard(seed, &shape);
+        let merges = shape.run.merges();
+        let clause = merges.verdict_of(FreezeClause::AbortBeforeUnfreeze);
+        clause.expect_err("check 12's first clause on every seed")
+    });
+    println!(
+        "shape (d), freed early: {} seeds: {}",
+        shown.len(),
+        shown[0]
     );
 }
