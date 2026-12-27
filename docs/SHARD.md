@@ -596,10 +596,12 @@ adds 8 bytes to each message (Q10): 61 and 74 bytes.
 | in-memory logs of the node's follower replicas under writes | unbounded | unbounded |
 | payload bytes a run of an assumed 20 s holds in `MessageSent` records (a run's length is its schedule's, sim/raft.rs:777-790) | about 270 MB | about 2.7 GB |
 
-The tree has no measurement of a core step's cost. If a step costs `c`, an idle tick
-costs 500 `c` at 1 000 ranges and 5 000 `c` at 10 000, and the task falls behind its
-ticker once that exceeds a tick of 10 ms: at 10 000 ranges, once `c` passes 2 µs. That
-budget is an assumption the node's first stage must measure.
+If a step costs `c`, an idle tick costs 500 `c` at 1 000 ranges and 5 000 `c` at 10 000, and
+the task falls behind its ticker once that exceeds a tick of 10 ms: at 10 000 ranges, once
+`c` passes 2 µs. A core alone steps in 27 to 373 ns while its range is idle (D-073). On a
+whole simulated node that holds a thousand replicas a tick takes 0.8 to 1.3 ms, with
+everything around the cores. Three such nodes send each other the 200 frames a second for
+each ordered pair, and 14.3 MB a second in all (D-NNN).
 
 **The loaded case.** Suppose some ranges on a node take writes. Under Q41's round a
 core's sends wait only on its own persist: the sends of a core that persisted nothing,
@@ -3109,7 +3111,9 @@ Q13's method under the cores' seeds; and questions 1 to 3 approved.
   - The apply lag: from a range's `RaftCommit` reaching an index on a node to that node's
     `RaftApply` of it, per range, under the sweep's client load, in virtual time, which
     the sweep's disk latencies drive. Q14's grouped applies are built if the median lag
-    exceeds one heartbeat interval, 20 ms (§4), a threshold this plan proposes.
+    exceeds one heartbeat interval, 20 ms (§4), a threshold this plan proposes. With a
+    thousand ranges it is 2.2 ms while clients work. At a start, when every range brings its
+    first entries at once, it is 2.1 s (D-NNN; issue #427).
   - How long one range's take holds the node's other ranges' applies (D-036). Grouping
     applies does not shorten a take, which holds applies whichever way they are batched;
     this figure is recorded for §11's storage 6 and goes to the owner if it exceeds a

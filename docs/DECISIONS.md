@@ -49492,4 +49492,145 @@ bytes by itself, and in a lean trace that outweighs the messages.
 
 ---
 
+## D-NNN — A node with a thousand ranges that stand still: what it sends, what that costs, and what its run is asked (Stage E, L4; SHARD.md Q12, Q14 and Q41; follows D-248 and D-264; decided under the owner's delegation)
+
+Each range is a Raft group of its own. Its leader tells its followers fifty times a second that it lives, and each of
+its replicas counts the time since it last heard so. A node with a thousand ranges has this work to do although
+nothing happens. SHARD.md built two decisions on it: whatever a node has for another one at one moment leaves in one
+frame (Q12), and one task of the node steps all its ranges (Q41). Measured was so far one core alone (D-073). Here a
+whole simulated node is measured with a thousand of them. The run that does it is also the ground for the large runs
+that follow.
+
+**The run** (`sim/scale.rs`). Three nodes, each with a replica of every range. There is no split, no move and no
+fault, the network has one constant delay and loses nothing, and all clocks run at one rate. First every range elects
+its leader and tells the meta range where it is. Then three clients work for a second. After half a second of rest
+comes the quiet window, two seconds in which nobody asks for anything.
+
+**What it is asked** (`Report::check`), beside every check of the Raft scenarios: each range has a leader in time and
+is registered in time; the clients get something done; no node keeps more than twice the ranges and a hundred entries
+of a log that it does not lead; and in the quiet window no range changes its leader, no inbox drops a message, and
+every node sends every other one heartbeats and answers. On a uniform schedule the rule on frames is asked too.
+
+**The rule on frames.** Q12 asks for its proof at a thousand ranges in two parts. *In a quiet window a node sends each
+other node at most one frame of heartbeats and one of answers in a tick* (`one_frame_a_tick`). *On every run, a round
+that writes nothing to the disk sends at most one frame to each node.* No trace says yet what a round was, so the
+second waits for that event (L5).
+
+The first form of the rule asked that two frames of one kind are at least a tick apart, and a right run broke it by
+half a microsecond. The network was the reason: a frame's last byte is written at a gigabit, so a frame with one
+heartbeat less arrives 520 ns sooner, and its answer leaves that much sooner. No margin was put in. The rule asks now
+for what it means. Heartbeats leave on their sender's tick, so two frames of them are a tick apart. Answers leave when
+heartbeats have come, so between two frames of answers a frame of the other node's heartbeats has arrived. (Runs
+[52166894734](https://github.com/pchrysostomou/ananke/actions/runs/52166894734) and
+[52167329611](https://github.com/pchrysostomou/ananke/actions/runs/52167329611).)
+
+On a uniform schedule the rule holds as it is written at 10, 100, 300 and 1,000 ranges. From a hundred ranges on a
+node sends each other one 100 frames of heartbeats and 100 of answers a second, which is the most that the rule allows
+and what SHARD.md §4 computed. Only the frames get longer (run
+[52169655426](https://github.com/pchrysostomou/ananke/actions/runs/52169655426); three nodes, ten seeds for each size
+and four for the largest, all of them alike from a hundred ranges on):
+
+| ranges | frames a second, one node to another | messages in a frame, mean | bytes of a frame, mean | the whole cluster |
+|---|---|---|---|---|
+| 10 | 100 to 200 | 2 to 3 | 177 to 220 | 0.2 MB/s |
+| 100 | 200 | 17 | 1,220 | 1.5 MB/s |
+| 300 | 200 | 50 | 3,604 | 4.3 MB/s |
+| 1,000 | 200 | 167 | 11,946 | 14.3 MB/s |
+
+SHARD.md §4 computed 13.5 MB/s for a thousand ranges. A heartbeat and its answer take 143 bytes in their frames and
+not 135, because each message has its length in front of it.
+
+**One task holds a thousand ranges.** SHARD.md §4 computes that a step may take 20 µs at most if the ticks and
+messages of a thousand ranges are to fit into a tick of 10 ms. Host time in a release build on two of GitHub's
+machines, for each tick of a node in the quiet window (run
+[52168862374](https://github.com/pchrysostomou/ananke/actions/runs/52168862374)):
+
+| replicas on the node | the cores' ticks | the messages that came | the walk for replicas to remove | what a round sends | together | of a tick |
+|---|---|---|---|---|---|---|
+| 10 | 1.1 to 2.1 µs | 1.3 to 2.6 µs | 0.1 to 0.2 µs | 5.5 to 8.8 µs | 8 to 14 µs | 0.1 % |
+| 100 | 10 to 21 µs | 12 to 24 µs | 1.3 to 3.7 µs | 38 to 61 µs | 61 to 110 µs | 0.6 to 1.1 % |
+| 300 | 36 to 77 µs | 39 to 75 µs | 10 to 21 µs | 105 to 173 µs | 189 to 347 µs | 1.9 to 3.5 % |
+| 1,000 | 204 to 301 µs | 179 to 298 µs | 60 to 77 µs | 378 to 580 µs | 0.8 to 1.3 ms | 8 to 13 % |
+
+A step takes 0.1 to 0.45 µs. The figures hold the simulator's own work too, its trace above all, so a real node takes
+less for the same. On ten nodes a thousand ranges are 300 replicas a node. So §4 holds. The cost grows a little faster
+than the ranges, by a factor of 3.6 to 4.3 for 3.3 times as many. Three parts of it could be cheaper, and none is
+touched here: each message is encoded by itself and then copied into its frame (0.15 to 0.23 ms of a tick at a
+thousand replicas); the node looks at every replica on every tick to see which should ask whether it was removed (0.06
+to 0.08 ms); and after each round it walks over all cores for three of its own highest marks (0.01 to 0.03 ms).
+
+**A start takes longer than its elections.** With a thousand ranges the last leader is there after 2.4 s, but the
+clients' writes wait until 8.7 s. A node applies one entry at a time for all its ranges, each with a sync, and every
+new leader brings a first entry and one more for the meta range. So Q14's median wait of an entry, 20 ms, from which
+on the plan wants the applies of several ranges in one batch, is kept while clients work (2.2 ms at 1,000 ranges) and
+is not kept at a start (2.1 s). That is issue #427. It is not mended here: nothing is lost by it, and in Stage E's
+exit the ranges come by splits.
+
+| ranges | every range has a leader | every node knows where all are | operations of three clients in the second after |
+|---|---|---|---|
+| 10 | 0.3 s | 0.3 s | 128 |
+| 100 | 0.5 s | 1.0 s | 82 |
+| 300 | 0.9 s | 2.7 s | 72 |
+| 1,000 | 2.4 s | 8.7 s | 82 |
+
+One seed for each size.
+
+**The timer check was the one slow reader.** It asked after every record every replica of the trace whether it had
+been silent for too long. With 100 ranges that took 2.7 times as long as the run, with 300 it took 5.1 times (run
+[52131714095](https://github.com/pchrysostomou/ananke/actions/runs/52131714095)). Now it asks a replica only at a
+record on which the answer can have changed: one that changes what the check knows of it, or the first one after its
+bound has passed. At 100 and 300 ranges it takes a ninth of the run's time. The old walk stays beside it, and the two
+are held against each other.
+
+**What a run keeps in memory.** At rest a virtual second adds 5,410 records to a whole trace and 3,310 to a lean one,
+with a hundred ranges and with a thousand alike: a frame is one record, however many heartbeats it holds. Only the
+bytes grow. The start is the larger part (one seed, run
+[52169299336](https://github.com/pchrysostomou/ananke/actions/runs/52169299336)):
+
+| ranges | trace | a second at rest | the start | the whole run of 13 and 20 s, at its peak |
+|---|---|---|---|---|
+| 100 | whole | 2.6 MB | 48,000 records, 15 MB | 57 MB |
+| 100 | lean | 0.9 MB | 29,000 records, 7 MB | 28 MB |
+| 1,000 | whole | 15.5 MB | 640,000 records, 259 MB | 621 MB |
+| 1,000 | lean | 2.3 MB | 391,000 records, 105 MB | 189 MB |
+
+So sixty virtual seconds with a thousand ranges keep about 1,030 MB whole and 220 MB lean. D-264 had reckoned 1,422 to
+1,930 MB and 420 to 720 MB from a run with 300 ranges. It counted from the second virtual second on, when the leaders
+were still telling the meta range where their ranges are. `TRACE_CAP`, 400,000 records, is passed by a right start
+with a thousand ranges alone. This scenario does not ask it, runs the thousand on lean traces only, and is bounded by
+its virtual time. A cap for large runs comes with the first one that has moves and faults (X2).
+
+**What holds it**
+- `sim/tests/scale.rs`: a hundred ranges on a tenth of a tier's seeds and at least twenty; a thousand on one seed in
+  two hundred, and one at the smallest tier, each on a lean trace. Each clause of the rule stands alone on frames
+  written by hand, and each clause of `Report::check` on a right run in which one thing was changed. A lean trace
+  gives the same frames as a whole one. `sim/tests/parallel.rs` holds that a seed means the same inside the driver.
+- *Breaks, each red in its own test and by its own words* (runs
+  [52168052937](https://github.com/pchrysostomou/ananke/actions/runs/52168052937),
+  [52168685250](https://github.com/pchrysostomou/ananke/actions/runs/52168685250)): a node that sends a frame for each
+  message; heartbeats asked for half a tick only; an answer allowed by any node's heartbeat; the first tick asked too;
+  clients that begin before every range is registered; a node that crashes in the quiet window; half as long a log as
+  there are ranges.
+- *The timer check:* the two readings give the same gaps with each of its seven arms, by both times of a record, on
+  five kinds of run, two of them with a known fault: 23,413 gaps on a hundred seeds. A seed takes 28 of the old walks
+  over each of the five runs, some 50 s of a processor, so the test takes a hundredth of a tier's seeds and at least
+  four. The night therefore meets no seed that was not run already. Four breaks, each a change that the new reading is
+  not told of. Two of them are red on whole runs. The other two are never reached there, and are red in the runs
+  written by hand of `sim/raft.rs`, where every replay is held against the old walk (run
+  [52133581350](https://github.com/pchrysostomou/ananke/actions/runs/52133581350)). They are the two red cases of run
+  52168685250. Its page says cancelled, because a third case took all of a thousand seeds for the comparison, could
+  not end within its hour and was stopped.
+
+**Rows of the night's table.** Twelve, weighed on two machines at a thousand seeds (run
+[52169351482](https://github.com/pchrysostomou/ananke/actions/runs/52169351482)). The sweep over a hundred ranges
+takes 86 s of a processor there, the one over a thousand 176 s, and the comparison 514 s by the share that it has now.
+The other nine take less than a second together. All of them are 1.4 % of the table.
+
+**What is not covered.** A broken node that writes a storm of records is stopped by nothing in this scenario but the
+end of its virtual time. The quiet window has one constant delay. With delays that differ, answers to one tick's
+heartbeats can leave in several frames, and nothing is asked of them. The rule on rounds waits for its event. No more
+than a thousand ranges were run, and on three nodes and not ten. The costs are from two machines and one seed each.
+
+---
+
 _Next entry: D-259. Add one before implementing anything not covered above._
