@@ -1719,6 +1719,7 @@ fn write_bound_under_a_client_that_ignores_a_mismatch(
 /// a late one (D-252). D-239 counted 2 and 8, each with no write. At the rate of now a thousand
 /// seeds would miss it about one time in 28, and three thousand about one time in 22,000. So the
 /// sweep takes three thousand at both larger tiers.
+/// With D-NNN the first thousand have 4, each with no write.
 // D-113: §10's second catch, and the reading from the heal on a variant.
 // D-221: a pin for each arm, and the two together over the thousand.
 #[test]
