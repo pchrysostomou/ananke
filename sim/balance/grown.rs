@@ -402,19 +402,25 @@ fn command(driver: &mut Driver, node: u64, [given, led, coming]: [usize; 3]) -> 
     }
 }
 
-/// [`Shape::DrainAndOffices`]. One node has range 0, another leads every user range, and the third
-/// takes over from the first.
+/// [`Shape::DrainAndOffices`]. One node has range 0, and another leads every user range until the
+/// rebalancer hands some of them over. The leader of the first range that moves to `node` is cut off,
+/// and the third node takes over from the first.
 fn take_out_unheard(driver: &mut Driver, node: u64, began: Instant) -> (Gone, Unheard) {
     let seed = driver.cluster.sim.seed();
-    let [first, leads, next] = [0, 1, 2].map(|n| 1 + (seed + n) % NODES);
-    driver.gather(FIRST_RANGE..FIRST_RANGE + USER_RANGES, leads, began);
+    let [first, others] = [0, 1].map(|n| 1 + (seed + n) % NODES);
+    driver.gather(FIRST_RANGE..FIRST_RANGE + USER_RANGES, others, began);
     driver.gather(ROOT_RANGE..ROOT_RANGE + 1, first, began);
     until(driver, 1, |event| {
         let begins = RebalancePhase::Began;
         matches!(event, TraceEvent::RebalanceMove { to, phase, .. } if *to == node && *phase == begins)
     });
     let to_it = moves_of(&driver.cluster.sim.trace()).into_iter();
-    let coming = to_it.filter(|moved| moved.to == node).count();
+    let to_it: Vec<_> = to_it.filter(|moved| moved.to == node).collect();
+    let (coming, leads) = (to_it.len(), driver.leader(to_it[0].range));
+    // The old office's node has to reach the next one.
+    assert_ne!(leads, first, "seed {seed}: {to_it:?}");
+    let next = (1..=NODES).find(|next| ![first, leads].contains(next));
+    let next = next.expect("a third node");
     let (from, others) = (driver.at(leads), [driver.at(node), driver.at(next)]);
     driver.cluster.sim.partition(&[from], &others);
     let gone = command(driver, node, [0, 0, coming]);
