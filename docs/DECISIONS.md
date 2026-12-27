@@ -49391,7 +49391,8 @@ bytes by itself, and in a lean trace that outweighs the messages.
 - The four tests of `lean` run the same seeds at every tier. In the nightly's table they weigh 11.4,
   1.6, 0.2 and 0.1 CPU seconds, a tenth of what they took beside the reference test on two machines
   (run 52113092447). Each goes into the lightest shard, and no other row moves.
-- The gate at 20 seeds: RUN-GATE.
+- The gate at 20 seeds, with clippy, the documentation and the format: run 52116471172. Its copy of
+  the tree has the rows of three tests of D-254 and D-255 too, which they got after this branch began.
 
 **Not covered.**
 
