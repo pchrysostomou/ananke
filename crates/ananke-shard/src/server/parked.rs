@@ -28,6 +28,10 @@
 //! An install of L that ends below the `Merge` changes nothing here: every entry before the
 //! `Merge` was handed over already. The new core names them all once more, and the `apply` task
 //! passes over what it has applied, as it does for any job that an install overtook.
+//!
+//! Where the node cannot take R in, L stands still at the `Merge`. What waited behind it is handed
+//! over all the same, and the `apply` task drops it (`ServerApplier::stands_at_a_merge`). The core
+//! that an install past the `Merge` builds names it again.
 // D-NNN: a merge gets the core of R from the `raft` task.
 
 use std::collections::VecDeque;

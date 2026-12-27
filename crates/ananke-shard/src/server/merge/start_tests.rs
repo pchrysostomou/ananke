@@ -211,6 +211,16 @@ fn a_crash_inside_a_merge_leaves_both_ranges_or_the_merged_one() {
             )
         });
         let end = when(&merged) + Duration::from_millis(2);
+        // L's leader has its office from before the entry could commit. So it is the merge that has
+        // it tell the meta range, whose two records become one.
+        let told = when(&|record| match &record.event {
+            TraceEvent::MetaApplied { descriptors, .. } => descriptors.iter().any(|one| {
+                let whole = one.start == user_key(b"k0") && one.end == user_key(b"k9");
+                one.range == L.get() && whole && !one.won.is_empty()
+            }),
+            _ => false,
+        });
+        assert!(told > when(&merged), "{made:?}: meta has it after {told:?}");
         let step = (end - held) / 80;
         let (mut marked, mut cut) = (0, 0);
         for point in 0..=80 {
