@@ -20,6 +20,7 @@ use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, first_merge,
 use ananke_sim::merge::crash::Moment;
 use ananke_sim::merge::late::{Late, late_copy};
 use ananke_sim::merge::moved::{Ending, Moved, moved};
+use ananke_sim::merge::resplit::{Hears, Resplit, resplit};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
 use ananke_sim::shard::{meta_convergence_bound, meta_lags_of};
@@ -906,6 +907,56 @@ fn a_server_that_was_away_across_the_merge_is_fed_and_serves_both_halves() {
         took.iter().map(|(took, _)| took).max(),
         itself.count()
     );
+}
+
+/// **Split again behind the merge.** The merged range was split at the old boundary or below it while a server
+/// was away that holds the right range frozen. So a new range has that one's keys. Where the server hears the
+/// new range first, its snapshot waits for as long as the server's own left range may still take the frozen
+/// one in. Then the frozen one goes, and as the leader of both ranges the server answers for both.
+// D-NNN, D-208
+#[test]
+fn a_new_range_over_a_frozen_one_waits_until_the_left_range_is_behind_the_merge() {
+    let shown = sweep(seeds(), |seed| {
+        let hears = [Hears::Left, Hears::New][usize::from(seed % 2 == 1)];
+        let Resplit {
+            run,
+            held_frozen,
+            causes,
+            waited,
+            by_the_new,
+            took,
+            read,
+            answered,
+        } = resplit(seed, hears, RangeVariants::correct());
+        run.check().expect("the run is right");
+        assert!(held_frozen, "seed {seed}: the right range is there, frozen");
+        assert_eq!(causes, [RangeRemovedCause::Replaced], "seed {seed}");
+        assert!(
+            waited > 0 || hears == Hears::Left,
+            "seed {seed}: the new range's snapshot did not wait"
+        );
+        let value = || Some(Some(Bytes::from_static(across::VALUE.as_bytes())));
+        assert_eq!(read, [value(), value()], "seed {seed}");
+        (hears, waited, by_the_new, took, answered)
+    });
+    for hears in [Hears::Left, Hears::New] {
+        let of: Vec<_> = shown.iter().filter(|run| run.0 == hears).collect();
+        let new = of.iter().filter(|run| run.2).count();
+        println!(
+            "split again behind the merge, {hears:?} first: {} seeds; the new range's snapshot waited in {}, \
+             {:?} times at most; the right range went for the new one in {new}, {:?} after the cut at most; the \
+             server answered both reads itself in {}",
+            of.len(),
+            of.iter().filter(|run| run.1 > 0).count(),
+            of.iter().map(|run| run.1).max(),
+            of.iter().map(|run| run.3).max(),
+            of.iter().filter(|run| run.4 == [true, true]).count()
+        );
+        assert!(
+            new > 0,
+            "{hears:?}: the new range's snapshot never ended it"
+        );
+    }
 }
 
 /// A run in which a server was moved out of both ranges before they merged, and what its two endings have in
