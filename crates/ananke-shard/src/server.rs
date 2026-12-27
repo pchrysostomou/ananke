@@ -5996,6 +5996,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         };
         cores.share_addresses(named, read_those_held);
     }
+    // D-NNN: a stream outlives the office that opened it.
+    let offices = cores.offices();
     let host = ServerHost {
         marks: marks.clone(),
         env: env.clone(),
@@ -6196,6 +6198,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             installing,
         );
         task.peer_lookup = Some(peer_lookup);
+        task.offices = Some(offices);
         task.quiet = Some(quiet);
         task.marks = marks;
         task.base_dir = base_dir;

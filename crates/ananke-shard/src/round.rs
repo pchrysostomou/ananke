@@ -42,6 +42,7 @@ use ananke_raft::types::Configuration;
 use ananke_raft::{Index, Input, Message, Output, Persist, Raft, ServerId};
 
 use crate::RangeId;
+use crate::offices::Offices;
 use crate::registry::{PeerLookup, Question};
 use crate::returned::Asked;
 use crate::variant::{NodeVariant, NodeVariants};
@@ -323,6 +324,9 @@ pub struct Cores {
     /// takes from them the ones its entries carry ([`Cores::share_addresses`]).
     // D-223: a configuration carries its voters' addresses.
     addresses: Option<PeerLookup>,
+    /// The ranges that these cores lead, for the node's `snapshot` task.
+    // D-NNN: a stream outlives the office that opened it.
+    offices: Offices,
 }
 
 impl Cores {
@@ -336,6 +340,7 @@ impl Cores {
             applied: BTreeMap::new(),
             meters: Meters::default(),
             addresses: None,
+            offices: Offices::default(),
         }
     }
 
@@ -400,6 +405,7 @@ impl Cores {
     // the same fix, found under `sim/raft.rs`'s arms.
     pub fn insert(&mut self, range: RangeId, core: Raft) {
         self.read_addresses(core.membership());
+        self.offices.note(range, &core);
         if !self.variants.contains(NodeVariant::RestartAppliesFromZero) {
             self.applied.insert(range, core.applied());
         }
@@ -407,6 +413,12 @@ impl Cores {
             let held: usize = replaced.held.iter().map(|held| held.bytes).sum();
             self.held_bytes = self.held_bytes.saturating_sub(held);
         }
+    }
+
+    /// The ranges that these cores lead, now and after each step to come.
+    // D-NNN: a stream outlives the office that opened it.
+    pub(crate) fn offices(&self) -> Offices {
+        self.offices.clone()
     }
 
     /// Has the cores put what they learn of their voters' addresses into `addresses`, and
@@ -444,6 +456,7 @@ impl Cores {
     /// packet does. The sender's next append finds no core here and is the placeholder's to
     /// answer ([`Unheld`]).
     pub(crate) fn remove(&mut self, range: RangeId) {
+        self.offices.left(range);
         if let Some(slot) = self.slots.remove(&range) {
             debug_assert!(
                 matches!(slot.held_for, Some(HeldFor::Removal | HeldFor::Merge))
@@ -834,6 +847,7 @@ impl Cores {
             _ => None,
         };
         let outputs = slot.core.step(input);
+        self.offices.note(range, &slot.core);
         // D-223: a configuration is in force from its append, and so are its addresses.
         if let Some(addresses) = &self.addresses {
             for output in &outputs {

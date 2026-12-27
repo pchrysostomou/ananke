@@ -68,7 +68,8 @@ use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
 use ananke_sim::split::first_copy::{self, FirstCopyLost, run_by_a_deletion, run_by_a_snapshot};
 use ananke_sim::split::placeholder::{
     AFTER_THE_LOSS, ANSWERED_WITHIN, Between, LEADER_WITHIN, LONG_STREAM, MOST_OFFICES,
-    MOST_OFFICES_LONG, Stood, run_long, run_lost_and_behind, run_two_candidates,
+    MOST_OFFICES_LONG, SLOW_DISKS, Stood, run_long, run_lost_and_behind, run_slow_disk,
+    run_two_candidates,
 };
 use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
@@ -3275,7 +3276,7 @@ fn a_range_with_one_store_lost_and_another_node_behind_has_a_leader_again() {
 #[test]
 fn a_long_right_half_with_one_store_lost_loses_no_office_to_the_length_of_its_stream() {
     let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
-        let run = run_long(seed, Variants::default());
+        let run = run_long(seed, Variants::default(), NodeVariants::correct());
         run.check()?;
         run.is_behind()?;
         let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
@@ -3307,14 +3308,21 @@ fn a_long_right_half_with_one_store_lost_loses_no_office_to_the_length_of_its_st
     );
 }
 
-/// The same where an acknowledged chunk counts for nothing (`RefusedNeverCounts`): R's leader loses
-/// its office in every window, the next one begins the stream anew, and in all of
-/// [`AFTER_THE_LOSS`] R has no second replica and answers no write.
+/// The same where an acknowledged chunk counts for nothing (`RefusedNeverCounts`) and a stream ends
+/// with its office (`StreamOfOneOffice`): R's leader loses its office in every window, the next one
+/// begins the stream anew, and in all of [`AFTER_THE_LOSS`] R has no second replica and answers no
+/// write.
 // D-251
+// D-NNN: with the node before it, since a stream outlives its office now.
 #[test]
 fn a_long_right_half_never_comes_back_where_an_acknowledged_chunk_keeps_no_office() {
     let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
-        let run = run_long(seed, Variants::from(Variant::RefusedNeverCounts));
+        let one_office = NodeVariants::of(&[NodeVariant::StreamOfOneOffice]);
+        let run = run_long(
+            seed,
+            Variants::from(Variant::RefusedNeverCounts),
+            one_office,
+        );
         run.check()?;
         run.is_behind()?;
         let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
@@ -3331,6 +3339,70 @@ fn a_long_right_half_never_comes_back_where_an_acknowledged_chunk_keeps_no_offic
     let offices = offices.unwrap_or_else(|why| panic!("{why}"));
     println!(
         "a long right half where no chunk counts: {} seeds, {:?} offices at least and {:?} at most",
+        offices.len(),
+        offices.iter().min(),
+        offices.iter().max()
+    );
+}
+
+/// ananke#410: the same with a disk so slow on the node that is left that no office is sure to see
+/// a chunk acknowledged ([`SLOW_DISKS`]). On every seed R answers a write all the same, since the
+/// stream that gives it its second copy goes on from one office to the next.
+// D-NNN
+#[test]
+fn a_range_with_one_copy_on_a_slow_disk_comes_back_over_however_many_offices() {
+    let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
+        let disk = SLOW_DISKS[usize::try_from(seed).expect("small") % SLOW_DISKS.len()];
+        let run = run_slow_disk(seed, NodeVariants::correct(), disk);
+        run.check()?;
+        run.is_behind()?;
+        let Some(served) = run.served() else {
+            return Err(format!(
+                "seed {seed}: at {disk:?} an operation range {} answered no write; its second copy                  took {:?}, and its leaders were {:?}",
+                run.right,
+                run.second_copy(),
+                run.leaders()
+            ));
+        };
+        Ok((disk, served, run.offices()))
+    });
+    let took = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let took = took.unwrap_or_else(|why| panic!("{why}"));
+    for disk in SLOW_DISKS {
+        let of = || took.iter().filter(|took| took.0 == disk);
+        println!(
+            "one copy on a slow disk, {disk:?} an operation: {} seeds; the first write was answered              after {:?} at most, in {:?} offices at most",
+            of().count(),
+            of().map(|took| took.1).max(),
+            of().map(|took| took.2).max()
+        );
+    }
+}
+
+/// The same under `StreamOfOneOffice`, the node before D-NNN, at the two slowest of
+/// [`SLOW_DISKS`]: every office opens the stream anew and is over before its first chunk is
+/// acknowledged, and in all of [`AFTER_THE_LOSS`] R answers no write.
+// D-NNN
+#[test]
+fn a_range_with_one_copy_on_a_slow_disk_never_came_back_where_a_stream_was_of_one_office() {
+    let one_office = NodeVariants::of(&[NodeVariant::StreamOfOneOffice]);
+    let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
+        let disk = SLOW_DISKS[2 + usize::try_from(seed).expect("small") % 2];
+        let run = run_slow_disk(seed, one_office, disk);
+        run.check()?;
+        let (copy, served) = (run.second_copy(), run.served());
+        if copy.is_some() || served.is_some() {
+            return Err(format!(
+                "seed {seed}: at {disk:?} an operation range {} had a second copy, {copy:?}, or                  answered a write, {served:?}",
+                run.right
+            ));
+        }
+        Ok(run.offices())
+    });
+    let offices = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let offices = offices.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "one copy on a slow disk where a stream is of one office: {} seeds, {:?} offices at least          and {:?} at most",
         offices.len(),
         offices.iter().min(),
         offices.iter().max()

@@ -244,12 +244,17 @@ pub async fn find_version<E: Environment>(
     Ok(None)
 }
 
-/// What a chunk names its stream by: the leader's term and the snapshot's last index
-/// and term, as [`ananke_raft::message::Message::InstallSnapshot`] carries them.
+/// What a chunk names its stream by, the snapshot's last index and term and its take, as
+/// [`ananke_raft::message::Message::InstallSnapshot`] carries them, and the leader's term
+/// beside it.
 ///
-/// The sender is not part of it, because the assembly is already keyed by sender: a
-/// chunk whose identity differs from the one its (range, sender) assembly holds is
+/// The term is no part of the name: it says who may send, and the same stream goes on in a
+/// later office of its sender ([`names`](Self::names)).
+///
+/// The sender is not part of it either, because the assembly is already keyed by sender: a
+/// chunk which names another stream than the one its (range, sender) assembly holds is
 /// that sender starting over, and starts the staging directory over with it.
+// D-NNN: a stream outlives the office that opened it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Identity {
     /// The sending leader's term.
@@ -265,6 +270,14 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Whether `other` names the same stream, in whatever term of its sender.
+    // D-NNN: a stream outlives the office that opened it.
+    #[must_use]
+    pub fn names(&self, other: &Self) -> bool {
+        let term = other.term;
+        Self { term, ..*self } == *other
+    }
+
     /// What an answer to this stream echoes of it.
     // D-226: a stream is known by its take as well.
     #[must_use]
@@ -990,11 +1003,13 @@ impl Snapshots {
         let installs_duplicates = self
             .variants
             .contains(NodeVariant::InstallsADuplicateLastChunk);
+        let variants = self.variants;
         let assembly = self.receiving.get_mut(&key).expect("admitted");
         assembly.term = Some(at.term);
         let fresh = assembly.at.is_none();
-        let restarted = !fresh && (assembly.from != Some(from) || assembly.at != Some(at));
-        if !restarted && assembly.complete == Some(at) && !installs_duplicates {
+        let restarted =
+            !fresh && (assembly.from != Some(from) || !goes_on(assembly.at, Some(at), variants));
+        if !restarted && goes_on(assembly.complete, Some(at), variants) && !installs_duplicates {
             // This stream's last chunk again, resent because its answer was lost
             // (RAFT.md:200-202). Nothing is staged and nothing is installed twice;
             // the node answers what it answered the first time.
@@ -1123,7 +1138,7 @@ impl Snapshots {
         let Some(assembly) = self.receiving.get_mut(&key) else {
             return;
         };
-        if assembly.of != assembly.at {
+        if !goes_on(assembly.of, assembly.at, self.variants) {
             assembly.of = assembly.at;
             assembly.furthest = held;
         } else if held > assembly.furthest {
@@ -1333,6 +1348,18 @@ impl Snapshots {
                 *range == key.0 && *from != key.1 && term.is_some_and(|held| held < at.term)
             })
             .map(|(held, _)| *held)
+    }
+}
+
+/// Whether `at` is of the stream that `held` is of. A stream goes on in a later office of its
+/// sender, and before D-NNN it did not.
+// D-NNN: a stream outlives the office that opened it.
+fn goes_on(held: Option<Identity>, at: Option<Identity>, variants: NodeVariants) -> bool {
+    match (held, at) {
+        (Some(held), Some(at)) if !variants.contains(NodeVariant::StreamOfOneOffice) => {
+            held.names(&at)
+        }
+        _ => held == at,
     }
 }
 

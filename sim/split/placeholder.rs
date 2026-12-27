@@ -65,6 +65,14 @@ pub const MOST_OFFICES: usize = 5;
 pub const MOST_OFFICES_LONG: usize = 6;
 /// How long R's snapshot streams in [`run_long`], at least: ten windows of check quorum.
 pub const LONG_STREAM: Duration = Duration::from_secs(1);
+/// How long each operation of its disk takes on the node that is left, in the runs with a slow disk
+/// there ([`run_slow_disk`]): one of these for each seed, in turn.
+pub const SLOW_DISKS: [Duration; 4] = [
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(30),
+];
 /// How long the second candidate has `x` alone.
 const APART: Duration = Duration::from_millis(1_500);
 
@@ -175,10 +183,7 @@ impl Stood {
     #[must_use]
     pub fn second_copy(&self) -> Option<(Duration, usize)> {
         let since = &self.records[self.from..];
-        let made = since.iter().position(|record| {
-            matches!(record.event, TraceEvent::RangeCreated { range, cause: RangeCause::Snapshot, .. }
-                if range == self.right)
-        })?;
+        let made = self.second_made()?;
         let at = u64::from(since[made].node?.get());
         let opened = since[..made].iter().rposition(|record| {
             matches!(record.event, TraceEvent::RaftSnapshotStreams { range, to, .. }
@@ -188,6 +193,36 @@ impl Stood {
         let leaders = self.leaders();
         let meanwhile = leaders.iter().filter(|led| led.2 > from && led.2 < to);
         Some((to - from, meanwhile.count()))
+    }
+
+    /// How long after the crash the second replica of R was made by a snapshot.
+    #[must_use]
+    pub fn copied(&self) -> Option<Duration> {
+        let made = self.second_made()?;
+        Some(self.after(&self.records[self.from + made]))
+    }
+
+    /// The place of that replica's creation among the records since the crash.
+    fn second_made(&self) -> Option<usize> {
+        self.records[self.from..].iter().position(|record| {
+            matches!(record.event, TraceEvent::RangeCreated { range, cause: RangeCause::Snapshot, .. }
+                if range == self.right)
+        })
+    }
+
+    /// The takes of R that the node that is left began since the crash, each as when the `apply` task
+    /// began it and when it had written it.
+    #[must_use]
+    pub fn takes(&self) -> Vec<(Duration, Duration)> {
+        let crash = self.records[self.from].at;
+        let taken = self.records[self.from..].iter().filter(|record| {
+            matches!(record.event, TraceEvent::RaftSnapshot { server, range, taken: true, .. }
+                if (server, range) == (self.stays, self.right))
+        });
+        let taken = taken.filter(|record| record.decided >= crash);
+        taken
+            .map(|record| (record.decided.duration_since(crash), self.after(record)))
+            .collect()
     }
 
     /// The votes that `x` gave in R since the crash: for whom, the term, and whether `x` had a
@@ -289,7 +324,8 @@ fn led_by_one_of_two(sim: &Sim, right: u64) -> Option<u64> {
 /// The start of the shape was not built. The message names the seed.
 #[must_use]
 pub fn run_lost_and_behind(seed: u64, variants: RangeVariants) -> Stood {
-    lost_and_behind(seed, variants, Shape::Vote)
+    let correct = NodeVariants::correct();
+    lost_and_behind(seed, variants, correct, Shape::Vote, None)
 }
 
 /// [`run_lost_and_behind`] with an R so long that its snapshot streams for tens of the windows in
@@ -299,13 +335,33 @@ pub fn run_lost_and_behind(seed: u64, variants: RangeVariants) -> Stood {
 ///
 /// The start of the shape was not built. The message names the seed.
 #[must_use]
-pub fn run_long(seed: u64, raft: Variants) -> Stood {
-    lost_and_behind(seed, RangeVariants::correct(), Shape::Long(raft))
+pub fn run_long(seed: u64, raft: Variants, nodes: NodeVariants) -> Stood {
+    let correct = RangeVariants::correct();
+    lost_and_behind(seed, correct, nodes, Shape::Long(raft), None)
 }
 
-fn lost_and_behind(seed: u64, variants: RangeVariants, of: Shape) -> Stood {
-    let correct = NodeVariants::correct();
-    let shape = prefix(seed, variants, correct, of);
+/// [`run_lost_and_behind`] where each operation of the disk of the node that is left takes `disk`
+/// from the loss on. So its take of R, which its followers need before the first chunk, can last for
+/// several of the windows in which a leader has to hear a majority. So can the opening of a stream,
+/// and reading one chunk can take most of a window. No office is sure to see a chunk acknowledged.
+///
+/// # Panics
+///
+/// The start of the shape was not built. The message names the seed.
+#[must_use]
+pub fn run_slow_disk(seed: u64, nodes: NodeVariants, disk: Duration) -> Stood {
+    let correct = RangeVariants::correct();
+    lost_and_behind(seed, correct, nodes, Shape::Vote, Some(disk))
+}
+
+fn lost_and_behind(
+    seed: u64,
+    variants: RangeVariants,
+    of_nodes: NodeVariants,
+    of: Shape,
+    disk: Option<Duration>,
+) -> Stood {
+    let shape = prefix(seed, variants, of_nodes, of);
     let Prefix {
         mut sim,
         nodes,
@@ -319,10 +375,13 @@ fn lost_and_behind(seed: u64, variants: RangeVariants, of: Shape) -> Stood {
     let at = node(&nodes, lost);
     sim.crash(at);
     sim.heal();
+    if let Some(disk) = disk {
+        sim.set_disk_delay(node(&nodes, left(x, lost)), disk, disk);
+    }
     sim.restart(at);
     let env = sim.env(at);
     env.clone().spawn("node", async move {
-        let config = server_config_with(lost, variants, correct, of);
+        let config = server_config_with(lost, variants, of_nodes, of);
         mark_store_lost(&env, &config.engine.dir, "lost by the run")
             .await
             .expect("the mark is written");
@@ -332,12 +391,17 @@ fn lost_and_behind(seed: u64, variants: RangeVariants, of: Shape) -> Stood {
     stood(&sim, report, (lost, right, from), x)
 }
 
+/// The one of R's three voters that is neither `a` nor `b`.
+fn left(a: u64, b: u64) -> u64 {
+    let left = (1..NODES).find(|id| *id != a && *id != b);
+    left.expect("three nodes had P")
+}
+
 fn stood(sim: &Sim, report: Report, (crashed, right, from): (u64, u64, usize), x: u64) -> Stood {
-    let stays = (1..NODES).find(|id| *id != x && *id != crashed);
     Stood {
         seed: report.seed,
         x,
-        stays: stays.expect("three nodes had P"),
+        stays: left(x, crashed),
         crashed,
         right,
         from,
