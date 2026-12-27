@@ -764,6 +764,39 @@ mod tests {
         view.ranges[&RANGE].pending
     }
 
+    /// A new office acts once a leader of every range has answered in it, whichever round that was in,
+    /// or once the bound on a move has passed. What an office before it heard counts for nothing.
+    #[test]
+    fn a_new_office_begins_nothing_before_it_has_heard_of_every_range() {
+        let (mut view, of_one) = seen(4, false);
+        let other = RangeId(3);
+        let known = view.ranges[&RANGE].clone();
+        view.ranges.insert(other, known);
+        let mut of_other = of_one.clone();
+        let said = of_other.get_mut(&ServerId(1)).expect("node 1");
+        said.replicas[0].range = other;
+        let mut follows = of_other.clone();
+        let said = follows.get_mut(&ServerId(1)).expect("node 1");
+        said.replicas[0].leads = false;
+        let began = 1_000;
+        let mut memory = Memory::new(4, at(began));
+        for unheard in [&of_one, &follows, &BTreeMap::new()] {
+            assert!(!memory.sees(&view, unheard, at(1_100)));
+        }
+        assert!(
+            memory.sees(&view, &of_other, at(1_200)),
+            "it has heard of both"
+        );
+        assert!(
+            memory.sees(&view, &BTreeMap::new(), at(1_300)),
+            "and remembers it"
+        );
+        let mut next = Memory::new(5, at(began));
+        let bound = began + u64::try_from(MOVE_BOUND.as_millis()).expect("small");
+        assert!(!next.sees(&view, &of_one, at(bound - 1)));
+        assert!(next.sees(&view, &of_one, at(bound)));
+    }
+
     /// A node that loses range 0 with a move open says that it gives the move up, and then that its
     /// office has ended, also where it leads again at once in a later term. The next office knows
     /// nothing of the move and does not name it.

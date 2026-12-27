@@ -498,6 +498,49 @@ mod tests {
         assert!(said(leader, Some(true)).expect("held").changing);
     }
 
+    /// A leader names both ends of a change of one voter while it catches the new one up, and while its
+    /// configuration is joint. Between the last configuration and the commit of it, it says that a
+    /// change is under way and names none.
+    #[test]
+    fn a_leader_names_both_ends_of_a_change_until_its_last_configuration() {
+        let mut leader = core(RangeId(2), &[ME], false);
+        leader.step(Input::Campaign);
+        leader.step(Input::Applied(leader.commit()));
+        assert_eq!(swapped(&leader), None);
+        leader.step(Input::Change(vec![OTHER]));
+        let mut stands = Vec::new();
+        for _ in 0..8 {
+            let joint = leader.membership().new_voters.is_some();
+            stands.push((joint, leader.changing(), swapped(&leader)));
+            let message = Message::AppendEntriesResponse {
+                term: leader.term(),
+                success: true,
+                prev_index: 0,
+                match_index: leader.last_index(),
+                hint: 0,
+                echo: 0,
+                local: 0,
+                incarnation: 1,
+                refused: false,
+                reseeded: false,
+            };
+            leader.step(Input::Message {
+                from: OTHER,
+                message,
+                now: 0,
+            });
+        }
+        stands.dedup();
+        let ends = Some((ME, OTHER));
+        let phases = [
+            (false, true, ends),
+            (true, true, ends),
+            (false, true, None),
+            (false, false, None),
+        ];
+        assert_eq!(stands, phases);
+    }
+
     /// A replica on a store that a re-seed built says that it does not vote.
     #[test]
     fn a_replica_that_never_votes_says_so() {

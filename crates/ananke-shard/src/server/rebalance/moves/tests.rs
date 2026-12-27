@@ -344,3 +344,61 @@ fn the_variant_waits_for_a_change_that_has_gone() {
         assert_eq!(round.heard(&mut moves), (MOVING, vec![]));
     }
 }
+
+/// An office before this one began a change, and the range's leader names both its ends. It counts at
+/// both of them, also while the leader names none, as between the change's last configuration and
+/// the commit of it, and while the range has no leader. The task asks for nothing, and says nothing
+/// of how the change ends.
+#[test]
+fn a_change_that_the_task_did_not_ask_for_counts_until_a_leader_says_that_it_is_over() {
+    let mut moves = Moves::default();
+    let named = Round {
+        changing: true,
+        swaps: Some((FROM, TO)),
+        ..Round::new(100)
+    };
+    assert_eq!(named.heard(&mut moves), (MOVING, vec![]));
+    let unnamed = Round {
+        changing: true,
+        ..Round::new(200)
+    };
+    assert_eq!(unnamed.heard(&mut moves), (MOVING, vec![]));
+    let no_leader = Round {
+        leader: None,
+        ..Round::new(300)
+    };
+    assert_eq!(no_leader.heard(&mut moves), (MOVING, vec![]));
+    // The leader says that none is in flight. Until it has said which voters there are now, meta may
+    // still have the old ones.
+    let no_descriptor = Round {
+        held: None,
+        ..Round::new(400)
+    };
+    assert_eq!(no_descriptor.heard(&mut moves), (MOVING, vec![]));
+    let over = Round {
+        held: Some(described(6, [2, 3, 4])),
+        ..Round::new(500)
+    };
+    assert_eq!(over.heard(&mut moves), (None, vec![]));
+    assert!(moves.found.is_empty(), "it is over");
+    // Meta is behind, so the task goes on with what the leader gave.
+    let later = moves.later.get(&RANGE).map(voters);
+    assert_eq!(later, Some(BTreeSet::from([2, 3, 4].map(ServerId))));
+}
+
+/// A change whose ends no leader has named takes up a slot, and no more is known of it. One that
+/// nobody has spoken of is not known at all: the office waits for that ([`Memory::sees`]).
+#[test]
+fn a_change_without_ends_takes_up_a_slot() {
+    let mut moves = Moves::default();
+    let no_leader = Round {
+        leader: None,
+        ..Round::new(100)
+    };
+    assert_eq!(no_leader.heard(&mut moves), (None, vec![]));
+    let unnamed = Round {
+        changing: true,
+        ..Round::new(200)
+    };
+    assert_eq!(unnamed.heard(&mut moves), (Some(Pending::Change), vec![]));
+}
