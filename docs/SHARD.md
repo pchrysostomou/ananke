@@ -1353,6 +1353,8 @@ every free move slot, in this order:
 
 - A quarantined replica is moved off its node (Q33): first for the ranges with two of
   them, then for those with one.
+  While one waits for a node that is full, nothing less urgent begins, also where a slot is
+  free: it would take the room that the replica waits for (D-NNN).
 - A node being removed (Q8) has every replica moved off.
 - Replicas: take the node holding the most and the node holding the fewest, if they differ
   by at least two; choose a range that has a replica on the first and nothing on the

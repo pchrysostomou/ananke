@@ -16,7 +16,8 @@
 //! holds a move of the balance back while others go on, those among them that were given up and
 //! whose leader has not spoken. Once they have ended the policy rests where it would without this.
 //! A replica that has to leave its node does not wait for a node that is full with such given-up
-//! moves alone: it goes to the next emptiest.
+//! moves alone: it goes to the next emptiest. While a quarantined replica waits, nothing less urgent
+//! begins.
 // D-241
 // PROPOSED(D-NNN): what one node takes on at once, and that nothing which has to go waits for it.
 
@@ -369,11 +370,34 @@ impl<'a> Plan<'a> {
     }
 
     /// Begins the next move in the order of the work. `false` if there is none.
+    ///
+    /// While a quarantined replica waits for a node that is full, nothing less urgent begins, also
+    /// where a slot is free. It would take the room that the replica waits for, and a range that
+    /// loses its leader while two of its replicas are quarantined has none for good (#44).
+    // PROPOSED(D-NNN): that nothing begins in the place of one that waits.
     fn next_move(&mut self) -> bool {
-        self.clear(2, |node| node.reseeded)
-            || self.clear(1, |node| node.reseeded)
-            || self.clear(1, |node| node.draining)
-            || self.even_replicas()
+        for least in [2, 1] {
+            if self.clear(least, |node| node.reseeded) {
+                return true;
+            }
+            if self.quarantined_wait(least) {
+                return false;
+            }
+        }
+        self.clear(1, |node| node.draining) || self.even_replicas()
+    }
+
+    /// Whether a range with at least `least` quarantined replicas waits for a node that is full and
+    /// will have room again. A range that no node can take waits for nothing. Neither does one whose
+    /// leader [`hangs`](Self::hangs), since that can last for good and would hold back everything.
+    // PROPOSED(D-NNN)
+    fn quarantined_wait(&self, least: usize) -> bool {
+        let on_one = |node: &&ServerId| self.view.nodes.get(node).is_some_and(|node| node.reseeded);
+        self.free().any(|(_, range, leader)| {
+            range.voters.iter().filter(on_one).count() >= least
+                && !self.hangs(leader)
+                && self.emptiest_without(range).is_some()
+        })
     }
 
     /// Takes a replica off a node that `leaves` names, for the first range with at least `least`
@@ -996,6 +1020,44 @@ mod tests {
             assert_eq!(off_node_3(has_to_go, &[2]), []);
             assert_eq!(off_node_3(has_to_go, &[]), []);
         }
+    }
+
+    /// Node 3 lost its store, and range 7 waits for node 4, the emptiest of those that can take it,
+    /// which is full. Two slots are free and node 5 has room. Nothing is evened out meanwhile. A node
+    /// that is to go holds nothing back in the same place.
+    ///
+    /// Range 7 does not wait, and the balance goes on, where no node can take it, and where its leader
+    /// has two moves that were given up.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn while_a_quarantined_replica_waits_nothing_less_urgent_begins() {
+        let on = |voters: [ServerId; 3]| BTreeSet::from(voters);
+        let begun = |view: &View| {
+            let mut step = next(view);
+            step.retain(|action| matches!(action, Action::Move { .. }));
+            step
+        };
+        let mut view = led(5, 7, |id| if id < 4 { N2 } else { N1 });
+        for id in [2, 3] {
+            under_way(&mut view, id, Pending::Move { from: N3, to: N4 });
+        }
+        for id in 4..7 {
+            change(&mut view, id, |range| range.voters = on([N1, N2, N5]));
+        }
+        change(&mut view, 8, |range| range.voters = on([N1, N2, N4]));
+        let mut drains = view.clone();
+        node(&mut drains, N3).draining = true;
+        assert_eq!(begun(&drains), [moves(7, N2, N5), moves(8, N2, N5)]);
+        node(&mut view, N3).reseeded = true;
+        assert_eq!(begun(&view), []);
+        let mut nowhere = view.clone();
+        change(&mut nowhere, 7, |range| {
+            range.leftovers = BTreeSet::from([N4, N5])
+        });
+        assert_eq!(begun(&nowhere), [moves(8, N2, N5)]);
+        change(&mut view, 7, |range| range.leader = Some(N2));
+        view.given_up = [2, 3].map(RangeId).into();
+        assert_eq!(begun(&view), [moves(8, N2, N5)]);
     }
 
     /// Forty-five replicas on five nodes. Node 5 has the fewest and is full, node 4 has its share

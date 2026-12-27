@@ -130,6 +130,56 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
             }
         }
     }
+    // A quarantined replica that waits for room holds back what is less urgent: a range with two of
+    // them every other, and a range with one all but those (SHARD.md §7, Q33).
+    let mut hung: BTreeMap<ServerId, usize> = BTreeMap::new();
+    for (_, range) in view
+        .ranges
+        .iter()
+        .filter(|(id, range)| view.given_up.contains(id) && changing(range))
+    {
+        let to = match range.pending {
+            Some(Pending::Move { to, .. }) => Some(to),
+            _ => None,
+        };
+        for node in range.leader.into_iter().chain(to).collect::<BTreeSet<_>>() {
+            *hung.entry(node).or_default() += 1;
+        }
+    }
+    let hangs = |node: &ServerId| hung.get(node).is_some_and(|has| *has >= settings.per_node);
+    let lost = |node: &ServerId| view.nodes.get(node).is_some_and(|node| node.reseeded);
+    let quarantined = |range: &RangeView| range.voters.iter().filter(|node| lost(node)).count();
+    let waits = |id: &RangeId, range: &RangeView| {
+        let mut nodes = view.nodes.iter();
+        id.get() > 1
+            && range.live
+            && range.pending.is_none()
+            && !touched.contains(id)
+            && range.leader.is_some_and(|leader| !hangs(&leader))
+            && nodes.any(|(to, node)| {
+                let stays = !node.reseeded && !node.draining && !node.silent;
+                stays && !holds(range, *to) && !hangs(to)
+            })
+    };
+    for action in &actions {
+        let Action::Move {
+            range: id, from, ..
+        } = *action
+        else {
+            continue;
+        };
+        let has = if lost(&from) {
+            quarantined(&view.ranges[&id])
+        } else {
+            0
+        };
+        for (other, range) in &view.ranges {
+            assert!(
+                quarantined(range) <= has || !waits(other, range),
+                "{id} goes from node {from} while {other} waits"
+            );
+        }
+    }
     assert!(
         begun == 0 || in_flight + begun <= settings.moves,
         "{in_flight} moves in flight and {begun} more, over the cap of {}",
