@@ -84,7 +84,7 @@ impl Shape {
 }
 
 /// What `at` says of the attempt at `begun`, if `event` says that it took this step.
-fn takes(at: At, event: &TraceEvent, begun: u64) -> bool {
+pub(super) fn takes(at: At, event: &TraceEvent, begun: u64) -> bool {
     match (at, event) {
         (
             At::Begun,
@@ -232,7 +232,7 @@ impl Pair {
 }
 
 /// The server that `record` shows as a new leader of `range`.
-fn leads(record: &TraceRecord, range: u64) -> Option<u64> {
+pub(super) fn leads(record: &TraceRecord, range: u64) -> Option<u64> {
     match record.event {
         TraceEvent::RaftLeader {
             server, range: of, ..
@@ -242,7 +242,7 @@ fn leads(record: &TraceRecord, range: u64) -> Option<u64> {
 }
 
 /// The attempt that a descriptor of [`LEFT`] shows.
-fn begins(record: &TraceRecord) -> Option<u64> {
+pub(super) fn begins(record: &TraceRecord) -> Option<u64> {
     match record.event {
         TraceEvent::RangeDescriptor {
             range: LEFT,
