@@ -49846,6 +49846,12 @@ node that cannot open the store of R that it was sent counted as one that has R,
   settings, the largest counted one with 5,291,815 states, the rule never leaves R on fewer nodes than a majority, lost stores taken off.
   Without the names in the stream, the names in the word, the record at an install or the record over a restart it finds a bad order,
   in 2, 7, 4 and 4 steps.
+- **Two runs of whole nodes** (`sim/split/first_copy.rs`) take the order above, one by a snapshot and one by a deletion. As found, on
+  every one of 100 seeds, nobody leads R after the loss and none of its four acknowledged keys is read back. With the rule all four
+  are, on 1,000 seeds, and R has a leader within 296 ms and 303 ms ([run](https://github.com/pchrysostomou/ananke/actions/runs/52119665191)).
+- **Check 26** (SHARD.md §8) is asked of every run. No older check names the loss, since a range without a leader answers no read. A
+  second, plain form of it finds the same in the lists by hand, in these two runs and on whole nodes. 16 breaks of the check are red
+  ([1](https://github.com/pchrysostomou/ananke/actions/runs/52104486180), [2](https://github.com/pchrysostomou/ananke/actions/runs/52105771248), [3](https://github.com/pchrysostomou/ananke/actions/runs/52106645926), [4](https://github.com/pchrysostomou/ananke/actions/runs/52107223298)), and so are four of guards that no test had held ([5](https://github.com/pchrysostomou/ananke/actions/runs/52119138220), [6](https://github.com/pchrysostomou/ananke/actions/runs/52119386321)).
 - **The server and the core.** Each part was broken alone. Each break below turned its test red by the test's own assertion, but for
 `restart` and `slot`, with which the test's story never ends.
 
@@ -49855,9 +49861,10 @@ node that cannot open the store of R that it was sent counted as one that has R,
 | 2 | a start takes the record as it is; the record is closed while another job has P | `a_start_opens_what_is_on_record_but_for_what_the_node_knows_to_be_closed`; `a_split_is_closed_on_record_and_never_under_anothers_hold` | [B](https://github.com/pchrysostomou/ananke/actions/runs/51995258398) |
 | 3 | installed without a look; `restart`: the sender told to begin again | `a_stream_that_meets_an_open_split_waits_for_it_and_is_installed` | B |
 | 3 | `slot`: a stream that waits keeps its slot; the names taken as they are; the sender's own record kept | `a_stream_that_waits_for_a_split_gives_its_slot_up_and_is_installed_later`; for the last two `a_closed_split_that_a_stream_still_names_is_not_open_again_after_a_restart` | B |
-| 3 | not asked of a replica with a term; the first of several names; any term; applied ones too | `the_last_split_that_a_stream_names_and_the_replica_has_not_applied_goes_before_the_install` | A, [C](https://github.com/pchrysostomou/ananke/actions/runs/52038851964) |
-| 4 | every reader hears the names; the replica is deleted all the same | `a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not`; `a_replica_is_deleted_only_after_the_split_that_the_answer_names` | A |
+| 3 | not asked of a replica with a term; the first of several names; any term; applied ones too; a filled placeholder records none | `the_last_split_that_a_stream_names_and_the_replica_has_not_applied_goes_before_the_install`; `a_placeholder_that_is_filled_keeps_the_splits_that_the_stream_named` | A, [C](https://github.com/pchrysostomou/ananke/actions/runs/52038851964); [F](https://github.com/pchrysostomou/ananke/actions/runs/52117358664) |
+| 4 | every reader hears the names; the replica is deleted all the same; told though a split came between the reads | `a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not`; `a_replica_is_deleted_only_after_the_split_that_the_answer_names`; `an_answer_whose_reads_a_split_came_between_tells_nothing` | A, F |
 | 5 | each of the four guards out: a leader, an older index, another term, past the log | `a_leader_takes_nothing_from_the_word`, `a_commit_never_goes_back`, `an_entry_of_another_term_raises_nothing`, `an_index_past_the_log_raises_nothing` | [D](https://github.com/pchrysostomou/ananke/actions/runs/52107320644) |
+| 6 | either entry proposed all the same; the operator not told, of the left range or the right; the right range's answer, or the coordinator, silent; given up after the freeze too; a closed split counted; one not applied left out | `a_range_with_an_open_split_neither_merges_nor_is_frozen`; `a_request_is_refused_where_no_merge_can_begin`, `a_request_is_refused_with_its_reason`; `a_range_tells_how_an_attempt_stands_once_the_trace_has_it`, `an_attempt_whose_right_range_has_an_open_split_is_given_up_at_once`; `a_split_that_the_list_alone_calls_open_keeps_no_merge_back`; `an_entry_that_fits_the_range_only_after_a_split_is_kept_back` | [E](https://github.com/pchrysostomou/ananke/actions/runs/52116618770), F, [G](https://github.com/pchrysostomou/ananke/actions/runs/52118556811) |
 
 ### Figures
 
@@ -49867,7 +49874,7 @@ node that cannot open the store of R that it was sent counted as one that has R,
 - **The sweep comes neither to the fault nor to the rule.** Over 1,000 seeds of the sharded sweep 4,905 splits took effect ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096895133)). No
   right half was left to fewer nodes than a majority, by copy or by a log that still has `s`, with the rule or without, and no answer
   told a sender to wait for a split. From a split to R's first commit it takes 48 ms at the median and 1.3 s at the most. The directed
-  tests above come to the rule, and so do two runs of whole nodes, which lose R by a snapshot and by a deletion (@RUN@).
+  tests above come to the rule, and so do two runs of whole nodes, which lose R by a snapshot and by a deletion.
 - **The rates.** Of the shares that the tests print, with the rule and without, none fell by three standard errors: the correct sweeps'
   ([now](https://github.com/pchrysostomou/ananke/actions/runs/52039085957), [before](https://github.com/pchrysostomou/ananke/actions/runs/52110154970)) and each variant's ([now](https://github.com/pchrysostomou/ananke/actions/runs/52108255306), [before](https://github.com/pchrysostomou/ananke/actions/runs/52107554150)). The largest fall is 2.3: a placeholder's rejection is sent back on 75 of 1,000 seeds,
   before on 105 (D-180). Nobody has found a cause in the rule, which no seed of this sweep comes to. Among the 71 shares compared,
@@ -49894,17 +49901,17 @@ as things stand, and the lowest of seeds 0 to 999 that shows it stands beside it
 | 12, 145 | a switch without its repair; a stall that older evidence would excuse | 720; 504 | 695; 701 | 3, 2; 2, 2 |
 | 204 and 8 under `SharedSnapshotDir` | a wedge on a whole range; on a split one | 17, 77 | 29, 176 | 24, 26; 11, 21 |
 
-Seven show nowhere in the thousand now and run as found: 522, 89, 156, 612 and 233 (2, 1, 2, 1 and 1 seeds before), and 4377 and
-1684, which had none before either. The wedges on a split range went from 11 to 21 of 1,000. Each of these is less than two standard
-errors of the difference, and no cause is given for it. A leader that cannot confirm a read, with no store refused, is on 52 of 1,000
-seeds with the rule and without it.
+Seven show nowhere in the thousand now and run as found: 522, 89, 156, 612 and 233 (2, 1, 2, 1 and 1 seeds before), and 4377 and 1684,
+which had none before either. The wedges on a split range went from 11 to 21 of 1,000. Each of these is less than two standard errors
+of the difference, and no cause is given for it.
 
 ### Not covered
 
-- @CHECK26@ The model leaves out late messages, a second change of P's voters, the joint entry apart from the plain one, and the vote of a node
+- The model leaves out late messages, a second change of P's voters, the joint entry apart from the plain one, and the vote of a node
   that lost its store.
-- A deletion of P whose record a crash cuts from the trace is not named by check 26's first clause. The second sees it only where the
-  third voter has no `s`.
+- Check 26 does not judge a split that is first traced after R's first commit. Its first clause does not name a deletion of P whose
+  record a crash cuts from the trace, and the second sees that only where the third voter has no `s`. In the sweep of whole nodes the
+  first clause had 7 cases among 4,905 right halves, so the two directed runs carry it.
 - No test shows that the record is in the split's own batch and not beside it. Nothing comes between the two in the tests.
 - `close` looks at the list a second time once it holds the range. That matters only on more than one thread, so no test of the
   simulator can come to it.
