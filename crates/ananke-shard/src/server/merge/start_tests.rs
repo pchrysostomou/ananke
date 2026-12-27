@@ -136,24 +136,35 @@ async fn into_the_attempt(env: SimEnv, made: Made) {
 }
 
 /// Three nodes that have the entry in their logs and are down, on disks whose every operation takes
-/// a millisecond or two.
-fn before_the_entry(made: Made) -> (Sim, [NodeId; 3]) {
+/// a millisecond or two. The fourth has a store and runs no server: see [`crash_at`].
+fn before_the_entry(made: Made) -> (Sim, [NodeId; 3], NodeId) {
     let mut config = SimConfig::new(5);
     config.fs.latency_min = Duration::from_millis(1);
     config.fs.latency_max = Duration::from_millis(2);
     let mut sim = Sim::new(config);
     let nodes = [1, 2, 3].map(|_| sim.add_node());
+    let beside = sim.add_node();
+    let env = sim.env(beside);
+    env.clone().spawn("a store", async move {
+        let config = EngineConfig::new(PathBuf::from("/n1"));
+        let opened = RaftStore::open_dir(env, config, KeyPrefix::group(L.get())).await;
+        opened.expect("a store opens");
+    });
     all_start(&mut sim, nodes, made);
     sim.run_for(Duration::from_secs(5));
-    nodes.map(|node| crashes(&mut sim, node));
+    for node in nodes {
+        crashes(&mut sim, node);
+    }
     for node in nodes {
         let env = sim.env(node);
         env.clone()
             .spawn("the attempt", into_the_attempt(env, made));
     }
     sim.run_for(Duration::from_secs(1));
-    nodes.map(|node| crashes(&mut sim, node));
-    (sim, nodes)
+    for node in nodes {
+        crashes(&mut sim, node);
+    }
+    (sim, nodes, beside)
 }
 
 fn all_start(sim: &mut Sim, nodes: [NodeId; 3], made: Made) {
@@ -196,18 +207,67 @@ fn stated(trace: &[TraceRecord]) -> (bool, bool) {
     said.expect("the start states its ranges")
 }
 
-/// The first node crashes at every point from the question for R's core to the end of the merge. Whatever
-/// the disk has then, the next start goes on from it, and in the end L has R's span and R is gone
-/// for good.
+/// Crashes the first node at `moment`, starts it again and says what the disk had: whether R was
+/// there with its mark at *never*, and whether L had both spans while the merge's record was not told.
+/// Whatever it had, the next start goes on from it, and in the end L has R's span and R is gone.
+///
+/// What was written and not synced survives a crash or not, by a draw. `draws` crashes of the node
+/// beside, right before that one, move the draw on and change nothing else.
+fn crash_at(made: Made, moment: Duration, draws: u32) -> (bool, bool) {
+    let (mut sim, nodes, beside) = before_the_entry(made);
+    let node = nodes[0];
+    all_start(&mut sim, nodes, made);
+    sim.run_for(moment);
+    let before = trace_of(&sim, node);
+    let told = before.iter().filter(|record| merged(record)).count();
+    for _ in 0..draws {
+        crashes(&mut sim, beside);
+    }
+    crashes(&mut sim, node);
+    let from = trace_of(&sim, node).len();
+    starts(&mut sim, node, 1, made);
+    sim.run_for(Duration::from_secs(5));
+    let trace = trace_of(&sim, node);
+    let (has_r, never) = stated(&trace[from..]);
+    let what = format!("{made:?}, {moment:?}, {draws}: told {told}, R {has_r}, never {never}");
+    assert!(!(told > 0 && has_r), "what is told is on the disk: {what}");
+    assert!(has_r || never, "R goes with its mark: {what}");
+    let after = trace[from..].iter().filter(|record| merged(record)).count();
+    assert_eq!(after, usize::from(has_r), "it merges once: {what}");
+    let last = trace.iter().rev().find_map(|record| match &record.event {
+        TraceEvent::RangeDescriptor {
+            range: 2,
+            start,
+            end,
+            state,
+            ..
+        } => Some((start.clone(), end.clone(), state.clone())),
+        _ => None,
+    });
+    let whole = (user_key(b"k0"), user_key(b"k9"), RangeState::Live);
+    assert_eq!(last, Some(whole), "{what}");
+    for record in &trace {
+        let stalls = matches!(record.event, TraceEvent::RangeMergeStalled { .. });
+        let fails = matches!(record.event, TraceEvent::RaftServerFailed { .. });
+        assert!(!stalls && !fails, "{what}: {:?}", record.event);
+    }
+    (has_r && never, !has_r && told == 0)
+}
+
+/// The first node crashes at every point from the question for R's core to the end of the merge.
 ///
 /// - Before the batch the start has R again, also where R's mark stands at *never* already: the
 ///   descriptor and the table are what a start goes by. L comes to the entry once more.
 /// - After the batch it has L alone, over both spans. Where the crash cut the merge's record off,
 ///   what the start states is all that the trace has of it, and nothing merges again.
+///
+/// The record follows the batch at once. So a crash falls between the two only while the batch is
+/// synced, and only where the draw keeps what was written. A sync takes a millisecond or more, and
+/// the last one before the record is asked at ten points, with four draws at each.
 #[test]
 fn a_crash_inside_a_merge_leaves_both_ranges_or_the_merged_one() {
     for made in [Made::ByConfiguration, Made::BySplit] {
-        let (mut sim, nodes) = before_the_entry(made);
+        let (mut sim, nodes, _) = before_the_entry(made);
         let began = sim.now();
         all_start(&mut sim, nodes, made);
         sim.run_for(Duration::from_secs(5));
@@ -224,7 +284,8 @@ fn a_crash_inside_a_merge_leaves_both_ranges_or_the_merged_one() {
                 TraceEvent::RangeCollectionHeld { range: 3, .. }
             )
         });
-        let end = when(&merged) + Duration::from_millis(2);
+        let record = when(&merged);
+        let end = record + Duration::from_millis(2);
         // L's leader has its office from before the entry could commit. So it is the merge that has
         // it tell the meta range, whose two records become one.
         let told = when(&|record| match &record.event {
@@ -234,48 +295,18 @@ fn a_crash_inside_a_merge_leaves_both_ranges_or_the_merged_one() {
             }),
             _ => false,
         });
-        assert!(told > when(&merged), "{made:?}: meta has it after {told:?}");
+        assert!(told > record, "{made:?}: meta has it after {told:?}");
         let step = (end - held) / 80;
-        let (mut marked, mut cut) = (0, 0);
-        for point in 0..=80 {
-            let (mut sim, nodes) = before_the_entry(made);
-            let node = nodes[0];
-            all_start(&mut sim, nodes, made);
-            sim.run_for(held + step * point);
-            let before = trace_of(&sim, node);
-            let told = before.iter().filter(|record| merged(record)).count();
-            crashes(&mut sim, node);
-            let from = trace_of(&sim, node).len();
-            starts(&mut sim, node, 1, made);
-            sim.run_for(Duration::from_secs(5));
-            let trace = trace_of(&sim, node);
-            let (has_r, never) = stated(&trace[from..]);
-            let what = format!("{made:?}, {point}: told {told}, R {has_r}, never {never}");
-            assert!(!(told > 0 && has_r), "what is told is on the disk: {what}");
-            assert!(has_r || never, "R goes with its mark: {what}");
-            marked += u32::from(has_r && never);
-            cut += u32::from(!has_r && told == 0);
-            let after = trace[from..].iter().filter(|record| merged(record)).count();
-            assert_eq!(after, usize::from(has_r), "it merges once: {what}");
-            let last = trace.iter().rev().find_map(|record| match &record.event {
-                TraceEvent::RangeDescriptor {
-                    range: 2,
-                    start,
-                    end,
-                    state,
-                    ..
-                } => Some((start.clone(), end.clone(), state.clone())),
-                _ => None,
-            });
-            let whole = (user_key(b"k0"), user_key(b"k9"), RangeState::Live);
-            assert_eq!(last, Some(whole), "{what}");
-            for record in &trace {
-                let stalls = matches!(record.event, TraceEvent::RangeMergeStalled { .. });
-                let fails = matches!(record.event, TraceEvent::RaftServerFailed { .. });
-                assert!(!stalls && !fails, "{what}: {:?}", record.event);
-            }
-        }
+        let marked = (0..=80).filter(|point| crash_at(made, held + step * *point, 0).0);
+        let marked = marked.count();
+        let syncs = (1..=10).map(|back| record - Duration::from_micros(95) * back);
+        let cut = syncs.flat_map(|moment| (0..4).map(move |draws| (moment, draws)));
+        let cut = cut.filter(|(moment, draws)| crash_at(made, *moment, *draws).1);
+        let cut = cut.count();
         println!("{made:?}: marked and not merged {marked}, merged and not told {cut}");
-        assert!(marked > 0 && cut > 0, "{made:?}: both crashes happen");
+        assert!(
+            marked >= 5 && cut >= 5,
+            "{made:?}: both crashes happen: {marked}, {cut}"
+        );
     }
 }
