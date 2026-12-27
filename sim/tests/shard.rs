@@ -3011,10 +3011,16 @@ fn pinned(seed: u64) -> shard::Report {
 /// three times, since the network drops a message of the first two elections. When two seconds are over `k02` has no write. The run goes on for two steps, until none
 /// of the range's keys is late, and passes. Range 2 gets its first write since the heal later still.
 /// No reading asks for that one, so the run does not wait for it.
-// D-268
+///
+/// That is the node on which a stream of a snapshot ends with its leader's office
+/// ([`before_offices`]). Where it goes on, this seed's schedule is another one, and the correct node
+/// writes every key in time.
+// D-268, D-270
 #[test]
 fn seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock() {
-    let report = pinned(577);
+    let now = pinned(577);
+    assert_eq!((now.check(), now.checked.went_on), (Ok(()), Duration::ZERO));
+    let report = pinned_before_offices(577, as_it_stands());
     let checked = &report.checked;
     let after_the_heal = |at: Instant| at.checked_duration_since(checked.last_heal);
     let first = checked.time_to_write_after_heal_of(b"k02");
