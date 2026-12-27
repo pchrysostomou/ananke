@@ -6735,8 +6735,8 @@ pub(crate) async fn split_tried<E: Environment>(
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
         failed_merges: Mutex::default(),
-            base_dir: PathBuf::from("/n1"),
-            placeholders: Arc::default(),
+        base_dir: PathBuf::from("/n1"),
+        placeholders: Arc::default(),
         env: env.clone(),
         id: by.id,
         sock: Arc::new(sock),
@@ -6793,8 +6793,8 @@ pub(crate) async fn take_made<E: Environment>(
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
         failed_merges: Mutex::default(),
-            base_dir: PathBuf::from("/n1"),
-            placeholders: Arc::default(),
+        base_dir: PathBuf::from("/n1"),
+        placeholders: Arc::default(),
         env,
         id: ServerId(1),
         sock,
@@ -7088,8 +7088,8 @@ mod tests {
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
                     failed_merges: Mutex::default(),
-            base_dir: PathBuf::from("/n1"),
-            placeholders: Arc::default(),
+                    base_dir: PathBuf::from("/n1"),
+                    placeholders: Arc::default(),
                     env: env.clone(),
                     id,
                     sock: Arc::new(sock),
@@ -10359,8 +10359,8 @@ mod tests {
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
                     failed_merges: Mutex::default(),
-            base_dir: PathBuf::from("/n1"),
-            placeholders: Arc::default(),
+                    base_dir: PathBuf::from("/n1"),
+                    placeholders: Arc::default(),
                     env: env.clone(),
                     id: ServerId(1),
                     sock: Arc::new(sock),
@@ -10722,8 +10722,8 @@ mod tests {
                     .expect("a bind");
                 let applier = ServerApplier {
                     failed_merges: Mutex::default(),
-            base_dir: PathBuf::from("/n1"),
-            placeholders: Arc::default(),
+                    base_dir: PathBuf::from("/n1"),
+                    placeholders: Arc::default(),
                     env: env.clone(),
                     id,
                     sock: Arc::new(sock),
