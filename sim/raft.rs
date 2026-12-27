@@ -22675,6 +22675,8 @@ mod refusers {
     // D-NNN
     #[test]
     fn a_client_goes_back_to_the_server_that_refused_its_write_behind_a_merge() {
+        // A send's number, range and server, as [`sends`] has them.
+        type Sent = (u64, u64, u64);
         const MERGED: u64 = 5;
         const INTO: u64 = 3;
         fn at(generation: u64, range: u64) -> RangeDescriptor {
@@ -22727,7 +22729,7 @@ mod refusers {
             let before = refused(&[left(MERGED - 1), right(MERGED - 1)]);
             answered(server, nth, before, Reply::Outcome(Outcome::Done))
         };
-        let cases: [(&str, Answers, &[(u64, u64, u64)]); 3] = [
+        let cases: [(&str, Answers, &[Sent]); 3] = [
             (
                 "a split since",
                 split,
