@@ -3004,13 +3004,14 @@ fn pinned(seed: u64) -> shard::Report {
 }
 
 /// Seed 577 on the plain schedule (issue #401). Node 1 has lost its store. Range 44, which has the
-/// key `k02`, was split from range 2, and node 3 has no replica of it yet, because it has not applied
-/// the split. Node 2 leads range 44 and can commit nothing there until node 3 has that replica, and it
-/// gets it only once range 2 has a leader again. Only node 2 can win range 2, since node 3 asks for
-/// votes with a log that is too short, and its clock runs at a quarter of the true rate. It stands
-/// three times, since the network drops a message of the first two elections. When two seconds are over `k02` has no write. The run goes on for two steps, until none
-/// of the range's keys is late, and passes. Range 2 gets its first write since the heal later still.
-/// No reading asks for that one, so the run does not wait for it.
+/// key `k02`, was split from range 2, and node 3 has no replica of it yet, because it has not
+/// applied the split. Node 2 leads range 44 and can commit nothing there until node 3 has that
+/// replica, and it gets it only once range 2 has a leader again. Only node 2 can win range 2, since
+/// node 3 asks for votes with a log that is too short, and its clock runs at a quarter of the true
+/// rate. It stands three times, since the network drops a message of the first two elections. When
+/// two seconds are over `k02` has no write. The run goes on for two steps, until none of the
+/// range's keys is late, and passes. Range 2 gets its first write since the heal later still. No
+/// reading asks for that one, so the run does not wait for it.
 ///
 /// That is the node on which a stream of a snapshot ends with its leader's office
 /// ([`before_offices`]). Where it goes on, this seed's schedule is another one, and the correct node

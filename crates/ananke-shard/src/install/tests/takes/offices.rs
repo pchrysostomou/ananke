@@ -623,6 +623,7 @@ async fn leaves_and_comes_back<E: Environment>(env: &E, task: &mut Task<E>, offi
         excluded_at: 4,
         seq: 18,
         open: Vec::new(),
+        heir: None,
         candidate: Candidate {
             descriptor: range(),
             node: ServerId(1),
