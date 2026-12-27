@@ -50276,6 +50276,9 @@ that differs is that server's question to the merged range's leader, which on th
 - §7, step 5: "a second proof, from that range's descriptor" now says who is asked, what the answer has to say and what follows from it.
 - §10 has the four runs and the row of `EndedRangeStandsInTheWay`. Q27 names this entry.
 
+The night's table has rows for the nine runs of whole nodes that this entry adds (weighed in 52167370354 and 52185853459), and its 497
+rows are divided again (D-206).
+
 **Not covered.**
 
 - **No check of a trace names a server that is not fed.** It breaks nothing that they ask. Only the wait of the runs above shows it. The
