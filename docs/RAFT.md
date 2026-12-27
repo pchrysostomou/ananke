@@ -403,7 +403,8 @@ to start over has the stream restarted from its first byte, twice, and at the th
 such ask the leader counts the checkpoint as unusable. A stream's identity is its
 sender, the leader's term, the snapshot's last index and term, and the number of the
 take. A change of any of them, a new leader's stream included, starts the receiver's
-staging over (D-030, D-226). The take belongs to it because two takes at one index and
+staging over (D-030, D-226). On a node of many ranges the leader's term is no part of it, and a
+stream goes on in its sender's next office (SHARD.md §4, D-NNN). The take belongs to it because two takes at one index and
 term can hold different files, and one name can stand for two contents. Each answer names
 the take of its chunk. The leader takes nothing from an answer to another take, but for
 `Installed`, which is true whichever take brought the state. A file of 2^40 bytes or more
