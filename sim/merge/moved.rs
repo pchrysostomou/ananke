@@ -188,7 +188,7 @@ pub fn moved(seed: u64, ending: Ending, variants: RangeVariants) -> Moved {
 
 impl Pair {
     /// The operator registers `server`, and again until he has an answer.
-    fn registers(&mut self, server: u64) {
+    pub(super) fn registers(&mut self, server: u64) {
         let limit = self.cluster.sim.now() + STUCK;
         while self.cluster.sim.now() < limit {
             let command = fixture::add(server, raft::server_addr(server));
@@ -208,7 +208,7 @@ impl Pair {
     /// The driver of a move would ask the server first, and hear that it holds a replica of the range still
     /// (D-234). So the operator asks the range's leader for the voters themselves, and nothing stands between
     /// the old replica and the change.
-    fn takes_back(&mut self) -> Instant {
+    pub(super) fn takes_back(&mut self) -> Instant {
         let before: Vec<u64> = (1..=NODES).collect();
         let limit = self.cluster.sim.now() + STUCK;
         let mut back = None;

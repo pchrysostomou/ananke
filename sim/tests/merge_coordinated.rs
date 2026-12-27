@@ -21,6 +21,8 @@ use ananke_sim::merge::crash::Moment;
 use ananke_sim::merge::late::{Late, late_copy};
 use ananke_sim::merge::moved::{Ending, Moved, moved};
 use ananke_sim::merge::resplit::{Hears, Resplit, resplit};
+use ananke_sim::merge::stalled::stalled;
+use ananke_sim::merge::whole::{Whole, leaderless, taken_in};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
 use ananke_sim::shard::{meta_convergence_bound, meta_lags_of};
@@ -1037,6 +1039,110 @@ fn a_server_that_was_moved_out_before_the_merge_is_fed_when_it_is_taken_in_again
          {:?} after the cut; it answered both reads itself in {itself}",
         took.len(),
         took.iter().map(|(took, _)| took).max(),
+    );
+}
+
+/// **A replica that comes to a merge without the right range.** A node lost its store after it had applied the
+/// freeze, and got a snapshot of the left range from below the merge. It stands still before the entry, also
+/// where it starts again in between, and a snapshot from the entry or later ends that. Then it has the merged
+/// range, and every key is served.
+// D-NNN, D-208
+#[test]
+fn a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes() {
+    let runs = sweep(seeds(), stalled);
+    for one in &runs {
+        let seed = one.run.seed;
+        one.run.check().expect("the run is right");
+        let (below, at, past) = (one.below, one.at, one.past);
+        assert!(
+            below < at && at <= past,
+            "seed {seed}: {below}, {at}, {past}"
+        );
+        // A start says it again, unless a snapshot was there first.
+        assert!(one.said >= 1, "seed {seed}: it said so {} times", one.said);
+    }
+    let again = runs.iter().filter(|one| one.said > 1).count();
+    println!(
+        "without the right range: {} seeds; the server stood still for {:?}, and said so again after a start on \
+         {again}",
+        runs.len(),
+        span(runs.iter().map(|one| one.stood).collect()),
+    );
+}
+
+/// How long a server stood still at the merge, over the runs of a sweep: the longest, and the median.
+// D-NNN
+fn stood(runs: &[Whole]) -> (Option<Duration>, Option<Duration>) {
+    span(runs.iter().map(|run| run.stood.1 - run.stood.0).collect())
+}
+
+/// **Taken in again by the log.** The same, but no leader ever cut its log, so the entries lead the server to
+/// the merge. It stands still there, for its right range is live. The leader does not count it before the
+/// merge: every configuration that names it as a voter comes after the snapshot that brought it past the entry.
+// D-NNN, D-208
+#[test]
+fn a_server_that_the_log_leads_to_the_merge_becomes_a_voter_only_behind_it() {
+    let runs = sweep(seeds(), taken_in);
+    for run in &runs {
+        let seed = run.run.seed;
+        run.run.check().expect("the run is right");
+        assert!(!run.joined.is_empty(), "seed {seed}: nobody took it in");
+        assert!(
+            run.joined.iter().all(|past| *past),
+            "seed {seed}: it is a voter before the merge at {}: {:?}",
+            run.merge,
+            run.joined
+        );
+        let value = || Some(Some(Bytes::from_static(across::VALUE.as_bytes())));
+        assert_eq!(run.read, [value(), value()], "seed {seed}");
+    }
+    println!(
+        "taken in again by the log: {} seeds; the server stood still for {:?}",
+        runs.len(),
+        stood(&runs)
+    );
+}
+
+/// **What a replica that stands still is asked for.** Without the rule on who may join, the server is a voter
+/// that stands still at the merge. The leader is cut off just then, so nobody has a majority without the
+/// server. It is asked for its vote, gives it to nobody, and does not stand itself. Once the leader is back, a
+/// snapshot ends all this.
+// D-NNN, D-208
+#[test]
+fn a_voter_that_stands_still_at_a_merge_neither_votes_nor_stands() {
+    let runs = sweep(seeds(), leaderless);
+    for run in &runs {
+        let seed = run.run.seed;
+        assert!(
+            run.joined.first() == Some(&false),
+            "seed {seed}: it is no voter before the merge: {:?}",
+            run.joined
+        );
+        assert!(!run.votes.is_empty(), "seed {seed}: nobody asked it");
+        for (candidate, granted) in &run.votes {
+            assert!(
+                *candidate != run.server,
+                "seed {seed}: it stands for election while it stands still"
+            );
+            assert!(!granted, "seed {seed}: it votes while it stands still");
+        }
+        let value = || Some(Some(Bytes::from_static(across::VALUE.as_bytes())));
+        assert_eq!(run.read, [value(), value()], "seed {seed}");
+        // Check 13 names the server that joined too early, and the clients see nothing of it.
+        let fault = run.run.check().expect_err("it became a voter");
+        assert!(
+            fault.contains("a new voter of a range that has merged:"),
+            "seed {seed}: {fault}"
+        );
+        run.run.linearizable().expect("no answer was wrong");
+    }
+    let asked: Vec<usize> = runs.iter().map(|run| run.votes.len()).collect();
+    println!(
+        "a voter that stands still: {} seeds; asked for its vote {:?} to {:?} times; it stood still for {:?}",
+        runs.len(),
+        asked.iter().min(),
+        asked.iter().max(),
+        stood(&runs)
     );
 }
 
