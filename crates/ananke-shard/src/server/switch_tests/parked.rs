@@ -38,6 +38,9 @@ const OTHER: Duration = Duration::from_millis(10);
 /// How many of those points there are. The longest of the other work takes 40 ms.
 const POINTS: u32 = 120;
 
+/// Longer than any of the other work takes.
+const LONGEST: Duration = Duration::from_millis(100);
+
 /// What else wants the core of R, or that of L.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Other {
@@ -357,6 +360,11 @@ async fn both_come(
                     let rest = log(range, floor, last);
                     let _ = inbox.admit(append(&env, range, floor, rest, last));
                 }
+            }
+            if other == Other::InstallOfLBelow {
+                // The merge can be done, and nothing of R left to wait for, before the install that
+                // waits behind it has come to its end.
+                env.clock().sleep(LONGEST).await;
             }
             jobs.close();
             snaps.close();
