@@ -3270,9 +3270,11 @@ fn a_range_with_one_store_lost_and_another_node_behind_has_a_leader_again() {
 /// The same with an R so long that its snapshot streams for [`LONG_STREAM`] at least. Until it is
 /// there no follower of R's leader has a replica, and what keeps the leader in office is that a
 /// chunk is acknowledged in each window (D-049). On every seed the stream that gave R its second
-/// replica went on in one office. What comes before its first chunk can still cost offices, and R
-/// answered a write after [`MOST_OFFICES_LONG`] at most.
+/// replica went on in one office from its first acknowledged chunk to its end. What comes before
+/// that chunk can still cost offices, and R answered a write after [`MOST_OFFICES_LONG`] at most.
 // D-251
+// D-NNN: from the chunk, and not from the opening. A stream opened in an office that ends before
+// its first chunk is acknowledged goes on in the next one now, where a stream of its own began.
 #[test]
 fn a_long_right_half_with_one_store_lost_loses_no_office_to_the_length_of_its_stream() {
     let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
@@ -3316,20 +3318,17 @@ fn a_long_right_half_with_one_store_lost_loses_no_office_to_the_length_of_its_st
 // D-NNN: with the node before it, since a stream outlives its office now.
 #[test]
 fn a_long_right_half_never_comes_back_where_an_acknowledged_chunk_keeps_no_office() {
+    let one_office = NodeVariants::of(&[NodeVariant::StreamOfOneOffice]);
     let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
-        let one_office = NodeVariants::of(&[NodeVariant::StreamOfOneOffice]);
-        let run = run_long(
-            seed,
-            Variants::from(Variant::RefusedNeverCounts),
-            one_office,
-        );
+        let never_counts = Variants::from(Variant::RefusedNeverCounts);
+        let run = run_long(seed, never_counts, one_office);
         run.check()?;
         run.is_behind()?;
         let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
         if copy.is_some() || served.is_some() || offices <= MOST_OFFICES_LONG {
             return Err(format!(
-                "seed {seed}: range {}'s second replica took a stream of {copy:?}, its first write \
-                 was answered after {served:?}, and it had {offices} offices",
+                "seed {seed}: range {} came back, {copy:?} and {served:?}, or has no more offices \
+                 than where an acknowledged chunk counts: {offices}",
                 run.right
             ));
         }
@@ -3338,10 +3337,46 @@ fn a_long_right_half_never_comes_back_where_an_acknowledged_chunk_keeps_no_offic
     let offices = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
     let offices = offices.unwrap_or_else(|why| panic!("{why}"));
     println!(
-        "a long right half where no chunk counts: {} seeds, {:?} offices at least and {:?} at most",
+        "a long right half where an acknowledged chunk counts for nothing: {} seeds, {:?} offices \
+         at least and {:?} at most",
         offices.len(),
         offices.iter().min(),
         offices.iter().max()
+    );
+}
+
+/// The same with a stream that outlives its office. Every office goes on where the one before it
+/// stopped, so R can come back. But an acknowledged chunk that counts for nothing keeps no leader:
+/// on every seed R has more offices than [`MOST_OFFICES_LONG`] until it answers, or until the run's
+/// end.
+// D-NNN: what is left of D-049's rule once a stream outlives its office.
+#[test]
+fn a_long_right_half_costs_offices_where_an_acknowledged_chunk_keeps_none() {
+    let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
+        let never_counts = Variants::from(Variant::RefusedNeverCounts);
+        let run = run_long(seed, never_counts, NodeVariants::correct());
+        run.check()?;
+        run.is_behind()?;
+        let (offices, served) = (run.offices(), run.served());
+        if offices <= MOST_OFFICES_LONG {
+            return Err(format!(
+                "seed {seed}: range {} answered a write after {served:?} in {offices} offices",
+                run.right
+            ));
+        }
+        Ok((offices, served))
+    });
+    let took = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let took = took.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "a long right half whose stream outlives its offices, where an acknowledged chunk counts \
+         for nothing: {} seeds, {} came back, the last after {:?}; {:?} offices at least and {:?} \
+         at most",
+        took.len(),
+        took.iter().filter(|took| took.1.is_some()).count(),
+        took.iter().filter_map(|took| took.1).max(),
+        took.iter().map(|took| took.0).min(),
+        took.iter().map(|took| took.0).max()
     );
 }
 
