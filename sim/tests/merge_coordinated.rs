@@ -483,7 +483,21 @@ fn first(run: &Attempt) -> Result<First, String> {
         .map(|record| record.at)
         .collect();
     let (Some(since), Some(until)) = (merged.first(), merged.last()) else {
-        return Err(failed("no merge"));
+        let steps = run.records.iter().filter(|record| {
+            matches!(
+                record.event,
+                TraceEvent::RaftLeader {
+                    range: LEFT | RIGHT,
+                    ..
+                } | TraceEvent::RangeSubsumed { .. }
+                    | TraceEvent::RangeMergeProposed { .. }
+                    | TraceEvent::RangeMergeAborted { .. }
+            )
+        });
+        let steps: Vec<String> = steps
+            .map(|record| format!("{:?} {:?} {:?}", record.at, record.node, record.event))
+            .collect();
+        return Err(failed(&format!("no merge:\n{}", steps.join("\n"))));
     };
     let mut begun = None;
     let mut whole = None;
