@@ -50337,15 +50337,15 @@ more now, cost 6,221 CPU seconds of 262,949, by the slower of two machines that 
 **What a late apply costs** ([ananke#421](https://github.com/pchrysostomou/ananke/issues/421)). By rule 4 a change lasts
 until its leader has applied it. After the crash that came more than 1 s after the commit on 131 of 200 seeds, 4.0 s at
 most, and never in the calm run or after the cut (52132055586). In the one that was read, the node's one `apply` task
-took seven snapshots in a row, 0.5 s each, and every range that it led waited (52133651619). The move keeps its place
-for that time and, by reading, is given up where its 2 s end first.
+took seven snapshots in a row, 0.5 s each, and every range that it led waited (52133651619). The move keeps its place so
+long and, by reading, is given up if its 2 s end first.
 
 **Not covered.** D-265's list stands, but for its first point and for the changes of the office before, which count now.
-Rules 1 and 2 have unit tests alone: with the wait gone, or with what was found forgotten after a round, no check was
-red on 100 seeds of each shape with a takeover (52159023126), since the cap's check allows two offices eight. Without
-rule 3 some check was red on 25, 14 and 17 of them, and without rule 4 on 9, 10 and 9 (52159418089, 52159023126). No run
-has an office that waits its whole 4 s, two offices that crash one after the other, or a move of a frozen range: unit
-tests alone ask for the first and the third.
+Rules 1 and 2 have unit tests alone: of the four changes at most two still go on when the next office first acts
+(52163238759, 60 seeds of each shape). With the wait gone, or what was found forgotten, no check was red on 100 seeds of
+each (52159023126), and that office still began no move with more than three in flight. Without rule 3 some check was
+red on 25, 14 and 17 of the 100, without rule 4 on 9, 10 and 9 (52159418089, 52159023126). No run has an office that
+waits its whole 4 s or a move of a frozen range (a unit test each), or two such crashes in a row.
 
 **SHARD.md**, old and new, in four places:
 
