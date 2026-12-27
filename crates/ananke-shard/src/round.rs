@@ -44,6 +44,7 @@ use ananke_raft::{Index, Input, Message, Output, Persist, Raft, ServerId};
 use crate::RangeId;
 use crate::registry::{PeerLookup, Question};
 use crate::returned::Asked;
+use crate::server::JoinLookup;
 use crate::variant::{NodeVariant, NodeVariants};
 
 /// The stamps a step's outputs carry.
@@ -324,6 +325,9 @@ pub struct Cores {
     /// takes from them the ones its entries carry ([`Cores::share_addresses`]).
     // D-223: a configuration carries its voters' addresses.
     addresses: Option<PeerLookup>,
+    /// What the servers that join a range say of its last merge.
+    // D-NNN
+    joins: Option<JoinLookup>,
 }
 
 impl Cores {
@@ -337,6 +341,7 @@ impl Cores {
             applied: BTreeMap::new(),
             meters: Meters::default(),
             addresses: None,
+            joins: None,
         }
     }
 
@@ -408,6 +413,12 @@ impl Cores {
             let held: usize = replaced.held.iter().map(|held| held.bytes).sum();
             self.held_bytes = self.held_bytes.saturating_sub(held);
         }
+    }
+
+    /// Gives the cores what the servers that join a range say of its last merge.
+    // D-NNN
+    pub(crate) fn share_joins(&mut self, joins: JoinLookup) {
+        self.joins = Some(joins);
     }
 
     /// Has the cores put what they learn of their voters' addresses into `addresses`, and
@@ -828,6 +839,10 @@ impl Cores {
                     slot.core.tell_address(server, address);
                 }
             }
+        }
+        // D-NNN: and in a range that has merged until each of them has applied the last merge.
+        if let Some(joins) = &self.joins {
+            joins.tell(range, &mut slot.core);
         }
         // D-230: an answer without a route goes back to its request's sender.
         let asked = match &input {

@@ -22,7 +22,7 @@ use ananke_raft::{Command, Outcome, Raft};
 use ananke_storage::WriteBatch;
 use bytes::{BufMut, Bytes, BytesMut};
 
-use super::{ServerApplier, ServerHost, lock, state_descriptor};
+use super::{Local, ServerApplier, ServerHost, lock, state_descriptor};
 use crate::collection::{Mark, NEVER};
 use crate::descriptor::RangeDescriptor;
 use crate::install::SnapJob;
@@ -35,6 +35,7 @@ use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 
 pub(super) mod coordinate;
+pub(crate) mod joins;
 #[cfg(test)]
 mod start_tests;
 #[cfg(test)]
@@ -334,6 +335,9 @@ pub(super) struct LastBegun<E: Environment> {
     at: Index,
     /// Whether it is a `Merge` at which the replica stands still.
     stands: bool,
+    /// Whether it does so for want of the range that the entry takes in, and not after an error.
+    // D-NNN
+    waits: bool,
     /// The replica's store: one that comes back after it had left the node has another.
     of: Weak<RaftStore<E>>,
 }
@@ -375,18 +379,52 @@ impl<E: Environment> ServerApplier<E> {
     /// The entry at `at` begins on this replica of `range`.
     // D-NNN
     pub(super) fn begins(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
-        self.last_begun(range, at, store, false);
+        self.last_begun(range, at, store, (false, false));
     }
 
     /// This replica of `range` stands still at the `Merge` at `at` from here on.
     // D-NNN
     pub(super) fn stands_still_at(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
-        self.last_begun(range, at, store, true);
+        self.last_begun(range, at, store, (true, false));
     }
 
-    fn last_begun(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>, stands: bool) {
-        let of = Arc::downgrade(store);
-        let last = LastBegun { at, stands, of };
+    /// This replica of `range` cannot apply the `Merge` at `at` as things are on this node, though
+    /// nothing failed. It stands still, and its core hears of it: from here on the core answers as a
+    /// placeholder does, until a snapshot from the entry or later has made a new one.
+    // D-NNN
+    pub(super) fn stalls_at(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
+        self.last_begun(range, at, store, (true, true));
+        self.tell_of_the_stall(range, store);
+    }
+
+    /// Tells the core of `range` that its replica stalled, if it did. A core that knows, and one
+    /// that has come past the entry, take nothing from it.
+    // D-NNN
+    pub(super) fn tell_of_the_stall(&self, range: RangeId, store: &Arc<RaftStore<E>>) {
+        let last = lock(&self.failed_merges);
+        let Some(last) = last.get(&range).filter(|last| last.waits) else {
+            return;
+        };
+        self.local.push(Local::Stalled {
+            range,
+            index: last.at,
+            incarnation: store.incarnation(),
+        });
+    }
+
+    fn last_begun(
+        &self,
+        range: RangeId,
+        at: Index,
+        store: &Arc<RaftStore<E>>,
+        (stands, waits): (bool, bool),
+    ) {
+        let last = LastBegun {
+            at,
+            stands,
+            waits,
+            of: Arc::downgrade(store),
+        };
         lock(&self.failed_merges).insert(range, last);
     }
 
@@ -635,6 +673,8 @@ fn rules_under(variants: RangeVariants) -> Rules {
             RangeVariant::MergeTakesLeftGeneration,
             Rule::HigherGeneration,
         ),
+        // The wait of a change of voters until each new server has applied the last merge.
+        (RangeVariant::JoinWithoutTheMerge, Rule::JoinsPastMerge),
     ]
     .into_iter()
     .filter(|(variant, _)| variants.contains(*variant))

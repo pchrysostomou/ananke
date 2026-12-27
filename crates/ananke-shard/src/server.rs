@@ -57,6 +57,7 @@ use ananke_env::{
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{RaftConfig, Role, SnapshotAction, Variant, Variants};
+use ananke_raft::message::NO_STORE;
 use ananke_raft::node::{Start, StartOrder, start_store};
 use ananke_raft::queue::Queue;
 use ananke_raft::snapshot::Repair;
@@ -72,6 +73,7 @@ use bytes::Bytes;
 
 use self::merge::coordinate::Merges;
 pub use self::merge::coordinate::{merge_client, merge_tick_client};
+pub(crate) use self::merge::joins::JoinLookup;
 use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use crate::collection::{
     ASKS_AFTER, Candidate as RemovalCandidate, Collection, Mark, Marks, Observed, Queries,
@@ -1002,6 +1004,17 @@ pub enum Local {
         range: RangeId,
         /// The index of the final configuration.
         index: Index,
+    },
+    /// This node's replica of a range stands still before a `Merge`, for want of the range that the
+    /// entry takes in ([`Input::Stalled`]).
+    // D-NNN
+    Stalled {
+        /// The range whose log has the entry.
+        range: RangeId,
+        /// The entry.
+        index: Index,
+        /// The replica's store. One that comes to the node later has another.
+        incarnation: u64,
     },
     /// The `snapshot` task has something for a range's core, or for the `raft` task
     /// itself (the two halves of a live install).
@@ -2008,6 +2021,7 @@ impl<E: Environment> Host for ServerHost<E> {
             | Local::Write { range, .. }
             | Local::Applied { range, .. }
             | Local::ConfigurationApplied { range, .. }
+            | Local::Stalled { range, .. }
             | Local::RangeAdded { range, .. } => *range,
             Local::CollectionRead { read, .. } => read.range,
             Local::Snapshot(answer) => answer.range(),
@@ -2324,6 +2338,16 @@ impl<E: Environment> Host for ServerHost<E> {
                 return Some(Input::Applied(index));
             }
             Local::RangeAdded { .. } => return None,
+            // D-NNN
+            Local::Stalled {
+                range,
+                index,
+                incarnation,
+            } => {
+                let store = lock(&self.stores).get(&range).cloned();
+                let same = store.is_some_and(|store| store.incarnation() == incarnation);
+                return same.then_some(Input::Stalled { index });
+            }
             // D-262
             Local::RemovalVerified(proof) => {
                 let range = proof.candidate.descriptor.range;
@@ -3231,7 +3255,8 @@ impl<E: Environment> Host for ServerHost<E> {
                 ..
             } => {
                 *local = now_nanos(&self.env);
-                *mine = incarnation;
+                // D-NNN: a replica that stands still at a merge answers as one with no store.
+                *mine = if *mine == NO_STORE { 0 } else { incarnation };
             }
             Message::InstallSnapshotResponse {
                 incarnation: mine, ..
@@ -4496,6 +4521,10 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 (Some(store), ApplyWork::Entries(_) | ApplyWork::Merge { .. })
                     if self.stands_at_a_merge(range, &store) =>
                 {
+                    // An install that ended before the entry brought a new core, which names what
+                    // is committed once more and has not heard of this.
+                    // D-NNN
+                    self.tell_of_the_stall(range, &store);
                     return;
                 }
                 (Some(store), ApplyWork::Entries(entries)) => (store, entries),
@@ -4773,7 +4802,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         // entry, and what comes behind it does not apply.
                         // D-NNN
                         Ok(None) => {
-                            self.stands_still_at(range, entry.index, &store);
+                            self.stalls_at(range, entry.index, &store);
                             return;
                         }
                         // Where a core is held for the entry, the `raft` task waits for the word
@@ -6288,6 +6317,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         };
         cores.share_addresses(named, read_those_held);
     }
+    cores.share_joins(JoinLookup::new(
+        merges.clone(),
+        descriptors.clone(),
+        range_variants,
+    ));
     let host = ServerHost {
         marks: marks.clone(),
         env: env.clone(),

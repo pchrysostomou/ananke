@@ -108,6 +108,7 @@
 // D-262: `OpenSplitsUnnamed`, a node as it was before it named a split whose right half has no entry.
 // D-NNN: `MergeWithoutTheFence`, by which a late copy gets into a range that has merged.
 // D-NNN: `RefusedEntryKeepsRecord`, by which a write that may go again hears nothing.
+// D-NNN: `JoinWithoutTheMerge`, by which a server votes that stands still at a merge.
 
 use std::fmt;
 
@@ -538,6 +539,13 @@ pub enum RangeVariant {
     /// instrument outside §10's count.
     // D-NNN
     RefusedEntryKeepsRecord,
+    /// A server that a change adds counts as caught up once it has the log, as in a range that never
+    /// merged, and nobody asks whether it has applied the range's last merge (SHARD.md §7, step 2). One that kept a replica from
+    /// before that merge becomes a voter, comes to the merge without the range that was merged, and
+    /// stands still there. It grants no vote and commits nothing until a leader feeds it a snapshot.
+    /// Not a row of §10's table: it is there to show what the rule is for.
+    // D-NNN
+    JoinWithoutTheMerge,
 }
 
 impl RangeVariant {
@@ -595,6 +603,7 @@ impl RangeVariant {
         RangeVariant::MergeTakesLeftGeneration,
         RangeVariant::MergeWithoutTheFence,
         RangeVariant::RefusedEntryKeepsRecord,
+        RangeVariant::JoinWithoutTheMerge,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -695,6 +704,8 @@ impl RangeVariant {
             // D-NNN
             RangeVariant::MergeWithoutTheFence => 1 << 51,
             RangeVariant::RefusedEntryKeepsRecord => 1 << 52,
+            // D-NNN: 53 to 59 are of work that has not landed yet.
+            RangeVariant::JoinWithoutTheMerge => 1 << 60,
         }
     }
 
@@ -755,7 +766,8 @@ impl RangeVariant {
             | RangeVariant::ReplicaInTheWayWaits
             | RangeVariant::OpenSplitsUnnamed
             | RangeVariant::MergeWithoutTheFence
-            | RangeVariant::RefusedEntryKeepsRecord => false,
+            | RangeVariant::RefusedEntryKeepsRecord
+            | RangeVariant::JoinWithoutTheMerge => false,
         }
     }
 
@@ -815,6 +827,7 @@ impl RangeVariant {
             RangeVariant::MergeTakesLeftGeneration => "MergeTakesLeftGeneration",
             RangeVariant::MergeWithoutTheFence => "MergeWithoutTheFence",
             RangeVariant::RefusedEntryKeepsRecord => "RefusedEntryKeepsRecord",
+            RangeVariant::JoinWithoutTheMerge => "JoinWithoutTheMerge",
         }
     }
 }
@@ -1028,6 +1041,7 @@ mod tests {
                 "OpenSplitsUnnamed",
                 "MergeWithoutTheFence",
                 "RefusedEntryKeepsRecord",
+                "JoinWithoutTheMerge",
             ],
             "the range layer's instruments outside §10's count"
         );
