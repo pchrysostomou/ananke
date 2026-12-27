@@ -49778,4 +49778,117 @@ record of a proposed end. §8, check 12: the two new clauses, and the two on a p
 
 ---
 
-_Next entry: D-262. Add one before implementing anything not covered above._
+## D-NNN — A split is named until its right half has an entry of its own (RAFT.md §1, SHARD.md §5, §7; #406; decided under the owner's delegation)
+
+**In short.** After a split the new range could stand on one node alone, and when that node lost its disk, acknowledged writes were
+gone. Now a node that is behind hears of the split before anything takes it out of its log, and makes its copy of the new range first.
+Decided 2026-12-26 under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### What was lost, and by which order
+
+A *split* is an entry `s` in the log of a range P. It cuts P in two: P keeps the left half, and the right half becomes a range R
+with P's three voters. A node makes its replica of R when its own replica of P applies `s`. Until R has committed an entry of its
+own, nobody has shown that a second node has R. The order of #406:
+
+1. Nodes 1 and 2 have `s` in their logs, so it is committed. Node 1 applies it and has R. Node 2 has not heard that it is committed,
+   has not applied it, and falls behind.
+2. Node 1 cuts its log of P past `s`. A follower does that on its own, and a leader does it for one that is far behind (D-037).
+3. Node 1 leads P and has no log for the others any more. It streams them a snapshot of P from after `s`. That has the left half
+   alone, and the install takes out what the node held of P before, R's keys among it.
+4. R is on node 1 alone. Before step 3 a majority had every write of R's keys, in P's log or in P's state. Now one store has them.
+
+A deletion does the same with no snapshot. A change of voters leaves node 2 out of P, node 2 asks whether it may delete its
+replica of P (D-166), and deletes it with `s` in the log and unapplied.
+
+### The rule
+
+1. **An open split.** The split is *open* on a node until that node knows that R has committed an entry of its own: its replica of R
+   has one past the split, or the node has left R. A majority of R's voters have R then, and what P does cannot harm it.
+2. **The record.** A replica of P that applies `s` writes down that the split is open, in the batch that makes the split. One that is
+   given P from after `s` writes the names that came with the snapshot. A start reads the record. Any of these nodes can lead P next.
+3. **The stream names them.** A snapshot of P says which splits are open at its sender. Before the install the receiver looks: does
+   its log of P have such an entry, in that term, not applied yet? Then it applies its log up to there first, and the sender hears
+   that it has to wait. The stream is kept whole and goes on by itself.
+4. **The word to delete names them.** The answer that lets a node delete its replica of P has the leader's open splits with it. The
+   node applies those that its log holds, and asks again. An operator who reads the same descriptor hears of no split.
+5. **The core takes the word,** `Input::Committed`: "the entry of this index and term is committed". A log that has that entry is the
+   committed one up to there. Another term, an index past the log or an older one changes nothing, and a leader takes nothing from
+   it, because it commits an entry of an earlier term only through one of its own (RAFT.md §1).
+
+P's log and P's voters are not held for this, as the first plan did: P would wait for as long as R has no leader.
+`OpenSplitsUnnamed` is the server from before, with no record, no name and no word. **One fault in the rule was found by reading**: a
+node that cannot open the store of R that it was sent counted as one that has R, and kept no record. It leaves the split open now.
+
+### How it is checked
+
+- **A model** of P's log, one change of P's voters, deletions, restarts and lost stores tries every order
+  (`crates/ananke-shard/src/invariants/first_copy/model.rs`; [counted](https://github.com/pchrysostomou/ananke/actions/runs/51984427952), [longer](https://github.com/pchrysostomou/ananke/actions/runs/51983570026)). In nine
+  settings, the largest counted one with 5,291,815 states, the rule never leaves R on fewer nodes than a majority, lost stores taken off.
+  Without the names in the stream, the names in the word, the record at an install or the record over a restart it finds a bad order,
+  in 2, 7, 4 and 4 steps.
+- **The server and the core.** Each part was broken alone. Each break below turned its test red by the test's own assertion, but for
+`restart` and `slot`, with which the test's story never ends.
+
+| rule | what was broken, one at a time | the test that is red | run |
+|---|---|---|---|
+| 1, 2 | a split is always open; it is not recorded; a replica without a store closes it | `a_split_is_on_record_as_open_until_its_node_knows_of_an_entry_of_the_right_half` | [A](https://github.com/pchrysostomou/ananke/actions/runs/52038192729) |
+| 2 | a start takes the record as it is; the record is closed while another job has P | `a_start_opens_what_is_on_record_but_for_what_the_node_knows_to_be_closed`; `a_split_is_closed_on_record_and_never_under_anothers_hold` | [B](https://github.com/pchrysostomou/ananke/actions/runs/51995258398) |
+| 3 | installed without a look; `restart`: the sender told to begin again | `a_stream_that_meets_an_open_split_waits_for_it_and_is_installed` | B |
+| 3 | `slot`: a stream that waits keeps its slot; the names taken as they are; the sender's own record kept | `a_stream_that_waits_for_a_split_gives_its_slot_up_and_is_installed_later`; for the last two `a_closed_split_that_a_stream_still_names_is_not_open_again_after_a_restart` | B |
+| 3 | not asked of a replica with a term; the first of several names; any term; applied ones too | `the_last_split_that_a_stream_names_and_the_replica_has_not_applied_goes_before_the_install` | A, [C](https://github.com/pchrysostomou/ananke/actions/runs/52038851964) |
+| 4 | every reader hears the names; the replica is deleted all the same | `a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not`; `a_replica_is_deleted_only_after_the_split_that_the_answer_names` | A |
+| 5 | each of the four guards out: a leader, an older index, another term, past the log | `a_leader_takes_nothing_from_the_word`, `a_commit_never_goes_back`, `an_entry_of_another_term_raises_nothing`, `an_index_past_the_log_raises_nothing` | [D](https://github.com/pchrysostomou/ananke/actions/runs/52107320644) |
+
+### Figures
+
+- **With the rule off a run is the run from before it.** 78 kinds of run at 200 seeds each are the base's, hash for hash
+  ([base](https://github.com/pchrysostomou/ananke/actions/runs/52039103626), [rule off](https://github.com/pchrysostomou/ananke/actions/runs/52095864399)). With it on 49 kinds move
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52095881951)), for a split writes its record and a stream names it.
+- **The sweep comes neither to the fault nor to the rule.** Over 1,000 seeds of the sharded sweep 4,905 splits took effect
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096895133)). No right half was left to fewer nodes than a majority, by copy or by a log
+  that still has `s`, with the rule or without, and no answer told a sender to wait for a split. From a split to R's first commit it takes 48 ms at the median and 1.3 s at the most. The directed tests above
+  come to the rule, and so does a run of whole nodes that loses R by a deletion (@RUN@).
+- **The rates.** Of the shares that the tests print, with the rule and without, none fell by three standard errors: the correct
+  sweeps' ([now](https://github.com/pchrysostomou/ananke/actions/runs/52039085957), [before](https://github.com/pchrysostomou/ananke/actions/runs/52110154970)) and each variant's ([now](https://github.com/pchrysostomou/ananke/actions/runs/52108255306), [before](https://github.com/pchrysostomou/ananke/actions/runs/52107554150)).
+  The largest fall is 2.3: a placeholder's rejection is sent back on 75 of 1,000 seeds, before on 105 (D-180). No floor was lowered.
+- **Costs.** A split writes one record more in a write that it makes anyway, and its end writes it again without a sync. A stream of a
+  range with an open split is 24 bytes longer for each file and split. One that waits gives its place to another after D-238's patience.
+
+### Pins
+
+Twenty pinned tests lost their run and are settled as in D-252: the old seed runs as found and is asserted to be without the situation
+as things stand, and the lowest of seeds 0 to 999 that shows it stands beside it ([search](https://github.com/pchrysostomou/ananke/actions/runs/52100086540), [rule off](https://github.com/pchrysostomou/ananke/actions/runs/52101409675)).
+
+| pinned test of seed | what the run shows | as found on | now on | of 1,000: before, now |
+|---|---|---|---|---|
+| 2388, and `the_range_layers_folds_agree_one_by_one_on_the_correct_node` | a voter installed past a split gets R through its placeholder | 2388 | 460 | 1, 1 |
+| 32 | a right half past the bound of the heal, and live | 316, 468 | 20, 105 | 6, 7 |
+| 41 | an install onto a re-seeded replica keeps R beside it | 2 | 1 | 126, 158 |
+| 128, 643, 986 | no leader is left that cannot confirm a read | all three | 128 and 986 have one, and the variant is not caught there | 52, 52 |
+| 657 | a leader refuses the reads that it can never confirm | 262 | 137 | 22, 27 |
+| 313, 300 | the quarantine that a right half takes at its split: restated; and on a quarantined one | 313, 423, 491; 300, 546, 516 | 313; 262 | 0, 6 for the first |
+| 7745 | a rejection sent back says that no read can be confirmed | 7745, 647 | 880 | 2, 3 |
+| the write bound under `ClientIgnoresMismatch` | no write after the heal; a late one | 12, 137 | 381, 524 | 4, 5 |
+| check 16 under `MetaOverwritesByArrival` | a descriptor goes back | 159, 195 | 60, 152 | 6, 9 |
+| 12, 145 | a switch without its repair; a stall that older evidence would excuse | 720; 504 | 695; 701 | 3, 2; 2, 2 |
+| 204 and 8 under `SharedSnapshotDir` | a wedge on a whole range; on a split one | 17, 77 | 29, 176 | 24, 26; 11, 21 |
+
+Seven show nowhere in the thousand now and run as found: 522, 89, 156, 612 and 233 (2, 1, 2, 1 and 1 seeds before), and 4377 and
+1684, which had none before either. The wedges on a split range went from 11 to 21 of 1,000. Each of these is less than two standard
+errors of the difference, and no cause is given for it. A leader that cannot confirm a read, with no store refused, is on 52 of 1,000
+seeds with the rule and without it.
+
+### Not covered
+
+- @CHECK26@ The model leaves out late messages, a second change of P's voters, the joint entry apart from the plain one, and the vote of a node
+  that lost its store.
+- No test shows that the names in an answer are of the version of its descriptor, nor that the record is in the split's own batch and
+  not beside it. Nothing comes between the two in the tests.
+- A closed split can stay in a leader's record, always so on a leader of P that is no voter of R, and is named then. The node that
+  hears it applies an entry that is committed anyway.
+- **For a merge** (Stage E): P may not be merged, nor frozen for it, while it has an open split. R's leader is asked then.
+
+---
+
+_Next entry: D-263. Add one before implementing anything not covered above._

@@ -2084,6 +2084,13 @@ pub enum StartOver {
     /// anything was admitted: it took no slot under the cap and disturbed no assembly.
     /// The sender starts over and finds the range where it now lives (D-075).
     NotHosted,
+    /// The stream completed, and it names a split whose entry this replica holds and has not
+    /// applied (SHARD.md §5). The install would take the entry away, and the right half with it. So
+    /// the replica is told that the entry is committed and applies its log up to there. The stream
+    /// stays as it is meanwhile, and its sender is told to wait: this counts against no bound, as
+    /// [`Cap`](Self::Cap) does not.
+    // D-NNN
+    SplitFirst,
     /// The stream completed, and the snapshot's span overlaps another initialised
     /// replica on this node: SHARD.md §5's overlap rule (Q27), which keeps one owner per
     /// key on a node (check 8). Nothing was installed and the staged bytes are cleared.
@@ -2114,6 +2121,7 @@ impl StartOver {
             StartOver::Cap => "cap",
             StartOver::Unusable => "unusable",
             StartOver::NotHosted => "not-hosted",
+            StartOver::SplitFirst => "split-first",
             StartOver::Overlaps => "overlaps",
             StartOver::Outdated => "outdated",
         }

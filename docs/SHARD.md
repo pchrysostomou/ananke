@@ -978,6 +978,9 @@ counts the voter as it counts one that holds an R quarantined under D-130. Its n
 store, so its placeholder votes for nobody. The fourth is a replica of P that applies `s` on a
 node which has left R since (D-211, below). It makes no R either, and the exception counts its
 voter in the same way.
+Since D-NNN the first two are left for a replica whose log has no `s`, and for a split that is
+open no more: a replica whose log has `s` learns from the name of an open split that `s` is
+committed, and applies it before it is removed or installed (below).
 
 **The overlap rule (Q27).** A snapshot is installed on a node only if its span overlaps
 no other initialised replica there; otherwise it is refused and asked for again later.
@@ -1031,6 +1034,20 @@ trace and whatever made either creation: a `RangeCreated` of a range on a node t
 initialised is a violation (§8). The node does not fail on it, which would stop every voter
 of a split whose right half's id was taken twice before check 18 read the reused id (D-109,
 D-116).
+
+**A right half keeps its majority (D-NNN).** Each voter of R makes its replica when its own
+replica of P applies `s`, so the first node that does has the only copy for a while. A split
+is *open* on a node until that node knows that R has committed an entry of its own: its
+replica of R has one past the split, or the node has left R (§7). A majority of R's voters
+have R then. Every replica of P that has applied `s`, or was given P from after it, keeps a
+durable record of its open splits. The split's batch writes it, or the install's, and a start
+reads it again. A snapshot of P names the open splits of the node that sends it. So does the
+answer by which a node may delete its replica of P (§7, step 5). A node whose log of P has
+such an entry, in that term, and has not applied it, learns from the name that the entry is
+committed (RAFT.md §1). It applies its log up to there, and has R, before the snapshot is
+installed or the replica deleted. Until then the sender hears that it has to wait. P's log and
+P's voters are not held for any of this. So a node that had `s` does not lose it without
+having R.
 
 **A range comes back no older than it left (D-211).** A node that deletes its replica of R
 keeps a *mark* of R: the generation of the descriptor that told it that it was out, and
@@ -1496,7 +1513,9 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    the leader answers once a majority has acknowledged a round that it sent at or after
    the question. Its lease does not answer: a leader whose machine was suspended can
    wake with a lease that is good by its own clock, long after another leader took `s`
-   back, and a deletion cannot be undone (D-211). Before it deletes anything `s` makes
+   back, and a deletion cannot be undone (D-211). The answer names X's open splits as well.
+   Where the log of `s` has the entry of one and has not applied it, `s` applies it and asks
+   again (§5, D-NNN). Before it deletes anything `s` makes
    its mark of X durable: the generation of that descriptor, and its replica's last term
    and vote. X comes back to `s` only at or above that (§5). Then X's Raft state and X's
    span go in one switch of the engine's manifest. `s` traces `RangeRemoved` as soon as
@@ -2579,6 +2598,9 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 `ReplicaInTheWayWaits` (D-255) is an instrument outside this count. A node that refuses a
 new replica for an old one in its way asks nothing for it, and the old one waits its ten
 timeouts, as before D-255.
+
+`OpenSplitsUnnamed` (D-NNN) is another one. A node keeps no record of its open splits, and no
+snapshot and no answer names one, as before D-NNN (§5).
 
 The checks about time in §8 are bounds, not properties: chosen so the correct system
 never trips them over ten thousand seeds, as RAFT.md §5 chooses its own. A bound the

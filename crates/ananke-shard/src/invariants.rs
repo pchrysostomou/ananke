@@ -153,6 +153,8 @@ use configurations::{Candidate, Configurations};
 mod durable;
 mod ended;
 mod factor;
+mod first_copy;
+pub use first_copy::{Fed, FirstCopies, FirstCopy, Short};
 mod installed;
 mod judged;
 mod moves;

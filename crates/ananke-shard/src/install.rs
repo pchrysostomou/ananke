@@ -76,6 +76,7 @@ use bytes::Bytes;
 
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
+use crate::open_splits::{self, OpenSplit, OpenSplits};
 use crate::promise::Promise;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
@@ -161,6 +162,16 @@ pub enum SnapJob {
         // D-098
         held: Decision,
     },
+    /// The `raft` task's other answer to a stream that completed: the replica holds the entry of a
+    /// split that the stream names, and applies it first. The range is not held, and the stream
+    /// waits as it is.
+    // D-NNN
+    SplitFirst {
+        /// The range that is to be installed.
+        range: RangeId,
+        /// The sender whose stream completed.
+        from: ServerId,
+    },
     /// A take of `range` completed: its versions are swept, and only its own
     /// (D-075).
     Taken {
@@ -236,6 +247,9 @@ pub enum SnapAnswer {
         from: ServerId,
         /// The snapshot.
         at: Identity,
+        /// The index and the term of each entry that the stream named as an open split's.
+        // D-NNN
+        open: Vec<(Index, Term)>,
     },
     /// The install switched: the range's replica is replaced by the one it built.
     Switched {
@@ -869,6 +883,9 @@ fn switched_spans(
 #[derive(Debug, Default)]
 pub struct SwitchOrSplit {
     state: std::sync::Mutex<Holds>,
+    /// The open splits of every range here. Whoever writes a range's record holds the range.
+    // D-NNN
+    pub(crate) open: OpenSplits,
 }
 
 /// The ranges a [`SwitchOrSplit`] holds, and of those the switched ones the host lets go of
@@ -1191,6 +1208,14 @@ struct Inbound {
     /// install's answer is that chunk's, and it waits until the install is durable.
     // D-230: an answer without a route goes back to its request's sender.
     pending: Option<(Box<Install>, SocketAddr)>,
+    /// The splits of the range that the stream named as open with the chunk that this assembly
+    /// began with (SHARD.md §5). The install puts them on record here.
+    // D-NNN
+    open: Vec<OpenSplit>,
+    /// Whether the install that is `pending` waits for the replica to apply one of those splits.
+    /// The next chunk of the stream has the `raft` task look again.
+    // D-NNN
+    split_first: bool,
 }
 
 /// In which staging directories something may lie. Those an assembly empties before it begins,
@@ -1256,11 +1281,14 @@ pub(crate) fn leave_the_tables<E: Environment>(
     descriptors: &std::sync::Mutex<BTreeMap<RangeId, RangeDescriptor>>,
     applied: &std::sync::Mutex<BTreeMap<RangeId, crate::server::Applied>>,
     placeholders: &std::sync::Mutex<BTreeSet<RangeId>>,
+    open: &OpenSplits,
 ) {
     lock(stores).remove(&range);
     lock(descriptors).remove(&range);
     lock(applied).remove(&range);
     lock(placeholders).remove(&range);
+    // D-NNN: the record of its open splits went with its keys.
+    open.set(range, Vec::new());
 }
 
 /// The node's `snapshot` task.
@@ -1492,8 +1520,7 @@ impl<E: Environment> Task<E> {
                     !lock(&self.stores).contains_key(&range),
                     "a range taken in has left the tables"
                 );
-                self.forget(range).await;
-                let result = Ok(true);
+                let result = self.forget(range).await.map(|()| true);
                 self.local
                     .push(crate::server::Local::MergeFinished { range, result });
             }
@@ -1535,6 +1562,7 @@ impl<E: Environment> Task<E> {
                 self.finish(range, from, *repair, held).await;
                 self.installed_since(began);
             }
+            SnapJob::SplitFirst { range, from } => self.split_first(range, from).await,
             SnapJob::Taken { range, version } => self.sweep(range, version).await,
             SnapJob::Host { range, spans } => self.plan.host(range, spans),
         }
@@ -1644,8 +1672,9 @@ impl<E: Environment> Task<E> {
             &self.descriptors,
             &self.applied,
             &self.placeholders,
+            &self.switching.open,
         );
-        self.forget(range).await;
+        self.forget(range).await?;
         Ok(true)
     }
 
@@ -1656,11 +1685,20 @@ impl<E: Environment> Task<E> {
     /// is no placeholder: the `raft` task makes one only of a range with no core, and it holds the
     /// core until this has ended.
     ///
+    /// And what the range came out of has that split open no more: an entry of the range's own put
+    /// this node out of it, or ended it.
+    ///
     /// A crash before this, or inside it, needs no repair. The streams are in memory only, and the
     /// files are what the next start sweeps for a range that has a mark and no replica
-    /// ([`SnapJob::SweepRetired`], which `server::run` pushes for each of `marks.departed()`).
+    /// ([`SnapJob::SweepRetired`], which `server::run` pushes for each of `marks.departed()`). By
+    /// the same mark it closes the split ([`open_splits::start`]).
+    ///
+    /// # Errors
+    ///
+    /// The engine's, from the write that closes the split.
     // D-260: one way to take a replica off a node.
-    async fn forget(&mut self, range: RangeId) {
+    // D-NNN: and one way for its split to close.
+    async fn forget(&mut self, range: RangeId) -> io::Result<()> {
         self.as_placeholder.remove(&range);
         let staged: Vec<_> = self
             .receiving
@@ -1673,6 +1711,7 @@ impl<E: Environment> Task<E> {
         self.receiving.retain(|&(r, _), _| r != range);
         self.overlapped.retain(|&(r, _), _| r != range);
         self.sweep_gone(range, staged).await;
+        open_splits::close(&self.switching, &self.stores, range, Index::MAX).await
     }
 
     /// Empties what a replica that has left the node leaves in the engine's directory: every
@@ -1692,6 +1731,28 @@ impl<E: Environment> Task<E> {
             let _ = self.empty(&dir).await;
         }
         self.sweep_versions(range, &BTreeSet::new()).await;
+    }
+
+    /// The splits of `range` that the stream from `from` named as open, but for those that this node
+    /// knows to be closed: what an install of the stream puts on record here, and what the
+    /// table has from then on. `None` where no split is named.
+    // D-NNN
+    fn named(&self, range: RangeId, from: ServerId) -> Option<Vec<OpenSplit>> {
+        let unnamed = RangeVariant::OpenSplitsUnnamed;
+        (!self.range_variants.contains(unnamed)).then(|| {
+            let inbound = self.receiving.get(&(range, from));
+            let mut named = inbound.map_or_else(Vec::new, |inbound| inbound.open.clone());
+            open_splits::retain_open(&mut named, &self.stores, &self.marks);
+            named
+        })
+    }
+
+    /// The replica of `range` here is at the entry `installed`. Where a split made `range` and this
+    /// node has that split open, an entry past it closes it. A write that fails here says nothing:
+    /// the engine takes no other after it, and the next one that asks for its answer ends the node.
+    // D-NNN
+    async fn closes(&self, range: RangeId, installed: Index) {
+        let _ = open_splits::close(&self.switching, &self.stores, range, installed).await;
     }
 
     /// The deletion of [`RangeVariant::RemovalNotDurable`]: a tombstone for each key that
@@ -1918,7 +1979,11 @@ impl<E: Environment> Task<E> {
             return self.give_up(range, to);
         }
         let sender = match Sender::open(&self.env, &dir, to, index, term, at.term).await {
-            Ok(sender) => sender.of_take(take),
+            // D-NNN: and it says which splits behind the snapshot may not be on a majority yet, as
+            // this node has them now.
+            Ok(sender) => sender.of_take(take).naming(open_splits::encode(
+                &self.switching.open.up_to(range, index),
+            )),
             Err(_) => {
                 self.plan.sent(range, to);
                 return self.retake(range, to);
@@ -2004,6 +2069,7 @@ impl<E: Environment> Task<E> {
             last_index,
             last_term,
             take,
+            open,
             file,
             offset,
             total,
@@ -2063,6 +2129,14 @@ impl<E: Environment> Task<E> {
             let answer = snapshot::installed(held_term(), echoed);
             return self.answer(range, asker, answer, incarnation()).await;
         }
+        if let Some(inbound) = self.receiving.get_mut(&(range, from))
+            && std::mem::take(&mut inbound.split_first)
+        {
+            // The stream waits for a split of this replica's own log. Its sender asks, and so the
+            // `raft` task is asked again: what it finds is this chunk's answer.
+            // D-NNN
+            return self.ready(range, from);
+        }
         if self
             .receiving
             .get(&(range, from))
@@ -2104,6 +2178,11 @@ impl<E: Environment> Task<E> {
                 by_range: range.get(),
                 by: from.0,
             });
+            // D-NNN: a stream that waited for a split of its range begins again, as any that
+            // gave its slot up does.
+            if (self.receiving.get(&(passed, had))).is_some_and(|inbound| inbound.split_first) {
+                self.receiving.remove(&(passed, had));
+            }
         }
         // D-226: an assembly begins with the first byte of a file and in an empty directory.
         // What may lie there is of a stream that this task no longer holds: one from before the
@@ -2120,9 +2199,13 @@ impl<E: Environment> Task<E> {
             None
         };
         if let Some(dir) = into {
+            // D-NNN: the chunk that an assembly begins with names the open splits.
+            let open = open_splits::decode(open);
             let refused = if offset != 0 {
                 Some(StartOver::Identity)
-            } else if self.stagings.may_hold(dir) && self.empty(dir).await.is_err() {
+            } else if open.is_err()
+                || (self.stagings.may_hold(dir) && self.empty(dir).await.is_err())
+            {
                 Some(StartOver::Unusable)
             } else {
                 None
@@ -2133,7 +2216,11 @@ impl<E: Environment> Task<E> {
                     .start_over(range, asker, reason, held_term(), echoed)
                     .await;
             }
-            self.receiving.insert((range, from), Inbound::default());
+            let began = Inbound {
+                open: open.unwrap_or_default(),
+                ..Inbound::default()
+            };
+            self.receiving.insert((range, from), began);
         }
         match landing {
             Landing::Waiting { .. } => {
@@ -2225,17 +2312,32 @@ impl<E: Environment> Task<E> {
                 }
                 self.receiving.entry((range, from)).or_default().pending =
                     Some((install, asker.sender));
-                // The `raft` task holds the range and builds the repair from its core;
-                // the switch waits for it. Nothing here may write to this range's store
-                // until that hold is taken (D-066).
-                self.local
-                    .push(crate::server::Local::Snapshot(SnapAnswer::Ready {
-                        range,
-                        from,
-                        at,
-                    }));
+                self.ready(range, from);
             }
         }
+    }
+
+    /// Tells the `raft` task of the complete stream of `range` from `from`. That task holds the
+    /// range and builds the repair from its core, and the switch waits for it: nothing here may
+    /// write to this range's store until that hold is taken (D-066). Or it finds that the replica
+    /// has a split to apply first, and takes no hold ([`SnapJob::SplitFirst`]).
+    fn ready(&mut self, range: RangeId, from: ServerId) {
+        let Some(inbound) = self.receiving.get(&(range, from)) else {
+            return;
+        };
+        let Some((install, _)) = &inbound.pending else {
+            return;
+        };
+        // D-NNN
+        self.plan.split_first(range, from, false);
+        let open = inbound.open.iter().map(|split| (split.index, split.term));
+        self.local
+            .push(crate::server::Local::Snapshot(SnapAnswer::Ready {
+                range,
+                from,
+                at: install.at,
+                open: open.collect(),
+            }));
     }
 
     /// One arriving answer to a stream this node is sending.
@@ -2572,7 +2674,7 @@ impl<E: Environment> Task<E> {
             &streamed,
             self.variants,
         );
-        let batch = snapshot::repair_writes(
+        let mut batch = snapshot::repair_writes(
             store.prefix(),
             &repair,
             install.at.last_index,
@@ -2583,6 +2685,13 @@ impl<E: Environment> Task<E> {
             // the repair's tail is all that goes back (D-083).
             &BTreeSet::new(),
         );
+        // What the stream named is this node's record from here on, and the sender's own, which the
+        // files can hold, goes.
+        // D-NNN
+        let named = self.named(range, from);
+        if let Some(named) = &named {
+            open_splits::record_into(store.prefix(), named, &mut batch);
+        }
         // Phase 2's `SnapshotWithoutCurrentLast` on the node's install path, by its own
         // bit (Q37). RAFT.md:694 has it break "the staged `CURRENT` written last, after
         // the repair"; on the node the commit point of an install is this manifest
@@ -2705,6 +2814,9 @@ impl<E: Environment> Task<E> {
         if !keeps_the_store {
             store.installed_at(install.at.last_index);
         }
+        if let Some(named) = named {
+            self.switching.open.set(range, named);
+        }
         if let Ok(mut applied) = self.applied.lock() {
             let kept = applied
                 .get(&range)
@@ -2737,6 +2849,7 @@ impl<E: Environment> Task<E> {
         inside.until_switched(had.clone());
         // D-217: what this install replaced is from before it.
         self.installed.insert(range, install.at.last_index);
+        self.closes(range, install.at.last_index).await;
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
@@ -3064,7 +3177,7 @@ impl<E: Environment> Task<E> {
             settled: false,
             incarnation,
         };
-        let batch = snapshot::repair_writes(
+        let mut batch = snapshot::repair_writes(
             &prefix,
             &repair,
             at.last_index,
@@ -3072,6 +3185,11 @@ impl<E: Environment> Task<E> {
             &config,
             &BTreeSet::new(),
         );
+        // D-NNN
+        let named = self.named(range, from);
+        if let Some(named) = &named {
+            open_splits::record_into(&prefix, named, &mut batch);
+        }
         let spans = vec![
             prefix.span(),
             descriptor.start.clone()..descriptor.end.clone(),
@@ -3122,6 +3240,9 @@ impl<E: Environment> Task<E> {
         lock(&self.descriptors).insert(range, descriptor.clone());
         // D-251
         self.switching.kept(range);
+        if let Some(named) = named {
+            self.switching.open.set(range, named);
+        }
         // A split that waited, of the range's parent or of a range before it, finds the range
         // here now (D-214).
         drop(inside);
@@ -3182,6 +3303,7 @@ impl<E: Environment> Task<E> {
         }
         // D-217: a clean-up of a replica that this node removed can wait in the queue still.
         self.installed.insert(range, at.last_index);
+        self.closes(range, at.last_index).await;
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
@@ -3288,6 +3410,42 @@ impl<E: Environment> Task<E> {
                 range,
                 decided,
             }));
+    }
+
+    /// Has the complete stream of `range` from `from` wait: the replica here applies a split of its
+    /// own log first ([`SnapJob::SplitFirst`]). The sender is told `Waiting`, held and nothing
+    /// changed, and each time that it asks again the `raft` task looks again.
+    ///
+    /// **It is not told to start over.** The split waits in the `apply` task's queue, behind the
+    /// entries and the takes of every range of the node, and for an install that is being made over
+    /// its right half's keys (D-214). A core that leads an older term takes nothing from the word
+    /// until it has stepped down. None of that is over sooner because the stream comes a second
+    /// time, and three streams of a small range are over long before one take is. The sender would
+    /// count the third as an unusable checkpoint ([`STREAM_RESTARTS`]) and take another one, which
+    /// names the same split.
+    ///
+    /// The stream may wait for as long as it takes, and its slot need not wait with it: a slot whose
+    /// stream stands still goes to one that asks (D-238), and this one stands still.
+    // D-NNN
+    async fn split_first(&mut self, range: RangeId, from: ServerId) {
+        let Some(inbound) = self.receiving.get_mut(&(range, from)) else {
+            return;
+        };
+        let Some((install, sender)) = &inbound.pending else {
+            return;
+        };
+        let asker = Asker {
+            id: from,
+            sender: *sender,
+        };
+        let echoed = install.at.echoed();
+        inbound.split_first = true;
+        self.plan.split_first(range, from, true);
+        let Some(term) = lock(&self.stores).get(&range).map(|store| store.term()) else {
+            return;
+        };
+        let (wait, reason) = (SnapshotStatus::Waiting, StartOver::SplitFirst);
+        self.refuse(range, asker, wait, reason, term, echoed).await;
     }
 
     /// Lets a held range go without a switch: the hold taken at `decided`.
@@ -4036,6 +4194,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::snapshot::ONCE;
 
+    /// A stream that names a split which its receiver holds and has not applied.
+    // D-NNN
+    mod split_first;
     /// Two takes at one index, and a late message of the older one's stream.
     // D-226
     mod takes;
@@ -5108,6 +5269,7 @@ pub(crate) mod tests {
                     let proof = RemovalProof {
                         excluded_at,
                         seq: 18,
+                        open: Vec::new(),
                         candidate: Candidate {
                             descriptor: held.clone(),
                             node: ServerId(1),
@@ -5172,6 +5334,7 @@ pub(crate) mod tests {
         let proof = RemovalProof {
             excluded_at: 4,
             seq: 18,
+            open: Vec::new(),
             candidate: Candidate {
                 descriptor: held.clone(),
                 node: ServerId(1),
@@ -5801,6 +5964,7 @@ pub(crate) mod tests {
             last_index: 30,
             last_term: 2,
             take: TAKE,
+            open: Bytes::new(),
             file: Bytes::from_static(b"CURRENT"),
             offset: 0,
             total: 16,
@@ -5936,7 +6100,12 @@ pub(crate) mod tests {
     /// empties what that had staged, and of the one that it was sending with the checkpoint that it
     /// was read from. Only then the `raft` task hears the word that ends the hold of R's core, on
     /// which it could take the range for one that it does not know.
+    ///
+    /// R has a split of its own open here, and what R came out of has R's. The first leaves the table
+    /// with R. The second closes with the word, in the table and on the disk: no entry of R's comes
+    /// any more that would close it, and a range with an open split does not merge.
     // D-260: one way to take a replica off a node.
+    // D-NNN: and one way for its split to close.
     #[test]
     fn a_range_that_a_merge_took_in_is_let_go_whole_before_the_word_for_its_core() {
         let files = |env: ananke_env::sim::SimEnv, dir: &'static str| async move {
@@ -5950,6 +6119,7 @@ pub(crate) mod tests {
             last_index: 30,
             last_term: 2,
             take,
+            open: Bytes::new(),
             file: Bytes::from_static(b"CURRENT"),
             offset: 0,
             total: 8,
@@ -5980,6 +6150,24 @@ pub(crate) mod tests {
             };
             lock(&task.applied).insert(R2, at);
             lock(&task.placeholders).insert(R2);
+            let parent = store.open_sibling(KeyPrefix::group(R9.get())).await;
+            let parent = Arc::new(parent.expect("it opens").0);
+            lock(&task.stores).insert(R9, parent.clone());
+            let split = |right, index| OpenSplit {
+                right,
+                index,
+                term: 1,
+            };
+            let made_r = vec![split(R2, 20)];
+            for (of, range, open) in [
+                (&parent, R9, made_r.clone()),
+                (&store, R2, vec![split(RangeId(7), 25)]),
+            ] {
+                let mut batch = WriteBatch::new();
+                open_splits::record_into(of.prefix(), &open, &mut batch);
+                of.engine().write(batch, true).await.expect("on record");
+                task.switching.open.set(range, open);
+            }
 
             // What the merge's apply does, in its order.
             let hold = task.switching.try_enter(R2).expect("nobody has R");
@@ -6002,15 +6190,18 @@ pub(crate) mod tests {
                 &task.descriptors,
                 &task.applied,
                 &task.placeholders,
+                &task.switching.open,
             );
             drop(hold);
             assert!(
                 !lock(&task.stores).contains_key(&R2)
                     && !lock(&task.descriptors).contains_key(&R2)
                     && !lock(&task.applied).contains_key(&R2)
-                    && !lock(&task.placeholders).contains(&R2),
+                    && !lock(&task.placeholders).contains(&R2)
+                    && task.switching.open.of(R2).is_empty(),
                 "a table still has R"
             );
+            assert_eq!(task.switching.open.of(R9), made_r, "not closed yet");
 
             task.chunk(R2, asker(FOLLOWER), chunk(TAKE + 1)).await;
             assert_eq!(staged(env.clone()).await, 1, "a chunk in between");
@@ -6036,6 +6227,9 @@ pub(crate) mod tests {
                 })
             ));
             assert_eq!(left, (0, 0), "what the streams staged and read was gone");
+            assert_eq!(task.switching.open.of(R9), [], "R has ended");
+            let recorded = open_splits::recorded(&parent).await;
+            assert_eq!(recorded.expect("a record that reads"), []);
             assert!(task.receiving.is_empty() && task.stagings.of(R2).is_empty());
             assert!(
                 task.sending.is_empty() && task.deadline().is_none(),
@@ -6165,6 +6359,7 @@ pub(crate) mod tests {
                     last_index: 30,
                     last_term: 2,
                     take: TAKE,
+                    open: Bytes::new(),
                     file: Bytes::from_static(b"CURRENT"),
                     offset: 0,
                     total: 16,
@@ -6333,6 +6528,7 @@ pub(crate) mod tests {
                     last_index: 30,
                     last_term: 2,
                     take,
+                    open: Bytes::new(),
                     file: Bytes::from_static(b"CURRENT"),
                     offset,
                     total: 16,
@@ -6383,6 +6579,7 @@ pub(crate) mod tests {
                     last_index: 30,
                     last_term: 2,
                     take,
+                    open: Bytes::new(),
                     file: Bytes::from_static(file),
                     offset: 0,
                     total: 16,
@@ -8737,6 +8934,7 @@ pub(crate) mod tests {
                 let proof = RemovalProof {
                     excluded_at: 5,
                     seq: 18,
+                    open: Vec::new(),
                     candidate: Candidate {
                         descriptor: part,
                         node: ServerId(1),
@@ -9078,6 +9276,7 @@ pub(crate) mod tests {
                 let proof = RemovalProof {
                     excluded_at: 5,
                     seq: 18,
+                    open: Vec::new(),
                     candidate: Candidate {
                         descriptor: held,
                         node: ServerId(1),

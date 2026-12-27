@@ -505,6 +505,13 @@ pub enum RangeVariant {
     /// count, for the runs that were found on it.
     // D-255: a replica that stands in the way of a new one is asked about at once.
     ReplicaInTheWayWaits,
+    /// A node keeps no record of a split whose right half has committed nothing yet, and nobody
+    /// names one, as before D-NNN. A snapshot of the parent from after the split, or the word to
+    /// delete the parent's replica, then takes the split's entry from a node that has not applied
+    /// it, and the right half can end on one node alone. An instrument outside §10's count, for the
+    /// runs that were found on it.
+    // D-NNN: a split is named until its right half has committed an entry of its own.
+    OpenSplitsUnnamed,
 }
 
 impl RangeVariant {
@@ -556,6 +563,7 @@ impl RangeVariant {
         RangeVariant::RebalancerIgnoresLeaders,
         RangeVariant::MergesByHand,
         RangeVariant::ReplicaInTheWayWaits,
+        RangeVariant::OpenSplitsUnnamed,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -644,6 +652,8 @@ impl RangeVariant {
             RangeVariant::PlaceholderVoteNotDurable => 1 << 41,
             RangeVariant::ReplicaForgetsPromise => 1 << 42,
             RangeVariant::VoteRequestNotKept => 1 << 43,
+            // D-NNN
+            RangeVariant::OpenSplitsUnnamed => 1 << 44,
             // D-261
             RangeVariant::MergesByHand => 1 << 45,
             // D-255
@@ -702,7 +712,8 @@ impl RangeVariant {
             | RangeVariant::ReplicaForgetsPromise
             | RangeVariant::VoteRequestNotKept
             | RangeVariant::MergesByHand
-            | RangeVariant::ReplicaInTheWayWaits => false,
+            | RangeVariant::ReplicaInTheWayWaits
+            | RangeVariant::OpenSplitsUnnamed => false,
         }
     }
 
@@ -756,6 +767,7 @@ impl RangeVariant {
             RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
             RangeVariant::MergesByHand => "MergesByHand",
             RangeVariant::ReplicaInTheWayWaits => "ReplicaInTheWayWaits",
+            RangeVariant::OpenSplitsUnnamed => "OpenSplitsUnnamed",
         }
     }
 }
@@ -904,9 +916,10 @@ mod tests {
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, D-251's four for a placeholder's
-        // vote, and D-255's one for a replica in the way of a new one, none of them §10's.
-        // Neither is D-261's one, by which a run carries a merge out by hand.
-        assert_eq!(RangeVariant::BUGS.len(), 46);
+        // vote, D-255's one for a replica in the way of a new one, and D-NNN's one for the names of
+        // open splits, none of them §10's. Neither is D-261's one, by which a run carries a merge out
+        // by hand.
+        assert_eq!(RangeVariant::BUGS.len(), 47);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -963,6 +976,7 @@ mod tests {
                 "VoteRequestNotKept",
                 "MergesByHand",
                 "ReplicaInTheWayWaits",
+                "OpenSplitsUnnamed",
             ],
             "the range layer's instruments outside §10's count"
         );
