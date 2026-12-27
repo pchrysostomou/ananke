@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use ananke_env::RebalancePhase;
+use ananke_shard::movement::PATIENCE;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::balance::{Report, Shape, five, grown, run};
 use ananke_sim::{seeds, sweep, verdict};
@@ -153,6 +154,12 @@ const GIVEN_UP: usize = 6;
 /// three seeds in a row had the same end (52096316403, 52110530047).
 const BOTH_ENDS: usize = 10;
 
+/// From how many seeds on both others have led the range next where its leader crashes.
+const BOTH_LEAD: usize = 20;
+
+/// How long the run of a rebalancer that never asks again goes on after the node's return.
+const NEVER: Duration = Duration::from_secs(6);
+
 /// Two empty nodes join three that hold everything: each of the five ends with 36 replicas and 12
 /// leaders, give or take one, and rests.
 #[test]
@@ -189,10 +196,11 @@ fn struck(
         let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
         let (moved, taken) = (report.struck_move(), report.taken());
         println!(
-            "S {shape:?} {seed} settled {:?} moves {} given up {} taken in {taken:?} {moved:?}",
+            "S {shape:?} {seed} settled {:?} moves {} given up {} taken in {taken:?} left {} {moved:?}",
             report.settled_in().map(|after| after.as_millis()),
             report.moves().len(),
             report.abandoned(),
+            moved.is_some_and(|moved| has_left(&report, &moved)),
         );
         let why = || format!("seed {seed}: {shape:?} struck {moved:?}, taken in {taken:?}");
         let struck_as_said = || also(&report).then_some(()).ok_or_else(why);
@@ -205,37 +213,99 @@ fn struck(
     ends
 }
 
-/// A leader crashes that has just taken a move, and the change goes with it (D-032). The task asks
-/// the range's next leader for the same move, and it is done.
+/// Whether the replica that `moved` was to take away is gone from its node at the end of the run.
+fn has_left(report: &grown::Grown, moved: &grown::Moved) -> bool {
+    let voters = report.voters();
+    let voters = voters.get(&moved.range);
+    voters.is_some_and(|voters| !voters.contains(&moved.from))
+}
+
+/// Some of the moves that `shape` struck were done and others were given up, from `enough` seeds on.
+fn both_ends(shape: grown::Shape, ends: &[Option<RebalancePhase>], enough: usize) {
+    let count = |how| ends.iter().filter(|end| **end == Some(how)).count();
+    let done = count(RebalancePhase::Done);
+    let given_up = count(RebalancePhase::Abandoned);
+    println!("S {shape:?} in all: done {done}, given up {given_up}");
+    let both = done > 0 && given_up > 0;
+    assert!(
+        both || ends.len() < enough,
+        "{shape:?}: {done} moves done and {given_up} given up"
+    );
+}
+
+/// A leader crashes that has just taken a move, and the change goes with it (D-032). One of the two
+/// others leads next, and which one decides how the move ends. The voter that stays is asked for the
+/// same move, takes it, and it is done. The one whose replica is to go is not asked to take itself
+/// out: the move is given up at once, and the range has to be handed over first.
 #[test]
 fn a_move_that_went_with_its_leader_is_asked_for_again() {
-    struck(grown::Shape::Leader, |report| {
-        let done = |moved: grown::Moved| matches!(moved.ended, Some((_, RebalancePhase::Done)));
+    let ends = struck(grown::Shape::Leader, |report| {
+        let Some(moved) = report.struck_move() else {
+            return false;
+        };
         let taken = report.taken();
-        let twice = taken.len() == 2 && taken[0] < taken[1];
-        report.struck_move().is_some_and(done) && twice && report.lost() > 0
+        let as_led = match moved.ended {
+            Some((_, RebalancePhase::Done)) => taken.len() == 2 && taken[0] < taken[1],
+            Some((at, RebalancePhase::Abandoned)) => {
+                let at_once = at < moved.began + PATIENCE;
+                taken.len() == 1 && at_once && report.led_at_its_end() == Some(moved.from)
+            }
+            _ => false,
+        };
+        as_led && report.lost() > 0
     });
+    both_ends(grown::Shape::Leader, &ends, BOTH_LEAD);
 }
 
-/// The node that a replica goes to crashes while it is fed. The move is done if the node is back
-/// soon, and given up if it is not, and the runs show both.
+/// SHARD.md §10's `MoveNeverRetried` in the same runs: the rebalancer waits without end for the
+/// change that went with its leader, and the bound on a move (D-234) names that move.
+#[test]
+fn a_rebalancer_that_never_asks_again_is_caught() {
+    let variants = RangeVariants::of(&[RangeVariant::MoveNeverRetried]);
+    let runs = sweep(grown_share(), |seed| {
+        let report = grown::run(seed, grown::Shape::Leader, variants, NEVER);
+        let moved = report.struck_move().expect("the shape struck a move");
+        let taken = report.taken();
+        let said = report.check(GROWN_BOUND).err().unwrap_or_default();
+        println!(
+            "N {seed} calm {:?} taken in {taken:?} {moved:?}",
+            report.calm
+        );
+        let grown::Moved {
+            range, from, to, ..
+        } = moved;
+        let it = format!("began to move range {range} from node {from} to node {to} at");
+        let named = said.contains("move bound: ") && said.contains(&it);
+        let waits = taken.len() == 1 && moved.ended.is_none();
+        let why = || format!("seed {seed}: taken in {taken:?}, {moved:?}: {said}");
+        (named && waits).then_some(()).ok_or_else(why)
+    });
+    verdict(&runs).expect("the bound on a move names the one that went with its leader");
+}
+
+/// The node that a replica goes to crashes while it is fed: it has made the replica, and has no data
+/// of the range yet. The move is done if the node is back soon, and given up if it is not, and the
+/// runs show both.
 #[test]
 fn a_move_to_a_node_that_crashes_has_an_end() {
-    let ends = struck(grown::Shape::Destination, |report| {
-        report.struck_move().is_some()
-    });
-    for how in [RebalancePhase::Done, RebalancePhase::Abandoned] {
-        let seen = ends.contains(&Some(how));
-        assert!(seen || ends.len() < BOTH_ENDS, "no move ended as {how:?}");
-    }
+    let ends = struck(grown::Shape::Destination, grown::Grown::was_fed);
+    both_ends(grown::Shape::Destination, &ends, BOTH_ENDS);
 }
 
-/// The node that leads range 0 is cut off with moves open. It says that it gives them up, and the
-/// next rebalancer goes on.
+/// The node that leads range 0 is cut off with moves open. It says that its office has ended and that
+/// it gives them up, and another node's rebalancer goes on.
 #[test]
 fn an_office_that_ends_leaves_no_move_without_an_end() {
     struck(grown::Shape::Office, |report| {
-        report.struck_move().is_some()
+        let ended = report.struck_move().and_then(|moved| moved.ended);
+        let given_up = matches!(ended, Some((_, RebalancePhase::Abandoned)));
+        println!(
+            "O {} {:?} {:?}",
+            report.seed,
+            report.struck,
+            report.office_went()
+        );
+        given_up && report.office_went().is_some()
     });
 }
 
