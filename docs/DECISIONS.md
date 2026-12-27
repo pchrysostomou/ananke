@@ -49350,9 +49350,12 @@ bytes by itself, and in a lean trace that outweighs the messages.
 - **What a summary does not hold is refused and never guessed.** The timer check, check 13 and the
   rule on the stores' numbers (D-254) read a summary. Every other reader of a message's bytes ends in
   words that say what is missing. A client's packet keeps its bytes.
-- **The final chunk of a snapshot keeps its bytes too.** The pre-vote checks read in it which
-  snapshot a server was given. Without it they refused the lean run of a correct seed, in which a
-  snapshot had made a replica (run 52104347702). There is one such chunk for an install.
+- **The final chunk of a snapshot keeps its bytes too.** The pre-vote checks
+  (`isolation_keeps_the_term_by`, `isolation_keeps_the_term_by_cause`) read in it which snapshot a
+  server was given, its last index and term. Without it they refused the lean run of a correct seed,
+  in which a snapshot had made a replica (run 52104347702). It costs little: over 200 seeds of each
+  of the four sweeps a run has 11 to 74 such frames on average, none longer than 897 bytes, and they
+  are at most 0.08 % of the lean trace (run 52114507158).
 - **What counts records refuses a lean run.** Without polls the same number of records is a longer
   time. Two faults look 2 000 records back (`CrashInstalling`, `IsolateOnTermRaise`): a lean run is
   refused where the wait begins. `TRACE_CAP` stands for a whole trace, so the simulator counts the
@@ -49370,16 +49373,24 @@ bytes by itself, and in a lean trace that outweighs the messages.
 - `sim/tests/lean.rs` runs one seed of the Raft, node, sharded and membership sweeps both ways: the
   same records but for polls and bytes, the same verdict, and each summary against its bytes, field by
   field. Ten broken variants, one of them on two systems, are caught in both forms by the same words,
-  the timer check's and check 13's among them. Five readers and the two watchers are asked for their
+  the timer check's and check 13's among them. `JointBeforeCaughtUp` is there for check 13, on the
+  move whose staying voter crashes. It stands in the place of `RefuseOneRangeOnly`, which none of the
+  eight node seeds catches, whole or lean. The directed run of `sim/quorum.rs` catches that one on
+  every seed, and it does not run lean. Five readers and the two watchers are asked for their
   refusal. `a_lean_run_is_refused_where_a_whole_one_is_a_runaway` holds the cap.
 - The default moves nothing: 800 runs (raft, node, sharded and membership, 200 seeds each) have the
-  same records as on the base 5b657a90, by a hash over every record (runs 52099593841, 52101499468).
+  same records as on the base 5b657a90, by a hash over every record (runs 52099593841, 52101499468,
+  and 52113849405 on the last code).
 - A node that joins a running simulation, and one that leaves it for good, replay
   (`a_node_that_joins_a_running_simulation_replays` and its sister).
-- Fourteen breaks, each red by a named test and for its own reason (RUNS-PLANTS): a summary that loses a
-  message or gives another range, term, kind, store or sender; a final chunk that is summed up; a
-  poll that stays; a copy in `finish`, on the way out and for the printer; a cap that forgets the
-  polls; each watcher without its refusal; a hint that grows half as fast.
+- Fourteen breaks, each red by a named test and for its own reason (runs 52105864296, 52106935088,
+  52113066772, 52113872048, 52114358242, 52115329933): a summary that loses a message or gives another
+  range, term, kind, store or sender; a final chunk that is summed up; a poll that stays; a copy in
+  `finish`, on the way out and for the printer; a cap that forgets the polls; each watcher without
+  its refusal; a hint that grows half as fast.
+- The four tests of `lean` run the same seeds at every tier. In the nightly's table they weigh 11.4,
+  1.6, 0.2 and 0.1 CPU seconds, a tenth of what they took beside the reference test on two machines
+  (run 52113092447). Each goes into the lightest shard, and no other row moves.
 - The gate at 20 seeds: RUN-GATE.
 
 **Not covered.**
