@@ -4437,6 +4437,8 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             let left = |right: &RangeId| !lock(&self.stores).contains_key(right);
                             if let Some(owed) = owed.take_if(|owed| left(&owed.right())) {
                                 self.snaps.push(SnapJob::TakenIn(owed.taken_in()));
+                                // L's leader tells the meta range, as after a change of the voters.
+                                descriptor_changed = true;
                             }
                             meta_effect = Some(effect);
                             outcome
