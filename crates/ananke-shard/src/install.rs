@@ -1415,6 +1415,10 @@ pub struct Task<E: Environment> {
         std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
 }
 
+/// The spans that a switch replaced, and the last number of that switch in the engine.
+// D-NNN
+type Replaced = (Vec<KeyRange<Bytes>>, Seq);
+
 impl<E: Environment> Task<E> {
     /// The task, with a planner already told which key intervals each range it hosts
     /// lives in.
@@ -3792,7 +3796,7 @@ impl<E: Environment> Task<E> {
         range: RangeId,
         at: Identity,
         store: &RaftStore<E>,
-        (installed, replaced): (KeyRange<Bytes>, Option<(Vec<KeyRange<Bytes>>, Seq)>),
+        (installed, replaced): (KeyRange<Bytes>, Option<Replaced>),
         numbering: Decision,
     ) {
         let applied = store.applied();
@@ -3838,7 +3842,7 @@ impl<E: Environment> Task<E> {
     async fn read_back(
         &self,
         installed: KeyRange<Bytes>,
-        replaced: Option<(Vec<KeyRange<Bytes>>, Seq)>,
+        replaced: Option<Replaced>,
         engine: &ananke_storage::Engine<E>,
         prefix: &KeyPrefix,
     ) -> Option<ReadBack> {
