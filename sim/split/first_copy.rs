@@ -19,15 +19,25 @@
 //! 4. At the step at which `second` has installed that, `first` crashes and loses its store. The
 //!    network is whole from then on.
 //!
+//! **The run by a deletion** ([`run_by_a_deletion`]) has the same first two steps.
+//!
+//! 3. `first` and `behind` take `second` off P, and commit that without it. Its links are cut, so
+//!    it does not hear of this either. P has these two voters from then on. R has all three.
+//! 4. `second` comes back. It hears no leader of P, and asks whether it is out. P's leader says
+//!    so, and `second` deletes its replica of P. At the step at which it has, `first` crashes and
+//!    loses its store. P has no leader after that, since one of its two voters has nothing. The
+//!    run asks nothing of P.
+//!
 //! Where nobody names the open split (`OpenSplitsUnnamed`), `second` drops the `s` of its log and
-//! R was on `first` alone. With the rule `second` applies `s` before the install, and has R.
+//! R was on `first` alone. With the rule `second` applies `s` before the install and before the
+//! deletion, and has R.
 // D-NNN
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Environment, NodeId, TraceEvent};
+use ananke_env::{Environment, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::store::mark_store_lost;
@@ -52,10 +62,25 @@ const RIGHT_BYTES: usize = 4 * 1024;
 const WRITES_AFTER: u8 = 20;
 /// How long the run goes on after the loss, before R's keys are read.
 pub const AFTER_THE_LOSS: Duration = Duration::from_secs(8);
-/// How long R may be without a leader after the loss: the most over 100 seeds is 260 ms.
+/// How long R may be without a leader after the loss: the most over 1,000 seeds is 296 ms after a
+/// snapshot and 303 ms after a deletion.
 pub const LED_WITHIN: Duration = Duration::from_millis(500);
+/// How often the node that led P last is asked at most to take `second` off P.
+const ASKS: usize = 10;
 /// How long a node has for the answer to a read.
 const READ_WAIT: Duration = Duration::from_millis(300);
+
+/// A run in the middle: `first` has the split and cut its log at it, `behind` was given P from
+/// after it, and `second` is cut off with the split's entry in its log.
+struct Begun {
+    cluster: Cluster,
+    /// The first record that no step has read.
+    seen: usize,
+    first: u64,
+    second: u64,
+    behind: u64,
+    split: u64,
+}
 
 /// One run in which the node that applied a split first loses its store.
 #[derive(Clone)]
@@ -72,6 +97,9 @@ pub struct FirstCopyLost {
     pub split: u64,
     /// The right half's id.
     pub right: u64,
+    /// What the node that led P last answered to the change of P's voters before it was taken, in a
+    /// run by a deletion.
+    pub refused: Vec<Reply>,
     /// The place of the first record after the loss.
     pub loss: usize,
     /// What a read of each of [`RIGHT_KEYS`] was answered by some node at the end, if by any.
@@ -126,17 +154,24 @@ impl FirstCopyLost {
         })
     }
 
-    /// How long after the loss a node first led R, and which.
+    /// How long after the loss a node first took office in R, and which. Where nobody did because
+    /// the leader of before the loss was another node than `first` and stayed, it is that one, at
+    /// once.
     #[must_use]
     pub fn led(&self) -> Option<(u64, Duration)> {
-        let after = &self.records[self.loss..];
+        let (before, after) = self.records.split_at(self.loss);
         let from = after.first()?.at;
-        after.iter().find_map(|record| match record.event {
+        let leads = |record: &TraceRecord| match record.event {
             TraceEvent::RaftLeader { server, range, .. } if range == self.right => {
-                Some((server, record.at.duration_since(from)))
+                Some((server, record.at))
             }
             _ => None,
-        })
+        };
+        let took = after.iter().find_map(leads);
+        let stayed = before.iter().rev().find_map(leads);
+        let stayed = stayed.filter(|(server, _)| *server != self.first);
+        took.map(|(server, at)| (server, at.duration_since(from)))
+            .or(stayed.map(|(server, _)| (server, Duration::ZERO)))
     }
 
     /// How many of [`RIGHT_KEYS`] were read back with the value that had been acknowledged.
@@ -184,14 +219,8 @@ fn until_cut(cluster: &mut Cluster, seen: &mut usize, id: u64, past: u64) -> u64
     through
 }
 
-/// The run on one seed: `second` is given P from after the split by a snapshot, and then `first`
-/// loses its store.
-///
-/// # Panics
-///
-/// A step of the run did not happen on a live cluster. The message names the seed.
-#[must_use]
-pub fn run_by_a_snapshot(seed: u64, variants: RangeVariants) -> FirstCopyLost {
+/// Steps 1 and 2 of both runs.
+fn begin(seed: u64, variants: RangeVariants) -> Begun {
     let configs = (1..=BOOTSTRAP).map(|id| server_config_of(id, variants, Shape::Overlap));
     let mut cluster = Cluster::with_sim(config(seed), configs, start);
     let first = leader_of_range(&cluster.sim, PARENT);
@@ -243,14 +272,84 @@ pub fn run_by_a_snapshot(seed: u64, variants: RangeVariants) -> FirstCopyLost {
     cluster.sim.heal();
     apart(&mut cluster, first, second);
     apart(&mut cluster, behind, second);
-    let limit = |cluster: &mut Cluster, to: NodeId| {
-        cluster.sim.limit_frames(at_first, to, LEFT_FRAME);
-    };
-    limit(&mut cluster, at_behind);
+    cluster.sim.limit_frames(at_first, at_behind, LEFT_FRAME);
     until_fed(&mut cluster, &mut seen, behind, split);
+    Begun {
+        cluster,
+        seen,
+        first,
+        second,
+        behind,
+        split,
+    }
+}
 
+impl Begun {
+    /// `second` comes back. R's snapshot goes on reaching nobody, from `second` neither once that
+    /// has R.
+    fn let_second_back(&mut self) {
+        let ids = [self.first, self.second, self.behind];
+        let [first, second, behind] = ids.map(|id| self.cluster.node(id).0);
+        self.cluster.sim.heal();
+        for (from, to) in [(first, second), (first, behind), (second, behind)] {
+            self.cluster.sim.limit_frames(from, to, LEFT_FRAME);
+        }
+    }
+
+    /// The last step: `first` crashes here and loses its store, and the network is whole. The
+    /// run goes on for [`AFTER_THE_LOSS`], and then R's keys are read.
+    fn lose_the_first(self) -> FirstCopyLost {
+        let Self {
+            mut cluster,
+            first,
+            second,
+            behind,
+            split,
+            ..
+        } = self;
+        let (seed, at_first) = (cluster.sim.seed(), cluster.node(first).0);
+        let right = super::split_of(&cluster.sim.trace());
+        let (_, right) = right.unwrap_or_else(|| panic!("seed {seed}: P did not split"));
+        cluster.sim.crash(at_first);
+        let loss = cluster.sim.trace_len();
+        cluster.sim.heal();
+        cluster.sim.restart(at_first);
+        let (env, config) = (cluster.sim.env(at_first), cluster.node(first).1);
+        env.clone().spawn("node", async move {
+            mark_store_lost(&env, &config.engine.dir, "lost by the run")
+                .await
+                .expect("the mark is written");
+            let _ = ananke_shard::server::run(env, config).await;
+        });
+        cluster.sim.run_for(AFTER_THE_LOSS);
+        let read = RIGHT_KEYS.map(|key| read(&mut cluster, right, key));
+        FirstCopyLost {
+            seed,
+            first,
+            second,
+            behind,
+            split,
+            right,
+            refused: Vec::new(),
+            loss,
+            read: read.to_vec(),
+            records: cluster.sim.trace(),
+        }
+    }
+}
+
+/// The run on one seed: `second` is given P from after the split by a snapshot, and then `first`
+/// loses its store.
+///
+/// # Panics
+///
+/// A step of the run did not happen on a live cluster. The message names the seed.
+#[must_use]
+pub fn run_by_a_snapshot(seed: u64, variants: RangeVariants) -> FirstCopyLost {
+    let mut run = begin(seed, variants);
+    let (first, second, split) = (run.first, run.second, run.split);
     // 3. `first` cuts its log past what `second` has, and `second` is given P from after that.
-    let records = cluster.sim.trace();
+    let records = run.cluster.sim.trace();
     let has = records.iter().filter_map(|record| {
         let TraceEvent::RaftAppend {
             server,
@@ -264,38 +363,55 @@ pub fn run_by_a_snapshot(seed: u64, variants: RangeVariants) -> FirstCopyLost {
         (server == second).then_some(index)
     });
     let has = has.max().unwrap_or(split);
-    let through = until_cut(&mut cluster, &mut seen, first, has + 1);
-    cluster.sim.heal();
-    limit(&mut cluster, at_behind);
-    limit(&mut cluster, at_second);
-    until_fed(&mut cluster, &mut seen, second, through);
+    let through = until_cut(&mut run.cluster, &mut run.seen, first, has + 1);
+    run.let_second_back();
+    until_fed(&mut run.cluster, &mut run.seen, second, through);
+    run.lose_the_first()
+}
 
-    // 4. `first` loses its store.
-    let right = super::split_of(&cluster.sim.trace());
-    let (_, right) = right.unwrap_or_else(|| panic!("seed {seed}: P did not split"));
-    cluster.sim.crash(at_first);
-    let loss = cluster.sim.trace_len();
-    cluster.sim.heal();
-    cluster.sim.restart(at_first);
-    let (env, config) = (cluster.sim.env(at_first), cluster.node(first).1);
-    env.clone().spawn("node", async move {
-        mark_store_lost(&env, &config.engine.dir, "lost by the run")
-            .await
-            .expect("the mark is written");
-        let _ = ananke_shard::server::run(env, config).await;
+/// The run on one seed: `second` is taken off P and deletes its replica, and then `first` loses
+/// its store.
+///
+/// # Panics
+///
+/// A step of the run did not happen on a live cluster. The message names the seed.
+#[must_use]
+pub fn run_by_a_deletion(seed: u64, variants: RangeVariants) -> FirstCopyLost {
+    let mut run = begin(seed, variants);
+    let (first, second) = (run.first, run.second);
+    // 3. P's voters are `first` and `behind`, on the word of these two. In 49 of 1,000 runs
+    // the node that led P last answers at first that it does not lead. It is asked again.
+    let mut two = vec![first, run.behind];
+    two.sort_unstable();
+    let change = Command::Change {
+        voters: two.clone(),
+    };
+    let mut answers = Vec::new();
+    while answers.last() != Some(&Reply::Outcome(Outcome::Done)) {
+        assert!(answers.len() < ASKS, "seed {seed}: the change: {answers:?}");
+        answers.push(run.cluster.call(PARENT, change.clone()));
+    }
+    let what = "the second node was not taken off P";
+    step_until(&mut run.cluster.sim, &mut run.seen, what, |record| {
+        matches!(&record.event, TraceEvent::RangeDescriptor { range: PARENT, voters, .. }
+            if *voters == two)
     });
-    cluster.sim.run_for(AFTER_THE_LOSS);
-    let read = RIGHT_KEYS.map(|key| read(&mut cluster, right, key));
+    // 4. `second` asks whether it is out, and deletes its replica of P on the answer.
+    run.let_second_back();
+    let what = "nobody told the second node that it is off P";
+    step_until(&mut run.cluster.sim, &mut run.seen, what, |record| {
+        matches!(record.event, TraceEvent::RangeCollectionAnswered { range: PARENT, asker, .. }
+            if asker == second)
+    });
+    let what = "the second node did not delete its replica of P";
+    step_until(&mut run.cluster.sim, &mut run.seen, what, |record| {
+        record.node.map(|node| u64::from(node.get())) == Some(second)
+            && matches!(record.event, TraceEvent::RangeRemoved { range: PARENT, .. })
+    });
+    answers.pop();
     FirstCopyLost {
-        seed,
-        first,
-        second,
-        behind,
-        split,
-        right,
-        loss,
-        read: read.to_vec(),
-        records: cluster.sim.trace(),
+        refused: answers,
+        ..run.lose_the_first()
     }
 }
 

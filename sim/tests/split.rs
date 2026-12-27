@@ -60,12 +60,12 @@ use ananke_raft::ServerId;
 use ananke_raft::apply::Command;
 use ananke_raft::core::{Variant, Variants};
 use ananke_shard::client::RangedRequest;
-use ananke_shard::invariants::{self, FirstCopies, Fold, Judged, found_plainly};
+use ananke_shard::invariants::{self, FirstCopies, Fold, Judged, What, found_plainly};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::shard::moves::placements;
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
-use ananke_sim::split::first_copy::{self, FirstCopyLost, run_by_a_snapshot};
+use ananke_sim::split::first_copy::{self, FirstCopyLost, run_by_a_deletion, run_by_a_snapshot};
 use ananke_sim::split::placeholder::{
     AFTER_THE_LOSS, ANSWERED_WITHIN, Between, LEADER_WITHIN, LONG_STREAM, MOST_OFFICES,
     MOST_OFFICES_LONG, Stood, run_long, run_lost_and_behind, run_two_candidates,
@@ -3462,21 +3462,31 @@ fn both_forms_agree(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     ))
 }
 
-/// The first copy of a right half and a snapshot of P from after the split (SHARD.md §5, #406).
-/// The node that had the split in its log applies it before the install, so R is on two nodes when
-/// the first of them loses its store. R has a leader again within [`first_copy::LED_WITHIN`], and
-/// every write of R's keys that was acknowledged before the split is read back.
-// D-NNN
-#[test]
-fn a_right_half_outlives_the_store_of_the_node_that_split_first() {
+/// How often check 26 had an install or a deletion to judge in the run: a voter of R that was given
+/// P from after the split, or deleted its P, before R's first commit.
+fn judged_by_26(run: &FirstCopyLost) -> usize {
+    let mut fold = FirstCopies::default();
+    run.records.iter().for_each(|record| fold.push(record));
+    fold.judged().1
+}
+
+/// A run of [`first_copy`] with the rule. The node that had the split in its log applies it before
+/// it loses the entry, so R is on two nodes when the first of them loses its store. R has a leader
+/// again within [`first_copy::LED_WITHIN`], and every write of R's keys that was acknowledged
+/// before the split is read back. Check 26 has the third node's install to judge on every seed, and
+/// the answer is in how many runs it had something of the second node's too.
+fn a_right_half_outlives(by: &str, run: fn(u64, RangeVariants) -> FirstCopyLost) -> usize {
     let count = seeds();
     let outcomes = sweep(count, |seed| -> Result<_, String> {
-        let run = run_by_a_snapshot(seed, RangeVariants::correct());
+        let run = run(seed, RangeVariants::correct());
         run.check()?;
         first_copy_stood(&run, &[run.first, run.second])?;
         both_forms_agree(seed, &run.records)?;
         match (run.led(), run.read_back(), run.second_committed()) {
-            (Some((_, led)), read, true) if read == run.read.len() => Ok((led, run.committed())),
+            (Some((_, led)), read, true) if read == run.read.len() => {
+                let refused = run.refused.first().map(|answer| format!("{answer:?}"));
+                Ok((led, run.committed(), refused, judged_by_26(&run)))
+            }
             facts => Err(format!(
                 "seed {seed}: R's leader after the loss, the keys read back and whether the second \
                  node had committed the split: {facts:?}"
@@ -3485,27 +3495,38 @@ fn a_right_half_outlives_the_store_of_the_node_that_split_first() {
     });
     let led = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
     let led = led.unwrap_or_else(|why| panic!("{why}"));
-    let most = led.iter().map(|(led, _)| *led).max().unwrap_or_default();
-    let committed = led.iter().filter(|(_, committed)| *committed).count();
+    let most = led.iter().map(|(led, ..)| *led).max().unwrap_or_default();
+    let committed = led.iter().filter(|(_, committed, ..)| *committed).count();
+    let refused: Vec<&String> = led
+        .iter()
+        .filter_map(|(_, _, one, _)| one.as_ref())
+        .collect();
+    let (times, answers) = (refused.len(), refused.iter().collect::<BTreeSet<_>>());
+    let [one, both] =
+        [1, 2].map(|least| led.iter().filter(|(.., judged)| *judged >= least).count());
     println!(
-        "the first copy's store lost: {count} seeds; R had a leader after {most:?} at most, and in \
-              {committed} runs it had committed an entry before the loss"
+        "the first copy's store lost after {by}: {count} seeds; R had a leader after {most:?} at \
+         most, and in {committed} runs it had committed an entry before the loss; in {times} runs \
+         the change of P's voters was refused at first, by {answers:?}; check 26 judged an \
+         install or a deletion in \
+         {one} runs and two in {both}"
     );
     assert!(
         most <= first_copy::LED_WITHIN,
         "R had no leader for {most:?}"
     );
+    assert_eq!(one as u64, count, "check 26 had nothing to judge");
+    both
 }
 
-/// The same where nobody names the open split (`OpenSplitsUnnamed`). The snapshot takes the split
-/// out of the second node's log unapplied, on every seed, and R was on the first node alone. No
-/// node leads R after the loss, and no key of R is read back.
-// D-NNN
-#[test]
-fn a_right_half_was_lost_with_the_store_of_the_node_that_split_first() {
+/// The same where nobody names the open split (`OpenSplitsUnnamed`). The second node loses the
+/// split's entry unapplied, on every seed, and R was on the first node alone. No node leads R after
+/// the loss, and no key of R is read back. Check 26 names what the second node did, which is a
+/// `deletion` or an install, and then that too few are left.
+fn a_right_half_was_lost(deletion: bool, run: fn(u64, RangeVariants) -> FirstCopyLost) {
     let found = RangeVariants::of(&[RangeVariant::OpenSplitsUnnamed]);
     let outcomes = sweep((seeds() / 10).max(20), |seed| -> Result<(), String> {
-        let run = run_by_a_snapshot(seed, found);
+        let run = run(seed, found);
         first_copy_stood(&run, &[run.first])?;
         let named = run.check().err().unwrap_or_default();
         if !named.contains(Fold::RightHalfMajority.words()) {
@@ -3514,14 +3535,58 @@ fn a_right_half_was_lost_with_the_store_of_the_node_that_split_first() {
             ));
         }
         both_forms_agree(seed, &run.records)?;
+        let found = FirstCopies::found(&run.records);
+        let whats: Vec<&What> = found.iter().map(|wrong| &wrong.what).collect();
+        let second = match whats[..] {
+            [What::Deleted { node }, What::Few { .. }] if deletion => *node,
+            [What::Installed { node, .. }, What::Few { .. }] if !deletion => *node,
+            _ => 0,
+        };
+        if second != run.second {
+            return Err(format!("seed {seed}: check 26 found {found:?}"));
+        }
+        let judged = judged_by_26(&run);
         match (run.led(), run.read_back(), run.second_committed()) {
-            (None, 0, false) if !run.committed() => Ok(()),
+            (None, 0, false) if !run.committed() && judged >= 2 => Ok(()),
             facts => Err(format!(
                 "seed {seed}: R's leader after the loss, the keys read back and whether the second \
-                 node had committed the split: {facts:?}"
+                 node had committed the split: {facts:?}; check 26 judged {judged}"
             )),
         }
     });
     let lost = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
     lost.unwrap_or_else(|why| panic!("{why}"));
+}
+
+/// The first copy of a right half and a snapshot of P from after the split (SHARD.md §5, #406).
+// D-NNN
+#[test]
+fn a_right_half_outlives_the_store_of_the_node_that_split_first() {
+    let both = a_right_half_outlives("a snapshot", run_by_a_snapshot);
+    // The second node's install is over within a step or two, and R can commit before it.
+    assert!(both as u64 * 2 >= seeds(), "{both} installs were judged");
+}
+
+/// The snapshot takes the split out of the second node's log, and nobody has named it.
+// D-NNN
+#[test]
+fn a_right_half_was_lost_with_the_store_of_the_node_that_split_first() {
+    a_right_half_was_lost(false, run_by_a_snapshot);
+}
+
+/// The first copy of a right half and a node that is taken off P and deletes its replica, with the
+/// split unapplied in its log (SHARD.md §5 and §7, #406). It applies the split when it is told, and
+/// deletes P when it asks again, ten election timeouts later. R had committed by then on each of
+/// 1,000 seeds, so check 26 asks nothing of the deletion itself here.
+// D-NNN
+#[test]
+fn a_right_half_outlives_a_deletion_and_the_store_of_the_node_that_split_first() {
+    a_right_half_outlives("a deletion", run_by_a_deletion);
+}
+
+/// The deletion takes the split out of the second node's log, and nobody has named it.
+// D-NNN
+#[test]
+fn a_right_half_was_lost_with_a_deletion_and_the_store_of_the_node_that_split_first() {
+    a_right_half_was_lost(true, run_by_a_deletion);
 }
