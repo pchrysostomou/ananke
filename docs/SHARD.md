@@ -1461,13 +1461,17 @@ every free move slot, in this order:
 - A quarantined replica is moved off its node (Q33): first for the ranges with two of
   them, then for those with one.
   While one waits for a node that is full, nothing less urgent begins, also where a slot is
-  free: it would take the room that the replica waits for (D-NNN).
+  free: it would take the room that the replica waits for (D-NNN). The five rounds in which its
+  range is left alone after a move or a hand-over that came to nothing are such a wait too. A move
+  that was given up and is not known to have ended is none, since nobody knows when it ends.
 - A node being removed (Q8) has every replica moved off.
 - Replicas: take the node holding the most and the node holding the fewest, if they differ
   by at least two; choose a range that has a replica on the first and nothing on the
   second, one that the first does not lead before one that it leads, and then the lowest
   id; move that replica from the first to the second. If there is no such range, the next
-  two nodes are asked.
+  two nodes are asked. A range that the first leads is handed over before it moves, and then to
+  no node that is to go, which would have to hand it on again. Where nobody else is awake, the
+  next range is taken (D-NNN).
 
 No node takes part in more than two moves at once, be it as the one that receives the replica
 or as the one that leads the range and sends it (D-265). Either end costs the node's one
