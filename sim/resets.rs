@@ -14,6 +14,11 @@
 //! [`Resets::of`] tells all of these from the others. It reads the answers themselves, so a
 //! replica that answers 0, or a number that its making did not draw, explains nothing. It is
 //! for runs in which no replica leaves its node: one that comes back has a new number.
+//!
+//! On paper it can blame a correct leader in one order. The answer that an install is done goes
+//! through the leader's `snapshot` task, which can be busy, and an answer to an append does not.
+//! So the first can come to the core behind the second, with a late answer of the placeholder
+//! between them. In a thousand seeds no reset waited for the answer of an install.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -196,7 +201,7 @@ impl Resets {
                             heard.before = Some(before);
                             true
                         }
-                        Some(_) => first || had == Some(*incarnation),
+                        Some(before) => (first && before == 0) || had == Some(*incarnation),
                     };
                     if !explained {
                         resets.unexplained += 1;
@@ -419,6 +424,18 @@ mod tests {
         let first = run.answers(0);
         run.hears(first);
         run.makes(DRAWN);
+        run.turns_to(OTHER);
+        assert_eq!(run.found(), (0, 0, 1));
+    }
+
+    #[test]
+    fn a_replica_that_is_made_twice_explains_nothing() {
+        // The node had a placeholder, but this leader never heard its 0.
+        let mut run = Run::begun();
+        run.makes(DRAWN);
+        let first = run.answers(DRAWN);
+        run.hears(first);
+        run.makes(OTHER);
         run.turns_to(OTHER);
         assert_eq!(run.found(), (0, 0, 1));
     }
