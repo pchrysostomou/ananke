@@ -783,6 +783,9 @@ fn a_merged_range_below_the_one_that_it_took_in_is_seen() {
         shown.len()
     );
     assert_eq!(lineage, shown.len(), "check 18");
+    // As measured over 1,000 seeds: meta on every one, and check 10 on 288, where a client writes in time.
+    assert_eq!(unnamed, shown.len(), "the bound on the meta range");
+    assert!(writes > 0, "check 10 on some seed");
 }
 
 /// **Shape (b) of SHARD.md §10.** One replica of the right range is behind, so the attempt is given up and
@@ -818,8 +821,8 @@ fn a_right_replica_that_is_behind_ends_the_attempt() {
 }
 
 /// A coordinator that takes a majority for all completes the attempt, and the server that was behind takes in
-/// a right range that lacks a write. Check 11 names it on every seed. The clients' history shows it where that
-/// server answers the read.
+/// a right range that lacks a write. Check 11 names it on every seed, and so does the clients' history: that server
+/// answers the read.
 // D-NNN
 #[test]
 fn a_merge_before_every_right_replica_has_come_to_the_freeze_is_seen() {
@@ -845,5 +848,6 @@ fn a_merge_before_every_right_replica_has_come_to_the_freeze_is_seen() {
          {answered}; the clients' history shows a lost write on {lost}",
         shown.len()
     );
-    assert!(lost > 0, "a lost write is read on some seed");
+    // As measured over 1,000 seeds.
+    assert_eq!(lost, shown.len(), "the lost write is read on every seed");
 }
