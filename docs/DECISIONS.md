@@ -50576,7 +50576,9 @@ clock once another server could win. Two cases get the longer bound although a f
 server with a shorter log than the slow one's can be elected by the vote of a voter without a replica, and the slow one
 then acknowledges its entries. And where the node without a replica has the slow clock, got the range that was split by a
 snapshot from behind the split and alone can win it, a fast leader of the right half could bring the replica. A range
-whose clients asked for a write that no leader took is still in no history (issue #197).
+whose clients asked for a write that no leader took is still in no history (issue #197). No run that this bound judges has a merge
+in it, and the reading follows splits alone: behind a merge it would ask the range that has ended for its keys, and count by the
+servers of the range that this one was split from. It has to learn the merge before a sweep has both.
 
 Decided under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).

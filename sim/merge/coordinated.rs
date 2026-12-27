@@ -24,12 +24,13 @@ use crate::split::watch;
 
 /// How many ticks a coordinator waits, and the leader of a frozen range until it asks: a second.
 ///
-/// Every replica of the right range was frozen 142 ms after the begin in the median of 1,000 runs in
-/// which nothing goes wrong, and after 481 ms at most. Half a second leaves no room for the question to
-/// each of them that comes then, nor for a lost leader: the merge's task goes on to the next server only
-/// every 100 ms, and with a leader lost at the begin 66 of 2,000 attempts were given up before they had
-/// frozen anything. At a second none of 2,000 was. Two seconds gained nothing over 200 seeds and kept the
-/// range frozen a second longer.
+/// When it was chosen, every replica of the right range was frozen 142 ms after the begin in the median of
+/// 1,000 runs in which nothing goes wrong, and after 481 ms at most. Since then a coordinator asks again
+/// after two ticks, and it is 62 ms and 163 ms. Half a second left no room for the question to each of them
+/// that comes then, nor for a lost leader: the merge's task goes on to the next server only every 100 ms,
+/// and with a leader lost at the begin 66 of 2,000 attempts were given up before they had frozen anything.
+/// At a second none of 2,000 was. Two seconds gained nothing over 200 seeds and kept the range frozen a
+/// second longer.
 pub const WAIT: NonZeroU64 = NonZeroU64::new(100).unwrap();
 /// The most that one step of an attempt may take before the run is given up as stuck.
 pub(super) const STUCK: Duration = Duration::from_secs(10);
