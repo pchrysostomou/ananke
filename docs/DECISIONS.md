@@ -50319,9 +50319,9 @@ and a snapshot's staging directory have no log of their own when their manifest 
   999 meets it (run 52154957835).
 
 **What it changes.** 20,800 runs, 200 seeds of each of 104 families, were made twice in one binary, with and without the two rules (run
-52156837208). 67 differ, each first at a flush that waits for the log. None of these runs came to an open that the second rule decides. All
-others are the same record for record. Without the rules the runs are those of the head before this change: 18,400 of them were compared with
-its own (runs 52150066182 and 52150877487).
+52156837208). 67 differ, each first at a flush that waits for the log. None of them differs first at an open that the second rule decides.
+All others are the same record for record. Without the rules the runs are those of the head before this change: 18,400 of them were compared
+with its own (runs 52150066182 and 52150877487).
 
 One pin had the second fault for its cause. A crash of seed 233 of the node, under a known-broken variant, tears the first record of node
 1's log, and the store was refused (D-252). It is the only refusal that the first thousand seeds of that sweep have come to, so the check on
