@@ -31,6 +31,14 @@ pub const WAIT: Duration = Duration::from_secs(3);
 /// How many moves may be under way at once: what the rebalancers here are given (Q30).
 pub const AT_ONCE: usize = 4;
 
+/// How long the rebalancers have been at work at the latest when range 0's leader is struck. In this time
+/// [`AT_ONCE`] changes were in flight for 215 ms or more in each of 300 runs, all of them of the first
+/// four moves. Later on some runs never have so many at once (52118960966).
+const SOON: Duration = Duration::from_secs(1);
+
+/// How far apart the moments are of which the seed picks one for that strike.
+const MOMENT: Duration = Duration::from_millis(1);
+
 /// What happens to the cluster while its replicas move. A node that goes away is away for [`AWAY`],
 /// but for the one of [`Shape::Destination`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,11 +64,6 @@ pub enum Shape {
 }
 
 impl Shape {
-    /// Whether it strikes the node that leads range 0, with [`AT_ONCE`] moves in flight.
-    const fn strikes_the_office(self) -> bool {
-        matches!(self, Self::Office | Self::Crash | Self::Back)
-    }
-
     /// Whether that node crashes.
     const fn crashes_the_office(self) -> bool {
         matches!(self, Self::Crash | Self::Back)
@@ -124,7 +127,7 @@ pub struct Grown {
     /// Its shape.
     pub shape: Shape,
     /// The move that its shape struck. A calm run has none. Where the shape strikes the node that
-    /// leads range 0, it is the last one that a leader took before.
+    /// leads range 0, it is the one of those in flight that was begun last.
     pub struck: Option<Struck>,
     /// Its trace.
     pub records: Vec<TraceRecord>,
@@ -134,9 +137,9 @@ pub struct Grown {
     pub calm: Instant,
 }
 
-/// The run of `seed`, which goes on for `afterwards` once nothing is done to it any more.
-#[must_use]
-pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duration) -> Grown {
+/// The cluster of `seed`, as it is until something is done to it: the driver has registered nodes 4 and
+/// 5, and the rebalancers begin after [`WAIT`].
+fn cluster(seed: u64, variants: RangeVariants) -> Driver {
     let mut simulation = SimConfig::new(seed);
     simulation.fs.latency_min = Duration::from_micros(100);
     simulation.fs.latency_max = Duration::from_millis(2);
@@ -151,10 +154,23 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         });
         config
     });
-    let began = Instant::ZERO + WAIT;
     let mut driver = Driver::new(Cluster::with_sim(simulation, configs, start));
     driver.register_the_others();
-    let struck = (shape != Shape::Calm).then(|| strike(&mut driver, shape));
+    driver
+}
+
+/// The run of `seed`, which goes on for `afterwards` once nothing is done to it any more.
+#[must_use]
+pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duration) -> Grown {
+    let began = Instant::ZERO + WAIT;
+    let mut driver = cluster(seed, variants);
+    let struck = match shape {
+        Shape::Calm => None,
+        Shape::Leader | Shape::Destination => Some(strike(&mut driver, shape)),
+        Shape::Office | Shape::Crash | Shape::Back => {
+            Some(strike_the_office(&mut driver, variants))
+        }
+    };
     if let Some(Struck { node, .. }) = struck {
         let crashes = shape != Shape::Office;
         driver.leaves(node, crashes);
@@ -174,17 +190,57 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
     }
 }
 
+/// Lets the run go on until [`AT_ONCE`] changes are in flight, and gives the node that leads range 0
+/// then. Nothing has been done to the cluster before, so another run of the same seed has them at the
+/// same moments. That one goes first, and the seed picks one of its moments within [`SOON`]. So every
+/// run reaches its point, and the changes stand elsewhere in each: just taken, half fed, about to end,
+/// or two of them just taken after two others have ended.
+fn strike_the_office(driver: &mut Driver, variants: RangeVariants) -> Struck {
+    let seed = driver.cluster.sim.seed();
+    let began = Instant::ZERO + WAIT;
+    let mut before = cluster(seed, variants);
+    let soon = (began + SOON).duration_since(before.now());
+    before.cluster.sim.run_for(soon);
+    let changes = Changes::of(&before.cluster.sim.trace());
+    let moments = SOON.as_millis() / MOMENT.as_millis();
+    let moments = (0..u32::try_from(moments).expect("small")).map(|n| began + MOMENT * n);
+    let four = |at: &Instant| changes.in_flight(*at).len() == AT_ONCE;
+    let moments: Vec<Instant> = moments.filter(four).collect();
+    assert!(
+        !moments.is_empty(),
+        "seed {seed}: {} changes in flight at once within {SOON:?}, not {AT_ONCE}",
+        changes.most_at_once(began)
+    );
+    // So that seeds in a row strike far apart.
+    let pick = usize::try_from(seed).expect("small") * 37 % moments.len();
+    let rest = moments[pick].duration_since(driver.now());
+    driver.cluster.sim.run_for(rest);
+    driver.look();
+    let records = driver.cluster.sim.trace();
+    let in_flight = Changes::of(&records).in_flight(driver.now());
+    assert_eq!(
+        in_flight.len(),
+        AT_ONCE,
+        "seed {seed}: two runs of it differ"
+    );
+    let moves = moves_of(&records).into_iter().rev();
+    let last = moves
+        .filter(|moved| in_flight.contains_key(&moved.range))
+        .max_by_key(|moved| moved.began)
+        .expect("a rebalancer asked for them");
+    Struck {
+        node: driver.leader(0),
+        range: last.range,
+        to: last.to,
+        at: driver.now(),
+    }
+}
+
 /// Lets the run go on until a move stands as `shape` strikes it. It looks at the trace every
 /// [`LOOK`], which is less than a message takes.
 fn strike(driver: &mut Driver, shape: Shape) -> Struck {
     let end = driver.now() + Duration::from_secs(10);
     let mut moves: BTreeMap<u64, u64> = BTreeMap::new();
-    // The moves in flight, and whether a leader has taken the change. The office is struck as soon as
-    // it has begun so many, by the seed. The first four are begun at once, and the next ones as soon
-    // as one is over, so the changes stand at different points.
-    let mut in_flight: BTreeMap<u64, bool> = BTreeMap::new();
-    let mut begun = 0;
-    let least = AT_ONCE as u64 + driver.cluster.sim.seed() % 5;
     loop {
         let read = driver.read;
         driver.look();
@@ -199,39 +255,11 @@ fn strike(driver: &mut Driver, shape: Shape) -> Struck {
                 to,
                 at: driver.now(),
             };
-            match &record.event {
-                TraceEvent::RebalanceMove { range, phase, .. } => {
-                    if *phase == RebalancePhase::Began {
-                        begun += 1;
-                        in_flight.insert(*range, false);
-                    } else {
-                        in_flight.remove(range);
-                    }
-                }
-                TraceEvent::RaftChangeAccepted { range, .. } => {
-                    in_flight.entry(*range).and_modify(|taken| *taken = true);
-                }
-                TraceEvent::RaftConfig {
-                    range, old, joint, ..
-                } if !joint && moves.get(range).is_some_and(|to| old.contains(to)) => {
-                    in_flight.remove(range);
-                }
-                _ => {}
-            }
-            let taken = in_flight.values().filter(|taken| **taken).count();
             let to = |range: &u64| moves.get(range).copied().filter(|_| node != root);
             let found = match (&record.event, shape) {
                 (TraceEvent::RaftChangeAccepted { range, .. }, Shape::Leader) => to(range)
                     .filter(|to| *to != node)
                     .map(|to| struck(*range, to)),
-                (TraceEvent::RaftChangeAccepted { range, .. }, shape)
-                    if shape.strikes_the_office() && taken == AT_ONCE && begun >= least =>
-                {
-                    moves.get(range).map(|to| Struck {
-                        node: root,
-                        ..struck(*range, *to)
-                    })
-                }
                 (TraceEvent::RangeReplicaCreated { range, .. }, Shape::Destination) => to(range)
                     .filter(|to| *to == node)
                     .map(|to| struck(*range, to)),
@@ -257,6 +285,48 @@ fn strike(driver: &mut Driver, shape: Shape) -> Struck {
         assert!(driver.now() < end, "seed {seed}: no move for {shape:?}");
         driver.cluster.sim.run_for(LOOK);
     }
+}
+
+/// The moves that the rebalancers of `records` began, in order, each with its end.
+fn moves_of(records: &[TraceRecord]) -> Vec<Moved> {
+    let mut moves: Vec<Moved> = Vec::new();
+    for record in records {
+        let (
+            Some(node),
+            TraceEvent::RebalanceMove {
+                range,
+                from,
+                to,
+                phase,
+            },
+        ) = (record.node, &record.event)
+        else {
+            continue;
+        };
+        let moved = Moved {
+            by: u64::from(node.get()),
+            range: *range,
+            from: *from,
+            to: *to,
+            began: record.at,
+            ended: None,
+        };
+        if *phase == RebalancePhase::Began {
+            moves.push(moved);
+            continue;
+        }
+        let open = moves.iter_mut().rev().find(|open| {
+            let same = Moved {
+                began: open.began,
+                ..moved
+            };
+            **open == same
+        });
+        if let Some(open) = open {
+            open.ended = Some((record.at, *phase));
+        }
+    }
+    moves
 }
 
 impl Grown {
@@ -292,44 +362,7 @@ impl Grown {
     /// The moves that the rebalancers began, in order, each with its end.
     #[must_use]
     pub fn moves(&self) -> Vec<Moved> {
-        let mut moves: Vec<Moved> = Vec::new();
-        for record in &self.records {
-            let (
-                Some(node),
-                TraceEvent::RebalanceMove {
-                    range,
-                    from,
-                    to,
-                    phase,
-                },
-            ) = (record.node, &record.event)
-            else {
-                continue;
-            };
-            let moved = Moved {
-                by: u64::from(node.get()),
-                range: *range,
-                from: *from,
-                to: *to,
-                began: record.at,
-                ended: None,
-            };
-            if *phase == RebalancePhase::Began {
-                moves.push(moved);
-                continue;
-            }
-            let open = moves.iter_mut().rev().find(|open| {
-                let same = Moved {
-                    began: open.began,
-                    ..moved
-                };
-                **open == same
-            });
-            if let Some(open) = open {
-                open.ended = Some((record.at, *phase));
-            }
-        }
-        moves
+        moves_of(&self.records)
     }
 
     /// The hand-overs that the rebalancers decided.
