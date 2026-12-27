@@ -49945,12 +49945,16 @@ node that cannot open the store of R that it was sent counted as one that has R,
 - **The sweep comes neither to the fault nor to the rule.** Over 1,000 seeds of it 4,905 splits took effect ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096895133), before D-259 to
   D-261 were joined). No right half was left to fewer nodes than a majority, by copy or by a log that still has `s`, with the rule or
   without, and no sender was told to wait. From a split to R's first commit it takes 48 ms at the median and 1.3 s at the most.
-- **The rates.** Of the shares that the tests print, with the rule and without, none fell by three standard errors: the correct sweeps'
-  ([now](https://github.com/pchrysostomou/ananke/actions/runs/52039085957), [before](https://github.com/pchrysostomou/ananke/actions/runs/52110154970)) and each variant's ([now](https://github.com/pchrysostomou/ananke/actions/runs/52108255306), [before](https://github.com/pchrysostomou/ananke/actions/runs/52107554150)). The largest fall is 2.3: a placeholder's rejection is sent back on 75 of 1,000 seeds,
-  before on 105 (D-180). Nobody has found a cause in the rule, which no seed of this sweep comes to. Among 71 shares chance gives about
-  one fall of this size. All of this was counted before the join. No floor was lowered, and on this tree none is missed at 1,000 seeds.
-- **Costs.** A split writes one record more in a write that it makes anyway, and its end writes it again without a sync. A stream of a
-  range with an open split is 24 bytes longer for each file and split. One that waits gives its place to another after D-238's patience.
+- **The rates.** The sweeps and the variants on the joined tree at 1,000 seeds, with the rule ([now](https://github.com/pchrysostomou/ananke/actions/runs/52118949326)) and with it off
+  ([before](https://github.com/pchrysostomou/ananke/actions/runs/52127329318)). Both print the same 222 shares, and 109 of them are neither none nor all of the seeds in both. But for the wait named
+  under "Costs", one fell by two standard errors and one rose by as much: a placeholder's rejection is sent back on 79 seeds, before
+  on 105 (D-180), and check 8 excuses a restatement on 176, before on 142. Among 109 chance gives about five of this size. No floor was
+  lowered, and none is missed at 1,000 seeds. Only tests of pinned seeds were red, eleven with the rule and eighteen without it. The
+  eleven are settled below since, and the eighteen ask by now for what the runs with the rule show.
+- **Costs.** A split writes one record more in a write that it makes anyway, and its end writes it again without a sync. P is held for
+  that write, so a job of P can wait for it: by reading, that is why on 15 of the 1,000 seeds a job waited for its range's hold, 2.3 ms
+  at the most, and without the rule on none. A stream of a range with an open split is 24 bytes longer for each file and split. One that
+  waits gives its place to another after D-238's patience.
 
 ### Pins
 
