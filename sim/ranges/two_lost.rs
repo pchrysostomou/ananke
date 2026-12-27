@@ -39,8 +39,9 @@ fn led_by_the_one_that_stays(run: &mut Run, range: u64) -> Result<(), String> {
     run.not_built(format!("node {STAYS} does not lead range {range}"))
 }
 
-/// Has `STAYS` asked for one voter of [`RANGE`] on a node that it does not know, after the other two
-/// have lost their stores. Gives the time from the request until the range is on its new voters.
+/// Has `STAYS` asked for one voter of the first user range on a node that it does not know, after the
+/// other two have lost their stores. Gives the time from the request until the range is on its new
+/// voters.
 ///
 /// Then range 0's leader is asked what else it might answer. Where a node is it tells every node that
 /// asks, and says nothing of whether that node is to go. That it has no record of a node, which range

@@ -339,7 +339,8 @@ fn take_out(driver: &mut Driver, node: u64) -> Gone {
     };
     let read = driver.read;
     let address = server_addr(node);
-    let is_to_go = Bytes::from(format!("draining {address}"));
+    // The second change of its record: it was added once.
+    let is_to_go = Bytes::from(format!("draining {address} 2"));
     assert_eq!(
         driver.cluster.call(ROOT_RANGE, remove(node, address)),
         Reply::Outcome(Outcome::Value(Some(is_to_go))),
