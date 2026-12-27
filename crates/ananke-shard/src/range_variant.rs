@@ -79,8 +79,10 @@
 //!   [`RangeVariant::SpanBeforeRecord`] the server's.
 //!   [`RangeVariant::RebalancerIgnoresTheCap`] counts nothing that is in flight, and is the
 //!   instrument of the check of the cap on moves (D-NNN).
+//!   [`RangeVariant::RebalancerIgnoresDrains`] and [`RangeVariant::RebalancerIgnoresQuarantine`]
+//!   take a node that is to go, and one that lost its store, for any other (D-NNN).
 //!
-//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the twenty
+//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the twenty-two
 //! instruments beside them are more than a `u32` has bits for, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
 //! reach no wire frame and no trace event (D-045), so the numbering is free to change;
@@ -497,6 +499,16 @@ pub enum RangeVariant {
     /// moves as if none were under way. Outside §10's count.
     // PROPOSED(D-NNN)
     RebalancerIgnoresTheCap,
+    /// The rebalancer takes a node that an operator is taking out for one that stays (SHARD.md §7,
+    /// Q8). It moves nothing off it for that reason, and gives it replicas and leaders until it has
+    /// its share. Outside §10's count.
+    // PROPOSED(D-NNN)
+    RebalancerIgnoresDrains,
+    /// The rebalancer takes a node whose store was lost and built anew for any other (SHARD.md §7,
+    /// Q33). The replicas there, which may not vote, wait among all others for their turn, and the
+    /// node keeps its share of them. Outside §10's count.
+    // PROPOSED(D-NNN)
+    RebalancerIgnoresQuarantine,
 }
 
 impl RangeVariant {
@@ -546,6 +558,8 @@ impl RangeVariant {
         RangeVariant::ReplicaForgetsPromise,
         RangeVariant::VoteRequestNotKept,
         RangeVariant::RebalancerIgnoresTheCap,
+        RangeVariant::RebalancerIgnoresDrains,
+        RangeVariant::RebalancerIgnoresQuarantine,
         RangeVariant::RebalancerIgnoresLeaders,
     ];
 
@@ -636,6 +650,8 @@ impl RangeVariant {
             RangeVariant::ReplicaForgetsPromise => 1 << 42,
             RangeVariant::VoteRequestNotKept => 1 << 43,
             RangeVariant::RebalancerIgnoresTheCap => 1 << 47,
+            RangeVariant::RebalancerIgnoresDrains => 1 << 58,
+            RangeVariant::RebalancerIgnoresQuarantine => 1 << 59,
         }
     }
 
@@ -689,7 +705,9 @@ impl RangeVariant {
             | RangeVariant::PlaceholderVoteNotDurable
             | RangeVariant::ReplicaForgetsPromise
             | RangeVariant::VoteRequestNotKept
-            | RangeVariant::RebalancerIgnoresTheCap => false,
+            | RangeVariant::RebalancerIgnoresTheCap
+            | RangeVariant::RebalancerIgnoresDrains
+            | RangeVariant::RebalancerIgnoresQuarantine => false,
         }
     }
 
@@ -742,6 +760,8 @@ impl RangeVariant {
             RangeVariant::ReplicaForgetsPromise => "ReplicaForgetsPromise",
             RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
             RangeVariant::RebalancerIgnoresTheCap => "RebalancerIgnoresTheCap",
+            RangeVariant::RebalancerIgnoresDrains => "RebalancerIgnoresDrains",
+            RangeVariant::RebalancerIgnoresQuarantine => "RebalancerIgnoresQuarantine",
         }
     }
 }
@@ -889,9 +909,9 @@ mod tests {
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address,
-        // D-230's one for an answer without a route, and D-251's four for a placeholder's
-        // vote, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 45);
+        // D-230's one for an answer without a route, D-251's four for a placeholder's
+        // vote, and D-NNN's three for the rebalancer, none of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 47);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -946,6 +966,8 @@ mod tests {
                 "ReplicaForgetsPromise",
                 "VoteRequestNotKept",
                 "RebalancerIgnoresTheCap",
+                "RebalancerIgnoresDrains",
+                "RebalancerIgnoresQuarantine",
             ],
             "the range layer's instruments outside §10's count"
         );

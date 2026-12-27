@@ -383,6 +383,48 @@ fn replaced(shape: grown::Shape) {
     verdict(&runs).expect("what may not vote is replaced first and the others rest");
 }
 
+/// `RebalancerIgnoresDrains`: the node that an operator takes out gets replicas until it has its share,
+/// and the check of the drain says so, whatever another check says of the same run.
+#[test]
+fn a_rebalancer_that_ignores_drains_is_caught() {
+    ignored(
+        RangeVariant::RebalancerIgnoresDrains,
+        grown::Shape::Drain,
+        |report| report.emptied().err(),
+        "a move to the node that is to go",
+    );
+}
+
+/// `RebalancerIgnoresQuarantine`: replicas are evened out while some that may not vote wait, and the
+/// check of the order says so, whatever another check says of the same run.
+#[test]
+fn a_rebalancer_that_ignores_quarantine_is_caught() {
+    ignored(
+        RangeVariant::RebalancerIgnoresQuarantine,
+        grown::Shape::Store,
+        |report| report.replaced().err(),
+        "and range",
+    );
+}
+
+/// The runs of `shape` with a policy that ignores something: `check` says `words` of each.
+fn ignored(
+    variant: RangeVariant,
+    shape: grown::Shape,
+    check: fn(&grown::Grown) -> Option<String>,
+    words: &str,
+) {
+    let runs = sweep(grown_share(), |seed| {
+        let variants = RangeVariants::of(&[variant]);
+        let said = check(&grown::run(seed, shape, variants, GROWN_BOUND + REST));
+        println!("I {variant:?} {seed} {said:?}");
+        let named = said.as_ref().is_some_and(|said| said.contains(words));
+        let why = || format!("seed {seed}: {said:?}");
+        named.then_some(()).ok_or_else(why)
+    });
+    verdict(&runs).expect("the check names the policy that ignores it");
+}
+
 /// `RebalancerIgnoresTheCap`: nothing in flight counts, so every round fills every slot, and the
 /// check of the cap says so, whatever another check says of the same run. Two empty nodes with two
 /// moves each are four at once in any case, so a rebalancer that forgot the cap alone, and not what a

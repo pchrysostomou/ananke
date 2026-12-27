@@ -47,6 +47,16 @@ fn the_root_retains_a_draining_nodes_address_across_restart() {
     assert_eq!(cluster.call(ROOT_RANGE, lookup.clone()), active);
     assert_eq!(cluster.call(ROOT_RANGE, remove(4, addr)), draining);
     assert_eq!(cluster.call(ROOT_RANGE, remove(4, addr)), draining);
+    // No operator can move a replica there any more.
+    let key = Bytes::from_static(b"k0");
+    let located = cluster.call(META_RANGE, Command::Lookup { key });
+    let Reply::Outcome(Outcome::Value(Some(located))) = located else {
+        panic!("meta has no descriptor of the first range");
+    };
+    let located = ananke_shard::descriptor::RangeDescriptor::decode(located).unwrap();
+    let refused = start_move(&mut cluster, located, 1, 4);
+    cluster.sim.run_for(Duration::from_millis(300));
+    assert_eq!(*refused.lock().unwrap(), Some(MoveResult::Ineligible));
     cluster.restart();
     assert_eq!(cluster.call(ROOT_RANGE, lookup), draining);
     assert_eq!(

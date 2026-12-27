@@ -2542,6 +2542,13 @@ moves in flight across the cluster and two per node. For the variant nothing in 
 every round fills every slot. The check of the cap in `sim/balance.rs` names the first moment at
 which one rebalancer has a fifth move under way.
 
+Two more take a node that all replicas are to leave for any other node (D-NNN). For
+`RebalancerIgnoresDrains` it is one that an operator is taking out (Q8): the node still gets
+replicas after the command, and `Grown::emptied` in `sim/balance/grown.rs` names the first such
+move. For `RebalancerIgnoresQuarantine` it is one whose store was lost and built anew (Q33): replicas
+are evened out while some that may not vote wait, and `Grown::replaced` names the first move that
+goes before one of those.
+
 The checks about time in §8 are bounds, not properties: chosen so the correct system
 never trips them over ten thousand seeds, as RAFT.md §5 chooses its own. A bound the
 correct system trips is a model error to fix, not a bound to widen (D-030, D-039;

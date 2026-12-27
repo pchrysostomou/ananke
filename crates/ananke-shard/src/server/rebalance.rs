@@ -329,10 +329,7 @@ impl<E: Environment> Rebalancer<E> {
         timeout: Duration,
         nonce: u64,
     ) -> Self {
-        let ignores = RangeVariant::RebalancerIgnoresLeaders;
-        let leaders = !host.range_variants.contains(ignores);
-        let ignores = RangeVariant::RebalancerIgnoresTheCap;
-        let counts = !host.range_variants.contains(ignores);
+        let knows = |ignores| !host.range_variants.contains(ignores);
         Self {
             env: host.env.clone(),
             id: host.id,
@@ -345,8 +342,10 @@ impl<E: Environment> Rebalancer<E> {
             timeout,
             settings: Settings {
                 moves: config.moves,
-                leaders,
-                counts,
+                leaders: knows(RangeVariant::RebalancerIgnoresLeaders),
+                counts: knows(RangeVariant::RebalancerIgnoresTheCap),
+                drains: knows(RangeVariant::RebalancerIgnoresDrains),
+                quarantine: knows(RangeVariant::RebalancerIgnoresQuarantine),
                 ..Settings::default()
             },
             never_retried: host.range_variants.contains(RangeVariant::MoveNeverRetried),
@@ -851,6 +850,9 @@ mod tests {
             assert_eq!(round(&mut memory, others, pending, answer, true), []);
         }
         assert_eq!(round(&mut memory, others, None, nothing(), true), []);
+        // A move that the network had held back brought it a replica after all.
+        assert_eq!(round(&mut memory, [1, 2, 4], None, nothing(), true), []);
+        assert_eq!(round(&mut memory, others, None, nothing(), true), [to]);
         assert_eq!(round(&mut memory, others, None, nothing(), false), []);
         assert_eq!(round(&mut memory, others, None, nothing(), true), [to]);
     }

@@ -21,6 +21,7 @@
 // D-241
 // PROPOSED(D-NNN): what one node takes on at once, and that nothing which has to go waits for it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::RangeState;
@@ -229,6 +230,28 @@ pub struct Settings {
     /// `RebalancerIgnoresTheCap`, a broken policy: every step fills every slot.
     // PROPOSED(D-NNN)
     pub counts: bool,
+    /// Whether the policy knows a node that is to go from one that stays. `false` is
+    /// `RebalancerIgnoresDrains`, a broken policy.
+    // PROPOSED(D-NNN)
+    pub drains: bool,
+    /// Whether it knows a node whose store was lost and built anew from any other. `false` is
+    /// `RebalancerIgnoresQuarantine`, a broken policy.
+    // PROPOSED(D-NNN)
+    pub quarantine: bool,
+}
+
+impl Settings {
+    /// What the policy goes by: all of `view`, but for what a broken policy does not know.
+    fn seen<'a>(&self, view: &'a View) -> Cow<'a, View> {
+        let mut seen = Cow::Borrowed(view);
+        if !(self.drains && self.quarantine) {
+            for node in seen.to_mut().nodes.values_mut() {
+                node.draining &= self.drains;
+                node.reseeded &= self.quarantine;
+            }
+        }
+        seen
+    }
 }
 
 impl Default for Settings {
@@ -239,6 +262,8 @@ impl Default for Settings {
             transfers: 1,
             leaders: true,
             counts: true,
+            drains: true,
+            quarantine: true,
         }
     }
 }
@@ -270,7 +295,8 @@ pub enum Action {
 /// nothing that can begin before something under way has ended.
 #[must_use]
 pub fn step(view: &View, settings: &Settings) -> Vec<Action> {
-    let mut plan = Plan::new(view, settings);
+    let view = settings.seen(view);
+    let mut plan = Plan::new(&view, settings);
     while plan.slots > 0 && plan.next_move() {}
     while settings.leaders && plan.transfers > 0 && plan.even_leaders() {}
     plan.actions
