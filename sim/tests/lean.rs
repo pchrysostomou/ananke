@@ -92,8 +92,10 @@ fn a_run_of_each_sweep_is_the_same_with_a_lean_trace() {
 
 /// Ten broken variants, one of them on two systems. Each is caught on one of the first seeds, and
 /// wherever it is caught or not, the lean trace has the same verdict in the same words. The timer
-/// check catches [`Variant::ResetTimerOnAnyRpc`] and check 13 catches
-/// [`RangeVariant::JointBeforeCaughtUp`]: the two checks that read a summary.
+/// check catches [`Variant::ResetTimerOnAnyRpc`] by what it reads in a summary. Check 13 catches
+/// [`RangeVariant::JointBeforeCaughtUp`] by the leader's own records and before it looks at an
+/// answer. That it reads the answers in a summary is held by the same move with nothing broken, in
+/// the test above, and by the hand-written runs of sim/answers.rs, asked in both forms.
 #[test]
 fn a_broken_variant_is_caught_the_same_on_a_lean_trace() {
     let (node, range) = (NodeVariants::correct(), RangeVariants::correct());

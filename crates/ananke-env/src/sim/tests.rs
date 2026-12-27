@@ -2502,8 +2502,7 @@ fn a_node_that_leaves_a_running_simulation_for_good_replays() {
 
 /// The length of a run is guessed from its nodes, its ranges and its time. With one range it is
 /// the number that the scenarios with pinned traces were given, so none of them moves. With more
-/// it is never below what was measured: change points for a run shorter than the real one would
-/// all fall into its first part.
+/// it is not below what was measured, so a run has at most depth - 1 change points on average.
 // D-NNN
 #[test]
 fn the_hint_for_a_runs_length_counts_its_ranges() {

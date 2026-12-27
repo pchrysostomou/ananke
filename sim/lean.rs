@@ -237,7 +237,8 @@ pub fn same_run(whole: &[TraceRecord], lean: &[TraceRecord]) -> Result<(), Strin
 
 /// What a lean trace kept of a frame that its bytes do not say, in words. The bytes are read here
 /// by themselves and not through [`said_of`], so that a summary which leaves a message out, or says
-/// anything else of one, is found.
+/// anything else of one, is found. Shared with [`sum_up`] are the decoders, [`ends_a_snapshot`] and
+/// [`Message::answers_an_earlier_term`]: a mistake in one of these is in both.
 fn summary_differs(bytes: &Payload, kept: &Payload) -> Option<String> {
     let messages = messages_of(bytes);
     let sent = messages.len();
