@@ -2069,7 +2069,7 @@ fn an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once() {
 /// and a message of its leader tells it the vote's term.
 // D-255
 #[test]
-fn a_vote_given_behind_an_old_replica_binds_the_replica_that_comes_after_it() {
+fn a_node_votes_in_a_range_that_an_old_replica_still_keeps_off_it() {
     let shape = Shape::PromiseInTheWay;
     let did = correct(shape, Report::promise_in_the_way);
     let count = |what| did.iter().filter(|did| **did == what).count();

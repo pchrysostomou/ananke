@@ -48131,8 +48131,9 @@ above. What follows held on all of 1,000 seeds, and the test's bounds on
 
 - **#220 itself.** R's leader loses its store, another voter is behind the split, and the one that is left has R. It leads R 149 ms after
 the loss at the median and 206 ms at most, with a placeholder's vote. A client's first write to R is answered after 574 ms at the median and
-766 ms at most. On the 10,000 seeds the longest are 208 ms and 806 ms. The test asserts 500 ms and 1,500 ms. Under `PlaceholderNeverVotes` R
-has no leader in the eight seconds that the run goes on.
+766 ms at most. On the 10,000 seeds the longest are 208 ms and 806 ms, and on the tree that joins D-249 to D-254 209 ms and 777 ms ([the
+night](https://github.com/pchrysostomou/ananke/actions/runs/52097981830)). The test asserts 500 ms and 1,500 ms. Under
+`PlaceholderNeverVotes` R has no leader in the eight seconds that the run goes on.
 - **A vote that is lost.** Two candidates ask one placeholder in one term, with a restart of its node between them, or the split's apply.
 The correct node votes for the first alone. Under `PlaceholderVoteNotDurable` and `ReplicaForgetsPromise` two servers lead R in one term.
 Under the second one, on 8 of the 1,000 seeds, the first of the two led before the crash. On seed 83 node 1 led term 2 by the vote of node 2's
@@ -48264,9 +48265,15 @@ its store ([run](https://github.com/pchrysostomou/ananke/actions/runs/5198451258
 model finds the order, and no sweep has shown it. No rule of this entry rests on that number.
 
 **Amended by D-255.** A directed run has a vote before an install now: an old replica stands in the way of R's first
-snapshot, and the node votes for R before it has a replica. It does not show the loss of that vote at the install either,
-for the reason given above. Two more tests of the host hold the vote, through a refused snapshot and through the deletion
-of the old replica.
+snapshot, and the node votes for R before it has a replica. It does not show the loss of that vote at the install
+either: the stream brings the leader's term again, and nobody else asks for a vote in it. Two more tests of the host
+hold the vote, through a refused snapshot and through the deletion of the old replica.
+
+**Seen later, on 27 December.** On the tree that joins D-249 to D-254 one range on one of 10,000 seeds still ends with
+nobody who can lead it ([the night](https://github.com/pchrysostomou/ananke/actions/runs/52097981830)). Before this
+decision it was 175 ranges on 134 seeds ([the night](https://github.com/pchrysostomou/ananke/actions/runs/52093981034)).
+The sweep did not print its seed, since it named only the ranges that a client had written to on a seed that is
+scheduled uniformly. It names every such range now.
 
 ---
 
@@ -48506,6 +48513,18 @@ Seeds 0 to 9,999, the full check ([run](https://github.com/pchrysostomou/ananke/
 | d, back | 1,079 | 705 | 1,274 | 1,500 |
 | c, a split refused | not drawn | | 1,156 | 216,000 |
 
+On the tree that joins D-249 to D-254 the same seeds draw the same moves, and reach them so ([the
+night](https://github.com/pchrysostomou/ananke/actions/runs/52097981830)):
+
+| | drawn on | reached on | on all seeds | a hundred seeds miss it once in |
+|---|---|---|---|---|
+| a, after a split | 2,229 | 1,033 | 1,562 | 54,000 |
+| b, the leader lost | 1,073 | 849 | 1,354 | 7,100 |
+| d, back | 1,079 | 712 | 1,176 | 1,600 |
+| c, a split refused | not drawn | | 910 | 14,000 |
+
+(c) came on 78 of the first 1,000 seeds there, and not on 104. That is still above the bar of 67, so it needs no draw.
+
 On (d) the table counts both ways to it. A plain move never brings a range back, so it reaches (d) only by a move that
 came to nothing and was begun again. Of the 105 seeds below 1,000 that draw `Kind::Back`, 67 come to (d): 58 give the
 range back to the node that it had left, and 9 only begin a failed move again
@@ -48548,7 +48567,13 @@ seconds at 10,000 seeds, by D-206's recipe on three machines
   so 41.9 ms are left. But **one hold on a seed that is not asked is past the bound**: 382.2 ms, on seed 2614. Its
   node held range 43 at 8,513.9 ms. The turn is 8,528.0, where a take from before the hold ended. Two takes that began
   in the hold stood before the deletion too, and ended at 8,679.3 and 8,819.3. The deletion came at 8,910.0. The node
-  did nothing wrong, and #412 describes this case.
+  did nothing wrong, and #412 describes this case. On the tree that joins D-249 to D-254 the night has 7,104 holds, and
+  294 of them waited behind another job. Seed 1549's hold lasts 169.8 ms from its turn there, and seed 2614 has none
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/52107411256)). The longest is 469.0 ms by the node's
+  clock, on seed 1962, which the check is not asked of either. That node held range 35 at 8,715.8 ms, and its turn is
+  8,726.5. Takes of four other ranges stood before the deletion and ended at 8,804.0, 8,876.7, 8,958.6 and 9,034.6. The
+  deletion came at 9,073.9. The clock runs 35 % fast, so in true time it is 347 ms. It is the case of #412 again. How
+  much room is left on the seeds that are asked, the night does not print. All of them are within the 300 ms.
 - **The variants**, at 1,000 seeds with the plain move and with these
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51958723401)): of the thirteen that print a rate none is
   caught clearly less often. `RefuseOneRangeOnly` lost the most, from 314 to 306, and `RefillNotResent` gained the
@@ -48758,8 +48783,12 @@ alone, for the tier before a merge runs this file at 100
   leader in the circle until it is updated.
 - **The rule between two files** is held by the test of late chunks alone. With a receiver that takes any file between
   two, 5 of its 292 cases never end, and the thousand draws of the bad wire do not meet that order.
-- **`SharedSnapshotDir`** was caught on 2 of 10,000 seeds in the last night of `main`. A thousand seeds cannot show
-  whether this change makes that rarer. The night of the pull request can.
+- **`SharedSnapshotDir`** was caught on 2 of 10,000 seeds of the raft sweep in the last night of `main`, on 5 in the
+  first night of this branch, which had D-249 to D-253 and not this rule, and on 1 with it, seed 3404 ([the
+  night](https://github.com/pchrysostomou/ananke/actions/runs/52097981830)). So few catches do not show whether the rule
+  makes it rarer. What fell is the sign of D-043, the same answer over and over after such a stream: 16,480 times, then
+  492, and now 58. The node's sweep is what catches this variant: on 287 of 1,000 seeds, and on 330 in `main`'s night,
+  which is 2.1 standard errors.
 - **The rule on resets.** A leader that reads the number out of an answer from an earlier term passes it, and one of its
   two resets was named before. On 1,000 seeds no such answer carried another number than the leader had. And on paper
   the rule can blame a correct leader, if the answer that an install is done waits in the leader's `snapshot` task
@@ -48895,8 +48924,8 @@ answer is lost.
 | A refused snapshot for a replica that the node holds asks nobody | `an_install_onto_a_held_replica_is_refused_...` |
 | An old replica in the way of a new one, with and without a lost answer, and where R commits nothing without the node: R's replica is there within 1 s of the first refusal, within 2 s where the answer is lost, and within 1.3 s and 2.5 s where R needs the node. The node that waits misses each of them on many seeds | `an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once` |
 | Seed 612. As it was found, one question without an answer and no commit of range 27. As things stand, a refusal, a question, its proof, the deletion, the new replica and a commit, in this order | `an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep` |
-| R's leader crashes once the node has refused R's snapshot, and the node votes for the next one before it has a replica. It gets its replica, every check passes, and that replica's first record says a term no older than the vote's | `a_vote_given_behind_an_old_replica_binds_the_replica_that_comes_after_it` |
-| A refused snapshot of R leaves the vote that the node gave there, in memory and on the disk. A second candidate of that term gets none | `a_refused_snapshot_leaves_the_vote_that_the_node_gave_in_its_range` |
+| R's leader crashes once the node has refused R's snapshot, and the node votes for the next one before it has a replica. It gets its replica, every check passes, and that replica's first record says a term no older than the vote's | `a_node_votes_in_a_range_that_an_old_replica_still_keeps_off_it` |
+| A snapshot of R that is refused before the install has its hold leaves the vote that the node gave there, in memory and on the disk. A second candidate of that term gets none | `a_refused_snapshot_leaves_the_vote_that_the_node_gave_in_its_range` |
 | The deletion of the old replica leaves that vote too, and R's replica, made after it, starts in the vote's term with the vote | `a_deleted_replica_leaves_the_vote_given_behind_it_and_the_new_one_starts_with_that_vote` |
 
 The first of the last three ran over 1,000 seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096559391)).
@@ -48905,13 +48934,13 @@ before the snapshot came. On 360 of the 939 the old replica still stood at the n
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/52105004892)). The test asks for a vote on half of the seeds,
 and from 100 seeds on for one with the old replica still there.
 
-**That run does not hold the vote itself.** It stays green where each refusal, or the deletion, drops the promise from
-memory ([run](https://github.com/pchrysostomou/ananke/actions/runs/52102335805)). On 913 seeds there was one to drop, and
-a node reads it back from the disk at a start alone. But the next leader's snapshot brings the same term, so only the vote
-is lost. Nobody asks for it again, since R's old leader is down and the other voter is the one that has it. The two
-tests of the host have a second candidate, and each of these breaks turns one of them red. So do a break that takes the
-promise from the disk at the refusal, one that does so at the deletion, and a switch that forgets it
-([run](https://github.com/pchrysostomou/ananke/actions/runs/52106493444)).
+**That run does not hold the vote itself.** It stays green on 1,000 seeds where each refusal, or the deletion, drops the
+promise from memory ([run](https://github.com/pchrysostomou/ananke/actions/runs/52108160714)). On 913 of them there was
+one to drop, and a node reads it back from the disk at a start alone. But the next leader's snapshot brings the same
+term, so only the vote is lost. Nobody asks for it again, since R's old leader is down and the other voter is the one
+that has it. The two tests of the host have a second candidate, and each of these breaks turns one of them red. So do a
+break that takes the promise from the disk at the refusal, one that does so at the deletion, and a switch that forgets
+it ([run](https://github.com/pchrysostomou/ananke/actions/runs/52106493444)).
 
 **Check 20 names the node that forgets its promise** on 288 of the 1,000 seeds, and the test asks for a tenth. It is never
 the node that waits. It is R's other follower, which voted in R before it had applied the split. The split makes its
@@ -49323,9 +49352,10 @@ page is red for its last break; that one is in the next run; [the learner and th
 determinism test](https://github.com/pchrysostomou/ananke/actions/runs/51984409089), with [its runs that name no decoder](https://github.com/pchrysostomou/ananke/actions/runs/51985709281) and [the header as it was](https://github.com/pchrysostomou/ananke/actions/runs/51982123029); and the correct
 sweep at a thousand seeds with [the rates](https://github.com/pchrysostomou/ananke/actions/runs/51979286043).
 
-The premerge of this tree took P_JOBS jobs, P_LONGEST s in its longest step and P_SUM s in all of
-them (PREMERGE_RUN). The last one recorded took 17 jobs, 421 s and 4,631 s (D-197). The longest job,
-P_JOB s with its build, stays under the fifteen minutes of §12.
+The premerge of this tree took 25 jobs, 779 s in its longest step and 11,297 s in all of them
+([run](https://github.com/pchrysostomou/ananke/actions/runs/52101028628), on the tree without the
+two tests of one node that D-255 got last). The last one recorded took 17 jobs, 421 s and 4,631 s
+(D-197). The longest job, 793 s with its build, stays under the fifteen minutes of §12.
 
 ### What stays open
 
@@ -49337,13 +49367,14 @@ None of these makes a clause untrue. They are limits of what "every seed" says.
 - The sweep does not ask that a replica that left its range is ever deleted (#413). Shapes (a), (b) and
   (c) of `sim/move.rs` ask it of the one that they move.
 - A right half can be on one node alone for a moment, and one lost store then takes acknowledged
-  writes with it (#406). No run shows it.
+  writes with it (#406). No sweep has met it. A run of whole nodes that brings the order about on
+  purpose loses the writes on every seed. The issue names it, and it comes with the repair.
 - Two seconds after the last heal may be too short for a range that only a slow clock can lead (#401).
 - That no variant of this stage breaks check 22's clause on the first entry is shown by reading (D-253).
 
 **Stage D ends here.** Every clause of its exit holds on this tree. Its ten thousand seeds ran before
-the merge, and that run is named in the text of pull request PR_NUMBER. What comes next is Stage E:
-the merge of two ranges, and the rebalancer.
+the merge, and that run is named in the text of the pull request that brings this entry. What comes
+next is Stage E: the merge of two ranges, and the rebalancer.
 
 ---
 
