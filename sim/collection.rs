@@ -111,7 +111,9 @@
 //! refuses the right half, which its leader streams to it. It asks at once whether X dropped it,
 //! deletes the old replica on the answer and takes the right half. Where the right half's other
 //! follower is down, the right half commits nothing until then. In two of the four arms the first
-//! answer to `n` after the heal is lost, and `n` asks again.
+//! answer to `n` after the heal is lost, and `n` asks again. In [`Shape::PromiseInTheWay`] the right
+//! half's leader crashes once `n` has refused its stream. `n` votes for the next one while it has no
+//! replica yet, and the replica that it gets has to stand by that vote.
 // D-166
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -323,11 +325,15 @@ pub enum Shape {
         /// The first answer to the node's question is lost.
         lost: bool,
     },
+    /// The same, and the new range's leader crashes once the node has refused its stream: the next
+    /// leader needs the node's vote.
+    // D-255
+    PromiseInTheWay,
 }
 
 impl Shape {
     /// Every shape.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Shape::InTheWay {
             needed: false,
             lost: false,
@@ -344,6 +350,7 @@ impl Shape {
             needed: true,
             lost: true,
         },
+        Shape::PromiseInTheWay,
         Shape::Dropped(Dropped::Leader),
         Shape::Dropped(Dropped::LeaderRestarted),
         Shape::Dropped(Dropped::LeaderUnapplied),
@@ -407,6 +414,7 @@ impl Shape {
                 (true, false) => "collection-in-the-way-needed",
                 (true, true) => "collection-in-the-way-needed-lost",
             },
+            Shape::PromiseInTheWay => "collection-in-the-way-promise",
         }
     }
 
@@ -1415,6 +1423,7 @@ pub fn run_on(
         Shape::HeldSuccess => bench.held_success(),
         Shape::Back(how) => bench.back(how),
         Shape::InTheWay { needed, lost } => bench.in_the_way(needed, lost),
+        Shape::PromiseInTheWay => bench.promise_in_the_way(),
     };
     bench.pump();
     bench.report.unbuilt = driven.err();

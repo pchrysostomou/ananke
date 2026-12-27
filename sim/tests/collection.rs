@@ -2050,3 +2050,48 @@ fn an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once() {
         }
     }
 }
+
+/// A node that waits behind an old replica is a voter of the new range, and it votes there as a
+/// placeholder (D-251). Here it refuses the new range's stream for the old replica, and then that
+/// range's leader crashes. The next leader needs the node's vote, and the node has no replica yet.
+/// The promise has to outlive the refusal, the deletion of the old replica and the switch that
+/// puts the new one in its place.
+///
+/// A node that forgets the promise in the switch (`ReplicaForgetsPromise`) starts the replica in
+/// the term of the stream that was refused. The replica could vote once more in the promise's
+/// term, and check 20 says that it did not know that term.
+// D-255
+#[test]
+fn a_vote_given_behind_an_old_replica_binds_the_replica_that_comes_after_it() {
+    let shape = Shape::PromiseInTheWay;
+    let promised = correct(shape, Report::promise_in_the_way);
+    let gave = promised.iter().flatten().count();
+    println!(
+        "{}: on {gave} of {} seeds the node voted between the refusal and its replica",
+        shape.name(),
+        promised.len()
+    );
+    let forgets = RangeVariants::of(&[RangeVariant::ReplicaForgetsPromise]);
+    let named = swept(shape, forgets, |report| {
+        report.built()?;
+        match report.check() {
+            Ok(_) => Ok(false),
+            Err(why) if why.contains("did not say its term before term") => Ok(true),
+            Err(why) => Err(why),
+        }
+    });
+    let caught = named.iter().filter(|named| **named).count();
+    println!(
+        "{}, a replica that forgets the promise: caught by check 20 on {caught} of {} seeds",
+        shape.name(),
+        named.len()
+    );
+    assert!(
+        gave * 2 >= promised.len(),
+        "the node voted on {gave} seeds only"
+    );
+    assert!(
+        caught > 0,
+        "check 20 named no replica that had forgotten its promise"
+    );
+}

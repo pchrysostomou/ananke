@@ -5,6 +5,10 @@
 //! birth, and no replica there. At the heal R's leader streams R to `n`, which refuses it for the
 //! old replica (SHARD.md §5, the overlap rule), again and again, until it knows that X dropped it.
 //! Where R's other follower is down, R commits nothing for as long.
+//!
+//! [`Shape::PromiseInTheWay`]: R's leader crashes once `n` has refused its stream, and R's next leader
+//! needs the vote of `n`. `n` gives it as a placeholder (D-251), and the replica that it gets later
+//! may not vote for another server in that term.
 // D-255
 
 use super::*;
@@ -83,9 +87,83 @@ impl Report {
     }
 }
 
+impl Report {
+    /// The last vote that `n` gave in the right half's group between its first refusal and its
+    /// replica, in a run of [`Shape::PromiseInTheWay`]: the term and the candidate. None if it gave
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// A vote of the replica that goes back on it: one of an earlier term, or one of the same term
+    /// for another server.
+    pub fn promise_in_the_way(&self) -> Result<Option<(u64, u64)>, String> {
+        let events = || {
+            let mine = |record: &&TraceRecord| node_of(record) == Some(self.asker);
+            self.records.iter().filter(mine).map(|record| &record.event)
+        };
+        // The right half is the one range besides X that a snapshot brings to `n`.
+        let made = events().position(|event| {
+            matches!(event, TraceEvent::RangeCreated { range, cause: RangeCause::Snapshot, .. }
+                if *range != X)
+        });
+        let Some(made) = made else {
+            return Err(format!(
+                "node {} got no replica of the right half",
+                self.asker
+            ));
+        };
+        let Some(TraceEvent::RangeCreated { range: right, .. }) = events().nth(made) else {
+            unreachable!("the position is of a creation");
+        };
+        let refused = events().position(|event| {
+            matches!(event, TraceEvent::RaftSnapshotStartOver { reason, .. }
+                if *reason == StartOver::Overlaps)
+        });
+        let mut promised = None;
+        for (at, event) in events().enumerate() {
+            let (term, candidate) = match event {
+                TraceEvent::RaftVote {
+                    range,
+                    term,
+                    candidate,
+                    granted: true,
+                    pre: false,
+                    ..
+                } if range == right => (*term, *candidate),
+                _ => continue,
+            };
+            if at < made {
+                if refused.is_some_and(|refused| at > refused) {
+                    promised = Some((term, candidate));
+                }
+            } else if let Some((given, whom)) = promised
+                && (term < given || (term == given && candidate != whom))
+            {
+                return Err(format!(
+                    "node {} voted for {candidate} in term {term}, and it had voted for {whom} in \
+                     term {given} before it had the replica",
+                    self.asker
+                ));
+            }
+        }
+        Ok(promised)
+    }
+}
+
+/// Who is who in a run in which an old replica of X stands in the way of the right half.
+struct Cast {
+    /// It leads both halves.
+    l: u64,
+    /// The other voter of both halves.
+    m: u64,
+    /// The node with the old replica.
+    n: u64,
+    right: u64,
+}
+
 impl Bench {
-    /// See [`Shape::InTheWay`].
-    pub(super) fn in_the_way(&mut self, needed: bool, lost: bool) -> Result<(), String> {
+    /// X splits while `n` is cut off, and moves off `n` to node 4. `l` leads both halves.
+    fn stands_in_the_way(&mut self) -> Result<Cast, String> {
         let [l, m, n] = self.bootstrap_drawn();
         self.cast(l, n);
         self.place(l, l)?;
@@ -106,22 +184,57 @@ impl Bench {
         let nanos = u64::try_from(silence().as_nanos()).expect("small");
         let longer = self.draw.below(nanos);
         self.run_for(Duration::from_nanos(longer));
-        if needed {
-            self.sim.crash(self.node(m));
-        }
+        Ok(Cast { l, m, n, right })
+    }
+
+    /// The heal: from here on R's leader streams R to `n`. When it was.
+    fn heals_in_the_way(&mut self) -> usize {
         let healed = self.now();
         self.mark(Mark::Healed, healed);
         self.sim.heal();
-        let lost = match lost {
-            true => Some(self.loses_an_answer(healed, l, n)?),
-            false => None,
-        };
+        healed
+    }
+
+    /// See [`Shape::PromiseInTheWay`].
+    pub(super) fn promise_in_the_way(&mut self) -> Result<(), String> {
+        let Cast { l, m, n, right } = self.stands_in_the_way()?;
+        let healed = self.heals_in_the_way();
+        self.until(healed, silence(), "the node refuses the stream", |record| {
+            (node_of(record) == Some(n)
+                && matches!(&record.event, TraceEvent::RaftSnapshotStartOver { reason, .. }
+                    if *reason == StartOver::Overlaps))
+            .then_some(())
+        })?;
+        self.sim.crash(self.node(l));
+        self.gets_the_right_half(healed, n, right)?;
+        self.writes(X, &[m, 4])?;
+        self.writes(right, &[m, n])?;
+        Ok(())
+    }
+
+    /// `n` has a replica of the right half.
+    fn gets_the_right_half(&mut self, from: usize, n: u64, right: u64) -> Result<(), String> {
         let what = format!("node {n} has a replica of range {right}");
-        self.until(healed, silence() * 4, &what, |record| {
+        self.until(from, silence() * 4, &what, |record| {
             (node_of(record) == Some(n)
                 && matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == right))
             .then_some(())
         })?;
+        Ok(())
+    }
+
+    /// See [`Shape::InTheWay`].
+    pub(super) fn in_the_way(&mut self, needed: bool, lost: bool) -> Result<(), String> {
+        let Cast { l, m, n, right } = self.stands_in_the_way()?;
+        if needed {
+            self.sim.crash(self.node(m));
+        }
+        let healed = self.heals_in_the_way();
+        let lost = match lost {
+            true => Some(self.loses_an_answer(healed, l, n)?),
+            false => None,
+        };
+        self.gets_the_right_half(healed, n, right)?;
         let up = |other: u64| {
             if needed {
                 vec![l, other]
