@@ -3329,6 +3329,12 @@ struct ServerApplier<E: Environment> {
     /// The ranges whose `Merge` failed here, each with the entry's index. Only this task looks here.
     // D-NNN: the entry applies, but for its body.
     failed_merges: Mutex<BTreeMap<RangeId, Index>>,
+    /// Where the marks of the ranges that this node has left are written.
+    // D-NNN: a merge raises R's.
+    base_dir: PathBuf,
+    /// Shared with the host: a range that a merge took in is none of its placeholders.
+    // D-NNN
+    placeholders: Arc<Mutex<BTreeSet<RangeId>>>,
 }
 
 impl<E: Environment> ServerApplier<E> {
@@ -4379,12 +4385,26 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     }
                 } else if let Some(entry_of_merge) = &state_entry {
                     match self
-                        .change_state(range, entry.index, entry_of_merge, &store)
+                        .change_state(range, entry.index, entry_of_merge, &store, owed.is_some())
                         .await
                     {
-                        Ok((effect, outcome)) => {
+                        Ok(Some((effect, outcome))) => {
+                            // The word for R's core is the `snapshot` task's, once it has let go
+                            // of what it alone keeps of R.
+                            // D-NNN
+                            let left = |right: &RangeId| !lock(&self.stores).contains_key(right);
+                            if let Some(owed) = owed.take_if(|owed| left(&owed.right())) {
+                                self.snaps.push(SnapJob::TakenIn(owed.taken_in()));
+                            }
                             meta_effect = Some(effect);
                             outcome
+                        }
+                        // This node cannot take R in. L stands still here until a snapshot has the
+                        // entry, and what comes behind it does not apply.
+                        // D-NNN
+                        Ok(None) => {
+                            lock(&self.failed_merges).insert(range, entry.index);
+                            return;
                         }
                         // Where a core is held for the entry, the `raft` task waits for the word
                         // that ends the hold, and the error goes with it.
@@ -5978,6 +5998,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     env.spawn("apply", {
         let applier = ServerApplier {
             failed_merges: Mutex::default(),
+            base_dir: base_dir.clone(),
+            placeholders: placeholders.clone(),
             env: env.clone(),
             id,
             id_block,
@@ -6713,6 +6735,8 @@ pub(crate) async fn split_tried<E: Environment>(
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
         failed_merges: Mutex::default(),
+            base_dir: PathBuf::from("/n1"),
+            placeholders: Arc::default(),
         env: env.clone(),
         id: by.id,
         sock: Arc::new(sock),
@@ -6769,6 +6793,8 @@ pub(crate) async fn take_made<E: Environment>(
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
         failed_merges: Mutex::default(),
+            base_dir: PathBuf::from("/n1"),
+            placeholders: Arc::default(),
         env,
         id: ServerId(1),
         sock,
@@ -7062,6 +7088,8 @@ mod tests {
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
                     failed_merges: Mutex::default(),
+            base_dir: PathBuf::from("/n1"),
+            placeholders: Arc::default(),
                     env: env.clone(),
                     id,
                     sock: Arc::new(sock),
@@ -10331,6 +10359,8 @@ mod tests {
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
                     failed_merges: Mutex::default(),
+            base_dir: PathBuf::from("/n1"),
+            placeholders: Arc::default(),
                     env: env.clone(),
                     id: ServerId(1),
                     sock: Arc::new(sock),
@@ -10692,6 +10722,8 @@ mod tests {
                     .expect("a bind");
                 let applier = ServerApplier {
                     failed_merges: Mutex::default(),
+            base_dir: PathBuf::from("/n1"),
+            placeholders: Arc::default(),
                     env: env.clone(),
                     id,
                     sock: Arc::new(sock),

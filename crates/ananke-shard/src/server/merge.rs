@@ -7,12 +7,12 @@
 //! descriptor is a rule of [`crate::merge`]. Here is what a node reads for the rule, and what it
 //! writes and traces for the answer.
 //!
-//! The fifth entry, `Merge`, is not applied yet. No node proposes one.
+//! The fifth entry, `Merge`, takes R in: [`ServerApplier::take_in`]. No node proposes one yet.
 // D-NNN
 
 use std::io;
 
-use ananke_env::{ApplyEffect, Environment, RangeState, TraceEvent};
+use ananke_env::{ApplyEffect, Environment, RangeRemovedCause, RangeState, TraceEvent};
 use ananke_raft::client::Reply;
 use ananke_raft::store::{KeyPrefix, PURPOSE_ABORTS, RaftStore};
 use ananke_raft::types::{Configuration, Index, Term};
@@ -21,10 +21,15 @@ use ananke_storage::WriteBatch;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{ServerApplier, ServerHost, lock, state_descriptor};
+use crate::collection::{Mark, NEVER};
 use crate::descriptor::RangeDescriptor;
-use crate::merge::{self, AbortRecord, Entry, LookAt, MergeEffect, Question, Rules, Standing};
+use crate::install::SnapJob;
+use crate::merge::{
+    self, AbortRecord, Entry, LookAt, MergeEffect, Question, Rule, Rules, Standing,
+};
 use crate::once::{self, Places};
 use crate::range::RangeId;
+use crate::range_variant::RangeVariant;
 
 pub(super) mod coordinate;
 #[cfg(test)]
@@ -75,6 +80,7 @@ fn effect_of(
     at: &Configuration,
     entry: &Entry,
     index: Index,
+    rules: Rules,
 ) -> io::Result<Option<Effect>> {
     let range = held.range.get();
     let aborted = |right, begun, descriptor, record| Effect {
@@ -126,7 +132,7 @@ fn effect_of(
                 index,
             }),
         }),
-        Entry::Merge(entry) => match merge::merge(held, at, entry, Rules::ALL) {
+        Entry::Merge(entry) => match merge::merge(held, at, entry, rules) {
             MergeEffect::Nothing => None,
             // The attempt that ends is the one of L's own state, whatever R the entry names.
             MergeEffect::Aborts(descriptor, record) => match held.state {
@@ -135,15 +141,11 @@ fn effect_of(
                 }
                 _ => None,
             },
-            MergeEffect::Merges(_) => {
-                let right = entry.right.range.get();
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "range {range}: the merge at {index} takes in range {right}, which this node cannot do yet"
-                    ),
-                ));
-            }
+            MergeEffect::Merges(descriptor) => Some(Effect {
+                descriptor,
+                record: None,
+                deed: None,
+            }),
         },
     };
     Ok(effect)
@@ -304,8 +306,8 @@ impl<E: Environment> ServerApplier<E> {
     /// neither merges nor splits.
     ///
     /// `Merge` applies as nothing where its attempt has ended, and as an abort where a check fails
-    /// that every replica of L makes alike. Where all pass, this is an error, before anything is
-    /// written: no node can take a range in yet, and none proposes the entry.
+    /// that every replica of L makes alike. Where all pass, R is taken in ([`Self::take_in`]). The
+    /// answer is `None` where this node's own R does not let it: nothing has applied then.
     ///
     /// The caller holds the range against its install ([`hold`](Self::hold)), as for every entry.
     ///
@@ -318,7 +320,8 @@ impl<E: Environment> ServerApplier<E> {
         index: Index,
         entry: &Entry,
         store: &RaftStore<E>,
-    ) -> io::Result<(ApplyEffect, Outcome)> {
+        held_right: bool,
+    ) -> io::Result<Option<(ApplyEffect, Outcome)>> {
         let key = store.prefix().descriptor_key();
         let held = match store.engine().get(&key).await? {
             Some(bytes) => Some(RangeDescriptor::decode(bytes)?),
@@ -329,7 +332,7 @@ impl<E: Environment> ServerApplier<E> {
             .map(|applied| applied.config.clone())
             .unwrap_or_default();
         let effect = match held.filter(|_| !range.is_system()) {
-            Some(held) => effect_of(&held, &at, entry, index)?,
+            Some(held) => effect_of(&held, &at, entry, index, self.merge_rules())?,
             None => None,
         };
         let Some(Effect {
@@ -339,8 +342,14 @@ impl<E: Environment> ServerApplier<E> {
         }) = effect
         else {
             store.apply(index, WriteBatch::new()).await?;
-            return Ok((ApplyEffect::Refused, Outcome::Swapped(false)));
+            return Ok(Some((ApplyEffect::Refused, Outcome::Swapped(false))));
         };
+        if let (Entry::Merge(merge), None) = (entry, &record) {
+            let took = self
+                .take_in(range, index, merge, descriptor, store, held_right)
+                .await?;
+            return Ok(took.then_some((ApplyEffect::Took, Outcome::Swapped(true))));
+        }
         let mut writes = WriteBatch::new();
         writes.put(key, descriptor.encode());
         if let Some(record) = &record {
@@ -360,6 +369,160 @@ impl<E: Environment> ServerApplier<E> {
             lock(replica).given_up.push(record);
         }
         lock(&self.descriptors).insert(range, descriptor);
-        Ok((ApplyEffect::Took, Outcome::Swapped(true)))
+        Ok(Some((ApplyEffect::Took, Outcome::Swapped(true))))
+    }
+
+    /// Takes the range of `entry` into `range` on this node, once the shared checks hold, and says
+    /// whether it did (SHARD.md §6, step 3). `merged` is L's descriptor over both spans.
+    ///
+    /// The node's own R has to be here, frozen by this attempt, with all that it had applied by the
+    /// freeze. `held_right` says that the `raft` task holds R's core for this. Without it nothing is
+    /// taken in, whatever the tables say of R, since an install can have made R since the question.
+    /// L then stays at the entry before, which is traced once, until a snapshot has the entry.
+    ///
+    /// The order is the rule: the mark at *never*, then one synced batch, then the records with
+    /// nothing in between that can wait, then the tables, and last the `snapshot` task's half. A
+    /// crash before the batch leaves R and L as they stood. The mark then says no more than is
+    /// true, for the entry is committed and every replica of L takes R in: a start opens R again,
+    /// since a mark is asked only where a replica is made, and L comes to the entry once more.
+    // D-NNN
+    async fn take_in(
+        &self,
+        range: RangeId,
+        index: Index,
+        entry: &merge::Merge,
+        merged: RangeDescriptor,
+        store: &RaftStore<E>,
+        held_right: bool,
+    ) -> io::Result<bool> {
+        let right = entry.right.range;
+        let rules = self.merge_rules();
+        super::install::SwitchOrSplit::left_first(&merged.start, &entry.right.start);
+        let here = lock(&self.stores)
+            .get(&right)
+            .cloned()
+            .filter(|_| held_right);
+        let inside = match &here {
+            Some(_) => Some(self.switching.enter(&self.env, right).await),
+            None => None,
+        };
+        let own = match &here {
+            Some(here) => here
+                .engine()
+                .get(&here.prefix().descriptor_key())
+                .await?
+                .map(RangeDescriptor::decode)
+                .transpose()?
+                .map(|descriptor| merge::Held {
+                    descriptor,
+                    initialised: true,
+                    applied: here.applied(),
+                }),
+            None => None,
+        };
+        let (Some(here), Some(own)) = (
+            here,
+            own.filter(|own| merge::right_is_here(Some(own), entry, rules)),
+        ) else {
+            self.env.trace(TraceEvent::RangeMergeStalled {
+                range: range.get(),
+                right: right.get(),
+                index,
+            });
+            return Ok(false);
+        };
+        let mark = Mark {
+            excluded_at: NEVER,
+            term: here.term(),
+            vote: here.vote(),
+        };
+        self.marks
+            .raise(&self.env, &self.base_dir, right, mark, self.range_variants)
+            .await?;
+        // R's table goes key by key, and the records of its aborts go on under L's keys.
+        let (engine, prefix) = (here.engine(), here.prefix());
+        let aborts = prefix.key(PURPOSE_ABORTS, &[]);
+        let now = engine.snapshot();
+        let span = prefix.span();
+        let mut writes = WriteBatch::new();
+        writes.put(store.prefix().descriptor_key(), merged.encode());
+        writes.put(
+            store.prefix().merged_key(),
+            Bytes::copy_from_slice(&index.to_be_bytes()),
+        );
+        for (key, value) in engine.scan(&span.start[..]..&span.end[..], &now).await? {
+            if key.starts_with(&aborts) {
+                writes.put(
+                    store.prefix().key(PURPOSE_ABORTS, &key[aborts.len()..]),
+                    value,
+                );
+            }
+            writes.delete(key);
+        }
+        drop(now);
+        store.apply(index, writes).await?;
+        self.env.trace(TraceEvent::RangeMerged {
+            range: range.get(),
+            right: right.get(),
+            begun: entry.begun,
+            index,
+            right_index: entry.right_index,
+            right_generation: entry.right.generation,
+            right_applied: own.applied,
+        });
+        self.env.trace(TraceEvent::RangeRemoved {
+            range: right.get(),
+            generation: own.descriptor.generation,
+            incarnation: here.incarnation(),
+            cause: RangeRemovedCause::Merged,
+            kept: None,
+        });
+        state_descriptor(&self.env, &merged, index);
+        self.snaps.push(SnapJob::Host {
+            range,
+            spans: vec![
+                store.prefix().span(),
+                merged.start.clone()..merged.end.clone(),
+            ],
+        });
+        // One lock over both, so that no request finds a key in neither range or in both.
+        {
+            let mut table = lock(&self.descriptors);
+            table.insert(range, merged);
+            table.remove(&right);
+        }
+        super::install::leave_the_tables(
+            right,
+            &self.stores,
+            &self.descriptors,
+            &self.applied,
+            &self.placeholders,
+        );
+        drop(inside);
+        Ok(true)
+    }
+
+    /// The rules of a merge that this node keeps: all but those that a variant of §10 leaves out.
+    // D-NNN
+    fn merge_rules(&self) -> Rules {
+        let without = |rules: Rules, variant, rule| match self.range_variants.contains(variant) {
+            true => rules.and_without(rule),
+            false => rules,
+        };
+        let rules = without(
+            Rules::ALL,
+            RangeVariant::MergeDivergentReplicas,
+            Rule::SameVoters,
+        );
+        let rules = without(
+            rules,
+            RangeVariant::MergeBeforeRightApplied,
+            Rule::EveryRightApplied,
+        );
+        without(
+            rules,
+            RangeVariant::MergeTakesLeftGeneration,
+            Rule::HigherGeneration,
+        )
     }
 }

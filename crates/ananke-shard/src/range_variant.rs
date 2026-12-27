@@ -499,6 +499,16 @@ pub enum RangeVariant {
     /// in between. No other run may use it, and a test there says so.
     // D-NNN
     MergesByHand,
+    /// A node that merges ranges whose replicas differ: `Merge` asks for no voter set, neither of
+    /// L's configuration nor of R's (SHARD.md §6, §10).
+    // D-NNN: the node's half; the coordinator's comes with `COMPLETES`.
+    MergeDivergentReplicas,
+    /// A node that takes R in whatever its own R has applied (SHARD.md §6, §10).
+    // D-NNN: the node's half; the coordinator's comes with `COMPLETES`.
+    MergeBeforeRightApplied,
+    /// A merged range at one generation above L's, whatever R's is (SHARD.md §1, §6, §10).
+    // D-NNN
+    MergeTakesLeftGeneration,
 }
 
 impl RangeVariant {
@@ -549,6 +559,9 @@ impl RangeVariant {
         RangeVariant::VoteRequestNotKept,
         RangeVariant::RebalancerIgnoresLeaders,
         RangeVariant::MergesByHand,
+        RangeVariant::MergeDivergentReplicas,
+        RangeVariant::MergeBeforeRightApplied,
+        RangeVariant::MergeTakesLeftGeneration,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -639,6 +652,9 @@ impl RangeVariant {
             RangeVariant::VoteRequestNotKept => 1 << 43,
             // D-NNN
             RangeVariant::MergesByHand => 1 << 45,
+            RangeVariant::MergeDivergentReplicas => 1 << 48,
+            RangeVariant::MergeBeforeRightApplied => 1 << 49,
+            RangeVariant::MergeTakesLeftGeneration => 1 << 50,
         }
     }
 
@@ -668,7 +684,10 @@ impl RangeVariant {
             | RangeVariant::SplitNotAtomicWithDescriptor
             | RangeVariant::SplitCreatesRightOnNonVoter
             | RangeVariant::MoveNeverRetried
-            | RangeVariant::RebalancerIgnoresLeaders => true,
+            | RangeVariant::RebalancerIgnoresLeaders
+            | RangeVariant::MergeDivergentReplicas
+            | RangeVariant::MergeBeforeRightApplied
+            | RangeVariant::MergeTakesLeftGeneration => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -745,6 +764,9 @@ impl RangeVariant {
             RangeVariant::ReplicaForgetsPromise => "ReplicaForgetsPromise",
             RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
             RangeVariant::MergesByHand => "MergesByHand",
+            RangeVariant::MergeDivergentReplicas => "MergeDivergentReplicas",
+            RangeVariant::MergeBeforeRightApplied => "MergeBeforeRightApplied",
+            RangeVariant::MergeTakesLeftGeneration => "MergeTakesLeftGeneration",
         }
     }
 }

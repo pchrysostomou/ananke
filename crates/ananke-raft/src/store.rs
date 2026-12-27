@@ -112,6 +112,12 @@ pub const PURPOSE_DESCRIPTOR: u64 = 4;
 /// range layer says what they hold.
 // D-NNN
 pub const PURPOSE_ABORTS: u64 = 5;
+
+/// The purpose of the index at which a range last took its right neighbour in (SHARD.md §6,
+/// step 3). Only a merge writes it, so a range that never merged has none. A server that joins the
+/// range later reads it from the snapshot.
+// D-NNN
+pub const PURPOSE_MERGED: u64 = 6;
 const NO_VOTE: u64 = u64::MAX;
 
 /// A key under `tenant` and `table`, SPEC §2.6's encoding.
@@ -218,6 +224,14 @@ impl KeyPrefix {
     /// The `prefix / 3 / snapshot` key (RAFT.md §3).
     pub(crate) fn snapshot_key(&self) -> Bytes {
         self.key(PURPOSE_SNAPSHOT, b"snapshot")
+    }
+
+    /// The key of the index at which the range last took its right neighbour in
+    /// ([`PURPOSE_MERGED`]).
+    // D-NNN
+    #[must_use]
+    pub fn merged_key(&self) -> Bytes {
+        self.key(PURPOSE_MERGED, b"merged")
     }
 
     /// The key the range's descriptor lives under (SHARD.md §1; D-096).
