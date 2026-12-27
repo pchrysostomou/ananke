@@ -28,7 +28,7 @@ use ananke_env::{RecoveredAs, TraceEvent};
 use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction, Variant, Variants};
 use ananke_raft::invariants;
 use ananke_raft::message::Message;
-use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId};
+use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use bytes::Bytes;
 
 fn s(n: u64) -> ServerId {
