@@ -69,6 +69,18 @@ pub fn sum_up(frame: &Bytes) -> Payload {
     Payload::Lean(Summary::new(frame.len(), named, &said))
 }
 
+/// `records` as a lean trace has them, for a run that a test writes by hand.
+#[cfg(test)]
+pub(crate) fn summed_up(records: &[TraceRecord]) -> Vec<TraceRecord> {
+    let mut records = records.to_vec();
+    for record in &mut records {
+        if let TraceEvent::MessageSent { payload, .. } = &mut record.event {
+            *payload = sum_up(payload.bytes());
+        }
+    }
+    records
+}
+
 fn ends_a_snapshot(message: &Message) -> bool {
     matches!(message, Message::InstallSnapshot { done: true, .. })
 }

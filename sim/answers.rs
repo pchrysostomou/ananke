@@ -274,6 +274,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+    use crate::lean::summed_up;
     use crate::raft::server_addr;
 
     const GROUP: u64 = SINGLE_GROUP;
@@ -294,12 +295,17 @@ mod tests {
 
     /// The answer of server 4's store at `incarnation`, in term 2.
     fn payload(incarnation: u64) -> Bytes {
+        refusal(incarnation, 1)
+    }
+
+    /// The same with another `hint`. One of 0 says that the append was of an earlier term.
+    fn refusal(incarnation: u64, hint: u64) -> Bytes {
         let message = Message::AppendEntriesResponse {
             term: 2,
             success: false,
             prev_index: 7,
             match_index: 0,
-            hint: 1,
+            hint,
             echo: 1,
             local: 1,
             incarnation,
@@ -423,6 +429,12 @@ mod tests {
             judge.extend(std::slice::from_ref(record));
         }
         assert_eq!(judge.checker().incoming_voters(), whole);
+        // And so it does over a lean trace, where it reads each answer in a summary (D-NNN).
+        let of = |records: &[TraceRecord]| {
+            let checker = judged(Checker::for_membership(3, 10), records);
+            (checker.incoming_voters(), checker.incoming_judged())
+        };
+        assert_eq!(of(&summed_up(&records)), of(&records), "on a lean trace");
         assert!(
             whole
                 .as_ref()
@@ -501,6 +513,15 @@ mod tests {
         let mut later = payload(7).to_vec();
         later[0] = 0xee;
         assert!(!named(delivered(500, 1, 1, later.into()).into(), 0));
+    }
+
+    /// An answer to an append of an earlier term names a store too, and its leader takes nothing
+    /// from it.
+    // D-215
+    #[test]
+    fn an_answer_to_an_append_of_an_earlier_term_says_nothing() {
+        assert!(named(delivered(500, 1, 1, refusal(7, 1)).into(), 0));
+        assert!(!named(delivered(500, 1, 1, refusal(7, 0)).into(), 0));
     }
 
     /// A node drops a frame that names another server, so its answers count for nobody there.

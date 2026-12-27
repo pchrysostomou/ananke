@@ -5,44 +5,50 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use ananke_env::sim::TraceRecord;
 use ananke_raft::core::{Variant, Variants};
+use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::lean::{lean, same_run};
 use ananke_sim::resets::Resets;
 use ananke_sim::{membership, r#move, raft, shard};
 
+/// The verdict on a run. That of a move that is right says what check 13 had to judge.
+type Verdict = Result<Option<IncomingJudged>, String>;
+
 /// What a scenario's report is asked here.
 trait Judged {
-    fn judged(&self) -> (&[TraceRecord], Result<(), String>);
+    fn judged(&self) -> (&[TraceRecord], Verdict);
 }
 
 impl Judged for raft::Report {
-    fn judged(&self) -> (&[TraceRecord], Result<(), String>) {
-        (&self.records, self.check())
+    fn judged(&self) -> (&[TraceRecord], Verdict) {
+        (&self.records, self.check().map(|()| None))
     }
 }
 
 impl Judged for shard::Report {
-    fn judged(&self) -> (&[TraceRecord], Result<(), String>) {
-        (&self.checked.records, self.check())
+    fn judged(&self) -> (&[TraceRecord], Verdict) {
+        (&self.checked.records, self.check().map(|()| None))
     }
 }
 
 impl Judged for membership::Report {
-    fn judged(&self) -> (&[TraceRecord], Result<(), String>) {
-        (&self.records, self.check())
+    fn judged(&self) -> (&[TraceRecord], Verdict) {
+        (&self.records, self.check().map(|()| None))
     }
 }
 
 /// A move of a range to a new node, judged by the Raft checks, of which check 13 is one.
 impl Judged for r#move::HeldMove {
-    fn judged(&self) -> (&[TraceRecord], Result<(), String>) {
-        (&self.records, self.raft_checks().verdict())
+    fn judged(&self) -> (&[TraceRecord], Verdict) {
+        let checks = self.raft_checks();
+        let verdict = checks.verdict().map(|()| Some(checks.incoming_judged()));
+        (&self.records, verdict)
     }
 }
 
 /// Runs `scenario` with a whole trace and with a lean one, and gives the verdict of both.
-fn both_ways<R: Judged>(name: &str, scenario: impl Fn() -> R) -> Result<(), String> {
+fn both_ways<R: Judged>(name: &str, scenario: impl Fn() -> R) -> Verdict {
     let (whole, short) = (scenario(), lean(&scenario));
     let ((records, verdict), (kept, on_lean)) = (whole.judged(), short.judged());
     if let Err(differs) = same_run(records, kept) {
@@ -61,7 +67,8 @@ fn seeds_that_run_lean(draw: fn(u64) -> raft::Schedule) -> Vec<u64> {
     runs.take(8).collect()
 }
 
-/// The correct system, on a seed of each sweep.
+/// The correct system, on a seed of each sweep, and on the move whose staying voter crashes. There
+/// check 13 is given answers, and it counts the same ones where it reads them in a summary (D-237).
 #[test]
 fn a_run_of_each_sweep_is_the_same_with_a_lean_trace() {
     let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
@@ -76,7 +83,10 @@ fn a_run_of_each_sweep_is_the_same_with_a_lean_trace() {
         both_ways("sharded", || shard::run(0)),
         both_ways("membership", || membership::run(0, correct())),
     ];
-    assert_eq!(verdicts, [const { Ok(()) }; 4]);
+    assert_eq!(verdicts, [const { Ok(None) }; 4]);
+    let judged = both_ways("move", || r#move::crash_stayer(0, range)).expect("a right run");
+    let judged = judged.expect("the move is asked check 13");
+    assert!(judged.answers > 0, "no answer to count: {judged}");
 }
 
 /// Ten broken variants, one of them on two systems. Each is caught on one of the first seeds, and
@@ -87,7 +97,7 @@ fn a_run_of_each_sweep_is_the_same_with_a_lean_trace() {
 fn a_broken_variant_is_caught_the_same_on_a_lean_trace() {
     let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
     let mut missed = Vec::new();
-    let mut ask = |name: String, seeds: &[u64], run: &dyn Fn(u64) -> Result<(), String>| {
+    let mut ask = |name: String, seeds: &[u64], run: &dyn Fn(u64) -> Verdict| {
         let said = |seed: &u64| Some((*seed, run(*seed).err()?));
         let caught: Vec<(u64, String)> = seeds.iter().filter_map(said).collect();
         let first = caught.first().map(|(seed, why)| (seed, why.lines().next()));

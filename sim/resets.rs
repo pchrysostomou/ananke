@@ -244,6 +244,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+    use crate::lean::summed_up;
     use crate::raft::server_addr;
 
     /// The range, its leader and the follower of these runs.
@@ -371,12 +372,16 @@ mod tests {
             self.resets(number);
         }
 
+        /// What the rule says of the run, which it says of a lean trace of it too (D-NNN).
         fn found(&self) -> (usize, usize, usize) {
+            let found = Resets::of(&self.records);
+            let lean = Resets::of(&summed_up(&self.records));
+            assert_eq!(lean, found, "on a lean trace");
             let Resets {
                 explained,
                 late,
                 unexplained,
-            } = Resets::of(&self.records);
+            } = found;
             (explained, late, unexplained)
         }
     }
