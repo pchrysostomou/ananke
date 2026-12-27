@@ -284,11 +284,15 @@ impl<E: Environment> ServerHost<E> {
 }
 
 impl<E: Environment> ServerApplier<E> {
-    /// Whether `range` stands still at a `Merge` that failed here. The `apply` task takes none of
-    /// its entries then: each would only say once more that the one before it is missing. A
-    /// snapshot that has the `Merge` ends that. A take, a compaction record and a collection go on:
+    /// Whether `range` stands still at a `Merge` that this node could not apply, for want of its own
+    /// R or after an error. The `apply` task takes none of its entries then: each would only say once
+    /// more that the one before it is missing. A take, a compaction record and a collection go on:
     /// they apply nothing, and somebody waits for each.
-    // D-NNN: the entry applies, but for its body.
+    ///
+    /// A snapshot that has the `Merge` ends that. What was dropped behind the entry until then is
+    /// not lost: the count of the entries handed over moves to the snapshot with the core that the
+    /// switch builds (`Cores::installed`), so every committed entry above it is named once more.
+    // D-NNN: the entry applies.
     pub(super) fn stands_at_a_merge(&self, range: RangeId, store: &RaftStore<E>) -> bool {
         let mut failed = lock(&self.failed_merges);
         let stands = failed.get(&range).is_some_and(|at| store.applied() < *at);
@@ -379,6 +383,12 @@ impl<E: Environment> ServerApplier<E> {
     /// freeze. `held_right` says that the `raft` task holds R's core for this. Without it nothing is
     /// taken in, whatever the tables say of R, since an install can have made R since the question.
     /// L then stays at the entry before, which is traced once, until a snapshot has the entry.
+    ///
+    /// R's hold is asked for with L's in hand, and nobody who has R's waits for L's: an install and
+    /// a deletion of R hold R's core before they ask for its hold, so neither is under way while the
+    /// core is held for this, and an entry of R would be another job of this same task. One that
+    /// makes R holds nothing while it waits (`enter_to_make`), and a placeholder's vote, which waits
+    /// for nobody, has the hold only of a range that the node has not got.
     ///
     /// The order is the rule: the mark at *never*, then one synced batch, then the records with
     /// nothing in between that can wait, then the tables, and last the `snapshot` task's half. A

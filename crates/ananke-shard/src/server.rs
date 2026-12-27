@@ -3326,8 +3326,10 @@ struct ServerApplier<E: Environment> {
     /// variant a split's apply reads it on a user range that the re-seed made without one.
     // D-225
     configured: Arc<BTreeMap<RangeId, RangeDescriptor>>,
-    /// The ranges whose `Merge` failed here, each with the entry's index. Only this task looks here.
-    // D-NNN: the entry applies, but for its body.
+    /// The ranges that stand still at a `Merge`, each with the entry's index: this node could not
+    /// take R in, or the apply failed. Only this task looks here. It is not on the disk, so a start
+    /// comes to the entry once more.
+    // D-NNN: the entry applies.
     failed_merges: Mutex<BTreeMap<RangeId, Index>>,
     /// Where the marks of the ranges that this node has left are written.
     // D-NNN: a merge raises R's.
