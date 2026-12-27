@@ -770,7 +770,9 @@ checks, which with four ranges on a node is three ranges exempted by one refusal
 fault heals, a client write to **every key** of such a range completes within ten
 maximum election timeouts: a single minimum over every write is passed by a wedged
 range beside a live one, so the bound is asked of each key some client wrote to after
-the heal (PROPOSED D-071). And a
+the heal (PROPOSED D-071). These ten timeouts are 2 s of true time. Only while every server that
+can win the range has a slow clock, the time counts by the fastest of those clocks, and the run goes
+on until the write is there or that time is over (D-NNN). And a
 running replica that is not leading its range and not on a re-seeded store, and has gone two
 maximum election timeouts,
 scaled by its own node's clock rate, without a reset, has started an election (moirae rule

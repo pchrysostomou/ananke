@@ -17,7 +17,7 @@
 //! excuse: a range that has no write when its time is over fails as before.
 // D-NNN
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::Instant;
@@ -124,7 +124,7 @@ impl Report {
         Self::follow_logs(&mut logs, &self.records[..start], of);
         let mut electorates = Self::electorates_in(&self.records[..start], Unheld::Counts);
         // How many parts per million of true time count.
-        let rate = |electorates: &std::collections::BTreeMap<u64, Electorate>, logs: &Logs| {
+        let rate = |electorates: &BTreeMap<u64, Electorate>, logs: &Logs| {
             let fastest = of
                 .iter()
                 .filter_map(|range| Some((*range, electorates.get(range)?)))
@@ -160,6 +160,15 @@ impl Report {
         }
         counted += to.duration_since(at).as_nanos() * now;
         Duration::from_nanos(u64::try_from(counted / 1_000_000).expect("a run is short"))
+    }
+
+    /// How long after the last heal the first write to `key` completed, if one did.
+    #[must_use]
+    pub fn time_to_write_after_heal_of(&self, key: &[u8]) -> Option<Duration> {
+        self.post_heal_writes()
+            .filter(|op| op.op.key().as_ref() == key)
+            .filter_map(|op| Some(op.ret?.duration_since(self.last_heal)))
+            .min()
     }
 
     /// The slowest write to `key` after the last heal that `of`, the range that serves it, did
@@ -227,6 +236,24 @@ pub(crate) fn go_on(
         }
     }
     sim.now().duration_since(from)
+}
+
+/// Prints the runs of `scenario`'s sweep over `seeds` seeds that went on ([`Report::went_on`]) and
+/// asserts that they are few: a slow clock that nobody can do without is rare.
+///
+/// # Panics
+///
+/// Where more than three and one in a hundred seeds did.
+pub fn few_went_on(scenario: &str, seeds: u64, went_on: &BTreeMap<u64, Duration>) {
+    let count = went_on.len() as u64;
+    println!(
+        "{scenario}: runs that went on for a range that only a slow clock can win: {count} of \
+         {seeds} seeds, as seed and time: {went_on:?}"
+    );
+    assert!(
+        count <= 3 + seeds / 100,
+        "{scenario}: {count} of {seeds} runs went on for a slow clock"
+    );
 }
 
 #[cfg(test)]

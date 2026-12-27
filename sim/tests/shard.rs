@@ -33,6 +33,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
+use ananke_sim::raft::slow_clock::few_went_on;
 use ananke_sim::shard::moves::Kind;
 use ananke_sim::shard::reached::{Phase, Reached};
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
@@ -46,6 +47,9 @@ use ananke_sim::{
 struct Seen {
     /// The seed (PROPOSED D-135: the reordered seeds are printed).
     seed: u64,
+    /// How much longer the run went on (`raft::Report::went_on`).
+    // D-NNN
+    went_on: Duration,
     /// What the run's moves came to, and what their operators saw.
     // D-239
     moves: shard::moves::Figures,
@@ -374,6 +378,7 @@ fn seen_of(seed: u64) -> Seen {
         raft::RIGHT_HALF_ARRIVAL,
     );
     Seen {
+        went_on: checked.went_on,
         judged: invariants::judged(report.records()),
         uniform: checked.uniform(),
         drift_exceeded: report.schedule.drift_exceeded(),
@@ -887,6 +892,10 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
             println!("shard: red: {why}");
         }
     }
+    // D-NNN
+    let went_on = seen.iter().filter(|s| !s.went_on.is_zero());
+    let went_on = went_on.map(|s| (s.seed, s.went_on)).collect();
+    few_went_on("shard", seeds(), &went_on);
     print_moves(&seen);
     print_reached(&seen);
     let count = seen.len();
@@ -2991,6 +3000,27 @@ fn pinned(seed: u64) -> shard::Report {
         NodeVariants::correct(),
         RangeVariants::correct(),
     )
+}
+
+/// Seed 577 on the plain schedule (issue #401). Node 1 loses its store 88 ms after the last heal,
+/// node 3 lacks a part of the log, and node 2, the only one that can win the range of `k02`, has a
+/// clock at a quarter of the true rate. The network drops a message of each of its first two
+/// elections. It wins the third 1.8 s after the heal, and the range completes no write before the
+/// two seconds are over. The run goes on until it does, and passes.
+// D-NNN
+#[test]
+fn seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock() {
+    let report = pinned(577);
+    let heal = report.checked.last_heal;
+    let first = report.checked.time_to_write_after_heal_of(b"k02");
+    println!(
+        "seed 577: the last heal at {heal:?}, the first write to k02 {first:?} after it, the run went on for {:?}",
+        report.checked.went_on
+    );
+    assert_eq!(report.check(), Ok(()));
+    let first = first.expect("k02 is written");
+    assert!(first > raft::election_max() * raft::LIVENESS_TIMEOUTS);
+    assert!(report.checked.went_on > Duration::ZERO);
 }
 
 /// A pin's run under the three sets, on the schedule it was found on.
