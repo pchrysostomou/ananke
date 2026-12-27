@@ -8,9 +8,10 @@ use ananke_env::Instant;
 
 use super::*;
 
-/// How many ticks a run has before its row begins: enough for the election, the first entry and
-/// a lease.
-const LED: u32 = 60;
+/// How many ticks a run has before its row begins: enough for the election, for the first entry,
+/// and for the 400 ms in which a leader watches its followers' clocks before a lease counts on
+/// them ([`RaftConfig::guard_window_nanos`]). So the reads are confirmed as they are stepped.
+const LED: u32 = 120;
 
 /// What the host was asked to do, with the time at which it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
