@@ -106,6 +106,7 @@
 // D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
 // D-NNN: `MergesByHand`, by which a run carries a merge out itself. It is no fault.
 // D-NNN: `MergeWithoutTheFence`, by which a late copy gets into a range that has merged.
+// D-NNN: `RefusedEntryKeepsRecord`, by which a write that may go again hears nothing.
 
 use std::fmt;
 
@@ -507,6 +508,13 @@ pub enum RangeVariant {
     /// count.
     // D-NNN
     MergeWithoutTheFence,
+    /// The record of a write stands also where its entry applied with no effect and the refusal was
+    /// not final: in a frozen range, or behind a merge that the client knew of before the leader.
+    /// The client goes again under the same number, as it is told to, and hears nothing from that
+    /// server (SHARD.md §3). Nothing is written twice by it, and the write ends as pending. An
+    /// instrument outside §10's count.
+    // D-NNN
+    RefusedEntryKeepsRecord,
 }
 
 impl RangeVariant {
@@ -558,6 +566,7 @@ impl RangeVariant {
         RangeVariant::RebalancerIgnoresLeaders,
         RangeVariant::MergesByHand,
         RangeVariant::MergeWithoutTheFence,
+        RangeVariant::RefusedEntryKeepsRecord,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -650,6 +659,7 @@ impl RangeVariant {
             RangeVariant::MergesByHand => 1 << 45,
             // D-NNN
             RangeVariant::MergeWithoutTheFence => 1 << 51,
+            RangeVariant::RefusedEntryKeepsRecord => 1 << 52,
         }
     }
 
@@ -704,7 +714,8 @@ impl RangeVariant {
             | RangeVariant::ReplicaForgetsPromise
             | RangeVariant::VoteRequestNotKept
             | RangeVariant::MergesByHand
-            | RangeVariant::MergeWithoutTheFence => false,
+            | RangeVariant::MergeWithoutTheFence
+            | RangeVariant::RefusedEntryKeepsRecord => false,
         }
     }
 
@@ -758,6 +769,7 @@ impl RangeVariant {
             RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
             RangeVariant::MergesByHand => "MergesByHand",
             RangeVariant::MergeWithoutTheFence => "MergeWithoutTheFence",
+            RangeVariant::RefusedEntryKeepsRecord => "RefusedEntryKeepsRecord",
         }
     }
 }
@@ -906,9 +918,10 @@ mod tests {
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, and D-251's four for a placeholder's
-        // vote, none of them §10's. Neither are D-NNN's two, by which a run carries a merge
-        // out by hand and a range does without the fence of one.
-        assert_eq!(RangeVariant::BUGS.len(), 46);
+        // vote, none of them §10's. Neither are D-NNN's three, by which a run carries a merge
+        // out by hand, a range does without the fence of one, and a write that was refused for
+        // now keeps its record.
+        assert_eq!(RangeVariant::BUGS.len(), 47);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -931,7 +944,7 @@ mod tests {
         // D-209's, which keep the `meta` task and its commands as they were, D-223's
         // three for a voter's address, D-230's one for an answer without a route, D-251's
         // four for a placeholder's vote, D-NNN's for a merge by hand, which breaks no rule, and
-        // its one for a merge without the fence.
+        // its two for a merge without the fence and for the record of a refused write.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -965,6 +978,7 @@ mod tests {
                 "VoteRequestNotKept",
                 "MergesByHand",
                 "MergeWithoutTheFence",
+                "RefusedEntryKeepsRecord",
             ],
             "the range layer's instruments outside §10's count"
         );

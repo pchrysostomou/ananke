@@ -2,7 +2,7 @@
 //! its range keys is refused when it is received, and again when its entry applies.
 // D-NNN
 
-use ananke_env::sim::{Sim, SimConfig, SimEnv};
+use ananke_env::sim::{Sim, SimEnv};
 
 use super::tests::led_host;
 use super::*;
@@ -24,13 +24,13 @@ fn named(generation: u64, write: Command) -> Command {
 }
 
 /// What a leader does with a write that names `generation`: the bytes of the entry that it hands to
-/// its core, or the descriptors of its refusal.
-fn asks(
+/// its core, the descriptors of its refusal, or nothing.
+fn hears(
     host: &ServerHost<SimEnv>,
     core: &Raft,
     (seq, generation): (u64, u64),
     command: Command,
-) -> Result<Bytes, Vec<RangeDescriptor>> {
+) -> Option<Result<Bytes, Vec<RangeDescriptor>>> {
     let from = SocketAddr::from(([10, 9, 0, 1], 9000));
     let asked = Local::Write {
         range: RangeId(2),
@@ -46,7 +46,7 @@ fn asks(
     let answer = host.answers.remove_first(|_| true);
     assert!(host.answers.is_empty(), "a request is answered once");
     match (input, answer) {
-        (Some(Input::Propose(entry)), None) => Ok(entry),
+        (Some(Input::Propose(entry)), None) => Some(Ok(entry)),
         (None, Some((to, bytes))) => {
             assert_eq!(to, from);
             let answer = RangedResponse::decode(bytes).expect("the answer decodes");
@@ -54,85 +54,85 @@ fn asks(
                 panic!("not a refusal: {:?}", answer.response.reply);
             };
             let read = |bytes| RangeDescriptor::decode(bytes).expect("a descriptor");
-            Err(descriptors.into_iter().map(read).collect())
+            Some(Err(descriptors.into_iter().map(read).collect()))
         }
+        (None, None) => None,
         _ => panic!("an entry or a refusal, and not both"),
     }
 }
 
-/// What a replica whose descriptor is `own` makes of `entries`: the effect of each in the trace, and
-/// the value of the key behind them.
-fn applies(
+/// [`hears`], of a write that the leader does something with.
+fn asks(
+    host: &ServerHost<SimEnv>,
+    core: &Raft,
+    named: (u64, u64),
+    command: Command,
+) -> Result<Bytes, Vec<RangeDescriptor>> {
+    hears(host, core, named, command).expect("an entry or a refusal")
+}
+
+/// The `apply` task of the host's node, on the host's tables.
+fn applier(host: &ServerHost<SimEnv>) -> ServerApplier<SimEnv> {
+    ServerApplier {
+        failed_merges: Mutex::default(),
+        env: host.env.clone(),
+        id: host.id,
+        sock: host.sock.clone(),
+        stores: host.stores.clone(),
+        replicas: host.replicas.clone(),
+        local: Queue::new(),
+        snaps: Queue::new(),
+        engine_dir: PathBuf::from("/n1"),
+        node_variants: NodeVariants::correct(),
+        range_variants: host.range_variants,
+        cores: Variants::default(),
+        descriptors: host.descriptors.clone(),
+        applied: host.applied.clone(),
+        id_block: 8,
+        raft: RaftConfig::default(),
+        switching: host.switching.clone(),
+        marks: Marks::default(),
+        configured: Arc::default(),
+    }
+}
+
+/// What the host's node makes of `entries`, which stand in the log from `first` on, while `own` is
+/// the range's descriptor on the disk and in the table: the effect of each in the trace, and the
+/// value of the key behind them.
+fn apply(
+    sim: &mut Sim,
+    host: &ServerHost<SimEnv>,
     own: &RangeDescriptor,
-    variants: &[RangeVariant],
-    entries: Vec<Bytes>,
+    (first, entries): (Index, Vec<Bytes>),
 ) -> (Vec<ApplyEffect>, Option<Bytes>) {
-    let mut sim = Sim::new(SimConfig::new(11));
-    let node = sim.add_node();
-    let env: SimEnv = sim.env(node);
+    let range = own.range;
+    lock(&host.descriptors).insert(range, own.clone());
+    let store = lock(&host.stores).get(&range).cloned().expect("a store");
+    let entries = (first..)
+        .zip(entries)
+        .map(|(index, bytes)| Entry {
+            term: 1,
+            index,
+            payload: Payload::Command(bytes),
+        })
+        .collect();
+    let mut batch = WriteBatch::new();
+    batch.put(store.prefix().descriptor_key(), own.encode());
     let out: Arc<Mutex<Option<Option<Bytes>>>> = Arc::default();
-    env.clone().spawn("test", {
-        let (env, out, own) = (env.clone(), out.clone(), own.clone());
-        let range_variants = RangeVariants::of(variants);
+    host.env.clone().spawn("apply", {
+        let (applier, out) = (applier(host), out.clone());
         async move {
-            let range = own.range;
-            let prefix = KeyPrefix::group(range.get());
-            let config = EngineConfig::new(PathBuf::from("/n1"));
-            let (store, _) = RaftStore::open_dir(env.clone(), config, prefix.clone())
-                .await
-                .expect("the store opens");
-            let store = Arc::new(store);
-            let mut batch = WriteBatch::new();
-            batch.put(prefix.descriptor_key(), own.encode());
-            store.apply(1, batch).await.expect("an apply");
-            let sock = env
-                .net()
-                .bind(SocketAddr::from(([10, 0, 0, 1], 7000)))
-                .await
-                .expect("a bind");
-            let before = Applied {
-                index: 1,
-                term: 1,
-                config: Configuration::of(&own.voters),
-            };
-            let applier = ServerApplier {
-                failed_merges: Mutex::default(),
-                env: env.clone(),
-                id: ServerId(1),
-                sock: Arc::new(sock),
-                stores: Arc::new(Mutex::new([(range, store.clone())].into())),
-                replicas: Arc::default(),
-                local: Queue::new(),
-                snaps: Queue::new(),
-                engine_dir: PathBuf::from("/n1"),
-                node_variants: NodeVariants::correct(),
-                range_variants,
-                cores: Variants::default(),
-                descriptors: Arc::new(Mutex::new([(range, own)].into())),
-                applied: Arc::new(Mutex::new([(range, before)].into())),
-                id_block: 8,
-                raft: RaftConfig::default(),
-                switching: Arc::default(),
-                marks: Marks::default(),
-                configured: Arc::default(),
-            };
-            let entries = (2..)
-                .zip(entries)
-                .map(|(index, bytes)| Entry {
-                    term: 1,
-                    index,
-                    payload: Payload::Command(bytes),
-                })
-                .collect();
+            store.apply(first - 1, batch).await.expect("an apply");
             let work = ApplyWork::Entries(entries);
             applier.run(ApplyJob { range, work }).await;
             let value = store.engine().get(&user_key(KEY)).await.expect("a read");
             *lock(&out) = Some(value);
         }
     });
+    let before = sim.trace_len();
     sim.run_for(Duration::from_secs(2));
     let effects = sim
-        .trace()
+        .trace_from(before)
         .into_iter()
         .filter_map(|record| match record.event {
             TraceEvent::RaftApply { effect, .. } => Some(effect),
@@ -141,6 +141,17 @@ fn applies(
         .collect();
     let value = lock(&out).take().expect("the task comes to its end");
     (effects, value)
+}
+
+/// [`apply`], on a node of its own.
+fn applies(
+    own: &RangeDescriptor,
+    variants: &[RangeVariant],
+    entries: Vec<Bytes>,
+) -> (Vec<ApplyEffect>, Option<Bytes>) {
+    let (mut sim, mut host, _core, _own) = led_host();
+    host.range_variants = RangeVariants::of(variants);
+    apply(&mut sim, &host, own, (2, entries))
 }
 
 /// The leader refuses a write that names a generation from before the merge, with its descriptor. It
@@ -246,4 +257,148 @@ fn a_key_out_of_the_span_and_a_frozen_range_keep_their_words() {
         let applied = applies(&own, &[], vec![put(b"v").encode()]);
         assert_eq!(applied, (vec![word], None));
     }
+}
+
+/// The leader's core takes `entry`, which the host has just made of a request. The place of it.
+fn takes(host: &ServerHost<SimEnv>, core: &mut Raft, entry: Bytes) -> (Index, Term) {
+    let last = core.last_index();
+    core.step(Input::Propose(entry));
+    host.local_stepped(RangeId(2), core, host.env.decision());
+    assert_eq!(core.last_index(), last + 1, "the leader takes it");
+    (last + 1, core.term())
+}
+
+/// Client 1's write number 1, which names `generation`. The leader has proposed it, and its replica
+/// refuses it at the apply, with the word `effect`, since its descriptor is `own` by then. The client
+/// has had that answer.
+fn refused(
+    variants: &[RangeVariant],
+    generation: u64,
+    (own, word): (&RangeDescriptor, ApplyEffect),
+) -> (ServerHost<SimEnv>, Raft) {
+    let (mut sim, mut host, mut core, _own) = led_host();
+    host.range_variants = RangeVariants::of(variants);
+    let entry = asks(&host, &core, (1, generation), put(b"v")).expect("the leader takes it");
+    let (index, _) = takes(&host, &mut core, entry.clone());
+    let silence = hears(&host, &core, (1, generation), put(b"v"));
+    assert_eq!(silence, None, "the entry is on its way");
+    let effects = apply(&mut sim, &host, own, (index, vec![entry]));
+    assert_eq!(effects, (vec![word], None));
+    let answers = sim.trace().into_iter().filter(|record| {
+        matches!(
+            record.event,
+            TraceEvent::RangeMismatchSent {
+                client: 1,
+                seq: 1,
+                at: MismatchAt::Apply,
+                ..
+            }
+        )
+    });
+    assert_eq!(answers.count(), 1, "one answer");
+    core.step(Input::Applied(core.commit()));
+    (host, core)
+}
+
+/// The range as [`led_host`] makes it, and that range frozen for a merge.
+fn live_and_frozen() -> [RangeDescriptor; 2] {
+    let (_sim, _host, _core, live) = led_host();
+    let frozen = RangeState::Subsumed {
+        into: 1,
+        into_start: user_key(b"a"),
+        begun: 7,
+        index: 1,
+    };
+    let state = frozen;
+    [live.clone(), RangeDescriptor { state, ..live }]
+}
+
+/// A write whose entry finds the range frozen has no effect, and its client goes again under the
+/// same number, since the freeze can end. The range refuses that as long as it is frozen. Once it
+/// is free, one copy is proposed, and the others hear nothing: that entry gives the one answer. So
+/// it is also where the first one is a late copy of the network's.
+#[test]
+fn a_write_that_a_freeze_refused_goes_again_under_its_number() {
+    let [live, frozen] = live_and_frozen();
+    let named = live.generation;
+    let next = |variants: &[RangeVariant]| {
+        let (host, mut core) = refused(variants, named, (&frozen, ApplyEffect::Frozen));
+        let try_it = |core: &Raft| hears(&host, core, (1, named), put(b"v"));
+        let in_the_freeze = try_it(&core);
+        lock(&host.descriptors).insert(live.range, live.clone());
+        let after = try_it(&core);
+        if let Some(Ok(entry)) = after.clone() {
+            takes(&host, &mut core, entry);
+            assert_eq!(try_it(&core), None, "the second entry is on its way");
+        }
+        (in_the_freeze, after)
+    };
+    let refusal = Some(Err(vec![frozen.clone()]));
+    let entry = Some(Ok(put(b"v").encode()));
+    assert_eq!(next(&[]), (refusal, entry));
+    let kept = next(&[RangeVariant::RefusedEntryKeepsRecord]);
+    assert_eq!(kept, (None, None), "the client waits for nothing");
+}
+
+/// A leader that lags behind a merge leaves the generation out of the entry, which is refused then,
+/// also where the client knew of the merge. The client goes again under the same number. By then the
+/// leader has applied the merge, and the second entry has the generation.
+#[test]
+fn a_client_ahead_of_its_leader_goes_again_under_its_number() {
+    let [live, _] = live_and_frozen();
+    let merged = RangeDescriptor {
+        generation: MERGE,
+        since: MERGE,
+        ..live
+    };
+    let next = |variants: &[RangeVariant]| {
+        let (host, core) = refused(variants, MERGE, (&merged, ApplyEffect::Fenced));
+        hears(&host, &core, (1, MERGE), put(b"v"))
+    };
+    assert_eq!(next(&[]), Some(Ok(named(MERGE, put(b"v")).encode())));
+    let kept = next(&[RangeVariant::RefusedEntryKeepsRecord]);
+    assert_eq!(kept, None, "the client waits for nothing");
+}
+
+/// A final refusal at the apply sends the client on under a new number, and the record of the old
+/// one stands: a copy hears nothing, and is not told a second time that it may go on.
+#[test]
+fn a_refusal_that_ends_the_number_keeps_the_record() {
+    let [live, _] = live_and_frozen();
+    let merged = RangeDescriptor {
+        generation: MERGE,
+        since: MERGE,
+        ..live.clone()
+    };
+    let split = RangeDescriptor {
+        end: user_key(b"k2"),
+        generation: live.generation + 1,
+        ..live
+    };
+    for (own, generation, word) in [
+        (merged, MERGE - 1, ApplyEffect::Fenced),
+        (split, live.generation, ApplyEffect::OutOfSpan),
+    ] {
+        let (host, core) = refused(&[], generation, (&own, word));
+        let copy = hears(&host, &core, (1, generation), put(b"v"));
+        assert_eq!(copy, None, "{own:?}");
+    }
+}
+
+/// The log had lost the first entry of a write, so the leader proposed it a second time, and a freeze
+/// refused that one. The first can still commit, and its place stays in the record.
+#[test]
+fn a_refused_entry_takes_only_its_own_place_out_of_the_record() {
+    let [live, frozen] = live_and_frozen();
+    let (mut sim, host, mut core, _own) = led_host();
+    let entry = asks(&host, &core, (1, live.generation), put(b"v")).expect("the leader takes it");
+    let (index, term) = takes(&host, &mut core, entry.clone());
+    let first = (index + 3, term);
+    let replica = host.replica(live.range).expect("the replica");
+    let mut places = Places::of(first);
+    places.again((index, term), core.commit());
+    lock(&replica).proposed.insert((1, 1), places);
+    apply(&mut sim, &host, &frozen, (index, vec![entry]));
+    let left = lock(&replica).proposed.get(&(1, 1)).cloned();
+    assert_eq!(left, Some(Places::of(first)));
 }

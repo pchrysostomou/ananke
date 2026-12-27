@@ -444,6 +444,9 @@ struct Waiting {
     from: SocketAddr,
     client: u64,
     seq: u64,
+    /// The generation that a client's write names, and 0 for anything else.
+    // D-NNN
+    generation: u64,
 }
 
 /// The client work in flight for one range.
@@ -457,6 +460,8 @@ enum InFlight {
         seq: u64,
         /// Whether it is a `MergeBegin`: [`Replica::begin`].
         begins: bool,
+        /// [`Waiting::generation`].
+        generation: u64,
     },
     /// A membership change: answered at the step, Done or NotLeader (D-029).
     Change {
@@ -509,7 +514,9 @@ struct Replica {
     /// A write's record is read before the span, and also when its entry has left the log
     /// ([`once::may_stand`]; #327). A write that was proposed twice has both places here, as long as
     /// the first can still commit ([`once::Places`]). The record goes with the replica to
-    /// [`ServerHost::left_records`] when the node gives the range up. A restart loses it.
+    /// [`ServerHost::left_records`] when the node gives the range up. A restart loses it. An entry
+    /// that applied with no effect leaves it, unless its refusal ends the write's number
+    /// ([`ServerApplier::entry_leaves_record`]).
     ///
     /// An operator's request for a merge is here with the place of the `MergeBegin` that it became,
     /// which names the attempt. A copy of it begins no other one (D-NNN).
@@ -2527,6 +2534,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     client: request.client,
                     seq: request.seq,
                     begins: true,
+                    generation,
                 });
                 Some(Input::Propose(entry.encode()))
             }
@@ -2613,6 +2621,7 @@ impl<E: Environment> Host for ServerHost<E> {
                         client: request.client,
                         seq: request.seq,
                         begins: false,
+                        generation,
                     });
                     return Some(Input::Propose(request.command.encode()));
                 }
@@ -2674,6 +2683,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     client: request.client,
                     seq: request.seq,
                     begins: false,
+                    generation,
                 });
                 Some(Input::Propose(
                     Command::Split {
@@ -2714,6 +2724,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     client: request.client,
                     seq: request.seq,
                     begins: matches!(request.command, Command::MergeBegin { .. }),
+                    generation,
                 });
                 let entry = once::entry(&request.command, generation, since);
                 Some(Input::Propose(entry))
@@ -2932,6 +2943,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 client,
                 seq,
                 begins,
+                generation,
             } => {
                 let (index, term) = (core.last_index(), core.term());
                 if begins {
@@ -2960,6 +2972,7 @@ impl<E: Environment> Host for ServerHost<E> {
                         from,
                         client,
                         seq,
+                        generation,
                     },
                 );
                 let place = (index, term);
@@ -3397,6 +3410,28 @@ struct ServerApplier<E: Environment> {
 }
 
 impl<E: Environment> ServerApplier<E> {
+    /// Takes the entry at `place` out of this replica's record of the write that it was proposed
+    /// for. The record ends with its last place, and the next copy is judged and proposed like a
+    /// first one.
+    ///
+    /// The entry applied with no effect and never has one, so a copy writes nothing twice. It has
+    /// given its answer, a refusal that is not final, and the client goes again under the same
+    /// number. With the record it would hear nothing here, for as long as this replica has it.
+    // D-NNN
+    fn entry_leaves_record(&self, range: RangeId, place: (Index, Term)) {
+        if self
+            .range_variants
+            .contains(RangeVariant::RefusedEntryKeepsRecord)
+        {
+            return;
+        }
+        if let Some(replica) = lock(&self.replicas).get(&range).cloned() {
+            lock(&replica)
+                .proposed
+                .retain(|_, places| places.forget(|own| own == place));
+        }
+    }
+
     /// Holds `range` for one job of it, an entry, a take or a record, against the range's
     /// install and its collection (`install::SwitchOrSplit`). The caller asks the applied index
     /// after this and lets go once the job has ended. So the job runs before a switch of the
@@ -4623,17 +4658,20 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 {
                     // A write refused at apply is answered `RangeMismatch`, with the
                     // refusing replica's descriptor and every other this node holds
-                    // that serves the key; the leader keeps its record of the request
-                    // (`Replica::proposed`), so a late copy of it is still deduplicated
-                    // (SHARD.md §3, Q10; D-026).
+                    // that serves the key. If that refusal is final the leader keeps its
+                    // record of the request (`Replica::proposed`), so a late copy of it is
+                    // still deduplicated (SHARD.md §3, Q10; D-026). If not, the client asks
+                    // again under the same number.
                     // D-097
+                    // D-NNN: the refusal that is not final.
                     let reply = match (&refused, key.as_ref()) {
                         (Some(own), Some(key)) => {
-                            let descriptors = descriptors_for(
-                                &lock(&self.descriptors),
-                                Some(own),
-                                &user_key(key),
-                            );
+                            let key = user_key(key);
+                            let descriptors =
+                                descriptors_for(&lock(&self.descriptors), Some(own), &key);
+                            if !once::is_final(&descriptors, range, waiting.generation, &key) {
+                                self.entry_leaves_record(range, (entry.index, entry.term));
+                            }
                             self.env.trace(TraceEvent::RangeMismatchSent {
                                 range: range.get(),
                                 client: waiting.client,
@@ -9601,6 +9639,7 @@ mod tests {
             client: 1,
             seq: 9,
             begins: false,
+            generation: 0,
         });
         assert_eq!(replica.refuse(false), Some((client_addr(), 1, 9)));
         assert!(replica.in_flight.is_none());
