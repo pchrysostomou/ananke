@@ -70,10 +70,12 @@ use std::ops::Deref;
 use std::time::Duration;
 
 use ananke_env::MismatchAt;
+use ananke_env::NodeId;
 use ananke_env::RecoveredAs;
 use ananke_env::StartOver;
 use ananke_env::TraceEvent;
 use ananke_env::sim::{Trace, TraceRecord};
+use ananke_env::{WalStop, WalStopReason};
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::invariants::{self, Fold, Judged};
@@ -91,6 +93,7 @@ use ananke_sim::{
     sweep, tally, variant_violation, verdict, violations, write_trace,
 };
 use ananke_storage::engine::Variant as EngineVariant;
+use ananke_storage::wal;
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> raft::Report {
@@ -7623,19 +7626,47 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
 /// **D-262 moved the seed.** No node of it refuses a store as things stand, which is asserted. No other
 /// of seeds 0 to 999 under the variant refuses one either, and before D-262 this seed was the only one.
 /// So all of this runs as it was found.
+///
+/// **D-266 took the cause away.** The store was refused because the log's first record counted as
+/// damage whatever its number. It is the one that the node was writing when it crashed. So the runs
+/// here have the log's old rule (`TornFirstRecordIsDamage`). With the rule as it stands the same crash
+/// tears the same record, the start cuts it off, and node 1 comes back on its own disk.
 // D-252
 // D-262: run as found.
+// D-266: under the log's old rule.
 fn a_torn_log_refuses_node_1_whole() {
-    let run = |node: NodeVariants| {
+    let over = |log: fn(u64) -> wal::Variant, node: NodeVariants| {
         let cores = Variants::from(Variant::SnapshotWithoutCurrentLast);
         let ranges = ranges_before_names(RangeVariants::correct());
-        raft::run_on_the_node(233, cores, node, ranges)
+        let schedule = raft::Schedule::draw_on_the_node(233);
+        raft::run_on_engine(log, Cluster::Node, 233, schedule, cores, node, ranges)
     };
+    let run = |node: NodeVariants| over(|_| wal::Variant::TornFirstRecordIsDamage, node);
     let now = buggy(233, Variant::SnapshotWithoutCurrentLast);
     let refuses = |r: &TraceRecord| matches!(r.event, TraceEvent::RaftRefused { .. });
     assert!(
         !now.records.iter().any(refuses),
         "seed 233 refuses a store again: run the pin there (CONTRIBUTING.md)"
+    );
+    // The first record of node 1's log is torn, and cut off, where the log's rule is today's.
+    let mended = over(|_| wal::Variant::Correct, NodeVariants::correct());
+    assert!(
+        !mended.records.iter().any(refuses),
+        "seed 233: node 1 comes back"
+    );
+    let torn = WalStop {
+        segment: 31,
+        offset: 0,
+        reason: WalStopReason::TornRecord,
+    };
+    let cut = |r: &TraceRecord| {
+        // Server 1's node (servers are added first).
+        r.node.map(NodeId::get) == Some(1)
+            && matches!(r.event, TraceEvent::WalRecovered { records: 0, stop, .. } if stop == Some(torn))
+    };
+    assert!(
+        mended.records.iter().any(cut),
+        "seed 233: the torn record moved"
     );
     let report = run(NodeVariants::correct());
     checked(&report).expect("the re-seed keeps D-077's promise, and the variant is not caught");

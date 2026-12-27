@@ -50323,6 +50323,12 @@ and a snapshot's staging directory have no log of their own when their manifest 
 others are the same record for record. Without the rules the runs are those of the head before this change: 18,400 of them were compared with
 its own (runs 52150066182 and 52150877487).
 
+One pin had the second fault for its cause. A crash of seed 233 of the node, under a known-broken variant, tears the first record of node
+1's log, and the store was refused (D-252). It is the only refusal that the first thousand seeds of that sweep have come to, so the check on
+a whole node's re-seed is shown on it. The pin runs with the log's old rule now: `run_on_engine` (sim/raft.rs) takes a variant of the log
+beside the engine's. With the rule as it stands the same crash tears the same record, the start cuts it off, and node 1 comes back on its
+own disk, which the pin asserts (run 52160511701).
+
 The four new tests have their rows in the shard list. Each ran alone at 1,000 seeds beside the reference test, on two machines (run
 52156972963). The three with drawn crashes are 43.5 to 52.8 CPU seconds of a night, the pinned seeds 0.2.
 
