@@ -243,7 +243,8 @@ pub(crate) fn go_on(
 ///
 /// # Panics
 ///
-/// Where more than three and one in a hundred seeds did.
+/// Where more than two and one in 250 seeds did. Of seeds 0 to 999 none did in the one-group sweep,
+/// the node's and the sharded one, and one did on the sharded sweep's plain schedule (577).
 pub fn few_went_on(scenario: &str, seeds: u64, went_on: &BTreeMap<u64, Duration>) {
     let count = went_on.len() as u64;
     println!(
@@ -251,7 +252,7 @@ pub fn few_went_on(scenario: &str, seeds: u64, went_on: &BTreeMap<u64, Duration>
          {seeds} seeds, as seed and time: {went_on:?}"
     );
     assert!(
-        count <= 3 + seeds / 100,
+        count <= 2 + seeds / 250,
         "{scenario}: {count} of {seeds} runs went on for a slow clock"
     );
 }

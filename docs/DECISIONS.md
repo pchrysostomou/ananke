@@ -49971,6 +49971,11 @@ timeouts of that clock and not before, with a late write and with none; one that
 at 2 s. `seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock` holds the driver. Each sweep prints the runs that
 went on and asserts that they are few.
 
+**Measured on the correct system, seeds 0 to 999.** None of the one-group, the node's and the sharded sweep's runs goes on. On the
+sharded sweep's plain schedule one does, seed 577, for 0.8 s: its key `k02` is written 2.43 s after the heal. The other 3,999 traces
+have the hash that they had, and the first part of 577's is the whole trace of before. So a sweep fails if more than two of its
+runs and one in 250 go on.
+
 **Not covered.** A voter that holds nothing of the range yet counts as one that can vote, as in the majority rule. It grants no vote, so
 a server that needs it is taken for one that can win, and its range may keep the 2 s although it needs more. The timeouts of a slow
 leader that is in office do not count by its clock once another server could win. A range whose clients asked for a write that no
