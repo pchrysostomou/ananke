@@ -1195,6 +1195,11 @@ impl Grown {
     ///   first, then those with one, then the balance. This counts from three rounds after the last
     ///   of the nodes was back, so that a rebalancer has heard of it, and from two rounds after
     ///   something was done to the range that waits.
+    /// - A range does not wait while a change of its voters is in flight, also where the rebalancer has
+    ///   given its move up by then. It takes no second change before that one is over, so there is
+    ///   nothing to do for it first. Two rounds after the change was over, done or not, it waits again
+    ///   if it still has such a replica. A change that the leader gave up is over, and one that is
+    ///   never over fails [`Changes::verdict`].
     /// - No user range names such a node at the end.
     ///
     /// It gives how long after the return the last such replica was off.
@@ -1239,6 +1244,13 @@ impl Grown {
             }
         }
         let known = back.max(self.began) + EVERY * 3;
+        let changes = self.changes();
+        // When a change of the range was last over, as of `by`.
+        let ended = |range: u64, by: Instant| {
+            let over = changes.over.iter();
+            let over = over.filter(|over| over.range == range && over.at <= by);
+            over.map(|over| over.at).max()
+        };
         // Each user range's latest descriptor, when something was done to it last, and the ranges that
         // have a move open.
         let mut held: BTreeMap<u64, (u64, BTreeSet<u64>)> = BTreeMap::new();
@@ -1284,10 +1296,13 @@ impl Grown {
                     } else {
                         0
                     };
+                    let in_flight = changes.in_flight(record.at);
                     let waits = held.iter().find(|(other, (_, voters))| {
+                        let since = ended(**other, record.at).max(Some(touched[*other]));
                         quarantined(voters) > has
                             && !open.contains(*other)
-                            && record.at >= touched[*other] + EVERY * 2
+                            && !in_flight.contains_key(*other)
+                            && since.is_some_and(|since| record.at >= since + EVERY * 2)
                     });
                     if let Some((other, (_, voters))) = waits.filter(|_| record.at >= known) {
                         return Err(format!(
@@ -1383,7 +1398,7 @@ fn counted(nodes: impl Iterator<Item = u64>) -> BTreeMap<u64, usize> {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::{MessageId, NodeId};
+    use ananke_env::{MessageId, NodeId, RangeState};
     use ananke_raft::client::Request;
     use ananke_shard::client::RangedRequest;
 
@@ -1494,6 +1509,145 @@ mod tests {
         let unsaid = drained(command, vec![applied(2, 0)]);
         for (ms, knew) in [(4_100, false), (4_101, true)] {
             assert_eq!(unsaid.knew(1, after(ms)), knew, "{ms} ms, not a word");
+        }
+    }
+
+    /// What the check of the lost stores says of a run in which node 2 lost its store. Range 3 has a
+    /// replica there and one on nodes 1 and 3. The rebalancer moves it to node 4 and gives that up after
+    /// two seconds, at 2.6 s. `then` is what else is traced, by its millisecond. At `begins` range 4 goes
+    /// from node 1 to node 5, for the balance alone. After 9 s range 3 has left node 2.
+    fn with_a_lost_store(then: &[(u64, TraceEvent)], begins: u64) -> Result<(), String> {
+        let after = |ms: u64| Instant::ZERO + Duration::from_millis(ms);
+        let names = |range: u64, generation: u64, voters: [u64; 3]| TraceEvent::RangeDescriptor {
+            range,
+            index: generation,
+            applied: generation,
+            start: Bytes::new(),
+            end: Bytes::new(),
+            generation,
+            voters: voters.to_vec(),
+            state: RangeState::Live,
+        };
+        let moves = |range: u64, (from, to): (u64, u64), phase| TraceEvent::RebalanceMove {
+            range,
+            from,
+            to,
+            phase,
+        };
+        let refused = TraceEvent::RaftReplicaRefused {
+            server: 2,
+            range: 3,
+        };
+        let mut events = vec![
+            (0, names(3, 1, [1, 2, 3])),
+            (0, names(4, 1, [1, 3, 4])),
+            (100, refused),
+            (600, moves(3, (2, 4), RebalancePhase::Began)),
+            (2_600, moves(3, (2, 4), RebalancePhase::Abandoned)),
+            (begins, moves(4, (1, 5), RebalancePhase::Began)),
+            (9_000, names(3, 9, [1, 3, 4])),
+        ];
+        events.extend_from_slice(then);
+        events.sort_by_key(|(ms, _)| *ms);
+        let records = events.into_iter().map(|(ms, event)| TraceRecord {
+            at: after(ms),
+            decided: after(ms),
+            node: Some(NodeId::new(1)),
+            event,
+        });
+        let run = Grown {
+            shape: Shape::Store,
+            gone: None,
+            lost: vec![Lost {
+                node: 2,
+                at: after(100),
+            }],
+            ..drained(after(100), records.collect())
+        };
+        run.replaced().map(|_| ())
+    }
+
+    /// Node 1, which leads range 3 in term 1, takes the change of it to nodes 1, 3 and 4.
+    fn takes() -> TraceEvent {
+        TraceEvent::RaftChangeAccepted {
+            range: 3,
+            voters: vec![1, 3, 4],
+            applied: 9,
+            term: 1,
+        }
+    }
+
+    /// Its last configuration, which that change comes to.
+    fn done() -> TraceEvent {
+        TraceEvent::RaftConfig {
+            server: 1,
+            range: 3,
+            index: 11,
+            old: vec![1, 3, 4],
+            new: Vec::new(),
+            joint: false,
+            learners: Vec::new(),
+        }
+    }
+
+    /// That the balance began although range 3 waits, in the words of the check.
+    fn waits(said: Result<(), String>, what: &str) {
+        let said = said.expect_err(what);
+        let named = said.starts_with("range 4 goes from node 1") && said.contains("range 3 waits");
+        assert!(named, "{what}: {said}");
+    }
+
+    /// The rebalancer gave the move of a quarantined replica up and its change goes on. Then the range
+    /// has what it needs, and the balance may go on beside it, however long that takes.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_range_does_not_wait_while_a_change_of_it_is_in_flight() {
+        let goes_on = [(700, takes()), (9_000, done())];
+        for begins in [2_800, 4_000, 8_999] {
+            let said = with_a_lost_store(&goes_on, begins);
+            assert_eq!(said, Ok(()), "the balance begins at {begins} ms");
+        }
+    }
+
+    /// That change is over at 4 s and every descriptor still has the quarantined replica: its leader gave
+    /// the change up, or it went with its leader, or it was done and nobody has applied that. The range
+    /// waits again two rounds later.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_range_waits_again_two_rounds_after_a_change_of_it_was_over() {
+        let given_up = TraceEvent::RaftChangeGivenUp {
+            range: 3,
+            voters: vec![1, 3, 4],
+            silent: 4,
+            term: 1,
+        };
+        let another_leads = TraceEvent::RaftLeader {
+            server: 3,
+            range: 3,
+            term: 2,
+            last_index: 9,
+        };
+        for (what, end) in [
+            ("its leader gave it up", given_up),
+            ("it went with its leader", another_leads),
+            ("it was done", done()),
+        ] {
+            let over = [(700, takes()), (4_000, end)];
+            assert_eq!(with_a_lost_store(&over, 4_199), Ok(()), "{what}");
+            for begins in [4_200, 8_999] {
+                waits(with_a_lost_store(&over, begins), what);
+            }
+        }
+    }
+
+    /// No leader ever took a change for the move that was given up. What the rebalancer had begun
+    /// excuses nothing: the range waits from two rounds after that.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_range_waits_whose_move_was_given_up_and_never_became_a_change() {
+        assert_eq!(with_a_lost_store(&[], 2_799), Ok(()));
+        for begins in [2_800, 8_999] {
+            waits(with_a_lost_store(&[], begins), "no change was ever taken");
         }
     }
 
