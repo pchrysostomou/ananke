@@ -50,10 +50,10 @@ pub struct Across {
     pub answered: [bool; 2],
 }
 
-/// One run on nodes with `variants`.
-#[must_use]
-pub fn across(seed: u64, variants: RangeVariants) -> Across {
-    let config = |node| {
+/// The nodes of a run in which a server is fed after a merge: they ship but for `variants`, and cut their
+/// logs early.
+pub(super) fn config(variants: RangeVariants) -> impl Fn(u64) -> ServerConfig {
+    move |node| {
         let mut config = ServerConfig {
             merge_wait: Some(WAIT),
             range_variants: variants,
@@ -61,62 +61,19 @@ pub fn across(seed: u64, variants: RangeVariants) -> Across {
         };
         config.raft.snapshot_threshold = THRESHOLD;
         config
-    };
-    let mut pair = Pair::of(seed, FAULTS, 1..=NODES, config);
+    }
+}
+
+/// One run on nodes with `variants`.
+#[must_use]
+pub fn across(seed: u64, variants: RangeVariants) -> Across {
+    let mut pair = Pair::of(seed, FAULTS, 1..=NODES, config(variants));
     pair.clients_work();
     pair.run_for(Duration::from_millis(300));
-    // An attempt can be given up, where the network loses too much. Then the operator asks again.
-    loop {
-        let from = pair.cluster.sim.trace_len();
-        pair.asks();
-        let end = pair.until(from, "the end of the attempt", |record| {
-            match record.event {
-                TraceEvent::RangeMergeProposed {
-                    range: LEFT, end, ..
-                } => Some(end),
-                _ => None,
-            }
-        });
-        if end == MergeEnd::Merge {
-            break;
-        }
-        pair.run_for(Duration::from_secs(1));
-    }
+    pair.asks_until_the_merge_is_proposed();
     let server = pair.one_is_down();
     let node = Some(pair.cluster.node(server).0);
-    let merge = pair.until(0, "the merge", |record| match record.event {
-        TraceEvent::RangeMerged {
-            range: LEFT, index, ..
-        } => Some(index),
-        _ => None,
-    });
-    let key = |key: &str| Bytes::copy_from_slice(key.as_bytes());
-    // The writer knows the ranges as they were before the merge. A write that a server without the right
-    // range refuses is given up (SHARD.md §3), and a read goes on to the range that has the key. So the
-    // writer reads first.
-    for (n, one) in (WRITER..).zip(KEYS) {
-        let read = Scripted::op(ClientOp::Get { key: key(one) });
-        let write = Scripted::op(ClientOp::Put {
-            key: key(one),
-            value: Bytes::from_static(VALUE.as_bytes()),
-        });
-        pair.scripted(n, &[read, write]);
-    }
-    // Each of the two cuts its log behind the entry and the next one, so that none leads the server to the
-    // merge, whoever leads when it is back.
-    let mut whole: BTreeSet<u64> = (1..=NODES).filter(|other| *other != server).collect();
-    pair.until(0, "the cut of both logs behind the merge", |record| {
-        if let TraceEvent::RaftCompacted {
-            server,
-            range: LEFT,
-            through,
-        } = record.event
-            && through > merge + 1
-        {
-            whole.remove(&server);
-        }
-        whole.is_empty().then_some(())
-    });
+    pair.goes_on_without(server);
     let own = |record: &TraceRecord| record.node == node;
     let left = |record: &TraceRecord| match record.event {
         TraceEvent::RangeRemoved {
@@ -148,28 +105,7 @@ pub fn across(seed: u64, variants: RangeVariants) -> Across {
     );
     let took = pair.cluster.sim.now() - back;
     pair.leads_next(server);
-    let (mut read, mut answered) = ([None, None], [false, false]);
-    for (at, one) in KEYS.into_iter().enumerate() {
-        let get = Scripted {
-            op: ClientOp::Get { key: key(one) },
-            first: Some(server),
-        };
-        let from = pair.cluster.sim.trace_len();
-        let reader = pair.scripted(READER + at as u64, &[get]);
-        let answers = pair.cluster.sim.trace_from(from);
-        read[at] = answers.iter().find_map(|record| match &record.event {
-            TraceEvent::ClientReturn {
-                client,
-                result: ClientResult::Value(value),
-                ..
-            } if client >> 32 == reader => Some(value.clone()),
-            _ => None,
-        });
-        answered[at] = answers.iter().any(|record| {
-            matches!(&record.event, TraceEvent::RaftRead { server: by, range: LEFT, key: read, .. }
-                if *by == server && (*read == key(one) || *read == user_key(one.as_bytes())))
-        });
-    }
+    let (read, answered) = pair.both_are_read_at(server);
     let run = pair.end();
     let causes = run.records.iter().filter_map(left).collect();
     Across {
@@ -180,5 +116,101 @@ pub fn across(seed: u64, variants: RangeVariants) -> Across {
         took,
         read,
         answered,
+    }
+}
+
+fn key(key: &str) -> Bytes {
+    Bytes::copy_from_slice(key.as_bytes())
+}
+
+impl Pair {
+    /// The operator asks for the merge until a coordinator has proposed its last entry. An attempt can be
+    /// given up, where the network loses too much. Then he asks again.
+    pub(super) fn asks_until_the_merge_is_proposed(&mut self) {
+        loop {
+            let from = self.cluster.sim.trace_len();
+            self.asks();
+            let end = self.until(from, "the end of the attempt", |record| {
+                match record.event {
+                    TraceEvent::RangeMergeProposed {
+                        range: LEFT, end, ..
+                    } => Some(end),
+                    _ => None,
+                }
+            });
+            if end == MergeEnd::Merge {
+                return;
+            }
+            self.run_for(Duration::from_secs(1));
+        }
+    }
+
+    /// The merge applies while `away` is cut off, and two clients write [`KEYS`]. Then each other server cuts
+    /// the left range's log behind the merge and the entry after it. So no log leads `away` to the merge,
+    /// whoever leads when it is back. Returns the merge's index.
+    pub(super) fn goes_on_without(&mut self, away: u64) -> u64 {
+        let merge = self.until(0, "the merge", |record| match record.event {
+            TraceEvent::RangeMerged {
+                range: LEFT, index, ..
+            } => Some(index),
+            _ => None,
+        });
+        // The writer knows the ranges as they were before the merge. A write that a server without the right
+        // range refuses is given up (SHARD.md §3), and a read goes on to the range that has the key. So the
+        // writer reads first.
+        for (n, one) in (WRITER..).zip(KEYS) {
+            let read = Scripted::op(ClientOp::Get { key: key(one) });
+            let write = Scripted::op(ClientOp::Put {
+                key: key(one),
+                value: Bytes::from_static(VALUE.as_bytes()),
+            });
+            self.scripted(n, &[read, write]);
+        }
+        let servers = 1..=self.cluster.nodes.len() as u64;
+        let mut whole: BTreeSet<u64> = servers.filter(|other| *other != away).collect();
+        self.until(0, "the cut of every log behind the merge", |record| {
+            if let TraceEvent::RaftCompacted {
+                server,
+                range: LEFT,
+                through,
+            } = record.event
+                && through > merge + 1
+            {
+                whole.remove(&server);
+            }
+            whole.is_empty().then_some(())
+        });
+        merge
+    }
+
+    /// What two clients read of [`KEYS`], each of which asks `server` first, and whether `server` gave each
+    /// answer itself.
+    pub(super) fn both_are_read_at(
+        &mut self,
+        server: u64,
+    ) -> ([Option<Option<Bytes>>; 2], [bool; 2]) {
+        let (mut read, mut answered) = ([None, None], [false, false]);
+        for (at, one) in KEYS.into_iter().enumerate() {
+            let get = Scripted {
+                op: ClientOp::Get { key: key(one) },
+                first: Some(server),
+            };
+            let from = self.cluster.sim.trace_len();
+            let reader = self.scripted(READER + at as u64, &[get]);
+            let answers = self.cluster.sim.trace_from(from);
+            read[at] = answers.iter().find_map(|record| match &record.event {
+                TraceEvent::ClientReturn {
+                    client,
+                    result: ClientResult::Value(value),
+                    ..
+                } if client >> 32 == reader => Some(value.clone()),
+                _ => None,
+            });
+            answered[at] = answers.iter().any(|record| {
+                matches!(&record.event, TraceEvent::RaftRead { server: by, key: read, .. }
+                    if *by == server && (*read == key(one) || *read == user_key(one.as_bytes())))
+            });
+        }
+        (read, answered)
     }
 }

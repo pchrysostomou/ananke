@@ -52,6 +52,7 @@ pub mod coordinated;
 pub mod crash;
 pub mod fed;
 pub mod late;
+pub mod moved;
 pub mod told;
 pub mod window;
 /// The range that would take its neighbour in.

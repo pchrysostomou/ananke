@@ -19,6 +19,7 @@ use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
 use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, first_merge, neighbours};
 use ananke_sim::merge::crash::Moment;
 use ananke_sim::merge::late::{Late, late_copy};
+use ananke_sim::merge::moved::{Ending, Moved, moved};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
 use ananke_sim::shard::{meta_convergence_bound, meta_lags_of};
@@ -904,6 +905,87 @@ fn a_server_that_was_away_across_the_merge_is_fed_and_serves_both_halves() {
         took.len(),
         took.iter().map(|(took, _)| took).max(),
         itself.count()
+    );
+}
+
+/// A run in which a server was moved out of both ranges before they merged, and what its two endings have in
+/// common: it was back with a live right range that never froze there, and clients read behind the merge.
+// D-NNN
+fn moved_out(seed: u64, ending: Ending) -> Moved {
+    let after = moved(seed, ending, RangeVariants::correct());
+    after.run.check().expect("the run is right");
+    assert!(
+        after.held_live,
+        "seed {seed}: the right range is there, live, and never froze there"
+    );
+    let value = || Some(Some(Bytes::from_static(across::VALUE.as_bytes())));
+    assert_eq!(after.read, [value(), value()], "seed {seed}");
+    after
+}
+
+/// **Moved out before the merge.** Two ranges merged without a server that has old replicas of both. It
+/// hears from the merged range's leader that the left one goes on without it and that the right one has
+/// ended. Both leave it, its next start has the mark of each, and it answers no client.
+// D-NNN, D-208
+#[test]
+fn a_server_that_was_moved_out_before_the_merge_hears_that_the_right_range_has_ended() {
+    let mut took = sweep(seeds(), |seed| {
+        let after = moved_out(seed, Ending::Outside);
+        let [left, right] = &after.gone;
+        let ended = (RangeRemovedCause::Ended, Some(u64::MAX));
+        assert_eq!(*right, [ended], "seed {seed}");
+        let [(RangeRemovedCause::Collected, Some(out))] = left[..] else {
+            panic!("seed {seed}: the left range left the server by {left:?}")
+        };
+        let (holds, marks) = after.restated.expect("the server starts again");
+        assert_eq!(marks, [(LEFT, out), (RIGHT, u64::MAX)], "seed {seed}");
+        assert!(
+            !holds.contains(&LEFT) && !holds.contains(&RIGHT),
+            "seed {seed}: the server starts with {holds:?}"
+        );
+        assert_eq!(
+            (after.served, after.answered),
+            (0, [false, false]),
+            "seed {seed}: it answers nobody"
+        );
+        after.took
+    });
+    took.sort_unstable();
+    println!(
+        "moved out before the merge: {} seeds; the right range left the server {:?} after the cut in the \
+         median, {:?} at most",
+        took.len(),
+        took.get(took.len() / 2),
+        took.last()
+    );
+}
+
+/// The same server gets its place in the merged range again as its cut ends. The snapshot ends its old
+/// replica of the right range. The leader counts the server as caught up only behind the merge and with
+/// that replica gone, and then the server answers both halves.
+// D-NNN, D-208
+#[test]
+fn a_server_that_was_moved_out_before_the_merge_is_fed_when_it_is_taken_in_again() {
+    let took = sweep(seeds(), |seed| {
+        let after = moved_out(seed, Ending::Back);
+        let replaced = vec![(RangeRemovedCause::Replaced, None)];
+        assert_eq!(after.gone, [vec![], replaced], "seed {seed}");
+        let (merge, counted) = (after.merge, &after.caught_up);
+        assert!(!counted.is_empty(), "seed {seed}: no leader counted it");
+        for (index, fed) in counted {
+            assert!(
+                *index > merge && *fed,
+                "seed {seed}: it counts at {index} with the merge at {merge}, the right range gone: {fed}"
+            );
+        }
+        (after.took, after.answered)
+    });
+    let itself = took.iter().filter(|(_, by)| *by == [true, true]).count();
+    println!(
+        "moved out before the merge and taken in again: {} seeds; the right range left the server at most \
+         {:?} after the cut; it answered both reads itself in {itself}",
+        took.len(),
+        took.iter().map(|(took, _)| took).max(),
     );
 }
 

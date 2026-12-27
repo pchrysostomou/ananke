@@ -27,8 +27,9 @@ use crate::split::watch;
 
 /// The node that the right range's replica leaves and comes back to.
 const HOME: u64 = 3;
-/// The node that holds it in between, and is no bootstrap node.
-const AWAY: u64 = 4;
+/// The node that holds it in between, and is no bootstrap node. In [`moved`](super::moved) it is the one that
+/// takes a server's place.
+pub(super) const AWAY: u64 = 4;
 
 /// What a run left.
 pub struct Apart {
@@ -54,12 +55,12 @@ pub fn apart(seed: u64, variants: RangeVariants) -> Apart {
     pair.cluster.call(ROOT_RANGE, fixture::add(AWAY, address));
     pair.clients_work();
     pair.run_for(Duration::from_millis(300));
-    pair.moves(HOME, AWAY);
+    pair.moves(RIGHT, HOME, AWAY);
     let from = pair.cluster.sim.trace_len();
     let refused = pair.asks_until_told(from);
     let mut generations = pair.generations();
     if refused.is_some() {
-        pair.moves(AWAY, HOME);
+        pair.moves(RIGHT, AWAY, HOME);
         generations = pair.generations();
         pair.merges_at_last();
     } else {
@@ -84,18 +85,18 @@ impl Pair {
         )
     }
 
-    /// The operator moves [`RIGHT`]'s replica from `from` to `to`. A replica that leads is not moved, so its
+    /// The operator moves `range`'s replica from `from` to `to`. A replica that leads is not moved, so its
     /// range gets another leader first. While `to` still holds what an earlier move left there the
     /// operator is told so, and tries again, as he does where nobody answers him.
-    fn moves(&mut self, from: u64, to: u64) {
+    pub(super) fn moves(&mut self, range: u64, from: u64, to: u64) {
         let limit = self.cluster.sim.now() + STUCK;
         while self.cluster.sim.now() < limit {
-            if raft::leader_of_range(&self.cluster.sim, RIGHT) == from {
-                self.send(RIGHT, Command::Transfer { to: 1 });
+            if raft::leader_of_range(&self.cluster.sim, range) == from {
+                self.send(range, Command::Transfer { to: 1 });
                 self.run_for(AGAIN);
                 continue;
             }
-            let initial = self.descriptor(RIGHT);
+            let initial = self.descriptor(range);
             let ended = fixture::ask_for_move(&mut self.cluster, initial, from, to);
             let result = loop {
                 if let Some(result) = *ended.lock().unwrap() {
@@ -110,7 +111,9 @@ impl Pair {
             }
             self.run_for(AGAIN);
         }
-        self.give_up(&format!("the move of {from} to {to} did not end"))
+        self.give_up(&format!(
+            "the move of range {range} from {from} to {to} did not end"
+        ))
     }
 
     /// The operator asks for the merge until he is told how the two ranges stand, or an attempt has begun.
