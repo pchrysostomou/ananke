@@ -781,6 +781,9 @@ flag exists for the rate it buys.
 sync and batches without one. A reader can see a write that a crash then takes
 back, only ever one that asked for no sync. Every store directory has a `CURRENT`.
 
+**Amended by D-266.** Before a manifest names a record as flushed the log is
+synced through it, so a crash loses a write without a sync and never more.
+
 ---
 
 ## D-025 — The Raft core as a pure step function, its state in the engine, and the invariants as folds
@@ -993,6 +996,9 @@ length it also appears to, so there is nothing to see.
 **Consequences.** Four more bytes per record. The engine's crash sweeps see rot in a
 header as a bad checksum from now on, which they excuse like any stop a fault
 explains; the Raft store refuses it.
+
+**Amended by D-266.** A torn record that the log begins with is judged by the
+number in its header, and a write in flight there costs no store.
 
 ---
 
@@ -49949,7 +49955,8 @@ node that cannot open the store of R that it was sent counted as one that has R,
   on 105 (D-180), and check 8 excuses a restatement on 176, before on 142. Among 109 chance gives about five of this size. No floor was
   lowered, and none is missed at 1,000 seeds. Only tests of pinned seeds were red, eleven with the rule and eighteen without it. The
   eleven are settled below since, and the eighteen ask by now for what the runs with the rule show.
-- **Costs.** A split writes one record more in a write that it makes anyway, and its end writes it again without a sync. P is held for
+- **Costs.** A split writes one record more in a write that it makes anyway, and its end writes it again without a sync
+  (a crash can lose that second write; that it costs nothing more is D-266). P is held for
   that write, so a job of P can wait for it: by reading, that is why on 15 of the 1,000 seeds a job waited for its range's hold, 2.3 ms
   at the most, and without the rule on none. A stream of a range with an open split is 24 bytes longer for each file and split. One that
   waits gives its place to another after D-238's patience.
@@ -50245,4 +50252,74 @@ of D-257's, so with a tenth they would add an eighth to the night. All six are n
 
 ---
 
-_Next entry: D-266. Add one before implementing anything not covered above._
+## D-266 — A crash alone never costs a store (SPEC §2.2, §2.3; after D-024, D-027 and D-262; decided under the owner's delegation)
+
+**Decided 2026-12-27** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**What was wrong.** A server that finds its log damaged gives its whole store up and builds it anew (D-027, D-044). That is right for a disk
+that has lost what it was told to keep. It is wrong for a loss of power, which tears what was being written and nothing else. There were two
+ways from such a crash to that loss.
+
+1. *A record that no sync covered was named as flushed.* The first night of #422 (run 52135892903) had one red test. A run of
+   `sim/split/placeholder.rs` crashes a node and counts on it to come back on its own disk. On seeds 2635 and 3497 of 10,000 it came back with
+   none of its ranges. The fault that the test plants had no part in it. The order, read from both traces (run 52148318401): a server ends the
+   record of an open split by a write that asks for no sync (D-262, `open_splits::close`). The write is acknowledged once written (D-024). Its
+   memtable is flushed, and the next manifest names the record as flushed. The crash tears it in the log. The next open meets a torn record
+   below the head that the manifest gives, and takes it for damage. That write is the first of a correct server that asks for no sync, so `main`
+   could not come to this.
+2. *The log's first record was taken for damage whatever its number.* The test that was written for the first way found it, on 3 of 1,000 seeds
+   (run 52152470600). The order, read from the three traces (run 52153494234): the log has a new segment, which a rotation or the open after a
+   crash has begun. A flush deletes every segment before it. The crash tears the first write of the new one, so the log holds one torn record
+   and nothing before it. The open could not count to its number, and called it covered by the tables. `main` has this one too, and it needs no
+   unsynced write. A store that a snapshot has just built stands in the same place until its first write is synced.
+
+**What was decided.**
+
+- *The log is synced through what a manifest names as flushed.* A flush writes its table, then waits until the log is synced through the
+  memtable's last record (`Wal::sync_through`), then writes its manifest. Where a later write's sync has covered that record this is over at
+  once and the writer hears nothing of it. Otherwise the writer syncs, with its next group or alone. A sync that fails fails the flush, as a
+  manifest that fails does. So below the head a crash alone leaves no torn record, and the open is right to take one for damage. A write without
+  a sync costs what D-024 says of it: a crash can lose it, and the store stays.
+- *A torn record that the log begins with is judged by its own number.* The header has a checksum of its own (D-027). If it is whole it says the
+  number. In the last segment, a torn record at the head is the end of the log like any other: it is cut, and the store opens. So is one whose
+  header is torn too: the segment holds less than one header, and an open has always taken an empty last segment as it is. Below the head and
+  past it such a record is damage as before. In an earlier segment it is too, whatever it says: a segment is synced when it is left, and the
+  segments behind it can hold what was acknowledged.
+
+A compaction leaves `flushed_seq` as it is. An install and a deletion of a span raise it to a record of their own, which is appended with a sync
+and awaited before anything else is. A checkpoint and a snapshot's staging directory have no log of their own when their manifest is written.
+
+**Not chosen.**
+- *A sync in `open_splits::close`.* It would mend one writer and leave the trap for the next, and cost each split a sync that nothing needs.
+- *An open that lets a torn record at the end of the log through, also below the head.* A file that a damaged disk cut short looks the same, and
+  the synced records behind the cut would be missing without a word. That is the case for which D-027 refuses the store.
+- *One more segment kept until the next one holds a synced record*, so that the open can always count. A store that a snapshot built has none.
+
+**What holds it.** T is `crates/ananke-storage/tests/wal.rs`, E `sim/tests/engine.rs`, S `sim/tests/split.rs`.
+- T has a test for each way that `sync_through` can go: the record is covered already, nothing is queued, a group waits, a rotation comes
+  between, the sync fails. Nine breaks of it and of the flush are red (runs 52151980248, 52154438109). For the first record T builds each case
+  by hand: at the head, below it, past it, its header torn, with a segment behind it, a bad checksum, a torn one behind a whole one. Each is
+  opened with and without `refuse_damage`, and with the old rule. Seven breaks are red (run 52154438109).
+- E `a_crash_alone_never_costs_a_store`: an engine that refuses a damaged log, writes with and without a sync, and six crashes at drawn moments
+  on a disk with no other fault. Every open succeeds and holds every write that was synced, on 1,000 of 1,000 seeds. With the variant
+  `FlushAheadOfTheLog`, whose flush does not ask the log, the store is refused on 386 of 1,000; with the log's variant
+  `TornFirstRecordIsDamage`, which keeps the old rule for the first record, on 96 (run 52155091071).
+- *A rule over the trace* (`manifests_behind_the_log`, sim/lib.rs): no manifest names a record as flushed that neither a sync of this start nor
+  its open has covered. It is asked of each run of the engine's sweep, of `sim/split.rs` and of the sharded sweep. Without the first half it is
+  broken on 16 of 1,000 seeds of the sharded sweep (run 52150371476). The store is lost where a crash falls before the next sync.
+- S: the runs of `sim/split/placeholder.rs` ask that the node comes back on its own disk. Seeds 2635 and 3497 are pinned on the correct server.
+  Their traces show the moment: the flush synced a record that no sync had covered, and the crash came before another sync. None of seeds 0 to
+  999 meets it (run 52154957835).
+
+**What it changes.** Of @COMPARED@ runs of every family, 200 seeds each, @DIFFER@ differ from the same run without the two rules: @DIFFER1@
+first at a sync at a flush, @DIFFER2@ first at an open that took a torn first record (runs @DIGESTRUNS@). All others are the same record for
+record.
+
+**Not covered.** An open does not sync the segments that it has read. After the death of the process alone, without a loss of power, a new
+process can therefore go by records that are not on the disk yet. The simulator's crash is always a loss of power, so no run can show it. It is
+filed on its own.
+
+---
+
+_Next entry: D-267. Add one before implementing anything not covered above._

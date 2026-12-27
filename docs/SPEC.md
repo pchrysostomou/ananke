@@ -174,10 +174,16 @@ workload (Raft log + MVCC versions) is write-heavy.
   writing and its records supersede the copies already read: what produces the shape
   is a previous recovery's cut whose sync the disk lied about, which brings a
   discarded segment back under numbers the log has since re-issued (D-062).
+- A torn record is the end of the log only if no manifest names it as flushed. Before a
+  manifest does, the log is synced through that record, so a crash alone never tears one
+  below the head: there it is damage. The log's first record is judged by the number in
+  its header (D-266).
 
 ### 2.3 Memtable
 
 - Skiplist (crossbeam-skiplist). Flushed to SST when > `memtable_bytes` (default 64 MiB).
+  The order of a flush is table, sync of the log through the table's last record,
+  manifest (D-266).
 - Immutable memtables kept until flush completes; reads consult them.
 
 ### 2.4 SSTable
