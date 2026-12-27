@@ -335,7 +335,7 @@ impl Report {
     /// assert of a scenario built to reach one.
     ///
     /// A run that took no snapshot streamed nothing, and every assertion after it
-    /// would pass against a silence — the failure mode CLAUDE.md's pinned-seed rule
+    /// would pass against a silence — the failure mode CONTRIBUTING.md's pinned-seed rule
     /// exists for and the one `sim/tests/node.rs` guards from the other side.
     ///
     /// # Errors

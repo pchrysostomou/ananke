@@ -1,4 +1,4 @@
-//! The range layer's known-buggy variants (SHARD.md §10, §13 Q37; CLAUDE.md's pair rule).
+//! The range layer's known-buggy variants (SHARD.md §10, §13 Q37; CONTRIBUTING.md's pair rule).
 //!
 //! A node is configured with three sets of known bugs, one per layer, and each is read
 //! only by the layer whose rule its members break:
@@ -229,7 +229,7 @@ pub enum RangeVariant {
     /// Here a refill sent while range 0 has no leader, or lost, is the last. D-092's per-seed
     /// assertion (`sim/shard.rs`'s `retries_take_effect`) sees an asker's retries after the
     /// heal end unanswered. A test instrument outside §10's count: §10 has no variant for
-    /// D-092's rule, and the check needs one (CLAUDE.md's pair rule).
+    /// D-092's rule, and the check needs one (CONTRIBUTING.md's pair rule).
     // D-113
     RefillNotResent,
     /// A node whose block of range ids a split has found empty in this run refuses every
