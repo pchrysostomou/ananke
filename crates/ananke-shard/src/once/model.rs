@@ -1662,7 +1662,9 @@ const TAKEN_BACK: Budget = Budget {
 ///
 /// Without the fence one late copy is enough, with no change of leader and nothing lost (13 events).
 /// Either of its two looks alone finds no such order, for a client that sends twice and with one
-/// change of leader: what the look at the apply adds is not shown here. Those two wait for the night.
+/// change of leader: what the look at the apply adds is not shown here. Those two wait for the night,
+/// and so do both looks with a change of leader, for a client that sends three times and for a merge
+/// that comes to its end at the second try.
 #[test]
 fn a_range_that_takes_its_right_half_back_refuses_what_came_before() {
     let twice = Budget {
@@ -1700,6 +1702,27 @@ fn a_range_that_takes_its_right_half_back_refuses_what_came_before() {
         ] {
             let found = without(fence, elected).run(what);
             assert!(!found.finds(Harm::TwoNumbers), "{what}");
+        }
+        for (what, left) in [
+            (
+                "taken back, an election, three sends",
+                Budget {
+                    sends: 3,
+                    ..elected
+                },
+            ),
+            (
+                "taken back at the second try, an election, two sends",
+                Budget {
+                    backs: 2,
+                    ..elected
+                },
+            ),
+        ] {
+            let found = Search::of(ALL, left).run(what);
+            assert!(!found.finds(Harm::TwoNumbers), "{what}: two numbers");
+            assert!(!found.finds(Harm::NotThere), "{what}: done, and nowhere");
+            assert!(!found.finds(Harm::OneLeader), "{what}: its record holds");
         }
     }
 }
