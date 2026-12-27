@@ -1194,7 +1194,11 @@ mod tests {
         };
         assert_eq!(heir(&view), None);
         node(&mut view, N1).draining = true;
-        assert_eq!(heir(&view), Some(N3));
+        assert_eq!(
+            heir(&view),
+            Some(N3),
+            "node 1 has to go, and nobody else is awake"
+        );
     }
 
     #[test]
