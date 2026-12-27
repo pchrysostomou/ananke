@@ -453,38 +453,6 @@ pub fn one_frame_a_tick(frames: &[SentFrame], tick: Duration) -> Result<(), Stri
     Ok(())
 }
 
-/// One round of a node's loop: what a trace has to say of it before the first part of Q12's rule
-/// can be asked. No trace says it yet.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Round {
-    /// The node.
-    pub node: u64,
-    /// When it was.
-    pub at: Instant,
-    /// Whether a core persisted something in it.
-    pub persisted: bool,
-    /// How many frames it sent to each other node.
-    pub frames: BTreeMap<u64, usize>,
-}
-
-/// The first part of Q12's rule, which holds on every run: a round that persists nothing sends at
-/// most one frame to each other node.
-///
-/// # Errors
-///
-/// The first round that breaks it.
-pub fn one_frame_a_round(rounds: &[Round]) -> Result<(), String> {
-    for round in rounds.iter().filter(|round| !round.persisted) {
-        if let Some((to, sent)) = round.frames.iter().find(|(_, sent)| **sent > 1) {
-            return Err(format!(
-                "node {} persisted nothing in its round at {:?} and sent node {to} {sent} frames",
-                round.node, round.at
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// What one node sent another in the quiet window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Traffic {
