@@ -6608,6 +6608,9 @@ mod votes;
 mod collection_tests;
 
 #[cfg(test)]
+mod split_first_tests;
+
+#[cfg(test)]
 mod switch_tests;
 
 #[cfg(test)]
