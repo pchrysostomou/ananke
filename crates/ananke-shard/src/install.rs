@@ -1850,7 +1850,9 @@ impl<E: Environment> Task<E> {
             Collection::Proven(proof) => {
                 let proves = match &proof.heir {
                     Some(heir) => {
-                        merge::second_proof(self.id, descriptor, heir, &self.holds(), Rules::ALL)
+                        let held = self.holds();
+                        self.knows_ends()
+                            && merge::second_proof(self.id, descriptor, heir, &held, Rules::ALL)
                     }
                     None => {
                         proof.excluded_at >= descriptor.generation

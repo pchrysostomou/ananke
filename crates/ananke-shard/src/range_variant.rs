@@ -108,6 +108,7 @@
 // D-262: `OpenSplitsUnnamed`, a node as it was before it named a split whose right half has no entry.
 // D-NNN: `MergeWithoutTheFence`, by which a late copy gets into a range that has merged.
 // D-NNN: `RefusedEntryKeepsRecord`, by which a write that may go again hears nothing.
+// D-NNN: `EndedRangeStandsInTheWay`, a node that knows no proof that a range was merged away.
 
 use std::fmt;
 
@@ -538,6 +539,12 @@ pub enum RangeVariant {
     /// instrument outside §10's count.
     // D-NNN
     RefusedEntryKeepsRecord,
+    /// To a node, no descriptor of another range proves that a range has ended by a merge (SHARD.md
+    /// §6, §7, Q27). A replica that such a merge left behind refuses every snapshot over its span, and
+    /// no collector lets it go. A server that slept through the merge is never fed again, and one that
+    /// had left before it keeps the replica for good. An instrument outside §10's count.
+    // D-NNN
+    EndedRangeStandsInTheWay,
 }
 
 impl RangeVariant {
@@ -595,6 +602,7 @@ impl RangeVariant {
         RangeVariant::MergeTakesLeftGeneration,
         RangeVariant::MergeWithoutTheFence,
         RangeVariant::RefusedEntryKeepsRecord,
+        RangeVariant::EndedRangeStandsInTheWay,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -695,6 +703,8 @@ impl RangeVariant {
             // D-NNN
             RangeVariant::MergeWithoutTheFence => 1 << 51,
             RangeVariant::RefusedEntryKeepsRecord => 1 << 52,
+            // The bits between are other branches'.
+            RangeVariant::EndedRangeStandsInTheWay => 1 << 61,
         }
     }
 
@@ -755,7 +765,8 @@ impl RangeVariant {
             | RangeVariant::ReplicaInTheWayWaits
             | RangeVariant::OpenSplitsUnnamed
             | RangeVariant::MergeWithoutTheFence
-            | RangeVariant::RefusedEntryKeepsRecord => false,
+            | RangeVariant::RefusedEntryKeepsRecord
+            | RangeVariant::EndedRangeStandsInTheWay => false,
         }
     }
 
@@ -815,6 +826,7 @@ impl RangeVariant {
             RangeVariant::MergeTakesLeftGeneration => "MergeTakesLeftGeneration",
             RangeVariant::MergeWithoutTheFence => "MergeWithoutTheFence",
             RangeVariant::RefusedEntryKeepsRecord => "RefusedEntryKeepsRecord",
+            RangeVariant::EndedRangeStandsInTheWay => "EndedRangeStandsInTheWay",
         }
     }
 }
@@ -965,9 +977,9 @@ mod tests {
         // D-230's one for an answer without a route, D-251's four for a placeholder's
         // vote, D-255's one for a replica in the way of a new one, and D-262's one for the names of
         // open splits, none of them §10's. Neither are D-261's one, by which a run carries a merge out
-        // by hand, and D-NNN's two, by which a range does without the fence of a merge and a write
-        // that was refused for now keeps its record.
-        assert_eq!(RangeVariant::BUGS.len(), 52);
+        // by hand, D-NNN's two, by which a range does without the fence of a merge and a write
+        // that was refused for now keeps its record, and D-NNN's one for a range that was merged away.
+        assert_eq!(RangeVariant::BUGS.len(), 53);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -990,8 +1002,9 @@ mod tests {
         // D-209's, which keep the `meta` task and its commands as they were, D-223's
         // three for a voter's address, D-230's one for an answer without a route, D-251's
         // four for a placeholder's vote, D-255's one for a replica in the way of a new one,
-        // D-261's for a merge by hand, which breaks no rule, and D-NNN's two for a merge
-        // without the fence and for the record of a refused write.
+        // D-261's for a merge by hand, which breaks no rule, D-NNN's two for a merge
+        // without the fence and for the record of a refused write, and D-NNN's for a range that was
+        // merged away.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -1028,6 +1041,7 @@ mod tests {
                 "OpenSplitsUnnamed",
                 "MergeWithoutTheFence",
                 "RefusedEntryKeepsRecord",
+                "EndedRangeStandsInTheWay",
             ],
             "the range layer's instruments outside §10's count"
         );

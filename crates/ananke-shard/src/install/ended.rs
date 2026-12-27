@@ -127,6 +127,9 @@ impl<E: Environment> Task<E> {
         let (Admission::Overlaps, false, Some(streamed)) = (admitted, made, streamed) else {
             return (admitted, Vec::new());
         };
+        if !self.knows_ends() {
+            return (admitted, Vec::new());
+        }
         let mut held = self.held_in(table);
         held.sort_by(|one, other| one.descriptor.start.cmp(&other.descriptor.start));
         let Ok(ended) = merge::replaced(streamed, &held, Rules::ALL) else {
@@ -135,6 +138,14 @@ impl<E: Environment> Task<E> {
         let own = held.into_iter().map(|held| held.descriptor);
         let ended = own.filter(|own| ended.contains(&own.range)).collect();
         (Admission::Install, ended)
+    }
+
+    /// Whether another range's descriptor can prove to this node that a range has ended. The install asks
+    /// here, and the deletion on a collector's second proof. [`RangeVariant::EndedRangeStandsInTheWay`]
+    /// takes none.
+    pub(super) fn knows_ends(&self) -> bool {
+        let variant = RangeVariant::EndedRangeStandsInTheWay;
+        !self.range_variants.contains(variant)
     }
 
     /// Every replica that this node has, as the rules of a merge ask for them.
