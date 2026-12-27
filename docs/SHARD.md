@@ -2610,7 +2610,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   *with the rule lifted, under `UnfreezeBeforeAbortCommitted`*: check 12 trips on every
   seed at a `RangeUnfrozen` of the attempt on node 2 or 3 while node 1 leads L (D-191).
   R's leader cannot answer node 1, so the variant takes `f` from its own node's replica of
-  R. Node 1's cut from node 3 heals only after that unfreeze there;
+  R. What node 3 has sent to node 1 arrives only after that unfreeze there;
   (f) a new leader of L finds an attempt it did not begin: the coordinator, L's leader,
   on node 1 and R's leader on node 2; from before `Subsume` commits node 3 is cut off
   from node 2, so node 3's replica of R stays below `f` and the coordinator can propose
