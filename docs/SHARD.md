@@ -1305,7 +1305,12 @@ other replicas run on, and no quarantine follows, since D-035's reason, a vote t
 may have lost, does not arise. Its log and hard state stay, and it keeps nothing
 volatile that a restart needs: restarted, it re-applies up to `m − 1` and stalls again.
 To be fed, it answers L's AppendEntries as a placeholder does (§5), with a rejection
-hinting index 1, an echo of zero and incarnation 0, and grants no vote while it waits.
+hinting index 1, an echo of zero and incarnation 0. The leader then forgets what it knew
+of that log, and takes a snapshot for it even where its own log still reaches back to
+index 1. While it waits the replica grants no vote and no pre-vote, and it does not stand
+for election. A leader that comes to `m` like that hands its lead over, and steps down
+after one shortest election timeout in any case. None of this is written down, since a
+start brings the replica to `m` again. The wait has a bound (§8, D-NNN).
 The snapshot's span `[a, b)` overlaps this node's replica of R where that replica is
 initialised below `f`. The overlap rule has an exception for it: a snapshot of L at or
 above `m` replaces the replica of R that L's log merged at `m` (Q27). There is a second
@@ -1549,7 +1554,11 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    last merge that X's leader has applied. An earlier change that came to nothing can
    have left a replica of X from before that merge on `d`. It gets the rest of the log,
    and it stops at the merge if `d` has no replica of the range that was merged (§6). It
-   would become a voter that grants no vote (D-208).
+   would become a voter that grants no vote (D-208). The leader asks `d` for the
+   descriptor of its replica, which names the generation that the last merge gave it, and
+   the joint entry waits for that word as it does for an address. An answer counts only for
+   the change that asked. A range that never merged asks nothing and waits for nothing
+   (D-NNN).
 3. The joint entry, and once it commits, `C_new` (`after_commit`, core.rs:2033-2058).
    The joint entry waits until range 0 has said where `d` is, or that it has no record
    of it, unless `d` is a bootstrap node or X's leader has been told its address before.
@@ -2229,7 +2238,16 @@ of them up and able to vote, and with `d` where `d` may lead them. A replica in
 quarantine, on a refused store or removed by its node is not able to vote. Nor is a voter
 that holds no replica yet, with a placeholder or without one, and this bound alone asks
 that of a voter (#220, D-239). An operator that begins a move of a range has said how its
-last one there ended (D-234); a subsumed range is merged or unfrozen within a bound, asked
+last one there ended (D-234); a replica that stands still at a merge (§6) is brought to
+the merge by an install, or removed, within 4 s, unless its node crashes. That is the ten
+maximum election timeouts in which a range has a leader again, and as many for the
+snapshot, which is what one install may hold a core. It runs from its first
+`RangeMergeStalled` since its node's start, or from the last fault that came or went at
+its server or at a voter if that is later. It runs only while the server is in contact
+with a majority of the voters, each of them up and able to vote. A voter that stands still
+itself counts as able, so a range that has no leader for that reason is named. The timer
+check asks this bound too, since it excuses such a replica from its election (D-NNN); a
+subsumed range is merged or unfrozen within a bound, asked
 of each freeze by itself and counted from the later of its first record and the last heal
 (each bound measured on the correct system before it is asserted, Q39).
 
@@ -2695,6 +2713,10 @@ timeouts, as before D-255.
 
 `OpenSplitsUnnamed` (D-262) is another one. A node keeps no record of its open splits, and no
 snapshot and no answer names one, as before D-262 (§5).
+
+`JoinWithoutTheMerge` (D-NNN) is a third. A leader counts a server that joins once its log has
+caught up, and never asks whether it is past the last merge (§7, step 2). The server becomes a
+voter that stands still, and check 13 names it.
 
 The checks about time in §8 are bounds, not properties: chosen so the correct system
 never trips them over ten thousand seeds, as RAFT.md §5 chooses its own. A bound the
