@@ -207,7 +207,7 @@ fn a_run_that_did_not_stand_still_is_seen() {
     );
     has(
         said(&|run| run.quiet.1 = run.quiet.0),
-        "in the quiet window node 1 sent node 2 0 frames with heartbeats and 0 with answers",
+        "the quiet window has no frame, so the rule was asked of nothing",
     );
     let dropped = TraceEvent::RaftInboxDropped {
         server: 2,

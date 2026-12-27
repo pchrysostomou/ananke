@@ -486,12 +486,13 @@ pub struct Traffic {
 
 impl Report {
     /// What a run that stands still has to show, beside every check that a run of the Raft
-    /// scenarios is put to ([`raft::Report::check`]): every range got its leader and was
-    /// registered in time, the clients got something done, no follower's log outgrew
-    /// [`Shape::longest_log`], and in the quiet window no range
-    /// changed its leader, no inbox dropped a message, and each node sent each other one both
-    /// heartbeats and answers. On a uniform schedule it sent at most one frame of each in a tick
-    /// ([`one_frame_a_tick`]). And each range had [`Shape::beats`] heartbeats and as many answers.
+    /// scenarios is put to ([`raft::Report::check`]): every range got its leader and was registered
+    /// in time, the clients got something done, no follower's log outgrew [`Shape::longest_log`],
+    /// and in the quiet window no range changed its leader and no inbox dropped a message. On a
+    /// uniform schedule a node sent each other one at most one frame of heartbeats and one of
+    /// answers in a tick ([`one_frame_a_tick`]). And each range had [`Shape::beats`] heartbeats and as
+    /// many answers. A node may lead nothing and send no heartbeat: the others can have won every
+    /// range before its replicas stand (seeds 23, 47 and 49 at a thousand ranges).
     ///
     /// # Errors
     ///
@@ -558,17 +559,6 @@ impl Report {
                     ));
                 }
                 _ => {}
-            }
-        }
-        let traffic = self.traffic();
-        for (from, to) in (1..=NODES).flat_map(|from| (1..=NODES).map(move |to| (from, to))) {
-            let sent = traffic.get(&(from, to)).copied().unwrap_or_default();
-            if from != to && (sent.of_heartbeats == 0 || sent.of_answers == 0) {
-                return Err(format!(
-                    "in the quiet window node {from} sent node {to} {} frames with heartbeats and \
-                     {} with answers",
-                    sent.of_heartbeats, sent.of_answers
-                ));
             }
         }
         if self.checked.policy == Policy::Uniform {
