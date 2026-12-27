@@ -88,6 +88,7 @@
 // D-251: a placeholder that votes.
 
 pub mod crash;
+pub mod first_copy;
 pub mod placeholder;
 pub mod restated;
 pub mod twice;
