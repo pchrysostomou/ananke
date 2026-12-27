@@ -163,6 +163,23 @@ fn a_window_with_another_message_or_with_none_is_no_quiet_window() {
     );
 }
 
+/// Puts `event` at the end of the run, so into its quiet window.
+fn ends_with(run: &mut scale::Report, event: TraceEvent) {
+    let mut records = run.checked.records.to_vec();
+    let mut last = records.last().expect("a record").clone();
+    last.event = event;
+    records.push(last);
+    run.checked.records = records.into();
+}
+
+/// Where in the trace the first frame of the quiet window is that is as `is` asks.
+fn first_frame(run: &scale::Report, is: impl Fn(&SentFrame) -> bool) -> usize {
+    let frames = |one| scale::frames_in(std::slice::from_ref(one), run.quiet);
+    let mut records = run.checked.records.iter();
+    let first = records.position(|one| frames(one).iter().any(&is));
+    first.expect("such a frame")
+}
+
 /// Each clause of [`scale::Report::check`], asked of a right run in which one thing was changed.
 #[test]
 fn a_run_that_did_not_stand_still_is_seen() {
@@ -171,9 +188,12 @@ fn a_run_that_did_not_stand_still_is_seen() {
     let said = |change: &dyn Fn(&mut scale::Report)| {
         let mut report = run();
         change(&mut report);
-        report.check().unwrap_err()
+        report.check()
     };
-    let has = |why: String, words: &str| assert!(why.contains(words), "{why}");
+    let has = |said: Result<(), String>, words: &str| {
+        let why = said.expect_err(words);
+        assert!(why.contains(words), "{why}");
+    };
     has(
         said(&|run| run.led = None),
         "not every range had a leader after 10s",
@@ -201,20 +221,60 @@ fn a_run_that_did_not_stand_still_is_seen() {
         run.checked.records = records.into();
     });
     has(unsaid, "the rounds of node 2 in the quiet window made");
-    let dropped = said(&|run| {
-        let mut records = run.checked.records.to_vec();
-        let mut last = records.last().expect("a record").clone();
-        last.event = TraceEvent::RaftInboxDropped {
-            server: 2,
-            range: 7,
-            kind: "heartbeat",
+    let dropped = TraceEvent::RaftInboxDropped {
+        server: 2,
+        range: 7,
+        kind: "heartbeat",
+    };
+    has(
+        said(&|run| ends_with(run, dropped.clone())),
+        "node 2 dropped a message of kind heartbeat for range 7 in the quiet window",
+    );
+    let led = TraceEvent::RaftLeader {
+        server: 1,
+        range: 7,
+        term: 99,
+        last_index: 0,
+    };
+    has(
+        said(&|run| ends_with(run, led.clone())),
+        "range 7 got a new leader in the quiet window: node 1",
+    );
+    let longer = said(&|run| {
+        let (_, server) = run.checked.largest_follower_log();
+        let entry = TraceEvent::RaftAppend {
+            server,
+            range: 1,
+            index: run.shape.longest_log() + 1,
+            entry_term: 1,
+            hash: 0,
         };
-        records.push(last);
+        ends_with(run, entry);
+    });
+    has(
+        longer,
+        "held 121 entries of a log that it did not lead, over the bound of 120",
+    );
+    let twice = said(&|run| {
+        let mut records = run.checked.records.to_vec();
+        let mut copy = records[first_frame(run, |frame| frame.heartbeats > 0)].clone();
+        copy.at += Duration::from_millis(1);
+        copy.decided = copy.at;
+        let place = records.partition_point(|one| one.at <= copy.at);
+        records.insert(place, copy);
+        run.checked.records = records.into();
+    });
+    has(twice, "two frames of heartbeats within one tick");
+    // The rule on frames lets this one by.
+    let unanswered = said(&|run| {
+        let mut records = run.checked.records.to_vec();
+        let answers = |frame: &SentFrame| frame.heartbeats == 0 && frame.answers > 0;
+        records.remove(first_frame(run, answers));
         run.checked.records = records.into();
     });
     has(
-        dropped,
-        "node 2 dropped a message of kind heartbeat for range 7 in the quiet window",
+        unanswered,
+        "had 200 heartbeats and 199 answers in the quiet window, and not 200 of each",
     );
 }
 
@@ -336,7 +396,7 @@ fn the_timer_check_finds_what_a_walk_over_every_replica_finds() {
             raft::run(seed, Variant::ResetTimerOnAnyRpc),
             raft::run_on_the_node(seed, Variants::correct(), node, range),
             raft::run_on_the_node(seed, resets, node, range),
-            shard::run(seed).checked,
+            shard::run_of(seed, resets, node, range).checked,
         ];
         runs.iter().map(raft::Report::timer_readings_agree).sum()
     });

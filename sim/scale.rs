@@ -88,6 +88,16 @@ impl Shape {
         2 * self.ranges + 100
     }
 
+    /// How many heartbeats a range has in the quiet window, and how many answers. On every second
+    /// tick its leader sends one to each other node, and each answers it.
+    #[must_use]
+    pub fn beats(&self) -> usize {
+        let core = server_config(1, self, NodeVariants::correct()).raft;
+        let rounds =
+            self.quiet.as_nanos() / raft::TICK.as_nanos() / u128::from(core.heartbeat_ticks);
+        usize::try_from(u128::from(NODES - 1) * rounds).expect("small")
+    }
+
     fn at_most(&self) -> Duration {
         self.lead_within + self.registered_within + self.loaded + self.drain + self.quiet
     }
@@ -331,19 +341,25 @@ pub struct SentFrame {
     pub bytes: usize,
 }
 
+/// The range and the kind of each message in a frame, from its bytes or from their summary.
+fn messages_in(payload: &Payload) -> Vec<(u64, &'static str)> {
+    match payload.summary() {
+        Some(summary) => {
+            let said = summary.said();
+            said.map(|said| (said.range, kind_of(&said))).collect()
+        }
+        None => {
+            let messages = messages_of(payload);
+            let said = messages.iter().map(|(range, one)| (*range, one.kind()));
+            said.collect()
+        }
+    }
+}
+
 /// The frames that the nodes sent each other in `window`, its first instant with it and its last
 /// one without, in the trace's order. A whole trace and a lean one give the same.
 #[must_use]
 pub fn frames_in(records: &[TraceRecord], window: (Instant, Instant)) -> Vec<SentFrame> {
-    let kinds = |payload: &Payload| -> Vec<&'static str> {
-        match payload.summary() {
-            Some(summary) => summary.said().map(|said| kind_of(&said)).collect(),
-            None => {
-                let messages = messages_of(payload);
-                messages.iter().map(|(_, one)| one.kind()).collect()
-            }
-        }
-    };
     let mut frames: Vec<SentFrame> = Vec::new();
     let mut under_way = BTreeMap::new();
     for record in records {
@@ -379,11 +395,11 @@ pub fn frames_in(records: &[TraceRecord], window: (Instant, Instant)) -> Vec<Sen
             others: Vec::new(),
             bytes: payload.wire_len(),
         };
-        let kinds = kinds(payload);
-        if kinds.is_empty() {
+        let messages = messages_in(payload);
+        if messages.is_empty() {
             frame.others.push("none");
         }
-        for kind in kinds {
+        for (_, kind) in messages {
             match kind {
                 "append-entries" => frame.heartbeats += 1,
                 "append-entries-response" => frame.answers += 1,
@@ -493,8 +509,9 @@ impl Report {
     /// [`Shape::longest_log`], and in the quiet window no range
     /// changed its leader, no inbox dropped a message, and each node sent each other one both
     /// heartbeats and answers. On a uniform schedule it sent at most one frame of each in a tick
-    /// ([`one_frame_a_tick`]). That a round makes one frame for a node is asked by the checks of every
-    /// run ([`ananke_shard::invariants::Rounds`]); here the frames of the rounds have to be those that
+    /// ([`one_frame_a_tick`]). And each range had [`Shape::beats`] heartbeats and as many answers. That
+    /// a round makes one frame for a node is asked by the checks of every run
+    /// ([`ananke_shard::invariants::Rounds`]); here the frames of the rounds have to be those that
     /// went over the wire, if the nodes traced their rounds.
     ///
     /// # Errors
@@ -578,6 +595,17 @@ impl Report {
         if self.checked.policy == Policy::Uniform {
             one_frame_a_tick(&self.quiet_frames(), raft::TICK)?;
         }
+        // To the last one: each comes a whole period after the one before, and the window is a
+        // number of whole periods, wherever it begins.
+        let due = shape.beats();
+        for (range, (heartbeats, answers)) in self.beats() {
+            if (heartbeats, answers) != (due, due) {
+                return Err(format!(
+                    "range {range} had {heartbeats} heartbeats and {answers} answers in the quiet \
+                     window, and not {due} of each"
+                ));
+            }
+        }
         if shape.rounds {
             let rounds = self.rounds();
             for ((from, to), sent) in traffic {
@@ -593,6 +621,30 @@ impl Report {
             }
         }
         Ok(())
+    }
+
+    /// How many heartbeats and how many answers each range had in the quiet window.
+    #[must_use]
+    pub fn beats(&self) -> BTreeMap<u64, (usize, usize)> {
+        let ranges = self.checked.ranges.iter();
+        let mut beats: BTreeMap<_, _> = ranges.map(|range| (*range, (0, 0))).collect();
+        for record in &self.checked.records {
+            let TraceEvent::MessageSent { payload, .. } = &record.event else {
+                continue;
+            };
+            if record.at < self.quiet.0 || record.at >= self.quiet.1 {
+                continue;
+            }
+            for (range, kind) in messages_in(payload) {
+                let (heartbeats, answers) = beats.entry(range).or_default();
+                match kind {
+                    "append-entries" => *heartbeats += 1,
+                    "append-entries-response" => *answers += 1,
+                    _ => {}
+                }
+            }
+        }
+        beats
     }
 
     /// What the rounds of each node were in the quiet window. Nothing, if the nodes did not trace
