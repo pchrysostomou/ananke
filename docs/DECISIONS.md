@@ -48911,7 +48911,7 @@ a node reads it back from the disk at a start alone. But the next leader's snaps
 is lost. Nobody asks for it again, since R's old leader is down and the other voter is the one that has it. The two
 tests of the host have a second candidate, and each of these breaks turns one of them red. So do a break that takes the
 promise from the disk at the refusal, one that does so at the deletion, and a switch that forgets it
-([run](https://github.com/pchrysostomou/ananke/actions/runs/RUN_BREAKS)).
+([run](https://github.com/pchrysostomou/ananke/actions/runs/52106493444)).
 
 **Check 20 names the node that forgets its promise** on 288 of the 1,000 seeds, and the test asks for a tenth. It is never
 the node that waits. It is R's other follower, which voted in R before it had applied the split. The split makes its
