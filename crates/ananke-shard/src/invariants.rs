@@ -152,6 +152,7 @@
 // D-234: the bound on a move.
 
 pub mod balance;
+pub mod cap;
 mod configurations;
 use configurations::{Candidate, Configurations};
 mod durable;

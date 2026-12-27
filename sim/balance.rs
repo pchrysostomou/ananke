@@ -22,16 +22,20 @@
 //!   to once a round's wait has passed.
 // D-257
 
+pub mod changes;
 pub mod five;
+pub mod grown;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
-use ananke_env::{Instant, NodeId, TraceEvent};
-use ananke_raft::apply::Command;
+use ananke_env::{Instant, NodeId, RebalancePhase, TraceEvent};
+use ananke_raft::apply::{Command, Outcome};
+use ananke_raft::client::Reply;
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_shard::invariants::balance::{After, Balance};
+use ananke_shard::invariants::cap::Cap;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::{Range, RebalanceConfig};
@@ -40,7 +44,7 @@ use bytes::Bytes;
 
 use crate::r#move::checked;
 use crate::raft::{TICK, server_addr};
-use crate::ranges::fixture::{Cluster, start};
+use crate::ranges::fixture::{Cluster, add, start};
 use crate::ranges::{FIRST_RANGE, NODES, ROOT_RANGE, SNAPSHOT_THRESHOLD, server_config_of};
 
 /// How many user ranges there are. With the two system ranges they are twenty for each node.
@@ -254,6 +258,19 @@ impl Driver {
         }
     }
 
+    /// Registers the nodes that are no bootstrap nodes. They hold nothing.
+    fn register_the_others(&mut self) {
+        for node in NODES + 1..=five::ALL {
+            let address = server_addr(node);
+            assert_eq!(
+                self.cluster.call(ROOT_RANGE, add(node, address)),
+                Reply::Outcome(Outcome::Value(Some(Bytes::from(address.to_string())))),
+                "seed {}: node {node} was not registered",
+                self.cluster.sim.seed()
+            );
+        }
+    }
+
     /// `node` crashes, or every link to it is cut.
     fn leaves(&mut self, node: u64, crashes: bool) {
         let at = self.at(node);
@@ -334,6 +351,44 @@ fn even(led: &BTreeMap<u64, usize>) -> bool {
         .is_some_and(|(least, most)| most - least < 2)
 }
 
+/// Whether the cluster of `records`, which has `nodes` nodes, comes to rest. The rebalancers began at
+/// `began`, and from `calm` on nothing was done to it. The balance check holds, and its window is
+/// open at the end, `bound` after `calm` or later. No hand-over is decided and no move begins once it
+/// is open, and no node ends with two leaders more than another.
+fn rests(
+    records: &[TraceRecord],
+    nodes: u64,
+    [began, calm]: [Instant; 2],
+    bound: Duration,
+) -> Result<(), String> {
+    let mut balance = Balance::new(1..=NODES, bound, [After::Instant(began)]);
+    balance.extend(records);
+    balance.verdict()?;
+    let window = balance.windows().last().map(|window| window.opened);
+    let opened = window.filter(|opened| *opened >= calm + bound);
+    let opened = opened.ok_or_else(|| format!("no window at the end: {window:?}"))?;
+    let began = RebalancePhase::Began;
+    let begins = |event: &TraceEvent| match event {
+        TraceEvent::RebalanceMove { phase, .. } => *phase == began,
+        TraceEvent::LeaderTransferDecided { .. } => true,
+        _ => false,
+    };
+    let mut late = records.iter().filter(|record| record.at >= opened);
+    if let Some(late) = late.find(|record| begins(&record.event)) {
+        return Err(format!("no rest after {opened:?}: {late:?}"));
+    }
+    let led = leads(records, nodes);
+    let apart = || format!("a node rests with two leaders more than another: {led:?}");
+    even(&led).then_some(()).ok_or_else(apart)
+}
+
+/// Whether no rebalancer has more than `at_once` moves under way at once (Q31).
+fn capped(records: &[TraceRecord], at_once: usize) -> Result<(), String> {
+    let mut cap = Cap::new(at_once);
+    cap.extend(records);
+    cap.verdict()
+}
+
 /// The user ranges: `k00` to `k01`, `k01` to `k02` and so on.
 fn user_ranges() -> Vec<Range> {
     let ranges = (0..USER_RANGES).map(|n| Range {
@@ -357,6 +412,7 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         config.rebalance = Some(RebalanceConfig {
             every: EVERY,
             wait: WAIT,
+            moves: 0,
         });
         config
     });
@@ -495,7 +551,9 @@ impl Report {
         let said = |what: String| format!("seed {}, {:?}: {what}", self.seed, self.shape);
         self.offices().map_err(said)?;
         self.nobody_away().map_err(said)?;
-        self.rest(bound).map_err(said)?;
+        // These rebalancers may move nothing.
+        capped(&self.records, 0).map_err(said)?;
+        rests(&self.records, NODES, [self.began, self.calm], bound).map_err(said)?;
         match self.shape {
             Shape::HandedOver => self.lost_in_a_round().map_err(said)?,
             Shape::Heir => self.passed_over().map_err(said)?,
@@ -511,23 +569,6 @@ impl Report {
             }
         }
         Ok(())
-    }
-
-    /// The balance check, with its window, and no hand-over once the window is open.
-    fn rest(&self, bound: Duration) -> Result<(), String> {
-        let mut balance = Balance::new(1..=NODES, bound, [After::Instant(self.began)]);
-        balance.extend(&self.records);
-        balance.verdict()?;
-        let window = balance.windows().last().map(|window| window.opened);
-        let opened = window.filter(|opened| *opened >= self.calm + bound);
-        let opened = opened.ok_or_else(|| format!("no window at the end: {window:?}"))?;
-        let late = self.decisions().into_iter().find(|late| late.at >= opened);
-        if let Some(late) = late {
-            return Err(format!("no rest after {opened:?}: {late:?}"));
-        }
-        let led = leads(&self.records, NODES);
-        let apart = || format!("a node rests with two leaders more than another: {led:?}");
-        even(&led).then_some(()).ok_or_else(apart)
     }
 
     /// In [`Shape::HandedOver`]: the round in which range 0 passed on waited for the answer that was

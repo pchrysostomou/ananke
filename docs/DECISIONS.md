@@ -49273,8 +49273,6 @@ record for record (51967025226, 51967915103). A seed of Calm has 94 132 records 
 **SHARD.md.** §7 has the round, the two times and what silence means; §8 the two events; Q29 what the task remembers;
 §10 says what `sim/balance.rs` has so far.
 
----
-
 ## D-258 — Stage D's exit, clause by clause: which test holds each, what four of them lacked, and what §12 no longer asks (SHARD.md §8, §12; Stage D; follows D-253; decided under the owner's delegation)
 
 SHARD.md §12 lists what has to hold before Stage D ends. Each clause was read against the test that
@@ -49445,7 +49443,7 @@ one call that rustfmt wrapped. D-259 to D-262 are held by work that is not merge
 
 ---
 
-## D-259 — A merge begins, freezes its right range and frees it again (SHARD.md §3, §6, §8; Stage E, M4; after D-026, D-208, D-240, D-243, D-244, D-249 and D-256; decided under the owner's delegation)
+## D-259 — A merge begins, freezes its right range and frees it again (SHARD.md §3, §6, §8; Stage E, M4; after D-026, D-208, D-240, D-243, D-244, D-249 and D-257; decided under the owner's delegation)
 
 **Question.** A merge takes a range L and the range R to its right into one. D-208 has its order and D-240 its bytes,
 and every node refuses all seven commands. What do the four entries that only change a state do, `MergeBegin`,
@@ -49473,7 +49471,7 @@ Elections and snapshots go on in both. An entry of the merge acts only where its
 
 | Rule | Why | What names its break |
 |---|---|---|
-| **1.** An entry decides by what every replica shares: the descriptor before it and the configuration at its index. The descriptor, an abort's record and the applied index are one synced batch, and the trace comes after it. A second or late entry applies as nothing | Replicas may not differ, and a crash may cut only the record (D-256) | check 4, check 12, "a node stopped" |
+| **1.** An entry decides by what every replica shares: the descriptor before it and the configuration at its index. The descriptor, an abort's record and the applied index are one synced batch, and the trace comes after it. A second or late entry applies as nothing | Replicas may not differ, and a crash may cut only the record (D-257) | check 4, check 12, "a node stopped" |
 | **2.** In a frozen range every record of a proposed write stands (`record_stands`), whatever the log holds now | D-249 calls a write gone once another entry has its index. A freeze can end, and a server that still holds the write can lead then | the library's test of a copy |
 | **3.** A frozen range's refusal is not final (`once::is_final`). The write keeps its number, waits 20 ms, and goes back to the server that refused it, until its patience ends. A read goes to another voter that meta names | The server keeps no record of what it refused. A copy that the network brings after the freeze would be proposed beside the write under a new number, and both would take effect | the doubled write: two effects on 20 of 20 seeds, and no order for the third client's read |
 | **4.** An answer that tells of an abort leaves a node only once the abort has applied there and stands in the trace | Whoever hears it frees R. The table has the abort before the trace does, and a node that crashes in between would never trace it | "told before the record", and check 12: "no abort before it" |
@@ -49524,7 +49522,7 @@ no run of a correct node differs.
 |---|---|
 | The sweeps without and with it; the run that differs, twice on each tree | [51974720775](https://github.com/pchrysostomou/ananke/actions/runs/51974720775), [51977777124](https://github.com/pchrysostomou/ananke/actions/runs/51977777124); [51982621059](https://github.com/pchrysostomou/ananke/actions/runs/51982621059), [51982640274](https://github.com/pchrysostomou/ananke/actions/runs/51982640274) |
 | 1,000 seeds: the plain run and the doubled write; those that were there then, with three breaks; the early answer | [51965528483](https://github.com/pchrysostomou/ananke/actions/runs/51965528483); [51973419093](https://github.com/pchrysostomou/ananke/actions/runs/51973419093); [51975086624](https://github.com/pchrysostomou/ananke/actions/runs/51975086624) |
-| 200 seeds, joined with D-256 and D-257: eleven tests; the three in the window, with two breaks | [51982755333](https://github.com/pchrysostomou/ananke/actions/runs/51982755333); [51983100061](https://github.com/pchrysostomou/ananke/actions/runs/51983100061) |
+| 200 seeds, joined with D-257 and D-257: eleven tests; the three in the window, with two breaks | [51982755333](https://github.com/pchrysostomou/ananke/actions/runs/51982755333); [51983100061](https://github.com/pchrysostomou/ananke/actions/runs/51983100061) |
 | The library with breaks of the rules one by one: the applies and `MergeStatus`; the refusals of rule 5 and the copies of rule 7; the client of rule 3 with its thirteen breaks | [51954770880](https://github.com/pchrysostomou/ananke/actions/runs/51954770880), [51958391703](https://github.com/pchrysostomou/ananke/actions/runs/51958391703); [51958416444](https://github.com/pchrysostomou/ananke/actions/runs/51958416444), [51958626515](https://github.com/pchrysostomou/ananke/actions/runs/51958626515); [51962317686](https://github.com/pchrysostomou/ananke/actions/runs/51962317686), [51962631367](https://github.com/pchrysostomou/ananke/actions/runs/51962631367), [51963088863](https://github.com/pchrysostomou/ananke/actions/runs/51963088863) |
 | Nine breaks in the plain run; reads alone served while frozen; the doubled write; the snapshot | [51966096714](https://github.com/pchrysostomou/ananke/actions/runs/51966096714); [51983375925](https://github.com/pchrysostomou/ananke/actions/runs/51983375925); [51964082577](https://github.com/pchrysostomou/ananke/actions/runs/51964082577); [51976847621](https://github.com/pchrysostomou/ananke/actions/runs/51976847621) |
 | The window's three breaks; a third freeze, and no late entry | [51981584831](https://github.com/pchrysostomou/ananke/actions/runs/51981584831); [51981073369](https://github.com/pchrysostomou/ananke/actions/runs/51981073369) |
@@ -50120,4 +50118,131 @@ bytes by itself, and in a lean trace that outweighs the messages.
 
 ---
 
-_Next entry: D-265. Add one before implementing anything not covered above._
+## D-265 — The rebalancer moves replicas, two at once for a node, and a leader goes through other nodes where none goes straight (SHARD.md §7, §10, Q29, Q30, Q42; Stage E, R5; after D-241, D-245 and D-257; decided under the owner's delegation)
+
+**Question.** D-257's rebalancer moves no replica, so a node that joins gets none and hardly a leader. How does it ask
+for a move, learn what came of it and stop waiting, and how much may one node take on at once?
+
+**Decided 2026-12-27** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). In each round the task asks
+for the moves that the policy (D-241) names, at most four at once in the cluster (`RebalanceConfig::moves`; zero gives
+D-257's task). No program of the tree starts it yet, only the simulation.
+
+**What it does with a move.** It asks the range's leader to change one voter for another. The leader says only that it
+takes the change. How that ends, nobody tells: the request can be lost, the change can go with its leader before
+anything of it is in a log (D-032), and the leader gives it up when the new server is silent for 2 s (D-245). So the
+task looks in every round. While the leader says that a change is in flight, the move goes on. Once the leader says that
+none is, the task asks it for the range's descriptor. With the new voters the move is `Done`. With the old ones the same
+request goes out again, unless the node that the replica is to leave leads by then. No leader is asked to take itself
+out, which would leave the range without one for 95 to 371 ms (52117889782, 200 seeds): that move is `Abandoned` at
+once, and the policy has the range handed over first.
+
+**Why it gives up as it does.** A move that is not done after 2 s, the operator's patience (D-234), is `Abandoned`.
+Otherwise the task would ask for ever for a move that never works. `Abandoned` says only that the task stopped waiting:
+the change can still complete. So the move keeps its place among the four until the leader has said that no change is in
+flight. Then the range is left alone for five rounds, since the policy takes the lowest range first, and one that never
+works would take a place in every round. As the task's office ends it gives its open moves up aloud. The next task does
+not know them, and a move without an end breaks the bound on moves (D-234).
+
+**What one node takes on.** No node takes part in more than two moves at once, as the one that receives the replica or as
+the one that leads the range and sends it. Either end costs the node's one `snapshot` task, which does one thing after
+the other, so a third move there only waits, and runs into the 2 s. Two and not one, so that a node takes the next
+replica while the other end installs.
+
+**A leader's longer way.** The policy asked only for a hand-over from the fuller node to the emptier one. If the emptier
+one votes on nothing that the fuller one leads there is none, and the two stay two leaders apart for good. Two seeds of
+twenty with a leader's crash showed it, and 11 of 1,000 with nothing in the way (51996109706, 51992147336). Now the
+fuller node hands a range to a third one, which hands one of its own on, and so on. The shortest such way is taken, one
+hand-over a step.
+
+| Rule | Its test | The break, and what is red then |
+|---|---|---|
+| A range has one move at a time | the model asks it of every step; the four runs below | eight unit tests, "has something under way", and the four runs on 20 of 20 by the bound on moves (52131103435) |
+| An abandoned move keeps its place until the leader has said that no change is in flight | `an_abandoned_move_takes_up_its_slot_until_its_leader_has_spoken` | that one, where the move is pending no more, and four unit tests more; no run on the cluster (52132287962) |
+| A request that came to nothing goes out again, with the generation that the leader has now | `a_change_that_was_lost_is_asked_of_the_next_leader`, `a_move_that_went_with_its_leader_is_asked_for_again` | three unit tests, and the run on the 11 seeds of 20 on which the voter that stays leads next: the move is abandoned after one leader (52131103435) |
+| No leader is asked to take itself out, and the range is left alone then too | `a_leader_is_not_asked_to_take_itself_out`, `a_range_whose_leadership_comes_back_each_time_holds_up_no_other`, `asked_for` in every run | asked all the same: the first, and the run with the leader's crash on 11 of 20, "which takes itself out" (52124143730, 52125224368); not left alone: both unit tests (52124143730) |
+| A change that is gone is not waited for | `the_variant_waits_for_a_change_that_has_gone`, `a_rebalancer_that_never_asks_again_is_caught` | `MoveNeverRetried` (§10): on every seed the bound on moves names the move that went with its leader (52123411539) |
+| Nothing goes to a silent node | `a_silent_node_is_given_nothing_and_only_a_drain_takes_from_it` | that one and two unit tests more; no run on the cluster (52132287962) |
+| Nothing goes to a node that still holds something of the range | `no_replica_goes_where_the_range_is_or_where_it_cannot_stay` | that one and three unit tests more, two of them the model's; no run on the cluster (52132287962) |
+| A move is done only when the leader's descriptor has the new voters | `a_request_that_was_lost_is_sent_again_until_the_patience_ends`, `a_move_that_went_with_its_leader_is_asked_for_again` | six unit tests, and the run on 20 of 20: a move that went with its leader is called `Done` (52131103435) |
+| An office that ends gives its open moves up aloud | `an_office_that_ends_gives_up_aloud_the_moves_that_are_open`, `an_office_that_ends_leaves_no_move_without_an_end` | both, the second on 20 of 20 with "a move has no end" (52132287962) |
+| What is in flight counts, for both limits | `a_rebalancer_that_counts_nothing_in_flight_is_caught` | `RebalancerIgnoresTheCap` (§10): "moves under way" on every seed (52130303392) |
+| No node takes part in more than two moves | the model asks it of every step | twelve unit tests (52128398276) |
+| While a node is full, one that has its share gets nothing in its place | `a_node_with_its_share_gets_nothing_in_the_place_of_a_full_one` | that one alone (52128398276): the node would have to give the replica away again |
+| A leader goes the longer way | three unit tests, and the model's check at rest | the three and two unit tests more, with straight hand-overs alone (52128398276) |
+| It does so only while no replica moves: a move changes who votes where | `a_leader_goes_through_a_node_between_only_while_no_replica_moves` | that one (52128398276) |
+
+**The checks.** `invariants/cap.rs` counts the moves of each office on the trace, from `Began` until the change is out of
+the range's way. `sim/balance/changes.rs` asks that each change of voters that a leader takes has an end: its last
+configuration, the leader's word that it gives it up, or the end of a leader with nothing of it in a log. No leader may
+take another one before that, and one that a replaced leader takes is lost at once. `asked_for` asks that each change
+belongs to a move that a rebalancer had begun, and that the leader which takes it stays a voter.
+
+**Four runs** (`sim/balance/grown.rs`). Nodes 1 to 3 have 58 user ranges and the two system ranges, and two empty nodes
+join. So 72 replicas have to move, and 24 leaders. Each of the five nodes ends with 36 replicas and 12 leaders, one more
+or less, and rests; no more than four moves are under way; and each move and each change has an end. This is asked 30 s
+after the last thing that was done to the cluster. Measured from there, on 1,000 seeds each (52096316403, the second in
+52123411539), but on 945 of the third, whose case ran into its hour, and whose first 600 all ran in 52110530047:
+
+| What happens | the last move ends: in the middle, at most | moves given up, at most | the move that it struck |
+|---|---|---|---|
+| nothing | 18.0 s, 21.7 s | 4; the test allows 6 | |
+| the leader that has just taken a move crashes | 16.0 s, 19.7 s | 5 | done on 496 seeds, after the voter that stays led next and took it too; given up at once on 504, where the node that the replica is to leave led next; the test asks for both |
+| the node that a replica goes to crashes while it is fed, and is away for 0.5 to 3.5 s | 15.4 s, 22.1 s | 5 | done up to 1.5 s, given up from 1.9 s on; the test asks for both, and that the node had made the replica and had no data of it yet |
+| the node that leads range 0 is cut off with moves open | 15.9 s, 20.1 s | 8 | given up on every seed; the test asks that this node says that its office has ended, and that another one's begins |
+
+So the bound is half as long again as the longest for the second and the fourth, and 38 and 35 % longer for the others.
+Why a run takes long (52110530047, 24 seeds): if nodes 4 and 5 lead ranges early, a move of such a range takes part at
+both, and with two for each fewer than four go at once. In the longest calm run they led the ranges of 25 of 74 moves,
+in the shortest, of 11.7 s, of none.
+
+**What the limit of two costs and gives** (51991714817, 100 seeds each, nothing in the way). With two empty nodes the
+last move ends after 18.0 s in the middle and not after 15.4 s, and 64 moves are given up and not 126. With one empty
+node it ends after 16.9 s and not after 25.4 s, and none is given up, where without the limit 2,260 are.
+
+**A thousand ranges on ten nodes**, in the policy's model (52097651428). An eleventh node gets its 273 replicas with 273
+moves. A node that goes, each of nodes 4 to 11 and with one to four moves for a node, costs at most two moves more than
+it has replicas. Node 5 costs 275 for 273: the last 13 ranges on it vote on nodes 7 and 9 too, so none can go there, and
+without a move to each those two would rest two short.
+
+**The night.** The six tests on a grown cluster take a fortieth of a tier's seeds and at least 20, and not a tenth as
+D-257's do: 250 at night, 25 before a merge. One seed of five of them takes 3.6 to 6.6 CPU seconds, against 0.54 at most
+of D-257's, so with a tenth they would add an eighth to the night. All six are new, so no test loses a seed. They cost
+7 033 CPU seconds of a night of 233 097 (52111666920, 52128130140).
+
+**As found is the base.** With nobody configured, 1,400 runs of 7 families have the base's trace record for record
+(52113267933, 52113291870), and D-257's 120 runs, which move nothing, its figures (52112816078, 52111191328).
+
+**Not covered.**
+
+- A rebalancer whose node crashes with moves open says nothing, and the next one does not know them. By reading, the
+  bound on moves (D-234) then names such a move. The two shapes that crash a node leave range 0's leader alone. This is
+  R6's (Q29).
+- An abandoned move keeps its place for good if the range's leader never answers the rebalancer, or if that leader says
+  for good that a change is in flight. The second happens in a range that serves its clients, where the new server
+  answers and never catches up (D-245). By reading, and by one step of the policy: two such places to one node make it
+  full for good. Then no replica that has to leave its node goes anywhere while that node is the emptiest that can take
+  it (R7 will have a drain choose another one), and no other node gets more than its share. Four stop every move. One
+  leader that the rebalancer's node cannot hear, and its followers can, is enough for two. It ends once a leader says
+  that no change is in flight, or with the rebalancer's office. No run has it.
+- The policy does not ask who leads the range that it moves to a node of the emptier pair, which makes the long runs.
+- A hand-over that an earlier step asked for before a move does not hold a longer way up, since the view does not say
+  what a hand-over is for. It is over within a few rounds, and the next round without a move goes on from what it finds.
+- A leader that was cut off and does not know its successor can free the place of an abandoned move by its word, if the
+  successor does not answer. That costs the cap for a while and never safety, and the cap's check would then name the
+  run though nothing is wrong. The four shapes cannot reach it.
+- The cap's check counts all nodes together. It counts no operator's move, no request that a leader takes after its move
+  was given up, and no change that the office before left behind: a rebalancer that forgot those passes all the runs, and
+  three unit tests see it. So no run asks for the limit of a node, and with two empty nodes none sees that the cap of
+  four alone is gone.
+- No request is lost, doubled or late in the four runs: every message takes 1 ms, and only a crash or a cut takes one
+  away.
+- That the policy rests on the longer ways is an argument where replicas stay. Where they move, the model went through
+  all 834 states of one small cluster (52095498841), and none comes back.
+- §4's thousand ranges and the 10 % are asked of the model only. The clusters here have 60 ranges and no clients.
+
+**SHARD.md.** §7 has the moves of a round, a node's limit and the longer way; §10 the variant; Q29, Q30, Q42 name this.
+
+---
+
+_Next entry: D-266. Add one before implementing anything not covered above._

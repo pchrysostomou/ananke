@@ -77,6 +77,8 @@
 //!   Two keep what let a write take effect twice around a split (#327, D-249):
 //!   [`RangeVariant::ClientTakesAnyRefusal`] the client's half, and
 //!   [`RangeVariant::SpanBeforeRecord`] the server's.
+//!   [`RangeVariant::RebalancerIgnoresTheCap`] counts nothing that is in flight, and is the
+//!   instrument of the check of the cap on moves (D-265).
 //!
 //! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the
 //! twenty-six instruments beside them are more than a `u32` has bits for, and the node's own set,
@@ -513,6 +515,11 @@ pub enum RangeVariant {
     /// runs that were found on it.
     // D-262: a split is named until its right half has committed an entry of its own.
     OpenSplitsUnnamed,
+    /// The rebalancer counts nothing that is in flight: neither against the moves that it may have at
+    /// once, nor against those of one node (SHARD.md §7, Q30, Q31). So every round begins as many
+    /// moves as if none were under way. Outside §10's count.
+    // D-265
+    RebalancerIgnoresTheCap,
 }
 
 impl RangeVariant {
@@ -561,6 +568,7 @@ impl RangeVariant {
         RangeVariant::PlaceholderVoteNotDurable,
         RangeVariant::ReplicaForgetsPromise,
         RangeVariant::VoteRequestNotKept,
+        RangeVariant::RebalancerIgnoresTheCap,
         RangeVariant::RebalancerIgnoresLeaders,
         RangeVariant::MergesByHand,
         RangeVariant::ReplicaInTheWayWaits,
@@ -659,6 +667,7 @@ impl RangeVariant {
             RangeVariant::MergesByHand => 1 << 45,
             // D-255
             RangeVariant::ReplicaInTheWayWaits => 1 << 46,
+            RangeVariant::RebalancerIgnoresTheCap => 1 << 47,
         }
     }
 
@@ -714,7 +723,8 @@ impl RangeVariant {
             | RangeVariant::VoteRequestNotKept
             | RangeVariant::MergesByHand
             | RangeVariant::ReplicaInTheWayWaits
-            | RangeVariant::OpenSplitsUnnamed => false,
+            | RangeVariant::OpenSplitsUnnamed
+            | RangeVariant::RebalancerIgnoresTheCap => false,
         }
     }
 
@@ -769,6 +779,7 @@ impl RangeVariant {
             RangeVariant::MergesByHand => "MergesByHand",
             RangeVariant::ReplicaInTheWayWaits => "ReplicaInTheWayWaits",
             RangeVariant::OpenSplitsUnnamed => "OpenSplitsUnnamed",
+            RangeVariant::RebalancerIgnoresTheCap => "RebalancerIgnoresTheCap",
         }
     }
 }
@@ -917,10 +928,10 @@ mod tests {
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, D-251's four for a placeholder's
-        // vote, D-255's one for a replica in the way of a new one, and D-262's one for the names of
-        // open splits, none of them §10's. Neither is D-261's one, by which a run carries a merge out
-        // by hand.
-        assert_eq!(RangeVariant::BUGS.len(), 47);
+        // vote, D-255's one for a replica in the way of a new one, D-262's one for the names of
+        // open splits, and D-265's one for a cap that counts nothing in flight, none of them §10's.
+        // Neither is D-261's one, by which a run carries a merge out by hand.
+        assert_eq!(RangeVariant::BUGS.len(), 48);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -975,6 +986,7 @@ mod tests {
                 "PlaceholderVoteNotDurable",
                 "ReplicaForgetsPromise",
                 "VoteRequestNotKept",
+                "RebalancerIgnoresTheCap",
                 "MergesByHand",
                 "ReplicaInTheWayWaits",
                 "OpenSplitsUnnamed",
