@@ -12,7 +12,10 @@ use ananke_raft::store::{PURPOSE_ABORTS, PURPOSE_META};
 use super::*;
 use crate::client::Cache;
 use crate::collection::{Mark, NEVER};
+use crate::install::tests::on_a_node;
 use crate::meta;
+use crate::server::collection_tests::{described, server_one};
+use crate::server::split_first_tests::behind;
 
 /// R's generation. It is above L's, so the merged range's is one above this one.
 const OF_R: u64 = FIRST_GENERATION + 4;
@@ -121,6 +124,8 @@ struct After {
     stores: Vec<RangeId>,
     mark: Option<Mark>,
     error: Option<String>,
+    /// What L has open, as a stream of it names it.
+    open: Vec<OpenSplit>,
     trace: Vec<TraceEvent>,
     answers: Vec<Response>,
 }
@@ -263,6 +268,18 @@ fn after(own: Own, variants: RangeVariants) -> After {
 /// [`after`], with the entries `then` behind the `Merge`. A second `Merge` among them takes in
 /// [`Q`], which the node has then.
 fn after_then(own: Own, variants: RangeVariants, then: Vec<Command>) -> After {
+    after_with(own, variants, then, None)
+}
+
+/// [`after_then`]. Where `open` says something, L has these splits open, on record and in the list,
+/// and the `snapshot` task is busy with another job all the time. So what R's end leaves of them is
+/// the merge's own doing.
+fn after_with(
+    own: Own,
+    variants: RangeVariants,
+    then: Vec<Command>,
+    open: Option<Vec<OpenSplit>>,
+) -> After {
     let run = move |env: SimEnv| async move {
         let local = Queue::new();
         let (host, mut applier) = holding_both(&env, &local).await;
@@ -293,6 +310,14 @@ fn after_then(own: Own, variants: RangeVariants, then: Vec<Command>) -> After {
             with_q(&host, of_q(BEFORE + 1 + place as Index)).await;
             cores.insert(Q, core(Q));
         }
+        let busy = open.is_some();
+        if let Some(open) = open {
+            let mut record = WriteBatch::new();
+            open_splits::record_into(store.prefix(), &open, &mut record);
+            let written = store.engine().write(record, true).await;
+            written.expect("the record");
+            host.switching.open.set(L, open);
+        }
         let before = disk(&store).await;
         let first = [Command::Merge {
             right: asked.encode(),
@@ -313,8 +338,10 @@ fn after_then(own: Own, variants: RangeVariants, then: Vec<Command>) -> After {
             work: ApplyWork::Entries(entries.collect()),
         });
         let (jobs, local_end) = (host.jobs.clone(), local.clone());
-        env.clone()
-            .spawn("snapshot", async move { task.run().await });
+        if !busy {
+            env.clone()
+                .spawn("snapshot", async move { task.run().await });
+        }
         env.clone().spawn("apply", async move {
             apply(&jobs, &applier, NodeVariants::correct()).await;
         });
@@ -331,6 +358,7 @@ fn after_then(own: Own, variants: RangeVariants, then: Vec<Command>) -> After {
             host.stores.clone(),
             host.marks.clone(),
         );
+        let switching = host.switching.clone();
         let config = TaskConfig {
             id: host.id,
             tick: Duration::from_secs(60),
@@ -348,6 +376,7 @@ fn after_then(own: Own, variants: RangeVariants, then: Vec<Command>) -> After {
             stores: lock(&stores).keys().copied().collect(),
             mark: marks.of(R),
             error: ended.err().map(|error| error.to_string()),
+            open: switching.open.up_to(L, store.applied()),
             trace: Vec::new(),
             answers: std::iter::from_fn(|| answers.remove_first(|_| true))
                 .map(|(_, bytes)| RangedResponse::decode(bytes).expect("an answer").response)
@@ -747,4 +776,71 @@ fn what_stood_behind_a_stall_applies_once_after_the_snapshot() {
         stalls += stalled;
     }
     assert!(stalls > 0, "L stands still in some run");
+}
+
+/// A split made R out of L, and the node has that split open still when the merge applies: each time
+/// that an entry of R's own would have closed it, another task had L. The merge's batch takes R off
+/// L's record, and the list by which L's streams name splits goes with it. A split of L that made
+/// another range stays.
+///
+/// So a node that is behind on L, with the split's entry in its log and not applied, installs a stream
+/// of the merged L at once. If the stream named R it would apply the split first. That makes a range
+/// that has ended, whose keys stand in the way of every snapshot of L.
+// D-NNN, D-262
+#[test]
+fn a_merge_closes_the_split_that_made_the_range_that_it_takes_in() {
+    let split = |right, index| OpenSplit {
+        right,
+        index,
+        term: TERM,
+    };
+    let (of_r, other) = (split(R, 1), split(RangeId(9), 2));
+    let key = open_splits::record_key(&KeyPrefix::group(L.get()));
+    let mut named = Vec::new();
+    for (open, stays) in [(vec![of_r], vec![]), (vec![of_r, other], vec![other])] {
+        let node = after_with(
+            Own::Whole,
+            RangeVariants::correct(),
+            vec![put_behind()],
+            Some(open.clone()),
+        );
+        let took_in = |event: &TraceEvent| matches!(event, TraceEvent::RangeMerged { .. });
+        assert_eq!((once(&node, took_in), node.applied), (1, BEFORE + 2));
+        assert_eq!(node.before.get(&key), Some(&open_splits::encode(&open)));
+        let record = (!stays.is_empty()).then(|| open_splits::encode(&stays));
+        assert_eq!(node.now.get(&key), record.as_ref(), "on record");
+        assert_eq!(node.open, stays, "in the list");
+        named.push(node.open);
+    }
+    // The stream of the first node, and one that still names R.
+    for (what, open, at_once) in [
+        ("as the merge leaves it", named.remove(0), true),
+        ("with R in it", vec![of_r], false),
+    ] {
+        on_a_node(move |env| async move {
+            let (host, _) = server_one(&env, &described(1, &[1, 2, 3]), &Queue::new()).await;
+            // Its replica of L has applied nothing.
+            let store = lock(&host.stores)[&L].clone();
+            let opened = store.open_sibling(KeyPrefix::group(Q.get())).await;
+            let (store, _) = opened.expect("a store");
+            lock(&host.stores).insert(L, Arc::new(store));
+            let ready = Local::Snapshot(SnapAnswer::Ready {
+                range: L,
+                from: ServerId(2),
+                at: Identity {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                    take: 0,
+                },
+                open: open.iter().map(|split| (split.index, split.term)).collect(),
+            });
+            let installs = match host.local_core(&ready, &behind(0)) {
+                CoreWork::Hold(HeldFor::Install) => true,
+                CoreWork::Step => false,
+                _ => panic!("{what}: the core steps, or is held for the install"),
+            };
+            assert_eq!(installs, at_once, "{what}");
+        });
+    }
 }

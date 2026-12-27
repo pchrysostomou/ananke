@@ -1251,6 +1251,10 @@ holds:
   the engine lacks (§11);
 - every abort record that R's table holds, also those that R took over from a range
   which it had merged itself, written under L's keys (below);
+- L's record of its open splits (§5) without the split that made R, if that one is on it
+  still. R has ended. A node that applied that split first, because L's snapshot or
+  answer named it, would make a replica of R whose keys stand in the way of every
+  snapshot of L;
 - no user key: R's data is already where L now serves it (Q2).
 
 R ends for good, so before the batch the node's mark of R (§5) is raised, durably, to a

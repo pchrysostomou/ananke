@@ -511,7 +511,16 @@ impl<E: Environment> ServerApplier<E> {
             writes.delete(key);
         }
         drop(now);
+        // R has ended, so the split that made it is open no more. Were it named after this, a node
+        // that is behind on L would apply it first and make R again, and the keys of that R would
+        // stand in the way of L's snapshots. L is held for this entry, so nobody else writes its
+        // record. The record is written whatever the list says: what closed a split was not synced.
+        // D-NNN, D-262
+        let mut open = self.switching.open.of(range);
+        open.retain(|split| split.right != right);
+        open_splits::record_into(store.prefix(), &open, &mut writes);
         store.apply(index, writes).await?;
+        self.switching.open.set(range, open);
         self.env.trace(TraceEvent::RangeMerged {
             range: range.get(),
             right: right.get(),
