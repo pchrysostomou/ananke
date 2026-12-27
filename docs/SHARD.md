@@ -1401,8 +1401,10 @@ range 0 not yet deposed beside a new one — cost liveness, not safety: every mo
 change on the moved range's leader, one change is in flight per group, and a request
 for different voters while one is under way is refused (D-029,
 DECISIONS.md:1099-1104). The rebalancer's state is volatile; a new one starts by
-reading descriptors, and treats a move it did not start as in flight until it is done
-or until the move bound passes, when it traces the move abandoned (Q29).
+reading descriptors, and treats a move it did not start as in flight for as long as the
+range's leader says that a change is (Q29). The one before it traces its open moves
+abandoned as its office ends (D-265). If its node crashed it cannot, and nobody ends those
+moves in the trace yet.
 
 **A round (D-257).** A node runs the rebalancer's task only if it is configured with it.
 The host tells the task at every tick whether the node's replica of range 0 leads, and in
@@ -1413,8 +1415,8 @@ ranges 0 and 1. Those two have no record in range 1 (§1) and count as well, so 
 them from the descriptors of the same replicas. It asks every registered node what the node
 holds (Q31), and waits for the answers, but no longer than the minimum election timeout. A
 node that has not answered by then is silent for this round: no leader is handed to it, and
-none is taken from it. Then the task asks for the one leader transfer that the policy below
-names. It begins no moves yet. The first round comes some time after the node's start, 500
+none is taken from it. Then the task asks for the moves and for the one leader transfer that
+the policy below names (D-265). The first round comes some time after the node's start, 500
 ms if nothing else is set, so that the task does not move leaders that a starting cluster
 is still electing.
 
@@ -1423,6 +1425,16 @@ the task counts one as under way for two minimum election timeouts after it aske
 first saw the leader's word of it. It then leaves the range alone for five rounds, so that a
 transfer that never works does not take the place of the others, and after that the leader's
 word of that term counts for nothing.
+
+Nothing tells the rebalancer how a move ended either, so it looks in every round (D-265). The
+move goes on while the range's leader says that a change is in flight. Once the leader says
+that none is, the task asks it for the descriptor. With the new voters the move is done. With
+the old ones the same request goes out again, if the node that the replica goes to has just said
+that it holds nothing of the range. No leader is asked to take itself out: where the node that
+the replica is to leave leads by then, the move is abandoned at once. One that is not done after
+2 s is abandoned too. Its change may still be in flight, so it takes up one of the four slots
+until the leader has said that none is. Then the range is left alone for five rounds, and after
+that the policy chooses anew.
 
 **What it optimises (SPEC §4: "range count and leader count").** For each node in range
 0's node records (Q8), the replicas it holds and the ranges it leads. The goal is SPEC's
@@ -1444,6 +1456,15 @@ every free move slot, in this order:
   id; move that replica from the first to the second. If there is no such range, the next
   two nodes are asked.
 
+No node takes part in more than two moves at once, be it as the one that receives the replica
+or as the one that leads the range and sends it (D-265). Either end costs the node's one
+`snapshot` task, which does one thing after the other. A node with two is full. A replica that
+has to leave its node waits while the emptiest node that can take it is full. When loads are
+evened out, the next two nodes are asked instead, but then a node that has its share gets
+nothing, or it would have to give the replica away again. A full node holds a move back while
+others go on, and an abandoned one whose leader has not spoken is among those. Once all of them
+have ended, the policy rests where it would without this.
+
 After that it asks for at most one leader transfer:
 
 - Leaders: take the node leading the most and the node leading the fewest, if they differ
@@ -1451,6 +1472,13 @@ After that it asks for at most one leader transfer:
   second; ask its leader for a transfer to it (`Command::Transfer`, apply.rs:64-69;
   `TimeoutNow`, D-028). If there is none, the next two nodes are asked. The range takes no
   write until the other node leads, for one minimum election timeout at most (D-250).
+- If no two such nodes have such a range, a leader goes the longer way (D-265): the first node
+  hands a range to a third, which hands one of its own on, and so on until the second leads one
+  more. The nodes between lead as many as before. Of all such ways the shortest is taken, and
+  the step asks for its first transfer. The next step finds a way that is one transfer shorter,
+  or loads that are even. This is done only while no replica moves, since a move changes who
+  votes where: the way could be gone before its second transfer, and a straight one may open by
+  itself.
 
 A replica that leads its range is not moved. Its node hands the leadership over first, which
 is the step's one transfer, and a later step moves the replica. A node whose engine a re-seed
@@ -1461,12 +1489,13 @@ known leader. Ranges 0 and 1 count towards their nodes' loads.
 The rebalancer touches no range that is merging or frozen: it moves no replica of it and
 asks for no transfer of its leadership. It goes on with the other ranges meanwhile. Meta
 never gets that state. The node that leads the range says it: a node answers for each of its
-replicas whether the descriptor that it has applied is live (Q31, D-246). Before `MergeBegin` it may still move a replica of either range. The
-merge is then refused and the operator asks again, which costs an attempt and never safety
-(D-208).
+replicas whether the descriptor that it has applied is live (Q31, D-246). Before `MergeBegin`
+it may still move a replica of either range, and one of the right range until that is frozen.
+The merge is then refused or given up, and the operator asks again, which costs an attempt and
+never safety (D-208).
 
-At most four moves are in flight across the cluster and one per range (Q30). The
-rebalancer learns the voters of each range from meta, which lags by one update. It asks
+At most four moves are in flight across the cluster, two per node and one per range (Q30,
+D-265). The rebalancer learns the voters of each range from meta, which lags by one update. It asks
 each node which replicas the node holds, which of them lead, which are quarantined, and
 where a change of voters or a hand-over is under way. The node answers from its memory, not
 from a Raft write (D-246). A move's completion it reads from the moved range's leader (Q31).
@@ -2599,8 +2628,11 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   once, at a tier chosen by measured cost within D-040's budget (Q30). It records
   without payloads or polls, raises its record cap, and runs the balance check of §8,
   checks 7 to 26, linearizability and the re-add window assertion (D-208), but not the
-  timer check (Q39). So far it has sixty ranges on three nodes, whose leaders alone are
-  spread out, and a small run on five (D-257).
+  timer check (Q39). So far it has sixty ranges on three nodes. In D-257's shapes their
+  leaders alone are spread out. In D-265's two empty nodes join and replicas move too, with
+  nothing in the way, or while a leader, a destination or the rebalancer's node goes away.
+  Each keeps a whole trace. A lean one (D-264) keeps a summary in the place of each payload,
+  so the timer check can be asked of it.
 
 | Variant | The rule it breaks | What catches it | Needs |
 |---|---|---|---|
@@ -2641,6 +2673,11 @@ timeouts, as before D-255.
 
 `OpenSplitsUnnamed` (D-262) is another one. A node keeps no record of its open splits, and no
 snapshot and no answer names one, as before D-262 (§5).
+
+Beside the table, as a test instrument: `RebalancerIgnoresTheCap` (D-265). §7 has at most four
+moves in flight across the cluster and two per node. For the variant nothing in flight counts, so
+every round fills every slot. The check of the cap in `sim/balance.rs` names the first moment at
+which one rebalancer has a fifth move under way.
 
 The checks about time in §8 are bounds, not properties: chosen so the correct system
 never trips them over ten thousand seeds, as RAFT.md §5 chooses its own. A bound the
@@ -2837,8 +2874,8 @@ and its Phase 2 variants, and never names a descriptor or a span.
    and `key` on `RaftApply`, `RaftRead` moved to the server with `key` and `applied`,
    and the new events, each with its
    export line in `convert` (trace.rs:368-652; moirae.rs:277-988). Every pinned trace
-   hash moves once, deliberately, with the reason in the commit (CLAUDE.md, "Every state
-   transition that matters emits a trace event").
+   hash moves once, deliberately, with the reason in the commit (CONTRIBUTING.md, "Every
+   state transition emits a trace event").
 2. *A stream per node and range*, `n{id}/r{range}/protocol` (Q13, D-017), decided before
    the stage that first pins Phase 3 seeds.
    A node's streams are derived by `node_stream` as `n{id}/{label}`
@@ -2871,7 +2908,10 @@ and its Phase 2 variants, and never names a descriptor or a span.
    which fold events, but not the timer check (Q39). Dropping payloads outright elsewhere
    is not open: the timer replay and other sweep checks decode `MessageSent` payloads
    with `Frame::decode` (sim/raft.rs:1264-1299, 1846-1853, 2237-2246, 2470-2482,
-   3623-3655), and each would have to change.
+   3623-3655), and each would have to change. Built (D-264): a lean trace keeps, of each
+   message, also its sender, the number of the sender's store and whether it answers an
+   earlier term, and the bytes of a frame with the final chunk of a snapshot. So the timer
+   check can be asked of it. The other cap is still to come.
 5. *A run-length hint that counts work*, not nodes
    (crates/ananke-env/src/sim/mod.rs:155-164; D-016).
 6. *Nodes added to and removed from a running simulation.* `Sim::add_node` exists
@@ -2922,7 +2962,7 @@ the stage that first pins Phase 3 seeds (Q13).
 
 **What every stage's exit asks.** These hold for every stage and are not repeated below.
 
-- CI is green on every merged head (CLAUDE.md and D-152, as recorded in D-149).
+- CI is green on every merged head (CONTRIBUTING.md and D-152, as recorded in D-149).
 - The correct system passes every seed of every sweep and directed scenario the stage
   runs, at the gate's 20, CI's 100 and the premerge's 1 000 before the stage's merge is
   asked, and at the nightly's 10 000 (D-040, DECISIONS.md:1735-1739) before a later stage
@@ -2951,7 +2991,7 @@ the stage that first pins Phase 3 seeds (Q13).
   took the premerge from about thirteen minutes to forty (DECISIONS.md:1896-1913).
 - A pinned trace hash moves only in the commit that moves it, with the reason in that
   commit, and every pinned seed whose schedule moves is re-audited to assert its mechanism
-  or, with the reason, the situation's absence (CLAUDE.md:58-67). Each stage lists below
+  or, with the reason, the situation's absence (CONTRIBUTING.md). Each stage lists below
   the commits that move pinned hashes or schedules.
 - Every new scenario joins `sim/tests/parallel.rs`'s determinism test (§11, env 7).
 - Every new fold runs under the incremental checker's equivalence test with a variant
@@ -2970,7 +3010,7 @@ the stage that first pins Phase 3 seeds (Q13).
   supports. Each test prints its rate (§10; D-041, D-043, D-044, D-049).
 - A design question a stage must settle is listed under its **Questions proposed before
   code**: proposed as a DECISIONS.md entry at the stage's start and approved before the
-  code that depends on it (CLAUDE.md:18-20). None is settled inside the stage's code and
+  code that depends on it (CONTRIBUTING.md). None is settled inside the stage's code and
   recorded after it.
 
 ### Stage A — The engine and the simulator made ready for ranges
@@ -3063,13 +3103,13 @@ hash (Q16), and every pinned seed in `sim/tests/raft.rs` is re-audited, the pair
 680 included (Stage B says how). Item 4's commit moves none, since nothing calls the
 method. Item 6's commit changes the key every Raft store write carries and the tenant of
 every user key, and a seed's schedule moves when a record changes size
-(CLAUDE.md:66-67); the commit says whether any pinned hash moved, and re-audits every
+(CONTRIBUTING.md); the commit says whether any pinned hash moved, and re-audits every
 pinned seed whose schedule did. Item 5's commit moves the membership scenario's schedule
 and re-audits its pins.
 
 **Buggy variants it must catch.** None of §10's: none of their checks or scenarios exist
-yet. §10 names no variant for the engine's four primitives, but CLAUDE.md's pair rule
-(CLAUDE.md:50-57) still asks each crash test for a known-buggy engine beside the correct
+yet. §10 names no variant for the engine's four primitives, but CONTRIBUTING.md's pair
+rule still asks each crash test for a known-buggy engine beside the correct
 one, as the engine's `Variant` has for its own rules (engine.rs:69-89). The stage adds one
 per primitive — for the live install, one that removes the span's keys and adds its
 tables in two manifest switches — and names them in its entries. They belong to the
@@ -3276,7 +3316,7 @@ Phase 2 tests assert and no stronger, at the tier each uses today (Q39; §10):
 - The pair `{IgnoreIncarnation, SharedSnapshotDir}`, pinned on seed 680, the one seed of
   the first thousand it was caught on (RAFT.md:658-661; sim/tests/raft.rs:405; D-045).
   Stage A's queue and this stage's node and seed switch each move its schedule, so it is
-  not asserted on seed 680 as it stands: it is re-audited under CLAUDE.md:58-67 at each
+  not asserted on seed 680 as it stands: it is re-audited under CONTRIBUTING.md at each
   move. Seed 680's test asserts the wedge where the moved schedule still reaches it, or,
   with the reason, the situation's absence; and the first thousand seeds are searched
   again for a seed the pair is caught on, pinned as D-045 pinned 680. If none is found,
@@ -3441,7 +3481,7 @@ first split commit is made on. Stage B's exit. Questions 1 and 2 approved.
 **Commits that move pinned hashes or schedules.** Each in its own commit, with its reason
 and a re-audit of every pinned seed whose schedule it moves: the commit that adds the
 generation to every client request, since a record that changes size moves schedules
-(CLAUDE.md:66-67); the commit that emits `ClientSend`, `ClientMismatch` and
+(CONTRIBUTING.md); the commit that emits `ClientSend`, `ClientMismatch` and
 `RangeMismatchSent`, where a Phase 2 scenario's client emits them; and the bootstrap
 commit, where a Phase 2 scenario runs under ranges 0, 1 and 2 and their initial batch.
 
@@ -3757,7 +3797,8 @@ before it that meets four conditions:
   unused there, or off by default, or a speed-up with the same verdicts;
 - it moves no pinned trace hash;
 - it conflicts with no open Stage D branch where `main` does not already, apart from the
-  three files that are resolved by hand (AGENTS.md §6.6);
+  three files that are resolved by hand (CONTRIBUTING.md, "Several approved pull requests
+  in one");
 - nothing measured with it before Stage D's exit counts as evidence for Stage E's exit.
 
 Stage D goes first wherever the two want the same review, the same place on GitHub, the
@@ -3889,8 +3930,8 @@ ranges.
 Stage C, twelve in Stage D and eight in Stage E, each in the stage where its catching
 check and its named scenario first both exist; none is left unplaced. Outside that count,
 each proposed before the code that needs it: the engine variants Stage A adds under
-CLAUDE.md's pair rule; the re-seed shape's variant (Stage B, question 3); a variant for
-check 19, if Stage C's question 2 chooses one; and the re-add window assertion's variant
+CONTRIBUTING.md's pair rule; the re-seed shape's variant (Stage B, question 3); a variant
+for check 19, if Stage C's question 2 chooses one; and the re-add window assertion's variant
 (Stage D, question 1), which §8 leaves to that stage. The five variants §9 also asserts
 caught by linearizability are placed with their stages: `TrustStaleDescriptor` and
 `ApplyIgnoresSpan` in C, `SplitNotAtomicWithDescriptor` in D, `ServeAfterSubsume` and
@@ -4036,8 +4077,8 @@ makes `RangeMismatch` definite; a fresh `seq` with the original's record kept an
 resend without letting a copy of the original apply twice (§3, §9).
 
 **Q11. Client sessions in Phase 3.** _Answered by precedent._ No client sessions in
-Phase 3 (CLAUDE.md: never widen scope inside a phase; D-026). A write with no answer is
-abandoned as pending; issue #21 stays before Phase 4. The per-range layout leaves room
+Phase 3 (CONTRIBUTING.md: never widen scope inside a phase; D-026). A write with no answer
+is abandoned as pending; issue #21 stays before Phase 4. The per-range layout leaves room
 for a later session table, so #21 adds keys and moves none; split and merge batches will
 need to carry it when #21 lands.
 
@@ -4209,8 +4250,9 @@ the loss is settled (RAFT.md §1, D-212).
 
 **Q29. Where the rebalancer runs.** _Tunable._ The rebalancer runs on the node whose
 replica of range 0 leads, for as long as it leads; a new leader's rebalancer reads
-descriptors and treats moves it did not start as in flight until done or until the move
-bound passes (traced abandoned). What it remembers ends with the lead. A leader transfer that
+descriptors and treats moves it did not start as in flight while the range's leader says so.
+What it remembers ends with the lead, and it traces the moves that are then open abandoned
+(D-265). A leader transfer that
 it did not ask for counts as under way for two minimum election timeouts after it first saw
 it, and its range is then left alone for five rounds (D-257). Reason: SPEC's
 "leaseholder-elected node" names a lease
@@ -4223,8 +4265,8 @@ removed and not re-seeded; asserted in a window after the add and in one after t
 each a bound after the later of that change and the end of the last fault (§8, D-242), the
 bound set from the worst gap measured on the correct system plus margin; ten nodes, adding an eleventh and
 removing a non-bootstrap node; Phase 2's network faults with every crash restarted; at
-most four moves across the cluster and one per range at once; tier chosen by measured
-cost within D-040's budget. Reason: SPEC.md:308 gives the number and nothing else, and a
+most four moves across the cluster, two per node (D-265) and one per range at once; tier chosen
+by measured cost within D-040's budget. Reason: SPEC.md:308 gives the number and nothing else, and a
 bound the correct system has not been measured against checks nothing (D-039).
 
 **Q31. What the rebalancer reads.** _Tunable._ The voters of each range from meta; which
@@ -4314,7 +4356,8 @@ ticks are held until then (§4).
 **Q42. How the rebalancer chooses a move.** _Tunable._ Start with §7's policy
 (most-loaded to least-loaded node if they differ by at least two, lowest id first among
 equals, one leader transfer in the same step, quarantine moves and then drains first; no
-random tie-break, D-241), each choice open until `sim/balance.rs` has measured move counts
+random tie-break, D-241; a leader through other nodes where none goes straight, D-265), each
+choice open until `sim/balance.rs` has measured move counts
 and convergence. Reason: SPEC names what is balanced, range count
 and leader count (SPEC.md:301-302), and not how, and the greedy pairing is one policy
 among several whose move counts and convergence times nobody has measured (§7).

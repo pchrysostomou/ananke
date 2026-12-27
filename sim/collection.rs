@@ -605,14 +605,14 @@ fn sent_of_x(record: &TraceRecord, from: u64, to: u64) -> Option<(&Bytes, Vec<Me
     else {
         return None;
     };
-    if *by != server_addr(from) || *at != server_addr(to) || is_ranged(payload) {
+    if *by != server_addr(from) || *at != server_addr(to) || is_ranged(payload.bytes()) {
         return None;
     }
     let messages = raft::messages_of(payload)
         .into_iter()
         .filter_map(|(range, message)| (range == X).then_some(message))
         .collect();
-    Some((payload, messages))
+    Some((payload.bytes(), messages))
 }
 
 /// What `record` says a leader made of a read of `asker`'s collector for `range`.
@@ -2005,8 +2005,8 @@ impl Bench {
             };
             (*from == server_addr(asker)
                 && *to == server_addr(leader)
-                && is_ranged(payload)
-                && CollectionRead::decode(payload.clone()).is_ok_and(|read| {
+                && is_ranged(payload.bytes())
+                && CollectionRead::decode(payload.bytes().clone()).is_ok_and(|read| {
                     read.range == RangeId(range) && read.request.command == Command::DescribeRange
                 }))
             .then_some(())

@@ -50,7 +50,7 @@
 //! why this could not be asserted before.
 //!
 //! **What this scenario keeps unreached is asserted absent, with its reason, on every
-//! seed** (CLAUDE.md): its node cluster runs at [`NODE_SNAPSHOT_THRESHOLD`], `1 << 30`,
+//! seed** (CONTRIBUTING.md): its node cluster runs at [`NODE_SNAPSHOT_THRESHOLD`], `1 << 30`,
 //! so no replica reaches the threshold and no leader compacts its log. The raft-arms
 //! sweep runs its node at 12 and measures that on every seed (PROPOSED D-086); this
 //! scenario's rates and bounds were measured without it, and it keeps its own setting
@@ -80,7 +80,7 @@
 //! snapshots, the worst gap was 549 ms against its 2 s, and SPEC §3 states the
 //! criterion as this bound.
 //!
-//! The pair rule (CLAUDE.md):
+//! The pair rule (CONTRIBUTING.md):
 //! [`Variant::SingleMajorityInJointConsensus`](ananke_raft::core::Variant::SingleMajorityInJointConsensus)
 //! must be
 //! caught here on some seeds and the correct server must pass every one.
@@ -529,6 +529,7 @@ pub fn config(seed: u64, schedule: &Schedule) -> SimConfig {
 #[must_use]
 pub fn config_on(cluster: Cluster, seed: u64, schedule: &Schedule) -> SimConfig {
     let mut config = SimConfig::new(seed);
+    config.lean = crate::lean::chosen();
     config.net.p_drop = 0.05;
     config.net.p_duplicate = 0.05;
     config.net.delay_min = Duration::from_millis(1);
@@ -591,7 +592,7 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
 /// it until its leader fills their placeholder with a snapshot (D-109).
 ///
 /// Two parameters are **not** the one-group server's, and each is an absence this
-/// scenario asserts rather than leaves to be found (CLAUDE.md):
+/// scenario asserts rather than leaves to be found (CONTRIBUTING.md):
 ///
 /// - `snapshot_threshold` is [`NODE_SNAPSHOT_THRESHOLD`], this scenario's own
 ///   `1 << 30`, far above what a run writes, where the one-group server's is
@@ -1865,12 +1866,8 @@ impl Driver {
             self.sim.run_for(step);
             left -= step;
             self.watch.slices += 1;
-            let len = self.sim.trace_len();
-            if len > TRACE_CAP {
-                self.watch.stopped = Some(format!(
-                    "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                    self.sim.now()
-                ));
+            if let Some(why) = crate::lean::over_the_cap(&self.sim, TRACE_CAP) {
+                self.watch.stopped = Some(why);
                 return;
             }
             if self.watch.slices.is_multiple_of(crate::raft::CHECK_EVERY) {
@@ -2514,7 +2511,7 @@ mod tests {
     // to seed 1972.
     const SHAPE_SEED: u64 = 1972;
 
-    /// Seed 1969, pinned in CLAUDE.md's absence form: **on this tree no range of its run
+    /// Seed 1969, pinned in CONTRIBUTING.md's absence form: **on this tree no range of its run
     /// is left unasked for a write after the heal**, so the situation it was pinned for is
     /// absent, and this asserts the absence rather than a bare green.
     ///

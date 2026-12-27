@@ -32,7 +32,7 @@
 //! threshold, sets no bit rotting and asserts on every seed that no snapshot action
 //! was asked for and no store was refused ([`Report::check`]), which is the
 //! situation's absence asserted with its reason rather than left to be found
-//! (CLAUDE.md:58-67). The day a schedule reaches either, this sweep says so.
+//! (CONTRIBUTING.md). The day a schedule reaches either, this sweep says so.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -480,10 +480,10 @@ impl Report {
             let TraceEvent::MessageSent { payload, .. } = &record.event else {
                 continue;
             };
-            if ananke_shard::is_ranged(payload) {
+            if ananke_shard::is_ranged(payload.bytes()) {
                 continue;
             }
-            let Ok(decoded) = ananke_shard::decode(payload) else {
+            let Ok(decoded) = ananke_shard::decode(payload.bytes()) else {
                 continue;
             };
             *messages.entry(decoded.messages.len()).or_default() += 1;
@@ -527,6 +527,8 @@ impl Report {
             let TraceEvent::MessageSent { payload, .. } = &record.event else {
                 continue;
             };
+            // D-264
+            let payload = payload.whole("the check of the node's frames")?;
             if ananke_shard::is_ranged(payload) {
                 continue;
             }
@@ -655,7 +657,7 @@ impl Report {
             .map_err(|violation| format!("seed {seed}: {violation}"))?;
         self.frames_are_this_nodes()
             .map_err(|violation| format!("seed {seed}: {violation}"))?;
-        // The paths this scenario asserts absent, with the reason (CLAUDE.md:58-67):
+        // The paths this scenario asserts absent, with the reason (CONTRIBUTING.md):
         // the snapshot path and Q15's refusal and re-seed are other scenarios' subjects
         // on the node. The scenario keeps the cores below its own snapshot threshold
         // and rots no bit, so neither is reached; the day a schedule reaches one, this
@@ -701,6 +703,7 @@ impl Report {
 #[must_use]
 pub fn config(seed: u64, schedule: &Schedule) -> SimConfig {
     let mut config = SimConfig::new(seed);
+    config.lean = crate::lean::chosen();
     config.net.p_drop = 0.05;
     config.net.p_duplicate = 0.05;
     config.net.delay_min = Duration::from_millis(1);
@@ -1175,10 +1178,10 @@ pub fn refusal(records: &[TraceRecord]) -> Refusal {
             // themselves, so what counts is what the node actually sent and not what
             // the scenario believes it sent.
             TraceEvent::MessageSent { payload, .. } => {
-                if ananke_shard::is_ranged(payload) {
+                if ananke_shard::is_ranged(payload.bytes()) {
                     continue;
                 }
-                let Ok(decoded) = ananke_shard::decode(payload) else {
+                let Ok(decoded) = ananke_shard::decode(payload.bytes()) else {
                     continue;
                 };
                 for tagged in decoded.messages {
@@ -1207,7 +1210,7 @@ pub fn refusal(records: &[TraceRecord]) -> Refusal {
 /// green over the actions the then-unwired node dropped; the node has served them
 /// since D-083. What this run proves is the *scenario's* assertion: at twelve every
 /// core takes a snapshot, the trace carries the `RaftSnapshot` records, and
-/// [`Report::check`] fails naming the absence it asserts (CLAUDE.md:58-67).
+/// [`Report::check`] fails naming the absence it asserts (CONTRIBUTING.md).
 // PROPOSED(D-076): the snapshot threshold is the scenario's, and a run that reaches
 // it fails.
 #[must_use]
@@ -1230,10 +1233,10 @@ pub fn first_campaigns(records: &[TraceRecord]) -> BTreeMap<u64, Instant> {
         let TraceEvent::MessageSent { payload, .. } = &record.event else {
             continue;
         };
-        if ananke_shard::is_ranged(payload) {
+        if ananke_shard::is_ranged(payload.bytes()) {
             continue;
         }
-        let Ok(decoded) = ananke_shard::decode(payload) else {
+        let Ok(decoded) = ananke_shard::decode(payload.bytes()) else {
             continue;
         };
         for tagged in decoded.messages {
@@ -1516,12 +1519,8 @@ pub fn run_with_of(
     let mut stopped: Option<String> = None;
     let advance = |sim: &mut Sim, duration: Duration, stopped: &mut Option<String>| {
         sim.run_for(duration);
-        if stopped.is_none() && sim.trace_len() > TRACE_CAP {
-            *stopped = Some(format!(
-                "runaway: {} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.trace_len(),
-                sim.now()
-            ));
+        if stopped.is_none() {
+            *stopped = crate::lean::over_the_cap(sim, TRACE_CAP);
         }
     };
     advance(&mut sim, schedule.warmup, &mut stopped);
@@ -1577,7 +1576,7 @@ pub fn run_with_of(
     // Where the run stopped, for the liveness readings' end (D-102): the
     // report this run is checked as carries no schedule of this scenario's.
     let ended = sim.now();
-    let records = sim.trace();
+    let (header, records) = sim.finish();
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for one in &stats {
@@ -1586,8 +1585,8 @@ pub fn run_with_of(
     let checked = raft::Report::over_a_run(raft::Run {
         seed,
         variants,
-        policy: sim.policy(),
-        header: sim.run_header(),
+        policy: header.policy(),
+        header,
         records,
         last_heal,
         ended,

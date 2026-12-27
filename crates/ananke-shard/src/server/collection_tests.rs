@@ -1263,7 +1263,7 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
     };
     let answered = first(&|event| match event {
         TraceEvent::MessageSent { to, payload, .. } if *to == at(4) => {
-            RangedResponse::decode(payload.clone()).is_ok_and(|sent| sent.response.seq == 1)
+            RangedResponse::decode(payload.bytes().clone()).is_ok_and(|sent| sent.response.seq == 1)
         }
         _ => false,
     });
@@ -2383,7 +2383,7 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
         match record.event {
             TraceEvent::RangesRestated { run, .. } => stated = Some(run),
             TraceEvent::MessageSent { payload, .. } => {
-                if let Ok(read) = CollectionRead::decode(payload)
+                if let Ok(read) = CollectionRead::decode(payload.bytes().clone())
                     && let Some(run) = stated.take()
                 {
                     assert_eq!(read.asker, ServerId(1));

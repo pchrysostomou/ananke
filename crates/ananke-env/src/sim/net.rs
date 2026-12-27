@@ -377,7 +377,10 @@ impl State {
                 id,
                 from,
                 to,
-                payload: msg.clone(),
+                payload: match self.config.lean {
+                    None => msg.clone().into(),
+                    Some(sum_up) => sum_up(&msg),
+                },
             },
         );
         if let Some(to_node) = self.fabric.sockets.get(&to).map(|s| s.node) {

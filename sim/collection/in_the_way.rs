@@ -52,10 +52,12 @@ fn question(record: &TraceRecord, n: u64) -> Option<(u64, u64)> {
     let TraceEvent::MessageSent { from, payload, .. } = &record.event else {
         return None;
     };
-    if *from != server_addr(n) || !is_ranged(payload) {
+    if *from != server_addr(n) || !is_ranged(payload.bytes()) {
         return None;
     }
-    let request = CollectionRead::decode(payload.clone()).ok()?.request;
+    let request = CollectionRead::decode(payload.bytes().clone())
+        .ok()?
+        .request;
     match request.command {
         Command::Lookup { key } if key == first_key() => Some((request.client, request.seq)),
         _ => None,
@@ -300,7 +302,7 @@ impl Bench {
             };
             (*from == server_addr(l)
                 && *to == server_addr(n)
-                && RangedResponse::decode(payload.clone())
+                && RangedResponse::decode(payload.bytes().clone())
                     .is_ok_and(|answer| (answer.response.client, answer.response.seq) == id))
             .then_some(*message)
         })?;

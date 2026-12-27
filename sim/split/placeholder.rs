@@ -260,7 +260,7 @@ impl Stood {
                 TraceEvent::MessageSent {
                     id, to, payload, ..
                 } if *to == client_addr(1) => {
-                    if let Ok(answer) = RangedResponse::decode(payload.clone())
+                    if let Ok(answer) = RangedResponse::decode(payload.bytes().clone())
                         && matches!(answer.response.reply, Reply::Outcome(_))
                         && proposed.contains(&answer.response.seq)
                     {

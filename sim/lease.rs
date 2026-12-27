@@ -598,7 +598,7 @@ impl Stage {
             ranges: self.cluster.hosted(),
             key_range: self.cluster.key_range(),
             stopped: None,
-            records,
+            records: records.into(),
         });
         checked.cluster = self.cluster;
         checked.schedule.drifts = self.drifts;
@@ -1013,7 +1013,7 @@ mod tests {
                 id: MessageId::new(ms),
                 from: server_addr(from),
                 to: server_addr(to),
-                payload: frame.encode(),
+                payload: frame.encode().into(),
             },
         )
     }

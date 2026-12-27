@@ -176,7 +176,7 @@ fn seed_44_never_opens_empty_in_either_mode() {
 /// record is numbered behind the reading now supersedes what was read, because
 /// segments are created in increasing number order (D-062).
 ///
-/// The mechanism, not the green (CLAUDE.md): the seed must still reach a cut to
+/// The mechanism, not the green (CONTRIBUTING.md): the seed must still reach a cut to
 /// nothing whose sync the disk lied about, the fix must still be seen to supersede a
 /// resurrected segment — *that* one, by its numbers, segment 15 restarting the
 /// numbering at 165 where the reading had reached 173 and dropping segment 14's seven
@@ -430,7 +430,7 @@ fn assert_install_windows(outcomes: &engine::InstallOutcomes, what: &str) {
     );
 }
 
-/// The install's known-buggy engine beside it (CLAUDE.md's pair rule; D-054): the
+/// The install's known-buggy engine beside it (CONTRIBUTING.md's pair rule; D-054): the
 /// install that takes the span's keys out with one manifest switch and puts the
 /// installed tables in with a second is caught by the same crash test, on some seed
 /// at every tier, and the rate is printed.

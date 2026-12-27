@@ -680,7 +680,7 @@ fn a_dropped_node_collects_on_the_read_of_a_leader_that_only_range_0_knows() {
     for record in &trace {
         match &record.event {
             TraceEvent::MessageSent { to, payload, .. } => {
-                if let Ok(read) = CollectionRead::decode(payload.clone())
+                if let Ok(read) = CollectionRead::decode(payload.bytes().clone())
                     && read.proving() == Some(ServerId(departing))
                 {
                     reads.entry(read.request.seq).or_default().insert(*to);

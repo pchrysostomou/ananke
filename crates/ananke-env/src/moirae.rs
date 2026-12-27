@@ -125,7 +125,8 @@ use moirae_trace::{Cause, Collect, Error, Event, Header, Json, Sink, TimeUnit, V
 
 use crate::sim::{RunHeader, Sim, TraceRecord};
 use crate::{
-    ClientOp, ClientResult, DirEntryOp, DropReason, NodeId, RangeState, TraceEvent, WalStopReason,
+    ClientOp, ClientResult, DirEntryOp, DropReason, NodeId, Payload, RangeState, TraceEvent,
+    WalStopReason,
 };
 
 /// Turns a message payload into the `msg` object of a `send` line: an object whose
@@ -425,7 +426,14 @@ fn convert(
                 from: f.get(),
                 to: to_node.get(),
                 msg_id: id.get(),
-                msg: (export.decoder)(payload),
+                msg: match payload {
+                    Payload::Whole(bytes) => (export.decoder)(bytes),
+                    Payload::Lean(summary) => Json::obj(vec![
+                        ("type", Json::str("lean")),
+                        ("len", int(summary.frame_len() as u64)),
+                        ("messages", int(summary.said().count() as u64)),
+                    ]),
+                },
             }),
             _ => log(
                 "ananke.net.unmapped",

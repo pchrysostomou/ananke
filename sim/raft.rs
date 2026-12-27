@@ -56,7 +56,7 @@
 //! which the commit-by-current-term fold reports.
 //!
 //! Every fault-model test runs a known-buggy variant beside the correct one
-//! (CLAUDE.md): each [`Variant`] of RAFT.md §5 that this stage ships must be caught
+//! (CONTRIBUTING.md): each [`Variant`] of RAFT.md §5 that this stage ships must be caught
 //! by one of these checks on some seed, and the correct server must pass every seed.
 //!
 //! The disk honours `fsync` here (`p_durable = 1`): a disk that acknowledges a sync
@@ -78,10 +78,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::moirae::{Decoder, Export};
-use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
+use ananke_env::sim::{RunHeader, Sim, SimConfig, Trace, TraceRecord};
 use ananke_env::{
     ApplyEffect, ClientOp, ClientResult, Clock, Either, Environment, Instant, MessageId,
-    MismatchAt, Network, NodeId, RangeState, Rng, Socket, TraceEvent, race,
+    MismatchAt, Network, NodeId, Payload, RangeState, Rng, Socket, TraceEvent, race,
 };
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, user_key};
 use ananke_raft::client::{Reply, Request, Response};
@@ -2474,8 +2474,9 @@ pub struct Report {
     pub policy: Policy,
     /// The faults it ran.
     pub schedule: Schedule,
-    /// The trace as records.
-    pub records: Vec<TraceRecord>,
+    /// The trace as records: the run's own, which whoever prints a panic of a check shares.
+    // D-264
+    pub records: Trace,
     /// What the moirae export needs besides [`Report::records`]:
     /// [`Report::jsonl`] writes the trace from the two when it is asked for.
     // PROPOSED(D-052): a scenario's moirae JSONL is written when it is asked for.
@@ -2634,7 +2635,7 @@ pub(crate) fn heard(
             TraceEvent::MessageSent {
                 id, from, payload, ..
             } if server_of(*from).is_none() => {
-                if let Some(request) = cluster.decode_request(payload.clone())
+                if let Some(request) = cluster.decode_request(payload.bytes().clone())
                     && let Some(invoked) = sends.get(&(request.client, request.seq))
                 {
                     under_way.insert(*id, (request.client, *invoked));
@@ -2692,8 +2693,9 @@ pub struct Run {
     pub policy: Policy,
     /// What the moirae export needs besides the records.
     pub header: RunHeader,
-    /// The trace as records.
-    pub records: Vec<TraceRecord>,
+    /// The trace as records: the run's own, which whoever prints a panic of a check shares.
+    // D-264
+    pub records: Trace,
     /// When the run's last fault healed.
     pub last_heal: Instant,
     /// Where the run's simulation stopped ([`Report::ended`]).
@@ -3262,7 +3264,7 @@ impl Report {
             let TraceEvent::MessageSent { payload, .. } = &record.event else {
                 continue;
             };
-            if ananke_shard::is_ranged(payload) {
+            if ananke_shard::is_ranged(payload.bytes()) {
                 continue;
             }
             let carried = messages_of(payload);
@@ -3749,7 +3751,9 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
 /// neither — a client's request, a packet the network mangled — carries none.
 // PROPOSED(D-076): the trace's checks read a batch frame's messages.
 #[must_use]
-pub fn messages_of(payload: &Bytes) -> Vec<(u64, Message)> {
+#[track_caller]
+pub fn messages_of(payload: &Payload) -> Vec<(u64, Message)> {
+    let payload = payload.bytes();
     // The one-group frame is tried first, and the order is not a preference: the two
     // codecs' first bytes collide. A batch frame's version is 1 and `ananke-raft`'s
     // tag 1 is a pre-vote, so a pre-vote frame — 33 bytes of `1 | from | term |
@@ -6649,6 +6653,11 @@ impl Report {
                         let Some(delivered_at) = pending.remove(id) else {
                             continue;
                         };
+                        // D-264: a frame with a final chunk has its bytes in a lean trace too
+                        // (`crate::lean::sum_up`), so one that is summed up has none.
+                        if payload.summary().is_some() {
+                            continue;
+                        }
                         let stream =
                             messages_of(payload)
                                 .into_iter()
@@ -6979,7 +6988,7 @@ impl Report {
         // in global time, and the bound scales with its rate. The clock is the
         // node's, so every replica on it measures the same bound.
         let bound_for = |server: u64| self.timer_bound(server);
-        let mut payloads: BTreeMap<ananke_env::MessageId, Bytes> = BTreeMap::new();
+        let mut payloads: BTreeMap<ananke_env::MessageId, Payload> = BTreeMap::new();
         // Every set below is keyed by the replica, (range, server), not the server:
         // one node runs a group per range and each has its own election timer
         // (SHARD.md §8).
@@ -7166,16 +7175,16 @@ impl Report {
                     if let Some(server) = server_of(*to)
                         && let Some(payload) = payloads.get(id)
                     {
-                        for (range, message) in messages_of(payload) {
-                            if message.term() < terms.get(&(range, server)).copied().unwrap_or(0) {
+                        for (range, term, kind) in crate::lean::from_leaders(payload) {
+                            if term < terms.get(&(range, server)).copied().unwrap_or(0) {
                                 continue;
                             }
-                            match message {
-                                Message::AppendEntries { .. } => clocks.reset((range, server), at),
-                                Message::InstallSnapshot { .. } if resets.install_snapshot => {
+                            match kind {
+                                "append-entries" => clocks.reset((range, server), at),
+                                "install-snapshot" if resets.install_snapshot => {
                                     clocks.reset((range, server), at);
                                 }
-                                Message::InstallSnapshot { .. } => {
+                                "install-snapshot" => {
                                     *clocks.installs.entry((range, server)).or_default() += 1;
                                 }
                                 _ => {}
@@ -8410,7 +8419,7 @@ pub enum TimerRemoval {
     },
 }
 
-/// The trace predicates the pinned seeds assert (CLAUDE.md: a pinned seed asserts
+/// The trace predicates the pinned seeds assert (CONTRIBUTING.md: a pinned seed asserts
 /// its mechanism, never just green). Each names the situation a seed was pinned
 /// for as a function of the trace alone — [`Report::records`], with server-to-server
 /// payloads decoded by [`Frame::decode`], and [`Report::schedule`] and
@@ -9614,7 +9623,7 @@ impl Report {
                     if let (Some(from), Some(to), Ok(frame)) = (
                         server_of(*from),
                         server_of(*to),
-                        Frame::decode(payload.clone()),
+                        Frame::decode(payload.bytes().clone()),
                     ) {
                         progress.sent(from, to, &frame.message);
                         sent.insert(*id, (from, to, frame.message));
@@ -10311,6 +10320,7 @@ pub fn config(seed: u64, schedule: &Schedule) -> SimConfig {
 /// rot: what `sim/shard.rs` runs under too. The run-length hint is each caller's own.
 pub(crate) fn faults_config(seed: u64, bitrot: f64) -> SimConfig {
     let mut config = SimConfig::new(seed);
+    config.lean = crate::lean::chosen();
     config.net.p_drop = 0.05;
     config.net.p_duplicate = 0.05;
     config.net.delay_min = Duration::from_millis(1);
@@ -12664,7 +12674,7 @@ pub fn run_on_engine(
     // when its event lands, and an arm skips its tail when its wait ran out, so the
     // schedule's total is not this (D-102).
     let ended = sim.now();
-    let records = sim.trace();
+    let (run, records) = sim.finish();
     let refused: Vec<(u64, String)> = records
         .iter()
         .filter_map(|r| match &r.event {
@@ -12680,9 +12690,9 @@ pub fn run_on_engine(
     Report {
         seed,
         variants,
-        policy: sim.policy(),
+        policy: run.policy(),
         schedule,
-        run: sim.run_header(),
+        run,
         records,
         last_heal,
         ended,
@@ -12783,8 +12793,9 @@ fn install_landing(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bo
     if watch.stopped.is_some() {
         return false;
     }
+    crate::lean::refuse(&sim.run_header(), "The watch for an install's last chunk");
     let step = Duration::from_millis(5);
-    let mut payloads: BTreeMap<ananke_env::MessageId, Bytes> = BTreeMap::new();
+    let mut payloads: BTreeMap<ananke_env::MessageId, Payload> = BTreeMap::new();
     // Only deliveries from here on count: a done-chunk of some earlier stream
     // must not draw the crash. Sends are scanned a slice further back, so a
     // chunk sent just before the watch began still decodes when it lands.
@@ -12798,12 +12809,8 @@ fn install_landing(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bo
     while waited < INSTALL_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12856,12 +12863,8 @@ fn install_completed(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
     while waited < INSTALL_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12899,12 +12902,8 @@ fn stream_opened(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bool
     while waited < STREAM_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12938,6 +12937,10 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
     if watch.stopped.is_some() {
         return false;
     }
+    crate::lean::refuse(
+        &sim.run_header(),
+        "The watch for a message that raises a term",
+    );
     let mut term = sim
         .trace()
         .iter()
@@ -12947,7 +12950,7 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
             _ => None,
         })
         .unwrap_or(0);
-    let mut payloads: BTreeMap<ananke_env::MessageId, Bytes> = BTreeMap::new();
+    let mut payloads: BTreeMap<ananke_env::MessageId, Payload> = BTreeMap::new();
     let mut scanned = sim.trace_len();
     for record in sim.trace_from(scanned.saturating_sub(2000)).iter().rev() {
         if let TraceEvent::MessageSent { id, payload, .. } = &record.event {
@@ -12958,12 +12961,8 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
     while waited < TERM_RAISE_WAIT_BUDGET {
         sim.run_for(TERM_RAISE_STEP);
         waited += TERM_RAISE_STEP;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12980,7 +12979,7 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
                     if server_of(*to) == Some(victim) && server_of(*from).is_some() =>
                 {
                     if let Some(payload) = payloads.get(id)
-                        && let Ok(frame) = Frame::decode(payload.clone())
+                        && let Ok(frame) = Frame::decode(payload.bytes().clone())
                         && frame.message.term() > term
                     {
                         return true;
@@ -13037,12 +13036,8 @@ fn flush_in_flight(sim: &mut Sim, watch: &mut Watch, victim: u64) {
     while waited < FLUSH_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return;
         }
         let records = sim.trace_from(scanned);
@@ -13112,12 +13107,8 @@ fn adoption_change(sim: &mut Sim, watch: &mut Watch, victim: u64) {
     while waited < budget {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return;
         }
         if before.is_empty() {
@@ -13190,12 +13181,8 @@ pub(crate) fn advance_with(
         sim.run_for(step);
         left -= step;
         watch.slices += 1;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return;
         }
         if watch.slices.is_multiple_of(CHECK_EVERY) {
@@ -13386,7 +13373,7 @@ mod tests {
             variants: Variants::from(Variant::Correct),
             policy: Policy::Uniform,
             schedule,
-            records,
+            records: records.into(),
             run: sim.run_header(),
             last_heal: Instant::from_nanos(0),
             ended,
@@ -14076,7 +14063,7 @@ mod tests {
                 id: ananke_env::MessageId::new(7),
                 from: addr(2),
                 to: addr(1),
-                payload: chunk(5),
+                payload: chunk(5).into(),
             },
         );
         let delivered = record(
@@ -14236,7 +14223,7 @@ mod tests {
                         id: ananke_env::MessageId::new(id),
                         from: addr(2),
                         to: addr(1),
-                        payload,
+                        payload: payload.into(),
                     },
                 ),
                 record(
@@ -14430,7 +14417,7 @@ mod tests {
                 id,
                 from: addr(2),
                 to: addr(1),
-                payload,
+                payload: payload.into(),
             },
         );
         let delivered = record(
@@ -14665,7 +14652,7 @@ mod tests {
             id,
             from,
             to,
-            payload: append.encode(),
+            payload: append.encode().into(),
         };
         let delivered = TraceEvent::MessageDelivered {
             id,
@@ -16331,7 +16318,7 @@ mod tests {
                     id,
                     from,
                     to,
-                    payload: append.encode(),
+                    payload: append.encode().into(),
                 },
             ),
             record(
@@ -16359,7 +16346,7 @@ mod tests {
                 variants: Variants::default(),
                 policy: Policy::Uniform,
                 header: sim.run_header(),
-                records,
+                records: records.into(),
                 last_heal: ended,
                 ended,
                 isolations: Vec::new(),
@@ -18125,7 +18112,7 @@ mod tests {
     /// old reading carried — a range that is slow to become writable — moves to the
     /// per-range reading, where no client's choice of key can lengthen it.
     ///
-    /// The pair (CLAUDE.md:52-57) is the second history here: a range that takes
+    /// The pair (CONTRIBUTING.md) is the second history here: a range that takes
     /// 2.5 s after the heal to complete any write, while every *individual* write
     /// that completes is quick, passes the per-key reading and is caught by the
     /// per-range one. Neither bound is widened: both are `election_max() * 10`.
@@ -18211,7 +18198,7 @@ mod tests {
     /// write hides every slow one behind; the maximum is what asks the bound of
     /// every post-heal write there is.
     ///
-    /// The pair (CLAUDE.md:52-57) is the history the review planted: a key asked
+    /// The pair (CONTRIBUTING.md) is the history the review planted: a key asked
     /// for 10 ms after the heal and served at 2.9 s, with a second write to it
     /// served in 10 ms, beside a key of the same range served throughout. The
     /// quickest reading passes it at 10 ms and the per-range reading passes it at
@@ -19922,7 +19909,7 @@ mod tests {
                     id,
                     from,
                     to,
-                    payload,
+                    payload: payload.into(),
                 },
             ),
         ];
@@ -20054,9 +20041,10 @@ mod tests {
         // descriptor of the refusal is not.
         for (generation, verdict) in [(1, says), (2, Ok(()))] {
             let mut busy = run(&[read(100), read(1500)], 2100, 2140);
-            busy.records
-                .extend(sent_again_after_a_refusal(HEAL + 50, generation));
-            busy.records.sort_by_key(|record| record.at);
+            busy.records = busy.records.with(|records| {
+                records.extend(sent_again_after_a_refusal(HEAL + 50, generation));
+                records.sort_by_key(|record| record.at);
+            });
             assert_eq!(busy.liveness(), verdict, "generation {generation}");
             assert_eq!(
                 busy.liveness_by_final_range(),
@@ -20705,14 +20693,16 @@ mod tests {
                 &[],
                 vec![put_at("k0", 100, Some(150)), put_at("k1", 200, None)],
             );
+            let mut records = run.records.to_vec();
             for server in 1..=2 {
-                run.records.push(record(
+                records.push(record(
                     ms(300),
                     ms(300),
                     Some(server),
                     TraceEvent::RaftReseeded { server, range },
                 ));
             }
+            run.records = records.into();
             run
         };
         let right_short = with_quarantined(SPLIT_RIGHT);
@@ -21433,8 +21423,8 @@ pub(crate) mod run_end {
         assert_eq!(node.check(), Ok(()));
         assert_eq!(sharded.check(), Ok(()));
         let records = sharded.checked.records.clone();
-        node.records = left_waiting(&node.records);
-        sharded.checked.records = left_waiting(&records);
+        node.records = left_waiting(&node.records).into();
+        sharded.checked.records = left_waiting(&records).into();
         for why in [node.check(), sharded.check()] {
             let why = why.expect_err("a descriptor still waits");
             assert!(
@@ -21442,7 +21432,7 @@ pub(crate) mod run_end {
                 "{why}"
             );
         }
-        sharded.checked.records = two_voters_in_force(&records);
+        sharded.checked.records = two_voters_in_force(&records).into();
         let why = sharded.check().expect_err("two voters are too few");
         assert!(why.starts_with("seed 0: replication factor: "), "{why}");
     }

@@ -253,7 +253,7 @@ impl Silent {
                     if *from != server_addr(OUTGOING) {
                         return Ok(told);
                     }
-                    let answer = RangedResponse::decode(on_the_way[id].clone());
+                    let answer = RangedResponse::decode(on_the_way[id].bytes().clone());
                     if let Ok(answer) = answer
                         && answer.range.get() == META_RANGE
                         && let Reply::Outcome(Outcome::Value(Some(value))) = answer.response.reply
@@ -393,7 +393,7 @@ fn chunk_answered(record: &TraceRecord, leader: u64) -> Option<usize> {
             messages_of(payload)[..],
             [(FIRST_RANGE, Message::InstallSnapshotResponse { ref file, .. })] if table(file)
         ))
-    .then(|| payload.len())
+    .then(|| payload.wire_len())
 }
 
 /// Whether X's leader sends node 4 the end of the table in X's snapshot in `record`.

@@ -379,7 +379,7 @@ impl Restarted {
         sent.filter(|(from, payload)| {
             self.pairs()
                 .iter()
-                .any(|(one, two)| **from == server_addr(*one) && asks_for(payload, *two))
+                .any(|(one, two)| **from == server_addr(*one) && asks_for(payload.bytes(), *two))
         })
         .count()
     }

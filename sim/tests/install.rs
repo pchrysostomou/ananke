@@ -4,7 +4,7 @@
 //! `ananke_shard::snapshot` has existed since PR #83 and `ananke_shard::server::run`
 //! never ran it (PR #86). This binary is the directed evidence that it does now: eight
 //! streams and eight installs on every seed, and each of the mutations below seen to
-//! fail the check the correct node passes (CLAUDE.md's pair rule).
+//! fail the check the correct node passes (CONTRIBUTING.md's pair rule).
 //!
 //! The scenario is `ananke_sim::install`: five voters, four ranges, three nodes
 //! running while two are absent, and the two joining after the running three have
@@ -120,7 +120,7 @@ fn the_correct_node_installs_on_every_seed() {
     verdict(&results).expect("the correct node passes every seed");
 }
 
-/// The pair (CLAUDE.md:52-67). Each mutation is run alone, on the seeds of this tier,
+/// The pair (CONTRIBUTING.md). Each mutation is run alone, on the seeds of this tier,
 /// and each must be *seen to fail* the check the correct node passes.
 ///
 /// Three of them need more than one range or more than one follower to be wrong about
@@ -190,7 +190,7 @@ fn every_wiring_variant_is_caught() {
             failed > 0,
             "{variant} was not caught on any of {total} seeds: either the mutation is \
              not reached by this scenario or the check does not see it, and a sweep \
-             that only passes may not be injecting the fault at all (CLAUDE.md)"
+             that only passes may not be injecting the fault at all (CONTRIBUTING.md)"
         );
         println!(
             "install: {variant} caught on {failed}/{total} seeds; first: {}",
@@ -199,7 +199,7 @@ fn every_wiring_variant_is_caught() {
     }
 }
 
-/// #120's pair (CLAUDE.md:52-67), on the whole of [`SEEDS`]: a node whose receiver
+/// #120's pair (CONTRIBUTING.md), on the whole of [`SEEDS`]: a node whose receiver
 /// answers nothing for a stream it holds while that stream's install is made —
 /// `SilentWhileInstalling`, the node before D-127 — is seen to fail the check the correct
 /// node passes, and on the clause about the resend bound rather than on another.
