@@ -50395,6 +50395,13 @@ breaks were red in runs 52101785687, 52104321282, 52105693239, 52106113489, 5213
     log. P `a_replica_that_comes_back_does_not_stand_where_the_one_before_it_stood`; the store not compared.
 13. An entry before the merge that fails gives its own reason, once, and the merge behind it says nothing. A gap that no failed entry
     explains is still told. P `a_merge_behind_an_entry_that_failed_leaves_the_reason_to_it`; two breaks.
+14. L stands still up to a marker in the `apply` task's queue, which the `raft` task puts there with the core that an install built. A job
+    that the core before it had named can still wait then, behind another range's long one. What came before that job was dropped, so it
+    would find a gap, and the node would say that it has failed, although nothing is lost. A run of a later piece did so, on 1 of 1,000 seeds. P
+    `a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it`, `an_install_past_a_stall_takes_back_what_waits_for_the_core_of_r`;
+    T `what_stood_behind_a_stall_applies_once_after_the_snapshot`; six breaks, run 52177925419. The runs of whole nodes stay green over
+    1,000 seeds (run 52177285453). They do not show this rule: at 200 seeds they are green too where the two tasks do not share the
+    table of the last entry begun (run 52182714233).
 
 **What else can come between.**
 
@@ -50570,7 +50577,9 @@ clock once another server could win. Two cases get the longer bound although a f
 server with a shorter log than the slow one's can be elected by the vote of a voter without a replica, and the slow one
 then acknowledges its entries. And where the node without a replica has the slow clock, got the range that was split by a
 snapshot from behind the split and alone can win it, a fast leader of the right half could bring the replica. A range
-whose clients asked for a write that no leader took is still in no history (issue #197).
+whose clients asked for a write that no leader took is still in no history (issue #197). No run that this bound judges has a merge
+in it, and the reading follows splits alone: behind a merge it would ask the range that has ended for its keys, and count by the
+servers of the range that this one was split from. It has to learn the merge before a sweep has both.
 
 Decided under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).

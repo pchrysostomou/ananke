@@ -30,8 +30,10 @@
 //! passes over what it has applied, as it does for any job that an install overtook.
 //!
 //! Where the node cannot take R in, L stands still at the `Merge`. What waited behind it is handed
-//! over all the same, and the `apply` task drops it (`ServerApplier::stands_at_a_merge`). The core
-//! that an install past the `Merge` builds names it again.
+//! over all the same, and the `apply` task drops it (`ServerApplier::stands_at_a_merge`), up to the
+//! marker that an install past the `Merge` puts behind it ([`ApplyWork::PastTheMerge`]). The core
+//! that the install builds names every entry of it again, those parked here too. A take or a record
+//! that waits here goes with the core that asked for it.
 // D-260: a merge gets the core of R from the `raft` task.
 
 use std::collections::VecDeque;
@@ -175,7 +177,24 @@ impl<E: Environment> ServerHost<E> {
 
     /// An install of `left` has switched to a snapshot at `index`. Where that has the `Merge`, it
     /// waits no longer, and what lies past the snapshot goes on.
+    ///
+    /// Where the replica stood still, it does so until the `apply` task comes to the marker. That
+    /// task has dropped a part of what the core before the install had named, so the rest would only
+    /// say that an entry is missing. It is in the queue or parked here, and the new core names every
+    /// entry of it once more. A question for R's core that is out already finds nothing parked, or the
+    /// same entry, parked again.
+    // D-267
     pub(super) fn installed_past(&self, left: RangeId, index: Index) {
+        let store = lock(&self.stores).get(&left).cloned();
+        if store.is_some_and(|store| merge::is_past_where_it_stood(&self.last_begun, left, &store))
+        {
+            self.drop_parked(left);
+            self.jobs.push(ApplyJob {
+                range: left,
+                work: ApplyWork::PastTheMerge,
+            });
+            return;
+        }
         let mut parked = lock(&self.parked);
         if parked
             .get(&left)

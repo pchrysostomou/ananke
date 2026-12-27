@@ -11,8 +11,9 @@
 //! proposes it ([`coordinate`]).
 // D-267
 
+use std::collections::BTreeMap;
 use std::io;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use ananke_env::{ApplyEffect, Environment, RangeRemovedCause, RangeState, TraceEvent};
 use ananke_raft::client::Reply;
@@ -327,6 +328,11 @@ impl<E: Environment> ServerHost<E> {
     }
 }
 
+/// Of each range's replica the last entry that the `apply` task has begun. That task writes it, and
+/// the `raft` task asks it where an install has switched ([`is_past_where_it_stood`]).
+// D-267
+pub(super) type LastBeguns<E> = Arc<Mutex<BTreeMap<RangeId, LastBegun<E>>>>;
+
 /// The last entry that the `apply` task has begun on a replica. The replica has come past it once
 /// its store says so. Until then the entry is under way, or it failed and the trace has the reason.
 // D-267
@@ -339,9 +345,26 @@ pub(super) struct LastBegun<E: Environment> {
 }
 
 impl<E: Environment> LastBegun<E> {
-    fn is_not_passed(&self, store: &Arc<RaftStore<E>>) -> bool {
-        store.applied() < self.at && Weak::ptr_eq(&self.of, &Arc::downgrade(store))
+    fn is_of(&self, store: &Arc<RaftStore<E>>) -> bool {
+        Weak::ptr_eq(&self.of, &Arc::downgrade(store))
     }
+
+    fn is_not_passed(&self, store: &Arc<RaftStore<E>>) -> bool {
+        store.applied() < self.at && self.is_of(store)
+    }
+}
+
+/// Whether this replica of `range` stood still at a `Merge` that its store is past now. Only an
+/// install brings it there.
+// D-267
+pub(super) fn is_past_where_it_stood<E: Environment>(
+    last: &LastBeguns<E>,
+    range: RangeId,
+    store: &Arc<RaftStore<E>>,
+) -> bool {
+    let last = lock(last);
+    last.get(&range)
+        .is_some_and(|last| last.stands && last.is_of(store) && !last.is_not_passed(store))
 }
 
 impl<E: Environment> ServerApplier<E> {
@@ -354,20 +377,33 @@ impl<E: Environment> ServerApplier<E> {
     /// not lost: the count of the entries handed over moves to the snapshot with the core that the
     /// switch builds (`Cores::installed`), so every committed entry above it is named once more.
     ///
+    /// It ends in the order of the jobs, and not when the store is past the entry: at a marker which
+    /// the `raft` task pushes with the core that the switch builds ([`Self::goes_on`]). A job that
+    /// the core before it had named can still wait then, behind a long one of another range. What
+    /// came before that job was dropped, so it would find a gap, and say that an entry is missing.
+    /// Behind the marker a gap is one.
+    ///
     /// It is the replica that stands still, and not the range. One that comes back to this node
     /// after it had left it applies what its own log has, from its own snapshot on.
     // D-267: the entry applies.
     pub(super) fn stands_at_a_merge(&self, range: RangeId, store: &Arc<RaftStore<E>>) -> bool {
-        let last = lock(&self.failed_merges);
+        let last = lock(&self.last_begun);
         let last = last.get(&range);
-        last.is_some_and(|last| last.stands && last.is_not_passed(store))
+        last.is_some_and(|last| last.stands && last.is_of(store))
+    }
+
+    /// The marker of an install that brought `range` past the `Merge` at which it stood still
+    /// ([`ApplyWork::PastTheMerge`]). What comes behind it is of the core that the install built.
+    // D-267
+    pub(super) fn goes_on(&self, range: RangeId) {
+        lock(&self.last_begun).remove(&range);
     }
 
     /// Whether an entry has failed on this replica of `range`, which never came past it. The trace
     /// has the reason.
     // D-267
     pub(super) fn failed_before(&self, range: RangeId, store: &Arc<RaftStore<E>>) -> bool {
-        let last = lock(&self.failed_merges);
+        let last = lock(&self.last_begun);
         let last = last.get(&range);
         last.is_some_and(|last| !last.stands && last.is_not_passed(store))
     }
@@ -375,19 +411,19 @@ impl<E: Environment> ServerApplier<E> {
     /// The entry at `at` begins on this replica of `range`.
     // D-267
     pub(super) fn begins(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
-        self.last_begun(range, at, store, false);
+        self.note(range, at, store, false);
     }
 
     /// This replica of `range` stands still at the `Merge` at `at` from here on.
     // D-267
     pub(super) fn stands_still_at(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
-        self.last_begun(range, at, store, true);
+        self.note(range, at, store, true);
     }
 
-    fn last_begun(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>, stands: bool) {
+    fn note(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>, stands: bool) {
         let of = Arc::downgrade(store);
         let last = LastBegun { at, stands, of };
-        lock(&self.failed_merges).insert(range, last);
+        lock(&self.last_begun).insert(range, last);
     }
 
     /// Applies an entry of a merge on this replica of `range`, at `index`. The rule decides by
