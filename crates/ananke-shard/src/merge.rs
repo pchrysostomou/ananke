@@ -511,6 +511,8 @@ pub fn merged(left: &RangeDescriptor, right: &RangeDescriptor, rules: Rules) -> 
         end: right.end.clone(),
         generation: above + 1,
         state: RangeState::Live,
+        // D-NNN
+        since: above + 1,
         ..left.clone()
     }
 }

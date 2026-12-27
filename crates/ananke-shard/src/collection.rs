@@ -817,6 +817,7 @@ mod tests {
                 generation: 4,
                 voters: vec![ServerId(1), ServerId(2), ServerId(3)],
                 state: RangeState::Live,
+                since: 0,
             },
             node: ServerId(3),
             incarnation: 81,

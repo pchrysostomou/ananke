@@ -4,6 +4,7 @@
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
 use ananke_raft::store::PURPOSE_ABORTS;
 
+use super::super::fence_tests::applier;
 use super::super::tests::{asked_of, led_host};
 use super::super::*;
 use super::{abort_key, state_entry};
@@ -39,6 +40,7 @@ fn here(state: RangeState) -> RangeDescriptor {
         generation: GENERATION,
         voters: voters(),
         state,
+        since: 0,
     }
 }
 
@@ -661,6 +663,7 @@ fn a_merge_that_passes_every_check_writes_nothing_where_the_node_has_no_r() {
             begun: FIRST,
             index: BEGUN,
         },
+        since: 0,
     };
     let entry = || merge(taken.clone(), FIRST);
     let left = applied(Start::at(RangeState::Live), &[begin(), entry(), entry()]);
@@ -826,13 +829,16 @@ fn a_split_of_a_merging_range_is_refused_at_its_apply() {
     assert_eq!(left.records.len(), 1);
 }
 
-/// The copy of a write whose entry stands in the log, as that of a write which the freeze refused
-/// at its apply, hears nothing in the freeze and nothing after it.
+/// A copy of a write whose entry is on its way hears nothing, whether the range is frozen or free
+/// again: the entry gives the one answer. Once the entry has applied in the freeze, with no effect,
+/// the next copy is answered: by the frozen range's refusal, and in the free one by an entry of its
+/// own.
+// D-NNN
 #[test]
-fn a_write_that_a_freeze_refused_at_its_apply_is_never_answered_again() {
+fn a_copy_of_a_write_that_a_freeze_refused_is_answered_once_its_entry_has_applied() {
     let (_sim, host, core, live) = led_host();
     let last = core.last_index();
-    let term = core.term_at(last).expect("the log's last entry");
+    let place = (last, core.term_at(last).expect("the log's last entry"));
     let replica = lock(&host.replicas).get(&live.range).cloned();
     let replica = replica.expect("the host's replica");
     for (seq, state) in (0..).zip([frozen(FIRST), RangeState::Live]) {
@@ -843,16 +849,25 @@ fn a_write_that_a_freeze_refused_at_its_apply_is_never_answered_again() {
         lock(&host.descriptors).insert(own.range, own.clone());
         lock(&replica)
             .proposed
-            .insert((1, seq), crate::once::Places::of((last, term)));
-        let put = Command::Put {
-            key: Bytes::from_static(b"k3"),
-            value: Bytes::from_static(b"v"),
+            .insert((1, seq), crate::once::Places::of(place));
+        let ask = || {
+            let put = Command::Put {
+                key: Bytes::from_static(b"k3"),
+                value: Bytes::from_static(b"v"),
+            };
+            asked_of(&host, &core, own.range, seq, put)
         };
-        assert_eq!(
-            asked_of(&host, &core, own.range, seq, put),
-            (false, None),
-            "{own:?}"
-        );
+        assert_eq!(ask(), (false, None), "{own:?}");
+        applier(&host).entry_leaves_record(own.range, place);
+        let refused = Reply::RangeMismatch {
+            descriptors: vec![own.encode()],
+        };
+        let answered = if own.state.is_subsumed() {
+            (false, Some(refused))
+        } else {
+            (true, None)
+        };
+        assert_eq!(ask(), answered, "{own:?}");
     }
 }
 

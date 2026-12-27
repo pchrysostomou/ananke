@@ -56,6 +56,7 @@ pub(super) fn described(generation: u64, voters: &[u64]) -> RangeDescriptor {
         generation,
         voters: servers(voters),
         state: RangeState::Live,
+        since: 0,
     }
 }
 

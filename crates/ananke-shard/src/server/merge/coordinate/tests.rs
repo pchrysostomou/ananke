@@ -152,6 +152,7 @@ impl Led {
             generation: GENERATION,
             voters: self.left.voters.clone(),
             state,
+            since: 0,
         }
     }
 

@@ -125,6 +125,16 @@ struct After {
     answers: Vec<Response>,
 }
 
+/// [`put`], as a leader that has applied the merges here puts it behind them: the merged range refuses
+/// one that names no generation (SHARD.md §3).
+// D-NNN
+fn put_behind() -> Command {
+    Command::WriteAt {
+        generation: OF_R + 2,
+        write: Box::new(put()),
+    }
+}
+
 /// Three requests wait in R's replica: a write whose entry is above the freeze, one whose entry a
 /// snapshot brought, and a read. Another client asks R for a key all the time.
 fn clients_wait(host: &ServerHost<SimEnv>, local: &Queue<Local>, env: &SimEnv) {
@@ -136,6 +146,7 @@ fn clients_wait(host: &ServerHost<SimEnv>, local: &Queue<Local>, env: &SimEnv) {
             from: at(8),
             client: 8,
             seq,
+            generation: 1,
         };
         replica.pending.insert(index, waits);
     }
@@ -246,7 +257,7 @@ async fn with_q(host: &ServerHost<SimEnv>, frozen: RangeDescriptor) {
 
 /// A node on which L comes to the `Merge` and then to two writes, with R as `own` says.
 fn after(own: Own, variants: RangeVariants) -> After {
-    after_then(own, variants, vec![put(), put()])
+    after_then(own, variants, vec![put_behind(), put_behind()])
 }
 
 /// [`after`], with the entries `then` behind the `Merge`. A second `Merge` among them takes in
@@ -388,6 +399,7 @@ fn a_merge_takes_in_the_range_that_the_node_has_as_the_entry_asks() {
         end: first_descriptor(&right()).end,
         generation: OF_R + 1,
         state: RangeState::Live,
+        since: OF_R + 1,
         ..merging()
     };
     let (of_l, of_r) = (KeyPrefix::group(L.get()), KeyPrefix::group(R.get()));
@@ -544,7 +556,11 @@ fn the_merged_range_splits_at_the_next_entry() {
         key: Bytes::from_static(b"k6"),
         right: new.get(),
     };
-    let after = after_then(Own::Frozen, RangeVariants::correct(), vec![split, put()]);
+    let after = after_then(
+        Own::Frozen,
+        RangeVariants::correct(),
+        vec![split, put_behind()],
+    );
     assert_eq!((after.applied, &after.error), (BEFORE + 3, &None));
     assert_eq!(after.stores, [L, new]);
     let spans = after.table.iter().map(|one| (&one.start, &one.end));
@@ -576,13 +592,14 @@ fn the_merged_range_takes_in_the_next_one() {
         begun,
         right_index: 1,
     };
-    let then = vec![begin, merge, put()];
+    let then = vec![begin, merge, put_behind()];
     let after = after_then(Own::Frozen, RangeVariants::correct(), then);
     assert_eq!((after.applied, &after.error), (BEFORE + 4, &None));
     let whole = RangeDescriptor {
         end: of_q.end,
         generation: OF_R + 2,
         state: RangeState::Live,
+        since: OF_R + 2,
         ..merging()
     };
     assert_eq!((&after.table, &after.stores), (&vec![whole], &vec![L]));

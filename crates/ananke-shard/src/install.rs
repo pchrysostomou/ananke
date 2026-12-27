@@ -4668,6 +4668,7 @@ pub(crate) mod tests {
             generation,
             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
             state: ananke_env::RangeState::Live,
+            since: 0,
         }
     }
 

@@ -309,6 +309,7 @@ impl Pair {
                 generation: *generation,
                 voters: voters.iter().copied().map(ServerId).collect(),
                 state: state.clone(),
+                since: 0,
             }),
             _ => None,
         });

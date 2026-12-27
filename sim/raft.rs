@@ -93,6 +93,7 @@ use ananke_raft::{NodeConfig, ServerId, invariants, run as run_server};
 use ananke_shard::client::{Cache, REFUSED_WAIT, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::invariants::ClientRefreshes;
+use ananke_shard::invariants::merge::fence;
 use ananke_shard::once;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
@@ -839,6 +840,7 @@ pub fn root_descriptor() -> RangeDescriptor {
         generation: FIRST_GENERATION,
         voters: (1..=SERVERS).map(ServerId).collect(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -1254,6 +1256,7 @@ pub fn stale_descriptor() -> RangeDescriptor {
         generation: 0,
         voters: (1..=SERVERS).map(ServerId).collect(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -1274,6 +1277,7 @@ pub fn node_descriptors() -> Vec<RangeDescriptor> {
                 generation: FIRST_GENERATION,
                 voters: (1..=SERVERS).map(ServerId).collect(),
                 state: RangeState::Live,
+                since: 0,
             }
         })
         .collect()
@@ -3614,7 +3618,9 @@ pub fn range_of_key(_key: &Bytes) -> u64 {
 ///   a command naming no key — carries none. The other five effects belong to §3's
 ///   re-check and to §5's and §6's range commands and no apply of this stage can
 ///   produce one (`node.rs`), so one here is a stamp from nowhere and fails too;
-///   the stage that emits them widens this arm;
+///   the stage that emits them widens this arm. [`ApplyEffect::Fenced`] is one of a merge's:
+///   it is right only behind a merge of its range, which that merge's own check asks
+///   ([`fence::fence`]);
 /// - a [`TraceEvent::RaftRead`]'s `applied` is at or above its read index: the core
 ///   holds a confirmed read until `applied >= index` (`core.rs`), and the value and
 ///   the index come from one engine version, so a record saying otherwise says the
@@ -3646,6 +3652,7 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
             _ => {}
         }
     }
+    let mut fenced = false;
     for record in records {
         let range = range_of(&record.event);
         if let Some(range) = range
@@ -3678,10 +3685,11 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
                     ));
                 }
                 // D-097: the apply check's refusal, which names its key.
-                ApplyEffect::OutOfSpan if key.is_none() => {
+                ApplyEffect::OutOfSpan | ApplyEffect::Fenced if key.is_none() => {
                     return Err(format!(
-                        "the trace's payload: server {server}'s apply of {index} is \
-                         `out_of_span` and names no key"
+                        "the trace's payload: server {server}'s apply of {index} is `{}` and \
+                         names no key",
+                        effect.as_str()
                     ));
                 }
                 // D-098: a range command's effects, which name no key — a
@@ -3698,6 +3706,8 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
                 | ApplyEffect::OutOfSpan
                 | ApplyEffect::Took
                 | ApplyEffect::Refused => {}
+                // D-NNN: whether a merge stands before it, its own check says.
+                ApplyEffect::Fenced => fenced = true,
                 other => {
                     return Err(format!(
                         "the trace's payload: server {server}'s apply of {index} is `{}`, which \
@@ -3738,6 +3748,11 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
             }
             _ => {}
         }
+    }
+    // D-NNN
+    if fenced {
+        (fence::fence(records).verdict())
+            .map_err(|fault| format!("the trace's payload: {fault}"))?;
     }
     Ok(())
 }
@@ -11203,6 +11218,10 @@ async fn wait_out<E: Environment>(
 /// with [`WRITE_TIMEOUT`] up to three times in all, and is sent nowhere after it. A write is
 /// abandoned as pending then, and the client's next operation on the range asks meta first.
 ///
+/// **A refusal behind a merge that is not final** (SHARD.md §3). The client knew of the merge and its
+/// leader did not yet, so the entry was refused when it applied. The write waits as at a frozen
+/// range, and goes back to the server that refused it for the same reason ([`once::goes_back`]).
+///
 /// A [`Scripted`] operation's first send goes to the server it names, where it names
 /// one, in place of the hint or the draw.
 // D-195
@@ -11328,7 +11347,7 @@ pub(crate) async fn client_with<E: Environment>(
         let mut refusers = Refusers::default();
         // D-249: a write that a replica refused while a send to another server is open.
         let mut open = false;
-        // D-259: the number that a frozen range refused last, if one did.
+        // D-259: the number that goes back to the server that refused it last, if it does.
         let mut unfinished: Option<u64> = None;
         loop {
             // D-195: K4, no send past the deadline once a node with no replica refused.
@@ -11484,9 +11503,9 @@ pub(crate) async fn client_with<E: Environment>(
                     // D-259: whether the server refuses every later copy of the request too.
                     let last =
                         once::is_final(&decoded, RangeId(range), generation, &user_key(&key));
-                    // D-259: the server that refused the write while its range was frozen has
-                    // no replica of it now, and names the range that took it in. The write goes
-                    // on there, or waits if another server had it too, as after a split below.
+                    // D-259: the server that the write went back to has no replica of the range
+                    // now, and names the range that took it in. The write goes on there, or
+                    // waits if another server had it too, as after a split below.
                     let taken_in = unfinished == Some(seq) && last;
                     // D-195: K2-K5, a refusal from a node with no replica of the range:
                     // definite for this delivery alone.
@@ -11534,12 +11553,16 @@ pub(crate) async fn client_with<E: Environment>(
                             None => exhausted = true,
                         }
                     } else if op.is_write() && !as_found && !last {
-                        // D-259: the range holds the key and is frozen for a merge, or the
-                        // replica lags. The write may still take effect there under this
-                        // number, so it keeps both. It waits, taking its outcome from any
-                        // server as K3's wait does, and looks nothing up, which could drop that
-                        // outcome (K6). From a frozen range it goes back to the server that
-                        // refused it: only that one's final refusal can end the number.
+                        // D-259, D-NNN: the range holds the key and is frozen for a merge, or had not
+                        // applied one when it took the write in, or the replica lags. The write
+                        // may still take effect there under this number, so it keeps both. It
+                        // waits, taking its outcome from any server as K3's wait does, and looks
+                        // nothing up, which could drop that outcome (K6). But for a replica that
+                        // lags it goes back to the server that refused it: only that one's final
+                        // refusal can end the number.
+                        let named = generation;
+                        let back =
+                            once::goes_back(&decoded, RangeId(range), named, &user_key(&key));
                         for descriptor in &decoded {
                             cache.learn(descriptor);
                             if descriptor.range.get() == range {
@@ -11561,7 +11584,7 @@ pub(crate) async fn client_with<E: Environment>(
                             Ok(None) => break,
                             Err(()) => return,
                         }
-                        if frozen {
+                        if back {
                             unfinished = Some(seq);
                         } else {
                             match refusers.next(&cache, range, servers, target) {
@@ -18695,6 +18718,53 @@ mod tests {
         );
     }
 
+    /// An apply that the fence of a merge refused names a key, and stands behind a merge of its
+    /// range. In a run in which nothing merges it is a stamp from nowhere, as before.
+    // D-NNN
+    #[test]
+    fn the_payload_oracle_takes_a_fenced_apply_only_behind_a_merge() {
+        const LEFT: u64 = 1;
+        let by_one = |event| record(ms(1), ms(1), Some(1), event);
+        let shows = |index, end: &'static [u8], generation, state| {
+            by_one(TraceEvent::RangeDescriptor {
+                range: LEFT,
+                index,
+                applied: index,
+                start: Bytes::new(),
+                end: Bytes::from_static(end),
+                generation,
+                voters: vec![1, 2, 3],
+                state,
+            })
+        };
+        let refused = |key: Option<&'static [u8]>| {
+            by_one(TraceEvent::RaftApply {
+                server: 1,
+                range: LEFT,
+                index: 9,
+                entry_term: 1,
+                hash: 9,
+                key: key.map(Bytes::from_static),
+                effect: ApplyEffect::Fenced,
+            })
+        };
+        let merging = ananke_env::RangeState::Merging {
+            right: 2,
+            right_generation: 1,
+            begun: 4,
+        };
+        let merge = [
+            shows(4, b"k", 1, merging),
+            shows(6, b"z", 2, ananke_env::RangeState::Live),
+        ];
+        let says = |records: &[TraceRecord]| payload_is_well_formed(records, &[LEFT]);
+        says(&[&merge[..], &[refused(Some(b"m"))]].concat()).expect("the merge is below it");
+        let why = says(&[refused(Some(b"m"))]).expect_err("nothing merged");
+        assert!(why.contains("from before a merge"), "{why}");
+        let why = says(&[&merge[..], &[refused(None)]].concat()).expect_err("no key");
+        assert!(why.contains("`fenced` and names no key"), "{why}");
+    }
+
     /// Server 4's answer to node 2's collector: `range`'s descriptor, confirmed at 9 and read
     /// from an engine version at `applied`.
     // D-166
@@ -21460,6 +21530,7 @@ mod refusers {
             generation: 2,
             voters: voters.iter().map(|v| ServerId(*v)).collect(),
             state: RangeState::Live,
+            since: 0,
         }
     }
 
@@ -22586,6 +22657,164 @@ mod refusers {
             "{counted:?}"
         );
         assert_eq!(writes_keep_their_seq(&records), Ok(()));
+    }
+
+    /// **The fence of a merge** (SHARD.md §3): the range has taken another in, holds the key, and
+    /// refuses a put. The refusal says at which generation the range last gained keys.
+    /// - The put named an older generation. The refusal is final, so the put goes on in the same
+    ///   range under a new number.
+    /// - The same, and another server had the put too: it keeps its number and waits out its
+    ///   deadline (D-249).
+    /// - The put named the merge's own generation: its leader had not applied the merge when it took
+    ///   the put in. That is not final. The put waits for [`REFUSED_WAIT`], keeps its number and
+    ///   goes back to that server.
+    // D-NNN
+    #[test]
+    fn a_client_goes_on_under_a_new_number_only_where_the_fence_refused_an_old_generation() {
+        const MERGED: u64 = 5;
+        fn merged() -> RangeDescriptor {
+            RangeDescriptor {
+                generation: MERGED,
+                since: MERGED,
+                ..descriptor(ASKED, &[1, 2, 3])
+            }
+        }
+        fn fenced_at_first(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let reply = match (server, nth) {
+                (1, 0) => Reply::NotLeader {
+                    leader: Some(ServerId(2)),
+                },
+                (2, 0) => Reply::RangeMismatch {
+                    descriptors: vec![merged().encode()],
+                },
+                _ => Reply::Outcome(Outcome::Done),
+            };
+            vec![(0, reply)]
+        }
+        let numbers = |records: &[TraceRecord]| -> Vec<(u64, u64)> {
+            let sends = sends(records).into_iter();
+            sends.map(|(seq, range, _)| (seq, range)).collect()
+        };
+        assert!(descriptor(ASKED, &[1, 2, 3]).generation < MERGED);
+
+        let old = holding_the_range(None);
+        let (records, counted) = client_from(7, old, fenced_at_first, vec![put_first_to(2)]);
+        assert_eq!(numbers(&records), [(0, ASKED), (1, ASKED)]);
+        assert_eq!((counted.completed, counted.abandoned), (1, 0));
+
+        let old = holding_the_range(None);
+        let (records, counted) = client_from(7, old, fenced_at_first, vec![put_first_to(1)]);
+        assert_eq!(numbers(&records), [(0, ASKED), (0, ASKED)]);
+        assert_eq!(
+            (counted.refused_with_a_send_open, counted.abandoned),
+            (1, 1),
+            "{counted:?}"
+        );
+
+        let mut ahead = holding_the_range(None);
+        ahead.learn(&merged());
+        let (records, counted) = client_from(7, ahead, fenced_at_first, vec![put_first_to(2)]);
+        let sent: Vec<Instant> = records
+            .iter()
+            .filter(|record| matches!(record.event, TraceEvent::ClientSend { .. }))
+            .map(|record| record.at)
+            .collect();
+        assert_eq!(sends(&records), [(0, ASKED, 2), (0, ASKED, 2)]);
+        assert!(sent[1].duration_since(sent[0]) >= REFUSED_WAIT);
+        assert_eq!((counted.completed, counted.abandoned), (1, 0));
+    }
+
+    /// **Where a put goes after a refusal that is not final** (SHARD.md §3). The client knows of a
+    /// merge, and sends its put to server 2 first. The next voter is server 3.
+    /// - Server 2 had not applied the merge when it took the put in, and has now. The put goes back
+    ///   to it. In between the range has split, or another one has taken it in: this refusal is
+    ///   final, and the put goes on under a new number. Server 3 says the same. But a put that asked
+    ///   it would have a send open at server 2, and end as pending (D-249).
+    /// - Server 2 lags, and shows the range from before the merge. The put goes on to server 3.
+    // D-NNN
+    #[test]
+    fn a_client_goes_back_to_the_server_that_refused_its_write_behind_a_merge() {
+        // A send's number, range and server, as [`sends`] has them.
+        type Sent = (u64, u64, u64);
+        const MERGED: u64 = 5;
+        const INTO: u64 = 3;
+        fn at(generation: u64, range: u64) -> RangeDescriptor {
+            RangeDescriptor {
+                generation,
+                ..descriptor(range, &[1, 2, 3])
+            }
+        }
+        fn merged() -> RangeDescriptor {
+            RangeDescriptor {
+                since: MERGED,
+                ..at(MERGED, ASKED)
+            }
+        }
+        // What the range keeps of the key's side in a split, and what it gives away.
+        fn left(generation: u64) -> RangeDescriptor {
+            RangeDescriptor {
+                end: user_key(KEY),
+                ..at(generation, ASKED)
+            }
+        }
+        fn right(generation: u64) -> RangeDescriptor {
+            RangeDescriptor {
+                start: user_key(KEY),
+                ..at(generation, MOVED_TO)
+            }
+        }
+        fn refused(held: &[RangeDescriptor]) -> Reply {
+            Reply::RangeMismatch {
+                descriptors: held.iter().map(RangeDescriptor::encode).collect(),
+            }
+        }
+        fn answered(server: u64, nth: usize, first: Reply, next: Reply) -> Vec<(u64, Reply)> {
+            let reply = match (server, nth) {
+                (2, 0) => first,
+                (2, 1) | (3, 0) => next,
+                _ => Reply::Outcome(Outcome::Done),
+            };
+            vec![(0, reply)]
+        }
+        let split: Answers = |server, nth| {
+            let since = refused(&[left(MERGED + 1), right(MERGED + 1)]);
+            answered(server, nth, refused(&[merged()]), since)
+        };
+        let taken_in: Answers = |server, nth| {
+            let since = refused(&[at(MERGED + 1, INTO)]);
+            answered(server, nth, refused(&[merged()]), since)
+        };
+        let lags: Answers = |server, nth| {
+            let before = refused(&[left(MERGED - 1), right(MERGED - 1)]);
+            answered(server, nth, before, Reply::Outcome(Outcome::Done))
+        };
+        let cases: [(&str, Answers, &[Sent]); 3] = [
+            (
+                "a split since",
+                split,
+                &[(0, ASKED, 2), (0, ASKED, 2), (1, MOVED_TO, 1)],
+            ),
+            (
+                "taken in since",
+                taken_in,
+                &[(0, ASKED, 2), (0, ASKED, 2), (1, INTO, 1)],
+            ),
+            ("a replica that lags", lags, &[(0, ASKED, 2), (0, ASKED, 3)]),
+        ];
+        for (what, answers, sent) in cases {
+            let mut ahead = holding_the_range(None);
+            ahead.learn(&merged());
+            for range in [MOVED_TO, INTO] {
+                ahead.set_hint(RangeId(range), ServerId(1));
+            }
+            let (records, counted) = client_from(7, ahead, answers, vec![put_first_to(2)]);
+            let open = counted.refused_with_a_send_open;
+            assert_eq!(
+                (&sends(&records)[..], open, counted.completed),
+                (sent, 0, 1),
+                "{what}: {counted:?}"
+            );
+        }
     }
 
     /// **K4's deadline** (SHARD.md §3; D-195, K4): once a node with no replica has refused an
