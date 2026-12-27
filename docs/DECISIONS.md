@@ -50365,7 +50365,7 @@ left unsynced is on the disk. What an open reads, and who synced it:
 | a manifest, and the content of `CURRENT` | their writer, before the rename that puts them in force | on the disk |
 | the names of all these | the writer's sync of the directory, after the rename | **may be missing**: `Engine::open` syncs the directory before it reads `CURRENT` |
 | a segment of the log that has one behind it | whoever left it: a rotation, a cut, and now each open | on the disk |
-| the last segment | the group that asked for a sync | **may be missing**: `Wal::open` syncs it before it hands a record on |
+| the last segment | the group that asked for a sync | **may be missing**: `Wal::open` writes it again and syncs it before it hands a record on |
 | the marker of a server's store (D-041) | its writer, in place | **may be missing**: `marker` syncs content and name before it answers |
 | the format record | its writer, before the rename | the name goes with the directory, which the engine's open syncs |
 
@@ -50416,16 +50416,36 @@ may be gone, as before any other sync. Only what can be made again is written so
 
 *The server stops,* by the path that an error of its store has today. With one group, `RaftStore::persist` returns the error to
 `Ready::execute`, which records `RaftServerFailed` and returns it, and with it `run` ends. A node of many ranges gets it as
-`Event::Resolved` in `Node::run`, records the same (`Host::failed`), and `run` ends. An apply that fails ends only the task that applies, in
-both. Such a server acknowledges no command any more, and stops at the next one, whose append the ended log refuses. Until now that append
-could succeed, behind the hole.
+`Event::Resolved` in `Node::run`, records the same (`Host::failed`), and `run` ends. An apply that fails is recorded and stops no server. With
+one group the task that applies ends. A node of many ranges goes on with the next job, and only that range stops, since each later job of it
+finds a gap; but the log has ended, so the next apply of any other fails too. Such a server acknowledges no command any more, and stops at its
+next append, which the ended log refuses. Until now that append could succeed, behind the hole.
 
 *The next start reads what the machine holds,* and after a failed sync that can be more than the disk has, without a sign of it. A plain
-sync would leave it out again. So `sync_left_behind` writes what it reads of a file over itself and then syncs. A loss of power meanwhile
-finds the same bytes, as it does where an append writes the log's last page again.
+sync would leave it out again. So `sync_left_behind` writes what it reads of a file over itself and then syncs (`make_durable` in
+crates/ananke-env/src/real/fs.rs), for the log's last segment (`Wal::open`) and for the marker (`marker` in crates/ananke-raft/src/store.rs).
+- It writes the whole file, also a torn end that the open does not keep. The open reads after that sync, and only then cuts the torn end,
+  with a sync of its own. A loss of power between the two leaves the segment as the open read it, and the next open cuts it.
+- A loss of power in the middle leaves of each page what the disk had or what the machine had. Both hold every write that was acknowledged
+  with a sync. An append does the same to the log's last page.
+- It costs one segment at each open. A segment is left once it has 16 MiB, so that is 16 MiB and one group of records at most.
 
 *Not chosen.* To ask for the sync again: a second one that succeeds says nothing about what the first one left out. To cut the file back to
 what was synced: that is one more write on such a disk, and a process that is killed before it leaves everything as it was.
+
+D-266's test `a_sync_that_fails_covers_no_record` held the old rule, that the next call asks the disk again.
+`the_first_write_or_sync_that_fails_ends_the_log` stands in its place.
+
+**What holds it.** Each test is green, and red for its own words with the break beside it.
+@@HOLDS@@
+
+**Not covered**
+- A server whose apply failed goes on leading and applies nothing until its next append (#@APPLY@). That is older than this entry.
+- A crash in the middle of a server's first mark leaves a marker that reads as a lost store (#431).
+- The simulator's directories are durable at once, so no run shows the loss of a new directory's name. The test counts syncs.
+- No real disk was made to fail. That a failed sync can leave a page out of the next one is taken from how operating systems behave.
+- A directory whose sync failed is synced again, and taken at its word: what it holds are names, which nothing can write again.
+- The echo server's journal is written and never synced. It acknowledges nothing that has to last.
 
 ---
 

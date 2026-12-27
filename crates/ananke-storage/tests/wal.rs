@@ -1137,3 +1137,80 @@ fn the_first_write_or_sync_that_fails_ends_the_log() {
         assert_eq!(after, left, "{refused:?}");
     }
 }
+
+/// The machine loses power at any moment of an open that finds, behind a record that was synced,
+/// one that was not, and then either what the disk kept of a write that it refused or a record
+/// whose sync it refused. The open writes all of that over itself and syncs it before it reads,
+/// and it cuts a torn end after that. So the next one finds the synced record wherever the power
+/// went, and the others as soon as the first open had synced them, also where the torn end that it
+/// has written again was not cut yet.
+// D-NNN
+#[test]
+fn a_loss_of_power_inside_an_open_costs_no_record() {
+    let path = segment_path(Path::new(DIR), 1);
+    for (refused, held) in [
+        (Refused::Write { kept: 9 }, 2),
+        (Refused::Sync { kept: 0 }, 3),
+    ] {
+        let (mut synced, mut uncut, mut cut) = (false, 0, 0);
+        for at in (0..).map(|n| Duration::from_micros(20 * n)) {
+            let mut sim = Sim::new(SimConfig::new(36));
+            let node = sim.add_node();
+            let env = sim.env(node);
+            let wal = opened(&mut sim, &env);
+            let _covered = wal.append(payload(1));
+            sim.run_for(Duration::from_millis(1));
+            let _written = wal.append_with(payload(2), false);
+            sim.run_for(Duration::from_millis(1));
+            env.fs()
+                .refuse_next(refused, |path| path.extension() == Some("wal".as_ref()));
+            let _refused = wal.append(payload(3));
+            sim.run_for(Duration::from_millis(1));
+            assert!(!env.fs().refusal_is_due());
+            sim.kill(node);
+            sim.restart(node);
+
+            // From here on the run is the same for every `at`, and only ends later.
+            sim.set_disk_delay(node, Duration::from_micros(100), Duration::from_micros(300));
+            let (env, open): (_, Out<()>) = (sim.env(node), out());
+            let o = open.clone();
+            env.clone().spawn("open", async move {
+                Wal::open(env, config(Variant::Correct)).await.unwrap();
+                *o.lock().unwrap() = Some(());
+            });
+            assert_eq!(sim.unsynced(node, &path) > 0, held == 2);
+            let from = sim.trace_len();
+            sim.run_for(at);
+            let whole = open.lock().unwrap().is_some();
+            let trace = sim.trace_from(from);
+            let traced = |kind: fn(&TraceEvent) -> bool| trace.iter().any(|r| kind(&r.event));
+            let truncated = traced(|e| matches!(e, TraceEvent::WalTruncated { .. }));
+            // What the disk gave up is not pending. There only the end of the reading says that
+            // the open has put it on the disk.
+            synced |= traced(|e| matches!(e, TraceEvent::WalRecovered { .. }));
+            synced |= held == 2 && sim.unsynced(node, &path) == 0;
+            sim.crash(node);
+            sim.restart(node);
+            sim.set_disk_delay(node, Duration::ZERO, Duration::ZERO);
+
+            let (next, _) = recover(&mut sim, node, Variant::Correct);
+            let least = if synced || whole { held } else { 1 };
+            assert!(next.records.len() >= least, "{refused:?}, {at:?}: {next:?}");
+            let first: Vec<Bytes> = (1..=next.records.len() as u64).map(payload).collect();
+            assert_eq!(next.records, first, "{refused:?}, {at:?}");
+            uncut += u32::from(synced && !truncated && next.stop.is_some());
+            cut += u32::from(truncated && !whole);
+            if whole {
+                break;
+            }
+        }
+        println!(
+            "{refused:?}: {uncut} ends with the torn end synced and not cut, {cut} behind the cut"
+        );
+        assert_eq!(
+            uncut > 0 && cut > 0,
+            held == 2,
+            "{refused:?}: {uncut}, {cut}"
+        );
+    }
+}

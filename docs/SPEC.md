@@ -96,6 +96,10 @@ Two implementations:
 - **Killed process**: a process can end alone, with the machine up. What it wrote and did
   not sync, in files and in directories, stays pending: the next process reads it, and a
   later crash can still take it (D-NNN).
+- **Refused operation**: the disk can answer the creation of a file, a write or a sync with
+  an error. Of a refused write it may keep a prefix. What a refused sync of a file was to
+  cover it may give up: that is read as before, and no later sync puts it on the disk
+  (D-NNN).
 - **Latency**: configurable distribution per op.
 
 These are the faults FoundationDB and TigerBeetle test against. If the storage engine
@@ -181,9 +185,13 @@ workload (Raft log + MVCC versions) is write-heavy.
   manifest does, the log is synced through that record, so a crash alone never tears one
   below the head: there it is damage. The log's first record is judged by the number in
   its header (D-266).
-- An open goes by nothing that a loss of power can still take. Before it hands a record
-  on it syncs the last segment that it found, which a killed process may have left
-  unsynced, and before it reads `CURRENT` the store's directory (D-NNN).
+- An open goes by nothing that a loss of power can still take. A killed process may have
+  left the last segment unsynced, and a sync may leave out what an earlier one could not
+  write. So before the open hands a record on it writes that segment over itself and syncs
+  it, and before it reads `CURRENT` it syncs the store's directory (D-NNN).
+- The first write or sync of the log that fails ends the log. Every record that is not
+  acknowledged yet gets the error, nothing more is written, and the server stops. The next
+  open says which of the refused records are there (D-NNN).
 
 ### 2.3 Memtable
 
