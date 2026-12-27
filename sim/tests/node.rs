@@ -5259,9 +5259,10 @@ fn without_the_right_half(
 /// 2 is installed past range 3's split at 155, and gets the right half 14 by its placeholder. One
 /// more of the first thousand had it, seed 810.
 ///
-/// **D-NNN moved seed 420 off it too, and none of the first thousand has it now.** So the pin stands on
-/// these three runs as they were found, and no voter is installed past a split on seed 420 as things
-/// stand, which is asserted.
+/// **D-NNN moved seed 420 off it too, and none of the first thousand has it now.** On four of them a voter
+/// is installed past a split, 393, 524, 860 and 912, and none of the four has a restatement past the
+/// split that is read as installed. So the pin stands on these three runs as they were found, and no
+/// voter is installed past a split on seed 420 as things stand, which is asserted.
 // D-107: the right half's clause's STOP, pinned where the thousand found it.
 // D-109: and closed by a placeholder, on the same seed.
 // PROPOSED(D-127): moved from seed 45, whose schedule D-127 moved.
