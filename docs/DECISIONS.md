@@ -50375,8 +50375,26 @@ has pending itself does not count: a server marks its store while its flusher wo
 128 of 200 runs of `sim/raft.rs`. So no run without a kill can tell that the call is there. A kill is recorded as `NodeKilled` and then
 `NodeCrashed`, so whoever reads the second for the end of a process takes a kill for one.
 
+*The directory itself.* `create_dir_all` synced no name, so a loss of power could take a new store with everything in it, however much of
+that was synced. On a disk it now makes one directory after the other, and syncs the one that holds each name before it makes the next. The
+lowest one that was there goes first, since a process that was killed may have made it. The simulator's directories are durable at once, so
+it cannot show the loss: a test on a real directory counts the syncs.
+
 *Not chosen.* A sync of every file that an open finds: all but these were synced by their writers. A refusal of a torn record that has a
 segment behind it, as #423 also proposes: with the rule no kill and no crash leaves one, and a disk that lies about a sync does.
+
+**2. A crash inside the first open (#424).** *What it cost.* The first open writes the first manifest and then `CURRENT`. A crash between
+them left a directory that every later open refused, and a server took itself for one that had lost its store.
+
+*The rule.* A directory without a `CURRENT` begins again if it holds no table, no segment of the log and at most the first manifest, which
+is unreadable or says that the store holds nothing. No write can have been acknowledged there: the first open syncs that manifest, then
+`CURRENT` and the directory with its name, and only then begins the log, without which no write is taken. What it left is removed and
+written anew, whole or not, since a process that was killed may not have synced it. Whatever else lacks its `CURRENT` is refused. That is
+new for a segment alone, which was replayed until now as if it were a store's whole log.
+
+*The server.* It writes its format record before that open and marks its store (D-041) after it. So a crash inside the open leaves the
+record and no mark, and the next start takes the store for what it is, one that nobody opened. The server speaks only after the mark, so it
+has told nobody anything of the first one.
 
 ---
 
