@@ -49125,14 +49125,29 @@ runs are in sim/merge/coordinated.rs and sim/tests/merge_coordinated.rs.
 | **1.** By level, not by event: the tick makes a coordinator for each range that it leads and whose descriptor says `Merging` | An attempt can apply long after its leader took office, and the leader that began it can be gone. Nobody would end it | `not-resumed`: "the end of the freeze did not come within 10 s", 100 of 100 seeds |
 | **2.** An attempt is given up after the node's wait, counted from the first tick at which this leader sees it. A node without a wait begins none, and gives up at once one that it finds (D-191) | One replica of R that is down would keep R frozen for ever | `never-gives-up`: the same words, 100 of 100 |
 | **3.** R is freed only by an abort that has applied and is in the trace | R would serve while L can still take it in | `an-open-attempt-is-over`: check 12, "no abort before it", 27 of 100 with L's leader lost at the freeze |
-| **4.** R's leader asks by itself, after the same wait and again after each further one. It looks first at the aborts that its own node has traced. Then it asks through meta, with L's start key and with R's own, since either can have moved to another range | The coordinator can fail between the abort and the unfreeze, and a late `Subsume` can freeze R for an attempt that is over. No coordinator has R in hand then | `right-never-asks` and `right-never-asks-after-a-start`: 100 of 100; `a-follower-answers`: 21 |
-| **5.** The request reads R from R's leader, and not from meta, which may lag. It lives for 100 ticks, or for the wait if that is longer | The entry would name a state of R that is gone, and freeze it for nothing. The search for the two leaders takes up to six steps of 100 ms, so a short wait would drop the request first | `request-bound`: two tests of the library, red at the tick that the break moved |
+| **4.** R's leader asks by itself, after the same wait and again after each further one. It looks first at the aborts that its own node has traced. Then it asks through meta, with L's start key and with R's own, since either can have moved to another range | The coordinator can fail between the abort and the unfreeze, and a late `Subsume` can freeze R for an attempt that is over. No coordinator has R in hand then | `right-never-asks`, on a late freeze and on one after a start: 100 of 100 each; `a-follower-answers` (a replica of L that does not lead says that it knows of no abort): 21 |
+| **5.** The request reads R from R's leader, and not from meta, which may lag. It lives for 100 ticks, or for the wait if that is longer | The entry would name a state of R that is gone, and freeze it for nothing. The search for the two leaders takes up to six steps of 100 ms, so a short wait would drop the request first | `generation-from-meta`, in the library; `request-ends-with-the-wait` and `request-ends-before-a-longer-wait`: one test of the library, red at the tick that each of them moved |
 | **6.** The number of a request begins one attempt at most. A copy hears nothing until the entry has applied, and then how L stands. A new number is a new try | A late copy would freeze R again after the operator has its answer. From M7 on it would merge what nobody wants merged any more | four breaks of the rule and `a-late-copy-hears-nothing`, each in the words of its test |
 | **7.** The tick and the `merge` task have client ids of their own | One node can lead both ranges. It took the task's requests for its own old ones and dropped them, so R was never frozen, or never freed | `one-client-id`: "it froze nothing, and no leader was lost", 33 of 100 |
 | **8.** A coordinator ends an attempt only once it has applied an entry of its own term, and after `Merge` it proposes no abort of the attempt in that term | Its log can hold the other end, from the leader before it, and it has not seen that take effect | two rules read from `RangeMergeProposed` in every whole run; eleven breaks |
 
 Rule 7 was found by the first runs: one node led both ranges in a third of them, and all five shapes were red. A range
 merges on one side at a time: a frozen one begins no merge, and one that merges is not frozen.
+
+**Two orders that the review found.** *A busy L kept R frozen.* The tick asks its own core for the abort again at each
+tick, under a new number, until the core has appended it. Only the last number counted. A core that waits for its disk
+keeps its node's requests in a queue, and each write that it takes closes the queue again. So where the writes ahead of
+the abort took longer than a tick, its number was old at its turn. It was dropped, as was each one after it, for as long
+as clients kept L busy. The `Unfreeze` had the same fault. Now every number counts under which the tick has asked for the
+act that it still wants, and the first that is appended ends the others. The same will hold for `Merge`.
+
+*An operator could have its answer and get the merge all the same.* Once R's leader has answered, the request can wait in
+the same queue. If its 100 ticks ended there, the operator heard how L stands. At its turn the request was taken for a new
+one and could begin the attempt. Now only its turn or the end of the office ends a request that is on its way back.
+
+Three tests of the library hold the two: `what_waits_for_longer_than_a_tick_is_appended_once`,
+`a_request_for_what_the_tick_wants_no_more_is_dropped` and `a_request_that_is_on_its_way_back_is_not_given_up`. How often
+either happens under load is not known, since no run of the simulator looks for it.
 
 **`MergesByHand`** (bit 45) is a switch and no fault. A node with it carries no attempt on, so the freeze's own tests can
 still write each entry themselves. A test reads the simulator's sources and allows no other run to use it.
@@ -49144,15 +49159,17 @@ The nodes of the runs wait for 100 ticks, which is a second. Whoever sets a node
 | Wait | What the runs showed |
 |---|---|
 | 25 ticks | It breaks nothing. But 7 of 200 attempts were given up before they froze R, though no leader was lost, and in 42 the operator's second request outlived the first attempt and began another |
-| 50 | Every shape is green at 1,000 seeds. With a leader lost at the begin, 66 of 2,000 attempts were given up before they froze anything. In the 619 of 1,000 undisturbed runs that this trial could read, a merge could have been proposed after up to 740 ms |
-| **100** | None of 2,000 froze nothing. Every replica of R was frozen after 142 ms in the median and 481 ms at most |
+| 50 | Every shape is green at 1,000 seeds. With a leader lost at the begin, 66 of 2,000 attempts were given up before they froze anything. It is too short for a merge: in a trial of its own, with a wait of 200 ticks and an attempt that ended as soon as `Merge` could have been proposed, that took up to 740 ms (619 of 1,000 undisturbed runs; in the other 381 the operator's second request began another attempt) |
+| **100** | None of 2,000 froze nothing. Where nothing goes wrong, every replica of R was frozen after 142 ms in the median and 481 ms at most |
 | 200 | Green at 200 seeds. It gains nothing, and keeps R frozen for a second longer |
 
-From the begin of an attempt until both ranges served again it took at most, in 1,000 seeds: 1.43 s alone, 2.45 s with
-a late begin, 2.40 s with a late freeze, 2.24 s where every node had started again too, and 2.20 s with two neighbours that
-both ask. The tests allow 3 s. With L's leader lost at the begin, the freeze or the abort it was 1.99, 2.23 and 2.76 s,
-and with R's 1.99, 2.08 and 2.76 s. They allow 4 s there. At most one attempt in a hundred may freeze nothing where a leader
-is lost at the begin. Where L's leader is lost at the abort, R's own leader freed R in 987 of 1,000 runs.
+From the begin of an attempt until both ranges served again it took at most, in 1,000 seeds: 1.44 s alone, 2.45 s with
+a late begin, 2.41 s with a late freeze, 2.24 s where every node had started again too, and 2.20 s with two neighbours that
+both ask. The tests allow 3 s. With L's leader lost at the begin, the freeze or the abort it was 2.00, 2.24 and 2.77 s,
+and with R's 2.00, 2.09 and 2.77 s. They allow 4 s there. At most one attempt in a hundred may freeze nothing where a leader
+is lost at the begin. Where L's leader is lost at the abort, R's own leader freed R in 987 of 1,000 runs. In nine of ten of
+the runs that lose a leader, its range must have another one before the first can be reached again. Else they would be
+the undisturbed run under another name.
 
 **Two neighbours at once.** L is asked to take R in, and R to take in its own neighbour. Both began in 470 of 1,000 runs,
 and were open together in all of these. Each ended by itself, and no range was merging and frozen at once.
@@ -49176,24 +49193,34 @@ descriptor that it is held against. Four breaks of the server, 100 seeds each:
 
 | What | Run |
 |---|---|
-| The 36 breaks of the coordinator (24) and of R's leader (12) in the library | [51966324890](https://github.com/pchrysostomou/ananke/actions/runs/51966324890), [51966986054](https://github.com/pchrysostomou/ananke/actions/runs/51966986054), [51967288573](https://github.com/pchrysostomou/ananke/actions/runs/51967288573), [51967532436](https://github.com/pchrysostomou/ananke/actions/runs/51967532436) |
+| The 36 breaks of the coordinator (24) and of R's leader (12) in the library | [51966324890](https://github.com/pchrysostomou/ananke/actions/runs/51966324890), [51966986054](https://github.com/pchrysostomou/ananke/actions/runs/51966986054), [51967288573](https://github.com/pchrysostomou/ananke/actions/runs/51967288573) and, for the one of its cases that named the wrong test, [51967785128](https://github.com/pchrysostomou/ananke/actions/runs/51967785128), [51967532436](https://github.com/pchrysostomou/ananke/actions/runs/51967532436) |
 | The first runs, red by rule 7; rule 8's eleven breaks | [51969786392](https://github.com/pchrysostomou/ananke/actions/runs/51969786392); [51972656976](https://github.com/pchrysostomou/ananke/actions/runs/51972656976), [51973082850](https://github.com/pchrysostomou/ananke/actions/runs/51973082850) |
 | Waits of 50 and 200; when a merge could be proposed; 100; 25, and the neighbours at 200 seeds | [51974465852](https://github.com/pchrysostomou/ananke/actions/runs/51974465852); [51975564634](https://github.com/pchrysostomou/ananke/actions/runs/51975564634); [51975690420](https://github.com/pchrysostomou/ananke/actions/runs/51975690420); [51980459051](https://github.com/pchrysostomou/ananke/actions/runs/51980459051) |
 | Every shape at 1,000 seeds; the seven breaks of rules 1 to 4 and 7 | [51983032447](https://github.com/pchrysostomou/ananke/actions/runs/51983032447); [51983606523](https://github.com/pchrysostomou/ananke/actions/runs/51983606523) |
 | The breaks of rules 5 and 6 | [51982436032](https://github.com/pchrysostomou/ananke/actions/runs/51982436032), [51983071209](https://github.com/pchrysostomou/ananke/actions/runs/51983071209) |
 | Check 12: the four breaks; the library with six breaks of the clauses themselves | [51994808203](https://github.com/pchrysostomou/ananke/actions/runs/51994808203); [51995353573](https://github.com/pchrysostomou/ananke/actions/runs/51995353573) |
 | The last form of the code: both test files of a merge at 200 seeds; the seven rows, weighed | [51995819418](https://github.com/pchrysostomou/ananke/actions/runs/51995819418); [51996928038](https://github.com/pchrysostomou/ananke/actions/runs/51996928038) |
+| Every shape at 1,000 seeds before the changes of the two reviews | [52095794996](https://github.com/pchrysostomou/ananke/actions/runs/52095794996) |
+| What the reviews changed: seven breaks of the two orders above; the cut left out of all six shapes that lose a leader, and another list in the record of a freeze | [52098736344](https://github.com/pchrysostomou/ananke/actions/runs/52098736344); [52099825810](https://github.com/pchrysostomou/ananke/actions/runs/52099825810) |
+| After those changes: the library and every shape at 1,000 seeds, with the same times to the nanosecond | [52100737603](https://github.com/pchrysostomou/ananke/actions/runs/52100737603) |
 
 The rows are 576 to 1,910 CPU seconds of a night, 8,175 together. Each stands in the shard that was the lightest. Those
 seven shards are the heaviest now, and the table's rule asks for a new division, which is left to the join of the branch.
 
 ### What is not covered
 
-- **The merge itself (M7).** `COMPLETES` is the one place that lets a coordinator propose `Merge`. Until then no run of a
-  correct node can show rule 8's second half. A leader of R that hears that R was merged does nothing yet.
+- **The merge itself (M7).** `COMPLETES` lets a coordinator ask for `Merge`. `local_input` still refuses that command at
+  receipt, so the next piece changes both. Until then no run of a correct node can show rule 8's second half. A leader of
+  R that hears that R was merged does nothing yet.
 - **A copy of a request that comes to another leader of L, or to the same one after a start.** The number is remembered as
   a write's is, and is lost as a write's is. Such a copy begins an attempt. `MergeBegin` would have to carry the client and
   the number. A request that was *refused* has begun nothing, so a late copy of it may begin its number's first attempt.
+- **A slow clock.** The waits are counted in the node's own ticks, so at a quarter of the true rate each is four seconds
+  and R stays frozen as much longer. No run of the coordinator slows a server's clock.
+- **A leader that crashes during an attempt.** The runs cut a leader off and crash none; the one shape that starts the
+  nodes again does so after the attempt's end. The freeze's own runs crash nodes, but have no coordinator.
+- **A coordinator beside the rest of the node's work.** No sweep asks for a merge, and the nodes of the sweeps have no
+  wait. So no run has an attempt beside a split, a move or the rebalancer.
 - **10,000 seeds have not run.** The bound of 3 s is 0.55 s above the most of 1,000, and one more wait of R's leader
   would be a second.
 - **Two things rest on reading.** A node notes an abort for its answers before it changes the descriptor, and the
@@ -49203,7 +49230,7 @@ seven shards are the heaviest now, and the table's rule asks for a new division,
 ### SHARD.md
 
 §6: the number of a request, when R's leader looks at its own node first, what is held against a wrong start, and the
-record of a proposed end. §8, check 12: the two new clauses. §10: `MergesByHand`.
+record of a proposed end. §8, check 12: the two new clauses, and the two on a proposed end. §10: `MergesByHand`.
 
 ---
 

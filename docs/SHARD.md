@@ -1803,7 +1803,11 @@ only when its consequence lands.
     attempt. A `RangeSubsumed` that names other voters than R's descriptor at `f` is a
     violation (D-NNN); no later descriptor is asked, since a frozen R can still finish a
     change of its voters that it had accepted. So is a frozen R that names another start of
-    L than L's descriptor at `h` (D-NNN). Where a crash cut the record of a freeze, a merge or an unfreeze, the next
+    L than L's descriptor at `h` (D-NNN). The check has a second fold, over
+    `RangeMergeProposed`: a `Merge` or a `MergeAbort` that L's leader proposed before it had
+    applied an entry of its own term is a violation, and so is a `MergeAbort` of an attempt
+    whose `Merge` the same leader proposed before it in that term (§6, D-NNN). Where a crash
+    cut the record of a freeze, a merge or an unfreeze, the next
     descriptor that shows it counts (D-244). The first clause sees an unfreeze whose apply
     lands before any abort of its attempt took effect; the proposal itself is not traced, so
     an unfreeze proposed early whose apply happens to follow the abort is seen only if the
