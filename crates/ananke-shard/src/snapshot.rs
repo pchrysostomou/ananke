@@ -2304,9 +2304,9 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let mut task = correct();
-        assert_eq!(staged(receive(&mut task, R1, S1, at(4))), 16);
-        assert_eq!(staged(receive(&mut task, R1, S1, at(6))), 32);
-        assert_eq!(staged(receive(&mut task, R1, S1, at(4))), 48);
+        assert_eq!(staged(receive(&mut task, R1, S1, at(4))), 1_024);
+        assert_eq!(staged(receive(&mut task, R1, S1, at(6))), 2_048);
+        assert_eq!(staged(receive(&mut task, R1, S1, at(4))), 3_072);
         assert!(!task.begins(R1, S1));
         let last = task.on_chunk(R1, S1, at(7), 16, true, &ONCE);
         assert!(
@@ -2320,7 +2320,7 @@ mod tests {
         assert!(matches!(next, Landing::Restarted { .. }), "{next:?}");
 
         let mut before = buggy(NodeVariant::StreamOfOneOffice);
-        assert_eq!(staged(receive(&mut before, R1, S1, at(4))), 16);
+        assert_eq!(staged(receive(&mut before, R1, S1, at(4))), 1_024);
         let next = receive(&mut before, R1, S1, at(6));
         assert!(matches!(next, Landing::Restarted { .. }), "{next:?}");
     }

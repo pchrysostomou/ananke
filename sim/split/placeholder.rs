@@ -325,7 +325,7 @@ fn led_by_one_of_two(sim: &Sim, right: u64) -> Option<u64> {
 #[must_use]
 pub fn run_lost_and_behind(seed: u64, variants: RangeVariants) -> Stood {
     let correct = NodeVariants::correct();
-    lost_and_behind(seed, variants, correct, Shape::Vote, None)
+    lost_and_behind(seed, variants, correct, Shape::Vote, None, Store::Lost)
 }
 
 /// [`run_lost_and_behind`] with an R so long that its snapshot streams for tens of the windows in
@@ -337,7 +337,8 @@ pub fn run_lost_and_behind(seed: u64, variants: RangeVariants) -> Stood {
 #[must_use]
 pub fn run_long(seed: u64, raft: Variants, nodes: NodeVariants) -> Stood {
     let correct = RangeVariants::correct();
-    lost_and_behind(seed, correct, nodes, Shape::Long(raft), None)
+    let long = Shape::Long(raft);
+    lost_and_behind(seed, correct, nodes, long, None, Store::Lost)
 }
 
 /// [`run_lost_and_behind`] where each operation of the disk of the node that is left takes `disk`
@@ -351,7 +352,30 @@ pub fn run_long(seed: u64, raft: Variants, nodes: NodeVariants) -> Stood {
 #[must_use]
 pub fn run_slow_disk(seed: u64, nodes: NodeVariants, disk: Duration) -> Stood {
     let correct = RangeVariants::correct();
-    lost_and_behind(seed, correct, nodes, Shape::Vote, Some(disk))
+    let slow = Some(disk);
+    lost_and_behind(seed, correct, nodes, Shape::Vote, slow, Store::Lost)
+}
+
+/// [`run_slow_disk`] where the node that crashed comes back on its own store, so R has two copies
+/// from the start: what a disk of that speed lets a whole range do.
+///
+/// # Panics
+///
+/// The start of the shape was not built. The message names the seed.
+#[must_use]
+pub fn run_slow_disk_whole(seed: u64, disk: Duration) -> Stood {
+    let (ranges, nodes) = (RangeVariants::correct(), NodeVariants::correct());
+    let slow = Some(disk);
+    lost_and_behind(seed, ranges, nodes, Shape::Vote, slow, Store::Kept)
+}
+
+/// What the node that crashed comes back on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Store {
+    /// An empty store: its own is marked as lost.
+    Lost,
+    /// Its own.
+    Kept,
 }
 
 fn lost_and_behind(
@@ -360,6 +384,7 @@ fn lost_and_behind(
     of_nodes: NodeVariants,
     of: Shape,
     disk: Option<Duration>,
+    store: Store,
 ) -> Stood {
     let shape = prefix(seed, variants, of_nodes, of);
     let Prefix {
@@ -382,9 +407,11 @@ fn lost_and_behind(
     let env = sim.env(at);
     env.clone().spawn("node", async move {
         let config = server_config_with(lost, variants, of_nodes, of);
-        mark_store_lost(&env, &config.engine.dir, "lost by the run")
-            .await
-            .expect("the mark is written");
+        if store == Store::Lost {
+            mark_store_lost(&env, &config.engine.dir, "lost by the run")
+                .await
+                .expect("the mark is written");
+        }
         let _ = ananke_shard::server::run(env, config).await;
     });
     sim.run_for(AFTER_THE_LOSS);

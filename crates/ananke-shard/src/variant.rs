@@ -726,8 +726,8 @@ impl NodeVariant {
         NodeVariant::UnfinishedReseedOpened,
     ];
 
-    /// The `snapshot` task's own, in order: the fifteen ways to get a snapshot keyed by
-    /// range and follower wrong (SHARD.md §11, raft 14; D-066). Nine of the fifteen
+    /// The `snapshot` task's own, in order: the sixteen ways to get a snapshot keyed by
+    /// range and follower wrong (SHARD.md §11, raft 14; D-066). Nine of the sixteen
     /// are mutations a single-range, single-follower world could not catch at all:
     /// with one range and one stream, a shared staging directory, a staging directory
     /// keyed by range alone, one assembly, a version name without a range, a sweep
@@ -751,6 +751,7 @@ impl NodeVariant {
         NodeVariant::AdmitsAnUnhostedRange,
         NodeVariant::AssemblyHeldForDepartedSender,
         NodeVariant::InstallsADuplicateLastChunk,
+        NodeVariant::StreamOfOneOffice,
     ];
 
     /// The node's snapshot *wiring*: the ten ways to get the running of
@@ -1148,7 +1149,8 @@ mod tests {
         // D-220
         // D-226
         // D-230: D-180's second one went with its rule.
-        assert_eq!(NodeVariant::BUGS.len(), 63);
+        // D-NNN
+        assert_eq!(NodeVariant::BUGS.len(), 64);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
@@ -1161,7 +1163,7 @@ mod tests {
                 "{variant} is not in BUGS"
             );
         }
-        assert_eq!(NodeVariant::SNAPSHOT.len(), 15);
+        assert_eq!(NodeVariant::SNAPSHOT.len(), 16);
         assert_eq!(NodeVariant::WIRING.len(), 10);
         assert_eq!(NodeVariant::RESEED.len(), 7);
         assert_eq!(NodeVariant::SHAPE.len(), 4);

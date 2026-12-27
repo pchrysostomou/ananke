@@ -39,7 +39,7 @@ fn chunks(sent: &[Message]) -> Vec<(Term, Bytes, u64)> {
 // D-NNN: a stream outlives the office that opened it.
 #[test]
 fn the_next_office_takes_a_stream_over_without_a_file_operation() {
-    on_a_node(|env| async move {
+    on_a_node_with_a_disk(|env| async move {
         let (mut leader, offices, raft, sent) = in_office(&env).await;
         let named = (AT.0, AT.1, take_mark(TAKES[0]));
         let began = env.clock().now();
