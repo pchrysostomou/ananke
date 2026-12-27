@@ -21,7 +21,7 @@ use ananke_sim::merge::insists::{
     Insisted, closed_and_taken, questions_at_once, while_cut_off, while_split,
 };
 use ananke_sim::merge::unapplied::{Unapplied, unapplied};
-use ananke_sim::merge::unaware::{Unaware, unaware};
+use ananke_sim::merge::unaware::unaware;
 use ananke_sim::merge::unheard::{Unheard, unheard};
 use ananke_sim::merge::{LEFT, RIGHT, Report};
 use ananke_sim::{seeds, sweep};
@@ -187,45 +187,48 @@ fn a_right_range_that_is_freed_before_the_abort_is_seen() {
     );
 }
 
-/// The right range's leader refuses every request that comes to its frozen replica, on every seed at least one,
-/// and what the clients read is right.
+/// The left range has the right one's keys and has served a write of one, and the right range's leader has not heard
+/// of it. It refuses every read that comes then, on every seed at least one, and what the clients read is right.
 #[test]
 fn a_frozen_replica_serves_nothing_while_the_left_range_has_its_keys() {
     let shown = sweep(seeds(), |seed| {
-        let Unaware { run, refused, late } = unaware(seed, RangeVariants::correct());
-        run.check().expect("the run is right");
+        let shape = unaware(seed, RangeVariants::correct());
+        shape.run.check().expect("the run is right");
         assert!(
-            refused > 0,
-            "seed {seed}: no request reached a frozen replica"
+            shape.refused > 0,
+            "seed {seed}: no read came to the frozen replica after the left range's first write"
         );
-        assert_eq!(late, 0, "seed {seed}");
-        refused
+        assert_eq!(shape.answered, 0, "seed {seed}");
+        shape.refused
     });
     println!(
-        "shape (c): {} seeds; requests at a frozen replica {:?} to {:?}",
+        "shape (c): {} seeds; reads at a frozen replica after the first write through the left range {:?} to {:?}",
         shown.len(),
         shown.iter().min(),
         shown.iter().max()
     );
 }
 
-/// A frozen replica that serves as a live one does: check 9 names it on every seed.
+/// A frozen replica that serves as a live one does: check 9 names it on every seed. How long it can serve once node 1
+/// has merged is a matter of its lease, so the reads that it answers then are counted.
 #[test]
 fn a_frozen_replica_that_serves_is_seen() {
     let open = RangeVariants::of(&[RangeVariant::ServeAfterSubsume]);
     let shown = sweep(seeds(), |seed| {
-        let Unaware { run, late, .. } = unaware(seed, open);
-        let serving = run.folds().verdict_of(Fold::ServingWithinSpan);
+        let shape = unaware(seed, open);
+        let serving = shape.run.folds().verdict_of(Fold::ServingWithinSpan);
         let fault = serving.expect_err("check 9 on every seed");
-        (late, run.linearizable().is_err(), fault)
+        let wrong = shape.run.linearizable().is_err();
+        (shape.late, wrong, fault, shape.answered)
     });
-    let wrong = shown.iter().filter(|(_, wrong, _)| *wrong).count();
-    // On 560 of 1,000 seeds, where such a read fell into what was left of the lease.
+    let wrong = shown.iter().filter(|(_, wrong, ..)| *wrong).count();
+    // On 914 of 1,000 seeds, where such a read fell into what was left of the lease.
     assert!(wrong > 0, "no client was told an overwritten value");
     println!(
-        "shape (c), served all the same: {} seeds; reads that node 2 answered after the first write through the left \
-         range {:?} to {:?}, none on {}; the clients' history is wrong on {}; {}",
+        "shape (c), served all the same: {} seeds; no read that node 2 answered after node 1 had merged on {}; after \
+         the first write through the left range {:?} to {:?}, none on {}; the clients' history is wrong on {}; {}",
         shown.len(),
+        shown.iter().filter(|one| one.3 == 0).count(),
         shown.iter().map(|(late, ..)| late).min(),
         shown.iter().map(|(late, ..)| late).max(),
         shown.iter().filter(|(late, ..)| *late == 0).count(),
