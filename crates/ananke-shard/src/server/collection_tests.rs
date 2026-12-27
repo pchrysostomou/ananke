@@ -124,7 +124,7 @@ pub(super) async fn server_over(
         config: Configuration::of(&held.voters),
     };
     let applier = ServerApplier {
-        failed_merges: Mutex::default(),
+        last_begun: Arc::default(),
         env: env.clone(),
         id: ServerId(id),
         sock: Arc::new(listening(env, id).await),
@@ -160,6 +160,7 @@ pub(super) async fn server_over(
         stores: applier.stores.clone(),
         left_records: Mutex::default(),
         parked: Mutex::default(),
+        last_begun: applier.last_begun.clone(),
         replicas: applier.replicas.clone(),
         jobs: Queue::new(),
         answers: Queue::new(),

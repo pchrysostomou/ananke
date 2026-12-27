@@ -30,8 +30,9 @@
 //! passes over what it has applied, as it does for any job that an install overtook.
 //!
 //! Where the node cannot take R in, L stands still at the `Merge`. What waited behind it is handed
-//! over all the same, and the `apply` task drops it (`ServerApplier::stands_at_a_merge`). The core
-//! that an install past the `Merge` builds names it again.
+//! over all the same, and the `apply` task drops it (`ServerApplier::stands_at_a_merge`), up to the
+//! marker that an install past the `Merge` puts behind it ([`ApplyWork::PastTheMerge`]). The core
+//! that the install builds names all of it again, what is parked here too.
 // D-260: a merge gets the core of R from the `raft` task.
 
 use std::collections::VecDeque;
@@ -175,7 +176,32 @@ impl<E: Environment> ServerHost<E> {
 
     /// An install of `left` has switched to a snapshot at `index`. Where that has the `Merge`, it
     /// waits no longer, and what lies past the snapshot goes on.
+    ///
+    /// Where the replica stood still, it does so until the `apply` task comes to the marker. That
+    /// task has dropped a part of what the core before the install had named, so the rest would only
+    /// say that an entry is missing. It is in the queue or parked here, and the new core names all of
+    /// it once more. A question for R's core that is out already finds nothing parked, or the same
+    /// entry, parked again.
+    ///
+    /// So a stall ends in this order. The new core is built. No word tells it that the stall is
+    /// over: the word that it began ([`Local::Stalled`]) was for the core before, and one that
+    /// waited beside the install names an entry that the new core is past, so it does nothing
+    /// there. Then the marker goes into the queue. Only then the new core takes its place and names
+    /// entries, all of them behind the marker. What the install had to ask of R, where it ends an
+    /// old replica of R ([`ApplyWork::HeldForInstall`]), is no entry, so it is never dropped, and
+    /// the switch has waited for it.
+    // D-NNN
     pub(super) fn installed_past(&self, left: RangeId, index: Index) {
+        let store = lock(&self.stores).get(&left).cloned();
+        if store.is_some_and(|store| merge::is_past_where_it_stood(&self.last_begun, left, &store))
+        {
+            self.drop_parked(left);
+            self.jobs.push(ApplyJob {
+                range: left,
+                work: ApplyWork::PastTheMerge,
+            });
+            return;
+        }
         let mut parked = lock(&self.parked);
         if parked
             .get(&left)

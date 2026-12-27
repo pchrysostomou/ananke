@@ -802,26 +802,49 @@ fn a_merge_waits_for_an_install_of_r_that_has_its_hold() {
 
 /// Two writes stand behind an entry at which L stands still, and are dropped. A snapshot that has
 /// the entry ends that, and the core that its switch builds names them again: each applies once,
-/// also where the snapshot comes first.
+/// also where the snapshot comes first, and also where the job of the second waits until the
+/// snapshot has come. The first is missing before it then, and the node says nothing of that.
 #[test]
 fn what_stood_behind_a_stall_applies_once_after_the_snapshot() {
-    let mut stalls = 0;
-    for (order, _, trace) in met(Other::InstallOfL, false) {
-        let count = |what: &dyn Fn(&TraceEvent) -> bool| {
-            trace.iter().filter(|record| what(&record.event)).count()
-        };
-        for behind in [MERGE + 1, MERGE + 2] {
-            let applied = count(&|event| {
-                matches!(event, TraceEvent::RaftApply { server: 1, range, index, .. }
-                    if (*range, *index) == (L.get(), behind))
+    for other in [Other::InstallOfL, Other::InstallOfLBeforeAJob] {
+        let (mut stalls, mut between) = (0, 0);
+        for (order, _, trace) in met(other, false) {
+            let all = |what: &dyn Fn(&TraceEvent) -> bool| -> Vec<Instant> {
+                let said = trace.iter().filter(|record| what(&record.event));
+                said.map(|record| record.at).collect()
+            };
+            for behind in [MERGE + 1, MERGE + 2] {
+                let applied = all(&|event| {
+                    matches!(event, TraceEvent::RaftApply { server: 1, range, index, .. }
+                        if (*range, *index) == (L.get(), behind))
+                });
+                assert_eq!(applied.len(), 1, "the entry at {behind}: {order:?}");
+            }
+            let failed = all(&|event| matches!(event, TraceEvent::RaftServerFailed { .. }));
+            assert_eq!(failed, [], "{other:?}: nothing is missing: {order:?}");
+            let stalled = all(&|event| matches!(event, TraceEvent::RangeMergeStalled { .. }));
+            assert!(
+                stalled.len() <= 1 && !order.contains(&"removed"),
+                "{order:?}"
+            );
+            stalls += stalled.len();
+            let switched = all(&|event| {
+                matches!(event, TraceEvent::RaftSnapshot { server: 1, range, taken: false, .. }
+                    if *range == L.get())
             });
-            assert_eq!(applied, 1, "the entry at {behind}: {order:?}");
+            between += usize::from(
+                stalled
+                    .iter()
+                    .any(|from| switched[0] > *from && switched[0] < *from + LATE),
+            );
         }
-        let stalled = count(&|event| matches!(event, TraceEvent::RangeMergeStalled { .. }));
-        assert!(stalled <= 1 && !order.contains(&"removed"), "{order:?}");
-        stalls += stalled;
+        println!("{other:?}: {stalls} stalls, {between} of them end within {LATE:?}");
+        assert!(stalls > 0, "L stands still in some run");
+        assert!(
+            between > 0,
+            "the second write waits until the snapshot has come"
+        );
     }
-    assert!(stalls > 0, "L stands still in some run");
 }
 
 /// L stands still at the entry, whose R is not frozen here, and its core hears of it: the core that

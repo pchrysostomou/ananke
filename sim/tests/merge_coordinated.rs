@@ -1145,7 +1145,7 @@ fn an_ended_range_that_stays_on_a_server_outside_is_seen() {
 /// **A replica that comes to a merge without the right range.** A node lost its store after it had applied the
 /// freeze, and got a snapshot of the left range from below the merge. It stands still before the entry, also
 /// where it starts again in between, and a snapshot from the entry or later ends that. Then it has the merged
-/// range, and every key is served.
+/// range and goes on with what comes behind the snapshot, and every key is served.
 // D-NNN, D-208
 #[test]
 fn a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes() {
@@ -1159,14 +1159,20 @@ fn a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_com
         );
         // A start says it again, unless a snapshot was there first.
         assert!(one.said >= 1, "seed {seed}: it said so {} times", one.said);
-        (one.said, one.stood)
+        let [any, own] = one.applied;
+        assert!(
+            own >= any,
+            "seed {seed}: the snapshot at {past} ended the stall, and the server has {own} of the {any} entries"
+        );
+        (one.said, one.stood, own > past)
     });
-    let again = runs.iter().filter(|(said, _)| *said > 1).count();
+    let again = runs.iter().filter(|(said, ..)| *said > 1).count();
+    let on = runs.iter().filter(|(.., on)| *on).count();
     println!(
         "without the right range: {} seeds; the server stood still for {:?}, and said so again after a start on \
-         {again}",
+         {again}; it applied more after the snapshot on {on}",
         runs.len(),
-        span(runs.iter().map(|(_, stood)| *stood).collect()),
+        span(runs.iter().map(|(_, stood, _)| *stood).collect()),
     );
 }
 

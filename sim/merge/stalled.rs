@@ -14,6 +14,9 @@
 //! merge out, when it leads no right range any more. The first node is cut off again then, until the server
 //! has the merged range: it leads nobody, and the bound counts it as gone.
 //!
+//! The snapshot ends the stall, and then the server has to go on: when the run ends, it has applied all that any
+//! node had when the last cut ended.
+//!
 //! Five and not three, so that each range keeps its leader all along. Of three the two others are a majority
 //! only with each other, and then either the merge commits at once, or a leader loses its lead before the server is fed.
 //!
@@ -63,6 +66,9 @@ pub struct Stalled {
     pub said: usize,
     /// From the first time until the snapshot was installed.
     pub stood: Duration,
+    /// The last entry of the left range that any node had applied when the last cut ended, and the last one that
+    /// the server had when the run ended.
+    pub applied: [u64; 2],
 }
 
 /// One run.
@@ -143,12 +149,31 @@ pub fn stalled(seed: u64) -> Stalled {
     pair.run_for(meta_convergence_bound());
     let run = pair.end();
     let said = run.records.iter().filter(|record| stalls(record).is_some());
+    let has = |record: &TraceRecord| match record.event {
+        TraceEvent::RaftApply {
+            range: LEFT, index, ..
+        } => Some(index),
+        TraceEvent::RaftSnapshot {
+            range: LEFT,
+            last_index,
+            taken: false,
+            ..
+        } => Some(last_index),
+        _ => None,
+    };
+    let any = run.records[..whole].iter().filter_map(has).max();
+    let own = run
+        .records
+        .iter()
+        .filter(|record| record.node == Some(node));
+    let own = own.filter_map(has).max();
     Stalled {
         below,
         at,
         past,
         said: said.count(),
         stood: ended - began,
+        applied: [any, own].map(Option::unwrap_or_default),
         run,
     }
 }

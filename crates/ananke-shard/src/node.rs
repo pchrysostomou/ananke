@@ -376,6 +376,12 @@ pub enum ApplyWork {
         /// The sender of its snapshot.
         from: ServerId,
     },
+    /// The replica stood still at a `Merge`, and an install has brought it past that. What stands
+    /// before this was named by the core that the install replaced, and is passed over as long as
+    /// the replica stands still. What comes behind it the new core names, which begins right behind
+    /// the snapshot.
+    // D-NNN
+    PastTheMerge,
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
     ///
     /// D-043's *re*take — a fresh checkpoint even at the recorded index, because the
@@ -1750,9 +1756,9 @@ mod tests {
                     Job::Entries(entries.iter().map(|entry| entry.index).collect())
                 }
                 ApplyWork::Merge { entry, .. } => Job::Entries(vec![entry.index]),
-                ApplyWork::AsksForRight { .. } | ApplyWork::HeldForInstall { .. } => {
-                    Job::Entries(Vec::new())
-                }
+                ApplyWork::AsksForRight { .. }
+                | ApplyWork::HeldForInstall { .. }
+                | ApplyWork::PastTheMerge => Job::Entries(Vec::new()),
                 ApplyWork::Take => Job::Take,
                 ApplyWork::Record => Job::Record,
             }
