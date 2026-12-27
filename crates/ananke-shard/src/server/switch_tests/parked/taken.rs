@@ -140,8 +140,9 @@ fn put_behind() -> Command {
     }
 }
 
-/// Three requests wait in R's replica: a write whose entry is above the freeze, one whose entry a
-/// snapshot brought, and a read. Another client asks R for a key all the time.
+/// Four requests wait in R's replica: a write whose entry is above the freeze, one whose entry a
+/// snapshot brought, one that this replica proposed twice, and a read. Another client asks R for a
+/// key all the time.
 pub(super) fn clients_wait(host: &ServerHost<SimEnv>, local: &Queue<Local>, env: &SimEnv) {
     let replica = host.replica(R).expect("R's replica");
     let mut replica = lock(&replica);
@@ -155,6 +156,20 @@ pub(super) fn clients_wait(host: &ServerHost<SimEnv>, local: &Queue<Local>, env:
         };
         replica.pending.insert(index, waits);
     }
+    // Another leader's entry had the first one's place in this replica's log, so a copy was proposed
+    // again, above the freeze. But a server that had the first entry led later, and it committed
+    // there. A snapshot brought that. It ends the log, and whoever waits goes on waiting.
+    let waits = Waiting {
+        term: TERM,
+        from: at(6),
+        client: 6,
+        seq: 4,
+        generation: 1,
+    };
+    replica.pending.insert(BEFORE + 2, waits);
+    let mut places = once::Places::of((BEFORE, TERM - 1));
+    places.again((BEFORE + 2, TERM), BEFORE - 1);
+    replica.proposed.insert((6, 4), places);
     let get = |client, seq| Request {
         client,
         seq,
@@ -668,10 +683,10 @@ fn a_snapshot_of_l_from_below_the_merge_does_not_undo_it() {
 }
 
 /// Whoever waits for an answer of R when its core goes hears of L, once: the write above the freeze
-/// and the read. Of the write that a snapshot brought nothing is said, since it took effect. A
-/// client that asks R meanwhile is answered every time. From the first answer that names L on, each
-/// one does, also to what waited behind R's held core: the node never says again that R has no
-/// leader here.
+/// and the read. Of the write that a snapshot brought nothing is said, since it took effect. Nor is
+/// anything said of the write that was proposed twice, since its first entry may have. A client that
+/// asks R meanwhile is answered every time. From the first answer that names L on, each one does,
+/// also to what waited behind R's held core: the node never says again that R has no leader here.
 // D-195: a range that has gone is not one that is being made.
 #[test]
 fn whoever_waits_for_the_range_that_was_taken_in_is_told_of_the_other() {
@@ -686,6 +701,11 @@ fn whoever_waits_for_the_range_that_was_taken_in_is_told_of_the_other() {
     };
     assert_eq!(of(8), [(1, refused.clone())]);
     assert_eq!(of(9), [(3, refused.clone())]);
+    assert_eq!(
+        of(6),
+        [],
+        "a write that may have taken effect at the freeze is not refused"
+    );
     let mut asked = of(7);
     asked.sort_by_key(|(seq, _)| *seq);
     assert_eq!(asked.len() as u64, ASKED, "each has one answer");

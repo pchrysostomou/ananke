@@ -152,13 +152,19 @@ fn applied(start: Start, entries: &[Merging]) -> Left {
 
 /// [`applied`], for any commands.
 fn applied_commands(start: Start, commands: Vec<Command>) -> Left {
+    let entries = commands.iter().map(|one| Payload::Command(one.encode()));
+    applied_payloads(start, entries.collect())
+}
+
+/// [`applied`], for any entries.
+fn applied_payloads(start: Start, entries: Vec<Payload>) -> Left {
     let mut sim = Sim::new(SimConfig::new(11));
     let node = sim.add_node();
     let env: SimEnv = sim.env(node);
     let out: Arc<Mutex<Option<Left>>> = Arc::default();
     env.clone().spawn("test", {
         let (env, out) = (env.clone(), out.clone());
-        async move { *lock(&out) = Some(run(env, start, commands).await) }
+        async move { *lock(&out) = Some(run(env, start, entries).await) }
     });
     sim.run_for(Duration::from_secs(2));
     let mut left = lock(&out).take().expect("the task comes to its end");
@@ -182,7 +188,7 @@ fn applied_commands(start: Start, commands: Vec<Command>) -> Left {
     left
 }
 
-async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
+async fn run(env: SimEnv, start: Start, payloads: Vec<Payload>) -> Left {
     let range = start.range;
     let prefix = KeyPrefix::group(range.get());
     let (store, _) = RaftStore::open_dir(
@@ -208,13 +214,14 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
         term: 1,
         config: start.at,
     };
+    let replica = Arc::new(Mutex::new(Replica::new()));
     let applier = ServerApplier {
         failed_merges: Mutex::default(),
         env: env.clone(),
         id: ServerId(1),
         sock: Arc::new(sock),
         stores: Arc::new(Mutex::new([(range, store.clone())].into())),
-        replicas: Arc::default(),
+        replicas: Arc::new(Mutex::new([(range, replica.clone())].into())),
         local: Queue::new(),
         snaps: Queue::new(),
         engine_dir: PathBuf::from("/n1"),
@@ -244,11 +251,11 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
         ),
     };
     let entries = (FIRST..)
-        .zip(&commands)
-        .map(|(index, command)| Entry {
+        .zip(payloads)
+        .map(|(index, payload)| Entry {
             term: 1,
             index,
-            payload: Payload::Command(command.encode()),
+            payload,
         })
         .collect();
     applier
@@ -267,7 +274,7 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
     assert_eq!(on_disk, in_the_table, "the table has what the disk has");
     let span = prefix.purpose_span(PURPOSE_ABORTS);
     let version = store.engine().snapshot();
-    let records = store
+    let records: Vec<AbortRecord> = store
         .engine()
         .scan(&span.start[..]..&span.end[..], &version)
         .await
@@ -284,6 +291,11 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
             }
         })
         .collect();
+    let given_up = lock(&replica).given_up.clone();
+    assert_eq!(
+        given_up, records,
+        "the coordinator's list has what the disk has"
+    );
     Left {
         said: Vec::new(),
         held: on_disk,
@@ -684,6 +696,57 @@ fn a_merge_that_passes_every_check_writes_nothing_where_the_node_has_no_r() {
     assert_eq!(left.said, expected);
     assert_eq!(left.held, Some(here(merging(FIRST))));
     assert_eq!((left.records, left.applied), (Vec::new(), FIRST));
+}
+
+/// By `since` a range refuses every copy of a write from before its last merge (SHARD.md §3). So it stays as
+/// that merge set it through whatever changes the range later: the next attempt and its abort, a
+/// freeze and its end, a change of voters, and a split, whose left half is the range from then on.
+// D-NNN
+#[test]
+fn since_stays_through_every_later_change_of_a_range() {
+    let merged = |state| RangeDescriptor {
+        since: GENERATION - 1,
+        ..here(state)
+    };
+    let live = merged(RangeState::Live);
+    let plain = Configuration::of(&[1, 2, 4].map(ServerId));
+    let joint = Configuration {
+        new_voters: Some(plain.voters.clone()),
+        ..Configuration::of(&voters())
+    };
+    let moved = RangeDescriptor {
+        generation: GENERATION + 1,
+        voters: plain.voters.clone(),
+        ..live.clone()
+    };
+    let half = RangeDescriptor {
+        generation: GENERATION + 2,
+        end: user_key(b"k3"),
+        ..moved.clone()
+    };
+    let split = Command::Split {
+        key: Bytes::from_static(b"k3"),
+        right: 8,
+    };
+    let entry = |command: Command| Payload::Command(command.encode());
+    let steps = [
+        (entry(begin().command()), merged(merging(FIRST))),
+        (entry(abort(FIRST).command()), live.clone()),
+        (entry(subsume().command()), merged(frozen(FIRST + 2))),
+        (entry(unfreeze(FIRST + 2).command()), live.clone()),
+        (Payload::Config(joint), live.clone()),
+        (Payload::Config(plain), moved),
+        (entry(split), half),
+    ];
+    for (last, (entry, expected)) in steps.iter().enumerate() {
+        let start = Start {
+            held: Some(live.clone()),
+            ..Start::at(RangeState::Live)
+        };
+        let entries = steps[..=last].iter().map(|(entry, _)| entry.clone());
+        let left = applied_payloads(start, entries.collect());
+        assert_eq!(left.held.as_ref(), Some(expected), "after {entry:?}");
+    }
 }
 
 /// The operator's request and the read are no entry of a merge.

@@ -12,8 +12,8 @@
 //! between an apply and its record, and then a later record has the value.
 // D-NNN
 
-use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
+use ananke_env::{RangeState, TraceEvent};
 use ananke_raft::steps::Map;
 
 use crate::invariants::Descriptors;
@@ -94,14 +94,40 @@ impl Applies {
                 range,
                 applied,
                 generation,
+                state,
                 ..
             } => {
                 if let Some(node) = node {
                     self.applied.insert((node, *range), *applied);
                 }
+                // A crash can cut the freeze's own record on every node. The next start states it.
+                if let RangeState::Subsumed {
+                    into, begun, index, ..
+                } = state
+                {
+                    let freeze = (*into, *begun, *generation);
+                    self.freezes.entry((*range, *index)).or_insert(freeze);
+                }
                 let highest = self.highest.entry(*range).or_default();
                 *highest = (*highest).max(*generation);
                 self.nothing_after(*range);
+            }
+            // A snapshot can make a node's replica of R behind the freeze. No entry of R applies there
+            // then, and no descriptor is traced: its creation alone says how far it has come.
+            TraceEvent::RangeCreated {
+                range, floor_index, ..
+            } => {
+                if let Some(node) = node {
+                    self.applied.insert((node, *range), *floor_index);
+                }
+            }
+            TraceEvent::RaftRecovered {
+                server,
+                range,
+                applied,
+                ..
+            } => {
+                self.applied.insert((*server, *range), *applied);
             }
             TraceEvent::RaftApply {
                 server,
@@ -274,6 +300,24 @@ impl Applies {
         self.first.clone().map_or(Ok(()), Err)
     }
 
+    /// [`Self::verdict`] at the end of a run. A merge that still waits there was never asked about its
+    /// neighbours or its voters, so it is a violation as well.
+    ///
+    /// # Errors
+    ///
+    /// The violation, in words naming it.
+    pub fn ended(&self) -> Result<(), String> {
+        self.verdict()?;
+        let Some(waits) = self.open.first() else {
+            return Ok(());
+        };
+        Err(format!(
+            "node {} took range {} into range {} at index {}, and the trace ends without the spans or \
+             the voters that the merge rests on (SHARD.md §6, step 3)",
+            waits.node, waits.right, waits.left, waits.index
+        ))
+    }
+
     /// The first violation of one precondition, whatever the others found before it.
     ///
     /// # Errors
@@ -286,7 +330,7 @@ impl Applies {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::{Instant, NodeId, RangeCause, RangeState};
+    use ananke_env::{Instant, NodeId, RangeCause};
     use ananke_raft::apply::user_key;
     use bytes::Bytes;
 
@@ -349,6 +393,8 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Wrong {
         Nothing,
+        /// No node has the freeze's own record, and a start states R as frozen.
+        StatedAlone,
         NoFreeze,
         OtherAttempt,
         Gap,
@@ -391,7 +437,7 @@ mod tests {
             index: FROZEN_AT,
         };
         let applied = FROZEN_AT - u64::from(wrong == Wrong::TracedBehind);
-        if wrong != Wrong::NoFreeze {
+        if !matches!(wrong, Wrong::NoFreeze | Wrong::StatedAlone) {
             let event = TraceEvent::RangeSubsumed {
                 range: R,
                 into: L,
@@ -403,7 +449,12 @@ mod tests {
             records.push(record(2, event));
             records.push(shows(2, R, right, (FROZEN_AT, 1), subsumed.clone()));
         }
-        records.push(shows(1, R, right, (applied, 1), subsumed));
+        let state = if wrong == Wrong::NoFreeze {
+            RangeState::Live
+        } else {
+            subsumed
+        };
+        records.push(shows(1, R, right, (applied, 1), state));
         let raised = shows(3, R, right, (FROZEN_AT + 1, 2), RangeState::Live);
         if wrong == Wrong::RaisedBefore {
             records.push(raised.clone());
@@ -441,6 +492,7 @@ mod tests {
         let clauses = [Frozen, Adjacent, SameVoters, NothingAfter, RightApplied];
         let cases = [
             (Wrong::Nothing, None),
+            (Wrong::StatedAlone, None),
             (Wrong::NoFreeze, Some(Frozen)),
             (Wrong::OtherAttempt, Some(Frozen)),
             (Wrong::Gap, Some(Adjacent)),
@@ -465,6 +517,43 @@ mod tests {
         }
     }
 
+    /// A node that had no R gets it by a snapshot, and its replica has then applied as much as the
+    /// snapshot. From the freeze on that is enough for the merge, and from below it is not.
+    // D-NNN
+    #[test]
+    fn a_right_replica_that_a_snapshot_made_has_applied_what_the_snapshot_has() {
+        for (floor, fault) in [
+            (FROZEN_AT - 1, true),
+            (FROZEN_AT, false),
+            (FROZEN_AT + 1, false),
+        ] {
+            let mut records = run(Wrong::Nothing);
+            let of_r = |record: &TraceRecord| {
+                record.node == Some(NodeId::new(1))
+                    && matches!(record.event, TraceEvent::RangeDescriptor { range: R, .. })
+            };
+            let first = records.iter().position(of_r).expect("node 1 shows R");
+            let made = |record: &&TraceRecord| {
+                matches!(record.event, TraceEvent::RangeCreated { range: R, .. })
+            };
+            let mut made = records.iter().find(made).expect("R is made").clone();
+            made.node = Some(NodeId::new(1));
+            if let TraceEvent::RangeCreated {
+                cause, floor_index, ..
+            } = &mut made.event
+            {
+                (*cause, *floor_index) = (RangeCause::Snapshot, floor);
+            }
+            records[first] = made;
+            records.retain(|record| !of_r(record));
+            let checker = fold(&records);
+            let applies = checker.applies();
+            assert_eq!((applies.judged(), applies.open()), (1, 0));
+            let verdict = applies.verdict();
+            assert_eq!(verdict.is_err(), fault, "from {floor}: {verdict:?}");
+        }
+    }
+
     /// What the trace cannot say yet waits: without R's creation nobody knows R's voters.
     // D-NNN
     #[test]
@@ -478,6 +567,9 @@ mod tests {
             (0, 1)
         );
         assert_eq!(checker.applies().verdict(), Ok(()));
+        let ended = checker.ended_of(Fold::MergeApplies);
+        let ended = ended.expect_err("a run that ends here has a merge that was never asked");
+        assert!(ended.starts_with(Fold::MergeApplies.words()), "{ended}");
         for record in &creations {
             checker.push(record);
         }

@@ -449,6 +449,30 @@ mod tests {
         }
     }
 
+    /// The range merges twice, and a client named it in between. Behind the second merge it is that one
+    /// which judges the client's late copy: an effect is a fault, and a refusal is right.
+    #[test]
+    fn a_write_from_between_two_merges_is_judged_by_the_second() {
+        let second = RangeState::Merging {
+            right: RIGHT + 1,
+            right_generation: GAVE - 1,
+            begun: MERGE + 2,
+        };
+        for (effect, fault) in [(APPLIED, true), (FENCED, false)] {
+            let records = [
+                merging(1),
+                grown(1),
+                sends(LEFT, GAVE),
+                descriptor(1, (LEFT, MERGE + 2), b"z", (GAVE, second.clone())),
+                descriptor(1, (LEFT, MERGE + 4), b"zz", (GAVE + 1, RangeState::Live)),
+                proposes(LEFT, MERGE + 5),
+                applies(1, (LEFT, MERGE + 5), effect),
+            ];
+            let expected: &[FenceClause] = if fault { &[TakesNoEffect] } else { &[] };
+            assert_eq!(broken(&records), expected, "{effect:?}");
+        }
+    }
+
     /// A write that no client of the history sent, and an entry without a key, are not judged by the
     /// generation.
     #[test]

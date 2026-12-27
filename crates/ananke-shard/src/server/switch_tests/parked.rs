@@ -6,9 +6,9 @@
 //! every step of it, and after it. Wherever it comes, both ranges go on, and whoever held the core
 //! of R let it go.
 //!
-//! No node proposes a `Merge` yet and a server refuses one from a client, so no cluster can bring
-//! one into a log. Here L's leader is the test, which sends the entry. The attempt that it names is
-//! not L's, so it applies as nothing. What counts is who gets the core of R.
+//! Only a coordinator proposes a `Merge`, and a server refuses one from a client. Here L's leader is
+//! the test, which sends the entry. The attempt that it names is not L's, so it applies as nothing.
+//! What counts is who gets the core of R.
 // D-260: a merge gets the core of R from the `raft` task.
 
 use super::super::collection_tests::dropped_from;
@@ -140,9 +140,20 @@ async fn holding_both(
 ) -> (ServerHost<SimEnv>, ServerApplier<SimEnv>) {
     let (host, applier) = replica(env, 1, &left(), log(L, 0, BEFORE), local).await;
     let beside = lock(&host.stores)[&L].clone();
-    let opened = beside.open_sibling(KeyPrefix::group(R.get())).await;
-    let (store, _) = opened.expect("the store of R opens");
-    let held = first_descriptor(&right());
+    joins(&host, &beside, &right()).await;
+    for range in [L, R] {
+        applier.run(job(range, 0, BEFORE)).await;
+    }
+    while local.remove_first(|_| true).is_some() {}
+    (host, applier)
+}
+
+/// Puts a replica of `range` on the node, in the engine that `beside` is in. Its log has the entries up to
+/// [`BEFORE`], and none of them has applied.
+async fn joins(host: &ServerHost<SimEnv>, beside: &RaftStore<SimEnv>, range: &Range) {
+    let opened = beside.open_sibling(KeyPrefix::group(range.id.get())).await;
+    let (store, _) = opened.expect("the store of the range opens");
+    let held = first_descriptor(range);
     let mut first = WriteBatch::new();
     first.put(store.prefix().descriptor_key(), held.encode());
     store.engine().write(first, true).await.expect("a write");
@@ -150,7 +161,7 @@ async fn holding_both(
         term: TERM,
         vote: None,
         truncate_from: None,
-        append: log(R, 0, BEFORE),
+        append: log(range.id, 0, BEFORE),
         config: None,
         compact_to: None,
         settled: false,
@@ -161,15 +172,10 @@ async fn holding_both(
         term: TERM,
         config: Configuration::of(&held.voters),
     };
-    lock(&host.stores).insert(R, Arc::new(store));
-    lock(&host.descriptors).insert(R, held);
-    lock(&host.applied).insert(R, applied);
-    lock(&host.replicas).insert(R, Arc::new(Mutex::new(Replica::new())));
-    for range in [L, R] {
-        applier.run(job(range, 0, BEFORE)).await;
-    }
-    while local.remove_first(|_| true).is_some() {}
-    (host, applier)
+    lock(&host.stores).insert(range.id, Arc::new(store));
+    lock(&host.descriptors).insert(range.id, held);
+    lock(&host.applied).insert(range.id, applied);
+    lock(&host.replicas).insert(range.id, Arc::new(Mutex::new(Replica::new())));
 }
 
 /// Server 1's core of `range`.
@@ -707,7 +713,7 @@ fn a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it() {
         let (host, applier) = holding_both(&env, &Queue::new()).await;
         let store = lock(&host.stores)[&L].clone();
         let at = BEFORE + 1;
-        lock(&applier.failed_merges).insert(L, at);
+        applier.stands_still_at(L, at, &store);
         applier.run(job(L, BEFORE, at)).await;
         assert_eq!(store.applied(), BEFORE, "it stands still");
         let snapshot = store.apply(at, WriteBatch::new()).await;
@@ -715,6 +721,91 @@ fn a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it() {
         applier.run(job(L, BEFORE, at + 1)).await;
         assert_eq!(store.applied(), at + 1, "it goes on");
     });
+}
+
+/// A replica of L stands still at a `Merge` and leaves the node. One that comes back from below that entry
+/// applies what its log has: the replica stood still, and not the range.
+// D-NNN
+#[test]
+fn a_replica_that_comes_back_does_not_stand_where_the_one_before_it_stood() {
+    crate::install::tests::on_a_node_with_a_disk(|env| async move {
+        let (host, applier) = holding_both(&env, &Queue::new()).await;
+        let first = lock(&host.stores)[&L].clone();
+        applier.stands_still_at(L, BEFORE + 1, &first);
+        applier.run(job(L, BEFORE, BEFORE + 1)).await;
+        assert_eq!(first.applied(), BEFORE, "it stands still");
+        let span = left().span();
+        let gone = first
+            .engine()
+            .delete_ranges(vec![first.prefix().span(), span.start..span.end]);
+        gone.await.expect("L's keys go");
+        crate::install::leave_the_tables(
+            L,
+            &host.stores,
+            &host.descriptors,
+            &host.applied,
+            &applier.placeholders,
+            &host.switching.open,
+        );
+        joins(&host, &first, &left()).await;
+        let back = lock(&host.stores)[&L].clone();
+        applier.run(job(L, 0, BEFORE)).await;
+        assert_eq!(back.applied(), BEFORE, "it applies its own log");
+    });
+}
+
+/// An entry of L fails, and a `Merge` and a write stand behind it. The node gives that entry's reason, once,
+/// and nothing else. Where no entry failed, a `Merge` behind a gap still says that one is missing.
+// D-NNN
+#[test]
+fn a_merge_behind_an_entry_that_failed_leaves_the_reason_to_it() {
+    let torn = Bytes::from_static(b"torn");
+    let why = RangeDescriptor::decode(torn.clone()).expect_err("no descriptor");
+    let gap = format!("range {}: apply of {} after {BEFORE}", L.get(), BEFORE + 2);
+    for (fails, reason) in [(true, why.to_string()), (false, gap)] {
+        let torn = torn.clone();
+        let run = move |env: SimEnv| async move {
+            let (host, applier) = holding_both(&env, &Queue::new()).await;
+            let store = lock(&host.stores)[&L].clone();
+            let entry = |index, command: Command| Entry {
+                term: TERM,
+                index,
+                payload: Payload::Command(command.encode()),
+            };
+            let merge = ApplyWork::Merge {
+                entry: entry(BEFORE + 2, merge_of(&first_descriptor(&right()))),
+                right: R,
+                held: false,
+            };
+            let mut jobs = vec![merge];
+            if fails {
+                let mut disk = WriteBatch::new();
+                disk.put(store.prefix().descriptor_key(), torn);
+                store.engine().write(disk, true).await.expect("a write");
+                let abort = Command::MergeAbort {
+                    right: R.get(),
+                    begun: BEGUN,
+                };
+                jobs.insert(0, ApplyWork::Entries(vec![entry(BEFORE + 1, abort)]));
+                jobs.push(ApplyWork::Entries(vec![entry(BEFORE + 3, put())]));
+            }
+            for work in jobs {
+                applier.run(ApplyJob { range: L, work }).await;
+            }
+            assert_eq!(store.applied(), BEFORE, "nothing applies");
+        };
+        let ((), trace) = crate::install::tests::on_a_node_with_a_disk(run);
+        let said = trace.iter().filter_map(|record| match &record.event {
+            TraceEvent::RaftServerFailed { reason, .. } => Some(reason.clone()),
+            TraceEvent::RangeMergeStalled { .. } => Some("stalled".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            said.collect::<Vec<_>>(),
+            [reason],
+            "an entry fails: {fails}"
+        );
+    }
 }
 
 /// A split of L stands right before the `Merge` and makes the range that the entry takes in. R's

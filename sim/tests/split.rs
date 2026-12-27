@@ -1671,7 +1671,7 @@ fn directed(report: &split::UnheldClient, name: &str) -> Directed {
 }
 
 /// The share of the runs built, in percent, that a network's writes and gets must return
-/// on at the premerge tier and above, where a thousand seeds support a rate (CLAUDE.md):
+/// on at the premerge tier and above, where a thousand seeds support a rate (CONTRIBUTING.md):
 /// well under what D-195's tree measured at a thousand seeds, T1's lossless and duplicated
 /// runs returning on all, T1's lossy writes on 76 % and gets on 99 %, and T2's lossy writes
 /// on 55 % and gets on 98 %, a write having 60 ms for every hop.
@@ -2020,7 +2020,7 @@ fn a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed(
 }
 
 /// The share of the seeds, in percent, on which node 1 must lead P in T5 at the premerge
-/// tier and above, where a thousand seeds support a rate (CLAUDE.md): the seeds where
+/// tier and above, where a thousand seeds support a rate (CONTRIBUTING.md): the seeds where
 /// `ClientRetriesRefuser` is caught, held well under the rate D-195's tree measured, 334
 /// of a thousand seeds (33.4 %).
 // D-195
@@ -2174,7 +2174,7 @@ fn a_copy_of_the_write_at_the_leader_while_node_4_refuses_the_write_takes_effect
 
 /// The share of the seeds, in percent, on which `ClientKeepsSeqPastPending` must take
 /// effect twice in T6 at the premerge tier and above, where a thousand seeds support a
-/// rate (CLAUDE.md): held under the rate D-195's tree measured, every one of a thousand
+/// rate (CONTRIBUTING.md): held under the rate D-195's tree measured, every one of a thousand
 /// seeds.
 // D-195
 const T6_FLOOR: usize = 90;

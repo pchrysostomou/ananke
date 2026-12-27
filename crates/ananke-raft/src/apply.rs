@@ -878,8 +878,8 @@ pub async fn apply_command<E: Environment>(
         // `bare` has taken the generation off, and the form does not nest.
         | Some(Command::WriteAt { .. })
         | Some(Command::MoveReplica { .. })
-        // The range layer applies a merge's entries itself, and no server proposes `Merge` yet
-        // (D-240, D-259). This is the one-group server's, which refuses them all.
+        // The range layer applies a merge's entries itself (D-240, D-259). This is the one-group
+        // server's, which refuses them all.
         | Some(Command::MergeBegin { .. })
         | Some(Command::Subsume { .. })
         | Some(Command::Merge { .. })

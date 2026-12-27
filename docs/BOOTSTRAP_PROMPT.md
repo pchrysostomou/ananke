@@ -1229,7 +1229,7 @@ Move completion, collection and the policy that drains replicas follow.
   approved in advance by the owner's ruling of 2026-09-25); the branch-side merges of
   `main` into #130's and #131's branches (2c9b667, f5a13d8, 894765c) resolved
   DECISIONS.md's conflict by dropping them, and `main` carried the loss from 03be2da and
-  3a6d06b on, while the code, `CLAUDE.md` and `scripts/premerge.sh` went on citing D-092
+  3a6d06b on, while the code, the working agreements and `scripts/premerge.sh` went on citing D-092
   and D-094 (D-093 is cited only by D-095's and D-096's numbering paragraphs). D-092 and
   D-093 are taken from 0477456 (#129's merge; f9fdb0f's text is byte-identical), D-094
   from 2c9b667 (#130's merged tip; 03be2da's text is byte-identical). The same merges
@@ -1503,7 +1503,7 @@ Move completion, collection and the policy that drains replicas follow.
   `LeaseTrustsTheClock`, the membership scenario's elections while joint and its reverts)
   and every rate line still prints at the premerge. **Measured back to back on this
   container** (4-core Xeon, D-070): **1 760 s before, 966 s after, 45 % saved**, the raft binary 764 s to 84 s and the node binary unchanged to the second; the moved sweeps print their count as 100 and every rate line still prints. The gate, CI and the nightly are
-  untouched; CLAUDE.md says where a released phase's thousand-seed assertions run.
+  untouched; the working agreements say where a released phase's thousand-seed assertions run.
 
 - Merge update (2026-09-24): PR #109 (`phase-3-stage-b-stream-variants`, PROPOSED
   D-086, carrying #123's D-089 and D-091) merged `origin/main` at c178682 under the
@@ -1868,7 +1868,7 @@ Move completion, collection and the policy that drains replicas follow.
   engine does no work (PR #28), and D-045, a variant is a set, with D-046, the
   sweep's safety re-check keeps its state (PR #29).
 - Pinned-seed audit (2026-09-12), PR #30, branch `phase-2-pinned-audit` off main at
-  `14c3e17`: CLAUDE.md now requires a pinned seed to assert its
+  `14c3e17`: the working agreements now require a pinned seed to assert its
   mechanism, never just green. Every pinned seed (164, 385, 680, 687, 5909, 6325,
   7381) asserts it through trace predicates on `sim::raft::Report`; 680 and the
   D-042 reset on 5909 reach their situation today, and the rest assert its
@@ -2007,7 +2007,7 @@ Move completion, collection and the policy that drains replicas follow.
   `RAFT-FORMAT` record read before anything writes, the format checked before lost
   state, older and newer versions refused naming both. D-061 is the owner's rule of
   2026-09-15: a variant caught on under 5 % of seeds asserts its catch at the
-  thousand-seed tier, never at the gate's twenty (CLAUDE.md), with the audit of every
+  thousand-seed tier, never at the gate's twenty (CONTRIBUTING.md), with the audit of every
   such assertion; it moved the lease's stale read, the WAL's betrayed cut, the
   membership scenario's election while joint, `RefusalNotDurable` (D-056) and
   `reverts_to_a_prefix` (D-058). The layout commit moved every Raft schedule and every
@@ -2084,7 +2084,7 @@ Move completion, collection and the policy that drains replicas follow.
   snapshots on one schedule, a studio metric for stream health, RAFT.md §5's
   Figure 8 driver touch-up, and an operator mechanism to retire a removed server.
   Issues #22 (D-031) and #25 (D-046) are closed with their resolving commits.
-- Fault-model tests follow the CLAUDE.md pattern: a known-buggy variant the sweep
+- Fault-model tests follow CONTRIBUTING.md's pair rule: a known-buggy variant the sweep
   must catch beside the correct one it must pass (`Journal::sync_dir_on_rotate`,
   `wal::Variant`).
 - Phase 1 gate record: `FsFaults::p_bitrot` flips one bit per block per crash

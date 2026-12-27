@@ -1,7 +1,7 @@
 //! A node that crashes while a `Merge` takes R into L, and starts again from its disk (SHARD.md §6,
-//! step 3). It is one of three whole servers. No server proposes a `Merge` yet. The test puts one into
-//! L's log on each while all are down, with the states of both ranges that come before it, and L's
-//! next leader commits it.
+//! step 3). It is one of three whole servers. No coordinator proposes the `Merge` here: the test puts
+//! it into L's log on each while all are down, with the states of both ranges that come before it,
+//! and L's next leader commits it.
 // D-NNN
 
 use ananke_env::NodeId;

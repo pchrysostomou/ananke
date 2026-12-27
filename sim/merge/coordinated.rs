@@ -183,7 +183,7 @@ impl Pair {
 
     /// Every node fails and starts again on what its disk holds, one after the other. Each has a second
     /// for it, in which the three of them elect.
-    fn each_starts_again(&mut self) {
+    pub(super) fn each_starts_again(&mut self) {
         for (node, config) in self.cluster.nodes.clone() {
             self.cluster.sim.crash(node);
             self.cluster.sim.restart(node);
@@ -286,7 +286,7 @@ pub fn first_merge(seed: u64) -> Attempt {
 impl Pair {
     /// Runs until the clients have had an answer to an operation of `kind` on every key, asked and answered
     /// from the trace's record `from` on.
-    fn every_key(&mut self, from: usize, kind: impl Fn(&ClientOp) -> bool) {
+    pub(super) fn every_key(&mut self, from: usize, kind: impl Fn(&ClientOp) -> bool) {
         let (mut asked, mut done) = (BTreeMap::new(), BTreeSet::new());
         self.until(from, "an answer on every key", |record| {
             match &record.event {

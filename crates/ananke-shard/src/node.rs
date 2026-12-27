@@ -411,7 +411,7 @@ pub struct NodeConfig {
     pub id: ServerId,
     /// The ticker's interval: one tick steps every core on the node.
     pub tick: Duration,
-    /// The node's known-buggy variants (CLAUDE.md's pair rule).
+    /// The node's known-buggy variants (CONTRIBUTING.md's pair rule).
     pub variants: NodeVariants,
     /// The cores' own, which each core has in its configuration too. The `raft` task reads
     /// one of them here, [`ananke_raft::Variant::LateTicksAfterMessages`]: what it does when it
@@ -2656,7 +2656,7 @@ mod tests {
     /// §4). It is the rule that makes a client of one range wait behind that range's
     /// disk and behind no other's.
     ///
-    /// The pair (CLAUDE.md:52-57): `HeldLocalDropped` is the node that throws a held
+    /// The pair (CONTRIBUTING.md): `HeldLocalDropped` is the node that throws a held
     /// input away instead, and this check catches it — its inputs never reach their
     /// core at all. Nothing downstream can: a client retries and an `Applied` is
     /// superseded, so the node scenario's sweep passes that variant at a thousand
@@ -3275,7 +3275,7 @@ mod tests {
     /// produced after its `Persist` leaves before that core's own persist resolves,
     /// and a core whose disk is quick does not wait for a core whose disk is slow.
     ///
-    /// The pair (CLAUDE.md:52-57): `DeferredFlushedEarly` is the node that treats a
+    /// The pair (CONTRIBUTING.md): `DeferredFlushedEarly` is the node that treats a
     /// core's later outputs as the round's early ones, and this check catches it —
     /// the frame leaves before either persist resolved.
     #[test]
