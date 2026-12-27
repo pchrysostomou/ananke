@@ -50344,6 +50344,89 @@ The four new tests have their rows in the shard list. Each ran alone at 1,000 se
 - *A write of the log that fails* (#425) leaves a hole in its numbers, and the open after it takes that for damage. It needs a disk that
   refuses a write.
 
+## D-267 — A tick that is due goes before the next read (RAFT.md §3, SHARD.md §4, issue #380; after D-215 and D-028)
+
+**Decided 2026-12-28** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**What was wrong.** A server has one task that steps its cores and serves every read itself (D-028, SHARD.md §4). Reads
+come in rows: one event confirms several, or one event after another confirms one. While a row went on the task stepped no
+tick, or between two events let the lot say whether a tick or a read came next. A follower's promise, its election timeout,
+a leader's heartbeats and its check quorum are all counted in ticks. On the node they came late for every range of it, not
+only for the one that was read.
+
+**What was decided.** Both servers do the same (`crates/ananke-raft/src/ticker.rs` and the two loops).
+1. A read that a core has confirmed joins a row. The task serves the row behind the other outputs of that event and before
+   it takes the next one: one read at a time, in the order in which they were confirmed.
+2. When a read's turn comes the loop reads its clock once, and steps every tick that was due by then. What falls due while
+   it does so goes before the next read. So the reads go on also in a server whose ticks take it longer than a tick, and a
+   tick waits for one read at most.
+3. The loop then asks again whether the server leads the range, and the node's also whether the range stands still for a
+   removal, a merge or an install. If it does not lead, or the range stands still, the read is given up: the client hears
+   `NotLeader` with nobody named, and asks the next leader.
+4. The host looks up the store and the descriptor at that turn, at the version that the value is of, as it did before
+   (D-069, D-097). A split that is applied between two reads answers `RangeMismatch`.
+5. The loop as it was is `Variant::ReadsBeforeADueTick`, bit 39, in `RAFT_AS_FOUND` (D-195).
+
+**Why a read may be served behind a tick.** Its index was confirmed after the read had come, by the lease or by a round, and
+the state that it is served from only grows. No tick takes that back. The value and its applied index are of one version.
+
+**Why it is given up when the office has ended.** To serve it would be safe for the same reason. But a core gives up the
+confirmed reads that it still holds when its office ends (`Raft::drop_reads`), and one rule for both is easier to hold.
+A round's sends, persists and applies leave before its reads are served now. So a read is also given up if a later
+message of the round that confirmed it ends the office. Before, it was served. On 1,000 seeds of each sweep below (run
+52189025549) that happened to none of the 1,485,081 reads whose turn came, 391,630 of them in the sharded sweep. A tick
+of the row ended the office before three reads, all in the sweep of one group.
+
+**What cannot come between two reads.** The removal of their range: `Cores::remove` takes only a range that is held, and
+the hold and the removal come as events, of which the task takes none within a row. The hold itself can come. What a range
+held back during a persist is stepped in one event, and the input that holds the range can stand behind the reads there.
+From then on another task takes the range's keys away, and a read could miss them. The loop as it was served those reads
+before it came to the hold.
+
+**What stays as it was.** Every other message waits for the end of a row, and so do the persists that are done. A row of N
+reads holds them up as long as it did; ticks it no longer does. So a leader whose row is longer than its window of check
+quorum, 100 ms, can give up its office with the answers of its followers in the inbox, which is #379. A directed run shows
+it with sixty reads of 4 ms.
+
+**What it changes on the runs.** 1,000 seeds of each sweep, before (run 52188200120) and after (52188217347). A late tick is
+one that was stepped a tick or more after it was due. The time of a read is its client's, from the question to the answer.
+
+| | one group | node sweep | sharded sweep | membership on the node |
+|---|---|---|---|---|
+| late ticks | 1,359, 1,359 | 133, 3 | 298, 81 | 88, 0 |
+| the latest, ms | 66.5, 64.9 | 42.4, 22.8 | 38.9, 22.8 | 38.6, 7.6 |
+| events of a tick or longer | 73, 13 | 248, 7 | 472, 186 | 7, 0 |
+| the longest, ms | 69.0, 74.5 | 44.2, 26.4 | 44.3, 25.9 | 15.1, 8.6 |
+| a read at the median, ms | 19.6, 19.6 | 20.9, 21.0 | 22.1, 22.2 | 15.0, 15.0 |
+| at the 99th of a hundred, ms | 180.6, 181.7 | 218.3, 218.4 | 227.2, 227.5 | 219.7, 220.0 |
+| offices that a tick ended | 4,693, 4,755 | 18,032, 17,952 | 5,384, 5,403 | 5,269, 5,321 |
+| of those with a majority's answers waiting | 1,236, 1,252 | 0, 0 | 0, 0 | 0, 0 |
+
+The one-group server waits for its own disk within the loop, so its ticks are late for another reason and stay so. The last
+line counts every answer of the term that waited, also of followers whose answers do not count (D-049). It is an upper
+bound, and the rule does not move it. #379 is not repaired here.
+
+**What holds it.** Each on every seed of 20, but for the last.
+- *A tick goes before the next read,* one event or several: `every_tick_that_is_due_is_stepped_before_the_next_read`
+  (`crates/ananke-shard/src/node/tests/reads.rs`, a host that is a stand-in), and
+  `a_server_steps_the_ticks_that_are_due_before_each_read_of_a_row` (`crates/ananke-raft/tests/node.rs`, three servers).
+  Under the variant a read of one event goes before a due tick on every seed. Of several events it does so by lot.
+- *A read behind the end of the office is given up:* `a_read_whose_turn_comes_after_the_office_ended_is_given_up` and
+  `a_server_gives_up_the_reads_whose_turn_comes_after_its_office_ended`. Without the question of point 3 each is red.
+- *One whose range stands still:* `a_read_whose_turn_comes_when_its_range_stands_still_is_given_up`, red without it.
+- *One behind a split,* at the real host: `a_read_whose_turn_comes_after_a_split_is_sent_to_the_other_half`
+  (`crates/ananke-shard/src/server/read_row_tests.rs`). `ReadCheckAtReceiptOnly` answers it from the half given away.
+
+With the variant on, 18,400 runs, 200 seeds of each of 92 families, are the base's record for record (runs 52184391995 and
+52186666648).
+
+**Not covered.**
+- The reads that a core holds unconfirmed when its range is removed are answered by nobody: their registrations go with the
+  replica, and the client waits until its own time is over. That is older than this entry.
+- One read that is long by itself holds up everything, ticks too.
+- A leader whose loop is late can still give up its office with a majority's answers in its inbox (#379).
+
 ---
 
-_Next entry: D-267. Add one before implementing anything not covered above._
+_Next entry: D-268. Add one before implementing anything not covered above._

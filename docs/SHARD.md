@@ -517,6 +517,17 @@ groups (Q2, Q14):
   `RaftCommit` in the trace before it is durable, which D-026 keeps from happening even
   under `SendBeforePersist`, "so the trace says what is durable" (DECISIONS.md:832-834).
 
+  A `ReadReady` does not serve its read there and then. The read joins a row, and the task
+  serves the row once the event's other outputs are out and before it takes the next event,
+  one read at a time and in the order in which the cores confirmed them. Before each read it
+  steps every tick that was due when that read's turn came, so a row of reads holds up no
+  heartbeat and no election timeout of the node's ranges, however long it is. When its turn
+  comes the task asks once more whether the node leads the read's range and whether the range
+  stands still for a removal, a merge or an install. If the node does not lead it, or the
+  range stands still, the read is given up, as `ReadDropped` gives one up. The host looks up
+  the descriptor at that turn too, so a split applied meanwhile answers `RangeMismatch` (§3).
+  All other messages wait for the end of the row, as they always did (D-267).
+
   A message for a core whose persist is outstanding is still taken from the inbox, and
   is held for that core, counted against the node's byte bound (Q14); a tick that
   falls due meanwhile is held as one tick. Once the persist resolves, the held messages
