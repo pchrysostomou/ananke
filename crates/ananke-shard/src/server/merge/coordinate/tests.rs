@@ -775,6 +775,69 @@ fn an_attempt_is_completed_once_every_replica_has_the_freeze() {
     }
 }
 
+/// **The coordinator keeps the rules that its node keeps**, and leaves out what a variant leaves out
+/// (`rules_under`). With the voters of the two ranges apart, the request is refused, and an attempt whose R
+/// was read so is given up at once. Not under `MergeDivergentReplicas`: there the request begins an attempt,
+/// and the attempt is completed. While one replica of R has not said that it is frozen, nothing is
+/// proposed. Under `MergeBeforeRightApplied` a majority is enough.
+// D-NNN
+#[test]
+fn a_coordinator_keeps_the_rules_that_its_node_keeps() {
+    let divergent = RangeVariants::of(&[RangeVariant::MergeDivergentReplicas]);
+    let early = RangeVariants::of(&[RangeVariant::MergeBeforeRightApplied]);
+    let low = RangeVariants::of(&[RangeVariant::MergeTakesLeftGeneration]);
+    let elsewhere = vec![ServerId(1), ServerId(2), ServerId(8)];
+    for variants in [RangeVariants::correct(), divergent, early, low] {
+        let mut led = led(WAIT);
+        led.host.range_variants = variants;
+        let moved = |right: RangeDescriptor| RangeDescriptor {
+            voters: elsewhere.clone(),
+            ..right
+        };
+        let request = Command::RequestMerge { right: RIGHT.get() };
+        asked_of(&led.host, &led.core, led.left.range, 1, request.clone());
+        let look = Command::Lookup {
+            key: Bytes::from_static(b"kz"),
+        };
+        let (_, _, seq) = led.one(0, &look);
+        led.answers(4, seq, value(led.right(RangeState::Live).encode()));
+        let (to, _, seq) = led.one(1, &led.status(NO_ATTEMPT));
+        let live = moved(led.right(RangeState::Live));
+        assert!(led.answers(to, seq, stands(&live, false)).is_some());
+        let (begins, _) = asked_of(&led.host, &led.core, led.left.range, 1, request);
+        assert_eq!(begins, variants == divergent, "{variants}: the request");
+
+        led.merges(9);
+        led.tick();
+        let named = |right: RangeDescriptor, applied: &[u64]| {
+            let mut state = lock(&led.host.merges.state);
+            let attempt = state.attempts.get_mut(&(led.left.range, 9));
+            let attempt = attempt.expect("L merges");
+            attempt.applied = applied.iter().map(|on| (ServerId(*on), 5)).collect();
+            attempt.stands.push(Status {
+                right,
+                frozen: true,
+                changing: false,
+                open: false,
+            });
+        };
+        named(led.frozen(9, 5), &[1, 3]);
+        led.tick();
+        let merges = |led: &Led| led.proposal().map(|(_, command)| command == completes(led));
+        let expected = (variants == early).then_some(true);
+        assert_eq!(merges(&led), expected, "{variants}: a majority");
+
+        led.merges(9);
+        lock(&led.host.merges.state).attempts.clear();
+        led.tick();
+        named(moved(led.frozen(9, 5)), &[1, 2, 8]);
+        led.tick();
+        let (_, command) = led.proposal().expect("an end of the attempt");
+        let gives_up = matches!(command, Command::MergeAbort { .. });
+        assert_eq!(gives_up, variants != divergent, "{variants}: {command:?}");
+    }
+}
+
 /// **A `Merge` that the core has not taken when the wait is over** is not appended any more: the leader gives
 /// the attempt up in its place.
 // D-NNN

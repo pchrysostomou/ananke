@@ -31,7 +31,7 @@ use crate::merge::{
 use crate::once::{self, Places};
 use crate::open_splits;
 use crate::range::RangeId;
-use crate::range_variant::RangeVariant;
+use crate::range_variant::{RangeVariant, RangeVariants};
 
 pub(super) mod coordinate;
 #[cfg(test)]
@@ -253,8 +253,9 @@ impl<E: Environment> ServerHost<E> {
         let Command::MergeStatus { left, begun } = command else {
             return None;
         };
+        let rules = rules_under(self.range_variants);
         let mut question = Question::new(*left, *begun, core.term());
-        while let Some(look) = question.next(Some(core.term()), Rules::ALL) {
+        while let Some(look) = question.next(Some(core.term()), rules) {
             match look {
                 LookAt::Freeze => question.saw_freeze(lock(&self.descriptors).get(&range)?),
                 LookAt::Change => question.saw_change(core.changing()),
@@ -317,9 +318,10 @@ impl<E: Environment> ServerHost<E> {
         let own = own.map(RangeDescriptor::decode).transpose()?;
         // Looked at after the trace: a split is on the list before it is traced.
         let open = self.has_a_split_open(range);
+        let rules = rules_under(self.range_variants);
         Ok(own
             .filter(|_| traced)
-            .and_then(|own| question.answer((own, open), Some(question.term), Rules::ALL))
+            .and_then(|own| question.answer((own, open), Some(question.term), rules))
             .map(|status| Standing { status, given_up }))
     }
 }
@@ -377,7 +379,7 @@ impl<E: Environment> ServerApplier<E> {
             .map(|applied| applied.config.clone())
             .unwrap_or_default();
         let effect = match held.filter(|_| !range.is_system()) {
-            Some(held) => effect_of(&held, &at, entry, index, self.merge_rules())?,
+            Some(held) => effect_of(&held, &at, entry, index, rules_under(self.range_variants))?,
             None => None,
         };
         let Some(Effect {
@@ -447,7 +449,7 @@ impl<E: Environment> ServerApplier<E> {
         held_right: bool,
     ) -> io::Result<bool> {
         let right = entry.right.range;
-        let rules = self.merge_rules();
+        let rules = rules_under(self.range_variants);
         super::install::SwitchOrSplit::left_first(&merged.start, &entry.right.start);
         let here = lock(&self.stores)
             .get(&right)
@@ -567,28 +569,29 @@ impl<E: Environment> ServerApplier<E> {
         drop(inside);
         Ok(true)
     }
+}
 
-    /// The rules of a merge that this node keeps: all but those that a variant of §10 leaves out.
-    // D-NNN
-    fn merge_rules(&self) -> Rules {
-        let without = |rules: Rules, variant, rule| match self.range_variants.contains(variant) {
-            true => rules.and_without(rule),
-            false => rules,
-        };
-        let rules = without(
-            Rules::ALL,
-            RangeVariant::MergeDivergentReplicas,
-            Rule::SameVoters,
-        );
-        let rules = without(
-            rules,
+/// The rules of a merge that a node with `variants` keeps: all but those that a variant of §10 leaves
+/// out. The coordinator, the leader's looks and the apply all ask here. A node that broke a rule on one
+/// side alone would be caught by the other side, and the variant would show nothing.
+// D-NNN
+fn rules_under(variants: RangeVariants) -> Rules {
+    [
+        // Every check of the two voter sets: at the request, at the coordinator's reading of R, and at the
+        // apply of `MergeBegin`, `Subsume` and `Merge`.
+        (RangeVariant::MergeDivergentReplicas, Rule::SameVoters),
+        // The coordinator's wait for every replica of R, and the node's own look at its R.
+        (
             RangeVariant::MergeBeforeRightApplied,
             Rule::EveryRightApplied,
-        );
-        without(
-            rules,
+        ),
+        // The merged range's generation above both.
+        (
             RangeVariant::MergeTakesLeftGeneration,
             Rule::HigherGeneration,
-        )
-    }
+        ),
+    ]
+    .into_iter()
+    .filter(|(variant, _)| variants.contains(*variant))
+    .fold(Rules::ALL, |rules, (_, rule)| rules.and_without(rule))
 }

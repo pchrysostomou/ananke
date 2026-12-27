@@ -32,6 +32,7 @@ use ananke_raft::{Command, Outcome, Raft, ServerId};
 use bytes::Bytes;
 
 use super::super::{Local, ServerHost, Target, lock, meta_client};
+use super::rules_under;
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::merge::{
@@ -482,7 +483,7 @@ impl State {
     ///
     /// Its wait counts from this tick, whether this leader began the attempt or found it. The rules
     /// count the wait of one who began it from the first ask, and that is due in this tick too.
-    fn take_up(&mut self, left: &RangeDescriptor, core: &Raft) {
+    fn take_up(&mut self, left: &RangeDescriptor, core: &Raft, rules: Rules) {
         let RangeState::Merging { right, begun, .. } = left.state else {
             return;
         };
@@ -490,7 +491,7 @@ impl State {
         if self.attempts.contains_key(&name) {
             return;
         }
-        if let Some(coordinator) = Coordinator::of(left, true, self.now, Rules::ALL) {
+        if let Some(coordinator) = Coordinator::of(left, true, self.now, rules) {
             let attempt = Attempt {
                 term: core.term(),
                 coordinator,
@@ -766,7 +767,7 @@ impl<E: Environment> ServerHost<E> {
             (&left, core.changing()),
             (&status.right, status.changing, status.open),
             Some(wait.get()),
-            Rules::ALL,
+            rules_under(self.range_variants),
         )
         .map(Some)
         .map_err(|refusal| match refusal {
@@ -808,7 +809,9 @@ impl<E: Environment> ServerHost<E> {
         for range in cores.ranges().filter(|range| !range.is_system()) {
             if let (Some(core), Some(own)) = (led(range), own(range)) {
                 match own.state {
-                    RangeState::Merging { .. } => state.take_up(&own, core),
+                    RangeState::Merging { .. } => {
+                        state.take_up(&own, core, rules_under(self.range_variants));
+                    }
                     RangeState::Subsumed { .. } => self.thaw(state, &own, core),
                     _ => {}
                 }
@@ -854,6 +857,7 @@ impl<E: Environment> ServerHost<E> {
     /// What comes next for one attempt, by the rules.
     fn go_on(&self, state: &mut State, name: (RangeId, Index), core: &Raft) {
         let (range, now) = (name.0, state.now);
+        let rules = rules_under(self.range_variants);
         let left = lock(&self.descriptors).get(&range).cloned();
         let records = self
             .replica(range)
@@ -862,7 +866,7 @@ impl<E: Environment> ServerHost<E> {
             return;
         };
         for status in std::mem::take(&mut attempt.stands) {
-            attempt.coordinator.heard(&status, &left, Rules::ALL);
+            attempt.coordinator.heard(&status, &left, rules);
         }
         let view = View {
             left: &left,
@@ -873,7 +877,7 @@ impl<E: Environment> ServerHost<E> {
             now,
             bound: self.merges.wait.map(NonZeroU64::get),
         };
-        let acts = attempt.coordinator.next(&view, Rules::ALL);
+        let acts = attempt.coordinator.next(&view, rules);
         let under_way = matches!(left.state, RangeState::Merging { begun, .. } if begun == name.1);
         if !under_way && (attempt.freed || acts.is_empty()) {
             return;
@@ -931,6 +935,7 @@ impl<E: Environment> ServerHost<E> {
             return;
         };
         let (now, longest) = (state.now, self.raft.election_ticks.1);
+        let rules = rules_under(self.range_variants);
         let mut thaw = state.thaws.remove(&own.range).unwrap_or_else(|| Thaw {
             term: core.term(),
             freeze: own.state.clone(),
@@ -943,21 +948,19 @@ impl<E: Environment> ServerHost<E> {
         });
         let mut wakes = false;
         let bound = self.merges.wait.map_or(longest, NonZeroU64::get);
-        if thaw.records.is_empty()
-            && merge::ask_is_due(thaw.since, thaw.asked, now, bound, Rules::ALL)
-        {
+        if thaw.records.is_empty() && merge::ask_is_due(thaw.since, thaw.asked, now, bound, rules) {
             thaw.asked = Some(now);
             let here = self
                 .replica(RangeId(into))
                 .map(|replica| lock(&replica).given_up.clone())
                 .unwrap_or_default();
-            if merge::unfreeze_on(own, &here, Rules::ALL).is_some() {
+            if merge::unfreeze_on(own, &here, rules).is_some() {
                 thaw.records = here;
             } else {
                 // One that nobody has answered goes on. An answered one begins with meta again, since
                 // the record can have moved with its key since then.
                 thaw.errands.retain(|errand| errand.want.is_some());
-                for key in merge::keys_to_ask(own, Rules::ALL) {
+                for key in merge::keys_to_ask(own, rules) {
                     let key = user_key_of(&key).map(Bytes::copy_from_slice);
                     if key.is_some() && thaw.errands.iter().all(|errand| errand.key != key) {
                         let mut errand = Errand::new(RangeId(into), None, key);
@@ -968,7 +971,7 @@ impl<E: Environment> ServerHost<E> {
                 }
             }
         }
-        if let Some(unfreeze) = merge::unfreeze_on(own, &thaw.records, Rules::ALL)
+        if let Some(unfreeze) = merge::unfreeze_on(own, &thaw.records, rules)
             && !thaw.proposed
         {
             thaw.errands.clear();
