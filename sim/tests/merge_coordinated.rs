@@ -31,6 +31,13 @@ const SERVES: Duration = Duration::from_secs(3);
 /// of a frozen range asks once in every wait, which is a second here. So the bound has room for one more
 /// question that the network loses, and for two more entries that are sent again after 100 ms.
 const SERVES_WITH_A_LEADER_LOST: Duration = Duration::from_secs(4);
+/// The same where the leader that was lost is back as soon as its range has another one. The most of 1,000
+/// runs was 1.16 s (run 52145787801).
+// D-NNN
+const SERVES_WITH_A_LEADER_BACK: Duration = Duration::from_secs(2);
+/// The same with two neighbours that both ask. The most of 1,000 runs was 0.50 s (run 52145787801).
+// D-NNN
+const SERVES_WITH_TWO_THAT_ASK: Duration = Duration::from_secs(2);
 
 /// From the begin of each attempt, as its coordinator's node applied it, to the proposal of the `Merge` there.
 // D-NNN
@@ -326,7 +333,8 @@ fn holds(shape: Shape, ends: &[&[End]]) -> BTreeMap<Vec<End>, usize> {
     assert_eq!(never.count(), 0, "{shape:?}: a range never served again");
     let within = match shape {
         Shape::Alone => SERVES_COMPLETED,
-        Shape::Lost(..) | Shape::Back(..) => SERVES_WITH_A_LEADER_LOST,
+        Shape::Lost(..) => SERVES_WITH_A_LEADER_LOST,
+        Shape::Back(..) => SERVES_WITH_A_LEADER_BACK,
         _ => SERVES,
     };
     let longest = held.iter().flat_map(|shown| &shown.closed).flatten().max();
@@ -537,8 +545,8 @@ fn a_range_that_merges_to_its_right_is_not_taken_in_from_its_left() {
     assert!(!closed.contains(&None), "a range never served again");
     let longest = closed.iter().flatten().max();
     assert!(
-        longest <= Some(&SERVES),
-        "both ranges served again only after {longest:?}, and not within {SERVES:?}"
+        longest <= Some(&SERVES_WITH_TWO_THAT_ASK),
+        "both ranges served again only after {longest:?}, and not within {SERVES_WITH_TWO_THAT_ASK:?}"
     );
 }
 
