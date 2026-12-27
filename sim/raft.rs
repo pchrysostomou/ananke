@@ -81,7 +81,7 @@ use ananke_env::moirae::{Decoder, Export};
 use ananke_env::sim::{RunHeader, Sim, SimConfig, Trace, TraceRecord};
 use ananke_env::{
     ApplyEffect, ClientOp, ClientResult, Clock, Either, Environment, Instant, MessageId,
-    MismatchAt, Network, NodeId, RangeState, Rng, Socket, TraceEvent, race,
+    MismatchAt, Network, NodeId, Payload, RangeState, Rng, Socket, TraceEvent, race,
 };
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, user_key};
 use ananke_raft::client::{Reply, Request, Response};
@@ -3746,7 +3746,9 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
 /// neither — a client's request, a packet the network mangled — carries none.
 // PROPOSED(D-076): the trace's checks read a batch frame's messages.
 #[must_use]
-pub fn messages_of(payload: &Bytes) -> Vec<(u64, Message)> {
+#[track_caller]
+pub fn messages_of(payload: &Payload) -> Vec<(u64, Message)> {
+    let payload = payload.bytes();
     // The one-group frame is tried first, and the order is not a preference: the two
     // codecs' first bytes collide. A batch frame's version is 1 and `ananke-raft`'s
     // tag 1 is a pre-vote, so a pre-vote frame — 33 bytes of `1 | from | term |
@@ -6976,7 +6978,7 @@ impl Report {
         // in global time, and the bound scales with its rate. The clock is the
         // node's, so every replica on it measures the same bound.
         let bound_for = |server: u64| self.timer_bound(server);
-        let mut payloads: BTreeMap<ananke_env::MessageId, Bytes> = BTreeMap::new();
+        let mut payloads: BTreeMap<ananke_env::MessageId, Payload> = BTreeMap::new();
         // Every set below is keyed by the replica, (range, server), not the server:
         // one node runs a group per range and each has its own election timer
         // (SHARD.md §8).
@@ -7163,16 +7165,16 @@ impl Report {
                     if let Some(server) = server_of(*to)
                         && let Some(payload) = payloads.get(id)
                     {
-                        for (range, message) in messages_of(payload) {
-                            if message.term() < terms.get(&(range, server)).copied().unwrap_or(0) {
+                        for (range, term, kind) in crate::lean::from_leaders(payload) {
+                            if term < terms.get(&(range, server)).copied().unwrap_or(0) {
                                 continue;
                             }
-                            match message {
-                                Message::AppendEntries { .. } => clocks.reset((range, server), at),
-                                Message::InstallSnapshot { .. } if resets.install_snapshot => {
+                            match kind {
+                                "append-entries" => clocks.reset((range, server), at),
+                                "install-snapshot" if resets.install_snapshot => {
                                     clocks.reset((range, server), at);
                                 }
-                                Message::InstallSnapshot { .. } => {
+                                "install-snapshot" => {
                                     *clocks.installs.entry((range, server)).or_default() += 1;
                                 }
                                 _ => {}
@@ -9834,7 +9836,7 @@ impl Report {
         follower: u64,
         since: Instant,
     ) -> usize {
-        let chunks: BTreeMap<ananke_env::MessageId, Bytes> = self
+        let chunks: BTreeMap<ananke_env::MessageId, Payload> = self
             .raft_messages()
             .into_iter()
             .filter_map(|m| match m.message {
@@ -10308,6 +10310,7 @@ pub fn config(seed: u64, schedule: &Schedule) -> SimConfig {
 /// rot: what `sim/shard.rs` runs under too. The run-length hint is each caller's own.
 pub(crate) fn faults_config(seed: u64, bitrot: f64) -> SimConfig {
     let mut config = SimConfig::new(seed);
+    config.lean = crate::lean::chosen();
     config.net.p_drop = 0.05;
     config.net.p_duplicate = 0.05;
     config.net.delay_min = Duration::from_millis(1);
@@ -12710,7 +12713,7 @@ fn install_landing(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bo
         return false;
     }
     let step = Duration::from_millis(5);
-    let mut payloads: BTreeMap<ananke_env::MessageId, Bytes> = BTreeMap::new();
+    let mut payloads: BTreeMap<ananke_env::MessageId, Payload> = BTreeMap::new();
     // Only deliveries from here on count: a done-chunk of some earlier stream
     // must not draw the crash. Sends are scanned a slice further back, so a
     // chunk sent just before the watch began still decodes when it lands.
@@ -12873,7 +12876,7 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
             _ => None,
         })
         .unwrap_or(0);
-    let mut payloads: BTreeMap<ananke_env::MessageId, Bytes> = BTreeMap::new();
+    let mut payloads: BTreeMap<ananke_env::MessageId, Payload> = BTreeMap::new();
     let mut scanned = sim.trace_len();
     for record in sim.trace_from(scanned.saturating_sub(2000)).iter().rev() {
         if let TraceEvent::MessageSent { id, payload, .. } = &record.event {
@@ -12906,7 +12909,7 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
                     if server_of(*to) == Some(victim) && server_of(*from).is_some() =>
                 {
                     if let Some(payload) = payloads.get(id)
-                        && let Ok(frame) = Frame::decode(payload.clone())
+                        && let Ok(frame) = Frame::decode(payload.bytes().clone())
                         && frame.message.term() > term
                     {
                         return true;

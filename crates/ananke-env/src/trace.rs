@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::{Instant, NodeId, TaskId};
+use crate::{Instant, NodeId, Payload, TaskId};
 
 /// Identifies one message from its send to its delivery or drop, within one
 /// environment. Assigned at send; the same id appears on the receiving side, so the
@@ -105,8 +105,9 @@ pub enum TraceEvent {
         from: SocketAddr,
         /// The destination address.
         to: SocketAddr,
-        /// The payload, so the trace can be decoded later; `Bytes` is reference-counted.
-        payload: Bytes,
+        /// The payload, so the trace can be decoded later, or a summary of it where the
+        /// trace is lean (D-NNN).
+        payload: Payload,
     },
     /// A message reached the destination socket's receive queue.
     MessageDelivered {

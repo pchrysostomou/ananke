@@ -23,12 +23,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, MessageId, NodeId, TraceEvent};
+use ananke_env::{Instant, MessageId, NodeId, Payload, TraceEvent};
 use ananke_raft::invariants::{Answer, Checker, Traced};
 use ananke_raft::message::Frame;
 use ananke_raft::node::SINGLE_GROUP;
 use bytes::Bytes;
 
+use crate::lean::kind_of;
 use crate::raft::election_max;
 
 /// How long before a joint entry an answer has to have been delivered to its leader's node for
@@ -49,7 +50,26 @@ struct Sent {
 impl Sent {
     /// `payload` as the server reads it that it reaches. The frame of a one-group server is
     /// tried first ([`crate::raft::messages_of`]).
-    fn read(payload: &Bytes) -> Self {
+    fn read(payload: &Payload) -> Self {
+        let payload = match payload {
+            Payload::Whole(bytes) => bytes,
+            // D-NNN: the summary holds all that an answer says to this check.
+            Payload::Lean(summary) => {
+                let answers = summary.said().filter_map(|said| {
+                    let heard = kind_of(&said) == "append-entries-response" && !said.stale;
+                    heard.then_some(Answer {
+                        group: said.range,
+                        from: said.from,
+                        term: said.term,
+                        incarnation: said.store?,
+                    })
+                });
+                return Self {
+                    named: summary.named(),
+                    answers: answers.collect(),
+                };
+            }
+        };
         let of = |range, frame: &Frame| Answer::of(range, frame.from.0, &frame.message);
         if let Ok(frame) = Frame::decode(payload.clone()) {
             return Self {

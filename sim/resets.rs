@@ -150,8 +150,23 @@ impl Resets {
             match &record.event {
                 TraceEvent::MessageSent {
                     id, to, payload, ..
-                } if !ananke_shard::is_ranged(payload) => {
-                    let Ok(decoded) = ananke_shard::decode(payload) else {
+                } if payload.summary().is_some() => {
+                    // D-NNN: a summary has the number of each message that names one.
+                    let summary = payload.summary().expect("a lean trace");
+                    let Some(leader) = summary.named().or_else(|| server_of(*to)) else {
+                        continue;
+                    };
+                    for said in summary.said() {
+                        let Some(number) = said.store else { continue };
+                        let number = nodes.answers(said.range, said.from, number);
+                        let answers = sent.entry(*id).or_default();
+                        answers.push(((leader, said.range, said.from), number));
+                    }
+                }
+                TraceEvent::MessageSent {
+                    id, to, payload, ..
+                } if !ananke_shard::is_ranged(payload.bytes()) => {
+                    let Ok(decoded) = ananke_shard::decode(payload.bytes()) else {
                         continue;
                     };
                     let to = decoded.to.map(|server| server.0).or_else(|| server_of(*to));

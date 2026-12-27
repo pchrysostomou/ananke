@@ -701,6 +701,7 @@ impl Report {
 #[must_use]
 pub fn config(seed: u64, schedule: &Schedule) -> SimConfig {
     let mut config = SimConfig::new(seed);
+    config.lean = crate::lean::chosen();
     config.net.p_drop = 0.05;
     config.net.p_duplicate = 0.05;
     config.net.delay_min = Duration::from_millis(1);

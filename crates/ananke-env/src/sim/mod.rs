@@ -45,7 +45,7 @@ pub use self::net::{SimNet, SimRecv, SimSocket};
 pub use self::recording::{PanicTrace, SimulationPanic, catch_sim_panic};
 pub use self::rng::SimRng;
 use self::state::{BoxFuture, Shared, SimTask, State};
-use crate::{Decision, Environment, Instant, NodeId, TaskHandle, TraceEvent, WallTime};
+use crate::{Decision, Environment, Instant, NodeId, Payload, TaskHandle, TraceEvent, WallTime};
 
 /// Network fault injection (SPEC.md §1.4).
 #[derive(Clone, Debug)]
@@ -165,6 +165,12 @@ pub struct SimConfig {
     /// records [`TraceEvent::PollBudgetExceeded`] and panics, so a 10k-seed run fails
     /// instead of hanging. Unrelated to `run_length_hint`.
     pub poll_budget: u64,
+    /// What the trace keeps of a frame in the place of its bytes: `None`, the default, keeps
+    /// the bytes. With a function here the trace is *lean*. It keeps what the function makes
+    /// of each frame's bytes, which may still be the bytes, and no
+    /// [`TraceEvent::TaskPolled`]. The run itself is the same.
+    // D-NNN
+    pub lean: Option<fn(&bytes::Bytes) -> Payload>,
 }
 
 impl SimConfig {
@@ -180,6 +186,7 @@ impl SimConfig {
             policy: None,
             run_length_hint: 10_000,
             poll_budget: 100_000,
+            lean: None,
         }
     }
 
@@ -272,6 +279,13 @@ impl RunHeader {
                 .collect(),
             addrs: st.fabric.known.iter().map(|(a, n)| (*a, *n)).collect(),
         }
+    }
+
+    /// Whether the run's trace is lean ([`SimConfig::lean`]).
+    // D-NNN
+    #[must_use]
+    pub fn is_lean(&self) -> bool {
+        self.config.lean.is_some()
     }
 
     /// How the run was scheduled (D-016).
@@ -888,7 +902,9 @@ impl Sim {
             }
             task.polls_at.1 += 1;
             let polls = task.polls_at.1;
-            st.record(Some(node), TraceEvent::TaskPolled { task: id });
+            if st.config.lean.is_none() {
+                st.record(Some(node), TraceEvent::TaskPolled { task: id });
+            }
             if polls > budget {
                 st.record(
                     Some(node),
