@@ -106,7 +106,9 @@ use moirae_sched::Policy;
 use crate::lin::{self, History};
 
 pub mod judged;
+pub mod slow_clock;
 pub use judged::Judged;
+use slow_clock::{Late, cut_from, first_of};
 
 /// How many servers.
 pub const SERVERS: u64 = 3;
@@ -2575,6 +2577,10 @@ pub struct Report {
     pub aimed: Vec<(u64, u64, Instant)>,
     /// What the split arms' admins recorded (D-100).
     pub splits: SplitStats,
+    /// How much longer than its settling time the run went on, for a range that only a server
+    /// with a slow clock can win ([`slow_clock`]).
+    // D-NNN
+    pub went_on: Duration,
 }
 
 /// One client operation that says something of the servers ([`heard`]).
@@ -3031,6 +3037,7 @@ impl Report {
             cluster: Cluster::OneGroup,
             aimed: Vec::new(),
             splits: SplitStats::default(),
+            went_on: Duration::ZERO,
         }
     }
 
@@ -4049,6 +4056,37 @@ struct Electorate {
     /// Whether its able servers state different voters, so that their logs were compared.
     // D-166: a report says what the rule had to judge.
     disputed: bool,
+    /// Its able servers, each with its own configuration in force.
+    // D-NNN: the write bound counts by the clock of a server that can win.
+    standing: Vec<(u64, Voters)>,
+    /// The voters of those configurations that are able.
+    // D-NNN
+    able: BTreeSet<u64>,
+}
+
+/// Per range and server, the terms of a log's entries by their index.
+type Logs = BTreeMap<(u64, u64), BTreeMap<u64, u64>>;
+
+/// The term and the index of the last entry of `log`, in the order a voter compares them.
+fn end_of(log: &BTreeMap<u64, u64>) -> Option<(u64, u64)> {
+    let (&index, &term) = log.last_key_value()?;
+    Some((term, index))
+}
+
+/// Whether `event` is what a node says of who can vote in `range`, or of who its voters are.
+// D-239
+fn says_who_votes(event: &TraceEvent, range: u64) -> bool {
+    match event {
+        TraceEvent::RaftReplicaRefused { range: of, .. }
+        | TraceEvent::RaftRecovered { range: of, .. }
+        | TraceEvent::RaftReseeded { range: of, .. }
+        | TraceEvent::RaftConfig { range: of, .. }
+        | TraceEvent::RangeCreated { range: of, .. }
+        | TraceEvent::RangeRemoved { range: of, .. } => *of == range,
+        // It is every replica's of its node.
+        TraceEvent::RaftRefused { .. } => true,
+        _ => false,
+    }
 }
 
 /// What one replica's log looks like as the trace tells it, and whether the
@@ -4524,19 +4562,7 @@ impl Report {
         let mut before = up(&self.records[..after]);
         let mut back = None;
         for (at, record) in self.records.iter().enumerate().skip(after) {
-            // What a node says of who can vote in a range, and of who its voters are.
-            let of = match &record.event {
-                TraceEvent::RaftReplicaRefused { range, .. }
-                | TraceEvent::RaftRecovered { range, .. }
-                | TraceEvent::RaftReseeded { range, .. }
-                | TraceEvent::RaftConfig { range, .. }
-                | TraceEvent::RangeCreated { range, .. }
-                | TraceEvent::RangeRemoved { range, .. } => *range,
-                // It is every replica's of its node.
-                TraceEvent::RaftRefused { .. } => range,
-                _ => continue,
-            };
-            if of == range {
+            if says_who_votes(&record.event, range) {
                 let now = up(&self.records[..=at]);
                 if now && !before {
                     back = Some(record.at);
@@ -4780,11 +4806,14 @@ impl Report {
                     .iter()
                     .map(|&voter| (voter, unable(range, voter)))
                     .collect();
+                let voters = servers.iter().flat_map(|(_, voters)| voters.all());
                 let electorate = Electorate {
                     live,
                     impaired,
                     why,
                     disputed: disputed.contains(&range),
+                    able: voters.filter(|&voter| able(range, voter)).collect(),
+                    standing: servers,
                 };
                 (range, electorate)
             })
@@ -4807,8 +4836,16 @@ impl Report {
         if ranges.is_empty() {
             return BTreeMap::new();
         }
-        // Each replica's entries: their terms, by index.
-        let mut logs: BTreeMap<(u64, u64), BTreeMap<u64, u64>> = BTreeMap::new();
+        let mut logs = BTreeMap::new();
+        Self::follow_logs(&mut logs, records, ranges);
+        logs.into_iter()
+            .filter_map(|(replica, log)| Some((replica, end_of(&log)?)))
+            .collect()
+    }
+
+    /// What `records` do to the logs of `ranges`: each replica's entries, their terms by index.
+    // D-NNN: read record by record too, for the clock that the write bound counts by.
+    fn follow_logs(logs: &mut Logs, records: &[TraceRecord], ranges: &BTreeSet<u64>) {
         for record in records {
             match &record.event {
                 TraceEvent::RaftAppend {
@@ -4874,12 +4911,6 @@ impl Report {
                 _ => {}
             }
         }
-        logs.into_iter()
-            .filter_map(|(replica, log)| {
-                let (&index, &term) = log.last_key_value()?;
-                Some((replica, (term, index)))
-            })
-            .collect()
     }
 
     /// Whether every range of the run has a majority that can still elect a leader
@@ -5464,20 +5495,34 @@ impl Report {
     // PROPOSED(D-086): the fold is readable on its own, so a wedge is attributed.
     // PROPOSED(D-121): the keys and the halves are read through the range serving them.
     pub fn liveness(&self) -> Result<(), String> {
+        first_of(self.late_writes())
+    }
+
+    /// All that [`Report::liveness`] finds, in its order.
+    // D-NNN
+    pub(crate) fn late_writes(&self) -> Vec<Late> {
         let live = self.ranges_with_a_majority_up();
         if live.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
         let splits = self.splits_taken();
-        let asked = self.every_key_written_after_the_heal(&live, &splits)?;
-        self.ranges_recovered(&live, &splits)?;
+        let (asked, mut late) = self.every_key_written_after_the_heal(&live, &splits);
+        late.extend(self.ranges_recovered(&live, &splits));
         if asked == 0 {
-            return Err(format!(
+            late.push(self.nothing_written(live));
+        }
+        late
+    }
+
+    /// The clients wrote nothing after the last heal, though each range of `live` could serve.
+    fn nothing_written(&self, live: BTreeSet<u64>) -> Late {
+        Late {
+            of: live,
+            why: format!(
                 "liveness: no client write completed after the last heal at {:?}",
                 self.last_heal
-            ));
+            ),
         }
-        Ok(())
     }
 
     /// [`Report::liveness`]'s per-range answer: the arms it asks of the ranges, in its
@@ -5498,7 +5543,7 @@ impl Report {
         if live.is_empty() {
             return Ok(());
         }
-        self.ranges_recovered(&live, &self.splits_taken())
+        first_of(self.ranges_recovered(&live, &self.splits_taken()))
     }
 
     /// The per-range arms of [`Report::liveness`], shared with
@@ -5511,20 +5556,21 @@ impl Report {
         &self,
         live: &BTreeSet<u64>,
         splits: &[(u64, u64, Bytes, Instant)],
-    ) -> Result<(), String> {
-        self.recovery_from_the_heal(live)?;
+    ) -> Vec<Late> {
+        let mut late = self.recovery_from_the_heal(live, splits);
         let cut: BTreeSet<u64> = splits
             .iter()
             .flat_map(|(parent, right, _, _)| [*parent, *right])
             .collect();
-        self.recovery_from_the_first_call(live, splits, |range| cut.contains(&range))
+        late.extend(self.recovery_from_the_first_call(live, splits, |range| cut.contains(&range)));
+        late
     }
 
     /// The per-key reading of the write bound: every key some client wrote after the heal
     /// whose range serving it at the run's end ([`Report::serving_at`]) is in `live`, its
     /// slowest post-heal write from its own call within the bound, and a key whose
     /// post-heal writes all stayed pending the wedge ([`Report::writes_after_heal_by_key`]).
-    /// The number of keys asked, or the first violation.
+    /// The number of keys asked, and what is late.
     // PROPOSED(D-071): the write bound is asked per key.
     // D-113: asked where the range serving the key at the end has a majority.
     // PROPOSED(D-121): on every run, and not only the sharded sweep's.
@@ -5532,31 +5578,36 @@ impl Report {
         &self,
         live: &BTreeSet<u64>,
         splits: &[(u64, u64, Bytes, Instant)],
-    ) -> Result<usize, String> {
+    ) -> (usize, Vec<Late>) {
         let bound = election_max() * LIVENESS_TIMEOUTS;
         let mut asked = 0usize;
+        let mut late = Vec::new();
         for (key, took) in self.writes_after_heal_by_key() {
-            if !live.contains(&self.serving_at(splits, &key, self.ended)) {
+            let range = self.serving_at(splits, &key, self.ended);
+            if !live.contains(&range) {
                 continue;
             }
             asked += 1;
-            let key = String::from_utf8_lossy(&key).into_owned();
-            match took {
-                Some(took) if took <= bound => {}
-                Some(took) => {
-                    return Err(format!(
-                        "liveness: the slowest client write to {key} after the last heal took {took:?} from its own call, over {bound:?}"
-                    ));
+            let of = BTreeSet::from([range]);
+            let name = String::from_utf8_lossy(&key).into_owned();
+            let why = match took {
+                Some(took) if took <= bound => continue,
+                Some(_) => {
+                    let Some(took) = self.slowest_over_the_bound(&key, &of) else {
+                        continue;
+                    };
+                    format!(
+                        "liveness: the slowest client write to {name} after the last heal took {took:?} from its own call, over {bound:?}"
+                    )
                 }
-                None => {
-                    return Err(format!(
-                        "liveness: no client write to {key} completed after the last heal at {:?}",
-                        self.last_heal
-                    ));
-                }
-            }
+                None => format!(
+                    "liveness: no client write to {name} completed after the last heal at {:?}",
+                    self.last_heal
+                ),
+            };
+            late.push(Late { of, why });
         }
-        Ok(asked)
+        (asked, late)
     }
 
     /// The recovery time proper (D-076): per range of [`Report::key_range`] with a majority
@@ -5566,33 +5617,40 @@ impl Report {
     /// (`Report::first_write_was_asked_late`).
     // PROPOSED(D-076): the recovery time proper is asked per range.
     // D-113: read beside the per-range arm from the first call.
-    fn recovery_from_the_heal(&self, live: &BTreeSet<u64>) -> Result<(), String> {
+    fn recovery_from_the_heal(
+        &self,
+        live: &BTreeSet<u64>,
+        splits: &[(u64, u64, Bytes, Instant)],
+    ) -> Vec<Late> {
         let bound = election_max() * LIVENESS_TIMEOUTS;
+        let mut late = Vec::new();
         for (range, took) in self.writes_after_heal_by_starting_range() {
             if !live.contains(&range) {
                 continue;
             }
-            match took {
-                Some(took) if took <= bound => {}
+            // Any range that serves a part of this span could complete the write.
+            // D-NNN
+            let of = cut_from(splits, range);
+            let why = match took {
+                Some(took) if took <= bound => continue,
+                // D-NNN
+                Some(took) if self.in_time(&of, self.last_heal, self.last_heal + took) => continue,
                 // D-235
-                Some(took) if self.first_write_was_asked_late(range, took) => {}
-                Some(took) => {
-                    return Err(format!(
-                        "liveness: range {range} took {took:?} after the last heal to complete a client write, over {bound:?}"
-                    ));
-                }
+                Some(took) if self.first_write_was_asked_late(range, took) => continue,
+                Some(took) => format!(
+                    "liveness: range {range} took {took:?} after the last heal to complete a client write, over {bound:?}"
+                ),
                 // A range every one of whose post-heal writes stayed pending is
                 // already the per-key reading's wedge, key by key; this arm is here
                 // so the two readings cannot disagree about what pending means.
-                None => {
-                    return Err(format!(
-                        "liveness: no client write to range {range} completed after the last heal at {:?}",
-                        self.last_heal
-                    ));
-                }
-            }
+                None => format!(
+                    "liveness: no client write to range {range} completed after the last heal at {:?}",
+                    self.last_heal
+                ),
+            };
+            late.push(Late { of, why });
         }
-        Ok(())
+        late
     }
 
     /// Whether it was the clients that made `range`'s first write after the last heal late,
@@ -5668,6 +5726,11 @@ impl Report {
             .filter(|(range, took)| {
                 live.contains(range)
                     && *took > bound
+                    && !self.in_time(
+                        &cut_from(&self.splits_taken(), *range),
+                        self.last_heal,
+                        self.last_heal + *took,
+                    )
                     && self.first_write_was_asked_late(*range, *took)
             })
             .collect()
@@ -5686,30 +5749,34 @@ impl Report {
         live: &BTreeSet<u64>,
         splits: &[(u64, u64, Bytes, Instant)],
         asked: impl Fn(u64) -> bool,
-    ) -> Result<(), String> {
+    ) -> Vec<Late> {
         let bound = election_max() * LIVENESS_TIMEOUTS;
+        let mut late = Vec::new();
         for (range, recovery) in self.recoveries_by(splits) {
             if !live.contains(&range) || !asked(range) {
                 continue;
             }
-            match recovery.first_completed {
+            let of = BTreeSet::from([range]);
+            let why = match recovery.first_completed {
                 Some(completed) => {
-                    let took = completed.duration_since(recovery.first_call.max(self.last_heal));
-                    if took > bound {
-                        return Err(format!(
-                            "liveness: range {range} took {took:?} from its first client write after the last heal to complete one, over {bound:?}"
-                        ));
+                    let from = recovery.first_call.max(self.last_heal);
+                    // D-NNN
+                    if self.in_time(&of, from, completed) {
+                        continue;
                     }
+                    let took = completed.duration_since(from);
+                    format!(
+                        "liveness: range {range} took {took:?} from its first client write after the last heal to complete one, over {bound:?}"
+                    )
                 }
-                None => {
-                    return Err(format!(
-                        "liveness: no client write to range {range} completed after the last heal at {:?}",
-                        self.last_heal
-                    ));
-                }
-            }
+                None => format!(
+                    "liveness: no client write to range {range} completed after the last heal at {:?}",
+                    self.last_heal
+                ),
+            };
+            late.push(Late { of, why });
         }
-        Ok(())
+        late
     }
 
     /// The range serving `key` where the run stopped: [`Report::key_range`]'s, then every
@@ -5819,14 +5886,20 @@ impl Report {
     // D-113: the write bound per range the run ended with.
     // PROPOSED(D-121): its arms shared with `liveness`, which asks them of a split's halves.
     pub fn liveness_by_final_range(&self) -> Result<(), String> {
+        first_of(self.late_writes_by_final_range())
+    }
+
+    /// All that [`Report::liveness_by_final_range`] finds, in its order.
+    // D-NNN
+    pub(crate) fn late_writes_by_final_range(&self) -> Vec<Late> {
         let live = self.ranges_with_a_majority_up();
         if live.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
         let splits = self.splits_taken();
-        let asked = self.every_key_written_after_the_heal(&live, &splits)?;
-        self.recovery_from_the_first_call(&live, &splits, |_| true)?;
-        self.recovery_from_the_heal(&live)?;
+        let (asked, mut late) = self.every_key_written_after_the_heal(&live, &splits);
+        late.extend(self.recovery_from_the_first_call(&live, &splits, |_| true));
+        late.extend(self.recovery_from_the_heal(&live, &splits));
         let touched: BTreeSet<u64> = self
             .history
             .ops
@@ -5834,12 +5907,9 @@ impl Report {
             .map(|op| self.serving_at(&splits, op.op.key(), self.ended))
             .collect();
         if asked == 0 && touched.iter().all(|range| live.contains(range)) {
-            return Err(format!(
-                "liveness: no client write completed after the last heal at {:?}",
-                self.last_heal
-            ));
+            late.push(self.nothing_written(live));
         }
-        Ok(())
+        late
     }
 
     /// Whether reading records by decision time (D-047) moved this run's
@@ -12660,6 +12730,21 @@ pub fn run_on_engine(
     if watch.stopped.is_none() {
         advance(&mut sim, schedule.settle, &mut watch);
     }
+    // D-NNN: the two seconds are too short where only a server with a slow clock can win.
+    let went_on = slow_clock::go_on(
+        &mut sim,
+        &schedule.drifts,
+        |sim| {
+            let mut so_far = Report::so_far(sim, last_heal, cluster.key_range());
+            so_far.cluster = cluster;
+            so_far
+        },
+        Report::late_writes,
+        |sim, step| {
+            advance(sim, step, &mut watch);
+            watch.stopped.is_none()
+        },
+    );
     // Where the run stopped, read off the simulator: each budgeted wait above returns
     // when its event lands, and an arm skips its tail when its wait ran out, so the
     // schedule's total is not this (D-102).
@@ -12701,6 +12786,7 @@ pub fn run_on_engine(
         cluster,
         aimed,
         splits: split_stats.lock().unwrap().clone(),
+        went_on,
     }
 }
 
@@ -13405,6 +13491,7 @@ mod tests {
             cluster: Cluster::OneGroup,
             aimed: Vec::new(),
             splits: SplitStats::default(),
+            went_on: Duration::ZERO,
         }
     }
 

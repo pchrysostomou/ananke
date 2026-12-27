@@ -2426,6 +2426,17 @@ fn run_watched(
     } {
         advance(&mut sim, SLICE, &mut watch);
     }
+    // D-NNN: the two seconds are too short where only a server with a slow clock can win.
+    let went_on = raft::slow_clock::go_on(
+        &mut sim,
+        &schedule.drifts,
+        |sim| raft::Report::so_far(sim, last_heal, first_range_of_key),
+        raft::Report::late_writes_by_final_range,
+        |sim, step| {
+            advance(sim, step, &mut watch);
+            watch.checks.stopped.is_none()
+        },
+    );
     let ended = sim.now();
     let records = sim.trace();
     let history = History::from_trace(&records);
@@ -2451,6 +2462,7 @@ fn run_watched(
     // The timer check reads each server's clock rate from the schedule.
     checked.schedule.drifts.clone_from(&schedule.drifts);
     checked.schedule.skews.clone_from(&schedule.skews);
+    checked.went_on = went_on;
     let driver = lock(&driver).clone();
     Report {
         seed,
