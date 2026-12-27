@@ -25,7 +25,7 @@ use ananke_env::{
 };
 use ananke_raft::apply::{SplitRefusal, user_key_of};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::core::Role;
+use ananke_raft::core::{RaftConfig, Role};
 use ananke_raft::queue::Queue;
 use ananke_raft::types::{Index, Term};
 use ananke_raft::{Command, Outcome, Raft, ServerId};
@@ -71,6 +71,33 @@ const NO_ATTEMPT: Index = 0;
 /// for the shortest election timeout, which is ten ticks. In the simulator that took up to six of these
 /// steps, and here are ten.
 const REQUEST_LIVES: u64 = 100;
+
+/// How long the `merge` task waits for an answer until it asks again.
+#[derive(Clone, Copy, Debug)]
+struct Resend {
+    /// For an attempt: a heartbeat's interval, after which a leader sends to a follower again, too. An
+    /// attempt waits for a bounded time and freezes R meanwhile, and each of its messages can be lost. With
+    /// the shortest election timeout here, seven lost messages were enough for an attempt that nothing else
+    /// disturbed to be given up after its wait of ten of these: one of 1,000 of the simulator's runs, on a
+    /// network that loses one message in twenty. An answer that is only slow costs a request more, which
+    /// goes out under the same number.
+    // D-NNN
+    attempt: Duration,
+    /// For an operator's request and for a frozen range, whose errands have no such bound: the shortest
+    /// election timeout, as the `meta` task does. They look meta up again after a few of these, and a
+    /// leader that needs longer for its answer than those take would never be heard.
+    other: Duration,
+}
+
+impl Resend {
+    fn of(raft: &RaftConfig) -> Self {
+        let ticks = |ticks: u64| Duration::from_nanos(raft.tick_nanos.saturating_mul(ticks));
+        Self {
+            attempt: ticks(raft.heartbeat_ticks),
+            other: ticks(raft.election_ticks.0),
+        }
+    }
+}
 
 /// What a node knows of the merges that it carries out. The tick and the `merge` task share it.
 pub(in crate::server) struct Merges {
@@ -423,12 +450,16 @@ impl State {
         &mut self,
         meta: &[ServerId],
         now: Instant,
-        resend: Duration,
+        resend: Resend,
     ) -> Vec<(ServerId, RangeId, u64, Command)> {
+        let Resend {
+            attempt: soon,
+            other: resend,
+        } = resend;
         let seq = &mut self.seq;
         let mut sends = Vec::new();
         for (name, attempt) in &mut self.attempts {
-            sends.extend(attempt.errand.sends(*name, meta, seq, now, resend));
+            sends.extend(attempt.errand.sends(*name, meta, seq, now, soon));
         }
         for ((left, ..), asked) in &mut self.requests {
             let name = (*left, NO_ATTEMPT);
@@ -647,10 +678,6 @@ impl<E: Environment> ServerHost<E> {
         if !state.running {
             state.running = true;
             self.number_from_the_run(state);
-            let resend = self
-                .raft
-                .tick_nanos
-                .saturating_mul(self.raft.election_ticks.0);
             self.env.spawn(
                 "merge",
                 merge_sender(
@@ -662,7 +689,7 @@ impl<E: Environment> ServerHost<E> {
                     self.initial.clone(),
                     self.merges.clone(),
                     self.local.clone(),
-                    Duration::from_nanos(resend),
+                    Resend::of(&self.raft),
                 ),
             );
         }
@@ -962,7 +989,7 @@ async fn merge_sender<E: Environment>(
     meta: Vec<ServerId>,
     merges: Arc<Merges>,
     local: Queue<Local>,
-    resend: Duration,
+    resend: Resend,
 ) {
     loop {
         let due = lock(&merges.state).due();

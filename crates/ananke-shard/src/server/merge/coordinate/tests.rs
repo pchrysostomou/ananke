@@ -2,7 +2,6 @@
 
 use ananke_env::sim::{Sim, SimEnv};
 use ananke_raft::client::Response;
-use ananke_raft::core::RaftConfig;
 use ananke_raft::types::Configuration;
 use ananke_raft::{Input, Message};
 
@@ -14,7 +13,6 @@ use crate::node::Host;
 use crate::variant::NodeVariants;
 
 const WAIT: u64 = 20;
-const RESEND: Duration = Duration::from_millis(100);
 const RIGHT: RangeId = RangeId(3);
 const GENERATION: u64 = 7;
 const META: [ServerId; 3] = [ServerId(4), ServerId(5), ServerId(6)];
@@ -67,7 +65,8 @@ impl Led {
 
     /// What the task would send at `millis`.
     fn sent(&self, millis: u64) -> Vec<(u64, RangeId, u64, Command)> {
-        let sends = lock(&self.host.merges.state).sends(&META, at(millis), RESEND);
+        let sends =
+            lock(&self.host.merges.state).sends(&META, at(millis), Resend::of(&self.host.raft));
         let short = |(to, range, seq, command): (ServerId, RangeId, u64, Command)| {
             (to.0, range, seq, command)
         };
@@ -361,8 +360,8 @@ fn a_right_range_that_is_not_frozen_is_frozen_again() {
     let (to, _, seq) = led.one(1, &led.status(9));
     led.answers(to, seq, stands(&led.right(RangeState::Live), false));
     led.tick();
-    assert!(led.sent(99).is_empty());
-    led.one(100, &subsume);
+    assert!(led.sent(19).is_empty());
+    led.one(20, &subsume);
 }
 
 /// What R's leader said can refuse the merge. The operator sees both ranges as they stand.
@@ -558,11 +557,12 @@ fn an_attempt_is_given_up_after_its_wait_and_then_the_right_range_is_freed() {
     led.answers(to, seq, DONE);
     let status = led.status(9);
     let (to, _, seq) = led.one(1, &status);
-    // R's leader still has a change under way: it is asked again at the deadline, and R stays frozen.
+    // R's leader still has a change under way: it is asked again at the deadline, a heartbeat's interval
+    // after the first ask, and R stays frozen.
     led.answers(to, seq, stands(&led.frozen(9, 5), true));
     led.tick();
-    assert!(led.sent(99).is_empty());
-    let (to, _, seq) = led.one(100, &status);
+    assert!(led.sent(19).is_empty());
+    let (to, _, seq) = led.one(20, &status);
     // An answer of an earlier attempt under an old number, and one under this number.
     led.answers(to, seq + 1, stands(&led.frozen(4, 3), false));
     led.answers(to, seq, stands(&led.frozen(9, 5), false));
