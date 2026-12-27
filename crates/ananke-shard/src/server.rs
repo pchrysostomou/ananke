@@ -6137,7 +6137,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         };
         let jobs = jobs.clone();
         async move {
-            apply(&jobs, &applier, node_variants).await;
+            apply(&jobs, &applier, node_variants, range_variants).await;
         }
     });
 

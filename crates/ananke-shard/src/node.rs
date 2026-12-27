@@ -55,6 +55,10 @@ use crate::returned::{Asked, Returns, is_a_placeholders_rejection};
 use crate::round::{Act, Cores, HeldFor, Meters, Receipt, Round, Unheld};
 use crate::variant::{NodeVariant, NodeVariants};
 
+mod turns;
+
+use turns::Turns;
+
 /// A future a host hands back, borrowing the host and awaited before the task takes
 /// its next step.
 pub type Boxed<'h, T> = Pin<Box<dyn Future<Output = T> + Send + 'h>>;
@@ -331,8 +335,9 @@ pub enum CoreWork {
 /// What the node's `apply` task runs, one job at a time.
 pub trait Applier {
     /// Runs one job. The task awaits it before it takes the next, whatever range the
-    /// next belongs to: that is the whole of Q14's rule, and D-036's consequence that
-    /// one range's take holds every range's applies.
+    /// next belongs to: that is Q14's rule, and D-036's consequence that one range's take
+    /// holds every range's applies. Which job is the next is the task's own business
+    /// ([`apply`]).
     fn run(&self, job: ApplyJob) -> Boxed<'_, ()>;
 }
 
@@ -385,8 +390,8 @@ pub enum ApplyWork {
 /// One job for the node's `apply` task, with the range it belongs to.
 ///
 /// A split's or a merge's structural batch is a later stage's job kind; the rule this
-/// task keeps — one at a time, in the order queued, whatever the range — already
-/// covers it, which is why the enum is `non_exhaustive`.
+/// task keeps — one at a time, whatever the range, in the order queued but for a take that would
+/// follow another ([`apply`]) — already covers it, which is why the enum is `non_exhaustive`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplyJob {
     /// The range the job is for.
@@ -1436,16 +1441,31 @@ fn now_nanos<E: Environment>(env: &E) -> u64 {
 
 /// The `apply` task (SHARD.md §4, Q14): every range's jobs, one at a time.
 ///
+/// They run in the order in which they came, but that after a take every other job that waits then
+/// comes before the next one (`turns`). [`RangeVariant::TakesInARow`] keeps the order as it was.
+///
 /// One task per node, and no more: if applying is too slow, several ranges' ready
 /// applies are grouped into one synced batch *inside* this task, never into more
 /// tasks. The grouping is built only if the measured apply lag asks for it
 /// (SHARD.md §12), so this is the ungrouped task.
-pub async fn apply<A: Applier>(jobs: &Queue<ApplyJob>, applier: &A, variants: NodeVariants) {
+// D-NNN: a node does what waits between two takes.
+pub async fn apply<A: Applier>(
+    jobs: &Queue<ApplyJob>,
+    applier: &A,
+    variants: NodeVariants,
+    ranges: RangeVariants,
+) {
     if variants.contains(NodeVariant::ApplyWaitsForEveryRange) {
         return apply_waiting_for_every_range(jobs, applier).await;
     }
-    while let Some(job) = jobs.pop().await {
+    let mut turns = Turns::new(ranges.contains(RangeVariant::TakesInARow));
+    while let Some((at, job)) = jobs.pop_at(|waiting| turns.next(waiting)).await {
+        turns.left(at);
+        let took = matches!(job.work, ApplyWork::Take);
         applier.run(job).await;
+        if took {
+            turns.take_ended(jobs.len());
+        }
     }
 }
 
@@ -3844,7 +3864,15 @@ mod tests {
                 env: env.clone(),
                 log: log.clone(),
             };
-            async move { apply(&jobs, &applier, NodeVariants::correct()).await }
+            async move {
+                apply(
+                    &jobs,
+                    &applier,
+                    NodeVariants::correct(),
+                    RangeVariants::correct(),
+                )
+                .await
+            }
         });
         sim.run_for(Duration::from_millis(40));
         jobs.close();
