@@ -49441,7 +49441,7 @@ and let go of its replica 7.9 s after the thaw at the latest. With the old compa
 | an entry's apply | the plain run, `a_range_is_frozen_and_freed_twice_…`; the doubled write | one replica applies while frozen: check 4 |
 | a read's serving | the plain run | R serves reads while frozen: check 9, on 22 of 200 seeds |
 | a change of voters asked for | `a_change_of_ls_voters_is_refused_…`; a replica fed by a snapshot, `…_refuses_a_change_…` | taken in the window; an install that forgets the state |
-| a split at its proposal | the library, `from_the_proposal_of_a_merge_on_no_change_and_no_split_is_taken` | taken: the same test |
+| a split at its proposal | the library, `from_the_proposal_of_a_merge_on_no_change_no_split_and_no_hand_over_is_taken` | taken: the same test |
 | a split at its apply | `a_split_of_r_that_was_taken_before_the_freeze_is_refused_at_its_apply` | it cuts R: the test's words, 20 of 20 seeds |
 | the apply of a change keeps the state | `a_change_of_rs_voters_that_was_taken_before_the_freeze_leaves_r_frozen` | the state is lost: the test's words and check 7, 20 of 20 |
 | the record at a start and after a change | the four `a_node_that_crashes_as_…`; the test above | the state is forgotten, or traced as live: the test's words |

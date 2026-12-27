@@ -725,10 +725,11 @@ fn begin_of(live: &RangeDescriptor) -> Command {
 }
 
 /// A leader takes no split and no change of its voters from the moment that it has proposed a
-/// `MergeBegin`, though the range is live until the entry applies. It takes them again where the
-/// entry has applied as nothing, and refuses them where the range merges now.
+/// `MergeBegin`, though the range is live until the entry applies, and it hands its lead over to nobody. It
+/// takes them again where the entry has applied as nothing, and refuses them where the range merges now.
+// D-NNN: a hand-over too.
 #[test]
-fn from_the_proposal_of_a_merge_on_no_change_and_no_split_is_taken() {
+fn from_the_proposal_of_a_merge_on_no_change_no_split_and_no_hand_over_is_taken() {
     let (_sim, host, mut core, live) = led_host();
     let range = live.range;
     let ids = LeaseRecord {
@@ -750,6 +751,7 @@ fn from_the_proposal_of_a_merge_on_no_change_and_no_split_is_taken() {
                 key: Bytes::from_static(b"k5"),
                 right: 0,
             },
+            Command::Transfer { to: 2 },
         ]
         .map(|command| {
             seq += 1;
@@ -761,9 +763,10 @@ fn from_the_proposal_of_a_merge_on_no_change_and_no_split_is_taken() {
             descriptors: vec![own.encode()],
         };
         let not_live = Reply::Outcome(Outcome::Refused(SplitRefusal::NotLive));
-        [mismatch.clone(), mismatch, not_live].map(|reply| (false, Some(reply)))
+        [mismatch.clone(), mismatch.clone(), not_live, mismatch].map(|reply| (false, Some(reply)))
     };
-    let taken = [(true, None), (true, None), (true, None)];
+    let done = Some(Reply::Outcome(Outcome::Done));
+    let taken = [(true, None), (true, None), (true, None), (true, done)];
 
     assert_eq!(ask(&core), taken, "before the merge");
     propose(&host, &mut core, range, begin_of(&live));

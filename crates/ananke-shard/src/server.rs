@@ -2345,6 +2345,32 @@ impl<E: Environment> Host for ServerHost<E> {
         }
         let mut state = lock(&replica);
         match &request.command {
+            // The voters stay as they are while the range merges or is frozen, and from the
+            // proposal of `MergeBegin` on (SHARD.md §6). A server that does not lead goes on to
+            // the answer that it gives any change.
+            //
+            // No operator hands the lead over then, either. Each leader that finds the attempt waits
+            // for it from the start, so one hand-over after the other would keep the right range frozen
+            // for as long as they go on. It is over soon, and the operator can ask again. Where a
+            // driver carries the merges on, no leader waits for anything.
+            // D-259
+            // D-NNN: nor does an operator hand the lead over.
+            Command::Transfer { .. } | Command::Change { .. } | Command::MoveReplica { .. }
+                if core.role() == Role::Leader
+                    && !self.may_change(range, state.begin, core)
+                    && !(matches!(request.command, Command::Transfer { .. })
+                        && self.range_variants.contains(RangeVariant::MergesByHand)) =>
+            {
+                drop(state);
+                let own = lock(&self.descriptors)
+                    .get(&range)
+                    .map(RangeDescriptor::encode);
+                let reply = Reply::RangeMismatch {
+                    descriptors: own.into_iter().collect(),
+                };
+                self.answer_later(range, from, request.client, request.seq, reply);
+                None
+            }
             // An operator's wish, acted on at once and answered at once.
             Command::Transfer { to } => {
                 let to = ServerId(*to);
@@ -2358,23 +2384,6 @@ impl<E: Environment> Host for ServerHost<E> {
                     Reply::Outcome(Outcome::Done),
                 );
                 Some(Input::Transfer(to))
-            }
-            // The voters stay as they are while the range merges or is frozen, and from the
-            // proposal of `MergeBegin` on (SHARD.md §6). A server that does not lead goes on to
-            // the answer that it gives any change.
-            // D-259
-            Command::Change { .. } | Command::MoveReplica { .. }
-                if core.role() == Role::Leader && !self.may_change(range, state.begin, core) =>
-            {
-                drop(state);
-                let own = lock(&self.descriptors)
-                    .get(&range)
-                    .map(RangeDescriptor::encode);
-                let reply = Reply::RangeMismatch {
-                    descriptors: own.into_iter().collect(),
-                };
-                self.answer_later(range, from, request.client, request.seq, reply);
-                None
             }
             // An operator's membership change (RAFT.md §1): answered at the step.
             Command::Change { voters } => {
