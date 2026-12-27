@@ -529,7 +529,7 @@ fn only_a_coordinator_without_that_rule_frees_r_before_the_record() {
         assert_eq!(waits.index, None);
         waits.heard(&answer(), &left, rules);
         assert_eq!(waits.index, Some(unfreezes().index));
-        assert_eq!(waits.next(&late, rules), [abort.clone()]);
+        assert_eq!(waits.next(&late, rules), std::slice::from_ref(&abort));
         waits.proposed(&abort);
         assert_eq!(waits.next(&late, rules), []);
         assert_eq!(waits.next(&late, rules), []);
@@ -537,11 +537,11 @@ fn only_a_coordinator_without_that_rule_frees_r_before_the_record() {
     let rules = Rules::without(Rule::UnfreezeOnRecord);
     let mut early = coordinator(true, 0);
     early.saw_own(&right(), &left, rules);
-    assert_eq!(early.next(&late, rules), [abort.clone()]);
+    assert_eq!(early.next(&late, rules), std::slice::from_ref(&abort));
     early.saw_own(&own, &left, rules);
     assert_eq!(early.next(&late, rules), [abort.clone(), unfreeze.clone()]);
     early.proposed(&abort);
-    assert_eq!(early.next(&late, rules), [unfreeze.clone()]);
+    assert_eq!(early.next(&late, rules), std::slice::from_ref(&unfreeze));
     assert_eq!(early.next(&late, rules), [unfreeze]);
 }
 
