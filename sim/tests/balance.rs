@@ -134,9 +134,20 @@ fn grown_share() -> u64 {
 }
 
 /// How long after the last thing that was done to it a cluster that has grown rests. Measured up to
-/// the end of the last move (52096316403): 21.7 s at most with nothing in the way, 22.1 s where the
-/// destination crashes, and 20.1 s where a leader crashes and where the office ends. For the last two
-/// the bound is half as long again, for the first two 38 and 35 % longer.
+/// the last end of a move, the last hand-over and the last new leader, on seeds 0 to 599 of each shape
+/// (52134889927, 52136543895, 52136612534, 52136788065, 52136962199):
+///
+/// | what happens | at most | in the mean |
+/// |---|---|---|
+/// | nothing | 20.9 s | 17.7 s |
+/// | a leader crashes that has just taken a move | 19.4 s | 16.2 s |
+/// | the node that a replica goes to crashes | 21.0 s | 16.1 s |
+/// | the rebalancer's node is cut off | 19.0 s | 15.5 s |
+/// | it crashes, and is back after 10 s | 15.6 s | 12.1 s |
+/// | it crashes, and is back within half a second | 20.8 s | 16.4 s |
+///
+/// On 1,000 seeds with an earlier rebalancer the first four took 21.7, 20.1, 22.1 and 20.1 s at most
+/// (52096316403). The bound is 35 % longer than the longest of all.
 ///
 /// A run takes long if nodes 4 and 5 lead ranges early (52110530047). A move of such a range takes
 /// part at both nodes, and each of them takes part in two at most, so fewer than four go at once. In
@@ -145,7 +156,8 @@ fn grown_share() -> u64 {
 const GROWN_BOUND: Duration = Duration::from_secs(30);
 
 /// How many moves the run without a fault may give up. It was four at most, on one of 1,000 seeds,
-/// and none on 538 (52096316403). The bound is half as much again.
+/// and none on 538 (52096316403). Since a change is under way until it is applied it is four at most
+/// too, on one of 600 seeds, and none on 297 (52134889927). The bound is half as much again.
 const GIVEN_UP: usize = 6;
 
 /// From how many seeds on some move to a node that crashes is done and some other is given up. All
@@ -232,7 +244,9 @@ fn a_move_to_a_node_that_crashes_has_an_end() {
 
 /// Range 0's leader goes with four changes in flight, as `shape` says. Another node's rebalancer takes
 /// over: it finds them, counts them, and goes on once they are over. Beside what every run is asked,
-/// each change is over within the bound on a move, and the next office begins something.
+/// each change is over within the bound on a move, and the next office begins something. The bound is
+/// 4 s (D-234), and the last of the four was over 480 ms after the strike at most, on 600 seeds of each
+/// shape (52134889927, 52136788065, 52136962199).
 fn another_takes_over(shape: grown::Shape) {
     let runs = sweep(grown_share(), |seed| {
         let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
