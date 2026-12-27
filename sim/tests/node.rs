@@ -211,17 +211,6 @@ fn ranges_before_names(range: RangeVariants) -> RangeVariants {
     range.with(RangeVariant::OpenSplitsUnnamed)
 }
 
-/// [`correct`] as a seed of it was found before D-262 ([`ranges_before_names`]).
-// D-262
-fn correct_before_names(seed: u64) -> raft::Report {
-    raft::run_on_the_node(
-        seed,
-        Variants::default(),
-        NodeVariants::correct(),
-        ranges_before_names(RangeVariants::correct()),
-    )
-}
-
 /// [`buggy`] as a seed of it was found before D-262 ([`ranges_before_names`]).
 // D-262
 fn buggy_before_names(seed: u64, variants: impl Into<Variants>) -> raft::Report {
@@ -240,7 +229,8 @@ fn before_offices() -> NodeVariants {
     NodeVariants::of(&[NodeVariant::StreamOfOneOffice])
 }
 
-/// [`correct_before_names`] on that node ([`before_offices`]). A pin that still has its situation
+/// [`correct`] as a seed of it was found before D-262 ([`ranges_before_names`]), on that node
+/// ([`before_offices`]). A pin that still has its situation
 /// without it does not use this.
 // D-NNN
 fn correct_before_offices(seed: u64) -> raft::Report {
