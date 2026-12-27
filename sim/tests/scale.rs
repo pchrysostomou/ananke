@@ -246,7 +246,7 @@ fn a_run_that_did_not_stand_still_is_seen() {
     let twice = said(&|run| {
         let mut records = run.checked.records.to_vec();
         let mut copy = records[first_frame(run, |frame| frame.heartbeats > 0)].clone();
-        copy.at = copy.at + Duration::from_millis(1);
+        copy.at += Duration::from_millis(1);
         copy.decided = copy.at;
         let place = records.partition_point(|one| one.at <= copy.at);
         records.insert(place, copy);
