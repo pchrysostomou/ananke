@@ -3,11 +3,16 @@
 //! `apply` and `snapshot` tasks are the real ones, and the disk is read key by key.
 // D-NNN
 
+use std::collections::BTreeSet;
+use std::ops::Bound::{Excluded, Unbounded};
+
 use ananke_env::RangeRemovedCause;
 use ananke_raft::store::{PURPOSE_ABORTS, PURPOSE_META};
 
 use super::*;
+use crate::client::Cache;
 use crate::collection::{Mark, NEVER};
+use crate::meta;
 
 /// R's generation. It is above L's, so the merged range's is one above this one.
 const OF_R: u64 = FIRST_GENERATION + 4;
@@ -32,6 +37,58 @@ enum Own {
     MadeSince,
     /// The node has none.
     Nowhere,
+    /// Frozen by an entry of its log, behind one write more ([`LAST_WRITE`]). The `Merge` asks for
+    /// both.
+    Whole,
+    /// `Live`, with neither that write nor the freeze applied. The `Merge` asks for both.
+    Short,
+    /// As the entry asks, but its voters are not L's. This node is one of them.
+    OtherVoters,
+    /// Its voters are not L's, and this node is none of them.
+    OtherVotersNotHere,
+}
+
+/// What R's last write before the freeze puts at `k6`, where one stands behind [`BEFORE`].
+const LAST_WRITE: &[u8] = b"last";
+
+impl Own {
+    /// R's descriptor in the entry.
+    fn asked(self) -> RangeDescriptor {
+        let mut asked = frozen_at(match self {
+            Self::Behind => BEFORE + 1,
+            Self::Whole | Self::Short => BEFORE + 2,
+            _ => BEFORE,
+        });
+        if matches!(self, Self::OtherVoters | Self::OtherVotersNotHere) {
+            asked.voters = servers(&[1, 4, 5]);
+        }
+        asked
+    }
+}
+
+/// R applies its last write and then its freeze, as entries of its log.
+async fn freezes(applier: &ServerApplier<SimEnv>, asked: &RangeDescriptor) {
+    let commands = [
+        Command::Put {
+            key: Bytes::from_static(b"k6"),
+            value: Bytes::from_static(LAST_WRITE),
+        },
+        Command::Subsume {
+            into: L.get(),
+            into_start: first_descriptor(&left()).start,
+            begun: BEGUN,
+            right_generation: OF_R,
+            voters: asked.voters.iter().map(|id| id.0).collect(),
+        },
+    ];
+    let entries = (BEFORE + 1..).zip(commands).map(|(index, command)| Entry {
+        term: TERM,
+        index,
+        payload: Payload::Command(command.encode()),
+    });
+    let work = ApplyWork::Entries(entries.collect());
+    applier.run(ApplyJob { range: R, work }).await;
+    assert_eq!(lock(&applier.descriptors).get(&R), Some(asked));
 }
 
 /// Puts the node into the attempt that the `Merge` ends: L is `Merging`, and R is as `of_r` says.
@@ -126,7 +183,7 @@ pub(super) fn frozen_at(index: Index) -> RangeDescriptor {
 }
 
 /// L's descriptor in the attempt.
-fn merging() -> RangeDescriptor {
+pub(super) fn merging() -> RangeDescriptor {
     RangeDescriptor {
         state: RangeState::Merging {
             right: R.get(),
@@ -144,38 +201,97 @@ async fn disk(store: &RaftStore<SimEnv>) -> BTreeMap<Bytes, Bytes> {
     all.expect("a scan").into_iter().collect()
 }
 
+/// The range behind R, for the tests in which L takes in two.
+const Q: RangeId = RangeId(4);
+
+/// Q's descriptor, frozen at the only entry of its log by the attempt of L that `begun` names.
+fn of_q(begun: Index) -> RangeDescriptor {
+    RangeDescriptor {
+        range: Q,
+        start: user_key(b"k9"),
+        end: user_key(b"m"),
+        state: RangeState::Subsumed {
+            into: L.get(),
+            into_start: first_descriptor(&left()).start,
+            begun,
+            index: 1,
+        },
+        ..first_descriptor(&right())
+    }
+}
+
+/// Puts [`Q`] on the node as `frozen` says.
+async fn with_q(host: &ServerHost<SimEnv>, frozen: RangeDescriptor) {
+    let beside = lock(&host.stores)[&L].clone();
+    let opened = beside.open_sibling(KeyPrefix::group(Q.get())).await;
+    let (store, _) = opened.expect("the store of Q opens");
+    let first = Persist {
+        term: TERM,
+        vote: None,
+        truncate_from: None,
+        append: log(Q, 0, 1),
+        config: None,
+        compact_to: None,
+        settled: false,
+    };
+    store.persist(&first).await.expect("a persist");
+    let mut state = WriteBatch::new();
+    state.put(store.prefix().descriptor_key(), frozen.encode());
+    state.put(user_key(b"k9"), Bytes::from_static(b"of Q"));
+    store.apply(1, state).await.expect("an apply");
+    lock(&host.stores).insert(Q, Arc::new(store));
+    lock(&host.descriptors).insert(Q, frozen);
+    lock(&host.replicas).insert(Q, Arc::new(Mutex::new(Replica::new())));
+}
+
 /// A node on which L comes to the `Merge` and then to two writes, with R as `own` says.
 fn after(own: Own, variants: RangeVariants) -> After {
+    after_then(own, variants, vec![put(), put()])
+}
+
+/// [`after`], with the entries `then` behind the `Merge`. A second `Merge` among them takes in
+/// [`Q`], which the node has then.
+fn after_then(own: Own, variants: RangeVariants, then: Vec<Command>) -> After {
     let run = move |env: SimEnv| async move {
         let local = Queue::new();
         let (host, mut applier) = holding_both(&env, &local).await;
         applier.range_variants = variants;
         let mut task = snapshot_task(&env, &host, &local);
-        let freeze = BEFORE + Index::from(own == Own::Behind);
-        let mut of_r = frozen_at(freeze);
-        if own == Own::Live {
+        let asked = own.asked();
+        let mut of_r = asked.clone();
+        if matches!(own, Own::Live | Own::Whole | Own::Short) {
             of_r.state = RangeState::Live;
         }
         in_the_attempt(&host, &mut applier, &mut task, of_r).await;
+        if own == Own::Whole {
+            freezes(&applier, &asked).await;
+            while local.remove_first(|_| true).is_some() {}
+        }
         let store = lock(&host.stores)[&L].clone();
         clients_wait(&host, &local, &env);
         let mut cores = Cores::new(host.node);
         cores.insert(L, core(L));
         match own {
             Own::MadeSince => {}
-            Own::Nowhere => drop(lock(&host.stores).remove(&R)),
+            Own::Nowhere | Own::OtherVotersNotHere => drop(lock(&host.stores).remove(&R)),
             _ => cores.insert(R, core(R)),
         }
+        let second = |command: &Command| matches!(command, Command::Merge { .. });
+        if let Some(place) = then.iter().position(second) {
+            // The entry right before it has begun the attempt.
+            with_q(&host, of_q(BEFORE + 1 + place as Index)).await;
+            cores.insert(Q, core(Q));
+        }
         let before = disk(&store).await;
-        let commands = [
-            Command::Merge {
-                right: frozen_at(freeze).encode(),
-                begun: BEGUN,
-                right_index: freeze,
+        let first = [Command::Merge {
+            right: asked.encode(),
+            begun: BEGUN,
+            right_index: match asked.state {
+                RangeState::Subsumed { index, .. } => index,
+                _ => unreachable!("the entry has R frozen"),
             },
-            put(),
-            put(),
-        ];
+        }];
+        let commands = first.into_iter().chain(then);
         let entries = (BEFORE + 1..).zip(commands).map(|(index, command)| Entry {
             term: TERM,
             index,
@@ -232,6 +348,26 @@ fn after(own: Own, variants: RangeVariants) -> After {
     after
 }
 
+/// Each key at which `one` and `other` are not alike, with what the one and the other have there.
+fn differing(
+    one: &BTreeMap<Bytes, Bytes>,
+    other: &BTreeMap<Bytes, Bytes>,
+) -> Vec<(Bytes, Option<Bytes>, Option<Bytes>)> {
+    let keys: BTreeSet<&Bytes> = one.keys().chain(other.keys()).collect();
+    keys.into_iter()
+        .map(|key| (key.clone(), one.get(key).cloned(), other.get(key).cloned()))
+        .filter(|(_, one, other)| one != other)
+        .collect()
+}
+
+/// What L on the node tells a client that reads `key`: nothing where the key is not in its span
+/// there, and else the value, or that the key has none.
+fn reads(node: &After, key: &'static [u8]) -> Option<Option<Bytes>> {
+    let of_l = node.table.iter().find(|one| one.range == L);
+    let (of_l, key) = (of_l.expect("L is here"), user_key(key));
+    (of_l.start <= key && key < of_l.end).then(|| node.now.get(&key).cloned())
+}
+
 /// Where `event` stands in the trace, which has it once.
 fn once(after: &After, event: impl Fn(&TraceEvent) -> bool) -> usize {
     let mut places = (0..after.trace.len()).filter(|at| event(&after.trace[*at]));
@@ -266,11 +402,12 @@ fn a_merge_takes_in_the_range_that_the_node_has_as_the_entry_asks() {
     expected.insert(of_l.merged_key(), Bytes::copy_from_slice(&at.to_be_bytes()));
     expected.insert(of_l.key(PURPOSE_ABORTS, &ABORT), Bytes::from_static(b"k9"));
     // The applied index, and the key that the two writes behind the entry put.
-    let settled = |mut disk: BTreeMap<Bytes, Bytes>| {
-        disk.retain(|key, _| *key != counts && *key != written);
-        disk
-    };
-    assert_eq!(settled(after.now.clone()), settled(expected));
+    let mut differs = differing(&after.now, &expected);
+    differs.retain(|(key, ..)| *key != counts && *key != written);
+    assert!(
+        differs.is_empty(),
+        "each key with what the disk has and what it should have: {differs:?}"
+    );
     assert_eq!((after.applied, &after.error), (BEFORE + 3, &None));
     assert_eq!(after.mark.map(|mark| mark.excluded_at), Some(NEVER));
     assert_eq!((&after.table, &after.stores), (&vec![merged], &vec![L]));
@@ -301,7 +438,8 @@ fn a_merge_takes_in_the_range_that_the_node_has_as_the_entry_asks() {
 fn a_merge_stands_still_where_the_node_has_not_got_r_as_the_entry_asks() {
     for own in [Own::Behind, Own::Live, Own::MadeSince, Own::Nowhere] {
         let after = after(own, RangeVariants::correct());
-        assert_eq!(after.now, after.before, "{own:?} writes nothing");
+        let differs = differing(&after.now, &after.before);
+        assert!(differs.is_empty(), "{own:?} writes nothing: {differs:?}");
         assert_eq!(after.applied, BEFORE, "{own:?}");
         assert_eq!((after.mark, &after.error), (None, &None), "{own:?}");
         let has_r = own != Own::Nowhere;
@@ -318,6 +456,167 @@ fn a_merge_stands_still_where_the_node_has_not_got_r_as_the_entry_asks() {
         let failed = count(|e| matches!(e, TraceEvent::RaftServerFailed { .. }));
         assert_eq!(failed, 0, "{own:?}");
     }
+}
+
+/// R's last write has applied on one node and not on the other when L comes to the entry. Only the
+/// first takes R in. If the second did too, L would stand at one and the same entry on both, and
+/// tell a client of the write on the one and of the value before it on the other: the write, which
+/// R has acknowledged, is lost as soon as the second one leads.
+#[test]
+fn a_node_whose_r_lacks_the_last_write_does_not_take_it_in() {
+    let early = RangeVariants::of(&[RangeVariant::MergeBeforeRightApplied]);
+    for (variants, loses) in [(RangeVariants::correct(), false), (early, true)] {
+        let [whole, short] = [Own::Whole, Own::Short].map(|own| after(own, variants));
+        let (one, other) = (reads(&whole, b"k6"), reads(&short, b"k6"));
+        let last = Bytes::from_static(LAST_WRITE);
+        assert_eq!(one, Some(Some(last)), "{variants:?}");
+        assert_eq!(
+            other.is_some() && other != one,
+            loses,
+            "{variants:?}: of k6 L says {one:?} on one node, at entry {}, and {other:?} on the \
+             other, at entry {}",
+            whole.applied,
+            short.applied
+        );
+    }
+}
+
+/// Where a client looks for a key of R after the merge: by the meta range, which knew both ranges and
+/// is told what the node has now, and by its own cache, which learns the same. Both have to name a
+/// range that is there. With a generation that is not above R's, R stays named for its keys for
+/// good, no node has R, and nobody reads `k6` again.
+#[test]
+fn a_client_finds_the_keys_of_the_range_that_was_taken_in() {
+    let low = RangeVariants::of(&[RangeVariant::MergeTakesLeftGeneration]);
+    for (variants, found) in [(RangeVariants::correct(), true), (low, false)] {
+        let after = after(Own::Frozen, variants);
+        let (mut records, mut cache) = (BTreeMap::new(), Cache::new());
+        let known = [merging(), frozen_at(BEFORE)];
+        for descriptor in known.iter().chain(&after.table) {
+            meta::merge(&mut records, descriptor, false);
+            cache.learn(descriptor);
+        }
+        let key = user_key(b"k6");
+        let above = (Excluded(&key[..]), Unbounded);
+        let named = records.range::<[u8], _>(above).next();
+        let named = named.map(|(_, record)| record.range).expect("a record");
+        let cached = cache.lookup(&key).map(|cached| cached.range);
+        let cached = cached.expect("the cache has the key");
+        let here = [named, cached].map(|range| after.stores.contains(&range));
+        assert_eq!(
+            here, [found; 2],
+            "{variants:?}: the meta range looks for k6 in {named:?} and a client in {cached:?}, \
+             and the node has {:?}",
+            after.stores
+        );
+    }
+}
+
+/// R has other voters than L, and one of L's nodes has both ranges. Every replica of L ends the
+/// attempt alike and goes on. If that one took R in, L's other replicas, which have no R, would
+/// stand before the entry: the next write of L is on one node of three, and so are R's keys.
+#[test]
+fn a_range_with_other_voters_is_not_taken_in_where_a_node_has_both() {
+    let divergent = RangeVariants::of(&[RangeVariant::MergeDivergentReplicas]);
+    for (variants, alike) in [(RangeVariants::correct(), true), (divergent, false)] {
+        let nodes = [Own::OtherVoters, Own::OtherVotersNotHere].map(|own| after(own, variants));
+        let [one, other] = nodes.map(|node| {
+            let [next, of_r] = [b"k1", b"k6"].map(|key| reads(&node, key));
+            (node.applied, next, of_r)
+        });
+        assert_eq!(
+            one == other,
+            alike,
+            "{variants:?}: the last entry of L, k1 and k6 are {one:?} on the node that has both \
+             ranges, and {other:?} on one that has L alone"
+        );
+        assert_eq!(one.1, Some(Some(Bytes::from_static(b"v"))), "{variants:?}");
+    }
+}
+
+/// The next entry of L splits the merged range, at a key that was R's. It applies on what the merge
+/// has just written: the new range has R's key, L ends where it begins, and no task fails though
+/// R's core and files go meanwhile.
+#[test]
+fn the_merged_range_splits_at_the_next_entry() {
+    let new = RangeId(9);
+    let split = Command::Split {
+        key: Bytes::from_static(b"k6"),
+        right: new.get(),
+    };
+    let after = after_then(Own::Frozen, RangeVariants::correct(), vec![split, put()]);
+    assert_eq!((after.applied, &after.error), (BEFORE + 3, &None));
+    assert_eq!(after.stores, [L, new]);
+    let spans = after.table.iter().map(|one| (&one.start, &one.end));
+    let [start, at, end] = [b"k0", b"k6", b"k9"].map(|key| user_key(key));
+    assert_eq!(spans.collect::<Vec<_>>(), [(&start, &at), (&at, &end)]);
+    let of_r = after.before.get(&at).cloned();
+    assert!(
+        of_r.is_some() && after.now.get(&at).cloned() == of_r,
+        "k6: {of_r:?}"
+    );
+    let failed = |event: &&TraceEvent| matches!(event, TraceEvent::RaftServerFailed { .. });
+    assert_eq!(after.trace.iter().find(failed), None);
+}
+
+/// L begins its next attempt at the next entry and takes in the range behind R with the one after.
+/// All of them were handed over at once: the second `Merge` waits for its own core behind the first.
+#[test]
+fn the_merged_range_takes_in_the_next_one() {
+    let begun = BEFORE + 2;
+    let of_q = of_q(begun);
+    let begin = Command::MergeBegin {
+        right: Q.get(),
+        right_generation: FIRST_GENERATION,
+        boundary: of_q.start.clone(),
+        voters: vec![1, 2, 3],
+    };
+    let merge = Command::Merge {
+        right: of_q.encode(),
+        begun,
+        right_index: 1,
+    };
+    let then = vec![begin, merge, put()];
+    let after = after_then(Own::Frozen, RangeVariants::correct(), then);
+    assert_eq!((after.applied, &after.error), (BEFORE + 4, &None));
+    let whole = RangeDescriptor {
+        end: of_q.end,
+        generation: OF_R + 2,
+        state: RangeState::Live,
+        ..merging()
+    };
+    assert_eq!((&after.table, &after.stores), (&vec![whole], &vec![L]));
+    let last = after.now.get(&KeyPrefix::group(L.get()).merged_key());
+    assert_eq!(
+        last,
+        Some(&Bytes::copy_from_slice(&(BEFORE + 3).to_be_bytes()))
+    );
+    let [of_r, of_q] = [b"k6", b"k9"].map(|key| reads(&after, key).flatten());
+    assert_eq!(of_r, after.before.get(&user_key(b"k6")).cloned());
+    assert_eq!(of_q, Some(Bytes::from_static(b"of Q")));
+}
+
+/// A snapshot of L from before the entry that comes when the merge is done changes nothing, since L
+/// has applied more. One that comes before it is installed, and L takes R in after that. The watch
+/// asks meanwhile that no key of R's is without a range.
+#[test]
+fn a_snapshot_of_l_from_below_the_merge_does_not_undo_it() {
+    let runs = met(Other::InstallOfLBelow, true);
+    for (order, ..) in &runs {
+        let place = |what| order.iter().position(|one| *one == what);
+        let removed = place("removed").expect("L takes R in");
+        let undone = place("L in").is_some_and(|at| at > removed);
+        assert!(
+            !undone,
+            "a snapshot from below the merge is installed over it: {order:?}"
+        );
+    }
+    let installed = runs.iter().filter(|(order, ..)| order.contains(&"L in"));
+    let installed = installed.count();
+    assert!(
+        installed > 0 && installed < runs.len(),
+        "both come first: {installed}"
+    );
 }
 
 /// Whoever waits for an answer of R when its core goes hears of L, once: the write above the freeze
@@ -394,7 +693,10 @@ fn a_merge_waits_for_an_install_of_r_that_has_its_hold() {
         vec!["R in", "held", "removed", "merge"],
     );
     for (order, _, _) in &runs {
-        assert!(*order == alone || *order == behind, "{order:?}");
+        assert!(
+            *order == alone || *order == behind,
+            "R's core is held for the merge while the install of R has it, or for nothing: {order:?}"
+        );
     }
     let inside = runs
         .iter()

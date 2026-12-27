@@ -56,6 +56,8 @@ enum Other {
     CollectionOfR,
     /// An install of L to a snapshot at the `Merge`.
     InstallOfL,
+    /// An install of L to a snapshot right below the `Merge`, on which L is in the attempt.
+    InstallOfLBelow,
 }
 
 /// What a run with a `Merge` that can take R in needs beside.
@@ -232,6 +234,20 @@ async fn streamed(
     ready(range.id, at)
 }
 
+/// The first key and the last of L's span and of R's are each in one range of the node's table, and
+/// not in none or in two: a request for a key is taken by the range that the table names. The watch
+/// of [`both_come`] asks it every 100 µs, before the merge, inside it and after it.
+fn each_key_has_one_range(table: &BTreeMap<RangeId, RangeDescriptor>) {
+    for key in [b"k0", b"k4", b"k5", b"k8"] {
+        let key = user_key(key);
+        let own = table
+            .values()
+            .filter(|one| one.start <= key && key < one.end);
+        let own: Vec<RangeId> = own.map(|one| one.range).collect();
+        assert_eq!(own.len(), 1, "{key:?} is in {own:?}: {table:?}");
+    }
+}
+
 /// What the node has applied of L, and of R where it still has it, once `other` and the `Merge`,
 /// which is sent `after` the start, have both come.
 async fn both_come(
@@ -253,9 +269,11 @@ async fn both_come(
         env.clone().spawn("the watch", {
             let (env, met) = (env.clone(), attempt.met.clone());
             let (stores, switching) = (host.stores.clone(), host.switching.clone());
+            let table = host.descriptors.clone();
             async move {
                 for _ in 0..2_000 {
                     env.clock().sleep(Duration::from_micros(100)).await;
+                    each_key_has_one_range(&lock(&table));
                     let at_the_entry = lock(&stores)[&L].applied() == MERGE - 1;
                     if at_the_entry && switching.try_enter(R).is_none() {
                         lock(&met).get_or_insert(env.clock().now());
@@ -276,6 +294,11 @@ async fn both_come(
         Other::InstallOfL => {
             comes.push(streamed(env, &mut task, &left(), 2, MERGE, None).await);
             floor_of_l = MERGE;
+        }
+        Other::InstallOfLBelow => {
+            let held = Some(taken::merging());
+            comes.push(streamed(env, &mut task, &left(), 2, MERGE - 1, held).await);
+            floor_of_l = MERGE - 1;
         }
         Other::InstallOfR | Other::InstallsOfLAndR(..) => {
             if let Other::InstallsOfLAndR(at, _) = other {
