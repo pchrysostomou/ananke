@@ -13,8 +13,14 @@
 //!   range. This says only that the task stopped waiting. The change can still be in flight, so the
 //!   range goes on taking up one of the slots until its leader has said that none is. Then the range
 //!   is left alone for [`PASSED_OVER`] rounds, and after them the policy chooses anew.
-//! - A move that is open as the task's office ends is abandoned with it. The next rebalancer finds
-//!   the change in flight in the leader's answer, or finds none, and the policy chooses anew.
+//! - A move that is open as the task's office ends is abandoned with it. If its node crashes nobody
+//!   says anything. Either way the next rebalancer finds the change in flight in the leader's
+//!   answer, or finds none, and the policy chooses anew.
+//!
+//! A change that the task did not ask for counts as a move of its own would, at both its ends, from
+//! the leader's first word of it until a leader has said that none is in flight, and which voters the
+//! range has now. While the range has no leader it goes on counting, since the next one may go on
+//! with it. The task asks for nothing in such a range, and never says how the change ended.
 //!
 //! Meta hears of a move after the range's own replicas. So the task keeps the descriptor that a
 //! leader gave it for as long as meta's record is behind it.
@@ -83,6 +89,9 @@ pub(super) enum Next {
 #[derive(Debug, Default)]
 pub(super) struct Moves {
     asked: BTreeMap<RangeId, Move>,
+    /// The changes in flight that a leader named and that the task did not ask for: what an office
+    /// before this one began, or an operator.
+    found: BTreeMap<RangeId, Pending>,
     /// The descriptors that leaders gave and that meta does not have yet.
     later: BTreeMap<RangeId, RangeDescriptor>,
 }
@@ -116,17 +125,22 @@ impl Moves {
     }
 
     /// The ranges whose descriptor the task has to ask for now, each with the generation that the
-    /// task knows and with its leader: the task waits for a move of the range, and the leader says
-    /// that no change is in flight.
+    /// task knows and with its leader: the task waits for a move of the range, or has found a change
+    /// there, and the leader says that none is in flight. `ranges` are meta's records.
     pub(super) fn quiet(
         &self,
         answers: &BTreeMap<ServerId, NodeSummary>,
+        ranges: &[RangeDescriptor],
     ) -> Vec<(RangeId, u64, ServerId)> {
         let open = self.asked.iter();
-        open.filter(|(_, moved)| moved.stands == Stands::Open)
-            .filter_map(|(range, moved)| {
-                let (leader, said) = led_by(answers, *range)?;
-                (!said.changing).then_some((*range, moved.generation, leader))
+        let open = open.filter(|(_, moved)| moved.stands == Stands::Open);
+        let found = ranges.iter();
+        let found = found.filter(|record| self.found.contains_key(&record.range));
+        open.map(|(range, moved)| (*range, moved.generation))
+            .chain(found.map(|record| (record.range, record.generation)))
+            .filter_map(|(range, generation)| {
+                let (leader, said) = led_by(answers, range)?;
+                (!said.changing).then_some((range, generation, leader))
             })
             .collect()
     }
@@ -205,12 +219,7 @@ impl Moves {
             };
             match &mut moved.stands {
                 Stands::Open | Stands::GivenUp => {
-                    let as_before = range.voters.contains(&from) && !range.voters.contains(&to);
-                    range.pending = Some(if as_before {
-                        Pending::Move { from, to }
-                    } else {
-                        Pending::Change
-                    });
+                    range.pending = Some(range.swapping(from, to));
                     true
                 }
                 Stands::LeftAlone(0) => false,
@@ -218,15 +227,54 @@ impl Moves {
                     // A round counts only if the leader has answered. A change that is in flight all
                     // the same takes up its slot.
                     *rounds -= u32::from(quiet);
-                    if range.pending != Some(Pending::Change) {
+                    if !changes(range.pending) {
                         range.pending = Some(Pending::HandOver);
                     }
                     true
                 }
             }
         });
+        self.find(view, answers, described);
         next
     }
+
+    /// Counts the changes in flight that the task did not ask for. One that has ended counts until its
+    /// leader has given the range's descriptor too, since meta can still have the voters before it.
+    fn find(
+        &mut self,
+        view: &mut View,
+        answers: &BTreeMap<ServerId, NodeSummary>,
+        described: &BTreeMap<RangeId, RangeDescriptor>,
+    ) {
+        let before = std::mem::take(&mut self.found);
+        for (id, range) in &mut view.ranges {
+            if self.asked.contains_key(id) {
+                continue;
+            }
+            let known = before.get(id).map(|found| match *found {
+                Pending::Move { from, to } => range.swapping(from, to),
+                other => other,
+            });
+            let found = match led_by(answers, *id) {
+                // Between its last configuration and the commit of it a leader names no ends.
+                Some((_, said)) if said.changing => match range.pending {
+                    Some(Pending::Move { from, to }) => Some(Pending::Move { from, to }),
+                    _ => known.or(Some(Pending::Change)),
+                },
+                Some(_) => known.filter(|_| !described.contains_key(id)),
+                None => known,
+            };
+            if let Some(found) = found {
+                range.pending = Some(found);
+                self.found.insert(*id, found);
+            }
+        }
+    }
+}
+
+/// Whether a change of voters is what is under way.
+pub(super) const fn changes(pending: Option<Pending>) -> bool {
+    matches!(pending, Some(Pending::Change | Pending::Move { .. }))
 }
 
 impl Move {
@@ -245,7 +293,7 @@ fn voters(described: &RangeDescriptor) -> BTreeSet<ServerId> {
 
 /// The node that says it leads `range`, in the latest term if two say so, and what it says. Meta
 /// may not name it yet as a voter.
-fn led_by(
+pub(super) fn led_by(
     answers: &BTreeMap<ServerId, NodeSummary>,
     range: RangeId,
 ) -> Option<(ServerId, &ReplicaSummary)> {

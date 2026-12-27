@@ -37,6 +37,8 @@ struct Round {
     /// The node that says it leads, and its term.
     leader: Option<(u64, u64)>,
     changing: bool,
+    /// The two ends of the change, if the leader names them.
+    swaps: Option<(ServerId, ServerId)>,
     /// What the leader answers when it is asked for its descriptor, if it answers.
     held: Option<RangeDescriptor>,
     /// Whether node 4 still holds something of the range, and whether it answers at all.
@@ -52,6 +54,7 @@ impl Round {
             meta: Some(described(5, [1, 2, 3])),
             leader: Some((2, 7)),
             changing: false,
+            swaps: None,
             held: Some(described(5, [1, 2, 3])),
             leftover: false,
             silent: false,
@@ -72,6 +75,7 @@ impl Round {
                 leads,
                 quarantined: false,
                 changing: leads && self.changing,
+                swaps: self.swaps.filter(|_| leads && self.changing),
                 handing_over: false,
                 live: true,
             };
@@ -89,7 +93,8 @@ impl Round {
             draining: false,
         };
         let nodes = (1..=5).map(|node| (ServerId(node), record)).collect();
-        let quiet = moves.quiet(&answers);
+        let mut records: Vec<_> = self.meta.into_iter().collect();
+        let quiet = moves.quiet(&answers, &records);
         assert!(
             quiet
                 .iter()
@@ -98,7 +103,6 @@ impl Round {
         let asked = !quiet.is_empty();
         let held = self.held.filter(|_| asked).map(|held| (RANGE, held));
         let held = held.into_iter().collect();
-        let mut records: Vec<_> = self.meta.into_iter().collect();
         moves.correct(&mut records, &held);
         let mut view = View::of(&nodes, &records, &answers);
         let now = Instant::ZERO + Duration::from_millis(self.now);

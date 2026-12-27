@@ -155,6 +155,9 @@ pub(super) struct Replica {
     /// Whether it has taken a change on and not proposed it yet.
     accepted: bool,
     joint: bool,
+    /// The voters that the change it has taken on, or the joint configuration, leads to.
+    // PROPOSED(D-NNN)
+    leads_to: Vec<u64>,
     /// The index of the configuration in force, and its voters.
     configured_at: u64,
     voters: Vec<u64>,
@@ -228,12 +231,20 @@ impl Replica {
                 self.handing_over = false;
                 self.handed_over = false;
             }
-            TraceEvent::RaftChangeAccepted { .. } => self.accepted = true,
+            TraceEvent::RaftChangeAccepted { voters, .. } => {
+                self.accepted = true;
+                self.leads_to.clone_from(voters);
+            }
             // D-245
             TraceEvent::RaftChangeGivenUp { .. } => self.accepted = false,
             TraceEvent::RaftConfig {
-                index, joint, old, ..
+                index,
+                joint,
+                old,
+                new,
+                ..
             } => {
+                self.leads_to.clone_from(new);
                 self.accepted = false;
                 self.voters.clone_from(old);
                 self.joint = *joint;
@@ -262,6 +273,19 @@ impl Replica {
         self.held.then(|| self.named(range))
     }
 
+    /// The voter that leaves and the one that comes, where this replica leads a change of one voter
+    /// for another. The last configuration no longer names the one that left.
+    // PROPOSED(D-NNN)
+    fn swaps(&self) -> Option<(ServerId, ServerId)> {
+        let only = |of: &[u64], but: &[u64]| {
+            let rest: Vec<u64> = of.iter().copied().filter(|id| !but.contains(id)).collect();
+            <[u64; 1]>::try_from(rest).ok().map(|[id]| ServerId(id))
+        };
+        let known = self.leads && (self.accepted || self.joint);
+        let ends = known.then(|| (&self.voters[..], &self.leads_to[..]));
+        ends.and_then(|(old, new)| Some((only(old, new)?, only(new, old)?)))
+    }
+
     fn named(&self, range: u64) -> ReplicaSummary {
         ReplicaSummary {
             range: RangeId(range),
@@ -269,6 +293,7 @@ impl Replica {
             leads: self.leads,
             quarantined: self.quarantined,
             changing: self.accepted || self.joint || self.configured_at > self.commit,
+            swaps: self.swaps(),
             handing_over: self.handing_over,
             live: self.live,
         }
@@ -311,7 +336,9 @@ impl Replica {
                     .map(|(what, said, is)| format!("{what}: {said}, and the trace says {is}"));
                 let term = (said.term != is.term)
                     .then(|| format!("term {}, and the trace says {}", said.term, is.term));
-                let wrong: Vec<String> = term.into_iter().chain(flags).collect();
+                let ends = (said.swaps != is.swaps)
+                    .then(|| format!("swaps {:?}, and the trace says {:?}", said.swaps, is.swaps));
+                let wrong: Vec<String> = term.into_iter().chain(flags).chain(ends).collect();
                 format!("says of range {range} {}", wrong.join("; "))
             }
             (Some(_), None) => format!(

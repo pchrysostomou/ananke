@@ -25,12 +25,19 @@
 //! counts for nothing.
 //!
 //! What the task remembers ends with the office.
+//!
+//! **A new office begins nothing blind.** Moves of the office before it can be in flight. Only the
+//! leader of a range knows of a change there, and right after a crash some ranges have none. So the
+//! task looks, and asks for no move and no hand-over, until it has had the word of a leader of every
+//! range once, or [`MOVE_BOUND`] has passed since the office began. By then what the old office
+//! began is over wherever a leader could be reached. What it finds in flight counts as a move of its
+//! own does ([`moves`]).
 // D-256
 // PROPOSED(D-NNN): the moves.
 
 mod moves;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
@@ -49,10 +56,11 @@ use ananke_raft::types::{ServerId, Term};
 use ananke_storage::Engine;
 use bytes::Bytes;
 
-use self::moves::{Moves, Next};
+use self::moves::{Moves, Next, changes, led_by};
 use super::{ServerHost, lock, meta_client};
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::RangeDescriptor;
+use crate::invariants::MOVE_BOUND;
 use crate::meta;
 use crate::range::RangeId;
 use crate::range_variant::RangeVariant;
@@ -127,14 +135,44 @@ struct HandOver {
 }
 
 /// What the task remembers for as long as its office lasts.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Memory {
     term: Term,
+    /// When the office began.
+    began: Instant,
+    /// The ranges of which a leader has answered since.
+    // PROPOSED(D-NNN)
+    heard: BTreeSet<RangeId>,
     hand_overs: BTreeMap<RangeId, HandOver>,
     moves: Moves,
 }
 
 impl Memory {
+    fn new(term: Term, began: Instant) -> Self {
+        Self {
+            term,
+            began,
+            heard: BTreeSet::new(),
+            hand_overs: BTreeMap::new(),
+            moves: Moves::default(),
+        }
+    }
+
+    /// Whether the office may begin something: it has heard of every range from a leader, or it has
+    /// waited for as long as a move of an earlier one may take.
+    // PROPOSED(D-NNN)
+    fn sees(
+        &mut self,
+        view: &View,
+        answers: &BTreeMap<ServerId, NodeSummary>,
+        now: Instant,
+    ) -> bool {
+        let led = view.ranges.keys().copied();
+        self.heard
+            .extend(led.filter(|range| led_by(answers, *range).is_some()));
+        now >= self.began + MOVE_BOUND || view.ranges.keys().all(|id| self.heard.contains(id))
+    }
+
     /// Puts what the task knows of hand-overs into `view`, and forgets the ones whose leader has
     /// another office since. `limit` is how long one is taken to be under way.
     fn settle(
@@ -170,7 +208,7 @@ impl Memory {
                 continue;
             };
             // A change of voters is the leader's word, and stands before a hand-over's.
-            if range.pending == Some(Pending::Change) {
+            if changes(range.pending) {
                 continue;
             }
             if seen.left_alone.is_none() && now >= seen.since + limit {
@@ -370,10 +408,7 @@ impl<E: Environment> Rebalancer<E> {
                 });
             }
             if let Some(term) = held {
-                self.memory = Some(Memory {
-                    term,
-                    ..Memory::default()
-                });
+                self.memory = Some(Memory::new(term, self.env.clock().now()));
                 self.env
                     .trace(TraceEvent::RebalancerOffice { term, began: true });
             }
@@ -401,7 +436,8 @@ impl<E: Environment> Rebalancer<E> {
         let Some(answers) = self.ask(term, &tables.nodes).await? else {
             return Some(());
         };
-        let quiet = self.memory.as_ref().map(|held| held.moves.quiet(&answers));
+        let memory = self.memory.as_ref();
+        let quiet = memory.map(|held| held.moves.quiet(&answers, &tables.ranges));
         let Some(described) = self
             .describe(term, &tables.nodes, quiet.unwrap_or_default())
             .await?
@@ -415,12 +451,16 @@ impl<E: Environment> Rebalancer<E> {
         };
         memory.moves.correct(&mut tables.ranges, &described);
         let mut view = View::of(&tables.nodes, &tables.ranges, &answers);
+        let sees = memory.sees(&view, &answers, now);
         memory.settle(&mut view, &answers, now, limit);
         let due = memory
             .moves
             .settle(&mut view, &answers, &described, now, never);
         for next in due {
             self.carry_on(term, &tables.nodes, next).await?;
+        }
+        if !sees {
+            return Some(());
         }
         for action in step(&view, &self.settings) {
             if self.in_office() != Some(term) {
@@ -710,6 +750,7 @@ mod tests {
                 leads: true,
                 quarantined: false,
                 changing: false,
+                swaps: None,
                 handing_over,
                 live: true,
             }],
@@ -798,7 +839,7 @@ mod tests {
     // D-256
     #[test]
     fn a_hand_over_that_comes_to_nothing_ends_after_its_limit() {
-        let mut memory = Memory::default();
+        let mut memory = Memory::new(0, Instant::ZERO);
         let asked = HandOver {
             leader: ServerId(1),
             term: 4,
@@ -831,7 +872,7 @@ mod tests {
     // D-256
     #[test]
     fn a_word_that_this_task_did_not_ask_for_has_the_same_limit() {
-        let mut memory = Memory::default();
+        let mut memory = Memory::new(0, Instant::ZERO);
         for now in [0, 299] {
             let word = pending(&mut memory, now, 7, true);
             assert_eq!(word, Some(Pending::HandOver));
@@ -848,7 +889,7 @@ mod tests {
     // D-256
     #[test]
     fn a_change_of_voters_stands_before_a_hand_over() {
-        let mut memory = Memory::default();
+        let mut memory = Memory::new(0, Instant::ZERO);
         let asked = HandOver {
             leader: ServerId(1),
             term: 4,

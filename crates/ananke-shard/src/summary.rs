@@ -11,16 +11,18 @@
 //! hand-over on the strength of it looks again before anything changes (D-163).
 //!
 //! The bytes are the node's flags (1), how many replicas follow (4), and for each replica, by
-//! ascending range id, the range's id (8), the replica's term (8) and its flags (1). Integers are
-//! little-endian. A flag that this build does not know is refused and not passed over: the asker
-//! would not know what it missed.
+//! ascending range id, the range's id (8), the replica's term (8) and its flags (1). Where the flags
+//! say that a change swaps one voter for another, the voter that leaves (8) and the one that comes
+//! (8) follow. Integers are little-endian. A flag that this build does not know is refused and not
+//! passed over: the asker would not know what it missed.
 // D-246
+// PROPOSED(D-NNN): the two ends of a change.
 
 use std::io;
 
 use ananke_env::MAX_FRAME_LEN;
-use ananke_raft::Term;
 use ananke_raft::core::Role;
+use ananke_raft::{Raft, ServerId, Term};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::range::RangeId;
@@ -30,12 +32,15 @@ use crate::round::Cores;
 const HEADER: usize = 1 + 4;
 /// The bytes of one replica.
 const RECORD: usize = 8 + 8 + 1;
+/// The bytes behind it, where a change swaps one voter for another.
+const ENDS: usize = 8 + 8;
 /// The bytes of the packet around an answer: a
 /// [`RangedResponse`](crate::client::RangedResponse) that carries a value.
 const ENVELOPE: usize = 32;
 
 /// How many replicas one answer can name: as many as fit in the largest frame that a socket
-/// takes. SHARD.md §4's ten thousand ranges need about one hundredth of it.
+/// takes. SHARD.md §4's ten thousand ranges need about one hundredth of it, and twice as much if
+/// every one of them changes a voter.
 pub const MOST_REPLICAS: usize = (MAX_FRAME_LEN - ENVELOPE - HEADER) / RECORD;
 
 /// The node's one flag.
@@ -46,7 +51,8 @@ const QUARANTINED: u8 = 1 << 1;
 const CHANGING: u8 = 1 << 2;
 const HANDING_OVER: u8 = 1 << 3;
 const LIVE: u8 = 1 << 4;
-const KNOWN: u8 = LEADS | QUARANTINED | CHANGING | HANDING_OVER | LIVE;
+const SWAPS: u8 = 1 << 5;
+const KNOWN: u8 = LEADS | QUARANTINED | CHANGING | HANDING_OVER | LIVE | SWAPS;
 
 /// What a node says of one of its replicas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +71,11 @@ pub struct ReplicaSummary {
     /// ([`Raft::changing`](ananke_raft::Raft::changing)). A follower that is behind can say so
     /// after the change has ended.
     pub changing: bool,
+    /// The voter that leaves and the one that comes in its place, if the replica leads its range and
+    /// the change under way swaps one for the other. A leader does not know the first any more once
+    /// it has appended the last configuration, so it names neither until that is committed.
+    // PROPOSED(D-NNN)
+    pub swaps: Option<(ServerId, ServerId)>,
     /// Whether it leads and was asked to hand over in its term
     /// ([`Raft::handing_over`](ananke_raft::Raft::handing_over)).
     pub handing_over: bool,
@@ -82,6 +93,7 @@ impl ReplicaSummary {
             (self.changing, CHANGING),
             (self.handing_over, HANDING_OVER),
             (self.live, LIVE),
+            (self.swaps.is_some(), SWAPS),
         ]
         .into_iter()
         .filter_map(|(on, flag)| on.then_some(flag))
@@ -98,6 +110,24 @@ pub struct NodeSummary {
     pub reseeded: bool,
     /// Its replicas, by ascending range id.
     pub replicas: Vec<ReplicaSummary>,
+}
+
+/// The two ends of the change that `core` leads, if it swaps one voter for another. Before the joint
+/// entry the core has the voters that it was asked for, and from then on the new ones.
+fn swapped(core: &Raft) -> Option<(ServerId, ServerId)> {
+    if core.role() != Role::Leader {
+        return None;
+    }
+    let (held, asked) = (core.membership(), core.change_in_flight());
+    let after = match &asked {
+        Some(change) => change.new_voters,
+        None => held.new_voters.as_deref()?,
+    };
+    let only = |of: &[ServerId], but: &[ServerId]| {
+        let mut rest = of.iter().filter(|voter| !but.contains(voter));
+        rest.next().copied().filter(|_| rest.next().is_none())
+    };
+    Some((only(&held.voters, after)?, only(after, &held.voters)?))
 }
 
 fn bad(what: &str) -> io::Error {
@@ -123,6 +153,7 @@ impl NodeSummary {
                 leads: core.role() == Role::Leader,
                 quarantined: core.quarantined(),
                 changing: core.changing(),
+                swaps: swapped(core),
                 handing_over: core.handing_over(),
                 live,
             })
@@ -133,21 +164,28 @@ impl NodeSummary {
         }
     }
 
-    /// The bytes. `None` for more than [`MOST_REPLICAS`] replicas: the node then answers with no
-    /// value, which nobody can take for a node that holds nothing.
+    /// The bytes. `None` for more than a frame holds, which is [`MOST_REPLICAS`] replicas with no
+    /// change of voters: the node then answers with no value, which nobody can take for a node that
+    /// holds nothing.
     #[must_use]
     pub fn encode(&self) -> Option<Bytes> {
-        if self.replicas.len() > MOST_REPLICAS {
+        let swaps = self.replicas.iter().filter(|said| said.swaps.is_some());
+        let length = HEADER + RECORD * self.replicas.len() + ENDS * swaps.count();
+        if length > MAX_FRAME_LEN - ENVELOPE {
             return None;
         }
         let count = u32::try_from(self.replicas.len()).expect("a frame's replicas fit u32");
-        let mut out = BytesMut::with_capacity(HEADER + RECORD * self.replicas.len());
+        let mut out = BytesMut::with_capacity(length);
         out.put_u8(if self.reseeded { RESEEDED } else { 0 });
         out.put_u32_le(count);
         for replica in &self.replicas {
             out.put_u64_le(replica.range.get());
             out.put_u64_le(replica.term);
             out.put_u8(replica.flags());
+            if let Some((leaves, comes)) = replica.swaps {
+                out.put_u64_le(leaves.0);
+                out.put_u64_le(comes.0);
+            }
         }
         Some(out.freeze())
     }
@@ -168,11 +206,15 @@ impl NodeSummary {
             return Err(bad("node summary with an unknown flag"));
         }
         let count = bytes.get_u32_le() as usize;
-        if count > MOST_REPLICAS || bytes.len() != count * RECORD {
-            return Err(bad("node summary of another length than it says"));
+        let another_length = || bad("node summary of another length than it says");
+        if count > MOST_REPLICAS || bytes.len() < count * RECORD {
+            return Err(another_length());
         }
         let mut replicas: Vec<ReplicaSummary> = Vec::with_capacity(count);
         for _ in 0..count {
+            if bytes.len() < RECORD {
+                return Err(another_length());
+            }
             let range = RangeId(bytes.get_u64_le());
             let term = bytes.get_u64_le();
             let flags = bytes.get_u8();
@@ -182,15 +224,23 @@ impl NodeSummary {
             if replicas.last().is_some_and(|last| last.range >= range) {
                 return Err(bad("node summary whose ranges do not ascend"));
             }
+            let swaps = flags & SWAPS != 0;
+            if swaps && bytes.len() < ENDS {
+                return Err(another_length());
+            }
             replicas.push(ReplicaSummary {
                 range,
                 term,
                 leads: flags & LEADS != 0,
                 quarantined: flags & QUARANTINED != 0,
                 changing: flags & CHANGING != 0,
+                swaps: swaps.then(|| (ServerId(bytes.get_u64_le()), ServerId(bytes.get_u64_le()))),
                 handing_over: flags & HANDING_OVER != 0,
                 live: flags & LIVE != 0,
             });
+        }
+        if !bytes.is_empty() {
+            return Err(another_length());
         }
         Ok(Self {
             reseeded: node & RESEEDED != 0,
@@ -221,6 +271,7 @@ mod tests {
             leads: flags & LEADS != 0,
             quarantined: flags & QUARANTINED != 0,
             changing: flags & CHANGING != 0,
+            swaps: (flags & SWAPS != 0).then_some((ServerId(3), ServerId(4))),
             handing_over: flags & HANDING_OVER != 0,
             live: flags & LIVE != 0,
         }
@@ -231,7 +282,7 @@ mod tests {
     }
 
     /// The bytes written out by hand: the node's flags, the count, then the id, the term and the
-    /// flags of each replica.
+    /// flags of each replica, and the ends of the change that swaps node 3 for node 4.
     #[test]
     fn an_answer_has_its_bytes_and_reads_back() {
         let summary = NodeSummary {
@@ -239,11 +290,14 @@ mod tests {
             replicas: vec![
                 replica(1, 0x0102, LIVE | LEADS),
                 replica(300, 7, QUARANTINED),
+                replica(301, 7, LEADS | CHANGING | SWAPS),
             ],
         };
-        let written = b"\x01\x02\0\0\0\
+        let written = b"\x01\x03\0\0\0\
             \x01\0\0\0\0\0\0\0\x02\x01\0\0\0\0\0\0\x11\
-            \x2c\x01\0\0\0\0\0\0\x07\0\0\0\0\0\0\0\x02";
+            \x2c\x01\0\0\0\0\0\0\x07\0\0\0\0\0\0\0\x02\
+            \x2d\x01\0\0\0\0\0\0\x07\0\0\0\0\0\0\0\x25\
+            \x03\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0";
         assert_eq!(bytes(&summary), &written[..]);
         // Every mix of flags, on a node with and without the mark, and a node that holds nothing.
         for reseeded in [false, true] {
@@ -266,7 +320,11 @@ mod tests {
     fn a_cut_answer_is_refused_wherever_it_is_cut() {
         let whole = bytes(&NodeSummary {
             reseeded: false,
-            replicas: (0..4).map(|range| replica(range, 3, LIVE)).collect(),
+            replicas: [LIVE, SWAPS, LIVE, SWAPS]
+                .iter()
+                .zip(0..)
+                .map(|(flags, range)| replica(range, 3, *flags))
+                .collect(),
         });
         for cut in 0..whole.len() {
             assert!(NodeSummary::decode(whole.slice(..cut)).is_err(), "{cut}");
@@ -287,8 +345,10 @@ mod tests {
             reseeded: true,
             replicas: vec![replica(1, 3, KNOWN), replica(2, 3, 0)],
         });
-        let (node, first, second) = (0, HEADER + RECORD - 1, HEADER + 2 * RECORD - 1);
-        for (at, known) in [(node, RESEEDED), (first, KNOWN), (second, KNOWN)] {
+        let (node, first) = (0, HEADER + RECORD - 1);
+        let second = first + ENDS + RECORD;
+        // The second replica has no change, so the flag of one would lack the ends.
+        for (at, known) in [(node, RESEEDED), (first, KNOWN), (second, KNOWN & !SWAPS)] {
             for bit in (0..8).map(|bit| 1u8 << bit) {
                 let mut changed = whole.to_vec();
                 changed[at] |= bit;
