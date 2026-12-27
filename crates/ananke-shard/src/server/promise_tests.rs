@@ -15,6 +15,7 @@ use super::collection_tests::{X, described, server_one, silent, snapshot_task};
 use super::*;
 use crate::collection::RemovalProof;
 use crate::install::tests::{collects, on_a_node, placeholder_streamed};
+use crate::round::Stamps;
 
 /// The range that server 1 has no replica of: the upper half of X's keys.
 const R: RangeId = RangeId(9);
