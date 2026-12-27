@@ -127,26 +127,27 @@ fn a_leader_goes_to_a_node_that_was_no_bootstrap_node() {
 }
 
 /// How many seeds each run on a cluster that has grown has: a fortieth of the tier, and at the gate
-/// all twenty. The night runs 250. One seed takes 3.6 to 6.6 CPU seconds (52111666920), and 0.6 where
-/// the run ends early (52128130140), so with a tenth of the tier these six tests would add an eighth
-/// to the night. The bounds below were measured on more: on 1,000 seeds of each shape, and where the
-/// destination crashes on 945, the first 600 among them (52110530047).
+/// all twenty. The night runs 250. One seed takes 3.6 to 6.6 CPU seconds (52111666920), 0.6 where the
+/// run ends early (52128130140), and 4.5 to 14.7 where another rebalancer takes over (52153206733), so
+/// with a tenth of the tier these eight tests would add almost a fifth to the night. The bounds below
+/// were measured on more: on 600 seeds of each shape, and with an earlier rebalancer on 1,000 of the
+/// first four, or 945 where the destination crashes (52110530047).
 fn grown_share() -> u64 {
     (seeds() / 40).max(seeds().min(20))
 }
 
 /// How long after the last thing that was done to it a cluster that has grown rests. Measured up to
 /// the last end of a move, the last hand-over and the last new leader, on seeds 0 to 599 of each shape
-/// (52134889927, 52136543895, 52136612534, 52136788065, 52136962199):
+/// (52148916566, 52152832702):
 ///
 /// | what happens | at most | in the mean |
 /// |---|---|---|
-/// | nothing | 20.9 s | 17.7 s |
-/// | a leader crashes that has just taken a move | 19.4 s | 16.2 s |
-/// | the node that a replica goes to crashes | 21.0 s | 16.1 s |
-/// | the rebalancer's node is cut off | 19.0 s | 15.5 s |
-/// | it crashes, and is back after 10 s | 15.6 s | 12.1 s |
-/// | it crashes, and is back within half a second | 20.8 s | 16.4 s |
+/// | nothing | 21.3 s | 17.6 s |
+/// | a leader crashes that has just taken a move | 19.3 s | 16.1 s |
+/// | the node that a replica goes to crashes | 21.6 s | 16.3 s |
+/// | the rebalancer's node is cut off | 19.1 s | 15.5 s |
+/// | it crashes, and is back after 10 s | 15.3 s | 12.1 s |
+/// | it crashes, and is back within half a second | 20.7 s | 16.5 s |
 ///
 /// On 1,000 seeds with an earlier rebalancer the first four took 21.7, 19.7, 22.1 and 20.1 s at most
 /// (52096316403, 52123411539). The bound is 35 % longer than the longest of all.
@@ -159,7 +160,7 @@ const GROWN_BOUND: Duration = Duration::from_secs(30);
 
 /// How many moves the run without a fault may give up. It was four at most, on one of 1,000 seeds,
 /// and none on 538 (52096316403). Since a change is under way until it is applied it is four at most
-/// too, on one of 600 seeds, and none on 297 (52134889927). The bound is half as much again.
+/// too, on one of 600 seeds, and none on 317 (52148916566). The bound is half as much again.
 const GIVEN_UP: usize = 6;
 
 /// From how many seeds on some move to a node that crashes is done and some other is given up. All
@@ -313,7 +314,7 @@ fn a_move_to_a_node_that_crashes_has_an_end() {
 /// over: it finds them, counts them, and goes on once they are over. Beside what every run is asked,
 /// each change is over within the bound on a move, and the next office begins something. The bound is
 /// 4 s (D-234), and the last of the four was over 480 ms after the strike at most, on 600 seeds of each
-/// shape (52134889927, 52136788065, 52136962199).
+/// shape (52152832702).
 /// And `also` is asked of the run.
 fn another_takes_over(shape: grown::Shape, also: impl Fn(&grown::Grown) -> bool + Sync) {
     let runs = sweep(grown_share(), |seed| {
