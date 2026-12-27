@@ -26,6 +26,7 @@ use ananke_shard::server::{Range, ServerConfig};
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
+use moirae_sched::Policy;
 
 use crate::lean::kind_of;
 use crate::lin::History;
@@ -73,6 +74,14 @@ impl Shape {
             drain: Duration::from_millis(500),
             quiet: Duration::from_secs(2),
         }
+    }
+
+    /// The most entries that a node may hold in memory of a log that it does not lead. No log is
+    /// compacted here, so range 1's grows by an entry for each range that is registered, and by
+    /// one more for a registration whose answer came late.
+    #[must_use]
+    pub const fn longest_log(&self) -> u64 {
+        2 * self.ranges + 100
     }
 
     fn at_most(&self) -> Duration {
@@ -268,7 +277,7 @@ pub fn run_watched(
     for one in &stats {
         clients.add(&one.lock().expect("the stats"));
     }
-    let checked = raft::Report::over_a_run(raft::Run {
+    let mut checked = raft::Report::over_a_run(raft::Run {
         seed,
         variants: Variants::correct(),
         policy: header.policy(),
@@ -283,6 +292,9 @@ pub fn run_watched(
         key_range: range_of_key,
         stopped: None,
     });
+    // The bound on a follower's log in memory is the one-group server's (D-082). These runs have
+    // one of their own ([`Shape::longest_log`]).
+    checked.cluster = Cluster::Node;
     Report {
         shape,
         checked,
@@ -411,7 +423,8 @@ pub fn one_frame_a_tick(frames: &[SentFrame], tick: Duration) -> Result<(), Stri
         let (from, to, at) = (frame.from, frame.to, frame.at);
         if let Some(other) = frame.others.first() {
             return Err(format!(
-                "the window is not quiet: node {from} sent node {to} a message of kind {other} at {at:?}"
+                "the window is not quiet: node {from} sent node {to} a message of kind {other} at \
+                 {at:?}"
             ));
         }
         if frame.heartbeats > 0
@@ -419,7 +432,8 @@ pub fn one_frame_a_tick(frames: &[SentFrame], tick: Duration) -> Result<(), Stri
             && at.duration_since(before) < tick
         {
             return Err(format!(
-                "node {from} sent node {to} two frames of heartbeats within one tick, at {before:?} and at {at:?}"
+                "node {from} sent node {to} two frames of heartbeats within one tick, at \
+                 {before:?} and at {at:?}"
             ));
         }
         if frame.answers > 0
@@ -430,7 +444,8 @@ pub fn one_frame_a_tick(frames: &[SentFrame], tick: Duration) -> Result<(), Stri
             let after = (Bound::Excluded(before), Bound::Included(at));
             if came.is_none_or(|came| came.range(after).next().is_none()) {
                 return Err(format!(
-                    "node {from} sent node {to} two frames of answers, at {before:?} and at {at:?}, and no heartbeat of node {to} came between them"
+                    "node {from} sent node {to} two frames of answers, at {before:?} and at \
+                     {at:?}, and no heartbeat of node {to} came between them"
                 ));
             }
         }
@@ -486,6 +501,98 @@ pub struct Traffic {
 }
 
 impl Report {
+    /// What a run that stands still has to show, beside every check that a run of the Raft
+    /// scenarios is put to ([`raft::Report::check`]): every range got its leader and was
+    /// registered in time, the clients got something done, no follower's log outgrew
+    /// [`Shape::longest_log`], and in the quiet window no range
+    /// changed its leader, no inbox dropped a message, and each node sent each other one both
+    /// heartbeats and answers. On a uniform schedule it sent at most one frame of each in a tick
+    /// ([`one_frame_a_tick`]).
+    ///
+    /// # Errors
+    ///
+    /// The seed and the first of these that does not hold.
+    pub fn check(&self) -> Result<(), String> {
+        self.checked.check()?;
+        self.stood_still().map_err(|why| {
+            format!(
+                "seed {}: {} ranges: {why}",
+                self.checked.seed, self.shape.ranges
+            )
+        })
+    }
+
+    fn stood_still(&self) -> Result<(), String> {
+        let shape = self.shape;
+        if self.led.is_none() {
+            return Err(format!(
+                "not every range had a leader after {:?}",
+                shape.lead_within
+            ));
+        }
+        if self.registered.is_none() {
+            return Err(format!(
+                "not every node knew where each range is {:?} after the last had its leader",
+                shape.registered_within
+            ));
+        }
+        if self.checked.clients.completed == 0 {
+            return Err(format!(
+                "no client got one operation done in {:?}",
+                shape.loaded
+            ));
+        }
+        let (longest, server) = self.checked.largest_follower_log();
+        if longest > shape.longest_log() {
+            return Err(format!(
+                "node {server} held {longest} entries of a log that it did not lead, over the \
+                 bound of {}",
+                shape.longest_log()
+            ));
+        }
+        for record in self
+            .checked
+            .records
+            .iter()
+            .filter(|one| one.at >= self.quiet.0)
+        {
+            let at = record.at;
+            match &record.event {
+                TraceEvent::RaftLeader { server, range, .. } => {
+                    return Err(format!(
+                        "range {range} got a new leader in the quiet window: node {server}, {at:?}"
+                    ));
+                }
+                TraceEvent::RaftInboxDropped {
+                    server,
+                    range,
+                    kind,
+                } => {
+                    return Err(format!(
+                        "node {server} dropped a message of kind {kind} for range {range} in the \
+                         quiet window, at {at:?}"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let traffic = self.traffic();
+        for (from, to) in (1..=NODES).flat_map(|from| (1..=NODES).map(move |to| (from, to))) {
+            let sent = traffic.get(&(from, to)).copied().unwrap_or_default();
+            if from != to && (sent.of_heartbeats == 0 || sent.of_answers == 0) {
+                return Err(format!(
+                    "in the quiet window node {from} sent node {to} {} frames with heartbeats and \
+                     {} with answers",
+                    sent.of_heartbeats, sent.of_answers
+                ));
+            }
+        }
+        if self.checked.policy == Policy::Uniform {
+            one_frame_a_tick(&self.quiet_frames(), raft::TICK)?;
+        }
+        Ok(())
+    }
+
     /// The frames of the quiet window ([`frames_in`]).
     #[must_use]
     pub fn quiet_frames(&self) -> Vec<SentFrame> {

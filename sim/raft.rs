@@ -7008,6 +7008,58 @@ impl Report {
         assert_eq!(due, every, "the two readings of the timer check part");
     }
 
+    /// Reads this run's timers both ways, by the walk over every replica and by the replicas on
+    /// which the answer can have changed, with each arm of [`TimerResets`] left out, by both times
+    /// of a record, to the end and to the first gap. It gives the number of gaps that both ways
+    /// found.
+    ///
+    /// # Errors
+    ///
+    /// The seed and the first arm on which the two differ.
+    // D-NNN
+    pub fn timer_readings_agree(&self) -> Result<usize, String> {
+        let arms = [
+            TimerResets::ALL,
+            TimerResets::WITHOUT_COLLECTION_HOLD,
+            TimerResets::WITHOUT_INSTALL_HOLD,
+            TimerResets::WITHOUT_RESTATEMENT,
+            TimerResets::WITHOUT_ADOPTION,
+            TimerResets::WITHOUT_LIVE_INSTALL,
+            TimerResets::WITHOUT_RELEASED_HOLD,
+        ];
+        let mut found = 0;
+        for resets in arms {
+            for time in [RecordTime::Decided, RecordTime::Durable] {
+                let read = |asked, to_the_first: bool| {
+                    let mut gaps = Vec::new();
+                    let gap = |gap: TimerGap| {
+                        gaps.push(format!("{gap:?}"));
+                        if to_the_first {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    };
+                    let skips = self
+                        .replay_timers_asking(asked, resets, time, gap, None)
+                        .skips;
+                    (gaps, skips)
+                };
+                let walked = read(Asked::Every, false);
+                if read(Asked::Due, false) != walked
+                    || read(Asked::Due, true) != read(Asked::Every, true)
+                {
+                    return Err(format!(
+                        "seed {}: the two readings of the timer check part, {resets:?}, {time:?}",
+                        self.seed
+                    ));
+                }
+                found += walked.0.len();
+            }
+        }
+        Ok(found)
+    }
+
     /// [`Report::replay_timers`], which asks after each record the replicas that `asked` says. The
     /// answer is the same for both, and the tests hold them against each other. A replica's
     /// silence is judged by its clock and by what the arms know of it. So the answer on a replica
@@ -8201,8 +8253,8 @@ impl TimerGap {
 enum Asked {
     /// Those on which the answer can have changed.
     Due,
-    /// Every running one, as the check was first built. The tests hold the other against it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Every running one, as the check was first built. The tests hold the other against it
+    /// ([`Report::timer_readings_agree`]).
     Every,
 }
 
@@ -13749,67 +13801,6 @@ mod tests {
     /// granted vote, decided at 399 ms and traced at 402 ms, against a flag at 401 ms.
     // PROPOSED(D-051): a removed catch is asserted against the isolation or the flag it
     // names.
-    #[test]
-    fn the_replicas_that_fall_due_are_those_a_walk_over_all_would_flag() {
-        let arms = [
-            TimerResets::ALL,
-            TimerResets::WITHOUT_COLLECTION_HOLD,
-            TimerResets::WITHOUT_INSTALL_HOLD,
-            TimerResets::WITHOUT_RESTATEMENT,
-            TimerResets::WITHOUT_ADOPTION,
-            TimerResets::WITHOUT_LIVE_INSTALL,
-            TimerResets::WITHOUT_RELEASED_HOLD,
-        ];
-        let compared = crate::sweep(COMPARED, |seed| {
-            let mut gaps = 0;
-            for run in timer_runs(seed) {
-                for (resets, time) in arms
-                    .into_iter()
-                    .flat_map(|arm| [(arm, RecordTime::Decided), (arm, RecordTime::Durable)])
-                {
-                    let read = |asked, first: bool| {
-                        let mut found = Vec::new();
-                        let gap = |gap: TimerGap| {
-                            found.push(format!("{gap:?}"));
-                            if first {
-                                ControlFlow::Break(())
-                            } else {
-                                ControlFlow::Continue(())
-                            }
-                        };
-                        let skips = run
-                            .replay_timers_asking(asked, resets, time, gap, None)
-                            .skips;
-                        (found, skips)
-                    };
-                    let walked = read(Asked::Every, false);
-                    assert_eq!(read(Asked::Due, false), walked, "seed {seed}, {resets:?}");
-                    assert_eq!(read(Asked::Due, true), read(Asked::Every, true));
-                    gaps += walked.0.len();
-                }
-            }
-            gaps
-        });
-        let gaps: usize = compared.iter().sum();
-        println!("timer check: {gaps} gaps, the same by both readings, on {COMPARED} seeds");
-        assert!(gaps > 0, "no gap to compare");
-    }
-
-    /// The seeds of the comparison above, each a run of every entry of [`timer_runs`].
-    const COMPARED: u64 = 4;
-
-    fn timer_runs(seed: u64) -> Vec<Report> {
-        let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
-        let resets = Variants::from(Variant::ResetTimerOnAnyRpc);
-        vec![
-            run(seed, Variants::correct()),
-            run(seed, Variant::ResetTimerOnAnyRpc),
-            run_on_the_node(seed, Variants::correct(), node, range),
-            run_on_the_node(seed, resets, node, range),
-            crate::shard::run(seed).checked,
-        ]
-    }
-
     #[test]
     fn a_timer_catch_removed_by_a_reset_decided_before_the_flag() {
         let report = report(
