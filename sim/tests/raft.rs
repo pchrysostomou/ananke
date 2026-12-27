@@ -2608,10 +2608,44 @@ const TERM_RAISE_TRIES: u64 = 8;
 /// the isolation's start and decided inside the window, no message from a server
 /// delivered to the server in the window, a message of the new term delivered to it
 /// at the receipt, and the check by decision time flagging an isolation the check by
-/// cause does not. The shape must be reached on some seed at every tier, and the
-/// count is printed.
+/// cause does not. The count of the seeds that reach the shape is printed.
+///
+/// Since D-250 a leader takes no write while it hands over, so the third server seldom has one to
+/// make durable when the campaign reaches it. The shape is on 230 of 10,000 seeds since then, and
+/// was on 2,956 before, so it is asserted here from a thousand seeds on. The server that still
+/// takes writes has a test of its own beside this one, where every tier reaches the shape.
+// D-254: the two halves.
 #[test]
 fn a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_is_excused() {
+    let reached = term_raises("", Variant::Correct);
+    assert!(
+        reached > 0 || released_seeds() < 1000,
+        "no seed reached a term change stepped inside an isolation from a message received \
+         before it"
+    );
+}
+
+/// The test above on a server whose leader goes on taking writes while it hands over, as every
+/// server did until D-250. The third server has one to make durable on about three seeds in ten
+/// when the campaign reaches it, so every tier asserts the shape here.
+// D-254
+#[test]
+fn a_term_change_stepped_inside_an_isolation_is_excused_where_a_leader_writes_and_hands_over() {
+    let reached = term_raises(
+        ", a leader that takes writes while it hands over",
+        Variant::WritesDuringAHandOver,
+    );
+    assert!(
+        reached > 0,
+        "no seed reached a term change stepped inside an isolation from a message received \
+         before it, though writes go on during the transfer"
+    );
+}
+
+/// Runs the directed schedule of issue #32 on every seed and holds each run to what the two tests
+/// above say. How many seeds reach the shape. `server` says in the output which server it was.
+fn term_raises(server: &str, variants: impl Into<Variants>) -> usize {
+    let variants = variants.into();
     // PROPOSED(D-051): on this schedule most runs hold a catch reading decision
     // time removes, so each run goes through the sweeps' `checked` and its
     // assertions meet hundreds of real removals at every tier.
@@ -2620,7 +2654,7 @@ fn a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_i
         let report = raft::run_with(
             seed,
             raft::Schedule::term_raise_behind_a_step(TERM_RAISE_TRIES),
-            Variant::Correct,
+            variants,
         );
         let received = report.isolation_received_straddles();
         for s in &received {
@@ -2628,7 +2662,8 @@ fn a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_i
         }
         let verdict = checked(&report, &moved);
         if verdict.is_err() {
-            write_trace(&format!("raft-term-raise-{seed}"), &report.jsonl());
+            let which = if server.is_empty() { "" } else { "-writes" };
+            write_trace(&format!("raft-term-raise{which}-{seed}"), &report.jsonl());
         }
         let first = received.first().map(|s| {
             format!(
@@ -2659,7 +2694,7 @@ fn a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_i
     let isolations: usize = per_seed.iter().map(|(_, _, i, ..)| i).sum();
     let decided: usize = per_seed.iter().map(|(_, _, _, d, _)| d).sum();
     eprintln!(
-        "term raised behind a step (D-050): the shape on {reached} of {} seeds, {changes} \
+        "term raised behind a step (D-050){server}: the shape on {reached} of {} seeds, {changes} \
          changes in {isolations} isolations; {decided} rises decided before an isolation and \
          traced inside it (D-047)",
         released_seeds()
@@ -2671,20 +2706,13 @@ fn a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_i
     {
         eprintln!("  {line}");
     }
-    print_moved("Correct on the term-raise schedule", moved);
+    print_moved(&format!("{variants:?} on the term-raise schedule"), moved);
     let failures: Vec<&String> = per_seed
         .iter()
         .filter_map(|(.., verdict)| verdict.as_ref().err())
         .collect();
-    assert!(
-        failures.is_empty(),
-        "the correct server fails: {failures:?}"
-    );
-    assert!(
-        reached > 0,
-        "no seed reached a term change stepped inside an isolation from a message received \
-         before it"
-    );
+    assert!(failures.is_empty(), "{variants:?} fails: {failures:?}");
+    reached
 }
 
 /// Seed 1 of the directed schedule, which pinned D-050's shape below from D-056's send
@@ -3349,11 +3377,14 @@ fn a_server_that_applies_before_commit_compacts_past_its_commit_index() {
 ///
 /// Seed 324 held it until D-231, with 1,025 entries. It holds 440 now.
 ///
-/// Seed 320 holds it since D-249 and D-250, on the server before D-254 ([`run_before_d_254`]).
+/// Seed 320 held it from D-249 and D-250 to D-254. Under D-254's rule two of the first thousand
+/// seeds pass the bound, 480 with 833 entries and 893 with 828.
 // PROPOSED(D-078): Stage B's exit measures the largest in-memory log of any
 // follower replica.
-// D-221: seed 324 on the server as it stands. D-231: seed 1596. D-249, D-250: seed 320.
-const FOLLOWER_LOG_SEED: u64 = 320;
+// D-221: seed 324 on the server as it stands. D-231: seed 1596. D-249, D-250: seed 320. D-254: 480.
+const FOLLOWER_LOG_SEED: u64 = 480;
+/// The seed that stood there until D-254, on the runs before it ([`run_before_d_254`]).
+const FOLLOWER_LOG_SEED_BEFORE_D_254: u64 = 320;
 /// The seed that stood there until D-249 and D-250, on the runs before them.
 const FOLLOWER_LOG_SEED_BEFORE_D_249: u64 = 1596;
 
@@ -3389,15 +3420,16 @@ type Run = fn(u64, Variant) -> raft::Report;
 /// The correct half of the pair is the same seed run correct: it passes, and its
 /// largest follower log is inside the bound with room.
 ///
-/// D-249 and D-250 moved seed 1596: its longest log is 240 entries now. The bound is asserted
-/// on seed 320 as things stand, whose server 2 holds 876 entries against the 768, the widest
-/// margin of the five of seeds 0..1000 that pass it. Before them one of the thousand did.
+/// D-249 and D-250 moved seed 1596: its longest log is 240 entries now. Seed 320 took its place,
+/// whose server 2 holds 876 entries against the 768, the widest margin of the five of seeds
+/// 0..1000 that pass it. Before them one of the thousand did.
 ///
-/// D-254 moved seed 320, whose longest log is 720 entries now, so the seed runs as it was before
-/// that rule ([`run_before_d_254`]).
+/// D-254 moved seed 320, whose longest log is 720 entries now, so it runs as it was before that
+/// rule ([`run_before_d_254`]). The bound is asserted on seed 480 as things stand, whose server 3
+/// holds 833 entries, the wider margin of the two of seeds 0..1000 that pass it now.
 // PROPOSED(D-078): Stage B's exit measures the largest in-memory log of any
 // follower replica.
-// D-249, D-250: seed 320, and seed 1596 as it was. D-254: seed 320 as it was before the rule.
+// D-249, D-250: seed 320, and seed 1596 as it was. D-254: seed 480, and seed 320 as it was.
 #[test]
 fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
     let bound = raft::FOLLOWER_LOG_BOUND;
@@ -3405,7 +3437,7 @@ fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
     for seed in [
         FOLLOWER_LOG_SEED_AS_FOUND,
         FOLLOWER_LOG_SEED_BEFORE_D_249,
-        FOLLOWER_LOG_SEED,
+        FOLLOWER_LOG_SEED_BEFORE_D_254,
     ] {
         let now = raft::run(seed, Variant::FollowerNeverCompacts);
         assert_eq!(
@@ -3414,8 +3446,9 @@ fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
             "seed {seed} outgrows the bound again on the server as it stands: run the pin there"
         );
     }
-    let runs: [(u64, Run); 3] = [
-        (FOLLOWER_LOG_SEED, run_before_d_254),
+    let runs: [(u64, Run); 4] = [
+        (FOLLOWER_LOG_SEED, raft::run),
+        (FOLLOWER_LOG_SEED_BEFORE_D_254, run_before_d_254),
         (FOLLOWER_LOG_SEED_BEFORE_D_249, run_before_d_249),
         (FOLLOWER_LOG_SEED_AS_FOUND, raft::run_as_found),
     ];
