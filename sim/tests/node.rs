@@ -204,17 +204,6 @@ fn found_before_d249(
     raft::run_on_the_node(seed, before_d250(cores), node, ranges_before_d249(range))
 }
 
-/// [`correct`] as a seed of it was found before D-249 ([`found_before_d249`]).
-// D-252
-fn correct_before_d249(seed: u64) -> raft::Report {
-    found_before_d249(
-        seed,
-        Variants::default(),
-        NodeVariants::correct(),
-        RangeVariants::correct(),
-    )
-}
-
 /// The range set of a pin's run whose seed was found after D-252 and before D-262: what D-262 changed
 /// is off, and nothing else.
 // D-262
@@ -240,6 +229,43 @@ fn buggy_before_names(seed: u64, variants: impl Into<Variants>) -> raft::Report 
         seed,
         variants,
         NodeVariants::correct(),
+        ranges_before_names(RangeVariants::correct()),
+    )
+}
+
+/// The node on which a pin's seed was found, where a later rule for the stream of a snapshot took the
+/// situation away: a stream ends there with the office of its leader. All else is as it stands.
+// D-NNN
+fn before_offices() -> NodeVariants {
+    NodeVariants::of(&[NodeVariant::StreamOfOneOffice])
+}
+
+/// [`correct_before_names`] on that node ([`before_offices`]). A pin that still has its situation
+/// without it does not use this.
+// D-NNN
+fn correct_before_offices(seed: u64) -> raft::Report {
+    buggy_before_offices(seed, Variants::default())
+}
+
+/// [`correct`] as a seed of it was found after D-262: on that node ([`before_offices`]), which names
+/// the open splits.
+// D-NNN
+fn correct_with_names(seed: u64) -> raft::Report {
+    raft::run_on_the_node(
+        seed,
+        Variants::default(),
+        before_offices(),
+        RangeVariants::correct(),
+    )
+}
+
+/// [`buggy_before_names`] on that node ([`before_offices`]).
+// D-NNN
+fn buggy_before_offices(seed: u64, variants: impl Into<Variants>) -> raft::Report {
+    raft::run_on_the_node(
+        seed,
+        variants,
+        before_offices(),
         ranges_before_names(RangeVariants::correct()),
     )
 }
@@ -4088,8 +4114,8 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_the_sharded_
 ///
 /// D-209, D-210, D-215 and D-219 moved 12 and 30 off the shape. They are compared as they were
 /// found, and beside them the two lowest seeds that trip check 16 on the node as it stands
-/// ([`META_REORDER_PINNED`]), of six in the first thousand: 20, 146, 421, 482, 669 and 702.
-/// Before D-262 they were six too: 159, 195, 332, 482, 511 and 577.
+/// ([`META_REORDER_PINNED`]), of four in the first thousand: 69, 142, 184 and 421. Before D-NNN they
+/// were six, 20, 146, 421, 482, 669 and 702, and before D-262 six too: 159, 195, 332, 482, 511 and 577.
 // PROPOSED(D-127): 48 and 66 moved off the shape; 12, 20 and 30 trip among the hundred.
 // Q27 moves seed 20 off its second split. Seed 30 keeps the index-ordered resend.
 // D-221: run as found.
@@ -4102,9 +4128,15 @@ const META_REORDER_FOUND: [u64; 2] = [12, 30];
 // D-231: moved from seeds 15 and 327.
 // D-252: moved from seeds 53 and 238, which D-249, D-250 and D-251 moved.
 // D-262: moved from seeds 159 and 195.
-const META_REORDER_PINNED: [u64; 2] = [20, 146];
+// D-NNN: moved from seeds 20 and 146.
+const META_REORDER_PINNED: [u64; 2] = [69, 142];
 
-/// The two seeds before [`META_REORDER_PINNED`]'s, which D-262 moved off the shape. They are compared as
+/// The two seeds before [`META_REORDER_PINNED`]'s, which D-NNN moved off the shape. They are compared as
+/// they were found, on [`before_offices`].
+// D-NNN
+const META_REORDER_BEFORE_OFFICES: [u64; 2] = [20, 146];
+
+/// The two seeds before [`META_REORDER_BEFORE_OFFICES`]'s, which D-262 moved off the shape. They are compared as
 /// they were found.
 // D-262
 const META_REORDER_BEFORE_NAMES: [u64; 2] = [159, 195];
@@ -4153,7 +4185,14 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
     // D-215 each brought range 4's split back, and no first generation was applied after it (D-221).
     // D-231 takes that split away again, and D-262 brings it back, and the first generation with it: it
     // is applied at 65 after the split's update. So the seed is one of the pins below.
-    let old = node_records(20, &[RangeVariant::MetaOverwritesByArrival]);
+    // D-NNN: on the node of its time.
+    let old = raft::run_on_the_node(
+        20,
+        Variants::default(),
+        before_offices(),
+        RangeVariants::of(&[RangeVariant::MetaOverwritesByArrival]),
+    )
+    .records;
     let parents: BTreeSet<_> = old
         .iter()
         .filter_map(|r| match r.event {
@@ -4170,7 +4209,7 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
         "seed 20: {words}"
     );
     // D-231, D-252, D-262: and they move the seeds pinned before them off the shape.
-    for seed in [15, 327, 53, 238, 159, 195] {
+    for seed in [15, 327, 53, 238, 159, 195, 20, 146] {
         let moved = node_records(seed, &[RangeVariant::MetaOverwritesByArrival]);
         let words = invariants::folded(&moved).verdict_of(Fold::MetaNeverGoesBack);
         assert_eq!(
@@ -4181,20 +4220,23 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
     }
     // D-221: the seeds as they were found, and the node as it stands.
     // D-262: and as found after D-252.
+    // D-NNN: and as found after D-262.
     #[derive(Clone, Copy, PartialEq)]
     enum When {
         Found,
         BeforeNames,
+        BeforeOffices,
         Now,
     }
     let pins = [
         META_REORDER_FOUND.map(|seed| (seed, When::Found)),
         META_REORDER_BEFORE_NAMES.map(|seed| (seed, When::BeforeNames)),
+        META_REORDER_BEFORE_OFFICES.map(|seed| (seed, When::BeforeOffices)),
         META_REORDER_PINNED.map(|seed| (seed, When::Now)),
     ]
     .concat();
     let pinned: Vec<(u64, Option<String>)> = sweep(pins.len() as u64, |at| {
-        let (seed, when) = pins[usize::try_from(at).expect("six pins")];
+        let (seed, when) = pins[usize::try_from(at).expect("eight pins")];
         let taken = [RangeVariant::MetaOverwritesByArrival];
         let compared = found
             .get(usize::try_from(seed).expect("a small seed"))
@@ -4212,6 +4254,10 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
                     }
                     When::BeforeNames => {
                         node_records(seed, &[taken[0], RangeVariant::OpenSplitsUnnamed])
+                    }
+                    When::BeforeOffices => {
+                        let (cores, ranges) = (Variants::default(), RangeVariants::of(&taken));
+                        raft::run_on_the_node(seed, cores, before_offices(), ranges).records
                     }
                     When::Now => node_records(seed, &taken),
                 },
@@ -5081,18 +5127,19 @@ const RIGHT_HALF_FOUND: RightHalfPin = (2388, 1, 5, 35, 30);
 // D-262: run as found.
 const RIGHT_HALF_BEFORE_NAMES: RightHalfPin = (2388, 1, 5, 39, 30);
 
-/// [`RIGHT_HALF_FOUND`]'s shape on the node as it stands: the only one of the first thousand seeds with
-/// it. Seed 538 until D-231 moved its schedule, seed 263 until D-249, D-250 and D-251 did, and seed
-/// 2388 until D-262.
+/// [`RIGHT_HALF_FOUND`]'s shape after D-262, and before D-NNN moved it: one of two in the first thousand
+/// seeds then. Seed 538 until D-231 moved its schedule, seed 263 until D-249, D-250 and D-251 did, and
+/// seed 2388 until D-262. As things stand none of the first thousand has it.
 // D-221
 // D-231: moved from seed 538.
 // D-252: moved from seed 263.
 // D-262: moved from seed 2388.
-const RIGHT_HALF_PINNED: RightHalfPin = (420, 2, 3, 155, 14);
+// D-NNN: run as found.
+const RIGHT_HALF_BEFORE_OFFICES: RightHalfPin = (420, 2, 3, 155, 14);
 
-/// The three pins with their runs: seed 2388 as it was found, and before D-262, and seed 420 on the
-/// node as it stands.
-// D-221, D-262
+/// The three pins with their runs: seed 2388 as it was found, and before D-262, and seed 420 before
+/// D-NNN.
+// D-221, D-262, D-NNN
 fn right_half_runs() -> [(RightHalfPin, raft::Report); 3] {
     let found = found_after_d195(
         RIGHT_HALF_FOUND.0,
@@ -5104,9 +5151,12 @@ fn right_half_runs() -> [(RightHalfPin, raft::Report); 3] {
         (RIGHT_HALF_FOUND, found),
         (
             RIGHT_HALF_BEFORE_NAMES,
-            correct_before_names(RIGHT_HALF_BEFORE_NAMES.0),
+            correct_before_offices(RIGHT_HALF_BEFORE_NAMES.0),
         ),
-        (RIGHT_HALF_PINNED, correct(RIGHT_HALF_PINNED.0)),
+        (
+            RIGHT_HALF_BEFORE_OFFICES,
+            correct_with_names(RIGHT_HALF_BEFORE_OFFICES.0),
+        ),
     ]
 }
 
@@ -5205,7 +5255,11 @@ fn without_the_right_half(
 /// **D-262 moved seed 2388 off the shape again.** It runs as it was found at both places. As things
 /// stand no voter is installed past a split there, which is asserted, and seed 420 has the shape: node
 /// 2 is installed past range 3's split at 155, and gets the right half 14 by its placeholder. One
-/// more of the first thousand has it, seed 810.
+/// more of the first thousand had it, seed 810.
+///
+/// **D-NNN moved seed 420 off it too, and none of the first thousand has it now.** So the pin stands on
+/// these three runs as they were found, and no voter is installed past a split on seed 420 as things
+/// stand, which is asserted.
 // D-107: the right half's clause's STOP, pinned where the thousand found it.
 // D-109: and closed by a placeholder, on the same seed.
 // PROPOSED(D-127): moved from seed 45, whose schedule D-127 moved.
@@ -5214,13 +5268,14 @@ fn without_the_right_half(
 // D-231: seed 263 is that seed, in place of 538.
 // D-252: seed 2388 is that seed again, in place of 263.
 // D-262: seed 420 is that seed, in place of 2388.
+// D-NNN: run as found, and no seed of the first thousand in its place.
 #[test]
 fn seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder() {
     for (pin, report) in right_half_runs() {
         gets_its_right_half_through_its_placeholder(pin, &report);
     }
-    // D-231, D-252, D-262: the seeds that a later decision moved off the shape.
-    for seed in [538, 263, 2388] {
+    // D-231, D-252, D-262, D-NNN: the seeds that a later decision moved off the shape.
+    for seed in [538, 263, 2388, 420] {
         let now = correct(seed);
         now.check()
             .unwrap_or_else(|violation| panic!("seed {seed} no longer passes: {violation}"));
@@ -5702,16 +5757,18 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
         refuses_none(&format!("seed {seed}, {quiet:?}"), &now);
     }
     // D-231, D-262: and from the seeds that had one of the two orders before it.
-    for seed in [47, 8, 568, 1889, 3, 955, 229] {
+    for seed in [47, 8, 568, 1889, 3, 955, 229, 58, 865] {
         refuses_none(&format!("seed {seed}"), &correct(seed));
     }
     // D-221: each order on the drawn schedule.
-    // D-262: the two before it as found, and the lowest of each as things stand.
+    // D-262, D-NNN: the two before it as found, and the two that D-262 left, on the node of their time.
+    // The lowest of the first order as things stand is seed 345, and no seed has the second.
     for (report, node, right, after) in [
-        (correct_before_names(955), 3, 46, false),
-        (correct_before_names(229), 3, 14, true),
-        (correct(58), 1, 14, false),
-        (correct(865), 2, 22, true),
+        (correct_before_offices(955), 3, 46, false),
+        (correct_before_offices(229), 3, 14, true),
+        (correct_with_names(58), 1, 14, false),
+        (correct_with_names(865), 2, 22, true),
+        (correct(345), 3, 70, false),
     ] {
         let seed = report.seed;
         let (refused, at) = made_once_beside_a_refusal(&report, node, right, after);
@@ -7534,6 +7591,9 @@ fn a_server_that_installs_without_current_last_is_caught_on_the_node() {
 /// asserted. Seed 695 stands beside it, the lowest of the first thousand with the shape: node 3 crashes
 /// at 18.949 s with range 38's switch to index 185 so. The others are 876 and 911.
 ///
+/// **D-NNN moved seed 12 back onto the shape.** Seeds 720 and 695 run as they were found. As things
+/// stand node 1 crashes on seed 12 at 12.799 s with range 30's switch to index 58 durable and untraced.
+///
 /// Seed 233 under the variant is no catch of it: a crash tears node 1's log, and the node is
 /// refused whole ([`a_torn_log_refuses_node_1_whole`]).
 // PROPOSED(D-118): the restatement restates each record's `taken`.
@@ -7559,7 +7619,7 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
     );
     // D-231, D-252: after D-252, and before D-262.
     restarts_onto_a_switch_without_its_repair(
-        &buggy_before_names(720, Variant::SnapshotWithoutCurrentLast),
+        &buggy_before_offices(720, Variant::SnapshotWithoutCurrentLast),
         SwitchWithoutRepair {
             server: 3,
             range: 6,
@@ -7570,9 +7630,17 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
             others: &[(1, (36, false)), (3, (54, true))],
         },
     );
-    // D-262: the node as it stands.
+    // D-262, D-NNN: the two before D-NNN, on the node of their time.
+    let of_its_time = |seed| {
+        raft::run_on_the_node(
+            seed,
+            Variant::SnapshotWithoutCurrentLast,
+            before_offices(),
+            RangeVariants::correct(),
+        )
+    };
     restarts_onto_a_switch_without_its_repair(
-        &buggy(695, Variant::SnapshotWithoutCurrentLast),
+        &of_its_time(695),
         SwitchWithoutRepair {
             server: 3,
             range: 38,
@@ -7584,7 +7652,7 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
         },
     );
     restarts_onto_a_switch_without_its_repair(
-        &buggy(720, Variant::SnapshotWithoutCurrentLast),
+        &of_its_time(720),
         SwitchWithoutRepair {
             server: 3,
             range: 3,
@@ -7598,13 +7666,19 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
     checked(&correct(695)).expect("the correct node passes seed 695");
     checked(&correct(720)).expect("the correct node passes seed 720");
     a_torn_log_refuses_node_1_whole();
-    // D-252: the variant's run of the first seed is not caught there.
-    checked(&buggy(SEED, Variant::SnapshotWithoutCurrentLast)).unwrap_or_else(|why| {
-        panic!(
-            "seed {SEED} is caught again on the node as it stands: run the pin there \
-             (CONTRIBUTING.md): {why}"
-        )
-    });
+    // D-252: no catch on the first seed, until D-NNN. Its numbers on the node as it stands.
+    restarts_onto_a_switch_without_its_repair(
+        &buggy(SEED, Variant::SnapshotWithoutCurrentLast),
+        SwitchWithoutRepair {
+            server: 1,
+            range: 30,
+            crashed: 12_799_000_000,
+            before: (57, 57),
+            after: (58, 58),
+            unheld: 58,
+            others: &[(1, (40, false)), (3, (47, true))],
+        },
+    );
 
     // The pair.
     checked(&correct(SEED)).expect("the correct node passes the seed the variant is caught on");
@@ -7629,6 +7703,8 @@ fn a_torn_log_refuses_node_1_whole() {
     let run = |node: NodeVariants| {
         let cores = Variants::from(Variant::SnapshotWithoutCurrentLast);
         let ranges = ranges_before_names(RangeVariants::correct());
+        // D-NNN: on the node of its time.
+        let node = node.with(NodeVariant::StreamOfOneOffice);
         raft::run_on_the_node(233, cores, node, ranges)
     };
     let now = buggy(233, Variant::SnapshotWithoutCurrentLast);
@@ -8352,7 +8428,14 @@ fn seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tai
 // D-252: run as found; the absence asserted as things stand.
 #[test]
 fn seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal() {
-    let reads = is_asked_for_its_first_write_past_the_bound(&correct_before_d249(4377), 4);
+    // D-NNN: on the node of its time.
+    let found = found_before_d249(
+        4377,
+        Variants::default(),
+        before_offices(),
+        RangeVariants::correct(),
+    );
+    let reads = is_asked_for_its_first_write_past_the_bound(&found, 4);
     assert_eq!(reads, 15, "seed 4377");
     // D-252: as things stand no range of the seed is asked so late.
     assert_eq!(
@@ -8577,7 +8660,7 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
     let shared = Variant::SharedSnapshotDir;
     let twelve = [
         as_found(204),
-        buggy_before_names(17, shared),
+        buggy_before_offices(17, shared),
         buggy(232, shared),
     ];
     let seventy_six = [
@@ -9436,18 +9519,21 @@ fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_
     // next one inside the bound of it.
     for (range, lost, asked_late, report) in [
         (3, 0usize, false, found_after_d195(32, cores, node, ranges)),
-        (5, 0, false, correct_before_names(316)),
-        (5, 1, false, correct_before_names(468)),
-        // D-262: the lowest seed of each on the node as it stands.
-        (30, 0, false, correct(216)),
-        (3, 1, false, correct(309)),
+        (5, 0, false, correct_before_offices(316)),
+        (5, 1, false, correct_before_offices(468)),
+        // D-262, D-NNN: the lowest seed of each before D-NNN, on the node of its time.
+        (30, 0, false, correct_with_names(216)),
+        (3, 1, false, correct_with_names(309)),
+        // D-NNN: the lowest seed on the node as it stands. None of the first thousand has the
+        // other shape there, whose first write no leader proposes.
+        (22, 0, false, correct(229)),
     ] {
         is_a_half_past_the_bound_of_the_heal(&report, range, lost, asked_late);
     }
     // Seed 300's shape, and seed 105's, absent from the seeds that had one before: no range a split
     // cut serves one key written after the heal and returns its first post-heal write past the bound
     // of the heal.
-    for report in [32, 300, 612, 44, 316, 468].map(correct) {
+    for report in [32, 300, 612, 44, 316, 468, 216, 309].map(correct) {
         let seed = report.seed;
         report
             .check()
@@ -9668,17 +9754,20 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
         node_as_found(variant),
         ranges_as_found(ranges),
     );
-    // D-262: seed 504 as it was found.
+    // D-262, D-NNN: seed 504 as it was found, on the node of its time.
     let before = ranges_before_names(ranges);
-    is_a_stall_of_k1_that_older_evidence_would_excuse(504, cores, variant, before);
-    is_a_stall_of_k1_that_older_evidence_would_excuse(121, cores, variant, ranges);
+    let of_its_time = variant.with(NodeVariant::StreamOfOneOffice);
+    is_a_stall_of_k1_that_older_evidence_would_excuse(504, cores, of_its_time, before);
+    is_a_stall_of_k1_that_older_evidence_would_excuse(121, cores, of_its_time, ranges);
+    // D-NNN: the lowest seed as things stand, of three in the first thousand. The others are 912 and 948.
+    is_a_stall_of_k1_that_older_evidence_would_excuse(613, cores, variant, ranges);
     // D-252: seed 9 leaves k1 so still, but D-249 has a split cut its range.
-    // D-262: and k5 beside it as things stand.
+    // D-262, D-NNN: and k5 beside it with the names. Both on the node of their time.
     for (ranges, keys) in [
         (ranges_before_names(ranges), &["k1"][..]),
         (ranges, &["k1", "k5"]),
     ] {
-        let nine = raft::run_on_the_node(9, cores, variant, ranges);
+        let nine = raft::run_on_the_node(9, cores, of_its_time, ranges);
         assert_eq!(excused_by_older_evidence(&nine), keys, "seed 9");
         assert!(
             !splits_of(&nine, 2).is_empty(),
@@ -9686,8 +9775,13 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
         );
     }
     // D-262: and seed 504 leaves two other keys so.
-    for (seed, keys) in [(145, &[][..]), (504, &["k3", "k4"])] {
-        let now = raft::run_on_the_node(seed, cores, variant, ranges);
+    // D-NNN: on the node of its time, and one of the two as things stand.
+    for (seed, node, keys) in [
+        (145, variant, &[][..]),
+        (504, of_its_time, &["k3", "k4"]),
+        (504, variant, &["k3"]),
+    ] {
+        let now = raft::run_on_the_node(seed, cores, node, ranges);
         assert_eq!(
             excused_by_older_evidence(&now),
             keys,
@@ -11146,8 +11240,13 @@ fn seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
 /// **D-262 moved seed 755 off the hold.** That no stretch is held there is asserted, and the seed runs
 /// as it was found. Seed 246 stands there, server 2's replica of range 38: the only one of the first
 /// thousand with one hold. On seed 604 an install fills server 2's placeholder of range 46 now, and
-/// the guard on the switches reads it by its own order. It is the only install of the five moved seeds
+/// the guard on the switches reads it by its own order. It is the only install of the moved seeds
 /// that the guard does not ask for one instant, which is asserted.
+///
+/// **D-NNN moved seed 246 off the hold.** It runs as it was found, and no stretch is held there as
+/// things stand. Seed 16 stands there, server 1's replica of range 1. One more of the first thousand
+/// has one hold, seed 357. On seed 604 no install fills that placeholder any more, so the guard asks
+/// every install of the moved seeds, and the one is asserted on the node of its time.
 // D-100: the hold reached, on the seed the sweep's counter named.
 // PROPOSED(D-127): moved from seed 633, whose schedule D-127 moved off the hold.
 // D-221: seed 89 as found, and one seed on the node as it stands.
@@ -11155,6 +11254,7 @@ fn seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
 // D-231: that one is seed 1320, which was seed 604.
 // D-252: that one is seed 755, which was seed 1320: D-249, D-250 and D-251 moved it.
 // D-262: seed 755 runs as found, and seed 246 stands beside it.
+// D-NNN: seeds 755 and 246 run as found, and seed 16 stands beside them.
 #[test]
 fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
     let (cores, node, ranges) = (
@@ -11163,9 +11263,10 @@ fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
         RangeVariants::correct(),
     );
     is_a_live_installs_hold(&found_after_d195(89, cores, node, ranges));
-    is_a_live_installs_hold(&correct_before_names(755));
-    is_a_live_installs_hold(&correct(246));
-    for seed in [89, 394, 604, 1320, 755] {
+    is_a_live_installs_hold(&correct_before_offices(755));
+    is_a_live_installs_hold(&correct_with_names(246));
+    is_a_live_installs_hold(&correct(16));
+    for seed in [89, 394, 604, 1320, 755, 246] {
         let now = correct(seed);
         now.check()
             .unwrap_or_else(|violation| panic!("seed {seed} no longer passes: {violation}"));
@@ -11175,11 +11276,13 @@ fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
             [],
             "seed {seed}"
         );
-        // D-262: the one install that the guard does not ask fills server 2's placeholder of range 46.
+        // D-NNN: the guard asks every install of these seeds.
         let (_, filled) = live_installs_at_one_instant(seed, &now);
-        let expected: &[(u64, u64)] = if seed == 604 { &[(2, 46)] } else { &[] };
-        assert_eq!(filled, expected, "seed {seed}");
+        assert!(filled.is_empty(), "seed {seed}: {filled:?}");
     }
+    // D-262: the one install that it does not ask fills server 2's placeholder of range 46.
+    let (_, filled) = live_installs_at_one_instant(604, &correct_with_names(604));
+    assert_eq!(filled, [(2, 46)], "seed 604");
 }
 
 /// The mechanism of seed 89's pin: one stretch held by a live install, which the fourth arm answers
