@@ -1189,10 +1189,20 @@ has closed stays so, and a range that merges or is frozen takes no new one. So w
 snapshot names a split of such a range, its sender did not know yet, and the merge goes
 on.
 
-**A limit.** A leader that holds no replica of the split's right half, and never did,
-does not learn that the split has closed. It refuses every merge of the range for as
-long as it leads. The question that would end it is not built yet: when the right half's
-leader answers a confirmed read, that half has an entry of its own.
+**A limit: a record that nothing on the node ends.** A node that was given a range P
+between a split of P and the first entry of the right half's own, and that holds no
+replica of that half, does not learn that the split has closed. This is rare: the right
+half's first leader proposes such an entry as soon as it is elected. The record costs two
+things.
+- While the node leads P it refuses every merge of P with `split-open`. The operator
+  hands P's lead to a voter that has the right half, and asks again.
+- The right half can end, taken in by a range that is not P. A node that is behind on P
+  and is told of the split by this one can then make that range again, although it has
+  ended. An install of the range that has its keys now replaces it.
+
+The node does not ask anybody, and that is a decision. To find the right half after later
+splits and merges the record would need that half's start key, which is more bytes in
+every split. How often a merge is refused for this is counted in every run of one.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a

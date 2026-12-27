@@ -3540,11 +3540,11 @@ struct ServerApplier<E: Environment> {
     /// variant a split's apply reads it on a user range that the re-seed made without one.
     // D-225
     configured: Arc<BTreeMap<RangeId, RangeDescriptor>>,
-    /// The ranges that stand still at a `Merge`, each with the entry's index: this node could not
-    /// take R in, or the apply failed. Only this task looks here. It is not on the disk, so a start
-    /// comes to the entry once more.
+    /// Of each range's replica the last entry that this task has begun, and whether the replica
+    /// stands still at it: a `Merge`, and this node could not take R in, or the apply failed. Only
+    /// this task looks here. It is not on the disk, so a start comes to the entry once more.
     // D-NNN: the entry applies.
-    failed_merges: Mutex<BTreeMap<RangeId, Index>>,
+    failed_merges: Mutex<BTreeMap<RangeId, merge::LastBegun<E>>>,
     /// Where the marks of the ranges that this node has left are written.
     // D-NNN: a merge raises R's.
     base_dir: PathBuf,
@@ -4407,6 +4407,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 } => Some(parked::Owed::new(&self.local, *right)),
                 _ => None,
             };
+            let merges = matches!(&work, ApplyWork::Merge { .. });
             let store = lock(&self.stores).get(&range).cloned();
             let (store, entries) = match (store, work) {
                 (_, ApplyWork::Collect(order)) => {
@@ -4455,6 +4456,13 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     continue;
                 }
                 if entry.index != applied + 1 {
+                    // The entry that failed has said why, and that is the reason. The merge behind
+                    // it would only say that an entry is missing.
+                    // D-NNN
+                    if merges && self.failed_before(range, &store) {
+                        self.stands_still_at(range, entry.index, &store);
+                        return;
+                    }
                     self.env.trace(TraceEvent::RaftServerFailed {
                         server: self.id.0,
                         reason: format!(
@@ -4465,6 +4473,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     });
                     return;
                 }
+                self.begins(range, entry.index, &store);
                 // D-047: the apply is decided when the task takes the entry; it is
                 // traced once its batch, with the applied index, is durable.
                 let took = self.env.decision();
@@ -4692,7 +4701,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         // entry, and what comes behind it does not apply.
                         // D-NNN
                         Ok(None) => {
-                            lock(&self.failed_merges).insert(range, entry.index);
+                            self.stands_still_at(range, entry.index, &store);
                             return;
                         }
                         // Where a core is held for the entry, the `raft` task waits for the word
@@ -4700,7 +4709,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         // D-260
                         Err(error) => {
                             if matches!(entry_of_merge, crate::merge::Entry::Merge(_)) {
-                                lock(&self.failed_merges).insert(range, entry.index);
+                                self.stands_still_at(range, entry.index, &store);
                             }
                             if let Some(owed) = owed.take() {
                                 owed.failed(error);

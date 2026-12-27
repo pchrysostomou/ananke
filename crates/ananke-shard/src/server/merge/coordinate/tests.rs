@@ -4,6 +4,7 @@ use ananke_env::sim::{Sim, SimEnv};
 use ananke_raft::client::Response;
 use ananke_raft::types::Configuration;
 use ananke_raft::{Input, Message};
+use ananke_storage::WriteBatch;
 
 use super::super::super::Replica;
 use super::super::super::tests::{asked_of, client_addr, led_host};
@@ -245,6 +246,48 @@ fn a_request_is_refused_where_no_merge_can_begin() {
     led.host.merges = Merges::new(client_addr(), None);
     let none = refused(SplitRefusal::NoMergeWait);
     assert_eq!(ask(&led, &led.core, &request), none);
+}
+
+/// A node was given P between a split of P and the right half's first own entry, and it has no replica of
+/// that half: nothing ends its record of the split. While it leads P, a merge of P is refused. It hands the
+/// lead over all the same, and a leader that has the right half takes the request, with the same record.
+// D-NNN, D-262
+#[test]
+fn a_leader_with_a_record_that_stays_hands_the_lead_to_one_that_takes_the_request() {
+    let request = Command::RequestMerge { right: RIGHT.get() };
+    let split = OpenSplit {
+        right: RangeId(8),
+        index: 3,
+        term: 1,
+    };
+    let mut nodes = [led(WAIT), led(WAIT)];
+    let range = nodes[0].left.range;
+    for node in &nodes {
+        node.host.switching.open.set(range, vec![split]);
+    }
+    let [stale, next] = &mut nodes;
+    let ask = |led: &Led, seq, command: &Command| {
+        asked_of(&led.host, &led.core, range, seq, command.clone())
+    };
+    let open = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
+    for seq in [1, 2] {
+        assert_eq!(ask(stale, seq, &request), (false, Some(open.clone())));
+        assert!(stale.sent(0).is_empty(), "nobody is asked");
+    }
+    let done = Some(Reply::Outcome(Outcome::Done));
+    let handed = ask(stale, 3, &Command::Transfer { to: 2 });
+    assert_eq!(handed, (true, done), "the core hands the lead over");
+
+    // One store serves both ranges here: only how far it has applied is read.
+    let half = lock(&next.host.stores)[&range].clone();
+    lock(&next.host.stores).insert(split.right, half.clone());
+    next.host.env.clone().spawn("apply", async move {
+        let applied = half.apply(split.index + 1, WriteBatch::new()).await;
+        applied.expect("the right half's own entry applies");
+    });
+    next.sim.run_for(Duration::from_millis(100));
+    assert_eq!(ask(next, 1, &request), (false, None), "it is taken");
+    assert_eq!(next.sent(100).len(), 1, "and the right range is looked up");
 }
 
 /// The node finds R's voters in meta and R's leader among them. What R's leader says goes into
