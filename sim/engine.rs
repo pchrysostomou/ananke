@@ -3100,18 +3100,25 @@ struct Written {
 /// keeps each sync and lets no bit rot. The node crashes [`CRASHES_ALONE`] times, each time at a
 /// drawn moment, and a crash tears what was not synced. Each open after it has to succeed, and to
 /// hold the writes in their order up to one, which is not before the last synced one.
+///
+/// The pauses between the writes and the size of the log's segments are drawn for each run. Under
+/// a dense load and with small segments the next synced write or the next rotation nearly always
+/// covers a memtable's last record before its manifest is written, and no crash meets the moment
+/// that this is about.
 #[must_use]
 pub fn run_crash_alone(seed: u64, variant: Variant) -> CrashAlone {
+    let mut harness = moirae_sched::stream(seed, "harness");
+    let one_in = 1 + harness.below(16);
     let schedule = Schedule {
         memtable_bytes: 512,
+        segment_bytes: 1024 << (6 * harness.below(2)),
+        gap_max_us: 100 << harness.below(6),
         ..Schedule::default()
     };
     let mut config = SimConfig::new(seed);
     (config.fs.latency_min, config.fs.latency_max) = schedule.io_latency;
     let mut sim = Sim::with_panic_decoder(config, &bytes_decoder);
     let node = sim.add_node();
-    let mut harness = moirae_sched::stream(seed, "harness");
-    let one_in = 1 + harness.below(16);
     let written: Arc<Mutex<Written>> = Arc::default();
     let (mut refused, mut lost) = (None, None);
     for crash in 0..=CRASHES_ALONE {
@@ -3135,10 +3142,9 @@ pub fn run_crash_alone(seed: u64, variant: Variant) -> CrashAlone {
         }
         for _ in 0..2 {
             let env = sim.env(node);
-            env.clone().spawn(
-                "writer",
-                write_alone(env, db.clone(), written.clone(), one_in),
-            );
+            let load = (one_in, schedule.gap_max_us);
+            let writer = write_alone(env.clone(), db.clone(), written.clone(), load);
+            env.spawn("writer", writer);
         }
         drop(db);
         let longest = u64::try_from(schedule.run_max.as_nanos()).expect("small");
@@ -3155,8 +3161,9 @@ pub fn run_crash_alone(seed: u64, variant: Variant) -> CrashAlone {
     }
 }
 
-/// One writer of [`run_crash_alone`]: a write at a time, of which one in `one_in` asks for a sync.
-async fn write_alone(env: SimEnv, db: Db, written: Arc<Mutex<Written>>, one_in: u64) {
+/// One writer of [`run_crash_alone`]: a write at a time, of which one in `one_in` asks for a sync,
+/// and a pause of at most `gap` microseconds after each.
+async fn write_alone(env: SimEnv, db: Db, written: Arc<Mutex<Written>>, (one_in, gap): (u64, u64)) {
     let written = || written.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         let (key, sync) = (key(env.rng().below(KEYS)), env.rng().below(one_in) == 0);
@@ -3175,7 +3182,7 @@ async fn write_alone(env: SimEnv, db: Db, written: Arc<Mutex<Written>>, one_in: 
             written.acknowledged = written.acknowledged.max(seq);
         }
         env.clock()
-            .sleep(Duration::from_micros(env.rng().below(200)))
+            .sleep(Duration::from_micros(env.rng().below(gap + 1)))
             .await;
     }
 }
