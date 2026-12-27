@@ -1463,7 +1463,8 @@ every free move slot, in this order:
   While one waits for a node that is full, nothing less urgent begins, also where a slot is
   free: it would take the room that the replica waits for (D-NNN). The five rounds in which its
   range is left alone after a move or a hand-over that came to nothing are such a wait too. A move
-  that was given up and is not known to have ended is none, since nobody knows when it ends.
+  that was given up and is not known to have ended holds nothing back: its range has its slot and
+  its place already, and nobody knows when it ends.
 - A node being removed (Q8) has every replica moved off.
 - Replicas: take the node holding the most and the node holding the fewest, if they differ
   by at least two; choose a range that has a replica on the first and nothing on the
