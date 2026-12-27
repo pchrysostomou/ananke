@@ -7,13 +7,16 @@ use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{MergeEnd, NodeId, RangeState, TraceEvent};
+use ananke_raft::client::Reply;
+use ananke_shard::descriptor::RangeDescriptor;
 use ananke_shard::invariants::Fold;
 use ananke_shard::invariants::merge::FreezeClause;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_sim::merge::changed::{Changed, changed};
 use ananke_sim::merge::found::{FREEZE_BOUND, Found, found};
 use ananke_sim::merge::unaware::{Unaware, unaware};
 use ananke_sim::merge::unheard::{Unheard, unheard};
-use ananke_sim::merge::{LEFT, Report};
+use ananke_sim::merge::{LEFT, RIGHT, Report};
 use ananke_sim::{seeds, sweep};
 
 /// The place of the first record that `which` takes.
@@ -222,4 +225,65 @@ fn a_frozen_replica_that_serves_is_seen() {
         wrong,
         shown[0].2
     );
+}
+
+/// How many changes of `range`'s voters a leader has taken since the first merge began.
+fn changes_taken(run: &Report, range: u64) -> usize {
+    let begun = first(run, |record| {
+        let TraceEvent::RangeDescriptor { state, .. } = &record.event else {
+            return false;
+        };
+        matches!(state, RangeState::Merging { .. })
+    });
+    let since = &run.records[begun.expect("an attempt")..];
+    let taken = since.iter().filter(|record| {
+        matches!(record.event, TraceEvent::RaftChangeAccepted { range: of, .. } if of == range)
+    });
+    taken.count()
+}
+
+/// Neither the leader of a range that merges nor that of a frozen one takes a change of its voters. The
+/// operator hears which state the range is in, on every seed.
+#[test]
+fn no_leader_takes_a_change_of_voters_during_an_attempt() {
+    for range in [LEFT, RIGHT] {
+        let held = sweep(seeds(), |seed| {
+            let Changed { run, answer } = changed(seed, RangeVariants::correct(), range);
+            run.check().expect("the run is right");
+            let Some(Reply::RangeMismatch { descriptors }) = &answer else {
+                panic!("seed {seed}: the leader of {range} said {answer:?}");
+            };
+            let own = RangeDescriptor::decode(descriptors[0].clone()).expect("a descriptor");
+            assert_eq!(own.range.get(), range, "seed {seed}");
+            assert_ne!(own.state, RangeState::Live, "seed {seed}");
+            assert_eq!(changes_taken(&run, range), 0, "seed {seed}");
+        });
+        println!(
+            "a change of {range} during an attempt: {} seeds, each refused",
+            held.len()
+        );
+    }
+}
+
+/// A leader that takes one all the same: check 22 names it on every seed, on a range that merges and on a frozen
+/// one.
+#[test]
+fn a_change_of_voters_that_is_taken_during_an_attempt_is_seen() {
+    let lax = RangeVariants::of(&[RangeVariant::ChangeWhileFrozen]);
+    for range in [LEFT, RIGHT] {
+        let shown = sweep(seeds(), |seed| {
+            let Changed { run, .. } = changed(seed, lax, range);
+            assert!(
+                changes_taken(&run, range) > 0,
+                "seed {seed}: none was taken"
+            );
+            let verdict = run.merges().change_verdict();
+            verdict.expect_err("check 22 on every seed")
+        });
+        println!(
+            "a change of {range} that is taken: {} seeds: {}",
+            shown.len(),
+            shown[0]
+        );
+    }
 }
