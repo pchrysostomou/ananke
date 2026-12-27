@@ -2851,7 +2851,7 @@ and its Phase 2 variants, and never names a descriptor or a span.
     stream is known by its take as well, since two takes of a range at one index can cut
     their tables at different keys (D-226), and not by its leader's term, since a stream
     outlives the office that opened it: one node can hold the only copy of a range, and on a
-    slow disk no office of its lasts until the first chunk is acknowledged (D-NNN); and §5's
+    slow disk few offices of its last until the first chunk is acknowledged (D-NNN); and §5's
     `Overlaps` answer is new.
 15. *A read served at one version.* The core traces `RaftRead` when it confirms a read
     (core.rs:1175, 1202), holding neither the key, which stays in the server's `reads`,

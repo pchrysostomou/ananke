@@ -554,3 +554,257 @@ fn a_take_under_the_name_of_a_lost_one_is_installed_whole() {
         assert_eq!(wrong.is_empty(), whole, "{server:?}: {:?}", wrong.first());
     }
 }
+
+/// What became of the stream that a follower has a part of, before the next one began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// The sender's replica left its node, and one came back there by an install. Its takes are
+    /// numbered from 1 again, so its take has the number of the first one, at a higher index.
+    Back,
+    /// The core asks for a second take at the same index, and the first one's stream waits.
+    Waits,
+    /// The same, and the first one's stream was given up.
+    GivenUp,
+}
+
+/// One order of the two streams.
+#[derive(Clone, Copy, Debug)]
+struct Order {
+    next: Next,
+    /// How many chunks of the first stream the follower has.
+    had: usize,
+    /// In which round of the second stream the first one's outstanding chunk comes, if it comes.
+    late: Option<usize>,
+    /// Bytes of the first user key's value at the second take. At the first take it has one.
+    first: usize,
+}
+
+/// The sender's engine directory. The one named `/leader` is the test helper's own.
+const SENDER_DIR: &str = "/sender";
+
+/// Fills a store with the range as [`fill`] does, with `mark` in every value.
+async fn marked<E: Environment>(store: &RaftStore<E>, first: usize, mark: u8) {
+    let mut batch = ananke_storage::WriteBatch::new();
+    batch.put(store.prefix().descriptor_key(), range().encode());
+    for i in 0..KEYS {
+        let bytes = if i == 0 { first } else { 40 };
+        batch.put(key(&name(i)), Bytes::from(vec![mark; bytes]));
+    }
+    store.engine().write(batch, true).await.expect("the keys");
+}
+
+/// The store's term is `term` from now.
+async fn stands_in<E: Environment>(store: &RaftStore<E>, term: Term) {
+    let persist = ananke_raft::core::Persist {
+        term,
+        vote: None,
+        truncate_from: None,
+        append: Vec::new(),
+        config: None,
+        compact_to: None,
+        settled: false,
+    };
+    store.persist(&persist).await.expect("a persist");
+}
+
+/// The replica of R2 leaves the node of `task` by the collector, and one comes back there by an
+/// install at index 40.
+async fn leaves_and_comes_back<E: Environment>(env: &E, task: &mut Task<E>, offices: &Offices) {
+    use crate::collection::{Candidate, QuietRanges, RemovalProof};
+
+    let store = lock(&task.stores)[&R2].clone();
+    let mut writes = ananke_storage::WriteBatch::new();
+    writes.put(store.prefix().descriptor_key(), range().encode());
+    store.apply(1, writes).await.expect("an apply");
+    let last_contact = env.clock().now();
+    let quiet = QuietRanges::silent_since(R2, last_contact);
+    task.quiet = Some(Arc::new(std::sync::Mutex::new(quiet)));
+    let proof = RemovalProof {
+        excluded_at: 4,
+        seq: 18,
+        open: Vec::new(),
+        candidate: Candidate {
+            descriptor: range(),
+            node: ServerId(1),
+            incarnation: store.incarnation(),
+            last_contact,
+        },
+    };
+    assert!(collects(task, proof).await, "the replica leaves its node");
+    offices.left(R2);
+    assert!(task.sending.is_empty(), "its stream goes with it");
+    lock(&task.placeholders).insert(R2);
+    task.host_as(R2, true);
+    let source = Path::new(SENDER_DIR).join("staging-r2-s3");
+    let streamed = described(R2, "k0", "k9", 4);
+    checkpoint_of(env, R2, 40, Some(&streamed), &source).await;
+    let install = Install {
+        range: R2,
+        from: FOLLOWER,
+        at: Identity {
+            term: 5,
+            last_index: 40,
+            last_term: AT.1,
+            take: 0,
+        },
+        source,
+        spans: vec![KeyPrefix::group(R2.get()).span()],
+        repair_in_switch: true,
+        reopens_engine: false,
+        adopted: false,
+    };
+    task.install_placeholder(R2, asker(FOLLOWER), install).await;
+}
+
+/// The index that the follower has applied in the end, and the marks of the range's keys there,
+/// `None` for one that it has not. `None` where it has no replica.
+async fn over_two_takes<E: Environment>(
+    env: E,
+    (variants, engine): (NodeVariants, EngineVariant),
+    order: Order,
+) -> Option<(Index, BTreeSet<Option<u8>>)> {
+    let has = Has::Placeholder;
+    let (mut receiver, _to, _asked, heard) = receiver_at(&env, engine, 7000, has).await;
+    receiver.variants = variants;
+    receiver.plan = Snapshots::new(receiver.engine_dir.clone(), receiver.id, 8, variants);
+    receiver.config.snapshot_chunk = 256;
+    let disk = small_tables(SENDER_DIR);
+    let (mut leader, from, _raft, sent) = task_at(&env, disk, 7100, R2, &[range()]).await;
+    leader.variants = variants;
+    leader.config.snapshot_chunk = 256;
+    let offices = Offices::default();
+    leader.offices = Some(offices.clone());
+    marked(&from, 1, b'v').await;
+    stands_in(&from, 4).await;
+    take(&env, &from, SENDER_DIR, TAKES[0]).await;
+    offices.set(R2, Some(4));
+    leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+    let mut late = arriving(&env, &sent).await.pop().expect("a chunk");
+    for _ in 0..order.had {
+        receiver.chunk(R2, asker(FOLLOWER), late).await;
+        let answer = arriving(&env, &heard).await.pop().expect("an answer");
+        leader.response(R2, FOLLOWER, answer).await;
+        late = arriving(&env, &sent).await.pop().expect("a chunk");
+    }
+
+    offices.set(R2, None);
+    let (at, number) = if order.next == Next::Back {
+        leaves_and_comes_back(&env, &mut leader, &offices).await;
+        arriving(&env, &sent).await;
+        ((45, AT.1), TAKES[0])
+    } else {
+        (AT, TAKES[1])
+    };
+    let store = lock(&leader.stores).get(&R2).cloned().expect("a replica");
+    marked(&store, order.first, b'w').await;
+    stands_in(&store, 8).await;
+    take_at(&env, &store, SENDER_DIR, at, number).await;
+    if order.next == Next::GivenUp {
+        let (range, to) = (R2, FOLLOWER);
+        leader.job(SnapJob::Stop { range, to }).await;
+    }
+    offices.set(R2, Some(8));
+    leader.open(R2, FOLLOWER, at.0, at.1).await;
+    for round in 0..2 * ROUNDS {
+        if order.late == Some(round) {
+            receiver.chunk(R2, asker(FOLLOWER), late.clone()).await;
+        } else if let Some(chunk) = arriving(&env, &sent).await.pop() {
+            receiver.chunk(R2, asker(FOLLOWER), chunk).await;
+        } else if leader.sending.is_empty() {
+            break;
+        } else {
+            env.clock().sleep(leader.chunk_timeout()).await;
+            leader.due().await;
+        }
+        for answer in arriving(&env, &heard).await {
+            leader.response(R2, FOLLOWER, answer).await;
+        }
+    }
+    let store = lock(&receiver.stores).get(&R2).cloned()?;
+    let mut marks = BTreeSet::new();
+    for i in 0..KEYS {
+        let value = store.engine().get(&key(&name(i))).await.expect("a read");
+        marks.insert(value.map(|value| value[0]));
+    }
+    Some((store.applied(), marks))
+}
+
+/// The follower has a part of one take, and the sender goes on with another: of the replica that
+/// came back to its node after the first one left it, or a second one at the same index. The
+/// follower ends with one of them, whole, wherever the first one's outstanding chunk comes late.
+/// So it does with an engine that takes any table for the one that its manifest describes. The
+/// stream that waits goes with the replica that leaves.
+// D-NNN: a stream outlives the office that opened it. D-226: a stream is known by its take.
+#[test]
+fn a_new_replicas_take_and_a_second_take_share_no_file_with_the_first() {
+    let one_office = NodeVariants::of(&[NodeVariant::StreamOfOneOffice]);
+    let correct = NodeVariants::correct();
+    for server in [
+        (correct, EngineVariant::Correct),
+        (one_office, EngineVariant::Correct),
+        (correct, EngineVariant::OpenIgnoresEntry),
+        (one_office, EngineVariant::OpenIgnoresEntry),
+    ] {
+        for next in [Next::Back, Next::Waits, Next::GivenUp] {
+            let mut ends = [0; 2];
+            for had in [1, 2, 3, 5, 8] {
+                for late in [None, Some(0), Some(3), Some(6), Some(9)] {
+                    for first in [1, 33] {
+                        let order = Order {
+                            next,
+                            had,
+                            late,
+                            first,
+                        };
+                        let (end, _) = on_a_node(move |env| over_two_takes(env, server, order));
+                        let whole =
+                            |mark| end.as_ref().is_some_and(|end| end.1 == [Some(mark)].into());
+                        assert!(whole(b'v') || whole(b'w'), "{server:?}: {order:?}: {end:?}");
+                        ends[usize::from(whole(b'w'))] += 1;
+                    }
+                }
+            }
+            let [older, newer] = ends;
+            println!("{server:?}, {next:?}: the first take in {older} runs, the second in {newer}");
+            // A stream that waits goes on, unless it is of one office.
+            let goes_on = next == Next::Waits && server.0 == correct;
+            assert_eq!(goes_on, older > 0, "{server:?}, {next:?}: {ends:?}");
+        }
+    }
+}
+
+/// An office that asks a second time while its stream runs changes nothing of it: no chunk goes out
+/// and no count begins again. And how long a stream waits for an office is counted from its last
+/// chunk, so one that ran for longer than that before its office was over waits as long as any.
+// D-NNN: a stream outlives the office that opened it.
+#[test]
+fn an_office_asks_twice_for_one_stream_and_its_time_is_from_its_last_chunk() {
+    on_a_node(|env| async move {
+        let (mut leader, offices, _raft, sent) = in_office(&env).await;
+        let named = (AT.0, AT.1, take_mark(TAKES[0]));
+        offices.set(R2, Some(4));
+        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+        let (_, file, total) = chunks(&arriving(&env, &sent).await)[0].clone();
+        env.clock().sleep(leader.chunk_timeout()).await;
+        leader.due().await;
+        assert_eq!(arriving(&env, &sent).await.len(), 1, "it is resent");
+        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+        assert_eq!(arriving(&env, &sent).await, [], "the office has its stream");
+        assert_eq!(leader.sending[&(R2, FOLLOWER)].counted.resends, 1);
+
+        let lasts = leader.unused_for();
+        env.clock().sleep(lasts).await;
+        let last = env.clock().now();
+        let answer = snapshot::ack(4, named, file, total);
+        leader.response(R2, FOLLOWER, answer).await;
+        assert_eq!(arriving(&env, &sent).await.len(), 1, "the second chunk");
+        offices.set(R2, None);
+        let almost = last + lasts - Duration::from_millis(1);
+        env.clock().sleep_until(almost).await;
+        leader.due().await;
+        assert!(leader.sending.contains_key(&(R2, FOLLOWER)), "it waits");
+        env.clock().sleep_until(last + lasts).await;
+        leader.due().await;
+        assert!(leader.sending.is_empty(), "its time is over");
+    });
+}

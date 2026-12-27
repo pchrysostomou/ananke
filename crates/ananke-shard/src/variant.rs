@@ -624,8 +624,8 @@ pub enum NodeVariant {
     /// A snapshot stream ends with the office that opened it, on both ends: the node before
     /// D-NNN. The follower knows a stream by the leader's term as well, and takes the next
     /// office's for another one. The leader opens a stream anew for each office, and goes on with
-    /// the old one, in the term that is over, until then. On a slow disk no office lasts as long
-    /// as the opening does, and a range with one copy never gets a second.
+    /// the old one, in the term that is over, until then. On a slow disk few offices last as long
+    /// as the opening does, and a range with one copy seldom gets a second.
     // D-NNN: a stream outlives the office that opened it.
     StreamOfOneOffice,
 }

@@ -50305,7 +50305,8 @@ lost nothing and served nothing stale.
    D-245, counted from its last chunk. Until then it pins its checkpoint as a running one does. Then the checkpoint goes, if
    nothing else reads it. No core is told, because none that leads now has asked for the stream.
 6. **An answer from before this office moves the stream and is no evidence.** It does not count for check quorum. One that says
-   `Installed` is left: this office's own chunk is answered the same a round trip later, in this office's term.
+   `Installed` is left: this office's own chunk is answered the same a round trip later, in this office's term once the follower has
+   heard a heartbeat of it.
 7. **The one-group server stays as it is.** It has one range, whose data is on one server alone only where a majority has lost its
    stores (#44). Otherwise its leader has another voter, which keeps it in office.
 
@@ -50322,7 +50323,7 @@ entry is durable 114 ms after its election, and check quorum asks after 100 ms w
 instant in which the office ends, so nobody can have. A leader on such a disk serves no range, whole or not. A whole range serves
 all the same (200 of 200 seeds, after 1.1 s at most), because another server leads it. A wounded one has none: 33 of 200 seeds had
 a second copy within 30 s, because R's take is asked for only in an office that lasts for a round trip. When the first window of
-check quorum ought to begin is another question (an issue of its own, filed with this change).
+check quorum ought to begin is another question (#429).
 
 **What was not chosen.** A longer office while the leader opens the stream: it moves the threshold and does not take it away.
 A stream that goes on under the next office unasked: a later office's core may have found that the follower needs none.
@@ -50350,7 +50351,9 @@ old one (`only_the_pair_that_needs_it_has_the_longer_cap`).
 ([1](https://github.com/pchrysostomou/ananke/actions/runs/52133731360),
 [2](https://github.com/pchrysostomou/ananke/actions/runs/52135091938), which has every test as it is as well,
 [3](https://github.com/pchrysostomou/ananke/actions/runs/52136100567),
-[4](https://github.com/pchrysostomou/ananke/actions/runs/52140602464)). The tests are of
+[4](https://github.com/pchrysostomou/ananke/actions/runs/52140602464),
+[5](https://github.com/pchrysostomou/ananke/actions/runs/52180090006),
+[6](https://github.com/pchrysostomou/ananke/actions/runs/52180193617)). The tests are of
 `ananke-shard`, the leader's in `install/tests/takes/offices.rs`.
 
 | Rule | Test | Breaks |
@@ -50365,6 +50368,8 @@ old one (`only_the_pair_that_needs_it_has_the_longer_cap`).
 | 3: how far it has come | `a_new_office_counts_the_chunks_that_its_follower_takes_again` | as far as in the office before |
 | 4: an ask after its office | `an_ask_that_comes_after_its_office_has_one_chunk_sent` | nothing is sent; the store's term in place of the office's |
 | 5: its end | `a_stream_that_no_office_uses_ends_by_its_time_and_its_checkpoint_goes_with_it` | it waits for ever; its checkpoint stays; it goes on for another snapshot |
+| 5: a stream goes with its replica | `a_new_replicas_take_and_a_second_take_share_no_file_with_the_first` | it is kept when its replica leaves |
+| 3 and 5: a second ask of one office; the time of a stream that waits | `an_office_asks_twice_for_one_stream_and_its_time_is_from_its_last_chunk` | the second ask sends again; the time is counted from the opening |
 | 6: an earlier answer is no evidence | `the_next_office_takes_a_stream_over_without_a_file_operation` | it is; an earlier `Installed` is told |
 | The names of open splits stay the stream's | `a_stream_over_two_offices_names_the_splits_that_were_open_at_its_opening` | a restart of the stream forgets them |
 | A take under the name of a lost one (see "Not covered") | `a_take_under_the_name_of_a_lost_one_is_installed_whole` | the engine does not compare a table with its manifest (`OpenIgnoresEntry`): keys are missing in 36 of 640 runs |
@@ -50381,10 +50386,9 @@ its follower goes on with the files that it has. The leader's term kept the two 
 table that its manifest does not describe, and the stream starts over (D-233). Before its first answer a leader with one copy can
 take the same snapshot twice (on 94 of 200 seeds at 10 ms an operation, and on 119 on the node before). In the two records read,
 one missing checkpoint was answered twice, once for each follower, and the second answer had the core ask again. No stream has a
-part in it, and one goes on past it, since the index is the same (an issue of its own, filed with this change). A sender whose
-process restarts begins its streams anew, because a stream is in memory. On the commit where #410 was found the node that had lost
-its store was without the *left* half on 17 of 200 seeds after 8 s. f98333be, the first base of this change, does not show that (0
-of 200 seeds at 5 and at 10 ms).
+part in it, and one goes on past it, since the index is the same (#430). A sender whose process restarts begins its streams anew,
+because a stream is in memory. On the commit where #410 was found the node that had lost its store was without the *left* half on
+17 of 200 seeds after 8 s. f98333be, the first base of this change, does not show that (0 of 200 seeds at 5 and at 10 ms).
 
 ---
 
