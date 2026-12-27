@@ -55,6 +55,7 @@ pub mod found;
 pub mod late;
 mod placed;
 pub mod told;
+pub mod unapplied;
 pub mod unaware;
 pub mod unheard;
 pub mod window;

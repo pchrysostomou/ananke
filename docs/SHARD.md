@@ -2568,16 +2568,19 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   of the attempt took effect before its office ended;
   (e) a new leader of L with an unapplied `Merge` in its log, which proves the rule on
   when a coordinator may propose (§6, D-208). It is one schedule in three runs. Node 1's
-  wait is set to five ticks, below a minimum election timeout, and every other node's is
-  the ordinary one (D-191), so that a leader of L that hears from no other replica still
-  leads when its wait passes the bound ([RAFT.md:375–378][raft-step-down]): R's leader on
-  node 2 and the coordinator on node 3. Once the coordinator's wait has ended, node 3's
+  wait is set to three ticks, below a minimum election timeout, so that its requests still
+  go to R's leader when it is over (with no answer they turn to the next server a heartbeat
+  later), and every other node's is the ordinary one (D-191), so that a leader of L that
+  hears from no other replica still leads when its wait passes the bound
+  ([RAFT.md:375–378][raft-step-down]): R's leader on node 2 and the coordinator on node 3.
+  Once the coordinator's wait has ended, node 3's
   link to node 2 is blocked one way, and the coordinator appends `Merge` at `m` on nodes 1
-  and 3 and crashes before node 1 learns that `m` committed. Node 1, whose log holds `m`
-  where node 2's does not, is the only node that can be elected L's leader, and is, with
-  node 2's vote; at once node 2's link to node 1 is blocked one way, so node 1's no-op
-  cannot commit and `m` stays unapplied on it, and node 3 restarts with its links to node
-  1 cut both ways and its block toward node 2 healed. Node 1's wait hears from no replica
+  and 3 and crashes before node 1 learns that `m` committed. It restarts at once, with its
+  links to node 1 cut both ways and its block toward node 2 still in place, so nobody hears
+  it. Node 1, whose log holds `m` where node 2's does not, is the only node that can be
+  elected L's leader, and is, with node 2's vote; at once node 2's link to node 1 is blocked
+  one way, so node 1's no-op cannot commit and `m` stays unapplied on it, and node 3's block
+  toward node 2 heals. Node 1's wait hears from no replica
   of R but its own and passes its bound. It has applied no entry of its own term, so on
   the correct system it appends neither `Merge` nor `MergeAbort`. With the rule lifted, by
   a test instrument, it appends `MergeAbort` at `i > m`. R, led from node 2 with node 3,
@@ -2595,7 +2598,9 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   hold all the same: `m` applies as a merge, no abort of the attempt takes effect, and no
   `RangeUnfrozen` of it is traced;
   *with the rule lifted, under `UnfreezeBeforeAbortCommitted`*: check 12 trips on every
-  seed at a `RangeUnfrozen` of the attempt on node 2 or 3 while node 1 leads L (D-191);
+  seed at a `RangeUnfrozen` of the attempt on node 2 or 3 while node 1 leads L (D-191).
+  R's leader cannot answer node 1, so the variant takes `f` from its own node's replica of
+  R. Node 1's cut from node 3 heals only after that unfreeze there;
   (f) a new leader of L finds an attempt it did not begin: the coordinator, L's leader,
   on node 1 and R's leader on node 2; from before `Subsume` commits node 3 is cut off
   from node 2, so node 3's replica of R stays below `f` and the coordinator can propose

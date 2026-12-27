@@ -1,19 +1,23 @@
-//! The shapes (c), (d) and (f) of a merge (SHARD.md §10; `sim/merge/unaware.rs`, `sim/merge/unheard.rs` and
-//! `sim/merge/found.rs`), and a change of voters that is asked for during an attempt (`sim/merge/changed.rs`): what each run is about, on the nodes as they ship, and the known-broken variant that it
+//! The shapes (c) to (f) of a merge (SHARD.md §10; `sim/merge/unaware.rs`, `sim/merge/unheard.rs`,
+//! `sim/merge/unapplied.rs` and `sim/merge/found.rs`), and a change of voters that is asked for during an attempt
+//! (`sim/merge/changed.rs`): what each run is about, on the nodes as they ship, and the known-broken variant that it
 //! is there to show, by the check that names it.
 // D-NNN
 
+use std::ops::Range;
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{MergeEnd, NodeId, RangeState, TraceEvent};
+use ananke_env::{Instant, MergeEnd, NodeId, RangeState, TraceEvent};
 use ananke_raft::client::Reply;
 use ananke_shard::descriptor::RangeDescriptor;
 use ananke_shard::invariants::Fold;
 use ananke_shard::invariants::merge::FreezeClause;
+use ananke_shard::merge::Rule;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::merge::changed::{Changed, changed};
 use ananke_sim::merge::found::{FREEZE_BOUND, Found, found};
+use ananke_sim::merge::unapplied::{Unapplied, unapplied};
 use ananke_sim::merge::unaware::{Unaware, unaware};
 use ananke_sim::merge::unheard::{Unheard, unheard};
 use ananke_sim::merge::{LEFT, RIGHT, Report};
@@ -286,4 +290,182 @@ fn a_change_of_voters_that_is_taken_during_an_attempt_is_seen() {
             shown[0]
         );
     }
+}
+
+/// **What shape (e) is about**, on every seed: node 1 leads the left range next, with the attempt's `Merge` in its log
+/// and not applied. Gives back when it took office, and the records from there on until it lost the office or
+/// applied the `Merge`, whichever comes first.
+fn leads_below_the_merge(seed: u64, shape: &Unapplied) -> (Instant, Range<usize>) {
+    let run = &shape.run;
+    let office = first(
+        run,
+        |record| matches!(record.event, TraceEvent::RaftLeader { server: 1, range: LEFT, last_index, .. } if last_index >= shape.merge),
+    );
+    let office = office.filter(|_| shape.next == 1);
+    let office = office.unwrap_or_else(|| panic!("seed {seed}: server {} leads next", shape.next));
+    let node = run.records[office].node;
+    let merges = |record: &TraceRecord| {
+        record.node == node
+            && matches!(record.event, TraceEvent::RangeMerged { begun, index, .. } if (begun, index) == (shape.begun, shape.merge))
+    };
+    let below = !run.records[..office].iter().any(merges);
+    assert!(below, "seed {seed}: node 1 had applied the `Merge`");
+    let ends = |record: &TraceRecord| {
+        merges(record)
+            || matches!(
+                record.event,
+                TraceEvent::RaftQuorumLost {
+                    server: 1,
+                    range: LEFT,
+                    ..
+                }
+            )
+            || matches!(record.event, TraceEvent::RaftLeader { server, range: LEFT, .. } if server != 1)
+    };
+    let until = run.records[office..].iter().position(ends);
+    let until =
+        until.unwrap_or_else(|| panic!("seed {seed}: node 1 neither merged nor lost its office"));
+    (run.records[office].at, office..office + until)
+}
+
+/// The ends of the attempt that node 1 has proposed: where, whether each stands above the `Merge`, and whether node 1
+/// had applied an entry of its own term by then.
+fn proposed_by_one(shape: &Unapplied) -> Vec<(usize, (MergeEnd, bool, bool))> {
+    let of_one = |(at, record): (usize, &TraceRecord)| match record.event {
+        TraceEvent::RangeMergeProposed {
+            server: 1,
+            begun,
+            end,
+            index,
+            own_term_applied,
+            ..
+        } if begun == shape.begun => Some((at, (end, index > shape.merge, own_term_applied))),
+        _ => None,
+    };
+    shape
+        .run
+        .records
+        .iter()
+        .enumerate()
+        .filter_map(of_one)
+        .collect()
+}
+
+/// Node 1 appended one abort above the `Merge` in `office`, with nothing of its own term applied. Gives back when.
+fn aborts_above(seed: u64, shape: &Unapplied, office: &Range<usize>) -> Instant {
+    let proposed = proposed_by_one(shape);
+    let [(at, (MergeEnd::Abort, true, false))] = proposed[..] else {
+        panic!("seed {seed}: node 1 proposed {proposed:?}");
+    };
+    assert!(
+        office.contains(&at),
+        "seed {seed}: proposed at {at}, in office {office:?}"
+    );
+    shape.run.records[at].at
+}
+
+/// The merge won: no replica gave the attempt up, and none freed the right range.
+fn the_merge_wins(seed: u64, run: &Report) {
+    let lost = first(run, |record| {
+        matches!(
+            record.event,
+            TraceEvent::RangeMergeAborted { .. } | TraceEvent::RangeUnfrozen { .. }
+        )
+    });
+    assert_eq!(lost, None, "seed {seed}: the attempt was given up");
+    let merged = run
+        .records
+        .iter()
+        .filter(|record| matches!(record.event, TraceEvent::RangeMerged { .. }));
+    assert_eq!(
+        merged.count(),
+        3,
+        "seed {seed}: replicas that took the right range in"
+    );
+}
+
+/// A leader that has the `Merge` in its log and has applied nothing of its own term proposes no end of the attempt,
+/// though its wait is over. The same run without that rule says when that is, since the two are one until then:
+/// there node 1 appends an abort above the `Merge` on every seed, and the check of the proposals names it. The
+/// checks at apply hold alone: the merge wins in both, and nothing else has anything to say.
+#[test]
+fn a_new_leader_proposes_nothing_above_a_merge_that_it_has_not_applied() {
+    let shown = sweep(seeds(), |seed| {
+        let without = unapplied(seed, RangeVariants::correct(), Some(Rule::Gate));
+        let (began, office) = leads_below_the_merge(seed, &without);
+        let over = aborts_above(seed, &without, &office);
+        the_merge_wins(seed, &without.run);
+        let run = &without.run;
+        for (fold, verdict) in run.folds().verdicts() {
+            // This one is the rule itself.
+            if fold != Fold::AttemptEnds {
+                verdict.unwrap_or_else(|named| {
+                    panic!("seed {seed}: {fold:?} has something to say: {named}")
+                });
+            }
+        }
+        run.merges().verdict().expect("no freeze ends wrongly");
+        run.linearizable().expect("the clients see nothing");
+        let named = run.proposals().verdict();
+
+        let shape = unapplied(seed, RangeVariants::correct(), None);
+        shape.run.check().expect("the run is right");
+        let (same, office) = leads_below_the_merge(seed, &shape);
+        assert_eq!(same, began, "seed {seed}: one schedule");
+        let end = &shape.run.records[office.end];
+        assert!(
+            over < end.at && matches!(end.event, TraceEvent::RangeMerged { .. }),
+            "seed {seed}: the wait was over at {over:?}, and the office below the `Merge` ended with {end:?}"
+        );
+        assert_eq!(proposed_by_one(&shape), [], "seed {seed}");
+        the_merge_wins(seed, &shape.run);
+        named.expect_err("the rule on proposals on every seed")
+    });
+    println!(
+        "shape (e): {} seeds; without the rule: {}",
+        shown.len(),
+        shown[0]
+    );
+}
+
+/// Without the rule, and with the right range freed at the abort's proposal: it is free on node 2 or 3 while node 1
+/// leads the left range and has yet to take it in. Check 12's first clause names it on every seed, and
+/// so does its second, since node 1 takes that range in all the same. What else sees it is counted.
+#[test]
+fn a_right_range_that_is_freed_above_a_merge_is_seen() {
+    let early = RangeVariants::of(&[RangeVariant::UnfreezeBeforeAbortCommitted]);
+    let shown = sweep(seeds(), |seed| {
+        let shape = unapplied(seed, early, Some(Rule::Gate));
+        let (_, office) = leads_below_the_merge(seed, &shape);
+        aborts_above(seed, &shape, &office);
+        let run = &shape.run;
+        let freed = first(
+            run,
+            |record| matches!(record.event, TraceEvent::RangeUnfrozen { range: RIGHT, begun, .. } if begun == shape.begun),
+        );
+        assert!(
+            freed.is_some_and(|at| office.contains(&at)),
+            "seed {seed}: freed at {freed:?}, in office {office:?}"
+        );
+        let merges = run.merges();
+        let clause = merges.verdict_of(FreezeClause::AbortBeforeUnfreeze);
+        let clause = clause.expect_err("check 12's first clause on every seed");
+        let both = merges.verdict_of(FreezeClause::MergeOrUnfreeze);
+        both.expect_err("its second clause too");
+        let folds = run.folds();
+        let seen = [
+            folds.verdict_of(Fold::GenerationsRise).is_err(),
+            run.linearizable().is_err(),
+        ];
+        (clause, seen)
+    });
+    let count = |which: usize| shown.iter().filter(|(_, seen)| seen[which]).count();
+    println!(
+        "shape (e), freed early: {} seeds; check 10 {}, \
+         not linearizable {}: {}",
+        shown.len(),
+        count(0),
+        count(1),
+        shown[0].0
+    );
 }
