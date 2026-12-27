@@ -114,8 +114,8 @@ pub enum Shape {
     DrainAndLeader,
     /// An operator takes a node out that holds nothing yet, while the first moves to it are under way,
     /// and range 0 is handed over at once. The next rebalancer can reach the node, and not the one that
-    /// leads the ranges of those moves, which can not reach the node either. So for [`UNHEARD`] all that
-    /// it hears says that the node is empty. Once it has said so, range 0 is handed back.
+    /// leads the ranges of those moves, which can not reach the node either. So for half a second all
+    /// that it hears says that the node is empty. Once it has said so, range 0 is handed back.
     DrainAndOffices,
     /// A bootstrap node loses its store, once [`MIDDLE`] moves are done. It may be the one that leads
     /// range 0, and then nobody says how the moves end that its rebalancer had begun.
@@ -1052,11 +1052,37 @@ impl Grown {
         self.changes().lost()
     }
 
+    /// Whether the rebalancer of node `by` has to have read at `at` that the node is to go. Its own
+    /// node's replica of range 0 has applied the command by then, and it is one minimum election timeout
+    /// later, or a second round has asked since: the first one that asks may have read before. On one of
+    /// 1,000 seeds that replica was 147 ms behind the first (seed 881, 52179346992). One that says nothing
+    /// of the command counts as if it had applied it within the bound on a move.
+    // PROPOSED(D-NNN)
+    fn knew(&self, by: u64, at: Instant) -> bool {
+        let Some(gone) = self.gone else {
+            return false;
+        };
+        let command = TraceEvent::NodeRemoved { node: gone.node };
+        let applied = self.records.iter().find(|record| {
+            let on = record.node.map(|node| u64::from(node.get()));
+            record.at >= gone.at && on == Some(by) && record.event == command
+        });
+        let latest = gone.at + MOVE_BOUND;
+        let applied = applied.map_or(latest, |record| record.at.min(latest));
+        if applied > at {
+            return false;
+        }
+        let ticks = u32::try_from(RaftConfig::default().election_ticks.0).expect("small");
+        let asked = |round: &Round| round.by == by && (applied..=at).contains(&round.at);
+        at > applied + TICK * ticks || self.rounds().iter().filter(|round| asked(round)).count() > 1
+    }
+
     /// When a rebalancer said that the node which was taken out is empty, after these were found to
     /// hold (SHARD.md §7, Q8):
     ///
     /// - No move to the node begins and no leader is handed to it once a round that had read the
-    ///   register before the command can no longer go on.
+    ///   register before the command can no longer go on. A rebalancer reads its own node's replica,
+    ///   which can apply the command later than the first one.
     /// - The word comes once from each office at most, and the last one says it.
     /// - No range names the node at the first word, and it holds no replica: what was removed is
     ///   deleted too.
@@ -1070,16 +1096,17 @@ impl Grown {
             return Ok(None);
         };
         let node = gone.node;
-        let ticks = u32::try_from(RaftConfig::default().election_ticks.0).expect("small");
-        let known = gone.at + TICK * ticks;
         let mut late = self.moves().into_iter();
-        if let Some(late) = late.find(|moved| moved.to == node && moved.began > known) {
+        if let Some(late) = late.find(|moved| moved.to == node && self.knew(moved.by, moved.began))
+        {
             return Err(format!(
                 "a move to the node that is to go: {gone:?}, {late:?}"
             ));
         }
         let mut late = self.decisions().into_iter();
-        if let Some(late) = late.find(|decision| decision.to == node && decision.at > known) {
+        if let Some(late) =
+            late.find(|decision| decision.to == node && self.knew(decision.by, decision.at))
+        {
             return Err(format!(
                 "a leader for the node that is to go: {gone:?}, {late:?}"
             ));
@@ -1350,7 +1377,9 @@ fn counted(nodes: impl Iterator<Item = u64>) -> BTreeMap<u64, usize> {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::NodeId;
+    use ananke_env::{MessageId, NodeId};
+    use ananke_raft::client::Request;
+    use ananke_shard::client::RangedRequest;
 
     use super::*;
 
@@ -1374,6 +1403,94 @@ mod tests {
         })
     }
 
+    /// A run in which an operator took node 4 out at `command`.
+    fn drained(command: Instant, records: Vec<TraceRecord>) -> Grown {
+        Grown {
+            seed: 0,
+            shape: Shape::Drain,
+            struck: None,
+            gone: Some(Gone {
+                node: 4,
+                at: command,
+                given: 1,
+                led: 1,
+                coming: 1,
+            }),
+            unheard: None,
+            lost: Vec::new(),
+            records,
+            began: Instant::ZERO,
+            calm: command,
+        }
+    }
+
+    /// Node 1's rebalancer has to know that node 4 is to go from the second round on that asks after
+    /// its own replica has applied the command, or 100 ms after that. Until then it goes by what it had
+    /// read, however long ago another replica applied it.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_rebalancer_knows_of_a_drain_from_the_second_round_after_its_own_replica() {
+        let command = Instant::ZERO + Duration::from_secs(3);
+        let after = |ms: u64| command + Duration::from_millis(ms);
+        let on = |node: u8, at: Instant, event: TraceEvent| TraceRecord {
+            at,
+            decided: at,
+            node: Some(NodeId::new(node.into())),
+            event,
+        };
+        let applied = |node: u8, ms: u64| on(node, after(ms), TraceEvent::NodeRemoved { node: 4 });
+        let asks = |ms: u64| {
+            let request = Request {
+                client: 1,
+                seq: ms,
+                command: Command::NodeSummary,
+            };
+            let ask = RangedRequest {
+                range: ananke_shard::system::ROOT_RANGE,
+                generation: 0,
+                request,
+            };
+            let sent = TraceEvent::MessageSent {
+                id: MessageId::new(ms),
+                from: server_addr(1),
+                to: server_addr(4),
+                payload: ask.encode().into(),
+            };
+            on(1, after(ms), sent)
+        };
+        let run = drained(
+            command,
+            vec![
+                applied(2, 0),
+                asks(60),
+                applied(1, 150),
+                asks(170),
+                asks(230),
+            ],
+        );
+        // By when it decides: what another node applied counts for nothing, then the round that may have
+        // read before, then the next one.
+        for (ms, knew) in [
+            (140, false),
+            (180, false),
+            (229, false),
+            (231, true),
+            (251, true),
+        ] {
+            assert_eq!(run.knew(1, after(ms)), knew, "{ms} ms after the command");
+        }
+        // No round has asked since, and the time alone says it.
+        let silent = drained(command, vec![applied(1, 150)]);
+        for (ms, knew) in [(250, false), (251, true)] {
+            assert_eq!(silent.knew(1, after(ms)), knew, "{ms} ms, no round");
+        }
+        // Another replica alone has said that it applied the command.
+        let unsaid = drained(command, vec![applied(2, 0)]);
+        for (ms, knew) in [(4_100, false), (4_101, true)] {
+            assert_eq!(unsaid.knew(1, after(ms)), knew, "{ms} ms, not a word");
+        }
+    }
+
     /// An operator takes node 4 out. What the node was given goes anywhere from then on, also to where
     /// it came from. A replica that left it before the command may not go back, and neither may one
     /// that leaves node 5, which stays, whenever that is.
@@ -1382,26 +1499,7 @@ mod tests {
     fn only_what_leaves_a_node_that_is_to_go_may_go_back() {
         let second = |n: u64| Instant::ZERO + Duration::from_secs(n);
         let command = second(3);
-        let verdict = |moves: &[[TraceRecord; 2]]| {
-            let run = Grown {
-                seed: 0,
-                shape: Shape::Drain,
-                struck: None,
-                gone: Some(Gone {
-                    node: 4,
-                    at: command,
-                    given: 1,
-                    led: 1,
-                    coming: 1,
-                }),
-                unheard: None,
-                lost: Vec::new(),
-                records: moves.concat(),
-                began: second(0),
-                calm: command,
-            };
-            run.went_back()
-        };
+        let verdict = |moves: &[[TraceRecord; 2]]| drained(command, moves.concat()).went_back();
         let off_the_drained = [moved(2, (1, 4), second(1)), moved(2, (4, 1), command)];
         assert_eq!(verdict(&off_the_drained), Ok(()));
         let before_the_command = [moved(2, (1, 4), second(1)), moved(2, (4, 1), second(2))];
