@@ -14,6 +14,8 @@
 use super::super::collection_tests::dropped_from;
 use super::*;
 
+mod taken;
+
 const L: RangeId = X;
 const R: RangeId = RangeId(3);
 
@@ -512,6 +514,7 @@ fn did(merging: bool, has_r: bool, jobs: fn() -> Vec<Vec<Command>>) -> Did {
         TraceEvent::RaftApply { range, index, .. } if *range == L.get() && *index > BEFORE => {
             Some(format!("applied {index}"))
         }
+        TraceEvent::RangeMergeStalled { index, .. } => Some(format!("stalled at {index}")),
         TraceEvent::RaftServerFailed { reason, .. } => Some(format!("failed: {reason}")),
         _ => None,
     });
@@ -544,16 +547,14 @@ fn in_order(told: &[String], what: &[&str]) -> bool {
     what.iter().all(|one| told.any(|other| other == one))
 }
 
-/// Every check of this `Merge` passes: L is in the attempt that the entry names, and the entry has
-/// R's descriptor as the freeze left it. No node can take R in yet, so this one stops at the entry
-/// and says why, once, whatever stands behind it in L's log. Where it holds R's core for the entry,
-/// the word that ends the hold carries the error, and the `raft` task ends with it, as it does
-/// after a collection that failed. Where it has no R the `apply` task traces the error and nothing
-/// ends: L stands still before the entry. Nothing of L applies any more, and R's core is neither
-/// let go nor removed.
-// D-NNN: the entry applies, but for its body.
+/// Every check that L's replicas share passes: L is in the attempt that the entry names, and the
+/// entry has R's descriptor as the freeze left it. This node cannot take R in: its own R has not
+/// applied the freeze, or it has no R. So L stands still before the entry, and the trace says so
+/// once, whatever stands behind it in L's log. No task ends. Nothing of L applies any more, and R's
+/// core, where it was held for the entry, is let go and not removed.
+// D-NNN: the entry applies.
 #[test]
-fn a_merge_that_would_take_r_in_stops_the_node() {
+fn a_merge_that_cannot_take_r_in_stands_still() {
     for has_r in [true, false] {
         let Did {
             told,
@@ -569,19 +570,20 @@ fn a_merge_that_would_take_r_in_stops_the_node() {
             };
             vec![vec![merge_of(&taken)], vec![put()], vec![put()]]
         });
-        let why = |text: &String| text.contains("takes in range 3");
         assert_eq!(applied, BEFORE, "nothing of L is written: {told:?}");
-        assert_eq!(error.as_ref().is_some_and(why), has_r, "the raft task");
-        let (reason, before) = told.split_last().expect("the trace says why");
-        assert!(reason.starts_with("failed: ") && why(reason), "{told:?}");
-        let of_r = if has_r { vec!["held 3"] } else { Vec::new() };
-        assert_eq!(before, of_r, "it says so once, and nothing else");
+        assert_eq!(error, None, "the raft task goes on");
+        let stalled = format!("stalled at {}", BEFORE + 1);
+        let whole = match has_r {
+            true => vec!["held 3", &stalled, "let go 3"],
+            false => vec![&stalled[..]],
+        };
+        assert_eq!(told, whole, "it says so once, and nothing else");
     }
 }
 
-/// What stands behind a `Merge` that failed applies once the store is past the entry, as an install
-/// of a snapshot that has it leaves it.
-// D-NNN: the entry applies, but for its body.
+/// What stands behind a `Merge` at which L stands still applies once the store is past the entry, as
+/// an install of a snapshot that has it leaves it.
+// D-NNN: the entry applies.
 #[test]
 fn a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it() {
     crate::install::tests::on_a_node_with_a_disk(|env| async move {

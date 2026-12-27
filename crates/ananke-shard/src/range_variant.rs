@@ -917,7 +917,7 @@ mod tests {
         // D-230's one for an answer without a route, and D-251's four for a placeholder's
         // vote, none of them §10's. Neither is D-NNN's one, by which a run carries a merge
         // out by hand.
-        assert_eq!(RangeVariant::BUGS.len(), 45);
+        assert_eq!(RangeVariant::BUGS.len(), 48);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -930,7 +930,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 21, "§10's twenty-one built so far");
+        assert_eq!(counted, 24, "§10's twenty-four built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
