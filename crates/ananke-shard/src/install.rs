@@ -5272,6 +5272,28 @@ pub(crate) mod tests {
         staged
     }
 
+    /// The stream of `range` that [`completed`] left at its end names `open`, and the `raft` task hears
+    /// that it has ended.
+    // D-262
+    pub(crate) fn ends_and_names<E: Environment>(
+        task: &mut Task<E>,
+        range: RangeId,
+        open: Vec<OpenSplit>,
+    ) {
+        let inbound = task.receiving.get_mut(&(range, FOLLOWER));
+        inbound.expect("a stream has ended").open = open;
+        task.ready(range, FOLLOWER);
+    }
+
+    /// The sender of the stream of `range` asks again, as it does while a split goes first.
+    // D-262
+    pub(crate) fn asked_again<E: Environment>(task: &mut Task<E>, range: RangeId) {
+        let inbound = task.receiving.get_mut(&(range, FOLLOWER));
+        if inbound.is_some_and(|inbound| std::mem::take(&mut inbound.split_first)) {
+            task.ready(range, FOLLOWER);
+        }
+    }
+
     /// `task` does the first of the jobs that wait. Whether there was one.
     // D-NNN
     pub(crate) async fn one_job<E: Environment>(task: &mut Task<E>) -> bool {

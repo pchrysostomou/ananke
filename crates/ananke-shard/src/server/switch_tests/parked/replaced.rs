@@ -7,7 +7,10 @@ use ananke_raft::store::PURPOSE_ABORTS;
 use super::*;
 use crate::collection::tests::told;
 use crate::collection::{Candidate, NEVER, QuietRanges};
-use crate::install::tests::{completed_again, makes, one_job, streams_of, takes_as_a_placeholder};
+use crate::install::tests::{
+    asked_again, completed_again, ends_and_names, makes, one_job, streams_of,
+    takes_as_a_placeholder,
+};
 use crate::invariants::Fold;
 
 /// L with both spans, as its leader has it after the merge.
@@ -76,13 +79,23 @@ struct Stream {
     held: RangeDescriptor,
     at: Index,
     ends: Duration,
+    /// Whether it names the split that made R, [`SPLIT`], as open.
+    names: bool,
 }
+
+/// The entry of L's log that made R, where the node has not applied it yet.
+const SPLIT: Index = BEFORE + 1;
 
 impl Stream {
     /// A snapshot at the merge whose stream has ended at the start.
     fn of(held: RangeDescriptor) -> Self {
-        let (at, ends) = (MERGE, Duration::ZERO);
-        Self { held, at, ends }
+        let (at, ends, names) = (MERGE, Duration::ZERO, false);
+        Self {
+            held,
+            at,
+            ends,
+            names,
+        }
     }
 
     fn at(mut self, millis: u64) -> Self {
@@ -101,6 +114,7 @@ struct Coming {
     spans: Vec<KeyRange<Bytes>>,
     /// Whether the files are here, as they are of the first stream of each range.
     staged: bool,
+    names: bool,
 }
 
 /// What the node had, what the leaders of the streams had, and what the node has in the end.
@@ -182,7 +196,11 @@ fn fed_and_told(
         departed: Vec::new(),
     });
     let first = states_all.chain(starts).collect::<Vec<_>>();
+    let behind_the_split = streams.iter().any(|one| one.names);
+    // The leaders had R from the split on, and froze it before they merged it.
+    let made = behind_the_split.then(|| states(&live(), BEFORE));
     let shown = streams.iter().map(|one| states(&one.held, one.at));
+    let shown = made.into_iter().chain(shown);
     let answers = heir.iter().flat_map(|heir| {
         let answer = TraceEvent::RangeCollectionAnswered {
             server: 101,
@@ -216,8 +234,10 @@ fn fed_and_told(
                 lock(&host.descriptors).insert(range, held.clone());
                 continue;
             }
+            let of_another = |key: &Bytes| held.iter().any(|held| held.contains(key));
             for key in taken::disk(&store).await.into_keys() {
-                if group.span().contains(&key) || own.span().contains(&key) {
+                let of_own = own.span().contains(&key) && !of_another(&key);
+                if group.span().contains(&key) || of_own {
                     state.delete(key);
                 }
             }
@@ -260,7 +280,12 @@ fn fed_and_told(
         // is there with all its files.
         let (mut brought, mut comes) = (Vec::new(), VecDeque::<Coming>::new());
         for (by, stream) in (2..).zip(streams) {
-            let Stream { held, at, ends } = stream;
+            let Stream {
+                held,
+                at,
+                ends,
+                names,
+            } = stream;
             let bare = |key: &Bytes| {
                 let user = ananke_raft::apply::user_key_of(key).expect("a user's key");
                 Bytes::copy_from_slice(user)
@@ -290,6 +315,7 @@ fn fed_and_told(
                 leader,
                 spans,
                 staged: first,
+                names,
             });
         }
         let start = env.clock().now();
@@ -310,6 +336,7 @@ fn fed_and_told(
                         leader,
                         spans,
                         staged,
+                        names,
                         ..
                     }) = next
                     {
@@ -322,7 +349,11 @@ fn fed_and_told(
                             let staged = completed_again(&mut task, range, identity(at)).await;
                             checkpoint(&leader, &spans, &staged).await;
                         }
-                        if here {
+                        if names {
+                            let (right, index, term) = (R, SPLIT, TERM);
+                            let split = OpenSplit { right, index, term };
+                            ends_and_names(&mut task, range, vec![split]);
+                        } else if here {
                             local.push(ready(range, at));
                         } else {
                             makes(&mut task, range).await;
@@ -330,6 +361,7 @@ fn fed_and_told(
                     } else if !one_job(&mut task).await {
                         *lock(&streams) = streams_of(&task);
                         env.clock().sleep(Duration::from_micros(100)).await;
+                        asked_again(&mut task, L);
                     }
                 }
             }
@@ -358,8 +390,21 @@ fn fed_and_told(
             cores: ananke_raft::core::Variants::correct(),
             ranges: RangeVariants::correct(),
         };
+        let inbox = Inbox::new(1 << 20);
+        if behind_the_split {
+            let split = Command::Split {
+                key: right().start,
+                right: R.get(),
+            };
+            let entry = Entry {
+                term: TERM,
+                index: SPLIT,
+                payload: Payload::Command(split.encode()),
+            };
+            let _ = inbox.admit(append(&env, L, BEFORE, vec![entry], BEFORE));
+        }
         let mut node = Node::new(env.clone(), config, cores, Outbox::new(), host);
-        let ended = node.raft(&Inbox::new(1 << 20), &local).await;
+        let ended = node.raft(&inbox, &local).await;
         ended.expect("the raft task ends");
         let fed = Fed {
             before,
@@ -411,6 +456,11 @@ impl Fed {
 
     /// No check that reads the trace finds a fault.
     fn is_faultless(&self, what: &str) {
+        self.is_faultless_but_for(&[], what);
+    }
+
+    /// As [`Self::is_faultless`], where this trace has nothing of what the folds in `blind` read.
+    fn is_faultless_but_for(&self, blind: &[Fold], what: &str) {
         let mut checker = crate::invariants::Checker::new(true);
         checker.extend(&self.trace);
         // The merge and the split are the leaders' and not on this trace. So check 19, which follows the span
@@ -419,7 +469,8 @@ impl Fed {
             .verdicts()
             .into_iter()
             .filter_map(|(fold, verdict)| {
-                let verdict = verdict.err().filter(|_| fold != Fold::Tiling);
+                let asked = fold != Fold::Tiling && !blind.contains(&fold);
+                let verdict = verdict.err().filter(|_| asked);
                 verdict.map(|fault| (fold, fault))
             });
         assert_eq!(faults.collect::<Vec<_>>(), [], "{what}");
@@ -512,6 +563,43 @@ fn a_snapshot_from_past_the_merge_leaves_nothing_of_r_on_the_disk() {
     }
 }
 
+/// The node has L from before the split that made R, with the split's entry in its log and no word that it
+/// is committed. A stream from between the split and the merge names the split, since R had no entry of
+/// its own at the time. The entry goes first (D-262), and makes a replica of a range that has ended
+/// everywhere else. No leader of R will ever speak to it. The snapshot from past the merge ends it as it
+/// ends any other, with what the split gave it.
+#[test]
+fn a_named_split_makes_an_r_that_has_ended_and_the_next_snapshot_ends_it() {
+    let before = RangeDescriptor {
+        end: whole().end,
+        ..first_descriptor(&left())
+    };
+    let half = RangeDescriptor {
+        generation: FIRST_GENERATION + 1,
+        ..first_descriptor(&left())
+    };
+    let between = Stream {
+        at: SPLIT,
+        names: true,
+        ..Stream::of(half).at(5)
+    };
+    let fed = fed(vec![before], vec![between, Stream::of(whole()).at(40)]);
+    let made = |record: &TraceRecord| {
+        let cause = ananke_env::RangeCause::Split;
+        matches!(record.event, TraceEvent::RangeCreated { range: 3, cause: why, .. } if why == cause)
+    };
+    let made = fed.trace.iter().filter(|record| made(record)).count();
+    assert_eq!(made, 1, "the split makes R");
+    let of_r = fed.before.get(&user_key(b"k8"));
+    assert_eq!(of_r, Some(&Bytes::from_static(b"of R")));
+    fed.holds(&[(whole(), Some(1))], "the named split");
+    // The configuration that the split took effect in was on the disk before the trace began, and what the
+    // other servers have in their logs is not on it.
+    let blind = [Fold::SplitLineage, Fold::RightHalfMajority];
+    fed.is_faultless_but_for(&blind, "the named split");
+    assert_eq!(fed.says(), [("ended", R), ("in", L)]);
+}
+
 /// L was split again behind the merge, inside R's old span. Its snapshot ends before R does, and what
 /// the node has of R behind that end belongs to nobody here: it goes too.
 #[test]
@@ -586,6 +674,7 @@ fn an_install_of_r_beside_the_one_that_ends_it_leaves_no_r() {
             held: taken::frozen_at(BEFORE),
             at: SNAPSHOT_OF_R,
             ends: OTHER / 2 + STEP * tenths,
+            names: false,
         };
         let what = format!("R's stream ends at {:?}", of_r.ends);
         let fed = fed(held, vec![Stream::of(whole()).at(10), of_r]);

@@ -39,6 +39,16 @@ fn starts(sim: &mut Sim, node: NodeId, id: u64, made: Made) {
 }
 
 fn starts_with(sim: &mut Sim, node: NodeId, id: u64, made: Made, raft: RaftConfig) {
+    starts_under(sim, node, id, (made, raft), RangeVariants::correct());
+}
+
+fn starts_under(
+    sim: &mut Sim,
+    node: NodeId,
+    id: u64,
+    (made, raft): (Made, RaftConfig),
+    range_variants: RangeVariants,
+) {
     let env = sim.env(node);
     let ranges = match made {
         Made::ByConfiguration => vec![span(L, b"k0", b"k5"), span(R, b"k5", b"k9")],
@@ -59,7 +69,7 @@ fn starts_with(sim: &mut Sim, node: NodeId, id: u64, made: Made, raft: RaftConfi
             refill_at: 2,
             merge_wait: None,
             node: NodeVariants::correct(),
-            range_variants: RangeVariants::correct(),
+            range_variants,
             rebalance: None,
         };
         run(env, config).await.expect("the node runs");

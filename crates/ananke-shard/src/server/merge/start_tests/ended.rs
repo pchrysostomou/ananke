@@ -18,11 +18,24 @@ fn cuts_soon() -> RaftConfig {
 /// The first node is down with both ranges on its disk, and the other two have merged them. Beside them how
 /// long the trace was when all were down: what comes after it is of servers alone, and of no test's hand.
 fn before_the_stream() -> (Sim, [NodeId; 3], NodeId, usize) {
+    before_the_stream_with(&[], &[])
+}
+
+/// [`before_the_stream`], where L's record on the other two names the splits `open`, and the two have
+/// the rules of a range that `variants` leave.
+fn before_the_stream_with(
+    open: &[OpenSplit],
+    variants: &[RangeVariant],
+) -> (Sim, [NodeId; 3], NodeId, usize) {
     let raft = cuts_soon();
     let (mut sim, nodes, beside) = before_the_entry_with(Made::ByConfiguration, &raft, false);
     let by_hand = sim.trace().len();
     for (node, id) in [(nodes[1], 2), (nodes[2], 3)] {
-        starts_with(&mut sim, node, id, Made::ByConfiguration, raft.clone());
+        if !open.is_empty() {
+            on_the_disk(&mut sim, node, open.to_vec());
+        }
+        let with = (Made::ByConfiguration, raft.clone());
+        starts_under(&mut sim, node, id, with, RangeVariants::of(variants));
     }
     sim.run_for(Duration::from_secs(5));
     for node in [nodes[1], nodes[2]] {
@@ -179,4 +192,178 @@ fn a_crash_inside_an_install_that_ends_r_leaves_both_ranges_or_the_merged_one() 
         all.into_iter().all(|count| count >= 3),
         "each happens: {all:?}"
     );
+}
+
+/// What L's table and its descriptor have of its merges on a node, and the key that a late copy writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Left {
+    /// The index of the last merge.
+    merge: Option<Bytes>,
+    /// The records of the attempts that ended, by their names.
+    aborts: Vec<(Bytes, Bytes)>,
+    open: Vec<OpenSplit>,
+    since: u64,
+    late: Option<Bytes>,
+}
+
+/// Reads L from the disk of `node`, whose server is down, and writes `open` into its record of splits
+/// if one is given.
+fn on_the_disk(sim: &mut Sim, node: NodeId, open: Vec<OpenSplit>) -> Left {
+    let env = sim.env(node);
+    let found = Arc::new(Mutex::new(None));
+    env.clone().spawn("a reader", {
+        let found = found.clone();
+        async move {
+            let config = EngineConfig::new(PathBuf::from("/n1"));
+            let opened = RaftStore::open_dir(env, config, KeyPrefix::group(L.get())).await;
+            let (store, _) = opened.expect("L's store opens");
+            let (engine, prefix) = (store.engine(), store.prefix());
+            if !open.is_empty() {
+                let mut record = WriteBatch::new();
+                open_splits::record_into(prefix, &open, &mut record);
+                engine.write(record, true).await.expect("a write");
+            }
+            let span = prefix.purpose_span(PURPOSE_ABORTS);
+            let now = engine.snapshot();
+            let aborts = engine.scan(&span.start[..]..&span.end[..], &now).await;
+            let own = engine.get(&prefix.descriptor_key()).await.expect("a read");
+            let own = RangeDescriptor::decode(own.expect("L is here")).expect("a descriptor");
+            let left = Left {
+                merge: engine.get(&prefix.merged_key()).await.expect("a read"),
+                aborts: aborts.expect("a scan"),
+                open: open_splits::recorded(&store).await.expect("a list"),
+                since: own.since,
+                late: engine.get(&user_key(LATE)).await.expect("a read"),
+            };
+            *lock(&found) = Some(left);
+        }
+    });
+    sim.run_for(Duration::from_secs(1));
+    crashes(sim, node);
+    lock(&found).take().expect("L is read")
+}
+
+/// A key of R's old span, which the late copies write.
+const LATE: &[u8] = b"k7";
+
+/// A copy of a write that went out before the merge comes to both leaders, from the node `beside`.
+/// How often the first node has refused one behind the merge by then.
+fn a_late_copy_comes(sim: &mut Sim, node: NodeId, beside: NodeId, seq: u64) -> usize {
+    let env = sim.env(beside);
+    env.clone().spawn("a late copy", async move {
+        // The fourth node, and a port of its own for each copy.
+        let from = SocketAddr::new(at(4).ip(), 7100 + u16::try_from(seq).expect("a port"));
+        let sock = env.net().bind(from).await.expect("a bind");
+        let request = RangedRequest {
+            range: L,
+            generation: FIRST_GENERATION,
+            request: Request {
+                client: 77,
+                seq,
+                command: Command::Put {
+                    key: Bytes::from_static(LATE),
+                    value: Bytes::from_static(b"late"),
+                },
+            },
+        };
+        for id in [2, 3] {
+            let sent = sock.send(at(id), request.encode()).await;
+            sent.expect("a send");
+        }
+    });
+    sim.run_for(Duration::from_secs(1));
+    let fenced = |record: &&TraceRecord| {
+        matches!(
+            record.event,
+            TraceEvent::RaftApply {
+                range: 2,
+                effect: ApplyEffect::Fenced,
+                ..
+            }
+        )
+    };
+    trace_of(sim, node).iter().filter(fenced).count()
+}
+
+/// Four things are left of a merge in the range that took the other in: the index of the last one, by
+/// which a leader sends no older snapshot; the records of the attempts that ended, R's among them; the
+/// splits whose right halves have no entry of their own yet; and the generation that the fence asks. A
+/// node that was away has all four from the snapshot and from nothing else, and it has them still after
+/// its next start.
+///
+/// The fence is asked in both. The other two run without one, so a copy of a write from before the
+/// merge gets into L's log. They write it, and the first node alone refuses it, by what the snapshot
+/// brought.
+#[test]
+fn what_a_merge_leaves_comes_with_the_snapshot_and_stays_behind_a_start() {
+    let open = vec![OpenSplit {
+        right: RangeId(9),
+        index: 1,
+        term: 1,
+    }];
+    let (mut sim, nodes, beside, _) =
+        before_the_stream_with(&open, &[RangeVariant::MergeWithoutTheFence]);
+    let merge = trace_of(&sim, nodes[1]).iter().find_map(|record| {
+        let TraceEvent::RangeMerged { index, .. } = record.event else {
+            return None;
+        };
+        Some(Bytes::copy_from_slice(&index.to_be_bytes()))
+    });
+    let node = nodes[0];
+    first_starts(&mut sim, node);
+    sim.run_for(Duration::from_secs(5));
+    let fed = |sim: &Sim| {
+        let trace = trace_of(sim, node);
+        // A start states its snapshot once more, at the index that it has.
+        let installs = trace.iter().filter_map(|record| match record.event {
+            TraceEvent::RaftSnapshot {
+                range: 2,
+                taken: false,
+                last_index,
+                ..
+            } => Some(last_index),
+            _ => None,
+        });
+        let installs: BTreeSet<Index> = installs.collect();
+        let merges = trace.iter().filter(|record| merged(record)).count();
+        (installs.len(), merges)
+    };
+    assert_eq!(fed(&sim), (1, 0), "by a snapshot alone");
+    let refused = a_late_copy_comes(&mut sim, node, beside, 1);
+    assert_eq!(refused, 1, "after the install");
+    let before = fed(&sim);
+    crashes(&mut sim, node);
+    let installed = on_the_disk(&mut sim, node, Vec::new());
+
+    // The others cut their logs no more, so that no snapshot follows the start.
+    for (other, id) in [(nodes[1], 2), (nodes[2], 3)] {
+        crashes(&mut sim, other);
+        let with = (Made::ByConfiguration, RaftConfig::default());
+        let without = RangeVariants::of(&[RangeVariant::MergeWithoutTheFence]);
+        starts_under(&mut sim, other, id, with, without);
+    }
+    first_starts(&mut sim, node);
+    sim.run_for(Duration::from_secs(5));
+    let refused = a_late_copy_comes(&mut sim, node, beside, 2);
+    assert_eq!(refused, 2, "after the start");
+    assert_eq!(fed(&sim), before, "no snapshot behind the start");
+    crashes(&mut sim, node);
+    let started = on_the_disk(&mut sim, node, Vec::new());
+    crashes(&mut sim, nodes[1]);
+    let leaders = on_the_disk(&mut sim, nodes[1], Vec::new());
+
+    let late = Some(Bytes::from_static(b"late"));
+    assert_eq!(
+        leaders.late, late,
+        "the copy gets into a node without the fence"
+    );
+    let expected = Left {
+        late: None,
+        ..leaders
+    };
+    assert_eq!(installed, expected, "after the install");
+    assert_eq!(started, expected, "after the start");
+    assert_eq!((expected.merge, expected.open), (merge, open));
+    assert_eq!(expected.aborts.len(), 1, "R's record");
+    assert!(expected.since > FIRST_GENERATION);
 }
