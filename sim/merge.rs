@@ -319,16 +319,22 @@ impl Pair {
     /// What the run has left until now.
     fn so_far(&self) -> Report {
         let stats = self.stats.lock().unwrap().clone();
-        let open = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
-        let answers = self.requests.iter();
         Report {
             seed: self.cluster.sim.seed(),
             records: self.cluster.sim.trace(),
             stats,
-            split_open: answers
-                .filter(|answer| answer.lock().unwrap().as_ref() == Some(&open))
-                .count(),
+            split_open: self.split_open(),
         }
+    }
+
+    /// How many requests for a merge were refused until now since a split was open.
+    // D-NNN
+    fn split_open(&self) -> usize {
+        let open = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
+        let answers = self.requests.iter();
+        answers
+            .filter(|answer| answer.lock().unwrap().as_ref() == Some(&open))
+            .count()
     }
 
     /// `range`'s newest descriptor in the trace.

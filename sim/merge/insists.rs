@@ -7,28 +7,31 @@
 //!
 //! [`while_split`]: the right range has just been split. Until the new range has an entry of its own, it can still have to
 //! be made again from the old one's log, so neither half may freeze. The server that led the old range stands for
-//! election in the new one at once, and again at every heartbeat (Q21). Nobody hears it for as long as the first of
-//! these takes, and a heartbeat comes every 200 ms here. So the new range has no leader for that long, and an operator
-//! who were not refused would have the old one frozen in that time. Server 1 leads the meta range and the right one, so
-//! a question finds their leader at once.
+//! election in the new one at once, and again at every heartbeat (Q21). The network keeps what a server says there, as
+//! it may keep any message, until the operator has had his first refusal for the open split. An operator who were
+//! not refused has the old range frozen in that time. So that he is told before another server stands for election too,
+//! server 1 leads the meta range and the right one, and a question finds their leader at once.
 // ananke#420, D-262, D-NNN
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, MessageId, RangeState, TraceEvent};
+use ananke_env::{Instant, MessageId, NodeId, RangeState, TraceEvent};
 use ananke_raft::ServerId;
 use ananke_raft::apply::Command;
 use ananke_raft::client::Reply;
+use ananke_raft::message::Message;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::{ServerConfig, merge_client};
 use ananke_shard::system::META_RANGE;
 use bytes::Bytes;
 
-use super::coordinated::WAIT;
-use super::{LEFT, Pair, RIGHT, Report};
+use super::coordinated::{STUCK, WAIT, begins};
+use super::{FINE, LEFT, Pair, RIGHT, Report};
+use crate::raft;
 use crate::ranges::{NODES, fixture};
 
 /// How often the operator asks.
@@ -38,9 +41,6 @@ const DEADLINE: Duration = Duration::from_millis(100);
 /// The heartbeat's interval and the election timeout of the nodes in [`while_split`], in ticks.
 const BEAT: u64 = 20;
 const SLOW: (u64, u64) = (60, 120);
-/// How long the split's leader is cut off there: longer than a message's longest way, so that nothing of its first
-/// election arrives.
-const LOST: Duration = Duration::from_millis(15);
 
 /// What a run left.
 pub struct Insisted {
@@ -55,10 +55,10 @@ pub struct Insisted {
 }
 
 impl Pair {
-    /// Asks until the attempt begins, heals the network and ends the run once the attempt is over.
-    fn insists(mut self) -> Insisted {
-        let from = self.cluster.sim.trace_len();
-        let begun = self.asks_every(EVERY);
+    /// Asks until the attempt begins, where it has not done so (`begun`). Heals the network, and ends the run once
+    /// the attempt is over, whose steps the trace has from its record `from` on.
+    fn insists(mut self, from: usize, begun: Option<u64>) -> Insisted {
+        let begun = begun.unwrap_or_else(|| self.asks_every(EVERY));
         self.cluster.sim.heal();
         self.freed(from, begun, 3);
         self.run_for(Duration::from_secs(1));
@@ -72,6 +72,57 @@ impl Pair {
             run: self.end(),
         }
     }
+
+    /// Asks until a request has been refused for an open split, or until the attempt begins although one is open.
+    /// Then that attempt's index comes back. No server leads the new range `new` before that: each pre-vote for it
+    /// since the trace's record `from` stays on its way.
+    fn asks_while_open(&mut self, from: usize, new: u64) -> Option<u64> {
+        let limit = self.cluster.sim.now() + STUCK;
+        let (mut next, mut asks) = (from, self.cluster.sim.now());
+        let mut kept: BTreeSet<(NodeId, NodeId)> = BTreeSet::new();
+        let mut begun = None;
+        while begun.is_none() && self.split_open() == 0 {
+            if self.cluster.sim.now() >= limit {
+                self.give_up("no request met the open split");
+            }
+            if self.cluster.sim.now() >= asks {
+                self.send(LEFT, Command::RequestMerge { right: RIGHT });
+                asks += EVERY;
+            }
+            let fresh = self.cluster.sim.trace_from(next);
+            next += fresh.len();
+            begun = fresh.iter().find_map(begins);
+            // A frame can still wait in its sender's queue when the trace has it. It is under way a slice later, and
+            // no way is as short as that.
+            self.cluster.sim.run_for(FINE);
+            for (sender, to) in fresh.iter().filter_map(|record| stands(record, new)) {
+                let link = (self.cluster.node(sender).0, self.cluster.node(to).0);
+                self.cluster.sim.hold_frames(link.0, link.1);
+                kept.insert(link);
+            }
+        }
+        for (sender, to) in kept {
+            self.cluster.sim.release_frames(sender, to);
+        }
+        begun
+    }
+}
+
+/// The two servers between which `record` shows a pre-vote for `range` that goes out.
+fn stands(record: &TraceRecord, range: u64) -> Option<(u64, u64)> {
+    let TraceEvent::MessageSent {
+        from, to, payload, ..
+    } = &record.event
+    else {
+        return None;
+    };
+    let decoded = ananke_shard::decode(payload).ok()?;
+    let of_it = decoded.messages.iter().any(|one| {
+        one.range.get() == range && matches!(one.frame.message, Message::PreVote { .. })
+    });
+    let server = |addr: &SocketAddr| (1..=NODES).find(|n| raft::server_addr(*n) == *addr);
+    of_it.then_some(())?;
+    Some((server(from)?, server(to)?))
 }
 
 /// Node 3 leads the left range and node 2 the right one. Nobody hears node 2 from the operator's first request until
@@ -82,7 +133,8 @@ pub fn while_cut_off(seed: u64) -> Insisted {
     let [one, two, three] = pair.three();
     pair.cluster.sim.block(two, one);
     pair.cluster.sim.block(two, three);
-    pair.insists()
+    let from = pair.cluster.sim.trace_len();
+    pair.insists(from, None)
 }
 
 /// The most questions for operators' requests that one node had out at the same time: how the right range stands, and
@@ -150,8 +202,8 @@ pub fn questions_at_once(records: &[TraceRecord]) -> usize {
         .unwrap_or(0)
 }
 
-/// The right range is split at `k3`. Its leader is the first to apply that, and is cut off for 15 ms. Then the
-/// operator asks.
+/// The right range is split at `k3`. From the first apply of that on the operator asks, and the new range gets no
+/// leader until he has been refused once.
 #[must_use]
 pub fn while_split(seed: u64) -> Insisted {
     let mut pair = Pair::of(seed, 0.0, 1..=NODES, |node| {
@@ -171,11 +223,9 @@ pub fn while_split(seed: u64) -> Insisted {
     let from = pair.cluster.sim.trace_len();
     let key = Bytes::from_static(b"k3");
     let _ = pair.send(RIGHT, Command::Split { key, right: 0 });
-    let first = pair.finely(from, "the split", |record| split(record).and(record.node));
-    pair.cluster.isolate(first);
-    pair.run_for(LOST);
-    pair.cluster.sim.heal();
-    pair.insists()
+    let (new, _) = pair.finely(from, "the split", split);
+    let begun = pair.asks_while_open(from, new);
+    pair.insists(from, begun)
 }
 
 /// The new range that a split of [`RIGHT`] has made, and the index of that split.
