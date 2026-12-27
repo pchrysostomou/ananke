@@ -9,6 +9,7 @@
 //! that varies or a slower clock puts two frames into one tick on a node that does nothing wrong.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,6 +45,9 @@ const INBOX_BYTES_A_RANGE: usize = 270;
 pub struct Shape {
     /// The user ranges that every node holds from its first start.
     pub ranges: u64,
+    /// How long the leaders may take, after that, until every node has applied to its replica of
+    /// the meta range where each range is.
+    pub registered_within: Duration,
     /// The clients that write and read in the loaded stretch.
     pub clients: u64,
     /// How long the ranges may take until each has a leader.
@@ -64,6 +68,7 @@ impl Shape {
             ranges,
             clients: 3,
             lead_within: Duration::from_secs(10),
+            registered_within: Duration::from_secs(60),
             loaded: Duration::from_secs(1),
             drain: Duration::from_millis(500),
             quiet: Duration::from_secs(2),
@@ -71,7 +76,7 @@ impl Shape {
     }
 
     fn at_most(&self) -> Duration {
-        self.lead_within + self.loaded + self.drain + self.quiet
+        self.lead_within + self.registered_within + self.loaded + self.drain + self.quiet
     }
 }
 
@@ -149,6 +154,8 @@ pub struct Report {
     pub checked: raft::Report,
     /// When every range had a leader, and `None` if one had none in time.
     pub led: Option<Instant>,
+    /// When every node had applied where each range is, and `None` if one had not in time.
+    pub registered: Option<Instant>,
     /// The quiet window, from the first instant to the last.
     pub quiet: (Instant, Instant),
 }
@@ -205,6 +212,33 @@ pub fn run_watched(
         led = leaderless.is_empty().then(|| sim.now());
     }
 
+    // The first leader of a range tells the meta range where the range is, one entry for each. The
+    // apply tasks are busy with these entries until the last one, and no window is quiet before.
+    let user = || ranges::FIRST_RANGE..ranges::FIRST_RANGE + shape.ranges;
+    let mut unapplied: BTreeSet<(u64, u64)> = (1..=NODES)
+        .flat_map(|node| user().map(move |range| (node, range)))
+        .collect();
+    let (mut read, mut registered) = (0, None);
+    let until = sim.now() + shape.registered_within;
+    while registered.is_none() && sim.now() < until {
+        run_for(&mut sim, "registrations", SLICE);
+        for record in sim.trace_from(read) {
+            read += 1;
+            let (Some(at), TraceEvent::MetaApplied { index, descriptors }) =
+                (record.node, &record.event)
+            else {
+                continue;
+            };
+            // Index 0 is what every store of the meta range begins with, before any leader.
+            if *index > 0 {
+                for one in descriptors {
+                    unapplied.remove(&(u64::from(at.get()), one.range));
+                }
+            }
+        }
+        registered = unapplied.is_empty().then(|| sim.now());
+    }
+
     let began = sim.now();
     let stats: Vec<Arc<Mutex<ClientStats>>> = hosts.iter().map(|_| Arc::default()).collect();
     for ((n, at), stats) in (1..).zip(&hosts).zip(&stats) {
@@ -253,6 +287,7 @@ pub fn run_watched(
         shape,
         checked,
         led,
+        registered,
         quiet: (from, ended),
     }
 }
@@ -262,6 +297,8 @@ pub fn run_watched(
 pub struct SentFrame {
     /// When it was sent.
     pub at: Instant,
+    /// When it arrived, and `None` if it never did.
+    pub arrived: Option<Instant>,
     /// The node that sent it.
     pub from: u64,
     /// The node that it was sent to.
@@ -289,13 +326,24 @@ pub fn frames_in(records: &[TraceRecord], window: (Instant, Instant)) -> Vec<Sen
             }
         }
     };
-    let mut frames = Vec::new();
+    let mut frames: Vec<SentFrame> = Vec::new();
+    let mut under_way = BTreeMap::new();
     for record in records {
-        let TraceEvent::MessageSent {
-            from, to, payload, ..
-        } = &record.event
-        else {
-            continue;
+        let (id, from, to, payload) = match &record.event {
+            TraceEvent::MessageSent {
+                id,
+                from,
+                to,
+                payload,
+            } => (*id, from, to, payload),
+            TraceEvent::MessageDelivered { id, .. } => {
+                if let Some(sent) = under_way.remove(id) {
+                    let frame: &mut SentFrame = &mut frames[sent];
+                    frame.arrived = Some(record.at);
+                }
+                continue;
+            }
+            _ => continue,
         };
         let (Some(from), Some(to)) = (server_of(*from), server_of(*to)) else {
             continue;
@@ -305,6 +353,7 @@ pub fn frames_in(records: &[TraceRecord], window: (Instant, Instant)) -> Vec<Sen
         }
         let mut frame = SentFrame {
             at: record.at,
+            arrived: None,
             from,
             to,
             heartbeats: 0,
@@ -323,6 +372,7 @@ pub fn frames_in(records: &[TraceRecord], window: (Instant, Instant)) -> Vec<Sen
                 other => frame.others.push(other),
             }
         }
+        under_way.insert(id, frames.len());
         frames.push(frame);
     }
     frames
@@ -331,18 +381,32 @@ pub fn frames_in(records: &[TraceRecord], window: (Instant, Instant)) -> Vec<Sen
 /// The second part of Q12's rule: in a quiet window, on a network with one constant delay and no
 /// loss, with clocks that run at one rate and on a uniform schedule, a node sends each other node
 /// at most one frame of heartbeats and one of answers in a tick. It is asked without the ticks'
-/// own instants: between two such frames of one kind there is at least one `tick`. A frame that
-/// holds both kinds counts as one of each.
+/// own instants:
+/// - a heartbeat leaves on the sender's tick, so between two frames of heartbeats to one node
+///   there is at least one `tick`;
+/// - an answer leaves when the heartbeat has come, so between two frames of answers to one node a
+///   frame of that node's heartbeats has arrived. Two such frames can be a little less than a tick
+///   apart, since a shorter frame is written sooner: at a gigabit a heartbeat of 61 bytes more or
+///   less makes 0.5 us.
+///
+/// A frame that holds both kinds counts as one of each. The answers in the first tick of `frames`
+/// are not asked, because what they answer can have been sent before the first of `frames`.
 ///
 /// # Errors
 ///
 /// The first pair of frames that breaks it, a frame that does not belong into a quiet window, or
 /// that there is no frame to ask.
 pub fn one_frame_a_tick(frames: &[SentFrame], tick: Duration) -> Result<(), String> {
-    if frames.is_empty() {
+    let Some(first) = frames.first() else {
         return Err("the quiet window has no frame, so the rule was asked of nothing".to_owned());
+    };
+    let mut heartbeats: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
+    let mut answers: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
+    let mut arrivals: BTreeMap<(u64, u64), BTreeSet<Instant>> = BTreeMap::new();
+    for frame in frames.iter().filter(|frame| frame.heartbeats > 0) {
+        let pair = arrivals.entry((frame.from, frame.to)).or_default();
+        pair.extend(frame.arrived);
     }
-    let mut last: BTreeMap<(u64, u64, &str), Instant> = BTreeMap::new();
     for frame in frames {
         let (from, to, at) = (frame.from, frame.to, frame.at);
         if let Some(other) = frame.others.first() {
@@ -350,15 +414,23 @@ pub fn one_frame_a_tick(frames: &[SentFrame], tick: Duration) -> Result<(), Stri
                 "the window is not quiet: node {from} sent node {to} a message of kind {other} at {at:?}"
             ));
         }
-        for (kind, held) in [("heartbeats", frame.heartbeats), ("answers", frame.answers)] {
-            if held == 0 {
-                continue;
-            }
-            if let Some(before) = last.insert((from, to, kind), at)
-                && at.duration_since(before) < tick
-            {
+        if frame.heartbeats > 0
+            && let Some(before) = heartbeats.insert((from, to), at)
+            && at.duration_since(before) < tick
+        {
+            return Err(format!(
+                "node {from} sent node {to} two frames of heartbeats within one tick, at {before:?} and at {at:?}"
+            ));
+        }
+        if frame.answers > 0
+            && let Some(before) = answers.insert((from, to), at)
+            && before.duration_since(first.at) >= tick
+        {
+            let came = arrivals.get(&(to, from));
+            let after = (Bound::Excluded(before), Bound::Included(at));
+            if came.is_none_or(|came| came.range(after).next().is_none()) {
                 return Err(format!(
-                    "node {from} sent node {to} two frames of {kind} within one tick, at {before:?} and at {at:?}"
+                    "node {from} sent node {to} two frames of answers, at {before:?} and at {at:?}, and no heartbeat of node {to} came between them"
                 ));
             }
         }
