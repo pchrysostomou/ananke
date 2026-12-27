@@ -48899,7 +48899,9 @@ answer is lost.
 The last one runs the shape in which R needs the node, over 1,000 seeds
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/52096559391)). On 939 the node refused R's snapshot, then
 voted, and then made its replica. On the other 61 the old replica was gone before the snapshot came. The node that
-forgets its promise is named on 288. The test asks for half of the seeds and for a tenth.
+forgets its promise is named on 288. The test asks for half of the seeds and for a tenth. Its row weighs 78.8, alone at
+1,000 seeds beside the reference test on two machines, by D-206's recipe
+([run](https://github.com/pchrysostomou/ananke/actions/runs/52097640095)).
 
 `RangeVariant::ReplicaInTheWayWaits` is the node as it was before, outside §10's count. A run as it was found has it on.
 
