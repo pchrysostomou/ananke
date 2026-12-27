@@ -64,16 +64,22 @@ pub(super) fn config(variants: RangeVariants) -> impl Fn(u64) -> ServerConfig {
     }
 }
 
-/// One run on nodes with `variants`.
-#[must_use]
-pub fn across(seed: u64, variants: RangeVariants) -> Across {
+/// A run on nodes with `variants` until the cut is to end, and the server that is cut off.
+pub(super) fn cut_off(seed: u64, variants: RangeVariants) -> (Pair, u64) {
     let mut pair = Pair::of(seed, FAULTS, 1..=NODES, config(variants));
     pair.clients_work();
     pair.run_for(Duration::from_millis(300));
     pair.asks_until_the_merge_is_proposed();
     let server = pair.one_is_down();
-    let node = Some(pair.cluster.node(server).0);
     pair.goes_on_without(server);
+    (pair, server)
+}
+
+/// One run on nodes with `variants`.
+#[must_use]
+pub fn across(seed: u64, variants: RangeVariants) -> Across {
+    let (mut pair, server) = cut_off(seed, variants);
+    let node = Some(pair.cluster.node(server).0);
     let own = |record: &TraceRecord| record.node == node;
     let left = |record: &TraceRecord| match record.event {
         TraceEvent::RangeRemoved {
@@ -83,18 +89,7 @@ pub fn across(seed: u64, variants: RangeVariants) -> Across {
         } if own(record) => Some(cause),
         _ => None,
     };
-    let records = pair.cluster.sim.trace_from(0);
-    let mut stated = records.iter().rev().filter(|record| own(record));
-    let stated = stated.find_map(|record| match &record.event {
-        TraceEvent::RangeDescriptor {
-            range: RIGHT,
-            state,
-            ..
-        } => Some(state.clone()),
-        _ => None,
-    });
-    let gone = records.iter().any(|record| left(record).is_some());
-    let held_frozen = !gone && matches!(stated, Some(RangeState::Subsumed { .. }));
+    let held_frozen = matches!(pair.holds_right(server), Some(RangeState::Subsumed { .. }));
     let from = pair.cluster.sim.trace_len();
     let back = pair.cluster.sim.now();
     pair.cluster.sim.heal();
@@ -181,6 +176,23 @@ impl Pair {
             whole.is_empty().then_some(())
         });
         merge
+    }
+
+    /// How `server` holds the right range, by its own last word of it. `None` where that one has left it.
+    pub(super) fn holds_right(&self, server: u64) -> Option<RangeState> {
+        let node = Some(self.cluster.node(server).0);
+        let records = self.cluster.sim.trace_from(0);
+        let mut own = records.iter().rev().filter(|record| record.node == node);
+        let last = own.find_map(|record| match &record.event {
+            TraceEvent::RangeRemoved { range: RIGHT, .. } => Some(None),
+            TraceEvent::RangeDescriptor {
+                range: RIGHT,
+                state,
+                ..
+            } => Some(Some(state.clone())),
+            _ => None,
+        });
+        last.flatten()
     }
 
     /// What two clients read of [`KEYS`], each of which asks `server` first, and whether `server` gave each

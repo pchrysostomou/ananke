@@ -133,9 +133,20 @@ impl Pair {
         waited_for: &str,
         found: impl FnMut(&TraceRecord) -> Option<T>,
     ) -> T {
-        match watch(&mut self.cluster.sim, from, STUCK, SLICE, found) {
+        self.until_within(STUCK, from, waited_for, found)
+    }
+
+    /// As [`Self::until`], but for `long` at most.
+    pub(super) fn until_within<T>(
+        &mut self,
+        long: Duration,
+        from: usize,
+        waited_for: &str,
+        found: impl FnMut(&TraceRecord) -> Option<T>,
+    ) -> T {
+        match watch(&mut self.cluster.sim, from, long, SLICE, found) {
             Some(found) => found,
-            None => self.give_up(&format!("{waited_for} did not come within {STUCK:?}")),
+            None => self.give_up(&format!("{waited_for} did not come within {long:?}")),
         }
     }
 

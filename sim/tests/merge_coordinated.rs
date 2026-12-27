@@ -21,6 +21,7 @@ use ananke_sim::merge::crash::Moment;
 use ananke_sim::merge::late::{Late, late_copy};
 use ananke_sim::merge::moved::{Ending, Moved, moved};
 use ananke_sim::merge::resplit::{Hears, Resplit, resplit};
+use ananke_sim::merge::unfed::{Run, Unfed, unfed};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
 use ananke_sim::shard::{meta_convergence_bound, meta_lags_of};
@@ -974,6 +975,17 @@ fn moved_out(seed: u64, ending: Ending) -> Moved {
     after
 }
 
+/// How long the right range may stay on a server that nobody wants back, from the end of its cut.
+///
+/// The server's node asks about it every two seconds, which is ten of the longest election timeouts. A
+/// question goes to `meta` and then to the leader of the range that has the keys now. That is four messages,
+/// and one message in twenty is lost, so about one question in five comes to nothing. Over 1,000 seeds the
+/// range was there still after 2 s in 443, after 4 s in 104, after 6 s in 14 and after 8 s in 3, and 8.22 s
+/// was the longest. As each two seconds leave a fifth of them, about one run in twenty million crosses this.
+const ENDS: Duration = Duration::from_secs(24);
+/// How long it stays in all but one run in 200. About one in 1,500 takes longer.
+const MOSTLY_ENDS: Duration = Duration::from_secs(10);
+
 /// **Moved out before the merge.** Two ranges merged without a server that has old replicas of both. It
 /// hears from the merged range's leader that the left one goes on without it and that the right one has
 /// ended. Both leave it, its next start has the mark of each, and it answers no client.
@@ -1002,12 +1014,21 @@ fn a_server_that_was_moved_out_before_the_merge_hears_that_the_right_range_has_e
         after.took
     });
     took.sort_unstable();
+    let longer = |than: Duration| took.iter().filter(|one| **one > than).count();
     println!(
         "moved out before the merge: {} seeds; the right range left the server {:?} after the cut in the \
-         median, {:?} at most",
+         median, {:?} at most; not within 2, 4, 6, 8 and 10 s in {:?}",
         took.len(),
         took.get(took.len() / 2),
-        took.last()
+        took.last(),
+        [2, 4, 6, 8, 10].map(|s| longer(Duration::from_secs(s)))
+    );
+    assert_eq!(longer(ENDS), 0, "the right range is gone within {ENDS:?}");
+    let late = longer(MOSTLY_ENDS);
+    assert!(
+        late <= 1 + took.len() / 200,
+        "in {late} of {} runs it is not gone within {MOSTLY_ENDS:?}",
+        took.len()
     );
 }
 
@@ -1038,6 +1059,85 @@ fn a_server_that_was_moved_out_before_the_merge_is_fed_when_it_is_taken_in_again
         took.len(),
         took.iter().map(|(took, _)| took).max(),
     );
+}
+
+/// The runs `of` a server that was away across the merge or before it, on nodes that take no proof that a
+/// range has ended. On every seed its right range stays. It refuses the range that has those keys now, and
+/// installs no snapshot of it. A server outside is not fed at all, and only the left range leaves it. So it was
+/// on each of 1,000 seeds, and no check of a trace named anything on any of them.
+// D-NNN
+fn stands_in_the_way(what: &str, seeds: u64, of: impl Fn(u64) -> Run + Send + Sync) {
+    let shown = sweep(seeds, |seed| {
+        let Unfed {
+            run,
+            heir,
+            held,
+            gone,
+            installed,
+            refused,
+            looked,
+        } = unfed(seed, of(seed));
+        let as_it_was = match of(seed) {
+            Run::Moved(_) => held == Some(RangeState::Live),
+            _ => matches!(held, Some(RangeState::Subsumed { .. })),
+        };
+        assert!(as_it_was, "seed {seed}: the right range is there: {held:?}");
+        let [left, right] = gone;
+        assert_eq!(right, [], "seed {seed}: the right range stays");
+        assert!(!installed.contains(&heir), "seed {seed}: {installed:?}");
+        if of(seed) == Run::Moved(Ending::Outside) {
+            assert_eq!(left, [RangeRemovedCause::Collected], "seed {seed}");
+        } else {
+            assert!(refused.contains(&heir), "seed {seed}: {refused:?}");
+        }
+        (looked, !installed.is_empty(), run.check().err())
+    });
+    let named = shown.iter().filter_map(|run| run.2.as_ref());
+    println!(
+        "an ended range in the way, {what}: the right range stays in all of {} runs, each looked at for {:?} or \
+         longer; the server is fed the left range alone in {}; the checks name a fault in {}: {:?}",
+        shown.len(),
+        shown.iter().map(|run| run.0).min(),
+        shown.iter().filter(|run| run.1).count(),
+        named.clone().count(),
+        named.clone().next()
+    );
+}
+
+/// The server that was cut off across the merge is not fed: its frozen right range refuses the snapshot.
+// D-NNN
+#[test]
+fn a_server_that_an_ended_range_keeps_from_the_merged_one_is_seen() {
+    stands_in_the_way("cut off across the merge", seeds(), |_| Run::Across);
+}
+
+/// Neither is it where the merged range was split again, whichever leader it hears first.
+// D-NNN
+#[test]
+fn a_server_that_an_ended_range_keeps_from_a_new_one_is_seen() {
+    stands_in_the_way("split again behind the merge", seeds(), |seed| {
+        Run::Resplit([Hears::Left, Hears::New][usize::from(seed % 2 == 1)])
+    });
+}
+
+/// Nor where it was moved out before the merge and is taken in again.
+// D-NNN
+#[test]
+fn a_server_that_an_ended_range_keeps_from_coming_back_is_seen() {
+    stands_in_the_way("moved out and taken in again", seeds(), |_| {
+        Run::Moved(Ending::Back)
+    });
+}
+
+/// Where nobody takes it in again, the right range stays there for good. Each run looks on for longer than
+/// [`ENDS`], so a share of the seeds has to do.
+// D-NNN
+#[test]
+fn an_ended_range_that_stays_on_a_server_outside_is_seen() {
+    let share = (seeds() / 10).max(seeds().min(20));
+    stands_in_the_way("moved out before the merge", share, |_| {
+        Run::Moved(Ending::Outside)
+    });
 }
 
 /// **Shape (b) of SHARD.md §10.** One replica of the right range is behind, so the attempt is given up and
