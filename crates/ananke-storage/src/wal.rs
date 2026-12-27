@@ -19,6 +19,11 @@
 //! the group: that is group commit, and it is where every appender waiting on the same
 //! fsync shares it.
 //!
+//! A record can ask for no sync ([`append_with`](Wal::append_with)): it is acknowledged once
+//! written, and a crash can tear it. Whoever keeps it elsewhere from then on, and says so,
+//! asks for the sync first ([`sync_through`](Wal::sync_through)). A torn record is then
+//! always one that nobody holds elsewhere, and one below the expected head is damage (D-266).
+//!
 //! [`open`](Wal::open) recovers first: it reads the segments in order and stops at the
 //! first torn record, bad checksum, or gap in the numbering (which is how a missing
 //! segment shows: the segment numbers themselves may have holes, since a discarded
@@ -449,9 +454,20 @@ struct Shared<E: Environment> {
 
 struct State {
     queue: VecDeque<Queued>,
+    /// Who waits for a sync through a record that is numbered already.
+    waiting: Vec<Waiting>,
     next_seq: Seq,
+    /// Every record numbered this or below is on the disk: a sync has covered it, or the open
+    /// has read it.
+    synced_through: Seq,
     writer: Option<Waker>,
     closed: bool,
+}
+
+/// A call of [`Wal::sync_through`] that no sync has answered yet.
+struct Waiting {
+    seq: Seq,
+    slot: Arc<Slot>,
 }
 
 /// An open write-ahead log. Dropping it closes the log: the writer finishes what is
@@ -702,7 +718,9 @@ impl<E: Environment> Wal<E> {
             config,
             state: Mutex::new(State {
                 queue: VecDeque::new(),
+                waiting: Vec::new(),
                 next_seq,
+                synced_through: next_seq - 1,
                 writer: None,
                 closed: false,
             }),
@@ -801,6 +819,39 @@ impl<E: Environment> Wal<E> {
         Append { seq, slot }
     }
 
+    /// Resolves once every record numbered `seq` or below is on the disk. Where a sync has
+    /// covered them, or the open has read them, that is at once, and the writer hears nothing
+    /// of it. Else the writer syncs: with the next group that it writes, or alone where nothing
+    /// is queued. `seq` is the number of a record that was appended.
+    ///
+    /// Whoever says of a record that it is held elsewhere asks this first (D-266): a crash
+    /// tears a record that no sync covered, and the next open takes a torn record below its
+    /// expected head for damage.
+    ///
+    /// # Errors
+    ///
+    /// The filesystem's, from that sync or from the group that it was to follow. The records
+    /// may not be on the disk then, and the next call asks for a sync again.
+    pub async fn sync_through(&self, seq: Seq) -> io::Result<()> {
+        let slot = Arc::new(Slot::default());
+        let waker = {
+            let mut st = lock(&self.shared.state);
+            debug_assert!(seq < st.next_seq, "record {seq} was never appended");
+            if seq <= st.synced_through {
+                return Ok(());
+            }
+            st.waiting.push(Waiting {
+                seq,
+                slot: slot.clone(),
+            });
+            st.writer.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Append { seq, slot }.await.map(drop)
+    }
+
     /// Where the segments live.
     #[must_use]
     pub fn dir(&self) -> &Path {
@@ -850,19 +901,21 @@ impl Future for Append {
     }
 }
 
-/// Resolves with everything queued, or with nothing once the log is closed and empty.
+/// Resolves with everything queued and with everybody who waits for a sync, or with nothing
+/// once the log is closed and empty.
 struct NextGroup<'a>(&'a Mutex<State>);
 
 impl Future for NextGroup<'_> {
-    type Output = Vec<Queued>;
+    type Output = (Vec<Queued>, Vec<Waiting>);
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Vec<Queued>> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut st = lock(self.0);
-        if !st.queue.is_empty() {
-            return Poll::Ready(st.queue.drain(..).collect());
+        if !st.queue.is_empty() || !st.waiting.is_empty() {
+            let group = st.queue.drain(..).collect();
+            return Poll::Ready((group, std::mem::take(&mut st.waiting)));
         }
         if st.closed {
-            return Poll::Ready(Vec::new());
+            return Poll::Ready((Vec::new(), Vec::new()));
         }
         st.writer = Some(cx.waker().clone());
         Poll::Pending
@@ -881,34 +934,51 @@ struct Writer<E: Environment> {
     /// The current segment's size.
     size: u64,
     last_sync: Instant,
-    /// Whether records were written since the last sync (only ever true in the
-    /// `AckBeforeSync` variant).
+    /// Whether records were written since the last sync that did not fail.
     unsynced: bool,
 }
 
 impl<E: Environment> Writer<E> {
     async fn run(mut self) {
         loop {
-            let group = NextGroup(&self.shared.state).await;
-            if group.is_empty() {
+            let (group, waiting) = NextGroup(&self.shared.state).await;
+            if group.is_empty() && waiting.is_empty() {
                 // Closed: what was acknowledged without a sync gets one now.
                 if self.unsynced {
                     let _ = self.sync().await;
                 }
                 return;
             }
-            if let Err(e) = self.commit(&group).await {
-                for queued in &group {
-                    queued
-                        .slot
-                        .resolve(Err(io::Error::new(e.kind(), e.to_string())));
+            // Looked up again: the sync that went on while they came may have covered them.
+            let synced = lock(&self.shared.state).synced_through;
+            let asked = waiting.iter().any(|w| w.seq > synced);
+            let done = if !group.is_empty() {
+                self.commit(&group, asked).await
+            } else if asked {
+                self.sync().await
+            } else {
+                Ok(())
+            };
+            match done {
+                // The group's own records are acknowledged by the commit.
+                Ok(()) => {
+                    for waiting in &waiting {
+                        waiting.slot.resolve(Ok(()));
+                    }
+                }
+                Err(e) => {
+                    let slots = group.iter().map(|queued| &queued.slot);
+                    for slot in slots.chain(waiting.iter().map(|waiting| &waiting.slot)) {
+                        slot.resolve(Err(io::Error::new(e.kind(), e.to_string())));
+                    }
                 }
             }
         }
     }
 
-    /// One group: rotate if the segment is full, write, sync, acknowledge.
-    async fn commit(&mut self, group: &[Queued]) -> io::Result<()> {
+    /// One group: rotate if the segment is full, write, sync, acknowledge. `asked` is whether
+    /// somebody waits for a sync beside the group's own records.
+    async fn commit(&mut self, group: &[Queued], asked: bool) -> io::Result<()> {
         if self.size >= self.shared.config.segment_bytes {
             self.rotate().await?;
         }
@@ -920,23 +990,22 @@ impl<E: Environment> Writer<E> {
         self.file.write_at(self.size, Bytes::from(buf)).await?;
         self.size += len;
         self.written_up_to = group.last().expect("non-empty group").seq;
+        // Until a sync has not failed: after one that has, a rotation or the close syncs these.
+        self.unsynced = true;
         match self.shared.config.variant {
             Variant::AckBeforeSync { interval } => {
                 for queued in group {
                     queued.slot.resolve(Ok(()));
                 }
-                self.unsynced = true;
-                if self.shared.env.clock().now() - self.last_sync >= interval {
+                if asked || self.shared.env.clock().now() - self.last_sync >= interval {
                     self.sync().await?;
                 }
             }
             _ => {
                 // A group nobody asked a sync for is acknowledged as written; the
                 // next synced group, rotation or close covers it.
-                if group.iter().any(|q| q.sync) {
+                if asked || group.iter().any(|q| q.sync) {
                     self.sync().await?;
-                } else {
-                    self.unsynced = true;
                 }
                 for queued in group {
                     queued.slot.resolve(Ok(()));
@@ -946,6 +1015,7 @@ impl<E: Environment> Writer<E> {
         Ok(())
     }
 
+    /// Syncs the current segment. Those before it were synced when they were left.
     async fn sync(&mut self) -> io::Result<()> {
         self.file.sync().await?;
         self.shared.env.trace(TraceEvent::WalSynced {
@@ -955,6 +1025,7 @@ impl<E: Environment> Writer<E> {
         });
         self.last_sync = self.shared.env.clock().now();
         self.unsynced = false;
+        lock(&self.shared.state).synced_through = self.written_up_to;
         Ok(())
     }
 

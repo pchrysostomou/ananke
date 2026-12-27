@@ -1,8 +1,11 @@
 //! The write-ahead log under the simulator without faults: framing, recovery's stop
 //! rule, group commit. The crash sweep with every fault on is `sim/wal.rs`.
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use ananke_env::sim::{Sim, SimConfig};
@@ -10,6 +13,9 @@ use ananke_env::{Environment, File, FileSystem, OpenOptions, TraceEvent, WalStop
 use ananke_storage::wal::{HEADER_LEN, encode_record, segment_path};
 use ananke_storage::{HeadGap, HeadGapPolicy, Recovery, Variant, Wal, WalConfig};
 use bytes::Bytes;
+
+mod failing;
+use failing::FailingEnv;
 
 const DIR: &str = "/wal";
 
@@ -717,4 +723,211 @@ fn a_backwards_jump_inside_a_segment_is_still_a_stop_and_keeps_the_live_records(
         );
         assert_eq!(names, ["000001.wal", "000002.wal"]);
     }
+}
+
+/// Opens the log on `env` and returns it with the node still running.
+fn opened<E: Environment>(sim: &mut Sim, env: &E) -> Arc<Wal<E>> {
+    let opened: Out<Arc<Wal<E>>> = out();
+    let (env, o) = (env.clone(), opened.clone());
+    env.clone().spawn("open", async move {
+        let (wal, _) = Wal::open(env, config(Variant::Correct)).await.unwrap();
+        *o.lock().unwrap() = Some(Arc::new(wal));
+    });
+    sim.run_for(Duration::from_millis(1));
+    take(&opened)
+}
+
+/// Polls `future` once, with nobody to wake.
+fn poll_once<T>(future: &mut Pin<Box<impl Future<Output = T>>>) -> Poll<T> {
+    future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Every sync of the log so far: the segment, and the first and the last record that it covered.
+fn log_syncs(sim: &Sim) -> Vec<(u64, u64, u64)> {
+    let trace = sim.trace();
+    let syncs = trace.iter().filter_map(|record| match record.event {
+        TraceEvent::WalSynced {
+            segment,
+            first,
+            up_to,
+        } => Some((segment, first, up_to)),
+        _ => None,
+    });
+    syncs.collect()
+}
+
+/// Whether a sync through `seq` is over at the first look, with no error.
+fn is_covered<E: Environment>(wal: &Wal<E>, seq: u64) -> bool {
+    matches!(
+        poll_once(&mut Box::pin(wal.sync_through(seq))),
+        Poll::Ready(Ok(()))
+    )
+}
+
+/// What a sync has covered or the open has read costs the caller no wait and the writer no turn.
+#[test]
+fn a_sync_through_what_is_on_the_disk_is_over_at_once() {
+    let mut sim = Sim::new(SimConfig::new(31));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    let wal = opened(&mut sim, &env);
+    // No record yet: number 0 is what an empty manifest names.
+    assert!(is_covered(&wal, 0));
+    let _first = wal.append_with(payload(1), false);
+    let _second = wal.append(payload(2));
+    sim.run_for(Duration::from_millis(1));
+    assert_eq!(log_syncs(&sim), [(1, 1, 2)], "the second's sync, for both");
+    let before = sim.trace_len();
+    assert!(is_covered(&wal, 1) && is_covered(&wal, 2));
+    sim.run_for(Duration::from_millis(1));
+    assert_eq!(sim.trace_len(), before, "the writer heard nothing");
+
+    // Opened again, the log has read both, and this start has synced nothing.
+    drop(wal);
+    sim.run_for(Duration::from_millis(1));
+    let wal = opened(&mut sim, &env);
+    let before = sim.trace_len();
+    assert!(is_covered(&wal, 2));
+    sim.run_for(Duration::from_millis(1));
+    assert_eq!((log_syncs(&sim).len(), sim.trace_len()), (1, before));
+}
+
+/// A record that was acknowledged without a sync has none. Asked for it, the writer syncs, though
+/// nothing is queued.
+#[test]
+fn a_sync_through_a_written_record_syncs_alone() {
+    let mut sim = Sim::new(SimConfig::new(32));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    let wal = opened(&mut sim, &env);
+    let mut appends: Vec<_> = (1..=3)
+        .map(|i| Box::pin(wal.append_with(payload(i), false)))
+        .collect();
+    sim.run_for(Duration::from_millis(1));
+    for (append, seq) in appends.iter_mut().zip(1..) {
+        assert!(matches!(poll_once(append), Poll::Ready(Ok(s)) if s == seq));
+    }
+    assert!(log_syncs(&sim).is_empty());
+    let mut through = Box::pin(wal.sync_through(2));
+    assert!(poll_once(&mut through).is_pending());
+    sim.run_for(Duration::from_millis(1));
+    assert!(matches!(poll_once(&mut through), Poll::Ready(Ok(()))));
+    // A sync covers what is written, so the third has it too.
+    assert_eq!(log_syncs(&sim), [(1, 1, 3)]);
+    assert!(is_covered(&wal, 3));
+}
+
+/// Asked while records wait for the writer, the sync is the one of their group, whether one of
+/// them asks for a sync or none does. Asked while a sync goes on that covers the record, it is
+/// that one.
+#[test]
+fn a_sync_through_a_record_shares_the_sync_of_a_group() {
+    let mut config = SimConfig::new(33);
+    // Every call of the disk takes the same time, so a test can stand between two.
+    let call = Duration::from_micros(100);
+    (config.fs.latency_min, config.fs.latency_max) = (call, call);
+    let mut sim = Sim::new(config);
+    let node = sim.add_node();
+    let env = sim.env(node);
+    let wal = opened(&mut sim, &env);
+    for (sync, first) in [(false, 1), (true, 3)] {
+        let _queued = [
+            wal.append_with(payload(first), false),
+            wal.append_with(payload(first + 1), sync),
+        ];
+        let mut through = Box::pin(wal.sync_through(first));
+        assert!(poll_once(&mut through).is_pending());
+        sim.run_for(Duration::from_millis(1));
+        assert!(matches!(poll_once(&mut through), Poll::Ready(Ok(()))));
+        let syncs = log_syncs(&sim);
+        assert_eq!(syncs.last(), Some(&(1, 1, first + 1)));
+        assert_eq!(syncs.len() as u64, first.div_ceil(2), "one for each group");
+    }
+
+    let _synced = wal.append(payload(5));
+    sim.run_for(call + call / 2);
+    let mut through = Box::pin(wal.sync_through(5));
+    assert!(poll_once(&mut through).is_pending(), "its sync still goes");
+    sim.run_for(Duration::from_millis(1));
+    assert!(matches!(poll_once(&mut through), Poll::Ready(Ok(()))));
+    assert_eq!(log_syncs(&sim)[2..], [(1, 1, 5)], "no second sync");
+}
+
+/// The rotation syncs the segment that it leaves. A sync through a record of that one is over at
+/// once then, and a sync through one of the next segment is that segment's.
+#[test]
+fn a_sync_through_a_record_covers_the_segments_before_it() {
+    let mut sim = Sim::new(SimConfig::new(34));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    let wal = opened(&mut sim, &env);
+    // Two records fill a segment of 256 bytes.
+    let long = Bytes::from(vec![b'x'; 200]);
+    for _ in 1..=3 {
+        let _written = wal.append_with(long.clone(), false);
+        sim.run_for(Duration::from_millis(1));
+    }
+    assert_eq!(wal.segments(), [1, 2]);
+    assert_eq!(log_syncs(&sim), [(1, 1, 2)], "at the rotation");
+    assert!(is_covered(&wal, 1) && is_covered(&wal, 2));
+    let mut through = Box::pin(wal.sync_through(3));
+    assert!(poll_once(&mut through).is_pending());
+    sim.run_for(Duration::from_millis(1));
+    assert!(matches!(poll_once(&mut through), Poll::Ready(Ok(()))));
+    assert_eq!(log_syncs(&sim)[1..], [(2, 3, 3)]);
+}
+
+/// Whether `outcome` is the error of the disk's failed sync.
+fn failed<T>(outcome: Poll<std::io::Result<T>>) -> bool {
+    match outcome {
+        Poll::Ready(Err(error)) => error.to_string() == "the disk failed the sync",
+        _ => false,
+    }
+}
+
+/// A sync that fails covers nothing. Whoever waited for it hears of it, the next call asks the disk
+/// again, and a rotation syncs what the failed one left before it goes to the next segment.
+#[test]
+fn a_sync_that_fails_covers_no_record() {
+    let mut sim = Sim::new(SimConfig::new(35));
+    let node = sim.add_node();
+    let env = FailingEnv::new(sim.env(node));
+    let wal = opened(&mut sim, &env);
+    // Alone.
+    let _written = wal.append_with(payload(1), false);
+    sim.run_for(Duration::from_millis(1));
+    env.fail_syncs(1);
+    let mut through = Box::pin(wal.sync_through(1));
+    assert!(poll_once(&mut through).is_pending());
+    sim.run_for(Duration::from_millis(1));
+    assert!(failed(poll_once(&mut through)));
+    assert!(log_syncs(&sim).is_empty());
+    let mut through = Box::pin(wal.sync_through(1));
+    assert!(poll_once(&mut through).is_pending(), "asked again");
+    sim.run_for(Duration::from_millis(1));
+    assert!(matches!(poll_once(&mut through), Poll::Ready(Ok(()))));
+    assert_eq!(log_syncs(&sim), [(1, 1, 1)]);
+
+    // With a group, whose records hear of it as well. They fill the segment.
+    env.fail_syncs(1);
+    let mut append = Box::pin(wal.append_with(Bytes::from(vec![b'x'; 400]), true));
+    let mut through = Box::pin(wal.sync_through(2));
+    assert!(poll_once(&mut through).is_pending());
+    sim.run_for(Duration::from_millis(1));
+    assert!(failed(poll_once(&mut append)));
+    assert!(failed(poll_once(&mut through)));
+    assert_eq!(log_syncs(&sim).len(), 1);
+
+    // The next record goes to the next segment, and asks for no sync itself.
+    let _next = wal.append_with(payload(3), false);
+    sim.run_for(Duration::from_millis(1));
+    assert_eq!(wal.segments(), [1, 2]);
+    assert_eq!(
+        log_syncs(&sim)[1..],
+        [(1, 1, 2)],
+        "the segment that was left"
+    );
+    assert!(is_covered(&wal, 2) && !is_covered(&wal, 3));
 }
