@@ -1,14 +1,16 @@
-//! A merge that its coordinator carries out on a whole cluster until it gives it up
+//! A merge that its coordinator carries out on a whole cluster, to its end or until it gives it up
 //! (`sim/merge/coordinated.rs`; SHARD.md §6), with clients on both ranges.
 // D-261
+// D-NNN: an attempt can be completed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use ananke_env::{Instant, RangeState, TraceEvent};
+use ananke_env::{ClientOp, Instant, RangeState, TraceEvent};
 use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
 use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, neighbours};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
+use ananke_sim::raft::node_range_of_key;
 use ananke_sim::{seeds, sweep};
 
 /// The longest that it may take from the begin of an attempt, or of a freeze that came after it, until
@@ -20,12 +22,25 @@ const SERVES: Duration = Duration::from_secs(3);
 /// question that the network loses, and for two more entries that are sent again after 100 ms.
 const SERVES_WITH_A_LEADER_LOST: Duration = Duration::from_secs(4);
 
+/// How an attempt ended.
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum End {
+    /// The left range took the right one in.
+    Merged,
+    /// The coordinator gave it up.
+    GivenUp,
+}
+
 /// What one run showed.
 struct Shown {
+    /// How each attempt ended, in the order in which they began.
+    // D-NNN
+    ends: Vec<End>,
     /// For each attempt, how long it took from its begin until the last replica of the right range was
     /// frozen for it, where every one was: a coordinator that waits for less can complete no merge.
     ready: Vec<Duration>,
-    /// How long it took until its abort had applied on a node.
+    /// How long it took until its end, the merge or the abort, had applied on a node.
     open: Vec<Duration>,
     /// How long each freeze lasted.
     froze: Vec<Duration>,
@@ -54,14 +69,15 @@ enum By {
     OwnLeader,
 }
 
-/// Every check of the run; that each attempt was given up and each freeze ended; and that both ranges
-/// are live on every node at the end.
+/// Every check of the run; that each attempt and each freeze ended; and that at the end every node has both
+/// ranges and they are live, or that every node has the left one alone, which is live.
 fn read(Attempt { run, lost, next }: &Attempt, attempts: usize) -> Result<Shown, String> {
     run.check()?;
     let failed = |what: String| Err(format!("seed {}: {what}", run.seed));
     let mut began: BTreeMap<u64, Instant> = BTreeMap::new();
-    let mut aborted: BTreeMap<u64, Instant> = BTreeMap::new();
+    let mut ended: BTreeMap<u64, (Instant, End)> = BTreeMap::new();
     let mut frozen: BTreeMap<u64, BTreeMap<_, Instant>> = BTreeMap::new();
+    let mut gone = BTreeSet::new();
     let mut last = BTreeMap::new();
     for record in &run.records {
         match &record.event {
@@ -72,7 +88,14 @@ fn read(Attempt { run, lost, next }: &Attempt, attempts: usize) -> Result<Shown,
                 last.insert((record.node, *range), state.clone());
             }
             TraceEvent::RangeMergeAborted { begun, .. } => {
-                aborted.entry(*begun).or_insert(record.at);
+                ended.entry(*begun).or_insert((record.at, End::GivenUp));
+            }
+            TraceEvent::RangeMerged { begun, .. } => {
+                ended.entry(*begun).or_insert((record.at, End::Merged));
+            }
+            TraceEvent::RangeRemoved { range: RIGHT, .. } => {
+                last.remove(&(record.node, RIGHT));
+                gone.insert(record.node);
             }
             TraceEvent::RangeSubsumed { begun, .. } => {
                 let nodes = frozen.entry(*begun).or_default();
@@ -81,8 +104,14 @@ fn read(Attempt { run, lost, next }: &Attempt, attempts: usize) -> Result<Shown,
             _ => {}
         }
     }
-    if began.len() != attempts || !began.keys().eq(aborted.keys()) {
-        return failed(format!("attempts {began:?}, given up {aborted:?}"));
+    if began.len() != attempts || !began.keys().eq(ended.keys()) {
+        return failed(format!("attempts {began:?}, ended {ended:?}"));
+    }
+    let merged = ended.values().any(|(_, end)| *end == End::Merged);
+    if gone.len() != 3 * usize::from(merged) {
+        return failed(format!(
+            "{ended:?}, and the right range is gone from {gone:?}"
+        ));
     }
     if let Some(other) = last.iter().find(|(_, state)| **state != RangeState::Live) {
         return failed(format!("not live at the end: {other:?}"));
@@ -95,7 +124,7 @@ fn read(Attempt { run, lost, next }: &Attempt, attempts: usize) -> Result<Shown,
         (Some(_), _) => None,
         (None, None) => return failed("it froze nothing, and no leader was lost".into()),
         (None, Some(lost)) => {
-            let given_up = aborted.values().max().expect("an attempt");
+            let (given_up, _) = ended.values().max().expect("an attempt");
             Some(run.led_for(*given_up, *lost).unwrap_or_default())
         }
     };
@@ -113,11 +142,11 @@ fn read(Attempt { run, lost, next }: &Attempt, attempts: usize) -> Result<Shown,
     let (late, in_time): (Vec<_>, Vec<_>) = merges
         .freezes()
         .copied()
-        .partition(|freeze| freeze.since > aborted[&freeze.begun]);
+        .partition(|freeze| freeze.since > ended[&freeze.begun].0);
     let attempts = began.iter().map(|(begun, at)| {
         let own = in_time.iter().filter(|freeze| freeze.begun == *begun);
         let thawed = own.filter_map(|freeze| freeze.ended).max();
-        until_both_serve(*at, aborted[begun].max(thawed.unwrap_or(*at)))
+        until_both_serve(*at, ended[begun].0.max(thawed.unwrap_or(*at)))
     });
     let late = late
         .iter()
@@ -127,13 +156,14 @@ fn read(Attempt { run, lost, next }: &Attempt, attempts: usize) -> Result<Shown,
         Some(nodes.values().max()?.duration_since(*at))
     };
     Ok(Shown {
+        ends: ended.values().map(|(_, end)| *end).collect(),
         ready: began.iter().filter_map(ready).collect(),
         closed: attempts.chain(late).collect(),
         freed: run.freed_by().into_values().map(by).collect(),
         idle,
         open: began
             .iter()
-            .map(|(begun, at)| aborted[begun].duration_since(*at))
+            .map(|(begun, at)| ended[begun].0.duration_since(*at))
             .collect(),
         froze: merges
             .freezes()
@@ -150,9 +180,10 @@ fn span(mut times: Vec<Duration>) -> (Option<Duration>, Option<Duration>) {
     (times.last().copied(), times.get(times.len() / 2).copied())
 }
 
-/// Runs `shape` on every seed. Each run has `attempts` that began, all given up by a coordinator.
-fn holds(shape: Shape, attempts: usize) {
-    let seeds = seeds();
+/// Runs `shape` on every seed. Each run has as many attempts as `ends` has places, and each ends in one
+/// of the ways that stand there. Gives back how many runs ended in each way.
+fn holds(shape: Shape, ends: &[&[End]]) -> BTreeMap<Vec<End>, usize> {
+    let (seeds, attempts) = (seeds(), ends.len());
     let shown = sweep(seeds, |seed| read(&attempt(seed, shape), attempts));
     let (held, failed): (Vec<_>, Vec<_>) = shown.into_iter().partition(Result::is_ok);
     let failed: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
@@ -181,7 +212,17 @@ fn holds(shape: Shape, attempts: usize) {
         held.iter().map(|shown| shown.froze.len()).min(),
         held.iter().map(|shown| shown.froze.len()).max(),
     );
+    let mut came: BTreeMap<Vec<End>, usize> = BTreeMap::new();
+    for shown in &held {
+        *came.entry(shown.ends.clone()).or_default() += 1;
+    }
+    println!("{shape:?}: the attempts ended {came:?}");
     assert!(failed.is_empty(), "{shape:?}:\n{}", failed.join("\n"));
+    let as_they_can = |came: &Vec<End>| came.iter().zip(ends).all(|(end, may)| may.contains(end));
+    assert!(
+        came.keys().all(as_they_can),
+        "{shape:?}: {came:?}, and not {ends:?}"
+    );
     assert!(
         held.iter().all(|shown| shown.proposed >= attempts),
         "{shape:?}: an attempt ended without a record of who proposed that"
@@ -195,7 +236,7 @@ fn holds(shape: Shape, attempts: usize) {
         "{shape:?}: {idle} of {seeds} runs froze nothing"
     );
     // Else the run is the undisturbed one under another name.
-    if let Shape::Lost(..) = shape {
+    if let Shape::Lost(..) | Shape::Back(..) = shape {
         let followed = held.iter().filter(|shown| shown.followed).count();
         println!("{shape:?}: another leader in {followed} of {seeds} runs");
         assert!(
@@ -206,7 +247,7 @@ fn holds(shape: Shape, attempts: usize) {
     let never = held.iter().filter(|shown| shown.closed.contains(&None));
     assert_eq!(never.count(), 0, "{shape:?}: a range never served again");
     let within = match shape {
-        Shape::Lost(..) => SERVES_WITH_A_LEADER_LOST,
+        Shape::Lost(..) | Shape::Back(..) => SERVES_WITH_A_LEADER_LOST,
         _ => SERVES,
     };
     let longest = held.iter().flat_map(|shown| &shown.closed).flatten().max();
@@ -214,50 +255,92 @@ fn holds(shape: Shape, attempts: usize) {
         longest <= Some(&within),
         "{shape:?}: both ranges served again only after {longest:?}, and not within {within:?}"
     );
+    came
 }
 
-/// **A coordinator that nothing disturbs** freezes the right range, waits, gives the attempt up and
-/// frees the range.
+/// The attempt was given up.
+const GIVEN_UP: &[End] = &[End::GivenUp];
+/// It was completed.
+const MERGED: &[End] = &[End::Merged];
+/// It can end in either way.
+const EITHER: &[End] = &[End::Merged, End::GivenUp];
+
+/// **A coordinator that nothing disturbs** freezes the right range and completes the attempt once every
+/// replica has applied that.
+// D-NNN
+#[test]
+fn a_coordinator_that_nothing_disturbs_completes_its_attempt() {
+    holds(Shape::Alone, &[MERGED]);
+}
+
+/// **A coordinator that hears nothing of one replica** freezes the right range, waits, gives the attempt up
+/// and frees the range.
 #[test]
 fn a_coordinator_gives_its_attempt_up_and_frees_the_right_range() {
-    holds(Shape::Alone, 1);
+    holds(Shape::Down, &[GIVEN_UP]);
+}
+
+/// **A leader that comes back in time.** The leader of either range is cut off, until the range has elected
+/// another one. No attempt can be completed while a replica cannot be reached, and most are afterwards.
+// D-NNN
+#[test]
+fn an_attempt_is_completed_also_after_a_leader_was_lost_and_is_back() {
+    for range in [LEFT, RIGHT] {
+        for at in [Begun, Frozen] {
+            let came = holds(Shape::Back(range, at), &[EITHER]);
+            assert!(
+                came.contains_key(MERGED),
+                "{range} {at:?}: none was completed"
+            );
+        }
+    }
+}
+
+/// Cuts the leader of `range` off at each step, for good as far as the attempt goes. So it is given up, but
+/// where the leader's own replica of the right range had said before the cut that it is frozen.
+fn loses_a_leader(range: u64) {
+    for at in [Begun, Frozen] {
+        let came = holds(Shape::Lost(range, at), &[EITHER]);
+        assert!(
+            came.contains_key(GIVEN_UP),
+            "{range} {at:?}: none was given up"
+        );
+    }
+    holds(Shape::Lost(range, GivenUp), &[GIVEN_UP]);
 }
 
 /// **The leader of the left range is cut off** at each step of the attempt. The next leader carries it
 /// to its end, or the leader of the right range asks what became of it.
 #[test]
 fn the_next_leader_of_the_left_range_carries_the_attempt_to_its_end() {
-    for at in [Begun, Frozen, GivenUp] {
-        holds(Shape::Lost(LEFT, at), 1);
-    }
+    loses_a_leader(LEFT);
 }
 
 /// **The leader of the right range is cut off** at each step.
 #[test]
 fn an_attempt_ends_also_where_the_right_range_loses_its_leader() {
-    for at in [Begun, Frozen, GivenUp] {
-        holds(Shape::Lost(RIGHT, at), 1);
-    }
+    loses_a_leader(RIGHT);
 }
 
-/// **A late copy of `MergeBegin`** begins an attempt that nobody asked for. The coordinator ends it.
+/// **A late copy of `MergeBegin`** begins an attempt that nobody asked for. The coordinator ends it: every
+/// server is back by then, so the left range takes the right one in.
 #[test]
 fn a_late_copy_of_the_begin_begins_an_attempt_that_ends() {
-    holds(Shape::LateBegin, 2);
+    holds(Shape::LateBegin, &[GIVEN_UP, EITHER]);
 }
 
 /// **A late copy of `Subsume`** freezes the right range for an attempt that is over. No coordinator
 /// has it in hand, so the range's own leader asks what became of it.
 #[test]
 fn a_late_copy_of_the_subsume_freezes_the_right_range_until_its_leader_asks() {
-    holds(Shape::LateSubsume, 1);
+    holds(Shape::LateSubsume, &[GIVEN_UP]);
 }
 
 /// **The same where no node remembers the abort**, since each has started again. The leader of the frozen
 /// range finds the left range's leader through meta and asks it.
 #[test]
 fn the_leader_of_a_frozen_range_asks_the_left_range_where_its_node_has_no_record() {
-    holds(Shape::LateSubsumeAfterStart, 1);
+    holds(Shape::LateSubsumeAfterStart, &[GIVEN_UP]);
 }
 
 /// What a run of two neighbours showed.
@@ -270,7 +353,7 @@ struct Both {
     closed: Vec<Option<Duration>>,
 }
 
-/// Every check of the run; that each attempt of either range was given up and each freeze ended; that
+/// Every check of the run; that each attempt of either range and each freeze ended; that
 /// no node had the right range frozen while it took its own neighbour in, nor the other way round; and that
 /// every range is live on every node at the end.
 fn read_both(run: &Report) -> Result<Both, String> {
@@ -293,7 +376,11 @@ fn read_both(run: &Report) -> Result<Both, String> {
                     _ => {}
                 }
             }
-            TraceEvent::RangeMergeAborted { range, begun, .. } => {
+            TraceEvent::RangeRemoved { range, .. } => {
+                last.remove(&(record.node, *range));
+            }
+            TraceEvent::RangeMergeAborted { range, begun, .. }
+            | TraceEvent::RangeMerged { range, begun, .. } => {
                 if let Some((_, end)) = open.get_mut(&(*range, *begun)) {
                     end.get_or_insert(record.at);
                 }
@@ -311,7 +398,7 @@ fn read_both(run: &Report) -> Result<Both, String> {
     let mut spans = [Vec::new(), Vec::new()];
     for ((range, begun), (since, end)) in open {
         let Some(end) = end else {
-            return failed(format!("range {range} did not give up its attempt {begun}"));
+            return failed(format!("range {range} did not end its attempt {begun}"));
         };
         spans[usize::from(range == RIGHT)].push((begun, since, end));
     }
@@ -338,7 +425,8 @@ fn read_both(run: &Report) -> Result<Both, String> {
 
 /// **Two neighbours at once**: the left range is asked to take the right one in, and the right one to take
 /// in its own neighbour. A range does one of the two at a time, so one attempt is refused, or it waits in vain
-/// and is given up. No wait hangs on another one's: each ends by itself, and every range serves again.
+/// and is given up, or it takes the other's place once that one has ended. No wait hangs on another one's:
+/// each ends by itself, and every range serves again.
 #[test]
 fn a_range_that_merges_to_its_right_is_not_taken_in_from_its_left() {
     let seeds = seeds();
@@ -366,5 +454,123 @@ fn a_range_that_merges_to_its_right_is_not_taken_in_from_its_left() {
     assert!(
         longest <= Some(&SERVES),
         "both ranges served again only after {longest:?}, and not within {SERVES:?}"
+    );
+}
+
+/// What the first merge of a run showed.
+struct First {
+    /// From the begin to the first server that had taken the right range in, and to the last.
+    merged: (Duration, Duration),
+    /// From the first until the meta range named the left one for the keys of both.
+    named: Duration,
+    /// How many of the right range's keys had an acknowledged write before the merge.
+    written: usize,
+}
+
+/// Every check of the run, with what [`read`] asks. Then: every key of the right range that had an
+/// acknowledged write before the first server took that range in is read once the last one has, and an answer
+/// comes back. By then no server has the right range, so the left one gives it, and the check of all the
+/// clients' operations holds the value against every write. The meta range names the left one, at its new
+/// generation, for the keys of both.
+fn first(run: &Attempt) -> Result<First, String> {
+    read(run, 1)?;
+    let run = &run.run;
+    let failed = |what: &str| format!("seed {}: {what}", run.seed);
+    let merged: Vec<Instant> = run
+        .records
+        .iter()
+        .filter(|record| matches!(record.event, TraceEvent::RangeMerged { .. }))
+        .map(|record| record.at)
+        .collect();
+    let (Some(since), Some(until)) = (merged.first(), merged.last()) else {
+        return Err(failed("no merge"));
+    };
+    let mut begun = None;
+    let mut whole = None;
+    let mut named = None;
+    let mut asked = BTreeMap::new();
+    let (mut written, mut read) = (BTreeSet::new(), BTreeSet::new());
+    for record in &run.records {
+        match &record.event {
+            TraceEvent::RangeDescriptor {
+                range: LEFT,
+                start,
+                end,
+                generation,
+                state,
+                ..
+            } => match state {
+                RangeState::Merging { .. } => begun = begun.or(Some(record.at)),
+                _ if record.at >= *since => {
+                    whole.get_or_insert((start.clone(), end.clone(), *generation));
+                }
+                _ => {}
+            },
+            TraceEvent::MetaApplied { descriptors, .. } => {
+                let ours = descriptors.iter().find(|named| named.range == LEFT);
+                let ours =
+                    ours.map(|named| (named.start.clone(), named.end.clone(), named.generation));
+                if named.is_none() && whole.is_some() && ours == whole {
+                    named = Some(record.at);
+                }
+            }
+            TraceEvent::ClientInvoke { client, seq, op }
+                if node_range_of_key(op.key()) == RIGHT =>
+            {
+                asked.insert((*client, *seq), (record.at, op.clone()));
+            }
+            TraceEvent::ClientReturn { client, seq, .. } => match asked.remove(&(*client, *seq)) {
+                Some((_, ClientOp::Put { key, .. })) if record.at < *since => {
+                    written.insert(key);
+                }
+                Some((at, ClientOp::Get { key })) if at >= *until => {
+                    read.insert(key);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if !written.is_subset(&read) {
+        return Err(failed(&format!(
+            "written {written:?}, and read back {read:?}"
+        )));
+    }
+    let begun = begun.ok_or_else(|| failed("no begin"))?;
+    let named = named.ok_or_else(|| failed("meta never named the merged range"))?;
+    Ok(First {
+        merged: (since.duration_since(begun), until.duration_since(begun)),
+        named: named.checked_duration_since(*since).unwrap_or_default(),
+        written: written.len(),
+    })
+}
+
+/// **The first merge.** Three nodes as they ship, an operator who asks for the merge of two live neighbours,
+/// and clients that write and read the keys of both before, during and after it. It is completed on every
+/// seed, no acknowledged write is lost, and the meta range learns of it.
+// D-NNN
+#[test]
+fn two_live_neighbours_become_one_range() {
+    let seeds = seeds();
+    let shown = sweep(seeds, |seed| first(&attempt(seed, Shape::Alone)));
+    let (held, failed): (Vec<_>, Vec<_>) = shown.into_iter().partition(Result::is_ok);
+    let failed: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
+    let held: Vec<First> = held.into_iter().filter_map(Result::ok).collect();
+    let all = |time: fn(&First) -> Duration| span(held.iter().map(time).collect());
+    println!(
+        "the first merge: {seeds} seeds, {} failed; longest and median from the begin: taken in by the first {:?}, by \
+         the last {:?}; named by meta after the first {:?}; keys written before {:?} to {:?}",
+        failed.len(),
+        all(|shown| shown.merged.0),
+        all(|shown| shown.merged.1),
+        all(|shown| shown.named),
+        held.iter().map(|shown| shown.written).min(),
+        held.iter().map(|shown| shown.written).max(),
+    );
+    assert!(failed.is_empty(), "the first merge:\n{}", failed.join("\n"));
+    let written: usize = held.iter().map(|shown| shown.written).sum();
+    assert!(
+        written >= held.len(),
+        "too few writes to lose any: {written}"
     );
 }

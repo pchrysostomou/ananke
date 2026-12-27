@@ -1,10 +1,12 @@
 //! A merge that its coordinator carries out, in the cluster of [`super`]: an operator asks for it,
 //! and from then on nobody proposes an entry by hand (SHARD.md §6).
 //!
-//! Nothing applies a `Merge` yet, so each attempt ends in an abort and the right range is freed. The
-//! shapes differ in what goes wrong on the way: a leader is cut off from the other servers at one
-//! step, or an entry of the attempt arrives once more after its end.
+//! An attempt that nothing disturbs is completed: the left range takes the right one in. While one replica
+//! of the right range cannot be reached, it is given up, and the right range is freed. The shapes differ in
+//! what goes wrong on the way: a server is down, a leader is cut off from the others at one step, or an
+//! entry of the attempt arrives once more after its end.
 // D-261
+// D-NNN: an attempt can be completed.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
@@ -46,10 +48,19 @@ pub enum At {
 /// What goes wrong in a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
-    /// Nothing.
+    /// Nothing goes wrong, and the attempt is completed.
+    // D-NNN
     Alone,
+    /// A server that leads neither range is down from before the request until the others have freed the
+    /// right one. The attempt is given up.
+    // D-NNN
+    Down,
     /// The leader of a range is cut off at a step, until the right range is free on another node.
     Lost(u64, At),
+    /// The same, but the server comes back as soon as the range has elected another leader: early enough
+    /// for the attempt to be completed.
+    // D-NNN
+    Back(u64, At),
     /// A copy of `MergeBegin` arrives after the attempt has ended.
     LateBegin,
     /// A copy of `Subsume` does.
@@ -57,6 +68,19 @@ pub enum Shape {
     /// The same, after every node has started again. None of them remembers the aborts that it applied, so
     /// the leader of the frozen range has to ask the left range's leader.
     LateSubsumeAfterStart,
+}
+
+impl Shape {
+    /// Whether a server is down at the first attempt, so that this one is given up: where the run is about
+    /// the abort, or about what comes after it.
+    // D-NNN
+    const fn has_one_down(self) -> bool {
+        match self {
+            Self::Alone | Self::Lost(_, At::Begun | At::Frozen) | Self::Back(..) => false,
+            Self::Down | Self::Lost(_, At::GivenUp) => true,
+            Self::LateBegin | Self::LateSubsume | Self::LateSubsumeAfterStart => true,
+        }
+    }
 }
 
 /// What `at` says of the attempt at `begun`, if `event` says that it took this step.
@@ -116,8 +140,9 @@ impl Pair {
     }
 
     /// Runs until `free` nodes have ended every freeze of [`RIGHT`] that a record from `from` on shows
-    /// on them. Where a leader is lost, the attempt `begun` can be given up before it froze the range
-    /// anywhere. Then it is over once `free` nodes have applied its abort.
+    /// on them, or have no [`RIGHT`] any more, since [`LEFT`] took it in. Where a leader is lost, the
+    /// attempt `begun` can be given up before it froze the range anywhere. Then it is over once `free`
+    /// nodes have applied its abort.
     fn freed(&mut self, from: usize, begun: u64, free: usize) {
         let mut ended: BTreeSet<Option<NodeId>> = BTreeSet::new();
         let mut aborted: BTreeSet<Option<NodeId>> = BTreeSet::new();
@@ -131,7 +156,8 @@ impl Pair {
                     froze = true;
                     ended.remove(&record.node);
                 }
-                TraceEvent::RangeUnfrozen { range: RIGHT, .. } => {
+                TraceEvent::RangeUnfrozen { range: RIGHT, .. }
+                | TraceEvent::RangeRemoved { range: RIGHT, .. } => {
                     ended.insert(record.node);
                 }
                 _ => {}
@@ -166,12 +192,23 @@ impl Pair {
         }
     }
 
+    /// Cuts a server off that leads neither range. No attempt can be completed then.
+    // D-NNN
+    fn one_is_down(&mut self) {
+        let leads = [LEFT, RIGHT].map(|range| raft::leader_of_range(&self.cluster.sim, range));
+        let servers = 1..=self.cluster.nodes.len() as u64;
+        let mut idle = servers.filter(|server| !leads.contains(server));
+        let node = self.cluster.node(idle.next().expect("two leaders at most"));
+        self.cluster.isolate(node.0);
+    }
+
     /// Cuts the leader of `range` off from the other servers once the attempt `begun` has come to `at`.
-    /// Returns which one it is.
+    /// A server that was down until then is back. Returns which one it is.
     fn loses(&mut self, from: usize, begun: u64, range: u64, at: At) -> u64 {
         self.until(from, "the step at which a leader fails", |record| {
             takes(at, &record.event, begun).then_some(())
         });
+        self.cluster.sim.heal();
         let leader = raft::leader_of_range(&self.cluster.sim, range);
         let node = self.cluster.node(leader).0;
         self.cluster.isolate(node);
@@ -220,25 +257,41 @@ pub fn attempt(seed: u64, shape: Shape) -> Attempt {
     pair.run_for(Duration::from_millis(300));
     let from = pair.cluster.sim.trace_len();
     let begin = pair.begins();
+    if shape.has_one_down() {
+        pair.one_is_down();
+    }
     let begun = pair.asks();
     let subsume = pair.freezes(begun);
     let (mut lost, mut next) = (None, None);
-    if let Shape::Lost(range, at) = shape {
+    let nodes = pair.cluster.nodes.len();
+    if let Shape::Lost(range, at) | Shape::Back(range, at) = shape {
         lost = Some(pair.loses(from, begun, range, at));
         let cut = pair.cluster.sim.trace_len();
-        pair.freed(from, begun, 1);
+        if let Shape::Back(..) = shape {
+            pair.until(cut, "the next leader", |record| {
+                matches!(record.event, TraceEvent::RaftLeader { range: of, .. } if of == range)
+                    .then_some(())
+            });
+        } else {
+            pair.freed(from, begun, 1);
+        }
         next = pair.elected(cut, range);
         pair.cluster.sim.heal();
+    } else if shape.has_one_down() {
+        pair.freed(from, begun, nodes - 1);
+        pair.cluster.sim.heal();
     }
-    pair.freed(from, begun, pair.cluster.nodes.len());
+    pair.freed(from, begun, nodes);
     let from = pair.cluster.sim.trace_len();
     match shape {
-        Shape::Alone | Shape::Lost(..) => {}
+        Shape::Alone | Shape::Down | Shape::Lost(..) | Shape::Back(..) => {}
         Shape::LateBegin => {
             pair.repeats(LEFT, &begin, from, |record| begins(record).map(|_| ()));
             pair.until(from, "the end of the late attempt", |record| {
                 // A node that lags can still apply the first attempt's abort here.
-                let late = matches!(&record.event, TraceEvent::RangeMergeAborted { range: LEFT, begun: of, .. }
+                let late = matches!(&record.event,
+                    TraceEvent::RangeMergeAborted { range: LEFT, begun: of, .. }
+                    | TraceEvent::RangeMerged { range: LEFT, begun: of, .. }
                     if *of != begun);
                 late.then_some(())
             });
