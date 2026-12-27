@@ -33,6 +33,8 @@ use crate::range_variant::RangeVariant;
 
 pub(super) mod coordinate;
 #[cfg(test)]
+mod start_tests;
+#[cfg(test)]
 mod tests;
 
 /// The entry of a merge that `command` is. The operator's request and the read `MergeStatus` are
@@ -495,6 +497,11 @@ impl<E: Environment> ServerApplier<E> {
                 merged.start.clone()..merged.end.clone(),
             ],
         });
+        // Whoever waits for R here is told of L when R's core goes.
+        let waited_for = lock(&self.replicas).get(&right).cloned();
+        if let Some(replica) = waited_for {
+            lock(&replica).taken_by = Some((merged.clone(), entry.right_index));
+        }
         // One lock over both, so that no request finds a key in neither range or in both.
         {
             let mut table = lock(&self.descriptors);

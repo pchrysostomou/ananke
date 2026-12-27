@@ -532,6 +532,10 @@ struct Replica {
     reads_high_water: usize,
     /// The client work whose step is being driven now.
     in_flight: Option<InFlight>,
+    /// The descriptor of the range that took this one in, and the index that this one was frozen at:
+    /// from the switch of the merge until the core goes ([`ServerHost::refuse_waiting`]).
+    // D-NNN
+    taken_by: Option<(RangeDescriptor, Index)>,
 }
 
 impl Replica {
@@ -545,6 +549,7 @@ impl Replica {
             next_read: 0,
             reads_high_water: 0,
             in_flight: None,
+            taken_by: None,
         }
     }
 
@@ -1383,6 +1388,39 @@ impl<E: Environment> ServerHost<E> {
         record.retain(|_, places| places.forget(gone));
         if !record.is_empty() {
             lock(&self.left_records).keep(range, record);
+        }
+    }
+
+    /// Refuses whoever still waits here for a range that a merge has taken in, with the descriptor
+    /// of the range that has its keys now. Nobody else tells them: a copy of a write that this
+    /// replica proposed gets no answer from this node ([`Self::refuse_unheld`]), so its client would
+    /// ask here for nothing.
+    ///
+    /// The refusal is final ([`once::is_final`]), and it is true of what waits above the freeze: an
+    /// entry there takes effect on no replica. An entry up to the freeze was answered as it applied
+    /// here. If one still waits, a snapshot brought its effect, so nothing is said of it. A read has
+    /// no effect, and every one is refused.
+    ///
+    /// A replica that a collection ends has nobody to name, and its clients hear nothing.
+    // D-NNN
+    fn refuse_waiting(&self, range: RangeId, replica: &mut Replica) {
+        let Some((by, frozen_at)) = replica.taken_by.take() else {
+            return;
+        };
+        let writes = replica.pending.split_off(&(frozen_at + 1)).into_values();
+        let writes = writes.map(|waiting| (waiting.from, waiting.client, waiting.seq));
+        let reads = std::mem::take(&mut replica.reads).into_values();
+        let reads = reads.map(|read| (read.from, read.request.client, read.request.seq));
+        for (to, client, seq) in writes.chain(reads) {
+            self.env.trace(TraceEvent::RangeUnheldAnswered {
+                range: range.get(),
+                client,
+                seq,
+                creating: false,
+                descriptors: vec![(by.range.get(), by.generation)],
+            });
+            let descriptors = vec![by.encode()];
+            self.answer_later(range, to, client, seq, Reply::RangeMismatch { descriptors });
         }
     }
 
@@ -2683,7 +2721,9 @@ impl<E: Environment> Host for ServerHost<E> {
             };
             if removed {
                 if let Some(replica) = lock(&self.replicas).remove(range) {
-                    self.keep_record(*range, core, &mut lock(&replica));
+                    let mut replica = lock(&replica);
+                    self.refuse_waiting(*range, &mut replica);
+                    self.keep_record(*range, core, &mut replica);
                 }
                 if let Some(quiet) = &self.quiet {
                     lock(quiet).forget(*range);

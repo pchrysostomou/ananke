@@ -26,7 +26,7 @@ const BEFORE: Index = 3;
 const MERGE: Index = 5;
 
 /// The last entry of L's log, and that of R's.
-const LAST_OF_L: Index = 6;
+const LAST_OF_L: Index = 7;
 const LAST_OF_R: Index = 5;
 
 /// The last entry of the snapshot of R.
@@ -54,6 +54,17 @@ enum Other {
     InstallsOfLAndR(Index, bool),
     /// A collection of R.
     CollectionOfR,
+    /// An install of L to a snapshot at the `Merge`.
+    InstallOfL,
+}
+
+/// What a run with a `Merge` that can take R in needs beside.
+#[derive(Clone, Debug)]
+struct Attempt {
+    /// Whether the freeze of R has applied on the node. If not, L stands still at the entry.
+    frozen: bool,
+    /// When L had come to the entry while R's hold was another's than the merge's, if it was.
+    met: Arc<Mutex<Option<Instant>>>,
 }
 
 fn left() -> Range {
@@ -88,8 +99,8 @@ fn first_descriptor(range: &Range) -> RangeDescriptor {
 fn log(range: RangeId, from: Index, through: Index) -> Vec<Entry> {
     let command = |index: Index| match (range, index) {
         (L, MERGE) => Command::Merge {
-            right: first_descriptor(&right()).encode(),
-            begun: 2,
+            right: taken::frozen_at(BEFORE).encode(),
+            begun: BEGUN,
             right_index: BEFORE,
         },
         _ => Command::Put {
@@ -182,18 +193,26 @@ fn ready(range: RangeId, at: Index) -> Local {
     })
 }
 
-/// A snapshot of `range` at `at`, which server `by` takes, is all there for `task` to install.
+/// A snapshot of `range` at `at`, which server `by` takes, is all there for `task` to install. It has
+/// the descriptor `held` if one is given.
 async fn streamed(
     env: &SimEnv,
     task: &mut install::Task<SimEnv>,
     range: &Range,
     by: u64,
     at: Index,
+    held: Option<RangeDescriptor>,
 ) -> Local {
     let staged = completed(task, range.id, identity(at));
     let (_, leader) = replica(env, by, range, log(range.id, 0, at), &Queue::new()).await;
     leader.run(job(range.id, 0, at)).await;
     let store = lock(&leader.stores)[&range.id].clone();
+    if let Some(held) = held {
+        let mut state = WriteBatch::new();
+        state.put(store.prefix().descriptor_key(), held.encode());
+        let written = store.engine().write(state, true).await;
+        written.expect("a write");
+    }
     let record = SnapshotRecord {
         last_index: at,
         last_term: TERM,
@@ -215,11 +234,36 @@ async fn streamed(
 
 /// What the node has applied of L, and of R where it still has it, once `other` and the `Merge`,
 /// which is sent `after` the start, have both come.
-async fn both_come(env: &SimEnv, other: Other, after: Duration) -> (Index, Option<Index>) {
+async fn both_come(
+    env: &SimEnv,
+    other: Other,
+    after: Duration,
+    attempt: Option<Attempt>,
+) -> (Index, Option<Index>) {
     let local = Queue::new();
-    let (mut host, applier) = holding_both(env, &local).await;
+    let (mut host, mut applier) = holding_both(env, &local).await;
     let proof = dropped_from(env, &mut host, R);
     let mut task = snapshot_task(env, &host, &local);
+    if let Some(attempt) = &attempt {
+        let mut of_r = taken::frozen_at(BEFORE);
+        if !attempt.frozen {
+            of_r.state = RangeState::Live;
+        }
+        taken::in_the_attempt(&host, &mut applier, &mut task, of_r).await;
+        env.clone().spawn("the watch", {
+            let (env, met) = (env.clone(), attempt.met.clone());
+            let (stores, switching) = (host.stores.clone(), host.switching.clone());
+            async move {
+                for _ in 0..2_000 {
+                    env.clock().sleep(Duration::from_micros(100)).await;
+                    let at_the_entry = lock(&stores)[&L].applied() == MERGE - 1;
+                    if at_the_entry && switching.try_enter(R).is_none() {
+                        lock(&met).get_or_insert(env.clock().now());
+                    }
+                }
+            }
+        });
+    }
     let (mut floor_of_l, mut floor_of_r) = (BEFORE, BEFORE);
     let mut comes = Vec::new();
     match other {
@@ -229,12 +273,17 @@ async fn both_come(env: &SimEnv, other: Other, after: Duration) -> (Index, Optio
             comes.push(ready(R, SNAPSHOT_OF_R));
         }
         Other::CollectionOfR => comes.push(Local::RemovalVerified(proof)),
+        Other::InstallOfL => {
+            comes.push(streamed(env, &mut task, &left(), 2, MERGE, None).await);
+            floor_of_l = MERGE;
+        }
         Other::InstallOfR | Other::InstallsOfLAndR(..) => {
             if let Other::InstallsOfLAndR(at, _) = other {
-                comes.push(streamed(env, &mut task, &left(), 2, at).await);
+                comes.push(streamed(env, &mut task, &left(), 2, at, None).await);
                 floor_of_l = at;
             }
-            comes.push(streamed(env, &mut task, &right(), 3, SNAPSHOT_OF_R).await);
+            let held = attempt.as_ref().map(|_| taken::frozen_at(BEFORE));
+            comes.push(streamed(env, &mut task, &right(), 3, SNAPSHOT_OF_R, held).await);
             floor_of_r = SNAPSHOT_OF_R;
         }
     }
@@ -346,7 +395,7 @@ fn orders(other: Other) -> std::collections::BTreeSet<Vec<&'static str>> {
         let mut sim = Sim::new(slow_disk());
         let node = sim.add_node();
         let (of_l, of_r) = ran(&mut sim, node, move |env| async move {
-            both_come(&env, other, after).await
+            both_come(&env, other, after, None).await
         });
         let trace = sim.trace();
         let order = told(&trace);
