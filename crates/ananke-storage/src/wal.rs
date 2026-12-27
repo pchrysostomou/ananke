@@ -129,6 +129,13 @@ pub enum Variant {
     /// the open after it stops there and discards the newer one.
     // D-NNN: an open makes durable what it goes by.
     OpenTrustsTheMemory,
+    /// A write or a sync that fails is told to whoever waited for it, and the writer goes on with
+    /// the next group. The numbers of the refused records are spent, so after a failed write the
+    /// next open takes the place where they are missing for the log's end, and discards what was
+    /// acknowledged behind it. After a failed sync they are in the file and stay in front of what
+    /// is acknowledged later, whether the disk has them or not.
+    // D-NNN: the first write or sync that fails ends the log.
+    GoesOnAfterAFailure,
 }
 
 /// What to do when the log's head is missing: its first record is numbered past
@@ -485,6 +492,35 @@ struct State {
     synced_through: Seq,
     writer: Option<Waker>,
     closed: bool,
+    /// The write or the sync that failed and ended the log. The writer is gone then, and whatever
+    /// is asked of the log gets this error.
+    // D-NNN
+    ended: Option<Failure>,
+}
+
+/// An [`io::Error`] that everybody gets who asked for what it refused.
+#[derive(Clone)]
+struct Failure {
+    kind: io::ErrorKind,
+    text: String,
+}
+
+impl Failure {
+    fn of(error: &io::Error) -> Self {
+        let (kind, text) = (error.kind(), error.to_string());
+        Self { kind, text }
+    }
+
+    fn error(&self) -> io::Error {
+        io::Error::new(self.kind, self.text.clone())
+    }
+
+    fn tell(&self, group: &[Queued], waiting: &[Waiting]) {
+        let slots = group.iter().map(|queued| &queued.slot);
+        for slot in slots.chain(waiting.iter().map(|waiting| &waiting.slot)) {
+            slot.resolve(Err(self.error()));
+        }
+    }
 }
 
 /// A call of [`Wal::sync_through`] that no sync has answered yet.
@@ -495,6 +531,11 @@ struct Waiting {
 
 /// An open write-ahead log. Dropping it closes the log: the writer finishes what is
 /// queued and exits.
+///
+/// The first write or sync that fails ends the log (D-NNN). Every record that was not acknowledged
+/// yet and every call that waits gets the error, and so does each later one, at once. Nothing more
+/// is written or synced, also not when the log is closed. What of the refused records is on the
+/// disk the next open says.
 pub struct Wal<E: Environment> {
     shared: Arc<Shared<E>>,
 }
@@ -772,6 +813,7 @@ impl<E: Environment> Wal<E> {
                 synced_through: next_seq - 1,
                 writer: None,
                 closed: false,
+                ended: None,
             }),
             segments: Mutex::new(firsts),
         });
@@ -847,13 +889,17 @@ impl<E: Environment> Wal<E> {
     /// Like [`append`](Self::append), but with `sync` off the record is acknowledged
     /// once written, without a sync forced for it: the next group that asks for one,
     /// or the next rotation or close, makes it durable (D-024). A crash before then
-    /// loses it, acknowledged or not.
+    /// loses it, acknowledged or not, and so may the end of the process once that sync has failed.
     pub fn append_with(&self, payload: Bytes, sync: bool) -> Append {
         let slot = Arc::new(Slot::default());
         let (seq, waker) = {
             let mut st = lock(&self.shared.state);
             let seq = st.next_seq;
             st.next_seq += 1;
+            if let Some(failure) = &st.ended {
+                slot.resolve(Err(failure.error()));
+                return Append { seq, slot };
+            }
             st.queue.push_back(Queued {
                 seq,
                 payload,
@@ -879,13 +925,17 @@ impl<E: Environment> Wal<E> {
     ///
     /// # Errors
     ///
-    /// The filesystem's, from that sync or from the group that it was to follow. The records
-    /// may not be on the disk then, and the next call asks for a sync again.
+    /// The filesystem's, from that sync or from the group that it was to follow, or the one that
+    /// ended the log before. The records may not be on the disk then, and no later call puts them
+    /// there (D-NNN).
     pub async fn sync_through(&self, seq: Seq) -> io::Result<()> {
         let slot = Arc::new(Slot::default());
         let waker = {
             let mut st = lock(&self.shared.state);
             debug_assert!(seq < st.next_seq, "record {seq} was never appended");
+            if let Some(failure) = &st.ended {
+                return Err(failure.error());
+            }
             if seq <= st.synced_through {
                 return Ok(());
             }
@@ -983,7 +1033,7 @@ struct Writer<E: Environment> {
     /// The current segment's size.
     size: u64,
     last_sync: Instant,
-    /// Whether records were written since the last sync that did not fail.
+    /// Whether records were written since the last sync.
     unsynced: bool,
 }
 
@@ -1016,10 +1066,20 @@ impl<E: Environment> Writer<E> {
                     }
                 }
                 Err(e) => {
-                    let slots = group.iter().map(|queued| &queued.slot);
-                    for slot in slots.chain(waiting.iter().map(|waiting| &waiting.slot)) {
-                        slot.resolve(Err(io::Error::new(e.kind(), e.to_string())));
+                    let failure = Failure::of(&e);
+                    failure.tell(&group, &waiting);
+                    if self.shared.config.variant == Variant::GoesOnAfterAFailure {
+                        continue;
                     }
+                    // Nobody is queued after this, so whoever came meanwhile is the last.
+                    let (group, waiting) = {
+                        let mut st = lock(&self.shared.state);
+                        st.ended = Some(failure.clone());
+                        let group: Vec<Queued> = st.queue.drain(..).collect();
+                        (group, std::mem::take(&mut st.waiting))
+                    };
+                    failure.tell(&group, &waiting);
+                    return;
                 }
             }
         }
@@ -1039,7 +1099,7 @@ impl<E: Environment> Writer<E> {
         self.file.write_at(self.size, Bytes::from(buf)).await?;
         self.size += len;
         self.written_up_to = group.last().expect("non-empty group").seq;
-        // Until a sync has not failed: after one that has, a rotation or the close syncs these.
+        // Until the next sync, which can be the rotation's or the close's.
         self.unsynced = true;
         match self.shared.config.variant {
             Variant::AckBeforeSync { interval } => {

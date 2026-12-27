@@ -1522,6 +1522,120 @@ fn a_sync_of_what_nobody_left_takes_no_time_and_draws_nothing() {
     assert_eq!(sim.durable_contents(node, Path::new(LEFT)), before);
 }
 
+/// The disk refuses one operation of the kind that it was told, on a path that is meant, and does
+/// the next one. A write leaves as much in the file as it was told to, and a sync that is refused
+/// gives up the rest: that is read, no later sync covers it, and a loss of power takes it. Where a
+/// killed process left it, `sync_left_behind` puts it on the disk.
+// D-NNN
+#[test]
+fn a_disk_refuses_one_operation_and_leaves_what_it_was_told() {
+    const FILE: &str = "/dir/file";
+    let refused_file: fn(&Path) -> bool = |path| path == Path::new(FILE);
+    let started = |refused: Refused, means: fn(&Path) -> bool| {
+        let mut sim = Sim::new(SimConfig::new(11));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("writer", async move {
+            let fs = env.fs();
+            fs.create_dir_all(Path::new("/dir")).await.unwrap();
+            fs.refuse_next(refused, means);
+            let created = OpenOptions::new().read(true).write(true).create_new(true);
+            let other = fs.open(Path::new("/dir/other"), created).await.unwrap();
+            other
+                .write_at(0, Bytes::from_static(b"other"))
+                .await
+                .unwrap();
+            other.sync().await.unwrap();
+            fs.sync_dir(Path::new("/")).await.unwrap();
+            assert!(fs.refusal_is_due(), "no path of these is meant");
+
+            let says = |done: std::io::Result<()>| {
+                let error = done.expect_err("the disk refuses it").to_string();
+                assert!(error.starts_with("the disk refused the "), "{error}");
+            };
+            if refused == Refused::Create {
+                says(fs.open(Path::new(FILE), created).await.map(drop));
+                assert_eq!(fs.read_dir(Path::new("/dir")).await.unwrap().len(), 1);
+            }
+            let file = fs.open(Path::new(FILE), created).await.unwrap();
+            let first = file.write_at(0, Bytes::from_static(b"aa")).await;
+            if let Refused::Write { .. } = refused {
+                says(first);
+            }
+            file.write_at(2, Bytes::from_static(b"bb")).await.unwrap();
+            let sync = file.sync().await;
+            if let Refused::Sync { .. } = refused {
+                says(sync);
+                assert_eq!(&file.read_at(0, 9).await.unwrap()[..], b"aabb");
+            }
+            file.write_at(4, Bytes::from_static(b"cc")).await.unwrap();
+            file.sync().await.unwrap();
+            if refused == Refused::SyncDir {
+                says(fs.sync_dir(Path::new("/dir")).await);
+            }
+            assert!(!fs.refusal_is_due());
+            if refused != Refused::SyncDir {
+                fs.sync_dir(Path::new("/dir")).await.unwrap();
+            }
+        });
+        sim.run_for(ms(1));
+        (sim, node)
+    };
+    let on_disk = |refused| {
+        let (sim, node) = started(refused, refused_file);
+        sim.durable_contents(node, Path::new(FILE))
+    };
+    let whole = Some(b"aabbcc".to_vec());
+    assert_eq!(on_disk(Refused::Create), whole);
+    assert_eq!(
+        on_disk(Refused::Write { kept: 0 }),
+        Some(b"\0\0bbcc".to_vec())
+    );
+    assert_eq!(
+        on_disk(Refused::Write { kept: 1 }),
+        Some(b"a\0bbcc".to_vec())
+    );
+    assert_eq!(on_disk(Refused::Write { kept: 9 }), whole);
+    assert_eq!(
+        on_disk(Refused::Sync { kept: 0 }),
+        Some(b"\0\0\0\0cc".to_vec())
+    );
+    assert_eq!(
+        on_disk(Refused::Sync { kept: 1 }),
+        Some(b"aa\0\0cc".to_vec())
+    );
+    assert_eq!(on_disk(Refused::Sync { kept: 2 }), whole);
+    let (sim, node) = started(Refused::SyncDir, |path| path == Path::new("/dir"));
+    assert!(sim.durable_names(node, Path::new("/dir")).is_empty());
+
+    // After a sync that was refused: what the next process reads, and what is on the disk once it
+    // has made that durable.
+    for (power, read) in [(true, &b"\0\0\0\0cc"[..]), (false, b"aabbcc")] {
+        let (mut sim, node) = started(Refused::Sync { kept: 0 }, refused_file);
+        if power {
+            sim.crash(node);
+        } else {
+            sim.kill(node);
+        }
+        let (env, held) = (sim.env(node), log());
+        let log = held.clone();
+        env.clone().spawn("next", async move {
+            let fs = env.fs();
+            fs.sync_left_behind(Path::new(FILE)).await.unwrap();
+            let reads = OpenOptions::new().read(true);
+            let file = fs.open(Path::new(FILE), reads).await.unwrap();
+            let read = file.read_at(0, 9).await.unwrap();
+            log.lock().unwrap().push(read);
+        });
+        sim.run_for(ms(1));
+        assert_eq!(&held.lock().unwrap()[0][..], read);
+        assert_eq!(
+            sim.durable_contents(node, Path::new(FILE)).as_deref(),
+            Some(read)
+        );
+    }
+}
+
 /// A sender with a frame every millisecond for `long`, and a receiver. `got` holds what came,
 /// and when. A frame takes 1 ms and the 8 ns in which its byte is written.
 // D-215

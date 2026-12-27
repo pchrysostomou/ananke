@@ -1323,6 +1323,10 @@ impl<E: Environment> Engine<E> {
     /// written, and the next synced write, rotation or close makes it durable, so a
     /// crash before then loses it though it was acknowledged and read (D-024). An
     /// empty batch still takes a number.
+    ///
+    /// The first write that the disk refuses is the engine's last: it and every later one get the
+    /// error, and no read sees them. They may be there or not after the next open, the oldest
+    /// first (D-NNN).
     pub fn write(&self, batch: WriteBatch, sync: bool) -> Write<E> {
         let ops = batch.ops;
         let payload = encode_batch(&ops);
@@ -2155,7 +2159,11 @@ impl<E: Environment> Shared<E> {
     }
 
     /// Applies every pending write up to and including `seq`, oldest first: the log
-    /// acknowledged `seq`, so all of them are durable.
+    /// acknowledged `seq`, so it wrote all of them, and synced those that asked for it.
+    ///
+    /// None of them was refused. The log ends with its first failure, so it numbers a write that
+    /// it refuses behind every one that it acknowledges (D-NNN). A refused one stays pending for as
+    /// long as the engine lives, and no read sees it.
     fn apply_through(&self, seq: Seq) {
         // PROPOSED(D-054): one applier at a time, so the pop order is the apply order.
         let _order = lock(&self.apply_order);

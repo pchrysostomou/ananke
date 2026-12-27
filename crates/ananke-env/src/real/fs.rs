@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -100,12 +100,28 @@ impl FileSystem for RealFs {
     }
 
     fn sync_left_behind(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
-        // A file is opened and synced as a directory is.
-        self.sync_dir(path)
+        let path = path.to_path_buf();
+        let handle = self.handle.clone();
+        async move { blocking(&handle, move || make_durable(&path)).await }
     }
 }
 
-/// Syncs the file or the directory at `path`.
+/// Syncs the directory at `path`, or the file there once what is read of it has been written over
+/// itself. A system may take a page for written after a sync that failed. Then the page is read as
+/// before and is not on the disk, and a plain sync leaves it out.
+// D-NNN
+fn make_durable(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        return sync_path(path);
+    }
+    let file = std::fs::File::options().read(true).write(true).open(path)?;
+    let mut held = Vec::new();
+    (&file).read_to_end(&mut held)?;
+    file.write_all_at(&held, 0)?;
+    file.sync_all()
+}
+
+/// Syncs the directory at `path`.
 fn sync_path(path: &Path) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
 }
@@ -256,6 +272,30 @@ mod tests {
         let failed = make_dirs(&base.join("new"), |_| Err(io::Error::other("no disk")));
         assert_eq!(failed.unwrap_err().to_string(), "no disk");
         assert!(!base.join("new").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// What an earlier process left in a file is written again, not only synced: the time of the
+    /// file's last write moves, and its bytes stay.
+    // D-NNN
+    #[test]
+    fn what_was_left_behind_is_written_again_as_it_is() {
+        let base = std::env::temp_dir().join(format!("ananke-left-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        let path = base.join("left");
+        let bytes: Vec<u8> = (0..100_000_u32).flat_map(u32::to_le_bytes).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        make_durable(&path).unwrap();
+        assert_ne!(
+            file.metadata().unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        make_durable(&base).unwrap();
+        let missing = make_durable(&base.join("missing")).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

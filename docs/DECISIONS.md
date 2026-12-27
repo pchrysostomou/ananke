@@ -50369,8 +50369,8 @@ left unsynced is on the disk. What an open reads, and who synced it:
 | the marker of a server's store (D-041) | its writer, in place | **may be missing**: `marker` syncs content and name before it answers |
 | the format record | its writer, before the rename | the name goes with the directory, which the engine's open syncs |
 
-*How the environment does it.* `FileSystem::sync_left_behind(path)`, for a file or a directory. On a disk it is a plain sync. The simulator
-knows what a killed process left (`Sim::kill`), and where that is nothing the call takes no time and draws nothing. What the running process
+*How the environment does it.* `FileSystem::sync_left_behind(path)`, for a file or a directory. On a disk it syncs, and writes what it
+reads of a file over itself first (3 says why). The simulator knows what a killed process left (`Sim::kill`), and where that is nothing the call takes no time and draws nothing. What the running process
 has pending itself does not count: a server marks its store while its flusher works, and a first version that looked at everything pending moved
 128 of 200 runs of `sim/raft.rs`. So no run without a kill can tell that the call is there. A kill is recorded as `NodeKilled` and then
 `NodeCrashed`, so whoever reads the second for the end of a process takes a kill for one.
@@ -50395,6 +50395,37 @@ new for a segment alone, which was replayed until now as if it were a store's wh
 *The server.* It writes its format record before that open and marks its store (D-041) after it. So a crash inside the open leaves the
 record and no mark, and the next start takes the store for what it is, one that nobody opened. The server speaks only after the mark, so it
 has told nobody anything of the first one.
+
+**3. A write or a sync of the log that fails (#425).** *What it cost.* The log's writer told the error to whoever waited, and went on with
+the next group. After a failed write the numbers of the refused records were spent, so the next open found a hole there, took it for the
+log's end or, where the log begins, for damage, and what had been acknowledged behind it was gone. After a failed sync the refused records
+stayed in the file, in front of those that were acknowledged later. Nobody could say whether they were on the disk: a system may take a page
+for written once it has said that it could not write it, and then the next sync leaves it out. And the engine applied a refused batch with
+the next write that was acknowledged, so reads saw it.
+
+*The rule.* The first write or sync of the log that fails ends the log. The creation of a segment counts, and so does the sync of the one
+before it or of the directory. Every record that is not acknowledged yet gets the error, and so does every call that waits for a sync, and
+whoever asks later, at once, even for what a sync has covered. The writer is gone: nothing more is written or synced, also not when the log
+is closed. So every refused record is numbered behind every acknowledged one. The engine applies what is numbered up to an acknowledged
+record, and therefore never a refused batch.
+
+*What a caller knows.* A write that asked for a sync and was acknowledged is on the disk. Of a refused one the next open says whether it is
+there, and it is never there without the refused ones before it. A write that asked for no sync (D-024) may be acknowledged and applied
+when the sync fails that was to cover it. Its caller hears nothing of that. It is read until the process ends, and after a loss of power it
+may be gone, as before any other sync. Only what can be made again is written so.
+
+*The server stops,* by the path that an error of its store has today. With one group, `RaftStore::persist` returns the error to
+`Ready::execute`, which records `RaftServerFailed` and returns it, and with it `run` ends. A node of many ranges gets it as
+`Event::Resolved` in `Node::run`, records the same (`Host::failed`), and `run` ends. An apply that fails ends only the task that applies, in
+both. Such a server acknowledges no command any more, and stops at the next one, whose append the ended log refuses. Until now that append
+could succeed, behind the hole.
+
+*The next start reads what the machine holds,* and after a failed sync that can be more than the disk has, without a sign of it. A plain
+sync would leave it out again. So `sync_left_behind` writes what it reads of a file over itself and then syncs. A loss of power meanwhile
+finds the same bytes, as it does where an append writes the log's last page again.
+
+*Not chosen.* To ask for the sync again: a second one that succeeds says nothing about what the first one left out. To cut the file back to
+what was synced: that is one more write on such a disk, and a process that is killed before it leaves everything as it was.
 
 ---
 

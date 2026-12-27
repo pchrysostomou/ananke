@@ -40,7 +40,7 @@ use moirae_sched::Policy;
 
 pub use self::clock::{SimClock, SimSleep};
 pub use self::finished::Trace;
-pub use self::fs::{SimFile, SimFs};
+pub use self::fs::{Refused, SimFile, SimFs};
 pub use self::net::{SimNet, SimRecv, SimSocket};
 pub use self::recording::{PanicTrace, SimulationPanic, catch_sim_panic};
 pub use self::rng::SimRng;

@@ -12,7 +12,8 @@
 //! Every operation takes a delay drawn from `FsFaults::latency_min..=latency_max` on
 //! the `fs` stream, applied when the delay ends; with the default of zero it applies
 //! at the instant it was issued and nothing is drawn. A scenario can give one node
-//! another range while the run goes on ([`super::Sim::set_disk_delay`]).
+//! another range while the run goes on ([`super::Sim::set_disk_delay`]), and can make the disk
+//! refuse one operation with an error ([`SimFs::refuse_next`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -35,9 +36,42 @@ pub(super) struct Inode {
     visible: Vec<u8>,
     durable: Vec<u8>,
     pending: Vec<PendingOp>,
-    /// Whether some of `pending` was left by a process that was killed.
+    /// Whether some of `pending`, or of what the disk gave up, was left by a process that was
+    /// killed.
     // D-NNN
     left_behind: bool,
+    /// Whether the disk refused a sync of the file and gave up what that was to cover: it is in
+    /// `visible`, and neither in `durable` nor in `pending`.
+    // D-NNN
+    gave_up: bool,
+}
+
+/// An operation that a disk refuses with an error ([`SimFs::refuse_next`]).
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The creation of a file. There is none afterwards.
+    Create,
+    /// A write to a file. As many of its bytes as `kept` says are in the file all the same.
+    Write {
+        /// How many bytes, at most the write's length.
+        kept: usize,
+    },
+    /// A sync of a file. As many of the writes that it was to cover as `kept` says are on the disk
+    /// all the same. The disk gives up the others: they are read as before, no later sync puts them
+    /// on the disk, and a loss of power takes them. So does an operating system that takes a page
+    /// for clean once it has said that it could not write it.
+    Sync {
+        /// How many writes, the oldest first.
+        kept: usize,
+    },
+    /// A sync of a directory. Its names stay as they were, for a later sync or a loss of power.
+    SyncDir,
+}
+
+/// The error of an operation that the disk refused.
+fn refused(what: &str) -> io::Error {
+    io::Error::other(format!("the disk refused the {what}"))
 }
 
 enum PendingOp {
@@ -142,6 +176,9 @@ pub(super) struct NodeFs {
     /// node ([`super::Sim::set_disk_delay`]); the run's configuration says until then.
     // D-215
     pub(super) delay: Option<(Duration, Duration)>,
+    /// The operation that the disk refuses next, and which paths it means.
+    // D-NNN
+    refuses: Option<(Refused, fn(&Path) -> bool)>,
 }
 
 fn not_found() -> io::Error {
@@ -163,6 +200,7 @@ impl NodeFs {
             next_inode: 1,
             durable_version: 0,
             delay: None,
+            refuses: None,
         }
     }
 
@@ -202,6 +240,9 @@ impl NodeFs {
         if !self.parent_exists(path) {
             return Err(not_found());
         }
+        if self.refuses_now(Refused::Create, path) {
+            return Err(refused("creation"));
+        }
         let id = self.next_inode;
         self.next_inode += 1;
         self.inodes.insert(
@@ -212,6 +253,7 @@ impl NodeFs {
                 durable: Vec::new(),
                 pending: Vec::new(),
                 left_behind: false,
+                gave_up: false,
             },
         );
         self.entries.insert(path.to_path_buf(), id);
@@ -298,6 +340,9 @@ impl NodeFs {
         if !self.dirs.contains(path) {
             return Err(not_found());
         }
+        if self.refuses_now(Refused::SyncDir, path) {
+            return Err(refused("sync of the directory"));
+        }
         self.left_behind.remove(path);
         let ops = self.pending_dirs.remove(path).unwrap_or_default();
         if !ops.is_empty() {
@@ -314,7 +359,7 @@ impl NodeFs {
     // D-NNN
     pub(super) fn leave_behind(&mut self) {
         for inode in self.inodes.values_mut() {
-            inode.left_behind = !inode.pending.is_empty();
+            inode.left_behind = inode.gave_up || !inode.pending.is_empty();
         }
         let pending = self.pending_dirs.iter().filter(|(_, ops)| !ops.is_empty());
         self.left_behind = pending.map(|(dir, _)| dir.clone()).collect();
@@ -331,6 +376,54 @@ impl NodeFs {
         let id = *self.entries.get(path).ok_or_else(not_found)?;
         let left = self.inode(id)?.left_behind;
         Ok(left.then_some(LeftBehind::InTheFile(id)))
+    }
+
+    /// Whether the disk refuses `asked` at `path`. It does so once.
+    // D-NNN
+    fn refuses_now(&mut self, asked: Refused, path: &Path) -> bool {
+        let refuses =
+            |(next, means): &mut (Refused, fn(&Path) -> bool)| *next == asked && means(path);
+        self.refuses.take_if(refuses).is_some()
+    }
+
+    /// How much the disk keeps of the operation on an open file that it refuses now. `of` says
+    /// so for the kind that is asked for.
+    // D-NNN
+    fn refused_of(&mut self, id: InodeId, of: fn(Refused) -> Option<usize>) -> Option<usize> {
+        let (next, means) = self.refuses?;
+        let kept = of(next).filter(|_| self.inode(id).is_ok_and(|inode| means(&inode.path)))?;
+        self.refuses = None;
+        Some(kept)
+    }
+
+    fn write(&mut self, id: InodeId, offset: u64, data: Bytes) -> io::Result<()> {
+        let kept = self.refused_of(id, |next| match next {
+            Refused::Write { kept } => Some(kept),
+            _ => None,
+        });
+        let kept = kept.map(|kept| kept.min(data.len()));
+        let data = data.slice(..kept.unwrap_or(data.len()));
+        let inode = self.inode_mut(id)?;
+        if kept != Some(0) {
+            let op = PendingOp::Write { offset, data };
+            apply(&mut inode.visible, &op, None);
+            inode.pending.push(op);
+        }
+        kept.map_or(Ok(()), |_| Err(refused("write")))
+    }
+
+    /// Writes what is read of a file over itself, if the disk gave up some of it, so that a sync
+    /// covers it again.
+    // D-NNN
+    fn write_again(&mut self, id: InodeId) -> io::Result<()> {
+        let inode = self.inode_mut(id)?;
+        if std::mem::take(&mut inode.gave_up) {
+            inode.pending = vec![PendingOp::Write {
+                offset: 0,
+                data: Bytes::copy_from_slice(&inode.visible),
+            }];
+        }
+        Ok(())
     }
 
     fn inode(&self, id: InodeId) -> io::Result<&Inode> {
@@ -362,12 +455,31 @@ impl State {
     }
 
     fn fs_sync(&mut self, node: NodeId, inode: InodeId) -> io::Result<()> {
+        let fs = self.node_fs(node);
+        let kept = fs.refused_of(inode, |next| match next {
+            Refused::Sync { kept } => Some(kept),
+            _ => None,
+        });
+        if let Some(kept) = kept {
+            let ino = fs.inode_mut(inode)?;
+            for op in std::mem::take(&mut ino.pending).iter().take(kept) {
+                apply(&mut ino.durable, op, None);
+            }
+            ino.gave_up = ino.durable != ino.visible;
+            return Err(refused("sync"));
+        }
         let p_durable = self.config.fs.p_durable;
         let durable = self.fs_stream.chance(p_durable);
         let ino = self.node_fs(node).inode_mut(inode)?;
         if durable {
-            ino.durable.clone_from(&ino.visible);
-            ino.pending.clear();
+            if ino.gave_up {
+                for op in &std::mem::take(&mut ino.pending) {
+                    apply(&mut ino.durable, op, None);
+                }
+            } else {
+                ino.durable.clone_from(&ino.visible);
+                ino.pending.clear();
+            }
             ino.left_behind = false;
             Ok(())
         } else {
@@ -389,6 +501,7 @@ impl State {
             for inode in fs.inodes.values_mut() {
                 let pending = std::mem::take(&mut inode.pending);
                 inode.left_behind = false;
+                inode.gave_up = false;
                 let keep = usize::try_from(rng.below(pending.len() as u64 + 1)).unwrap_or(0);
                 for op in &pending[..keep] {
                     apply(&mut inode.durable, op, None);
@@ -454,6 +567,21 @@ impl std::fmt::Debug for SimFs {
 }
 
 impl SimFs {
+    /// The disk refuses, once, the next operation of the kind `next` on a path that `means` picks,
+    /// and says so to whoever asked. It does the rest as before. The run draws nothing for it, and
+    /// a second call takes the place of a refusal that has not come yet.
+    // D-NNN
+    pub fn refuse_next(&self, next: Refused, means: fn(&Path) -> bool) {
+        self.shared.lock().node_fs(self.node).refuses = Some((next, means));
+    }
+
+    /// Whether the refusal that [`refuse_next`](Self::refuse_next) asked for has not come yet.
+    // D-NNN
+    #[must_use]
+    pub fn refusal_is_due(&self) -> bool {
+        self.shared.lock().node_fs(self.node).refuses.is_some()
+    }
+
     /// Runs `f` on the node's disk after the operation's delay, if any.
     fn with<T: Send + 'static>(
         &self,
@@ -521,7 +649,7 @@ impl FileSystem for SimFs {
     /// A look, which is no operation of the disk, and a sync only where a killed process left
     /// something ([`super::Sim::kill`]). What this process has pending itself, a sync that the
     /// disk lied about among it, stays as it is. So a run without a kill cannot tell that this
-    /// was called.
+    /// was called. What the disk gave up is written again first, as on a disk everything is.
     // D-NNN
     fn sync_left_behind(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
         let (path, fs) = (path.to_path_buf(), self.clone());
@@ -531,6 +659,7 @@ impl FileSystem for SimFs {
                 None => Ok(()),
                 Some(LeftBehind::InTheDirectory) => fs.sync_dir(&path).await,
                 Some(LeftBehind::InTheFile(inode)) => {
+                    fs.shared.lock().node_fs(fs.node).write_again(inode)?;
                     let file = SimFile {
                         shared: fs.shared,
                         node: fs.node,
@@ -572,20 +701,29 @@ fn denied(what: &str) -> io::Error {
 }
 
 impl SimFile {
-    /// Runs `f` on the inode after the operation's delay, if any.
-    fn with<T: Send + 'static>(
+    /// Runs `f` on the node's disk after the operation's delay, if any.
+    fn with_disk<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut Inode) -> T + Send + 'static,
-    ) -> impl Future<Output = io::Result<T>> + Send {
+        f: impl FnOnce(&mut NodeFs) -> T + Send + 'static,
+    ) -> impl Future<Output = T> + Send {
         let delay = self.shared.lock().io_delay(self.node, &self.shared);
-        let (shared, node, inode) = (self.shared.clone(), self.node, self.inode);
+        let (shared, node) = (self.shared.clone(), self.node);
         async move {
             if let Some(sleep) = delay {
                 sleep.await;
             }
             let mut st = shared.lock();
-            st.node_fs(node).inode_mut(inode).map(f)
+            f(st.node_fs(node))
         }
+    }
+
+    /// Runs `f` on the inode after the operation's delay, if any.
+    fn with<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Inode) -> T + Send + 'static,
+    ) -> impl Future<Output = io::Result<T>> + Send {
+        let inode = self.inode;
+        self.with_disk(move |fs| fs.inode_mut(inode).map(f))
     }
 }
 
@@ -608,12 +746,8 @@ impl File for SimFile {
     }
 
     fn write_at(&self, offset: u64, data: Bytes) -> impl Future<Output = io::Result<()>> + Send {
-        let writable = self.writable;
-        let write = self.with(move |inode| {
-            let op = PendingOp::Write { offset, data };
-            apply(&mut inode.visible, &op, None);
-            inode.pending.push(op);
-        });
+        let (writable, inode) = (self.writable, self.inode);
+        let write = self.with_disk(move |fs| fs.write(inode, offset, data));
         async move {
             if !writable {
                 return Err(denied("writing"));

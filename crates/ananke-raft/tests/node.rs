@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::on_node;
 
-use ananke_env::sim::{Sim, SimConfig, TraceRecord};
+use ananke_env::sim::{Refused, Sim, SimConfig, TraceRecord};
 use ananke_env::{Clock, Environment, FileSystem, Instant, Network, NodeId, Socket, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request, Response};
@@ -604,6 +604,119 @@ fn a_group_that_is_killed_and_then_loses_power_keeps_what_it_acknowledged() {
         gone.len()
     );
     assert!(gone.len() > 8, "more than half of the seeds: {gone:?}");
+}
+
+/// A server that is its group's only one runs under load on a disk that refuses it `refused`, once,
+/// in its log. Its process ends, by a kill or with a loss of `power`. It starts again, acknowledges
+/// more, loses power, starts once more, and is asked for every write that it acknowledged. The
+/// errors with which [`run`] returned, how many writes were acknowledged, and which are gone.
+// D-NNN
+fn after_a_refusal(
+    seed: u64,
+    refused: Refused,
+    power: bool,
+    log: wal::Variant,
+) -> (Vec<String>, usize, Vec<u64>) {
+    let mut sim = Sim::new(SimConfig::new(seed));
+    let (server, clients) = (sim.add_node(), sim.add_node());
+    sim.set_disk_delay(server, Duration::from_millis(1), Duration::from_millis(3));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::default();
+    let start = |sim: &mut Sim| {
+        let mut config = node_config(1, &[1]);
+        config.engine.wal_variant = log;
+        let (env, errors) = (sim.env(server), errors.clone());
+        env.clone().spawn("raft", async move {
+            let error = run(env, config).await.expect_err("its socket stays open");
+            errors.lock().unwrap().push(error.to_string());
+        });
+        // It elects itself.
+        sim.run_for(Duration::from_secs(1));
+    };
+    let key = |n: u64| Bytes::from(format!("k{n}"));
+    let answers = Answers::default();
+    let writes = |sim: &Sim, client: u64| {
+        let puts = (1_000 * client..).map(move |n| {
+            let (key, value) = (key(n), key(n));
+            (n, Command::Put { key, value })
+        });
+        spawn_client(sim, clients, client, puts, answers.clone());
+    };
+    start(&mut sim);
+    writes(&sim, 1);
+    writes(&sim, 2);
+    sim.run_for(Duration::from_micros(200_000 + 370 * seed));
+    let disk = sim.env(server);
+    disk.fs()
+        .refuse_next(refused, |path| path.extension() == Some("wal".as_ref()));
+    sim.run_for(Duration::from_millis(100));
+    // Where the refused write was that of an apply, the two clients wait for ever, and the server
+    // hears of its log with the next command.
+    writes(&sim, 3);
+    sim.run_for(Duration::from_millis(100));
+    assert!(!disk.fs().refusal_is_due());
+    if power {
+        sim.crash(server);
+    } else {
+        sim.kill(server);
+    }
+    sim.restart(server);
+    let before = answers.lock().unwrap().len();
+    start(&mut sim);
+    writes(&sim, 4);
+    sim.run_for(Duration::from_millis(200));
+    let written: Vec<u64> = answers.lock().unwrap().keys().copied().collect();
+    assert!(
+        log != wal::Variant::Correct || written.len() > before + 10,
+        "seed {seed}: the next process acknowledges"
+    );
+    sim.crash(server);
+    sim.restart(server);
+    start(&mut sim);
+    let read = Answers::default();
+    let gets = written.clone().into_iter();
+    let gets = gets.map(move |n| (n, Command::Get { key: key(n) }));
+    spawn_client(&sim, clients, 5, gets, read.clone());
+    sim.run_for(Duration::from_secs(10));
+    let read = read.lock().unwrap();
+    let there = |n: &u64| read.get(n) == Some(&Outcome::Value(Some(key(*n))));
+    let gone = written.iter().filter(|n| !there(n)).copied().collect();
+    let errors = errors.lock().unwrap().clone();
+    (errors, written.len(), gone)
+}
+
+/// A server whose disk refuses its log a write, or a sync, stops with that error. It starts again
+/// and has every write that it acknowledged, also after a loss of power. A log that goes on after
+/// a failure loses some, where the refused write was that of an apply: the server goes on then.
+// D-NNN
+#[test]
+fn a_server_whose_disk_refuses_a_write_of_its_log_stops_and_keeps_what_it_acknowledged() {
+    let mut gone_with_the_old_log = Vec::new();
+    for seed in 0..16 {
+        for (refused, what) in [
+            (Refused::Write { kept: 0 }, "write"),
+            (Refused::Write { kept: 30 }, "write"),
+            (Refused::Sync { kept: 0 }, "sync"),
+            (Refused::Sync { kept: 1 }, "sync"),
+        ] {
+            for power in [false, true] {
+                let of = format!("seed {seed}, {refused:?}, power lost: {power}");
+                let (errors, written, gone) =
+                    after_a_refusal(seed, refused, power, wal::Variant::Correct);
+                assert_eq!(errors, [format!("the disk refused the {what}")], "{of}");
+                assert!(gone.is_empty(), "{of}: {gone:?} of {written} are gone");
+                let old = wal::Variant::GoesOnAfterAFailure;
+                let (_, written, gone) = after_a_refusal(seed, refused, power, old);
+                if !gone.is_empty() {
+                    gone_with_the_old_log.push((of, gone.len(), written));
+                }
+            }
+        }
+    }
+    println!(
+        "with the old log writes are gone in {} of 128 runs: {gone_with_the_old_log:?}",
+        gone_with_the_old_log.len()
+    );
+    assert!(gone_with_the_old_log.len() > 12, "one run in ten");
 }
 
 /// The marker of a store is written in place, so a process that is killed before its sync leaves

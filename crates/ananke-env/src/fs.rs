@@ -132,9 +132,10 @@ pub trait FileSystem: Send + Sync + 'static {
     /// memory. The next one reads it there like anything else, though a loss of power still
     /// takes it. Whoever goes by what an earlier process wrote asks this first.
     ///
-    /// On a disk it is a plain sync, since nobody can tell there whether anything is left. The
-    /// simulator can. Where no killed process left anything the call takes no time and draws
-    /// nothing, whatever this process has pending itself.
+    /// On a disk it writes what it reads of a file over itself, and syncs: nobody can tell there
+    /// whether anything is left, and a system may leave out of a sync what an earlier sync failed
+    /// to write. The simulator can tell. Where no killed process left anything the call takes no
+    /// time and draws nothing, whatever this process has pending itself.
     // D-NNN
     fn sync_left_behind(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
 }
