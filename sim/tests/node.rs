@@ -10844,7 +10844,7 @@ fn seed_368_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
         "seed {seed}: the check without the fourth arm flags a stretch the arm does \
          not answer for, and the replay under every arm did not"
     );
-    let switches = live_installs_at_one_instant(seed, &report);
+    let (switches, _) = live_installs_at_one_instant(seed, &report);
     println!(
         "seed {seed}: no stretch held by a live install (PROPOSED D-099 moved the schedule \
          off D-098's hold); {switches} live installs on the run, every one traced at one \
@@ -10852,8 +10852,10 @@ fn seed_368_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
     );
 }
 
-/// Whether the last that `before` says of `server`'s replica of `range` is that an install made it:
-/// a replica made so stood on a placeholder, and a restart or a split's apply says something else.
+/// Whether the switch after `before` fills a placeholder: the last that `before` says of `server`'s
+/// replica of `range` is that an install made it. A restart or a split's apply says something else.
+/// So does the switch of an earlier install, for only the first after the replica's making fills it. The
+/// replica recovers right after that switch and says so, but the guard does not rest on this.
 // D-109, D-262
 fn fills_a_placeholder(before: &[TraceRecord], server: u64, range: u64) -> bool {
     before.iter().rev().find_map(|r| match &r.event {
@@ -10866,6 +10868,12 @@ fn fills_a_placeholder(before: &[TraceRecord], server: u64, range: u64) -> bool 
             server: s,
             range: g,
             ..
+        }
+        | TraceEvent::RaftSnapshot {
+            server: s,
+            range: g,
+            taken: false,
+            ..
         } if (*s, *g) == (server, range) => Some(false),
         _ => None,
     }) == Some(true)
@@ -10873,9 +10881,11 @@ fn fills_a_placeholder(before: &[TraceRecord], server: u64, range: u64) -> bool 
 
 /// The guard both absence pins keep (D-099, D-100): every live install on
 /// the run traces the state read back, the snapshot and the restatement at one
-/// instant, which is what D-091's fourth arm reads a switch by; how many there were.
-fn live_installs_at_one_instant(seed: u64, report: &raft::Report) -> usize {
+/// instant, which is what D-091's fourth arm reads a switch by; how many there were. Beside them, the
+/// server and the range of each install that filled a placeholder, which this does not ask.
+fn live_installs_at_one_instant(seed: u64, report: &raft::Report) -> (usize, Vec<(u64, u64)>) {
     let mut switches = 0usize;
+    let mut filled = Vec::new();
     for (index, record) in report.records.iter().enumerate() {
         let TraceEvent::RaftSnapshot {
             server,
@@ -10905,6 +10915,7 @@ fn live_installs_at_one_instant(seed: u64, report: &raft::Report) -> usize {
                  never says what it read back",
                 record.at
             );
+            filled.push((*server, *range));
             continue;
         }
         switches += 1;
@@ -10940,7 +10951,12 @@ fn live_installs_at_one_instant(seed: u64, report: &raft::Report) -> usize {
         switches > 0,
         "seed {seed}: no live install switched on the run, so the guard asserts nothing"
     );
-    switches
+    println!(
+        "seed {seed}: {switches} live installs at one instant each, and {} that filled a placeholder: \
+         {filled:?}",
+        filled.len()
+    );
+    (switches, filled)
 }
 
 /// **Seed 493 was the hold D-091's pin waited for**, named by the correct node's sweep
@@ -10982,7 +10998,7 @@ fn seed_493_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
         "seed {seed}: the check without the fourth arm flags a stretch the arm does \
          not answer for, and the replay under every arm did not"
     );
-    let switches = live_installs_at_one_instant(seed, &report);
+    let (switches, _) = live_installs_at_one_instant(seed, &report);
     println!(
         "seed {seed}: no stretch held by a live install (PROPOSED D-100 moved the schedule \
          off D-099's hold); {switches} live installs on the run, every one traced at one \
@@ -11027,7 +11043,7 @@ fn seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
         "seed {seed}: the check without the fourth arm flags a stretch the arm does \
          not answer for, and the replay under every arm did not"
     );
-    let switches = live_installs_at_one_instant(seed, &report);
+    let (switches, _) = live_installs_at_one_instant(seed, &report);
     println!(
         "seed {seed}: no stretch held by a live install (PROPOSED D-127 moved the schedule \
          off its hold); {switches} live installs on the run, every one traced at one instant"
@@ -11075,8 +11091,9 @@ fn seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
 ///
 /// **D-262 moved seed 755 off the hold.** That no stretch is held there is asserted, and the seed runs
 /// as it was found. Seed 246 stands there, server 2's replica of range 38: the only one of the first
-/// thousand with one hold. On seed 604 a placeholder of range 46 is filled now, whose install the
-/// guard on the switches reads by its own order.
+/// thousand with one hold. On seed 604 an install fills server 2's placeholder of range 46 now, and
+/// the guard on the switches reads it by its own order. It is the only install of the five moved seeds
+/// that the guard does not ask for one instant, which is asserted.
 // D-100: the hold reached, on the seed the sweep's counter named.
 // PROPOSED(D-127): moved from seed 633, whose schedule D-127 moved off the hold.
 // D-221: seed 89 as found, and one seed on the node as it stands.
@@ -11104,7 +11121,10 @@ fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
             [],
             "seed {seed}"
         );
-        live_installs_at_one_instant(seed, &now);
+        // D-262: the one install that the guard does not ask fills server 2's placeholder of range 46.
+        let (_, filled) = live_installs_at_one_instant(seed, &now);
+        let expected: &[(u64, u64)] = if seed == 604 { &[(2, 46)] } else { &[] };
+        assert_eq!(filled, expected, "seed {seed}");
     }
 }
 
