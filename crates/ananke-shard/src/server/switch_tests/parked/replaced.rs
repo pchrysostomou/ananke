@@ -2,8 +2,12 @@
 // D-NNN
 
 use ananke_env::RangeRemovedCause;
+use ananke_raft::store::PURPOSE_ABORTS;
 
 use super::*;
+use crate::collection::NEVER;
+use crate::install::tests::{completed_again, makes, one_job, streams_of, takes_as_a_placeholder};
+use crate::invariants::Fold;
 
 /// L with both spans, as its leader has it after the merge.
 pub(super) fn whole() -> RangeDescriptor {
@@ -61,4 +65,547 @@ fn a_snapshot_from_past_the_merge_ends_a_range_that_is_behind_its_freeze() {
     assert!(runs.iter().all(replaced), "{runs:?}");
     assert!(runs.iter().any(|(_, stalled)| *stalled), "{runs:?}");
     assert!(runs.iter().any(|(_, stalled)| !*stalled), "{runs:?}");
+}
+
+/// A range that L was split into after the merge. It begins left of R or where R does.
+const N: RangeId = RangeId(5);
+
+/// The snapshot at `at` of the range of `held`, whose stream ends `ends` after all has started.
+struct Stream {
+    held: RangeDescriptor,
+    at: Index,
+    ends: Duration,
+}
+
+impl Stream {
+    /// A snapshot at the merge whose stream has ended at the start.
+    fn of(held: RangeDescriptor) -> Self {
+        let (at, ends) = (MERGE, Duration::ZERO);
+        Self { held, at, ends }
+    }
+
+    fn at(mut self, millis: u64) -> Self {
+        self.ends = Duration::from_millis(millis);
+        self
+    }
+}
+
+/// A stream on its way, by its range, its last entry and its end, with the store of its leader and the
+/// spans that its files cover.
+struct Coming {
+    range: RangeId,
+    at: Index,
+    ends: Duration,
+    leader: Arc<RaftStore<SimEnv>>,
+    spans: Vec<KeyRange<Bytes>>,
+    /// Whether the files are here, as they are of the first stream of each range.
+    staged: bool,
+}
+
+/// What the node had, what the leaders of the streams had, and what the node has in the end.
+struct Fed {
+    before: BTreeMap<Bytes, Bytes>,
+    brought: Vec<BTreeMap<Bytes, Bytes>>,
+    now: BTreeMap<Bytes, Bytes>,
+    table: Vec<RangeDescriptor>,
+    stores: Vec<RangeId>,
+    mark: Option<u64>,
+    /// The ranges of which the `snapshot` task still has a stream.
+    streams: Vec<RangeId>,
+    trace: Vec<TraceRecord>,
+    answers: Vec<Response>,
+}
+
+/// The span `[start, end)` that L has after the merge, or a part of it that was split off since.
+fn part(range: RangeId, start: &[u8], end: &[u8], generation: u64) -> RangeDescriptor {
+    RangeDescriptor {
+        range,
+        start: user_key(start),
+        end: user_key(end),
+        generation: whole().generation + generation,
+        ..whole()
+    }
+}
+
+/// R frozen by an attempt whose first entry L has not applied here.
+fn frozen_ahead_of_l() -> RangeDescriptor {
+    let mut of_r = taken::frozen_at(BEFORE);
+    if let RangeState::Subsumed { begun, .. } = &mut of_r.state {
+        *begun = BEFORE + 1;
+    }
+    of_r
+}
+
+/// R as it was before the freeze.
+fn live() -> RangeDescriptor {
+    RangeDescriptor {
+        state: RangeState::Live,
+        ..taken::frozen_at(BEFORE)
+    }
+}
+
+/// A replica's statement of the descriptor that it has at the entry `at`.
+fn states(held: &RangeDescriptor, at: Index) -> TraceEvent {
+    TraceEvent::RangeDescriptor {
+        range: held.range.get(),
+        index: at,
+        applied: at,
+        start: held.start.clone(),
+        end: held.end.clone(),
+        generation: held.generation,
+        voters: held.voters.iter().map(|voter| voter.0).collect(),
+        state: held.state.clone(),
+    }
+}
+
+/// Feeds a node that has the replicas `held`, of L and of R, with each of `streams`. R has a key of
+/// its own right before its end, and clients wait at it as they do before a merge. A range that the
+/// node has no replica of has never been there. The core of a third, [`taken::Q`], is on its way.
+fn fed(held: Vec<RangeDescriptor>, streams: Vec<Stream>) -> Fed {
+    let first = held
+        .iter()
+        .map(|held| states(held, BEFORE))
+        .collect::<Vec<_>>();
+    let shown = streams.iter().map(|one| states(&one.held, one.at));
+    let shown = shown.collect::<Vec<_>>();
+    let run = move |env: SimEnv| async move {
+        let local = Queue::new();
+        let (host, mut applier) = holding_both(&env, &local).await;
+        let store = lock(&host.stores)[&L].clone();
+        let mut state = WriteBatch::new();
+        let abort = KeyPrefix::group(R.get()).key(PURPOSE_ABORTS, &taken::ABORT);
+        state.put(abort, Bytes::from_static(b"k9"));
+        state.put(user_key(b"k8"), Bytes::from_static(b"of R"));
+        store.engine().write(state, true).await.expect("a write");
+        let mut state = WriteBatch::new();
+        for own in [left(), right()] {
+            let (range, group) = (own.id, KeyPrefix::group(own.id.get()));
+            if let Some(held) = held.iter().find(|held| held.range == range) {
+                state.put(group.descriptor_key(), held.encode());
+                lock(&host.descriptors).insert(range, held.clone());
+                continue;
+            }
+            for key in taken::disk(&store).await.into_keys() {
+                if group.span().contains(&key) || own.span().contains(&key) {
+                    state.delete(key);
+                }
+            }
+            lock(&host.stores).remove(&range);
+            lock(&host.descriptors).remove(&range);
+            lock(&host.applied).remove(&range);
+            lock(&host.replicas).remove(&range);
+        }
+        store.engine().write(state, true).await.expect("a write");
+        if let Some(of_q) = held.iter().find(|held| held.range == taken::Q) {
+            taken::with_q(&host, of_q.clone()).await;
+        }
+        let mut task = snapshot_task(&env, &host, &local);
+        applier.marks = host.marks.clone();
+        applier.placeholders = host.placeholders.clone();
+        task.marks = host.marks.clone();
+        let mut cores = Cores::new(host.node);
+        for held in held.iter().filter(|held| held.range != taken::Q) {
+            cores.insert(held.range, core(held.range));
+        }
+        if held.iter().any(|held| held.range == R) {
+            taken::clients_wait(&host, &local, &env);
+        }
+        let before = taken::disk(&store).await;
+        // Every snapshot is ready before the first stream comes, and the first stream of each range
+        // is there with all its files.
+        let (mut brought, mut comes) = (Vec::new(), VecDeque::<Coming>::new());
+        for (by, stream) in (2..).zip(streams) {
+            let Stream { held, at, ends } = stream;
+            let bare = |key: &Bytes| {
+                let user = ananke_raft::apply::user_key_of(key).expect("a user's key");
+                Bytes::copy_from_slice(user)
+            };
+            let range = Range {
+                id: held.range,
+                start: bare(&held.start),
+                end: bare(&held.end),
+            };
+            let keys = [&b"k2"[..], b"k4", b"k6", b"k7", b"k8"];
+            let keys = keys.into_iter().filter(|key| held.contains(&user_key(key)));
+            let keys: Vec<_> = keys.collect();
+            let (leader, spans) = leads(&env, &range, by, at, Some(held), &keys).await;
+            brought.push(taken::disk(&leader).await);
+            let first = !comes.iter().any(|one| one.range == range.id);
+            if first {
+                if !lock(&host.stores).contains_key(&range.id) {
+                    takes_as_a_placeholder(&mut task, range.id);
+                }
+                let staged = completed(&mut task, range.id, identity(at));
+                checkpoint(&leader, &spans, &staged).await;
+            }
+            comes.push_back(Coming {
+                range: range.id,
+                at,
+                ends,
+                leader,
+                spans,
+                staged: first,
+            });
+        }
+        let start = env.clock().now();
+        for held in &held {
+            env.trace(states(held, BEFORE));
+        }
+        let streams = Arc::new(Mutex::new(Vec::new()));
+        env.clone().spawn("snapshot", {
+            let (env, local, streams) = (env.clone(), local.clone(), streams.clone());
+            let stores = host.stores.clone();
+            async move {
+                loop {
+                    let since = env.clock().now() - start;
+                    let next = comes.pop_front_if(|next| next.ends <= since);
+                    if let Some(Coming {
+                        range,
+                        at,
+                        leader,
+                        spans,
+                        staged,
+                        ..
+                    }) = next
+                    {
+                        let here = lock(&stores).contains_key(&range);
+                        // A stream goes with the replica that it was for. Then its leader begins again.
+                        if !(staged && streams_of(&task).contains(&range)) {
+                            if !here {
+                                takes_as_a_placeholder(&mut task, range);
+                            }
+                            let staged = completed_again(&mut task, range, identity(at)).await;
+                            checkpoint(&leader, &spans, &staged).await;
+                        }
+                        if here {
+                            local.push(ready(range, at));
+                        } else {
+                            makes(&mut task, range).await;
+                        }
+                    } else if !one_job(&mut task).await {
+                        *lock(&streams) = streams_of(&task);
+                        env.clock().sleep(Duration::from_micros(100)).await;
+                    }
+                }
+            }
+        });
+        let (jobs, local_end) = (host.jobs.clone(), local.clone());
+        env.clone().spawn("apply", async move {
+            apply(&jobs, &applier, NodeVariants::correct()).await;
+        });
+        env.clone().spawn("the end", {
+            let env = env.clone();
+            async move {
+                env.clock().sleep(Duration::from_secs(1)).await;
+                local_end.close();
+            }
+        });
+        let (answers, table, marks) = (
+            host.answers.clone(),
+            host.descriptors.clone(),
+            host.marks.clone(),
+        );
+        let stores = host.stores.clone();
+        let config = TaskConfig {
+            id: host.id,
+            tick: Duration::from_secs(60),
+            variants: host.node,
+            cores: ananke_raft::core::Variants::correct(),
+            ranges: RangeVariants::correct(),
+        };
+        let mut node = Node::new(env.clone(), config, cores, Outbox::new(), host);
+        let ended = node.raft(&Inbox::new(1 << 20), &local).await;
+        ended.expect("the raft task ends");
+        let fed = Fed {
+            before,
+            brought,
+            now: taken::disk(&store).await,
+            table: lock(&table).values().cloned().collect(),
+            stores: lock(&stores).keys().copied().collect(),
+            mark: marks.of(R).map(|mark| mark.excluded_at),
+            streams: lock(&streams).clone(),
+            trace: Vec::new(),
+            answers: std::iter::from_fn(|| answers.remove_first(|_| true))
+                .map(|(_, bytes)| RangedResponse::decode(bytes).expect("an answer").response)
+                .collect(),
+        };
+        (fed, start)
+    };
+    let ((mut fed, start), trace) = crate::install::tests::on_a_node_with_a_disk(run);
+    // What the leaders did before is on the same node, and is none of its own.
+    let mut own = trace.into_iter().skip_while(|record| record.at < start);
+    let stated = |record: &TraceRecord| first.contains(&record.event);
+    while fed.trace.iter().filter(|record| stated(record)).count() < first.len() {
+        fed.trace
+            .push(own.next().expect("the node states what it has"));
+    }
+    // A leader has shown the descriptor of its snapshot by then, each on a node of its own. The ranges
+    // from before the merge were shown before that, here as in any run.
+    let last = fed.trace.last().expect("a statement").clone();
+    for (node, event) in (100..).map(NodeId::new).zip(shown) {
+        let (node, last) = (Some(node), last.clone());
+        fed.trace.push(TraceRecord {
+            node,
+            event,
+            ..last
+        });
+    }
+    fed.trace.extend(own);
+    fed
+}
+
+impl Fed {
+    /// The node has the ranges of `table` and no other, each with the keys that the stream beside it
+    /// brought, or with its own from before where none is named. R has ended for good: nothing of its
+    /// table is on the disk, and no key of its span but those of the ranges that are here. No check
+    /// that reads the trace finds a fault.
+    fn has(&self, table: &[(RangeDescriptor, Option<usize>)], what: &str) {
+        let mut checker = crate::invariants::Checker::new(true);
+        checker.extend(&self.trace);
+        // The merge and the split are the leaders' and not on this trace. So check 19, which follows the span
+        // of every range, sees R's keys twice.
+        let faults = checker
+            .verdicts()
+            .into_iter()
+            .filter_map(|(fold, verdict)| {
+                let verdict = verdict.err().filter(|_| fold != Fold::Tiling);
+                verdict.map(|fault| (fold, fault))
+            });
+        assert_eq!(faults.collect::<Vec<_>>(), [], "{what}");
+        let ranges: Vec<_> = table.iter().map(|(own, _)| own.range).collect();
+        let own: Vec<_> = table.iter().map(|(own, _)| own.clone()).collect();
+        assert_eq!(self.table, own, "{what}");
+        assert_eq!(self.stores, ranges, "{what}");
+        assert_eq!(self.streams, [], "{what}: a stream is left");
+        assert_eq!(self.mark, Some(NEVER), "{what}: R's mark");
+        let mut user = BTreeMap::new();
+        for (own, stream) in table {
+            let from = stream.map_or(&self.before, |stream| &self.brought[stream]);
+            let of_own = from.iter().filter(|(key, _)| own.contains(key));
+            user.extend(of_own.map(|(key, value)| (key.clone(), value.clone())));
+            let on_disk = self
+                .now
+                .get(&KeyPrefix::group(own.range.get()).descriptor_key());
+            assert_eq!(on_disk, Some(&own.encode()), "{what}: on the disk");
+        }
+        let of_the_ranges = |key: &Bytes| {
+            ranges
+                .iter()
+                .any(|range| KeyPrefix::group(range.get()).span().contains(key))
+        };
+        let first_user_key = user_key(b"");
+        for (key, value) in &self.now {
+            let known = if *key < first_user_key {
+                of_the_ranges(key)
+            } else {
+                user.get(key) == Some(value)
+            };
+            assert!(known, "{what}: {key:?} is {value:?}, and should not be");
+        }
+        for key in user.keys() {
+            assert!(self.now.contains_key(key), "{what}: {key:?} is not there");
+        }
+    }
+
+    /// The installs, the refusals and R's end, in the order of the trace, each with its range.
+    fn says(&self) -> Vec<(&'static str, RangeId)> {
+        let what = |record: &TraceRecord| match record.event {
+            TraceEvent::RaftSnapshot {
+                range,
+                taken: false,
+                ..
+            } => Some(("in", RangeId(range))),
+            TraceEvent::RaftSnapshotStartOver { range, reason, .. } => match reason {
+                ananke_env::StartOver::Overlaps => Some(("overlaps", RangeId(range))),
+                ananke_env::StartOver::Outdated => Some(("outdated", RangeId(range))),
+                _ => None,
+            },
+            TraceEvent::RangeRemoved {
+                range,
+                cause: RangeRemovedCause::Replaced,
+                ..
+            } => Some(("ended", RangeId(range))),
+            _ => None,
+        };
+        self.trace.iter().filter_map(what).collect()
+    }
+
+    /// What `client` heard, by the number of its request.
+    fn heard(&self, client: u64) -> Vec<(u64, Reply)> {
+        let own = self.answers.iter().filter(|one| one.client == client);
+        own.map(|one| (one.seq, one.reply.clone())).collect()
+    }
+}
+
+/// However far L and R have come on the node, the snapshot of L from past the merge ends R: with L in
+/// the attempt, with L below its first entry, and with R that never heard of the freeze. The disk has
+/// what L's leader has and nothing else.
+#[test]
+fn a_snapshot_from_past_the_merge_leaves_nothing_of_r_on_the_disk() {
+    let of_l = first_descriptor(&left());
+    for (what, held) in [
+        (
+            "in the attempt",
+            [taken::merging(), taken::frozen_at(BEFORE)],
+        ),
+        ("L below the attempt", [of_l.clone(), frozen_ahead_of_l()]),
+        ("no freeze", [of_l, live()]),
+    ] {
+        let fed = fed(held.to_vec(), vec![Stream::of(whole())]);
+        fed.has(&[(whole(), Some(0))], what);
+        assert_eq!(fed.says(), [("ended", R), ("in", L)], "{what}");
+    }
+}
+
+/// L was split again behind the merge, inside R's old span. Its snapshot ends before R does, and what
+/// the node has of R behind that end belongs to nobody here: it goes too.
+#[test]
+fn a_snapshot_that_ends_inside_r_leaves_nothing_of_r_behind_its_end() {
+    let held = vec![taken::merging(), taken::frozen_at(BEFORE)];
+    let shorter = part(L, b"k0", b"k7", 1);
+    let fed = fed(held, vec![Stream::of(shorter.clone())]);
+    let of_r = fed.before.get(&user_key(b"k8"));
+    assert_eq!(of_r, Some(&Bytes::from_static(b"of R")));
+    fed.has(&[(shorter, Some(0))], "the shorter one");
+}
+
+/// A node that has L from before the merge and no R: the snapshot's span is wider than L's own, and
+/// the switch puts its keys there.
+#[test]
+fn a_wider_snapshot_comes_to_a_node_that_has_no_r() {
+    for of_l in [first_descriptor(&left()), taken::merging()] {
+        let what = format!("{:?}", of_l.state);
+        let mut fed = fed(vec![of_l], vec![Stream::of(whole())]);
+        assert_eq!(fed.mark, None, "R was never here: {what}");
+        fed.mark = Some(NEVER);
+        fed.has(&[(whole(), Some(0))], &what);
+        assert_eq!(fed.says(), [("in", L)], "{what}");
+    }
+}
+
+/// A node that has R and no L gets the range that has R's keys now. It makes the replica, and R ends
+/// with it, frozen or not, wherever the new range begins.
+#[test]
+fn a_new_replica_ends_r_where_no_replica_of_l_is_here() {
+    for start in [&b"k4"[..], b"k5"] {
+        for of_r in [taken::frozen_at(BEFORE), live()] {
+            let what = format!("from {start:?}, {:?}", of_r.state);
+            let of_n = part(N, start, b"k9", 1);
+            let fed = fed(vec![of_r], vec![Stream::of(of_n.clone())]);
+            fed.has(&[(of_n, Some(0))], &what);
+            assert_eq!(fed.says(), [("ended", R), ("in", N)], "{what}");
+        }
+    }
+}
+
+/// L's replica is in the attempt still, and asks for R at its end. So the snapshot of N waits, also
+/// where it begins where R does. Once L is fed, which leaves R as it is, N comes again and ends R.
+#[test]
+fn a_new_replica_waits_until_l_needs_r_no_more() {
+    for cut in [&b"k4"[..], b"k5"] {
+        let held = vec![taken::merging(), taken::frozen_at(BEFORE)];
+        let of_l = part(L, b"k0", cut, 1);
+        let of_n = part(N, cut, b"k9", 1);
+        let streams = vec![
+            Stream::of(of_n.clone()),
+            Stream::of(of_l.clone()).at(100),
+            Stream::of(of_n.clone()).at(300),
+        ];
+        let fed = fed(held, streams);
+        let what = format!("cut at {cut:?}");
+        fed.has(&[(of_l, Some(1)), (of_n, Some(2))], &what);
+        let says = [("overlaps", N), ("in", L), ("ended", R), ("in", N)];
+        assert_eq!(fed.says(), says, "{what}");
+    }
+}
+
+/// The stream of a newer R ends at every point of the install that ends R. It is installed first, before
+/// that install has R's core, or it waits behind it and finds no R, or it comes again for a node without
+/// one and is refused, since R's mark is at *never*.
+#[test]
+fn an_install_of_r_beside_the_one_that_ends_it_leaves_no_r() {
+    let (mut before, mut behind, mut after) = (0, 0, 0);
+    for tenths in 0..100 {
+        let held = vec![taken::merging(), taken::frozen_at(BEFORE)];
+        let of_r = Stream {
+            held: taken::frozen_at(BEFORE),
+            at: SNAPSHOT_OF_R,
+            ends: OTHER + STEP * tenths,
+        };
+        let fed = fed(held, vec![Stream::of(whole()).at(10), of_r]);
+        let what = format!("{:?} behind it", STEP * tenths);
+        fed.has(&[(whole(), Some(0))], &what);
+        match &fed.says()[..] {
+            [("in", R), ("ended", R), ("in", L)] => before += 1,
+            [("ended", R), ("in", L)] => behind += 1,
+            [("ended", R), ("in", L), ("outdated", R)] => after += 1,
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    println!(
+        "R's install came first {before} times, waited {behind} times and came after {after} times"
+    );
+    assert!(before > 0 && after > 0, "{before}, {behind}, {after}");
+}
+
+/// Whoever waits at R when the snapshot ends it hears of L, once, as after a merge. Of a write that
+/// the snapshot can have brought nothing is said: that is one at or below the freeze, and any where R
+/// had not heard of a freeze. A client that asks R all the time is answered every time from R's end on. A
+/// frozen R names itself to it before. A live one that follows says nothing to a read (D-076).
+#[test]
+fn whoever_waits_for_the_range_that_a_snapshot_ended_is_told_of_the_other() {
+    let mut behind = Vec::new();
+    for (of_r, writes) in [(taken::frozen_at(BEFORE), vec![1]), (live(), vec![])] {
+        let (what, frozen) = (format!("{:?}", of_r.state), of_r != live());
+        let fed = fed(vec![taken::merging(), of_r], vec![Stream::of(whole())]);
+        let refused = Reply::RangeMismatch {
+            descriptors: vec![whole().encode()],
+        };
+        let written = writes.into_iter().map(|seq| (seq, refused.clone()));
+        assert_eq!(fed.heard(8), written.collect::<Vec<_>>(), "{what}");
+        assert_eq!(fed.heard(9), [(3, refused.clone())], "{what}");
+        let mut asked = fed.heard(7);
+        asked.sort_by_key(|(seq, _)| *seq);
+        let answered = asked.iter().map(|(seq, _)| *seq).collect::<Vec<_>>();
+        let first = if frozen { 0 } else { answered[0] };
+        assert_eq!(
+            answered,
+            (first..taken::ASKED).collect::<Vec<_>>(),
+            "{what}"
+        );
+        let told = asked.iter().position(|(_, reply)| *reply == refused);
+        let told = told.expect("L is named");
+        assert!(told > 0 || !frozen, "{what}: R answers for itself first");
+        assert!(asked[told..].iter().all(|(_, reply)| *reply == refused));
+        assert!(frozen || told == 0, "{what}: a live R says nothing");
+        behind.push(first + told as u64);
+    }
+    // R ends at the same moment in both, and the first request behind it is answered in both.
+    assert_eq!(behind[0], behind[1]);
+}
+
+/// L has taken in two ranges since, and the node holds both. The core of the second is not there yet, so
+/// the install is refused with the first one's core in hand, and lets it go: R is as it was and goes on
+/// answering.
+#[test]
+fn an_install_that_lacks_one_core_lets_the_other_go() {
+    let of_q = taken::of_q(BEGUN);
+    let held = vec![taken::merging(), taken::frozen_at(BEFORE), of_q.clone()];
+    let wider = RangeDescriptor {
+        end: of_q.end.clone(),
+        ..whole()
+    };
+    let fed = fed(held.clone(), vec![Stream::of(wider)]);
+    assert_eq!(fed.table, held);
+    assert_eq!((fed.mark, &fed.streams[..]), (None, &[][..]));
+    assert_eq!(fed.says(), [("overlaps", L)]);
+    assert_eq!(taken::differing(&fed.before, &fed.now), []);
+    let of_r = fed.trace.iter().filter_map(|record| match record.event {
+        TraceEvent::RangeCollectionHeld { range: 3, .. } => Some("held"),
+        TraceEvent::RangeCollectionReleased { range: 3, .. } => Some("let go"),
+        _ => None,
+    });
+    let of_r = of_r.collect::<Vec<_>>();
+    assert_eq!(of_r, ["held", "let go"]);
+    assert_eq!(fed.heard(7).len() as u64, taken::ASKED);
 }

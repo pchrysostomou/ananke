@@ -18,13 +18,13 @@ use crate::server::collection_tests::{described, server_one};
 use crate::server::split_first_tests::behind;
 
 /// R's generation. It is above L's, so the merged range's is one above this one.
-const OF_R: u64 = FIRST_GENERATION + 4;
+pub(super) const OF_R: u64 = FIRST_GENERATION + 4;
 
 /// The name of a record that R has of an attempt which ended.
-const ABORT: [u8; 16] = [7; 16];
+pub(super) const ABORT: [u8; 16] = [7; 16];
 
 /// How often a client asks R for a key.
-const ASKED: u64 = 1_000;
+pub(super) const ASKED: u64 = 1_000;
 
 /// How R stands on the node when the entry comes to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +142,7 @@ fn put_behind() -> Command {
 
 /// Three requests wait in R's replica: a write whose entry is above the freeze, one whose entry a
 /// snapshot brought, and a read. Another client asks R for a key all the time.
-fn clients_wait(host: &ServerHost<SimEnv>, local: &Queue<Local>, env: &SimEnv) {
+pub(super) fn clients_wait(host: &ServerHost<SimEnv>, local: &Queue<Local>, env: &SimEnv) {
     let replica = host.replica(R).expect("R's replica");
     let mut replica = lock(&replica);
     for (index, seq) in [(BEFORE + 1, 1), (BEFORE, 2)] {
@@ -169,6 +169,8 @@ fn clients_wait(host: &ServerHost<SimEnv>, local: &Queue<Local>, env: &SimEnv) {
         question: None,
     };
     replica.reads.insert(0, read);
+    // The next read that comes has a number of its own.
+    replica.next_read = 1;
     env.clone().spawn("a client", {
         let (env, local) = (env.clone(), local.clone());
         async move {
@@ -211,17 +213,17 @@ pub(super) fn merging() -> RangeDescriptor {
 }
 
 /// All that the engine under `store` has.
-async fn disk(store: &RaftStore<SimEnv>) -> BTreeMap<Bytes, Bytes> {
+pub(super) async fn disk(store: &RaftStore<SimEnv>) -> BTreeMap<Bytes, Bytes> {
     let (engine, end) = (store.engine(), [0xff; 9]);
     let all = engine.scan(&[][..]..&end[..], &engine.snapshot()).await;
     all.expect("a scan").into_iter().collect()
 }
 
 /// The range behind R, for the tests in which L takes in two.
-const Q: RangeId = RangeId(4);
+pub(super) const Q: RangeId = RangeId(4);
 
 /// Q's descriptor, frozen at the only entry of its log by the attempt of L that `begun` names.
-fn of_q(begun: Index) -> RangeDescriptor {
+pub(super) fn of_q(begun: Index) -> RangeDescriptor {
     RangeDescriptor {
         range: Q,
         start: user_key(b"k9"),
@@ -237,7 +239,7 @@ fn of_q(begun: Index) -> RangeDescriptor {
 }
 
 /// Puts [`Q`] on the node as `frozen` says.
-async fn with_q(host: &ServerHost<SimEnv>, frozen: RangeDescriptor) {
+pub(super) async fn with_q(host: &ServerHost<SimEnv>, frozen: RangeDescriptor) {
     let beside = lock(&host.stores)[&L].clone();
     let opened = beside.open_sibling(KeyPrefix::group(Q.get())).await;
     let (store, _) = opened.expect("the store of Q opens");
@@ -389,7 +391,7 @@ fn after_with(
 }
 
 /// Each key at which `one` and `other` are not alike, with what the one and the other have there.
-fn differing(
+pub(super) fn differing(
     one: &BTreeMap<Bytes, Bytes>,
     other: &BTreeMap<Bytes, Bytes>,
 ) -> Vec<(Bytes, Option<Bytes>, Option<Bytes>)> {

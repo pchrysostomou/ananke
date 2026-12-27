@@ -214,12 +214,31 @@ async fn streamed(
     held: Option<RangeDescriptor>,
 ) -> Local {
     let staged = completed(task, range.id, identity(at));
+    let (store, spans) = leads(env, range, by, at, held, &[]).await;
+    checkpoint(&store, &spans, &staged).await;
+    ready(range.id, at)
+}
+
+/// The store of server `by`, whose replica of `range` has applied `at` entries, has the descriptor
+/// `held` if one is given and a value of its own at each of `keys`, and has recorded a snapshot at
+/// `at`. Beside it the spans that a checkpoint of the snapshot covers.
+async fn leads(
+    env: &SimEnv,
+    range: &Range,
+    by: u64,
+    at: Index,
+    held: Option<RangeDescriptor>,
+    keys: &[&'static [u8]],
+) -> (Arc<RaftStore<SimEnv>>, Vec<KeyRange<Bytes>>) {
     let (_, leader) = replica(env, by, range, log(range.id, 0, at), &Queue::new()).await;
     leader.run(job(range.id, 0, at)).await;
     let store = lock(&leader.stores)[&range.id].clone();
     if let Some(held) = held {
         let mut state = WriteBatch::new();
         state.put(store.prefix().descriptor_key(), held.encode());
+        for key in keys {
+            state.put(user_key(key), Bytes::from_static(b"the leader's"));
+        }
         let written = store.engine().write(state, true).await;
         written.expect("a write");
     }
@@ -233,13 +252,17 @@ async fn streamed(
     };
     store.record_snapshot(&record).await.expect("a record");
     let spans = leader.checkpoint_spans(range.id).expect("it has a span");
+    (store, spans)
+}
+
+/// The files of a snapshot that [`leads`] has made ready, in the directory `staged`.
+async fn checkpoint(store: &RaftStore<SimEnv>, spans: &[KeyRange<Bytes>], staged: &Path) {
     let spans: Vec<KeyRange<&[u8]>> = spans
         .iter()
         .map(|span| &span.start[..]..&span.end[..])
         .collect();
-    let taken = store.engine().checkpoint_spans(&spans, &staged).await;
+    let taken = store.engine().checkpoint_spans(&spans, staged).await;
     taken.expect("a checkpoint");
-    ready(range.id, at)
 }
 
 /// The first key and the last of L's span and of R's are each in one range of the node's table, and

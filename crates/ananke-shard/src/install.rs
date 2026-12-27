@@ -5209,6 +5209,52 @@ pub(crate) mod tests {
         task.finish(range, FOLLOWER, repair, decided).await;
     }
 
+    /// A stream of `range` is taken as on a node that has no replica of it.
+    // D-NNN
+    pub(crate) fn takes_as_a_placeholder<E: Environment>(task: &mut Task<E>, range: RangeId) {
+        task.host_as(range, true);
+    }
+
+    /// `task` makes the replica of `range` out of the stream that [`completed`] left at its end, or
+    /// refuses it, or puts it aside until it has a core that it needs.
+    // D-NNN
+    pub(crate) async fn makes<E: Environment>(task: &mut Task<E>, range: RangeId) {
+        let inbound = task.receiving.get_mut(&(range, FOLLOWER));
+        let ended = inbound.and_then(|inbound| inbound.pending.take());
+        let (install, _) = ended.expect("a stream has ended");
+        let asker = asker(FOLLOWER);
+        task.install_placeholder(range, asker, *install).await;
+    }
+
+    /// As [`completed`], for a stream that begins once more, and so in an empty directory.
+    // D-NNN
+    pub(crate) async fn completed_again<E: Environment>(
+        task: &mut Task<E>,
+        range: RangeId,
+        at: Identity,
+    ) -> PathBuf {
+        let staged = completed(task, range, at);
+        task.empty(&staged).await.expect("the directory is emptied");
+        staged
+    }
+
+    /// `task` does the first of the jobs that wait. Whether there was one.
+    // D-NNN
+    pub(crate) async fn one_job<E: Environment>(task: &mut Task<E>) -> bool {
+        let Some(job) = task.snaps.remove_first(|_| true) else {
+            return false;
+        };
+        task.job(job).await;
+        true
+    }
+
+    /// The ranges that `task` has streams of.
+    // D-NNN
+    pub(crate) fn streams_of<E: Environment>(task: &Task<E>) -> Vec<RangeId> {
+        let staged = task.receiving.keys();
+        staged.map(|(range, _)| *range).collect()
+    }
+
     /// [`FOLLOWER`], which leads the range of `streamed` in `term`, has streamed it to `task`, whose
     /// node has no replica of it: the install that then refuses it or makes the replica.
     // D-255
