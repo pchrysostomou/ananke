@@ -2075,7 +2075,15 @@ fn asked_through_a_collection(
             .spawn("snapshot", async move { snapshot.run().await });
         env.clone().spawn("apply", {
             let jobs = host.jobs.clone();
-            async move { apply(&jobs, &applier, NodeVariants::correct()).await }
+            async move {
+                apply(
+                    &jobs,
+                    &applier,
+                    NodeVariants::correct(),
+                    RangeVariants::correct(),
+                )
+                .await
+            }
         });
 
         let poll = Duration::from_micros(10);

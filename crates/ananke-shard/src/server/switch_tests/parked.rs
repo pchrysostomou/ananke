@@ -242,7 +242,15 @@ async fn both_come(env: &SimEnv, other: Other, after: Duration) -> (Index, Optio
     let (jobs, snaps, stores) = (host.jobs.clone(), host.snaps.clone(), host.stores.clone());
     env.clone().spawn("apply", {
         let jobs = jobs.clone();
-        async move { apply(&jobs, &applier, NodeVariants::correct()).await }
+        async move {
+            apply(
+                &jobs,
+                &applier,
+                NodeVariants::correct(),
+                RangeVariants::correct(),
+            )
+            .await
+        }
     });
     let inbox = Inbox::new(1 << 20);
     env.clone().spawn("the other work", {
@@ -469,7 +477,13 @@ fn did(merging: bool, has_r: bool, jobs: fn() -> Vec<Vec<Command>>) -> Did {
         }
         let queue = host.jobs.clone();
         env.clone().spawn("apply", async move {
-            apply(&queue, &applier, NodeVariants::correct()).await;
+            apply(
+                &queue,
+                &applier,
+                NodeVariants::correct(),
+                RangeVariants::correct(),
+            )
+            .await;
         });
         env.clone().spawn("the end", {
             let (env, local) = (env.clone(), local.clone());

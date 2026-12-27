@@ -11,13 +11,14 @@ use std::pin::pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
+use ananke_env::RangeState;
 use ananke_raft::queue::Queue;
 use ananke_raft::types::{Entry, Payload};
 use bytes::Bytes;
 
 use super::super::{Applier, ApplyJob, ApplyWork, Boxed, apply};
 use crate::collection::Collection;
-use crate::descriptor::{RangeDescriptor, RangeState};
+use crate::descriptor::RangeDescriptor;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::variant::NodeVariants;
