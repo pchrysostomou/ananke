@@ -17,6 +17,10 @@
 //! The snapshot ends the stall, and then the server has to go on: when the run ends, it has applied all that any
 //! node had when the last cut ended.
 //!
+//! In a run that `splits`, the merged range splits while the server is down. It starts with the merge in its log,
+//! the leader sends it the split too, and it applies neither. The snapshot that ends the stall takes the split's
+//! entry away, so it waits while the leader has that split open (§5, D-262). Then the server is given both ranges.
+//!
 //! Five and not three, so that each range keeps its leader all along. Of three the two others are a majority
 //! only with each other, and then either the merge commits at once, or a leader loses its lead before the server is fed.
 //!
@@ -29,13 +33,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{ClientOp, Environment, NodeId, TraceEvent};
+use ananke_env::{ClientOp, Environment, NodeId, StartOver, TraceEvent};
 use ananke_raft::apply::Command;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::server::ServerConfig;
 use bytes::Bytes;
 
 use super::coordinated::STUCK;
+use super::resplit::AT;
 use super::{FAULTS, LEFT, Pair, RIGHT, Report, SLICE};
 use crate::raft::leader_of_range;
 use crate::ranges::{DIR, NODES, fixture};
@@ -69,11 +74,13 @@ pub struct Stalled {
     /// The last entry of the left range that any node had applied when the last cut ended, and the last one that
     /// the server had when the run ended.
     pub applied: [u64; 2],
+    /// How often a snapshot had to wait there for a split of the server's own log.
+    pub waited: usize,
 }
 
-/// One run.
+/// One run, in which the merged range `splits` or does not.
 #[must_use]
-pub fn stalled(seed: u64) -> Stalled {
+pub fn stalled(seed: u64, splits: bool) -> Stalled {
     let config = |node| {
         let mut config = ServerConfig {
             merge_wait: Some(PATIENCE),
@@ -128,8 +135,10 @@ pub fn stalled(seed: u64) -> Stalled {
         _ => None,
     };
     let (at, began) = pair.until(from, "the stall at the merge", stalls);
-    if seed.is_multiple_of(2) {
+    let mut new = None;
+    if splits || seed.is_multiple_of(2) {
         pair.cluster.sim.crash(node);
+        new = splits.then(|| pair.splits_at(AT[usize::from(seed % 4 > 1)]));
         pair.start_again(server);
     }
     pair.until(from, "the merge on the right range's leader", |record| {
@@ -141,7 +150,12 @@ pub fn stalled(seed: u64) -> Stalled {
         install(record).filter(|(last, _)| *last >= at)
     });
     pair.until(from, "the merged range on the server", |record| {
-        has_merged(record, node, &end, at)
+        let Some(new) = new else {
+            return has_merged(record, node, &end, at);
+        };
+        let made =
+            matches!(record.event, TraceEvent::RangeDescriptor { range, .. } if range == new);
+        (made && record.node == Some(node)).then_some(())
     });
     pair.cluster.sim.heal();
     let whole = pair.cluster.sim.trace_len();
@@ -167,6 +181,15 @@ pub fn stalled(seed: u64) -> Stalled {
         .iter()
         .filter(|record| record.node == Some(node));
     let own = own.filter_map(has).max();
+    let waits = |record: &&TraceRecord| match record.event {
+        TraceEvent::RaftSnapshotStartOver {
+            range: LEFT,
+            reason: StartOver::SplitFirst,
+            ..
+        } => record.node == Some(node),
+        _ => false,
+    };
+    let waited = run.records.iter().filter(waits).count();
     Stalled {
         below,
         at,
@@ -174,6 +197,7 @@ pub fn stalled(seed: u64) -> Stalled {
         said: said.count(),
         stood: ended - began,
         applied: [any, own].map(Option::unwrap_or_default),
+        waited,
         run,
     }
 }

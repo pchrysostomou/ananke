@@ -180,8 +180,9 @@ pub enum Message {
         /// What the layer above says of the state that the files hold, which this crate does not
         /// read: the range layer names the splits here whose right halves may not be on a
         /// majority yet (SHARD.md §5). It stands with the first byte of each file, for an assembly
-        /// can begin at any of them, and it is empty elsewhere and where there is nothing to say.
-        // D-262
+        /// can begin at any of them, and with the last chunk, as it is when that chunk is sent. It
+        /// is empty elsewhere and where there is nothing to say.
+        // D-262, D-NNN
         open: Bytes,
         /// The name of the file this chunk belongs to.
         file: Bytes,

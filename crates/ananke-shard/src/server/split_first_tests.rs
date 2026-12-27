@@ -114,7 +114,8 @@ fn the_last_split_that_a_stream_names_and_the_replica_has_not_applied_goes_befor
                         told()[..],
                         [SnapJob::SplitFirst {
                             range: X,
-                            from: ServerId(2)
+                            from: ServerId(2),
+                            stands_still: false,
                         }]
                     ),
                     "{what}: the stream waits"
@@ -133,6 +134,65 @@ fn the_last_split_that_a_stream_names_and_the_replica_has_not_applied_goes_befor
             );
         });
     }
+}
+
+/// The same where the replica stands still at a merge below the split. It applies neither, and all
+/// the same no hold is taken while the stream names the split: its log may be the second copy that
+/// the right half has. The stream waits, and hears that this replica waits in vain. Once the split
+/// is named no longer, the core is held and the stream installed.
+// D-NNN
+#[test]
+fn a_replica_that_stands_still_below_a_split_waits_until_the_stream_names_it_no_longer() {
+    on_a_node(|env| async move {
+        let held = described(1, &[1, 2, 3]);
+        let (host, _) = server_one(&env, &held, &Queue::new()).await;
+        let mut core = behind(1);
+        core.step(Input::Stalled { index: 2 });
+        assert!(core.stalled(), "the core has the word");
+        let mut looks = |open: &[(Index, Term)]| {
+            let ready = || {
+                Local::Snapshot(SnapAnswer::Ready {
+                    range: X,
+                    from: ServerId(2),
+                    at: Identity {
+                        term: 2,
+                        last_index: 30,
+                        last_term: 2,
+                        take: 0,
+                    },
+                    open: open.to_vec(),
+                })
+            };
+            let held = matches!(
+                host.local_core(&ready(), &core),
+                CoreWork::Hold(HeldFor::Install)
+            );
+            if let Some(input) = host.local_input(ready(), &core) {
+                core.step(input);
+            }
+            let told: Vec<SnapJob> =
+                std::iter::from_fn(|| host.snaps.remove_first(|_| true)).collect();
+            (held, told)
+        };
+        for look in 1..=3 {
+            let (held, told) = looks(&[(3, 1)]);
+            assert!(!held, "no hold is taken at look {look}");
+            assert!(
+                matches!(
+                    told[..],
+                    [SnapJob::SplitFirst {
+                        range: X,
+                        from: ServerId(2),
+                        stands_still: true,
+                    }]
+                ),
+                "the stream waits, and hears why, at look {look}"
+            );
+        }
+        let (held, told) = looks(&[]);
+        assert!(held, "nothing is named any more");
+        assert!(matches!(told[..], [SnapJob::Finish { range: X, .. }]));
+    });
 }
 
 /// An answer proves that server 1 is out of X, and names a split that the replica holds and has not

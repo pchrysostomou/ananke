@@ -3023,6 +3023,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 self.snaps.push(SnapJob::SplitFirst {
                     range: *range,
                     from: *from,
+                    stands_still: core.stalled(),
                 });
                 CoreWork::Step
             }

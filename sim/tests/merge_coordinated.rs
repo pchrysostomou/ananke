@@ -1218,7 +1218,7 @@ fn an_ended_range_that_stays_on_a_server_outside_is_seen() {
 #[test]
 fn a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes() {
     let runs = sweep(seeds(), |seed| {
-        let one = stalled(seed);
+        let one = stalled(seed, false);
         one.run.check().expect("the run is right");
         let (below, at, past) = (one.below, one.at, one.past);
         assert!(
@@ -1241,6 +1241,42 @@ fn a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_com
          {again}; it applied more after the snapshot on {on}",
         runs.len(),
         span(runs.iter().map(|(_, stood, _)| *stood).collect()),
+    );
+}
+
+/// **The merged range splits while the server is down.** It comes back with the merge in its log, gets the split
+/// behind it, and applies neither. The snapshot that ends the stall would take the split's entry away, and the
+/// server's log can be the second copy that the new range has. So the snapshot waits until that range has
+/// committed an entry of its own (check 26), and no longer: the stall keeps its bound.
+// D-NNN, D-262
+#[test]
+fn a_split_behind_the_merge_keeps_no_snapshot_from_a_server_that_stands_still() {
+    let share = (seeds() / 10).max(seeds().min(20));
+    let runs = sweep(share, |seed| {
+        let one = stalled(seed, true);
+        one.run.check().expect("the run is right");
+        let (at, past) = (one.at, one.past);
+        assert!(at <= past, "seed {seed}: {at}, {past}");
+        let [any, own] = one.applied;
+        assert!(
+            own >= any,
+            "seed {seed}: the snapshot at {past} ended the stall, and the server has {own} of the {any} entries"
+        );
+        (one.waited, one.stood)
+    });
+    let waited: Vec<usize> = runs.iter().map(|(waited, _)| *waited).collect();
+    let waits = waited.iter().filter(|waited| **waited > 0).count();
+    println!(
+        "a split behind the merge: {} seeds; on {waits} the snapshot waited, {} times at most; the server stood \
+         still for {:?}",
+        runs.len(),
+        waited.iter().max().expect("some seeds"),
+        span(runs.iter().map(|(_, stood)| *stood).collect()),
+    );
+    assert!(
+        waits * 20 >= runs.len(),
+        "the snapshot waited on {waits} of {} seeds",
+        runs.len()
     );
 }
 
