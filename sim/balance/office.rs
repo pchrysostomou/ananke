@@ -3,8 +3,6 @@
 //! one began something.
 // PROPOSED(D-NNN)
 
-use std::collections::BTreeSet;
-
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, RebalancePhase, TraceEvent};
 
@@ -94,19 +92,4 @@ impl Office {
         }
         offices
     }
-}
-
-/// The replicas that went back: a range whose replica left a node for another one, and later left
-/// that one for the first. Each of `moves` is a range, the node left and the one gone to, in order.
-#[must_use]
-pub fn to_and_fro(moves: impl IntoIterator<Item = (u64, u64, u64)>) -> Vec<(u64, u64, u64)> {
-    let mut went: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
-    let mut back = Vec::new();
-    for (range, from, to) in moves {
-        if went.contains(&(range, to, from)) {
-            back.push((range, from, to));
-        }
-        went.insert((range, from, to));
-    }
-    back
 }

@@ -13,13 +13,14 @@ use std::time::Duration;
 use ananke_env::sim::{SimConfig, TraceRecord};
 use ananke_env::{Instant, RebalancePhase, TraceEvent};
 use ananke_raft::core::Variants;
+use ananke_shard::invariants::MOVE_BOUND;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::RebalanceConfig;
 use ananke_shard::variant::NodeVariants;
 
 use super::changes::Changes;
 use super::five::ALL;
-use super::office::{Office, to_and_fro};
+use super::office::Office;
 use super::{AWAY, Decision, Driver, EVERY, LOOK, capped, even, lead, rests, user_ranges};
 use crate::r#move::checked;
 use crate::ranges::fixture::{Cluster, start};
@@ -447,11 +448,85 @@ impl Grown {
         Office::of(&self.records)
     }
 
-    /// The replicas that went from one node to another and back.
-    #[must_use]
-    pub fn to_and_fro(&self) -> Vec<(u64, u64, u64)> {
-        let moves = self.moves().into_iter();
-        to_and_fro(moves.map(|moved| (moved.range, moved.from, moved.to)))
+    /// How many replicas went from one node to another and later back.
+    ///
+    /// The policy moves none to and fro. One goes back where the rebalancer had one replica too many
+    /// moved: it gave up a move whose change went on (its patience is 2 s, D-NNN), and the change was
+    /// done all the same. The leader says then that none is in flight, and nobody asks it for the
+    /// voters, so for up to three rounds the rebalancer has the ones that meta still names. It counts the
+    /// replica where it was, and has another one moved between nodes that are even already. After
+    /// that one goes back, the one of the lowest range. All 37 in 536 runs were so (52118960966).
+    ///
+    /// # Errors
+    ///
+    /// The first that went back without a move before it, of the same range or between the same two
+    /// nodes, that was given up while its change went on and that was done all the same.
+    pub fn went_back(&self) -> Result<usize, String> {
+        let (moves, changes) = (self.moves(), self.changes());
+        let done_all_the_same = |moved: &Moved, until: Instant| {
+            let Some((given_up, RebalancePhase::Abandoned)) = moved.ended else {
+                return false;
+            };
+            changes.over.iter().any(|over| {
+                over.range == moved.range
+                    && over.completed
+                    && over.taken <= given_up
+                    && (given_up..=until).contains(&over.at)
+            })
+        };
+        let mut went = 0;
+        for (index, back) in moves.iter().enumerate() {
+            let ends = |moved: &Moved| [moved.from, moved.to];
+            let there = |moved: &&Moved| [moved.to, moved.from] == ends(back);
+            let mut before = moves[..index].iter().filter(there);
+            if !before.clone().any(|moved| moved.range == back.range) {
+                continue;
+            }
+            went += 1;
+            let of_it = moves[..index]
+                .iter()
+                .filter(|moved| moved.range == back.range);
+            if !before
+                .chain(of_it)
+                .any(|moved| done_all_the_same(moved, back.began))
+            {
+                return Err(format!(
+                    "a replica goes back, and no move that was given up explains it: {back:?}"
+                ));
+            }
+        }
+        Ok(went)
+    }
+
+    /// Whether another rebalancer took over from the one that the shape struck: [`AT_ONCE`] changes
+    /// were in flight then, each was over within the bound on a move, and the next office began
+    /// something.
+    ///
+    /// # Errors
+    ///
+    /// The first of these that is not so.
+    pub fn taken_over(&self) -> Result<(), String> {
+        let Some(struck) = self.struck else {
+            return Err("nobody was struck".into());
+        };
+        let found = self.changes().in_flight(struck.at);
+        if found.len() != AT_ONCE {
+            return Err(format!(
+                "{} changes were in flight at {struck:?}",
+                found.len()
+            ));
+        }
+        let late = |over: &Option<Instant>| over.is_none_or(|over| over > struck.at + MOVE_BOUND);
+        if let Some((range, over)) = found.iter().find(|(_, over)| late(over)) {
+            return Err(format!(
+                "range {range}: the change in flight at {struck:?} was over at {over:?}"
+            ));
+        }
+        let offices = self.offices();
+        let mut later = offices.iter().filter(|office| office.began > struck.at);
+        let acts = later.any(|office| office.first.is_some());
+        let why = || format!("no office after {struck:?} began anything: {offices:?}");
+        acts.then_some(()).ok_or_else(why)
     }
 
     /// How many changes of voters went with the leader that had taken them (D-032).
@@ -470,8 +545,8 @@ impl Grown {
     }
 
     /// Every check of the range layer and of Raft; the cap on moves; rest, `bound` after the last
-    /// thing that was done to the cluster, with leaders and replicas spread evenly; and an end for
-    /// each move and each change of voters.
+    /// thing that was done to the cluster, with leaders and replicas spread evenly; an end for each
+    /// move and each change of voters; and no replica that goes back but for the one known reason.
     ///
     /// # Errors
     ///
@@ -490,6 +565,7 @@ impl Grown {
             return Err(said(format!("a move has no end: {open:?}")));
         }
         Changes::of(&self.records).verdict().map_err(said)?;
+        self.went_back().map_err(said)?;
         rests(&self.records, ALL, [self.began, self.calm], bound).map_err(said)?;
         let held = self.replicas();
         let apart = || {

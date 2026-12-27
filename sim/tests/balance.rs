@@ -230,13 +230,51 @@ fn a_move_to_a_node_that_crashes_has_an_end() {
     }
 }
 
-/// The node that leads range 0 is cut off with moves open. It says that it gives them up, and the
-/// next rebalancer goes on.
+/// Range 0's leader goes with four changes in flight, as `shape` says. Another node's rebalancer takes
+/// over: it finds them, counts them, and goes on once they are over. Beside what every run is asked,
+/// each change is over within the bound on a move, and the next office begins something.
+fn another_takes_over(shape: grown::Shape) {
+    let runs = sweep(grown_share(), |seed| {
+        let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let struck = report.struck.expect("the office is struck");
+        let in_flight = report.changes().in_flight(struck.at);
+        let over = in_flight
+            .values()
+            .map(|over| over.map(|over| over.duration_since(struck.at).as_millis()));
+        println!(
+            "O {shape:?} {seed} settled {:?} moves {} given up {} back {:?} struck {} over {:?}",
+            report.settled_in().map(|after| after.as_millis()),
+            report.moves().len(),
+            report.abandoned(),
+            report.went_back(),
+            struck.at.as_nanos() / 1_000_000,
+            over.collect::<Vec<_>>(),
+        );
+        report.check(GROWN_BOUND)?;
+        let said = |what| format!("seed {seed}: {what}");
+        report.taken_over().map_err(said)
+    });
+    verdict(&runs).expect("another rebalancer takes over, and the cluster rests");
+}
+
+/// It is cut off, and goes on as the old office until it learns that it leads no more. Then it says
+/// that it gives its moves up.
 #[test]
 fn an_office_that_ends_leaves_no_move_without_an_end() {
-    struck(grown::Shape::Office, |report| {
-        report.struck_move().is_some()
-    });
+    another_takes_over(grown::Shape::Office);
+}
+
+/// It crashes and stays away. Nobody says how its moves end.
+#[test]
+fn a_rebalancer_that_crashes_leaves_no_change_without_an_end() {
+    another_takes_over(grown::Shape::Crash);
+}
+
+/// It crashes and is back within half a second. It knows nothing of its moves then, and may lead range
+/// 0 again.
+#[test]
+fn a_rebalancer_that_is_soon_back_finds_what_it_had_begun() {
+    another_takes_over(grown::Shape::Back);
 }
 
 /// `RebalancerIgnoresTheCap`: nothing in flight counts, so every round fills every slot, and the
