@@ -375,8 +375,10 @@ fn no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server() {
         let put = records
             .iter_mut()
             .find_map(|record| match &mut record.event {
-                TraceEvent::MessageSent { payload: sent, .. } if !ananke_shard::is_ranged(sent) => {
-                    *sent = payload.clone();
+                TraceEvent::MessageSent { payload: sent, .. }
+                    if !ananke_shard::is_ranged(sent.bytes()) =>
+                {
+                    *sent = payload.clone().into();
                     Some(())
                 }
                 _ => None,
