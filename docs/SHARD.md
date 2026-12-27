@@ -1009,7 +1009,7 @@ committed, and applies it before it is removed or installed (below).
 
 **The overlap rule (Q27).** A snapshot is installed on a node only if its span overlaps
 no other initialised replica there; otherwise it is refused and asked for again later.
-After a merge there are two exceptions (§6).
+After a merge the replica of a range that has ended gives way (§6).
 It keeps one owner per key per node (check 8 of §8). Without it, a lagging replica of P
 that still covers `[key, end)` applies P's entries below `s`, which write right-half
 keys over the newer state R's snapshot put there (§10, `SnapshotOverlapsReplica`). The
@@ -1307,9 +1307,15 @@ volatile that a restart needs: restarted, it re-applies up to `m − 1` and stal
 To be fed, it answers L's AppendEntries as a placeholder does (§5), with a rejection
 hinting index 1, an echo of zero and incarnation 0, and grants no vote while it waits.
 The snapshot's span `[a, b)` overlaps this node's replica of R where that replica is
-initialised below `f`. The overlap rule has an exception for it: a snapshot of L at or
-above `m` replaces the replica of R that L's log merged at `m` (Q27). There is a second
-one, below. The node's mark of R becomes *never* before the switch of either (D-211).
+initialised below `f`. The overlap rule has an exception for it (Q27, D-NNN). The
+descriptor of a range other than R that holds R's start key, at a generation above that
+of the node's R, proves that R has ended, and a snapshot with such a descriptor replaces
+that R. A snapshot of L at or above `m` always has one. The install first has R's core
+and holds both spans. The node's mark of R becomes *never* (D-211), and then one switch
+puts the snapshot in the place of L's old table and span, R's table and R's whole span.
+The trace has `RangeRemoved { cause: replaced }` for R before L's new descriptor, and a
+client that waits at R is told of L. No leader streams a checkpoint from before its
+range's last merge, since the log behind it would lead a node without R to `m`.
 The stall is chosen over refusing the whole node as RAFT.md §3 refuses a store, which
 with one engine per node would quarantine every replica on it (D-035) although nothing
 was lost (Q24).
@@ -1318,10 +1324,10 @@ was lost (Q24).
 `k` or below it. A node that was cut off all the while has a frozen R, and the snapshot
 of L that it gets now ends before R begins, so it leaves R there. The new right half
 would overlap that R, and the overlap rule would refuse each of its snapshots. No
-collector could help either: the node is a voter of the new range. So there is a second
-exception. A snapshot of any other range that holds R's start key, at a generation above
-that of the node's R, replaces that R too. A range holds its start key as long as it
-lives, so R has ended by then. It does not replace a frozen R that the node's own
+collector could help either: the node is a voter of the new range. The same proof serves
+here. The new range holds R's start key, at a generation above that of the node's R, and
+a range holds its start key as long as it lives, so R has ended by then. But a snapshot
+of a range other than L does not replace a frozen R that the node's own
 initialised replica of L may still need, which is one below `h` or `Merging` with it,
 unless the same snapshot replaces that replica too. That replica applies the merge
 itself, gets a snapshot of L first, or is collected (Q27, D-208).
@@ -1569,8 +1575,12 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    up after its install (D-166). At `s`'s own generation the state may be another one, since
    only a merge's entries move it there: `s` can have left a frozen range, and it hears of no
    thaw (D-259). Applied means committed, so that is proof `C_new` committed. For a range
-   that was merged into another one there is a second proof, from that range's descriptor
-   (§6, D-208). Until then its state stays: `s` can be the one server that is able to finish
+   that was merged into another one there is a second proof, from the descriptor of the
+   range that holds X's start key now (§6, D-208, D-NNN). `s` asks that range's leader in
+   the same way. The answer has to leave `s` out, to hold X's start key and to be at a
+   generation above that of `s`'s replica, and it is no proof while a replica of another
+   range on `s` may still need X's frozen one. The mark then goes to *never*, and
+   `RangeRemoved` has the cause `ended`. Until then its state stays: `s` can be the one server that is able to finish
    the change (RAFT.md §1, D-213), and a truncation that
    reverts `C_new` makes it a voter again. A replica emptied early is a placeholder on
    its node, which a leader of X re-seeds (§5), and what it had promised would be gone:
@@ -2601,6 +2611,15 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   new leader of L is elected from nodes 2 and 3 with L `Merging` and no entry of the
   attempt after `MergeBegin` in L's log. The scenario asserts per seed that a new leader
   of L took office with L `Merging`.
+- `sim/merge/{across,moved,resplit}.rs` (D-NNN), directed, every seed: node 3 is away
+  while L takes R in, and comes back once L's leader has cut its log past `m`. In three
+  shapes: it holds R frozen, and L's snapshot feeds it; it had left L and R before and has
+  old replicas of both, and stays outside or is taken in again; or it holds R frozen and L
+  was split again, at the old boundary or below it, so that on half the seeds the new
+  range's snapshot comes first. Each run asserts per seed the cause of R's `RangeRemoved`.
+  Where node 3 belongs to the merged range, it leads it and answers a read in each half
+  with what was written meanwhile. Where it stays outside, it answers nobody.
+  `EndedRangeStandsInTheWay` leaves R there in every one of them.
 - `sim/move.rs`, directed, every seed: range X, its log compacted, on nodes 1, 2 and 3,
   moved from 3 to 4, in three shapes: (a) the moment node 3 leaves the configuration in
   force on X's leader, a stayer crashes and a frame-length limit toward node 4 holds
@@ -4240,7 +4259,7 @@ from a fresh take only if its checkpoint predates the range's last split or merg
 snapshot of a merged L at or above `m` replaces the R it merged, and so does one of any
 other range that holds R's start key at a higher generation, unless R is frozen, the
 node's own initialised L is below `h` or `Merging` with it, and the same snapshot does
-not replace that L too (§6, D-208). The leader answers a collector after a round and
+not replace that L too (§6, D-208, D-NNN). The leader answers a collector after a round and
 never by its lease, and the node keeps a mark of the range for good, below which it
 takes no state of it (§5, §7; D-211): a late message has no bound on its age. Trigger:
 after ten maximum election timeouts with no message from a leader of its range, the
