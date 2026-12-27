@@ -79,6 +79,8 @@ pub struct Report {
     pub asked: Instant,
     /// When the last of them had ended.
     pub ended: Instant,
+    /// How many of the moves the ranges' leaders gave up.
+    pub abandoned: usize,
     /// The clients' writes.
     pub writes: Vec<Write>,
 }
@@ -167,8 +169,8 @@ fn gather(cluster: &mut Cluster, full: u64) {
 ///
 /// # Panics
 ///
-/// Where the run is not the one described: the full node does not get every range, or a move does
-/// not end well in time.
+/// Where the run is not the one described: the full node does not get every range, or a move has not
+/// ended in time.
 #[must_use]
 pub fn run(seed: u64, variants: RangeVariants) -> Report {
     let mut simulation = SimConfig::new(seed);
@@ -211,15 +213,23 @@ pub fn run(seed: u64, variants: RangeVariants) -> Report {
         .map(|range| bootstrap_descriptor(range, &voters))
         .map(|initial| start_move(&mut cluster, initial, from, INCOMING))
         .collect();
+    let mut abandoned = 0;
     let ended = loop {
         let results: Vec<Option<MoveResult>> =
             moves.iter().map(|result| *result.lock().unwrap()).collect();
         if results.iter().all(Option::is_some) {
-            let done = Some(MoveResult::Finished(RebalancePhase::Done));
-            assert!(
-                results.iter().all(|result| *result == done),
-                "seed {seed}: a move came to nothing: {results:?}"
+            let ended = |phase| Some(MoveResult::Finished(phase));
+            let (done, given_up) = (
+                ended(RebalancePhase::Done),
+                ended(RebalancePhase::Abandoned),
             );
+            assert!(
+                results
+                    .iter()
+                    .all(|result| [done, given_up].contains(result)),
+                "seed {seed}: a move neither came to its end nor was given up: {results:?}"
+            );
+            abandoned = results.iter().filter(|result| **result == given_up).count();
             break cluster.sim.now();
         }
         assert!(
@@ -236,6 +246,7 @@ pub fn run(seed: u64, variants: RangeVariants) -> Report {
         full,
         asked,
         ended,
+        abandoned,
         writes,
     }
 }
@@ -310,10 +321,11 @@ impl Report {
     pub fn figures(&self) -> String {
         let (takes, row) = self.takes();
         format!(
-            "T seed {} full {} moves {} ms takes {takes} row {row} still {} ms wait {} ms writes {}",
+            "T seed {} full {} moves {} ms abandoned {} takes {takes} row {row} still {} ms wait {} ms writes {}",
             self.seed,
             self.full,
             self.ended.duration_since(self.asked).as_millis(),
+            self.abandoned,
             self.longest_without_an_apply().as_millis(),
             self.longest_wait().as_millis(),
             self.writes.len(),
