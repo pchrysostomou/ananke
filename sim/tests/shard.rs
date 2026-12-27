@@ -3014,8 +3014,8 @@ fn pinned(seed: u64) -> shard::Report {
 /// reading asks for that one, so the run does not wait for it.
 ///
 /// That is the node on which a stream of a snapshot ends with its leader's office
-/// ([`before_offices`]). Where it goes on, this seed's schedule is another one, and the correct node
-/// writes every key in time.
+/// ([`before_offices`]). Where it goes on, this seed's schedule is another one: node 2 wins range 2
+/// at its first try after the heal, and the run passes without any more time.
 // D-268, D-270
 #[test]
 fn seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock() {
