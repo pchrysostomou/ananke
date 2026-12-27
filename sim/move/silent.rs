@@ -253,7 +253,7 @@ impl Silent {
                     if *from != server_addr(OUTGOING) {
                         return Ok(told);
                     }
-                    let answer = RangedResponse::decode(on_the_way[id].clone());
+                    let answer = RangedResponse::decode(on_the_way[id].bytes().clone());
                     if let Ok(answer) = answer
                         && answer.range.get() == META_RANGE
                         && let Reply::Outcome(Outcome::Value(Some(value))) = answer.response.reply

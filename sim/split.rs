@@ -400,7 +400,7 @@ pub struct Report {
 
 /// The range of each snapshot chunk a frame carries.
 fn chunks_in(payload: &Bytes) -> Vec<u64> {
-    crate::raft::messages_of(payload)
+    crate::raft::messages_of(&payload.clone().into())
         .into_iter()
         .filter(|(_, message)| matches!(message, Message::InstallSnapshot { .. }))
         .map(|(range, _)| range)
@@ -443,7 +443,7 @@ impl Report {
         for (at, record) in self.records.iter().enumerate() {
             match &record.event {
                 TraceEvent::MessageSent { id, payload, .. } => {
-                    payloads.insert(*id, payload.clone());
+                    payloads.insert(*id, payload.bytes().clone());
                 }
                 TraceEvent::MessageDelivered { id, to, .. }
                     if crate::raft::server_of(*to) == Some(self.x) =>
@@ -451,7 +451,7 @@ impl Report {
                     let Some(payload) = payloads.get(id) else {
                         continue;
                     };
-                    if crate::raft::messages_of(payload)
+                    if crate::raft::messages_of(&payload.clone().into())
                         .into_iter()
                         .any(|(range, message)| {
                             range == right
@@ -479,7 +479,7 @@ impl Report {
             .filter_map(|record| match &record.event {
                 TraceEvent::MessageSent { to, payload, .. }
                     if crate::raft::server_of(*to) == Some(self.x)
-                        && chunks_in(payload).contains(&range) =>
+                        && chunks_in(payload.bytes()).contains(&range) =>
                 {
                     Some(payload.wire_len())
                 }
@@ -503,7 +503,7 @@ impl Report {
         for record in &self.records {
             match &record.event {
                 TraceEvent::MessageSent { id, payload, .. } => {
-                    payloads.insert(*id, payload.clone());
+                    payloads.insert(*id, payload.bytes().clone());
                 }
                 TraceEvent::MessageDelivered { id, to, .. }
                     if record.at >= healed
@@ -1987,17 +1987,15 @@ impl LateCopy {
                 from: sender,
                 payload,
                 ..
-            } if *sender == from && payload == original => {
-                records
-                    .iter()
-                    .enumerate()
-                    .find_map(|(at, later)| match &later.event {
-                        TraceEvent::MessageDelivered { id: got, to, .. } if got == id => {
-                            Some((copy.from + at, *to))
-                        }
-                        _ => None,
-                    })
-            }
+            } if *sender == from && payload.bytes() == original => records
+                .iter()
+                .enumerate()
+                .find_map(|(at, later)| match &later.event {
+                    TraceEvent::MessageDelivered { id: got, to, .. } if got == id => {
+                        Some((copy.from + at, *to))
+                    }
+                    _ => None,
+                }),
             _ => None,
         })
     }
@@ -3618,7 +3616,7 @@ fn writer_bytes(records: &[TraceRecord], from: usize, to: u64) -> Option<Bytes> 
                 payload,
                 ..
             } if *by == client_addr(UNHELD_WRITER) && *at == server_addr(to) => {
-                Some(payload.clone())
+                Some(payload.bytes().clone())
             }
             _ => None,
         })

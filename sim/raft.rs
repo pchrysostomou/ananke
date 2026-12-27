@@ -2630,7 +2630,7 @@ pub(crate) fn heard(
             TraceEvent::MessageSent {
                 id, from, payload, ..
             } if server_of(*from).is_none() => {
-                if let Some(request) = cluster.decode_request(payload.clone())
+                if let Some(request) = cluster.decode_request(payload.bytes().clone())
                     && let Some(invoked) = sends.get(&(request.client, request.seq))
                 {
                     under_way.insert(*id, (request.client, *invoked));
@@ -9846,7 +9846,7 @@ impl Report {
                 _ => None,
             })
             .collect();
-        let mut pending: Option<&Bytes> = None;
+        let mut pending: Option<&Payload> = None;
         let mut looped = 0;
         for record in self.records.iter().filter(|r| r.at > since) {
             match &record.event {

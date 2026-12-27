@@ -612,7 +612,7 @@ fn sent_of_x(record: &TraceRecord, from: u64, to: u64) -> Option<(&Bytes, Vec<Me
         .into_iter()
         .filter_map(|(range, message)| (range == X).then_some(message))
         .collect();
-    Some((payload, messages))
+    Some((payload.bytes(), messages))
 }
 
 /// What `record` says a leader made of a read of `asker`'s collector for `range`.

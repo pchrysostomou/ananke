@@ -346,7 +346,7 @@ impl Waited {
         let end = self.records.len();
         let answers = |record: &TraceRecord| {
             matches!(&record.event, TraceEvent::MessageSent { to, payload, .. }
-                if *to == server_addr(leader) && says_where(payload))
+                if *to == server_addr(leader) && says_where(payload.bytes()))
         };
         let Some(answer) = self.first(from..end, answers) else {
             return self.fails(format!(
@@ -417,7 +417,7 @@ impl Waited {
         let asks = |record: &&TraceRecord| {
             matches!(&record.event, TraceEvent::MessageSent { from, to, payload, .. }
                 if (*from, *to) == (server_addr(by), server_addr(self.stay))
-                    && asks_for(payload, JOINER))
+                    && asks_for(payload.bytes(), JOINER))
         };
         self.records[part].iter().filter(asks).count()
     }

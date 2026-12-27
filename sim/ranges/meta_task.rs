@@ -144,7 +144,7 @@ fn asked(cluster: &Cluster, node: u64, range: u64, from: usize) -> Vec<Ask> {
             continue;
         };
         if record.node == Some(machine)
-            && let Ok(sent) = RangedRequest::decode(payload.bytes())
+            && let Ok(sent) = RangedRequest::decode(payload.bytes().clone())
             && sent.range == RangeId(range)
             && sent.request.client == meta_client(ServerId(node))
         {
@@ -173,7 +173,7 @@ fn answered(cluster: &Cluster, node: u64, range: u64, from: usize) -> Vec<Reply>
             TraceEvent::MessageSent {
                 id, to, payload, ..
             } if to == server_addr(node) => {
-                if let Ok(sent) = RangedResponse::decode(payload.bytes())
+                if let Ok(sent) = RangedResponse::decode(payload.bytes().clone())
                     && sent.range == RangeId(range)
                     && sent.response.client == meta_client(ServerId(node))
                 {

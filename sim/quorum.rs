@@ -1251,7 +1251,7 @@ impl NodeReport {
                 TraceEvent::MessageSent {
                     id, to, payload, ..
                 } => {
-                    payloads.insert(*id, payload.clone());
+                    payloads.insert(*id, payload.bytes().clone());
                     // The mark, read in **send** order, in both directions. The counters
                     // below are read at delivery, which is where check quorum sees them,
                     // but different delays reorder messages (`SimConfig::max_delay`), so
@@ -2129,7 +2129,7 @@ impl Report {
             }
             match &r.event {
                 TraceEvent::MessageSent { id, payload, .. } => {
-                    payloads.insert(*id, payload.clone());
+                    payloads.insert(*id, payload.bytes().clone());
                 }
                 TraceEvent::MessageDropped {
                     to,
@@ -2152,7 +2152,7 @@ impl Report {
                             hold.writes.entry(operation).or_insert((r.at, None));
                         }
                     }
-                    let Ok(frame) = Frame::decode(payload.bytes().clone()) else {
+                    let Ok(frame) = Frame::decode(payload.clone()) else {
                         continue;
                     };
                     if frame.from.0 != refused {
@@ -2689,7 +2689,7 @@ mod tests {
                 TraceEvent::MessageSent {
                     id, to, payload, ..
                 } if server_of(*to) == Some(cast.leader) => {
-                    let request = Cluster::OneGroup.decode_request(payload.clone())?;
+                    let request = Cluster::OneGroup.decode_request(payload.bytes().clone())?;
                     ((request.client, request.seq) == operation).then_some(*id)
                 }
                 _ => None,

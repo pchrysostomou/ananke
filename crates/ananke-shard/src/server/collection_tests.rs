@@ -2198,7 +2198,7 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
         match record.event {
             TraceEvent::RangesRestated { run, .. } => stated = Some(run),
             TraceEvent::MessageSent { payload, .. } => {
-                if let Ok(read) = CollectionRead::decode(payload.bytes())
+                if let Ok(read) = CollectionRead::decode(payload.bytes().clone())
                     && let Some(run) = stated.take()
                 {
                     assert_eq!(read.asker, ServerId(1));
