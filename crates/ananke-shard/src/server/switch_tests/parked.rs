@@ -6,9 +6,9 @@
 //! every step of it, and after it. Wherever it comes, both ranges go on, and whoever held the core
 //! of R let it go.
 //!
-//! No node proposes a `Merge` yet and a server refuses one from a client, so no cluster can bring
-//! one into a log. Here L's leader is the test, which sends the entry. The attempt that it names is
-//! not L's, so it applies as nothing. What counts is who gets the core of R.
+//! Only a coordinator proposes a `Merge`, and a server refuses one from a client. Here L's leader is
+//! the test, which sends the entry. The attempt that it names is not L's, so it applies as nothing.
+//! What counts is who gets the core of R.
 // D-260: a merge gets the core of R from the `raft` task.
 
 use super::super::collection_tests::dropped_from;
