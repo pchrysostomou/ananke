@@ -48,6 +48,7 @@ pub(crate) fn as_splits_leave_it(nodes: u64, user: u64) -> View {
             .map(|id| (RangeId(id), range.clone()))
             .collect(),
         given_up: BTreeSet::new(),
+        left_alone: BTreeSet::new(),
     }
 }
 
@@ -157,9 +158,10 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
     let quarantined = |range: &RangeView| range.voters.iter().filter(|node| lost(node)).count();
     let waits = |id: &RangeId, range: &RangeView| {
         let mut nodes = view.nodes.iter();
+        let left_alone = range.pending == Some(Pending::HandOver) && view.left_alone.contains(id);
         id.get() > 1
             && range.live
-            && range.pending.is_none()
+            && (range.pending.is_none() || left_alone)
             && !touched.contains(id)
             && range.leader.is_some_and(|leader| !hangs(&leader))
             && nodes.any(|(to, node)| {

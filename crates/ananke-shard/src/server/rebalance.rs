@@ -230,6 +230,7 @@ impl Memory {
                 (Some(0), _) => None,
                 (Some(rounds), _) => {
                     *rounds -= 1;
+                    view.left_alone.insert(*id);
                     Some(Pending::HandOver)
                 }
             };
@@ -775,7 +776,8 @@ mod tests {
     use ananke_storage::{EngineConfig, WriteBatch};
 
     use super::*;
-    use crate::rebalance::RangeView;
+    use crate::movement::PATIENCE;
+    use crate::rebalance::{NodeView, RangeView};
     use crate::summary::ReplicaSummary;
     use crate::system::MetaRecord;
 
@@ -1237,6 +1239,139 @@ mod tests {
         );
         assert_eq!(pending(&mut memory, 5_200, 6, false), None);
         assert!(memory.hand_overs.is_empty());
+    }
+
+    /// The replicas that begin to move at `now`, on five nodes. Range 2 is on nodes 1 to 3. Node 1
+    /// leads it and says whether a change of its voters is in flight, or gives no word if `changing`
+    /// is `None`. Ranges 3 to 6 are on nodes 1, 2 and 5, so that the balance has replicas to take to
+    /// node 4. `lost` is a node that lost its store.
+    fn begins(
+        memory: &mut Memory,
+        now: Instant,
+        lost: Option<ServerId>,
+        changing: Option<bool>,
+    ) -> Vec<Action> {
+        let (mut view, mut answers) = seen(7, false);
+        for id in (1..=5).map(ServerId) {
+            let reseeded = lost == Some(id);
+            let known = NodeView {
+                reseeded,
+                ..NodeView::default()
+            };
+            view.nodes.insert(id, known);
+        }
+        for id in (3..=6).map(RangeId) {
+            let range = RangeView {
+                voters: BTreeSet::from([1, 2, 5].map(ServerId)),
+                leader: Some(ServerId(2)),
+                ..view.ranges[&RANGE].clone()
+            };
+            view.ranges.insert(id, range);
+        }
+        let range = view.ranges.get_mut(&RANGE).expect("range 2");
+        if let Some(changing) = changing {
+            let said = answers.get_mut(&ServerId(1)).expect("node 1's answer");
+            said.replicas[0].changing = changing;
+            range.pending = changing.then_some(Pending::Change);
+        } else {
+            range.leader = None;
+            answers.clear();
+        }
+        memory.settle(&mut view, &answers, now, LIMIT);
+        let known = (&BTreeMap::new(), &BTreeSet::new());
+        memory.moves.settle(&mut view, &answers, known, now, false);
+        let mut step = step(&view, &Settings::default());
+        step.retain(|action| matches!(action, Action::Move { .. }));
+        step
+    }
+
+    /// A task that asked at time zero for the move of range 2 from node 3 to node 4.
+    fn asked_to_move() -> Memory {
+        let mut memory = Memory::new(0, Instant::ZERO);
+        let described = RangeDescriptor {
+            range: RANGE,
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"b"),
+            generation: 1,
+            voters: [1, 2, 3].map(ServerId).to_vec(),
+            state: RangeState::Live,
+        };
+        let (from, to) = (ServerId(3), ServerId(4));
+        memory.moves.ask(&described, from, to, Instant::ZERO);
+        memory
+    }
+
+    /// A task that asked at time zero for a hand-over of range 2 from node 1 to node 2.
+    fn asked_to_hand_over() -> Memory {
+        let mut memory = Memory::new(0, Instant::ZERO);
+        let asked = HandOver {
+            leader: ServerId(1),
+            term: 7,
+            to: Some(ServerId(2)),
+            since: Instant::ZERO,
+            left_alone: None,
+        };
+        memory.asked(RANGE, asked);
+        memory
+    }
+
+    /// Node 3 lost its store, and what the task asked for in range 2 came to nothing. The balance
+    /// waits in the rounds in which range 2 is left alone, and the quarantined replica goes in the
+    /// next one. A move of the balance would take the place that it needs then.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn the_balance_waits_while_a_quarantined_replica_is_left_alone() {
+        let lost = Some(ServerId(3));
+        let goes = Action::Move {
+            range: RANGE,
+            from: ServerId(3),
+            to: ServerId(4),
+        };
+        for (what, mut memory, limit) in [
+            ("a move", asked_to_move(), PATIENCE),
+            ("a hand-over", asked_to_hand_over(), LIMIT),
+        ] {
+            for round in 0..PASSED_OVER {
+                let now = Instant::ZERO + limit + Duration::from_millis(100) * round;
+                let begun = begins(&mut memory, now, lost, Some(false));
+                assert_eq!(begun, [], "round {round} after {what} that was given up");
+            }
+            let now = Instant::ZERO + limit * 2;
+            let begun = begins(&mut memory, now, lost, Some(false));
+            assert_eq!(begun.first(), Some(&goes), "after {what}");
+        }
+    }
+
+    /// The task gave up the move of the quarantined replica, and range 2's leader calls its change
+    /// under way for good, or is silent. Nobody knows when that ends, so the balance goes on.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn the_balance_goes_on_while_the_move_of_a_quarantined_replica_hangs() {
+        for word in [Some(true), None] {
+            let mut memory = asked_to_move();
+            for round in 0..PASSED_OVER * 2 {
+                let now = Instant::ZERO + PATIENCE + Duration::from_millis(100) * round;
+                let begun = begins(&mut memory, now, Some(ServerId(3)), word);
+                assert_ne!(begun, [], "round {round}, the leader says {word:?}");
+            }
+        }
+    }
+
+    /// A range without a quarantined replica holds nothing back in the rounds in which it is left
+    /// alone, whatever came to nothing there.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn the_balance_goes_on_while_any_other_range_is_left_alone() {
+        for (what, mut memory, limit) in [
+            ("a move", asked_to_move(), PATIENCE),
+            ("a hand-over", asked_to_hand_over(), LIMIT),
+        ] {
+            for round in 0..PASSED_OVER {
+                let now = Instant::ZERO + limit + Duration::from_millis(100) * round;
+                let begun = begins(&mut memory, now, None, Some(false));
+                assert_ne!(begun, [], "round {round} after {what} that was given up");
+            }
+        }
     }
 
     /// The word of a hand-over that another rebalancer asked for is under way from the round in

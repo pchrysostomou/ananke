@@ -264,6 +264,7 @@ impl Moves {
                     *rounds -= u32::from(quiet);
                     if !changes(range.pending) {
                         range.pending = Some(Pending::HandOver);
+                        view.left_alone.insert(*id);
                     }
                     true
                 }

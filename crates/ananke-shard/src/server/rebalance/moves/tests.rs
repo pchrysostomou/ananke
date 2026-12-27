@@ -143,6 +143,14 @@ impl Round {
             given_up && view.ranges.contains_key(&RANGE),
             "the policy hears which places are kept for a move that was given up"
         );
+        let stands = moves.asked.get(&RANGE).map(|moved| moved.stands);
+        let left_alone = matches!(stands, Some(Stands::LeftAlone(_)));
+        let under_way = view.ranges.get(&RANGE).map(|seen| changes(seen.pending));
+        assert_eq!(
+            view.left_alone.contains(&RANGE),
+            left_alone && under_way == Some(false),
+            "and which ranges are left alone after one"
+        );
         (view.ranges.remove(&RANGE), asked, next)
     }
 }

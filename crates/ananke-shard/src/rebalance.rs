@@ -137,6 +137,11 @@ pub struct View {
     /// flight. Such a move has its place still, and nobody knows for how long.
     // PROPOSED(D-NNN)
     pub given_up: BTreeSet<RangeId>,
+    /// The ranges that the task leaves alone for some rounds more, after a move or a hand-over of
+    /// theirs that came to nothing. Nothing is under way there, and the policy hears of it as of a
+    /// [`Pending::HandOver`]. The task counts the rounds, so this has an end.
+    // PROPOSED(D-NNN)
+    pub left_alone: BTreeSet<RangeId>,
 }
 
 impl View {
@@ -401,14 +406,16 @@ impl<'a> Plan<'a> {
     /// The ranges that may be acted on, by id: none of ranges 0 and 1, none that is merging or
     /// frozen, none with something under way, and none whose leader is unknown.
     fn free(&self) -> impl Iterator<Item = (RangeId, &'a RangeView, ServerId)> {
+        self.led().filter(|(_, range, _)| range.pending.is_none())
+    }
+
+    /// Those, and the ones with something under way that this step did not begin.
+    fn led(&self) -> impl Iterator<Item = (RangeId, &'a RangeView, ServerId)> {
         let view = self.view;
         view.ranges.iter().filter_map(|(id, range)| {
             let leader = range.leader?;
-            let free = !id.is_system()
-                && range.live
-                && range.pending.is_none()
-                && !self.taken.contains(id);
-            free.then_some((*id, range, leader))
+            let led = !id.is_system() && range.live && !self.taken.contains(id);
+            led.then_some((*id, range, leader))
         })
     }
 
@@ -431,12 +438,19 @@ impl<'a> Plan<'a> {
     }
 
     /// Whether a range with at least `least` quarantined replicas waits for a node that is full and
-    /// will have room again. A range that no node can take waits for nothing. Neither does one whose
-    /// leader [`hangs`](Self::hangs), since that can last for good and would hold back everything.
+    /// will have room again, or for the end of the rounds in which the task leaves it alone
+    /// ([`View::left_alone`]). A range that no node can take waits for nothing. Neither does one whose
+    /// leader [`hangs`](Self::hangs), since that can last for good and would hold back everything, nor
+    /// one with a move that was given up and is not known to have ended.
     // PROPOSED(D-NNN)
     fn quarantined_wait(&self, least: usize) -> bool {
         let on_one = |node: &&ServerId| self.view.nodes.get(node).is_some_and(|node| node.reseeded);
-        self.free().any(|(_, range, leader)| {
+        let waits = |(id, range, _): &(RangeId, &RangeView, ServerId)| match range.pending {
+            None => true,
+            Some(Pending::HandOver) => self.view.left_alone.contains(id),
+            Some(_) => false,
+        };
+        self.led().filter(waits).any(|(_, range, leader)| {
             range.voters.iter().filter(on_one).count() >= least
                 && !self.hangs(leader)
                 && self.emptiest_without(range).is_some()
@@ -905,6 +919,7 @@ mod tests {
             ]
             .into(),
             given_up: BTreeSet::new(),
+            left_alone: BTreeSet::new(),
         };
         assert_eq!(View::of(&nodes, &meta, &answers), expected);
     }
