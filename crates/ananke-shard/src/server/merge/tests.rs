@@ -162,6 +162,7 @@ fn applied_commands(start: Start, commands: Vec<Command>) -> Left {
                 TraceEvent::RangeSubsumed { .. }
                     | TraceEvent::RangeMergeAborted { .. }
                     | TraceEvent::RangeUnfrozen { .. }
+                    | TraceEvent::RangeMergeStalled { .. }
                     | TraceEvent::RangeDescriptor { .. }
                     | TraceEvent::RaftApply { .. }
                     | TraceEvent::RaftServerFailed { .. }
@@ -207,6 +208,8 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
         local: Queue::new(),
         snaps: Queue::new(),
         engine_dir: PathBuf::from("/n1"),
+        base_dir: PathBuf::from("/n1"),
+        placeholders: Arc::default(),
         node_variants: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
         cores: Variants::default(),
@@ -641,11 +644,11 @@ fn a_merge_that_fails_a_check_ends_its_attempt_as_an_abort_does() {
     );
 }
 
-/// Where every check passes the apply fails before it writes anything, and says why: no node can
-/// take a range in yet.
+/// Where every check passes on a node that has no R, L stands still before the entry: nothing is
+/// written, and the trace says so once, also where a second copy stands behind the first.
 // D-260: `Merge` too.
 #[test]
-fn a_merge_that_passes_every_check_is_an_error_and_writes_nothing() {
+fn a_merge_that_passes_every_check_writes_nothing_where_the_node_has_no_r() {
     let taken = RangeDescriptor {
         range: RangeId(OTHER),
         start: user_key(b"k5"),
@@ -659,12 +662,15 @@ fn a_merge_that_passes_every_check_is_an_error_and_writes_nothing() {
             index: BEGUN,
         },
     };
-    let left = applied(Start::at(RangeState::Live), &[begin(), merge(taken, FIRST)]);
-    let stopped = |event: &TraceEvent| {
-        matches!(event, TraceEvent::RaftServerFailed { reason, .. }
-            if reason.contains(&format!("takes in range {OTHER}")))
-    };
-    assert!(left.said.last().is_some_and(stopped), "{:?}", left.said);
+    let entry = || merge(taken.clone(), FIRST);
+    let left = applied(Start::at(RangeState::Live), &[begin(), entry(), entry()]);
+    let mut expected = said(HERE, FIRST, &begin(), Some((None, here(merging(FIRST)))));
+    expected.push(TraceEvent::RangeMergeStalled {
+        range: HERE.get(),
+        right: OTHER,
+        index: FIRST + 1,
+    });
+    assert_eq!(left.said, expected);
     assert_eq!(left.held, Some(here(merging(FIRST))));
     assert_eq!((left.records, left.applied), (Vec::new(), FIRST));
 }

@@ -505,6 +505,16 @@ pub enum RangeVariant {
     /// count, for the runs that were found on it.
     // D-255: a replica that stands in the way of a new one is asked about at once.
     ReplicaInTheWayWaits,
+    /// A node that merges ranges whose replicas differ: `Merge` asks for no voter set, neither of
+    /// L's configuration nor of R's (SHARD.md §6, §10).
+    // D-NNN: the node's half; the coordinator's comes with `COMPLETES`.
+    MergeDivergentReplicas,
+    /// A node that takes R in whatever its own R has applied (SHARD.md §6, §10).
+    // D-NNN: the node's half; the coordinator's comes with `COMPLETES`.
+    MergeBeforeRightApplied,
+    /// A merged range at one generation above L's, whatever R's is (SHARD.md §1, §6, §10).
+    // D-NNN
+    MergeTakesLeftGeneration,
 }
 
 impl RangeVariant {
@@ -556,6 +566,9 @@ impl RangeVariant {
         RangeVariant::RebalancerIgnoresLeaders,
         RangeVariant::MergesByHand,
         RangeVariant::ReplicaInTheWayWaits,
+        RangeVariant::MergeDivergentReplicas,
+        RangeVariant::MergeBeforeRightApplied,
+        RangeVariant::MergeTakesLeftGeneration,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -648,6 +661,9 @@ impl RangeVariant {
             RangeVariant::MergesByHand => 1 << 45,
             // D-255
             RangeVariant::ReplicaInTheWayWaits => 1 << 46,
+            RangeVariant::MergeDivergentReplicas => 1 << 48,
+            RangeVariant::MergeBeforeRightApplied => 1 << 49,
+            RangeVariant::MergeTakesLeftGeneration => 1 << 50,
         }
     }
 
@@ -677,7 +693,10 @@ impl RangeVariant {
             | RangeVariant::SplitNotAtomicWithDescriptor
             | RangeVariant::SplitCreatesRightOnNonVoter
             | RangeVariant::MoveNeverRetried
-            | RangeVariant::RebalancerIgnoresLeaders => true,
+            | RangeVariant::RebalancerIgnoresLeaders
+            | RangeVariant::MergeDivergentReplicas
+            | RangeVariant::MergeBeforeRightApplied
+            | RangeVariant::MergeTakesLeftGeneration => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -756,6 +775,9 @@ impl RangeVariant {
             RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
             RangeVariant::MergesByHand => "MergesByHand",
             RangeVariant::ReplicaInTheWayWaits => "ReplicaInTheWayWaits",
+            RangeVariant::MergeDivergentReplicas => "MergeDivergentReplicas",
+            RangeVariant::MergeBeforeRightApplied => "MergeBeforeRightApplied",
+            RangeVariant::MergeTakesLeftGeneration => "MergeTakesLeftGeneration",
         }
     }
 }
@@ -906,7 +928,7 @@ mod tests {
         // D-230's one for an answer without a route, D-251's four for a placeholder's
         // vote, and D-255's one for a replica in the way of a new one, none of them §10's.
         // Neither is D-261's one, by which a run carries a merge out by hand.
-        assert_eq!(RangeVariant::BUGS.len(), 46);
+        assert_eq!(RangeVariant::BUGS.len(), 49);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -919,7 +941,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 21, "§10's twenty-one built so far");
+        assert_eq!(counted, 24, "§10's twenty-four built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's

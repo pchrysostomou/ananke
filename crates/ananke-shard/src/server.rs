@@ -532,6 +532,10 @@ struct Replica {
     reads_high_water: usize,
     /// The client work whose step is being driven now.
     in_flight: Option<InFlight>,
+    /// The descriptor of the range that took this one in, and the index that this one was frozen at:
+    /// from the switch of the merge until the core goes ([`ServerHost::refuse_waiting`]).
+    // D-NNN
+    taken_by: Option<(RangeDescriptor, Index)>,
 }
 
 impl Replica {
@@ -545,6 +549,7 @@ impl Replica {
             next_read: 0,
             reads_high_water: 0,
             in_flight: None,
+            taken_by: None,
         }
     }
 
@@ -1383,6 +1388,39 @@ impl<E: Environment> ServerHost<E> {
         record.retain(|_, places| places.forget(gone));
         if !record.is_empty() {
             lock(&self.left_records).keep(range, record);
+        }
+    }
+
+    /// Refuses whoever still waits here for a range that a merge has taken in, with the descriptor
+    /// of the range that has its keys now. Nobody else tells them: a copy of a write that this
+    /// replica proposed gets no answer from this node ([`Self::refuse_unheld`]), so its client would
+    /// ask here for nothing.
+    ///
+    /// The refusal is final ([`once::is_final`]), and it is true of what waits above the freeze: an
+    /// entry there takes effect on no replica. An entry up to the freeze was answered as it applied
+    /// here. If one still waits, a snapshot brought what stands there. That can be its effect, so
+    /// nothing is said of it. A read has no effect, and every one is refused.
+    ///
+    /// A replica that a collection ends has nobody to name, and its clients hear nothing.
+    // D-NNN
+    fn refuse_waiting(&self, range: RangeId, replica: &mut Replica) {
+        let Some((by, frozen_at)) = replica.taken_by.take() else {
+            return;
+        };
+        let writes = replica.pending.split_off(&(frozen_at + 1)).into_values();
+        let writes = writes.map(|waiting| (waiting.from, waiting.client, waiting.seq));
+        let reads = std::mem::take(&mut replica.reads).into_values();
+        let reads = reads.map(|read| (read.from, read.request.client, read.request.seq));
+        for (to, client, seq) in writes.chain(reads) {
+            self.env.trace(TraceEvent::RangeUnheldAnswered {
+                range: range.get(),
+                client,
+                seq,
+                creating: false,
+                descriptors: vec![(by.range.get(), by.generation)],
+            });
+            let descriptors = vec![by.encode()];
+            self.answer_later(range, to, client, seq, Reply::RangeMismatch { descriptors });
         }
     }
 
@@ -2683,7 +2721,9 @@ impl<E: Environment> Host for ServerHost<E> {
             };
             if removed {
                 if let Some(replica) = lock(&self.replicas).remove(range) {
-                    self.keep_record(*range, core, &mut lock(&replica));
+                    let mut replica = lock(&replica);
+                    self.refuse_waiting(*range, &mut replica);
+                    self.keep_record(*range, core, &mut replica);
                 }
                 if let Some(quiet) = &self.quiet {
                     lock(quiet).forget(*range);
@@ -3326,9 +3366,17 @@ struct ServerApplier<E: Environment> {
     /// variant a split's apply reads it on a user range that the re-seed made without one.
     // D-225
     configured: Arc<BTreeMap<RangeId, RangeDescriptor>>,
-    /// The ranges whose `Merge` failed here, each with the entry's index. Only this task looks here.
-    // D-260: the entry applies, but for its body.
+    /// The ranges that stand still at a `Merge`, each with the entry's index: this node could not
+    /// take R in, or the apply failed. Only this task looks here. It is not on the disk, so a start
+    /// comes to the entry once more.
+    // D-NNN: the entry applies.
     failed_merges: Mutex<BTreeMap<RangeId, Index>>,
+    /// Where the marks of the ranges that this node has left are written.
+    // D-NNN: a merge raises R's.
+    base_dir: PathBuf,
+    /// Shared with the host: a range that a merge took in is none of its placeholders.
+    // D-NNN
+    placeholders: Arc<Mutex<BTreeSet<RangeId>>>,
 }
 
 impl<E: Environment> ServerApplier<E> {
@@ -4379,12 +4427,28 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     }
                 } else if let Some(entry_of_merge) = &state_entry {
                     match self
-                        .change_state(range, entry.index, entry_of_merge, &store)
+                        .change_state(range, entry.index, entry_of_merge, &store, owed.is_some())
                         .await
                     {
-                        Ok((effect, outcome)) => {
+                        Ok(Some((effect, outcome))) => {
+                            // The word for R's core is the `snapshot` task's, once it has let go
+                            // of what it alone keeps of R.
+                            // D-NNN
+                            let left = |right: &RangeId| !lock(&self.stores).contains_key(right);
+                            if let Some(owed) = owed.take_if(|owed| left(&owed.right())) {
+                                self.snaps.push(SnapJob::TakenIn(owed.taken_in()));
+                                // L's leader tells the meta range, as after a change of the voters.
+                                descriptor_changed = true;
+                            }
                             meta_effect = Some(effect);
                             outcome
+                        }
+                        // This node cannot take R in. L stands still here until a snapshot has the
+                        // entry, and what comes behind it does not apply.
+                        // D-NNN
+                        Ok(None) => {
+                            lock(&self.failed_merges).insert(range, entry.index);
+                            return;
                         }
                         // Where a core is held for the entry, the `raft` task waits for the word
                         // that ends the hold, and the error goes with it.
@@ -5978,6 +6042,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     env.spawn("apply", {
         let applier = ServerApplier {
             failed_merges: Mutex::default(),
+            base_dir: base_dir.clone(),
+            placeholders: placeholders.clone(),
             env: env.clone(),
             id,
             id_block,
@@ -6713,6 +6779,8 @@ pub(crate) async fn split_tried<E: Environment>(
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
         failed_merges: Mutex::default(),
+        base_dir: PathBuf::from("/n1"),
+        placeholders: Arc::default(),
         env: env.clone(),
         id: by.id,
         sock: Arc::new(sock),
@@ -6769,6 +6837,8 @@ pub(crate) async fn take_made<E: Environment>(
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
         failed_merges: Mutex::default(),
+        base_dir: PathBuf::from("/n1"),
+        placeholders: Arc::default(),
         env,
         id: ServerId(1),
         sock,
@@ -7065,6 +7135,8 @@ mod tests {
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
                     failed_merges: Mutex::default(),
+                    base_dir: PathBuf::from("/n1"),
+                    placeholders: Arc::default(),
                     env: env.clone(),
                     id,
                     sock: Arc::new(sock),
@@ -10334,6 +10406,8 @@ mod tests {
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
                     failed_merges: Mutex::default(),
+                    base_dir: PathBuf::from("/n1"),
+                    placeholders: Arc::default(),
                     env: env.clone(),
                     id: ServerId(1),
                     sock: Arc::new(sock),
@@ -10695,6 +10769,8 @@ mod tests {
                     .expect("a bind");
                 let applier = ServerApplier {
                     failed_merges: Mutex::default(),
+                    base_dir: PathBuf::from("/n1"),
+                    placeholders: Arc::default(),
                     env: env.clone(),
                     id,
                     sock: Arc::new(sock),

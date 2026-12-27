@@ -14,6 +14,8 @@
 use super::super::collection_tests::dropped_from;
 use super::*;
 
+mod taken;
+
 const L: RangeId = X;
 const R: RangeId = RangeId(3);
 
@@ -24,7 +26,7 @@ const BEFORE: Index = 3;
 const MERGE: Index = 5;
 
 /// The last entry of L's log, and that of R's.
-const LAST_OF_L: Index = 6;
+const LAST_OF_L: Index = 7;
 const LAST_OF_R: Index = 5;
 
 /// The last entry of the snapshot of R.
@@ -35,6 +37,9 @@ const OTHER: Duration = Duration::from_millis(10);
 
 /// How many of those points there are. The longest of the other work takes 40 ms.
 const POINTS: u32 = 120;
+
+/// Longer than any of the other work takes.
+const LONGEST: Duration = Duration::from_millis(100);
 
 /// What else wants the core of R, or that of L.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +57,19 @@ enum Other {
     InstallsOfLAndR(Index, bool),
     /// A collection of R.
     CollectionOfR,
+    /// An install of L to a snapshot at the `Merge`.
+    InstallOfL,
+    /// An install of L to a snapshot right below the `Merge`, on which L is in the attempt.
+    InstallOfLBelow,
+}
+
+/// What a run with a `Merge` that can take R in needs beside.
+#[derive(Clone, Debug)]
+struct Attempt {
+    /// Whether the freeze of R has applied on the node. If not, L stands still at the entry.
+    frozen: bool,
+    /// When L had come to the entry while R's hold was another's than the merge's, if it was.
+    met: Arc<Mutex<Option<Instant>>>,
 }
 
 fn left() -> Range {
@@ -86,8 +104,8 @@ fn first_descriptor(range: &Range) -> RangeDescriptor {
 fn log(range: RangeId, from: Index, through: Index) -> Vec<Entry> {
     let command = |index: Index| match (range, index) {
         (L, MERGE) => Command::Merge {
-            right: first_descriptor(&right()).encode(),
-            begun: 2,
+            right: taken::frozen_at(BEFORE).encode(),
+            begun: BEGUN,
             right_index: BEFORE,
         },
         _ => Command::Put {
@@ -180,18 +198,26 @@ fn ready(range: RangeId, at: Index) -> Local {
     })
 }
 
-/// A snapshot of `range` at `at`, which server `by` takes, is all there for `task` to install.
+/// A snapshot of `range` at `at`, which server `by` takes, is all there for `task` to install. It has
+/// the descriptor `held` if one is given.
 async fn streamed(
     env: &SimEnv,
     task: &mut install::Task<SimEnv>,
     range: &Range,
     by: u64,
     at: Index,
+    held: Option<RangeDescriptor>,
 ) -> Local {
     let staged = completed(task, range.id, identity(at));
     let (_, leader) = replica(env, by, range, log(range.id, 0, at), &Queue::new()).await;
     leader.run(job(range.id, 0, at)).await;
     let store = lock(&leader.stores)[&range.id].clone();
+    if let Some(held) = held {
+        let mut state = WriteBatch::new();
+        state.put(store.prefix().descriptor_key(), held.encode());
+        let written = store.engine().write(state, true).await;
+        written.expect("a write");
+    }
     let record = SnapshotRecord {
         last_index: at,
         last_term: TERM,
@@ -211,13 +237,54 @@ async fn streamed(
     ready(range.id, at)
 }
 
+/// The first key and the last of L's span and of R's are each in one range of the node's table, and
+/// not in none or in two: a request for a key is taken by the range that the table names. The watch
+/// of [`both_come`] asks it every 100 µs, before the merge, inside it and after it.
+fn each_key_has_one_range(table: &BTreeMap<RangeId, RangeDescriptor>) {
+    for key in [b"k0", b"k4", b"k5", b"k8"] {
+        let key = user_key(key);
+        let own = table
+            .values()
+            .filter(|one| one.start <= key && key < one.end);
+        let own: Vec<RangeId> = own.map(|one| one.range).collect();
+        assert_eq!(own.len(), 1, "{key:?} is in {own:?}: {table:?}");
+    }
+}
+
 /// What the node has applied of L, and of R where it still has it, once `other` and the `Merge`,
 /// which is sent `after` the start, have both come.
-async fn both_come(env: &SimEnv, other: Other, after: Duration) -> (Index, Option<Index>) {
+async fn both_come(
+    env: &SimEnv,
+    other: Other,
+    after: Duration,
+    attempt: Option<Attempt>,
+) -> (Index, Option<Index>) {
     let local = Queue::new();
-    let (mut host, applier) = holding_both(env, &local).await;
+    let (mut host, mut applier) = holding_both(env, &local).await;
     let proof = dropped_from(env, &mut host, R);
     let mut task = snapshot_task(env, &host, &local);
+    if let Some(attempt) = &attempt {
+        let mut of_r = taken::frozen_at(BEFORE);
+        if !attempt.frozen {
+            of_r.state = RangeState::Live;
+        }
+        taken::in_the_attempt(&host, &mut applier, &mut task, of_r).await;
+        env.clone().spawn("the watch", {
+            let (env, met) = (env.clone(), attempt.met.clone());
+            let (stores, switching) = (host.stores.clone(), host.switching.clone());
+            let table = host.descriptors.clone();
+            async move {
+                for _ in 0..2_000 {
+                    env.clock().sleep(Duration::from_micros(100)).await;
+                    each_key_has_one_range(&lock(&table));
+                    let at_the_entry = lock(&stores)[&L].applied() == MERGE - 1;
+                    if at_the_entry && switching.try_enter(R).is_none() {
+                        lock(&met).get_or_insert(env.clock().now());
+                    }
+                }
+            }
+        });
+    }
     let (mut floor_of_l, mut floor_of_r) = (BEFORE, BEFORE);
     let mut comes = Vec::new();
     match other {
@@ -227,12 +294,22 @@ async fn both_come(env: &SimEnv, other: Other, after: Duration) -> (Index, Optio
             comes.push(ready(R, SNAPSHOT_OF_R));
         }
         Other::CollectionOfR => comes.push(Local::RemovalVerified(proof)),
+        Other::InstallOfL => {
+            comes.push(streamed(env, &mut task, &left(), 2, MERGE, None).await);
+            floor_of_l = MERGE;
+        }
+        Other::InstallOfLBelow => {
+            let held = Some(taken::merging());
+            comes.push(streamed(env, &mut task, &left(), 2, MERGE - 1, held).await);
+            floor_of_l = MERGE - 1;
+        }
         Other::InstallOfR | Other::InstallsOfLAndR(..) => {
             if let Other::InstallsOfLAndR(at, _) = other {
-                comes.push(streamed(env, &mut task, &left(), 2, at).await);
+                comes.push(streamed(env, &mut task, &left(), 2, at, None).await);
                 floor_of_l = at;
             }
-            comes.push(streamed(env, &mut task, &right(), 3, SNAPSHOT_OF_R).await);
+            let held = attempt.as_ref().map(|_| taken::frozen_at(BEFORE));
+            comes.push(streamed(env, &mut task, &right(), 3, SNAPSHOT_OF_R, held).await);
             floor_of_r = SNAPSHOT_OF_R;
         }
     }
@@ -283,6 +360,11 @@ async fn both_come(env: &SimEnv, other: Other, after: Duration) -> (Index, Optio
                     let rest = log(range, floor, last);
                     let _ = inbox.admit(append(&env, range, floor, rest, last));
                 }
+            }
+            if other == Other::InstallOfLBelow {
+                // The merge can be done, and nothing of R left to wait for, before the install that
+                // waits behind it has come to its end.
+                env.clock().sleep(LONGEST).await;
             }
             jobs.close();
             snaps.close();
@@ -344,7 +426,7 @@ fn orders(other: Other) -> std::collections::BTreeSet<Vec<&'static str>> {
         let mut sim = Sim::new(slow_disk());
         let node = sim.add_node();
         let (of_l, of_r) = ran(&mut sim, node, move |env| async move {
-            both_come(&env, other, after).await
+            both_come(&env, other, after, None).await
         });
         let trace = sim.trace();
         let order = told(&trace);
@@ -512,6 +594,7 @@ fn did(merging: bool, has_r: bool, jobs: fn() -> Vec<Vec<Command>>) -> Did {
         TraceEvent::RaftApply { range, index, .. } if *range == L.get() && *index > BEFORE => {
             Some(format!("applied {index}"))
         }
+        TraceEvent::RangeMergeStalled { index, .. } => Some(format!("stalled at {index}")),
         TraceEvent::RaftServerFailed { reason, .. } => Some(format!("failed: {reason}")),
         _ => None,
     });
@@ -544,16 +627,14 @@ fn in_order(told: &[String], what: &[&str]) -> bool {
     what.iter().all(|one| told.any(|other| other == one))
 }
 
-/// Every check of this `Merge` passes: L is in the attempt that the entry names, and the entry has
-/// R's descriptor as the freeze left it. No node can take R in yet, so this one stops at the entry
-/// and says why, once, whatever stands behind it in L's log. Where it holds R's core for the entry,
-/// the word that ends the hold carries the error, and the `raft` task ends with it, as it does
-/// after a collection that failed. Where it has no R the `apply` task traces the error and nothing
-/// ends: L stands still before the entry. Nothing of L applies any more, and R's core is neither
-/// let go nor removed.
-// D-260: the entry applies, but for its body.
+/// Every check that L's replicas share passes: L is in the attempt that the entry names, and the
+/// entry has R's descriptor as the freeze left it. This node cannot take R in: its own R has not
+/// applied the freeze, or it has no R. So L stands still before the entry, and the trace says so
+/// once, whatever stands behind it in L's log. No task ends. Nothing of L applies any more, and R's
+/// core, where it was held for the entry, is let go and not removed.
+// D-NNN: the entry applies.
 #[test]
-fn a_merge_that_would_take_r_in_stops_the_node() {
+fn a_merge_that_cannot_take_r_in_stands_still() {
     for has_r in [true, false] {
         let Did {
             told,
@@ -569,19 +650,20 @@ fn a_merge_that_would_take_r_in_stops_the_node() {
             };
             vec![vec![merge_of(&taken)], vec![put()], vec![put()]]
         });
-        let why = |text: &String| text.contains("takes in range 3");
         assert_eq!(applied, BEFORE, "nothing of L is written: {told:?}");
-        assert_eq!(error.as_ref().is_some_and(why), has_r, "the raft task");
-        let (reason, before) = told.split_last().expect("the trace says why");
-        assert!(reason.starts_with("failed: ") && why(reason), "{told:?}");
-        let of_r = if has_r { vec!["held 3"] } else { Vec::new() };
-        assert_eq!(before, of_r, "it says so once, and nothing else");
+        assert_eq!(error, None, "the raft task goes on");
+        let stalled = format!("stalled at {}", BEFORE + 1);
+        let whole = match has_r {
+            true => vec!["held 3", &stalled, "let go 3"],
+            false => vec![&stalled[..]],
+        };
+        assert_eq!(told, whole, "it says so once, and nothing else");
     }
 }
 
-/// What stands behind a `Merge` that failed applies once the store is past the entry, as an install
-/// of a snapshot that has it leaves it.
-// D-260: the entry applies, but for its body.
+/// What stands behind a `Merge` at which L stands still applies once the store is past the entry, as
+/// an install of a snapshot that has it leaves it.
+// D-NNN: the entry applies.
 #[test]
 fn a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it() {
     crate::install::tests::on_a_node_with_a_disk(|env| async move {
