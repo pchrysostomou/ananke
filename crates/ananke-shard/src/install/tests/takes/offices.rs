@@ -131,7 +131,8 @@ fn a_stream_that_no_office_uses_ends_by_its_time_and_its_checkpoint_goes_with_it
         let opened = leader.sending[&(R2, FOLLOWER)].used;
         offices.set(R2, None);
         take(&env, &store, LEADER_DIR, TAKES[1]).await;
-        let version = |take| Path::new(LEADER_DIR).join(version_name(R2, AT.0, take));
+        let version =
+            |take| Path::new(LEADER_DIR).join(crate::snapshot::version_name(R2, AT.0, take));
         let lasts = leader.unused_for();
         env.clock()
             .sleep_until(opened + lasts - Duration::from_millis(1))
