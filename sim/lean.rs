@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 
-use ananke_env::sim::TraceRecord;
+use ananke_env::sim::{RunHeader, Sim, TraceRecord};
 use ananke_env::{Payload, Said, Summary, TraceEvent};
 use ananke_raft::message::{Frame, Message, SnapshotStatus};
 use ananke_raft::node::SINGLE_GROUP;
@@ -138,6 +138,40 @@ pub fn chosen() -> Option<fn(&Bytes) -> Payload> {
     LEAN.get().then_some(sum_up as fn(&Bytes) -> Payload)
 }
 
+/// Refuses a lean run, for what counts records or looks a number of them back. A lean trace has
+/// no polls, so the same number of records is a longer time in it, and `reader` would see
+/// another part of the run than it sees in a whole trace.
+///
+/// # Panics
+///
+/// Where the run's trace is lean.
+#[track_caller]
+pub(crate) fn refuse(run: &RunHeader, reader: &str) {
+    assert!(!run.is_lean(), "{reader} {COUNTS}");
+}
+
+const COUNTS: &str = "counts the records of a trace, and this trace is lean: it has no polls, so \
+     the same number of records is a longer time in it (D-NNN)";
+
+/// Why a run is stopped at `cap` records, once it has more. The cap is for a whole trace, so the
+/// polls that a lean one leaves out are counted with it: a lean run is refused at the moment at
+/// which the same run with a whole trace is stopped as a runaway, and not later or never.
+pub(crate) fn over_the_cap(sim: &Sim, cap: usize) -> Option<String> {
+    let (len, now) = (sim.whole_trace_len(), sim.now());
+    if len <= cap {
+        return None;
+    }
+    let runaway = format!("runaway: {len} trace records by {now:?}, over the cap of {cap}");
+    if !sim.run_header().is_lean() {
+        return Some(runaway);
+    }
+    let held = sim.trace_len();
+    Some(format!(
+        "refused: the cap of {cap} records {COUNTS}. This one holds {held}, and with its polls \
+         {len} by {now:?}. A lean run needs a bound of its own"
+    ))
+}
+
 /// Where a run's whole trace and its lean one part: they are to have the same records but for
 /// the polls and the messages' bytes, and a summary is to say of each message what the bytes do.
 ///
@@ -258,4 +292,59 @@ fn named_and_senders(frame: &Bytes) -> (Option<u64>, Vec<u64>) {
     };
     let senders = batch.messages.iter().map(|tagged| tagged.frame.from.0);
     (batch.to.map(|server| server.0), senders.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ananke_env::sim::SimConfig;
+    use ananke_env::{Clock, Environment, Instant};
+
+    use super::*;
+
+    /// When a run of one ticking task went over `cap` records, how many its trace held then, and
+    /// what was said of it.
+    fn stopped(lean: Option<fn(&Bytes) -> Payload>, cap: usize) -> (Instant, usize, String) {
+        let mut config = SimConfig::new(7);
+        config.lean = lean;
+        let mut sim = Sim::new(config);
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("ticks", async move {
+            loop {
+                env.clock().sleep(Duration::from_millis(1)).await;
+            }
+        });
+        for _ in 0..1_000 {
+            sim.run_for(Duration::from_millis(5));
+            if let Some(why) = over_the_cap(&sim, cap) {
+                return (sim.now(), sim.trace_len(), why);
+            }
+        }
+        panic!("five seconds of ticks stayed under {cap} records");
+    }
+
+    /// The polls of a run count for its cap. A lean trace has none of them, so by itself it stays
+    /// under the cap here, and it is refused at the same moment all the same.
+    #[test]
+    fn a_lean_run_is_refused_where_a_whole_one_is_a_runaway() {
+        const CAP: usize = 200;
+        let (at, held, runaway) = stopped(None, CAP);
+        assert!(held > CAP, "{held}");
+        let said = format!("runaway: {held} trace records by {at:?}, over the cap of {CAP}");
+        assert_eq!(runaway, said);
+
+        let (lean_at, lean_held, refused) = stopped(Some(sum_up), CAP);
+        assert_eq!(lean_at, at, "{refused}");
+        assert!(lean_held < CAP, "{lean_held} records without the polls");
+        assert!(
+            refused.starts_with(&format!("refused: the cap of {CAP} records {COUNTS}. ")),
+            "{refused}"
+        );
+        assert!(
+            refused.contains(&format!("with its polls {held} by {at:?}. ")),
+            "{refused}"
+        );
+    }
 }

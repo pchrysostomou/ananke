@@ -151,6 +151,31 @@ fn refused(name: &str, run: impl FnOnce()) -> String {
     why.downcast_ref::<String>().expect("words").clone()
 }
 
+/// Two faults wait for a message, and look 2,000 records back for those that are under way when
+/// the wait begins. In a lean run that is a longer time, so the runs could part. They are refused
+/// where the wait begins, before anything is read.
+#[test]
+fn a_watcher_that_looks_records_back_refuses_a_lean_run() {
+    let installs = |fault: &raft::Fault| matches!(fault, raft::Fault::CrashInstalling { .. });
+    let drawn = (0..).map(raft::Schedule::draw);
+    let mut drawn = drawn.filter(|schedule| schedule.faults.iter().any(installs));
+    for (watcher, schedule) in [
+        (
+            "The watch for an install's last chunk",
+            drawn.next().expect("half the seeds"),
+        ),
+        (
+            "The watch for a message that raises a term",
+            raft::Schedule::term_raise_behind_a_step(1),
+        ),
+    ] {
+        let run = || drop(raft::run_with(0, schedule.clone(), Variants::correct()));
+        let said = refused(watcher, || lean(run));
+        let counts = format!("{watcher} counts the records of a trace, and this trace is lean");
+        assert!(said.starts_with(&counts), "{watcher}: {said}");
+    }
+}
+
 /// Each reader that needs more of a message than its summary is asked once.
 #[test]
 fn a_reader_that_needs_the_bytes_refuses_a_lean_trace() {

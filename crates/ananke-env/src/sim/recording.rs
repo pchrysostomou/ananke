@@ -249,6 +249,7 @@ mod tests {
     fn a_check_that_panics_after_the_run_shares_the_reports_trace() {
         let mut report = None;
         let mut at_the_end = String::new();
+        let mut simulators = std::ptr::null();
         let failure = catch_sim_panic(AssertUnwindSafe(|| {
             let mut sim = Sim::new(SimConfig::new(11));
             let node = sim.add_node();
@@ -260,6 +261,7 @@ mod tests {
             sim.run_steps(1);
             at_the_end = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
             let copy = sim.trace();
+            simulators = sim.shared.lock().trace.as_ptr();
             let (header, trace) = sim.finish();
             assert_eq!(trace.to_vec(), copy);
             report = Some((header, trace));
@@ -268,7 +270,8 @@ mod tests {
         .unwrap_err();
         let recording = failure.trace.unwrap();
         let (header, trace) = report.unwrap();
-        assert!(recording.records.shares_with(&trace));
+        assert!(recording.records.shares_with(&trace), "two traces");
+        assert_eq!(trace.as_ptr(), simulators, "finish copied the records");
         assert!(!recording.partial());
         assert_eq!(recording.jsonl().unwrap(), at_the_end);
         let written = header.to_moirae(&trace, &Export::new(&bytes_decoder));

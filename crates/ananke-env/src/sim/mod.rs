@@ -845,6 +845,17 @@ impl Sim {
         self.shared.lock().trace.len()
     }
 
+    /// How many records the trace would hold so far if it were whole. A lean one leaves the
+    /// polls out, and here they are counted. Whatever ends a run at a number of records asks
+    /// for this one: by [`trace_len`](Self::trace_len) a lean run would go on where the same
+    /// run with a whole trace is stopped.
+    // D-NNN
+    #[must_use]
+    pub fn whole_trace_len(&self) -> usize {
+        let st = self.shared.lock();
+        st.trace.len() + st.polls_left_out
+    }
+
     /// A copy of the records from `from` on, and nothing before them: what a
     /// driver watching the run for an event needs, without copying the whole
     /// trace at every look. A `from` past the end gives nothing.
@@ -915,6 +926,8 @@ impl Sim {
             let polls = task.polls_at.1;
             if st.config.lean.is_none() {
                 st.record(Some(node), TraceEvent::TaskPolled { task: id });
+            } else {
+                st.polls_left_out += 1;
             }
             if polls > budget {
                 st.record(

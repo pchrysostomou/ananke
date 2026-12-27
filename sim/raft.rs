@@ -12717,6 +12717,7 @@ fn install_landing(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bo
     if watch.stopped.is_some() {
         return false;
     }
+    crate::lean::refuse(&sim.run_header(), "The watch for an install's last chunk");
     let step = Duration::from_millis(5);
     let mut payloads: BTreeMap<ananke_env::MessageId, Payload> = BTreeMap::new();
     // Only deliveries from here on count: a done-chunk of some earlier stream
@@ -12732,12 +12733,8 @@ fn install_landing(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bo
     while waited < INSTALL_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12790,12 +12787,8 @@ fn install_completed(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
     while waited < INSTALL_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12833,12 +12826,8 @@ fn stream_opened(sim: &mut Sim, watch: &mut Watch, victim: u64, of: u64) -> bool
     while waited < STREAM_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12872,6 +12861,10 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
     if watch.stopped.is_some() {
         return false;
     }
+    crate::lean::refuse(
+        &sim.run_header(),
+        "The watch for a message that raises a term",
+    );
     let mut term = sim
         .trace()
         .iter()
@@ -12892,12 +12885,8 @@ fn term_raise_delivered(sim: &mut Sim, watch: &mut Watch, victim: u64) -> bool {
     while waited < TERM_RAISE_WAIT_BUDGET {
         sim.run_for(TERM_RAISE_STEP);
         waited += TERM_RAISE_STEP;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return false;
         }
         let records = sim.trace_from(scanned);
@@ -12971,12 +12960,8 @@ fn flush_in_flight(sim: &mut Sim, watch: &mut Watch, victim: u64) {
     while waited < FLUSH_WAIT_BUDGET {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return;
         }
         let records = sim.trace_from(scanned);
@@ -13046,12 +13031,8 @@ fn adoption_change(sim: &mut Sim, watch: &mut Watch, victim: u64) {
     while waited < budget {
         sim.run_for(step);
         waited += step;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return;
         }
         if before.is_empty() {
@@ -13124,12 +13105,8 @@ pub(crate) fn advance_with(
         sim.run_for(step);
         left -= step;
         watch.slices += 1;
-        let len = sim.trace_len();
-        if len > TRACE_CAP {
-            watch.stopped = Some(format!(
-                "runaway: {len} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.now()
-            ));
+        if let Some(why) = crate::lean::over_the_cap(sim, TRACE_CAP) {
+            watch.stopped = Some(why);
             return;
         }
         if watch.slices.is_multiple_of(CHECK_EVERY) {

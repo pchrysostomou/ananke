@@ -1518,12 +1518,8 @@ pub fn run_with_of(
     let mut stopped: Option<String> = None;
     let advance = |sim: &mut Sim, duration: Duration, stopped: &mut Option<String>| {
         sim.run_for(duration);
-        if stopped.is_none() && sim.trace_len() > TRACE_CAP {
-            *stopped = Some(format!(
-                "runaway: {} trace records by {:?}, over the cap of {TRACE_CAP}",
-                sim.trace_len(),
-                sim.now()
-            ));
+        if stopped.is_none() {
+            *stopped = crate::lean::over_the_cap(sim, TRACE_CAP);
         }
     };
     advance(&mut sim, schedule.warmup, &mut stopped);
