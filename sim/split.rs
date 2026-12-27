@@ -3517,6 +3517,7 @@ pub fn run_unheld_client(
                 generation: FIRST_GENERATION + 1,
                 voters: (1..=BOOTSTRAP).map(ServerId).collect(),
                 state: ananke_env::RangeState::Live,
+                since: 0,
             });
             report.range = GONE_RANGE;
             LEFT_KEY

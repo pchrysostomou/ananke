@@ -117,6 +117,11 @@ pub const PURPOSE_ABORTS: u64 = 5;
 /// (`ananke_shard`'s `open_splits`), as the descriptor's is.
 // D-262
 pub const PURPOSE_OPEN_SPLITS: u64 = 6;
+/// The purpose of the index at which a range last took its right neighbour in (SHARD.md §6,
+/// step 3). Only a merge writes it, so a range that never merged has none. A server that joins the
+/// range later reads it from the snapshot.
+// D-267
+pub const PURPOSE_MERGED: u64 = 7;
 const NO_VOTE: u64 = u64::MAX;
 
 /// A key under `tenant` and `table`, SPEC §2.6's encoding.
@@ -223,6 +228,14 @@ impl KeyPrefix {
     /// The `prefix / 3 / snapshot` key (RAFT.md §3).
     pub(crate) fn snapshot_key(&self) -> Bytes {
         self.key(PURPOSE_SNAPSHOT, b"snapshot")
+    }
+
+    /// The key of the index at which the range last took its right neighbour in
+    /// ([`PURPOSE_MERGED`]).
+    // D-267
+    #[must_use]
+    pub fn merged_key(&self) -> Bytes {
+        self.key(PURPOSE_MERGED, b"merged")
     }
 
     /// The key the range's descriptor lives under (SHARD.md §1; D-096).

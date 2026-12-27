@@ -28,6 +28,10 @@
 //! An install of L that ends below the `Merge` changes nothing here: every entry before the
 //! `Merge` was handed over already. The new core names them all once more, and the `apply` task
 //! passes over what it has applied, as it does for any job that an install overtook.
+//!
+//! Where the node cannot take R in, L stands still at the `Merge`. What waited behind it is handed
+//! over all the same, and the `apply` task drops it (`ServerApplier::stands_at_a_merge`). The core
+//! that an install past the `Merge` builds names it again.
 // D-260: a merge gets the core of R from the `raft` task.
 
 use std::collections::VecDeque;
@@ -197,14 +201,15 @@ impl<E: Environment> ServerHost<E> {
 /// the hold. It is said when this is dropped, so every way out of the job says it, also where the
 /// replica of L has gone or an install of L went past the entry.
 ///
-/// Both ends of today leave R on the node: the entry took nothing in, or it failed. One that takes
-/// R in needs a third, which is not here yet. It has to consume this without a word and to push
-/// [`install::SnapJob::TakenIn`], whose job says the word after `Task::forget`. Said when this is
-/// dropped, the word would let R's core go with its streams and files still there.
+/// Two ends leave R on the node: the entry took nothing in, or it failed. One that takes R in
+/// consumes this without a word ([`Self::taken_in`]) and pushes [`install::SnapJob::TakenIn`], whose
+/// job says the word after `Task::forget`. Said when this is dropped, the word would let R's core go
+/// with its streams and files still there.
 pub(super) struct Owed {
     local: Queue<Local>,
     right: RangeId,
     result: io::Result<bool>,
+    said: bool,
 }
 
 impl Owed {
@@ -214,7 +219,20 @@ impl Owed {
             local: local.clone(),
             right,
             result: Ok(false),
+            said: false,
         }
+    }
+
+    /// The range whose core is held.
+    pub(super) fn right(&self) -> RangeId {
+        self.right
+    }
+
+    /// The merge took R in. No word is said here: it is the `snapshot` task's, after
+    /// `Task::forget`, which the caller asks for with the range that this returns.
+    pub(super) fn taken_in(mut self) -> RangeId {
+        self.said = true;
+        self.right
     }
 
     /// The job failed with `error`. The word says so, and the `raft` task ends with it, as it does
@@ -226,6 +244,9 @@ impl Owed {
 
 impl Drop for Owed {
     fn drop(&mut self) {
+        if self.said {
+            return;
+        }
         self.local.push(Local::MergeFinished {
             range: self.right,
             result: std::mem::replace(&mut self.result, Ok(false)),

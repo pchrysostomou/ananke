@@ -28,6 +28,7 @@ fn left() -> RangeDescriptor {
         generation: 4,
         voters: three(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -40,6 +41,7 @@ fn right() -> RangeDescriptor {
         generation: 6,
         voters: three(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -196,6 +198,8 @@ fn an_entry_needs_a_plain_configuration_with_its_voters() {
     let whole = RangeDescriptor {
         end: key("z"),
         generation: 7,
+        // D-267: the merge's own generation, below which every write is from before it.
+        since: 7,
         ..left()
     };
     let effect = merge(&merging(), &plain, &merges(), ALL);

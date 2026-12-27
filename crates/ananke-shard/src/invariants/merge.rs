@@ -29,6 +29,8 @@ type Attempt = (u64, u64);
 /// `Subsume` can freeze a range a second time for one attempt.
 type Freeze = (u64, u64);
 
+pub mod applies;
+pub mod fence;
 pub mod proposals;
 
 /// The clauses of check 12. Each keeps its own first violation (D-191).

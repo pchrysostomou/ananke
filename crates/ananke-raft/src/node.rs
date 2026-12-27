@@ -1249,6 +1249,7 @@ async fn incarnation<E: Environment>(
                             | Command::ProbeReplica
                             | Command::NodeSummary
                             | Command::MoveReplica { .. }
+                            | Command::WriteAt { .. }
                     )
                 {
                     // The single-group server hosts no range descriptor, and so no range that

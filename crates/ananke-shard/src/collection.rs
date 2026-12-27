@@ -814,6 +814,8 @@ mod tests {
     use ananke_raft::client::Response;
     use ananke_raft::{Configuration, Input, RaftConfig};
 
+    use crate::merge::{Rules, second_proof};
+
     fn candidate() -> Candidate {
         Candidate {
             descriptor: RangeDescriptor {
@@ -823,6 +825,7 @@ mod tests {
                 generation: 4,
                 voters: vec![ServerId(1), ServerId(2), ServerId(3)],
                 state: RangeState::Live,
+                since: 0,
             },
             node: ServerId(3),
             incarnation: 81,
@@ -839,6 +842,46 @@ mod tests {
                 reply: Reply::Outcome(Outcome::Value(Some(descriptor.encode()))),
             },
         }
+    }
+
+    /// A server left the frozen range R, and R was merged away after that. No leader of R is left who could
+    /// say so, and meta names the range that has its keys. The second proof would let the replica go, which
+    /// is that range's own word (SHARD.md §7, D-208). The collector does not know it yet: it asks nobody
+    /// after meta, and that range's descriptor proves nothing to it. So the replica stays.
+    // D-267: until a collector knows the second proof.
+    #[test]
+    fn a_replica_of_a_range_that_was_merged_away_without_it_stays_as_yet() {
+        let left = Candidate {
+            descriptor: RangeDescriptor {
+                voters: vec![ServerId(1), ServerId(2), ServerId(4)],
+                state: RangeState::Subsumed {
+                    into: 1,
+                    into_start: user_key(b""),
+                    begun: 9,
+                    index: 12,
+                },
+                ..candidate().descriptor
+            },
+            ..candidate()
+        };
+        let heir = RangeDescriptor {
+            range: RangeId(1),
+            start: user_key(b""),
+            generation: 5,
+            state: RangeState::Live,
+            ..left.descriptor.clone()
+        };
+        assert!(
+            second_proof(left.node, &left.descriptor, &heir, &[], Rules::ALL),
+            "the rule would let it go"
+        );
+        let meta = SocketAddr::from(([10, 0, 0, 1], 7000));
+        let mut queries = Queries::new(13, 17);
+        let asked = queries.begin(left.clone(), [meta].into());
+        let asked = asked.expect("meta is asked for the start key");
+        let next = queries.observe(meta, reply(&asked, &heir), |_| Some(meta));
+        assert!(next.is_none(), "nobody is asked after meta");
+        assert_eq!(left.exclusion(&heir, 18), None);
     }
 
     #[test]

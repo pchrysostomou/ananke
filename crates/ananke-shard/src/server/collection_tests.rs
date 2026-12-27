@@ -56,6 +56,7 @@ pub(super) fn described(generation: u64, voters: &[u64]) -> RangeDescriptor {
         generation,
         voters: servers(voters),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -134,6 +135,8 @@ pub(super) async fn server_over(
         local: local.clone(),
         snaps: Queue::new(),
         engine_dir: PathBuf::from(format!("/n{id}")),
+        base_dir: PathBuf::from(format!("/n{id}")),
+        placeholders: Arc::default(),
         node_variants: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
         cores: Variants::default(),
