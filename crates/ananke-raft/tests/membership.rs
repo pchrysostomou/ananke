@@ -4740,7 +4740,7 @@ fn a_stalled_replica_is_fed_a_snapshot_by_a_leader_that_has_every_entry() {
     }
     assert!(
         group.asked.contains(&(s(1), SnapshotAction::Take)),
-        "{:?}",
+        "the leader never takes a snapshot for it: {:?}",
         group.asked
     );
     let (index, term) = (group.cores[&s(1)].applied(), group.cores[&s(1)].term());
