@@ -279,7 +279,8 @@ impl Moves {
                 other => other,
             });
             let found = match led_by(answers, *id) {
-                // Between its last configuration and the commit of it a leader names no ends.
+                // A leader names both ends of a change of one voter for another until it has applied
+                // it. Of any other change it names none.
                 Some((_, said)) if said.changing => match range.pending {
                     Some(Pending::Move { from, to }) => Some(Pending::Move { from, to }),
                     _ => known.or(Some(Pending::Change)),

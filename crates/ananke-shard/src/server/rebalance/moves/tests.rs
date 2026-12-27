@@ -38,6 +38,8 @@ struct Round {
     /// The node that says it leads, and its term.
     leader: Option<(u64, u64)>,
     changing: bool,
+    /// Whether the replicas say that the range is live. One that merges or is frozen is not.
+    live: bool,
     /// The two ends of the change, if the leader names them.
     swaps: Option<(ServerId, ServerId)>,
     /// What the leader answers when it is asked for its descriptor, if it answers.
@@ -57,6 +59,7 @@ impl Round {
             meta: Some(described(5, [1, 2, 3])),
             leader: Some((2, 7)),
             changing: false,
+            live: true,
             swaps: None,
             held: Some(described(5, [1, 2, 3])),
             at: None,
@@ -90,7 +93,7 @@ impl Round {
                 changing: leads && self.changing,
                 swaps: self.swaps.filter(|_| leads && self.changing),
                 handing_over: false,
-                live: true,
+                live: self.live,
             };
             let said = NodeSummary {
                 reseeded: false,
@@ -417,6 +420,42 @@ fn a_change_without_ends_takes_up_a_slot() {
         ..Round::new(200)
     };
     assert_eq!(unnamed.heard(&mut moves), (Some(Pending::Change), vec![]));
+}
+
+/// A range is frozen for a merge while a move of it is open whose request was lost. The task does not
+/// look at that: it asks again in each round, and the leader takes no change of a frozen range. Once
+/// the patience has ended the move is given up, and since no change is in flight it takes up no slot
+/// from then on. The range is left alone for five rounds, of which that one is the first.
+#[test]
+fn a_move_of_a_range_that_is_frozen_is_given_up_and_its_slot_is_free() {
+    let mut moves = begun();
+    let frozen = |now| {
+        let mut held = described(6, [1, 2, 3]);
+        held.state = RangeState::Subsumed {
+            into: 9,
+            into_start: Bytes::new(),
+            begun: 3,
+            index: 4,
+        };
+        Round {
+            live: false,
+            held: Some(held),
+            ..Round::new(now)
+        }
+    };
+    for now in [500, 1_000, 1_500] {
+        assert_eq!(frozen(now).heard(&mut moves), (MOVING, again(2, 6)));
+    }
+    let given_up = ended(RebalancePhase::Abandoned);
+    let free = Some(Pending::HandOver);
+    assert_eq!(frozen(LIMIT).heard(&mut moves), (free, given_up));
+    assert!(!changes(free), "it takes up no slot");
+    for round in 1..u64::from(PASSED_OVER) {
+        let now = LIMIT + 500 * round;
+        assert_eq!(frozen(now).heard(&mut moves), (free, vec![]), "{round}");
+    }
+    assert_eq!(frozen(9_000).heard(&mut moves), (None, vec![]));
+    assert!(moves.asked.is_empty(), "it is forgotten");
 }
 
 /// The three voters that a range has in the view.
