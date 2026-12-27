@@ -943,6 +943,49 @@ fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() 
     assert_eq!(check_14(&trace), Ok(()));
 }
 
+/// The answer that proves a node removed names the splits that X has on record as open with the
+/// leader, and the node's proof has the index and the term of each (SHARD.md §5). An operator's
+/// read of the same descriptor hears the descriptor and nothing else, which is all that a client
+/// reads out of the answer. Under `OpenSplitsUnnamed` that is all the dropped node hears too.
+// D-NNN
+#[test]
+fn a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not() {
+    let unnamed = RangeVariants::of(&[RangeVariant::OpenSplitsUnnamed]);
+    for (variants, named) in [
+        (RangeVariants::correct(), vec![(2, 1), (3, 1)]),
+        (unnamed, Vec::new()),
+    ] {
+        on_a_node(move |env| async move {
+            let before = described(1, &[1, 2, ASKER]);
+            let (mut host, applier) = server_one(&env, &before, &Queue::new()).await;
+            host.range_variants = variants;
+            let sock = listening(&env, ASKER).await;
+            let mut core = dropped();
+            acknowledged(&mut core, 2, 3, now_nanos(&env));
+            apply_committed(&applier, &mut core).await;
+            let store = lock(&host.stores)[&X].clone();
+            let splits = [(7, 2), (8, 3)].map(|(right, index)| OpenSplit {
+                right: RangeId(right),
+                index,
+                term: 1,
+            });
+            let mut record = WriteBatch::new();
+            open_splits::record_into(store.prefix(), &splits, &mut record);
+            let written = store.engine().write(record, true).await;
+            written.expect("the record is written");
+
+            let proof = collected(&env, &host, &mut core, &before, &sock).await;
+            let proof = proof.expect("the dropped node gets a proof");
+            assert_eq!((proof.excluded_at, proof.open), (2, named), "{variants}");
+
+            let operator = request(ASKER, CLIENT, 1, Command::DescribeRange);
+            let heard = served(&env, &host, &mut core, 3, operator, &sock).await;
+            let alone = holding(&described(2, &[1, 2]));
+            assert_eq!(heard, [answer(CLIENT, 1, alone)], "{variants}");
+        });
+    }
+}
+
 /// A change of the range, an operator's or a move's, takes back every collector's descriptor
 /// read the core still holds and refuses each, whether the change names its asker or not. What
 /// the core says of one afterwards answers nobody. Every other read keeps its place: an
