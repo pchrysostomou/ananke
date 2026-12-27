@@ -49948,12 +49948,12 @@ elections, and the run ends 0.34 s after the third is won.
 2. A clock is slow from 500,000 parts per million on. The draw gives 650,000 to 750,000, or 100,000 at most, and with the latter 2 s
    are still nine timeouts. The rate is the one that the run was started with.
 3. A run that ends after 2.2 s cannot say what happens at 5 s. So the driver goes on in steps of 200 ms, and the clients with it,
-   while the check would find a range late, or while a range that serves the clients has completed no write, and each such range has
-   time left by rule 1. If the check finds anything of a range without time left, the run ends at once and fails, as before.
+   while the check finds a range late and each range that it finds late has time left by rule 1. If it finds anything of a range
+   without time left, the run ends at once and fails, as before.
 
 So the check asks the same question later, and never a smaller one. Every run that failed after 2.2 s either fails still or goes on
-until the range has its write or its time is over. All other runs keep their trace byte for byte. Nothing is drawn, so no schedule
-moves, and a run that goes on has the old trace as its first part.
+until the range has its write or its time is over. A run that passed after 2.2 s ends there and keeps its trace byte for byte. Nothing
+is drawn, so no schedule moves, and a run that goes on has the old trace as its first part.
 
 **Why not one moment.** Who can win changes after the heal. On seed 577 node 1 finds its loss 88 ms after the heal, so by the trace at
 the heal it could still win. When the run ends node 3 has received the log and could win as well. Either moment gives the wrong

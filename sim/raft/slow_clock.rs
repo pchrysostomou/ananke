@@ -186,36 +186,22 @@ impl Report {
             .max()
     }
 
-    /// Whether the run has to go on: `late`, a reading of the write bound, finds something, or a
-    /// range with a majority up that serves the clients has completed no write since the heal.
-    /// Each of these ranges has to have time left by the clock that it needs. Something that the
-    /// reading finds of a range without any is final, and the run ends with it.
+    /// Whether the run has to go on: `late`, a reading of the write bound, finds something, and
+    /// each range of which it does has time left by the clock that it needs. Something that is
+    /// found of a range without any is final, and the run ends with it.
     fn waits(&self, late: fn(&Self) -> Vec<Late>) -> bool {
         let bound = election_max() * LIVENESS_TIMEOUTS;
-        let open = |of: &BTreeSet<u64>| self.counted(of, self.last_heal, self.ended) <= bound;
         let late = late(self);
-        if !late.is_empty() {
-            return late.iter().all(|late| open(&late.of));
-        }
-        let live = self.ranges_with_a_majority_up();
-        let recovered = self.recoveries_by_final_range();
-        let keys: BTreeSet<&Bytes> = self.history.ops.iter().map(|op| op.op.key()).collect();
-        let serving: BTreeSet<u64> = keys
-            .into_iter()
-            .map(|key| self.final_range_of(key))
-            .collect();
-        serving.into_iter().any(|range| {
-            let written = recovered.get(&range).and_then(|it| it.first_completed);
-            live.contains(&range) && written.is_none() && open(&BTreeSet::from([range]))
-        })
+        let open = |late: &Late| self.counted(&late.of, self.last_heal, self.ended) <= bound;
+        !late.is_empty() && late.iter().all(open)
     }
 }
 
 /// Goes on with a run whose settling time is over, in steps of a maximum election timeout, for as
-/// long as a range that only a server with a slow clock can win has time left for its write
-/// (`Report::waits`). Says how much longer the run went on. `drifts` are the servers' clocks,
-/// `so_far` reads the run, `late` is the reading that its check asks, and `advance` moves it on
-/// and says whether it still goes.
+/// long as a write is late of a range that only a server with a slow clock can win and that range
+/// has time left (`Report::waits`). Says how much longer the run went on. `drifts` are the servers'
+/// clocks, `so_far` reads the run, `late` is the reading that its check asks, and `advance` moves
+/// it on and says whether it still goes.
 ///
 /// A run without a slow clock ends where it did, and so does one of which liveness is not asked.
 pub(crate) fn go_on(
@@ -282,10 +268,10 @@ mod tests {
         }
     }
 
-    fn append(at: Instant, server: u64, index: u64) -> TraceRecord {
+    fn append(at: Instant, server: u64, range: u64, index: u64) -> TraceRecord {
         let event = TraceEvent::RaftAppend {
             server,
-            range: SINGLE_GROUP,
+            range,
             index,
             entry_term: 1,
             hash: index,
@@ -312,24 +298,37 @@ mod tests {
     /// servers 2 and 3 end at `logs` when the fault heals. Server 1's store is refused 90 ms
     /// later, as on seed 577.
     fn run(drifts: [i64; 3], logs: [u64; 2], ops: Vec<Op>, ended: u64) -> Report {
+        run_of(&[SINGLE_GROUP], drifts, logs, ops, ended)
+    }
+
+    /// [`run`], with a replica of each of `ranges` on each server.
+    fn run_of(
+        ranges: &[u64],
+        drifts: [i64; 3],
+        logs: [u64; 2],
+        ops: Vec<Op>,
+        ended: u64,
+    ) -> Report {
         let mut sim = Sim::new(SimConfig::new(0));
         for drift in drifts {
             sim.add_node_with_clock(0, drift);
         }
-        let mut records: Vec<TraceRecord> = (1..=9).map(|i| append(ms(0), 1, i)).collect();
-        records.extend((1..=logs[0]).map(|index| append(ms(0), 2, index)));
-        records.extend((1..=logs[1]).map(|index| append(ms(0), 3, index)));
+        let mut records = Vec::new();
+        for &range in ranges {
+            for (server, last) in [(1, 9), (2, logs[0]), (3, logs[1])] {
+                records.extend((1..=last).map(|index| append(ms(0), server, range, index)));
+            }
+        }
         let reason = "a table the manifest names is gone".to_owned();
         records.push(record(
             ms(90),
             1,
             TraceEvent::RaftRefused { server: 1, reason },
         ));
-        let of_the_range = TraceEvent::RaftReplicaRefused {
-            server: 1,
-            range: SINGLE_GROUP,
-        };
-        records.push(record(ms(90), 1, of_the_range));
+        for &range in ranges {
+            let of_the_range = TraceEvent::RaftReplicaRefused { server: 1, range };
+            records.push(record(ms(90), 1, of_the_range));
+        }
         Report {
             last_heal: ms(0),
             ended: ms(ended),
@@ -409,11 +408,37 @@ mod tests {
         let mut caught_up = run(SLOW, ONLY_SERVER_2, vec![put("k", 10, None)], 2900);
         caught_up
             .records
-            .extend((6..=8).map(|i| append(ms(1000), 3, i)));
+            .extend((6..=8).map(|i| append(ms(1000), 3, SINGLE_GROUP, i)));
         // 90 ms, a quarter of the 910 ms that follow, and 1.6825 s.
         assert!(!waits(&caught_up));
         caught_up.ended = ms(2682);
         assert!(waits(&caught_up));
+    }
+
+    /// The run goes on for what the reading finds, and for nothing else. Only server 2 can win either
+    /// of the two ranges. The first has its write, and the second was only read from, so no reading
+    /// asks a write of it. With a write that is still open one does.
+    #[test]
+    fn a_run_goes_on_only_for_a_range_that_is_late() {
+        const OTHER: u64 = SINGLE_GROUP + 1;
+        let read = Op {
+            op: ClientOp::Get {
+                key: Bytes::from_static(b"other"),
+            },
+            ..put("other", 10, None)
+        };
+        let ops = vec![put("k", 10, Some(60)), read];
+        let mut run = run_of(&[SINGLE_GROUP, OTHER], SLOW, ONLY_SERVER_2, ops, 2200);
+        run.key_range = |key| SINGLE_GROUP + u64::from(key.as_ref() == b"other");
+        assert_eq!(
+            run.ranges_with_a_majority_up(),
+            BTreeSet::from([SINGLE_GROUP, OTHER])
+        );
+        assert_eq!(run.liveness(), Ok(()));
+        assert!(!waits(&run));
+        run.history.ops.push(put("other", 11, None));
+        assert!(run.liveness().is_err());
+        assert!(waits(&run));
     }
 
     /// Without a slow clock nothing changes, whichever server the range needs.

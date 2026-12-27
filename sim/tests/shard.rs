@@ -3006,7 +3006,9 @@ fn pinned(seed: u64) -> shard::Report {
 /// node 3 lacks a part of the log, and node 2, the only one that can win the range of `k02`, has a
 /// clock at a quarter of the true rate. The network drops a message of each of its first two
 /// elections. It wins the third 1.8 s after the heal, and the range completes no write before the
-/// two seconds are over. The run goes on until it does, and passes.
+/// two seconds are over. The run goes on for two steps, until none of the range's keys is late, and
+/// passes. Range 2 gets its first write since the heal later still. No reading asks for that one,
+/// so the run does not wait for it.
 // D-NNN
 #[test]
 fn seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock() {
@@ -3020,7 +3022,7 @@ fn seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock()
     assert_eq!(report.check(), Ok(()));
     let first = first.expect("k02 is written");
     assert!(first > raft::election_max() * raft::LIVENESS_TIMEOUTS);
-    assert!(report.checked.went_on > Duration::ZERO);
+    assert_eq!(report.checked.went_on, raft::election_max() * 2);
 }
 
 /// A pin's run under the three sets, on the schedule it was found on.
