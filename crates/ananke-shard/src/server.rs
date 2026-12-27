@@ -2297,6 +2297,9 @@ impl<E: Environment> Host for ServerHost<E> {
         // D-105: `TrustStaleDescriptor` read from the range layer's set.
         // D-195: the no-replica answer is one helper's.
         let key = request.command.key().map(|key| user_key(key));
+        let fence = !self
+            .range_variants
+            .contains(RangeVariant::MergeWithoutTheFence);
         let Some(replica) = self.replica(range) else {
             self.refuse_unheld(range, from, &request);
             return None;
@@ -2323,8 +2326,13 @@ impl<E: Environment> Host for ServerHost<E> {
         {
             let refused = {
                 let held = lock(&self.descriptors);
+                // D-NNN: or the write is from before the range's last merge.
                 held.get(&range)
-                    .filter(|own| !own.contains(key) || own.state.is_subsumed())
+                    .filter(|own| {
+                        !own.contains(key)
+                            || own.state.is_subsumed()
+                            || (fence && once::is_fenced(own, &request.command, generation))
+                    })
                     .map(|own| descriptors_for(&held, Some(own), key))
             };
             if let Some(descriptors) = refused {
@@ -2343,6 +2351,7 @@ impl<E: Environment> Host for ServerHost<E> {
         // D-NNN
         let since = lock(&self.descriptors)
             .get(&range)
+            .filter(|_| fence)
             .map_or(0, |own| own.since);
         let mut state = lock(&replica);
         match &request.command {
@@ -4282,15 +4291,27 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             }
                         };
                         let encoded = user_key(key);
+                        // D-NNN: and a write from before the range's last merge. Its leader may
+                        // have proposed it before it had applied that merge.
+                        let fenced = |own: &RangeDescriptor| {
+                            !self
+                                .range_variants
+                                .contains(RangeVariant::MergeWithoutTheFence)
+                                && command.as_ref().is_some_and(|command| {
+                                    once::is_fenced(own, command.bare(), command.generation())
+                                })
+                        };
                         held.and_then(|bytes| RangeDescriptor::decode(bytes).ok())
-                            .filter(|own| !own.contains(&encoded) || own.state.is_subsumed())
+                            .filter(|own| {
+                                !own.contains(&encoded) || own.state.is_subsumed() || fenced(own)
+                            })
                     }
                     _ => None,
                 };
                 let applied_command = if refused.is_some() {
                     None
                 } else {
-                    command.as_ref()
+                    command.as_ref().map(Command::bare)
                 };
                 // The meta range's state machine (SHARD.md §1; D-098): a
                 // `MetaUpdate` applied by an entry of range 1 merges its descriptors
@@ -4571,6 +4592,12 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 // refused.
                 // D-NNN: `frozen` where the range is.
                 let (key, effect) = match (command.as_ref().and_then(Command::key), &refused) {
+                    // D-NNN: `fenced` where it holds the key and serves it.
+                    (Some(key), Some(own))
+                        if own.contains(&user_key(key)) && !own.state.is_subsumed() =>
+                    {
+                        (Some(key.clone()), ApplyEffect::Fenced)
+                    }
                     (Some(key), Some(own)) => (Some(key.clone()), merge::refused_as(own)),
                     (Some(key), None) => (Some(key.clone()), ApplyEffect::Applied),
                     (None, _) => (None, meta_effect.unwrap_or(ApplyEffect::None)),
@@ -6879,6 +6906,9 @@ mod votes;
 
 #[cfg(test)]
 mod collection_tests;
+
+#[cfg(test)]
+mod fence_tests;
 
 #[cfg(test)]
 mod switch_tests;

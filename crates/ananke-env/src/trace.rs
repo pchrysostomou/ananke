@@ -1973,6 +1973,10 @@ pub enum ApplyEffect {
     Refused,
     /// A no-op or a configuration entry.
     None,
+    /// A client's write refused at apply because it is from before the last merge that gave its
+    /// range keys (SHARD.md §3).
+    // D-NNN
+    Fenced,
 }
 
 impl ApplyEffect {
@@ -1987,6 +1991,7 @@ impl ApplyEffect {
             ApplyEffect::Aborted => "aborted",
             ApplyEffect::Refused => "refused",
             ApplyEffect::None => "none",
+            ApplyEffect::Fenced => "fenced",
         }
     }
 }

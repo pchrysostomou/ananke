@@ -2402,6 +2402,15 @@ impl Served {
                      force there ({held:?}) is not (SHARD.md §6)"
                 ))
             }
+            // D-NNN: the fence of a merge refuses a key that the range serves. A key that it does
+            // not serve is refused as out of span or as frozen.
+            (How::Applied(index, ApplyEffect::Fenced), Some(held)) if !held.serves(&encoded) => {
+                Some(format!(
+                    "serving within span: server {server} refused index {index} of \
+                     range {range} for key {key:?} as from before a merge, which its \
+                     descriptor in force there ({held:?}) does not serve (SHARD.md §3)"
+                ))
+            }
             (How::Read(applied), held) if !held.is_some_and(|held| held.serves(&encoded)) => {
                 Some(format!(
                     "serving within span: server {server} served a read of {key:?} \

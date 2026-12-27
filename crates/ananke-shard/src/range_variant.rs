@@ -105,6 +105,7 @@
 // D-249: a client and a server as they were before a late copy of a write was looked into.
 // D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
 // D-NNN: `MergesByHand`, by which a run carries a merge out itself. It is no fault.
+// D-NNN: `MergeWithoutTheFence`, by which a late copy gets into a range that has merged.
 
 use std::fmt;
 
@@ -499,6 +500,13 @@ pub enum RangeVariant {
     /// in between. No other run may use it, and a test there says so.
     // D-NNN
     MergesByHand,
+    /// A range that has taken another in asks no write whether it is from before the merge, neither
+    /// when it receives one nor when an entry applies. A split sent the write's client to the other
+    /// range, and the client wrote again there. A late copy finds the key here again and takes effect
+    /// too (SHARD.md §3). No run shows it before a merge takes effect. An instrument outside §10's
+    /// count.
+    // D-NNN
+    MergeWithoutTheFence,
 }
 
 impl RangeVariant {
@@ -549,6 +557,7 @@ impl RangeVariant {
         RangeVariant::VoteRequestNotKept,
         RangeVariant::RebalancerIgnoresLeaders,
         RangeVariant::MergesByHand,
+        RangeVariant::MergeWithoutTheFence,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -639,6 +648,8 @@ impl RangeVariant {
             RangeVariant::VoteRequestNotKept => 1 << 43,
             // D-NNN
             RangeVariant::MergesByHand => 1 << 45,
+            // D-NNN
+            RangeVariant::MergeWithoutTheFence => 1 << 51,
         }
     }
 
@@ -692,7 +703,8 @@ impl RangeVariant {
             | RangeVariant::PlaceholderVoteNotDurable
             | RangeVariant::ReplicaForgetsPromise
             | RangeVariant::VoteRequestNotKept
-            | RangeVariant::MergesByHand => false,
+            | RangeVariant::MergesByHand
+            | RangeVariant::MergeWithoutTheFence => false,
         }
     }
 
@@ -745,6 +757,7 @@ impl RangeVariant {
             RangeVariant::ReplicaForgetsPromise => "ReplicaForgetsPromise",
             RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
             RangeVariant::MergesByHand => "MergesByHand",
+            RangeVariant::MergeWithoutTheFence => "MergeWithoutTheFence",
         }
     }
 }
@@ -950,6 +963,7 @@ mod tests {
                 "ReplicaForgetsPromise",
                 "VoteRequestNotKept",
                 "MergesByHand",
+                "MergeWithoutTheFence",
             ],
             "the range layer's instruments outside §10's count"
         );
