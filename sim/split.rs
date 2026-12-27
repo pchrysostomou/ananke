@@ -823,6 +823,10 @@ pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> 
     if let Some(failed) = failures_of(records).first() {
         return Err(format!("seed {seed}: a node stopped: {failed}"));
     }
+    // D-266
+    if let Err(violation) = crate::manifests_behind_the_log(records) {
+        return Err(format!("seed {seed}: {violation}"));
+    }
     if let Err(violation) = crate::raft_checks(records, BOOTSTRAP, Variants::default()) {
         return Err(format!("seed {seed}: {violation}"));
     }

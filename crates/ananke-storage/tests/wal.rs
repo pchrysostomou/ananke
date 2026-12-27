@@ -766,32 +766,34 @@ fn is_covered<E: Environment>(wal: &Wal<E>, seq: u64) -> bool {
     )
 }
 
-/// What a sync has covered or the open has read costs the caller no wait and the writer no turn.
+/// What a sync has covered or the open has read costs the caller no wait and the writer no turn: a
+/// run in which somebody asks for it is the run without the question, record for record.
 #[test]
 fn a_sync_through_what_is_on_the_disk_is_over_at_once() {
-    let mut sim = Sim::new(SimConfig::new(31));
-    let node = sim.add_node();
-    let env = sim.env(node);
-    let wal = opened(&mut sim, &env);
-    // No record yet: number 0 is what an empty manifest names.
-    assert!(is_covered(&wal, 0));
-    let _first = wal.append_with(payload(1), false);
-    let _second = wal.append(payload(2));
-    sim.run_for(Duration::from_millis(1));
-    assert_eq!(log_syncs(&sim), [(1, 1, 2)], "the second's sync, for both");
-    let before = sim.trace_len();
-    assert!(is_covered(&wal, 1) && is_covered(&wal, 2));
-    sim.run_for(Duration::from_millis(1));
-    assert_eq!(sim.trace_len(), before, "the writer heard nothing");
-
-    // Opened again, the log has read both, and this start has synced nothing.
-    drop(wal);
-    sim.run_for(Duration::from_millis(1));
-    let wal = opened(&mut sim, &env);
-    let before = sim.trace_len();
-    assert!(is_covered(&wal, 2));
-    sim.run_for(Duration::from_millis(1));
-    assert_eq!((log_syncs(&sim).len(), sim.trace_len()), (1, before));
+    let run = |asks: bool| {
+        let mut sim = Sim::new(SimConfig::new(31));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let wal = opened(&mut sim, &env);
+        let covered = |wal: &Wal<_>, seq| !asks || is_covered(wal, seq);
+        // No record yet: number 0 is what an empty manifest names.
+        assert!(covered(&wal, 0));
+        let _first = wal.append_with(payload(1), false);
+        let _second = wal.append(payload(2));
+        sim.run_for(Duration::from_millis(1));
+        assert_eq!(log_syncs(&sim), [(1, 1, 2)], "the second's sync, for both");
+        assert!(covered(&wal, 1) && covered(&wal, 2));
+        sim.run_for(Duration::from_millis(1));
+        // Opened again, the log has read both, and this start has synced nothing.
+        drop(wal);
+        sim.run_for(Duration::from_millis(1));
+        let wal = opened(&mut sim, &env);
+        assert!(covered(&wal, 2));
+        sim.run_for(Duration::from_millis(1));
+        assert_eq!(log_syncs(&sim).len(), 1);
+        format!("{:?}", sim.trace())
+    };
+    assert!(run(true) == run(false), "the writer heard of the question");
 }
 
 /// A record that was acknowledged without a sync has none. Asked for it, the writer syncs, though

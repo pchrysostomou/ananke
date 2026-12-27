@@ -4599,6 +4599,9 @@ impl Report {
         }
         self.losses_are_named()?;
         self.checked.no_vote_after_a_loss()?;
+        // D-266
+        crate::manifests_behind_the_log(&self.checked.records)
+            .map_err(|violation| format!("seed {}: {violation}", self.seed))?;
         self.new_voters()
     }
 }

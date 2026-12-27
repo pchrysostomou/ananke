@@ -1049,13 +1049,11 @@ fn an_unsynced_write_is_durable_once_a_later_sync_or_the_close_covers_it() {
     });
 }
 
-/// The writes of the two tests below: twelve, of which every few fill a memtable of 200 bytes.
-async fn write_twelve<E: Environment>(db: &Engine<E>, sync: bool) {
-    for i in 0..12 {
-        let mut batch = ananke_storage::WriteBatch::new();
-        batch.put(Bytes::from(format!("k{i}")), Bytes::from(vec![b'x'; 40]));
-        db.write(batch, sync).await.unwrap();
-    }
+/// Writes `bytes` bytes under `key`, and asks for a sync or for none.
+async fn write_one<E: Environment>(db: &Engine<E>, key: &str, bytes: usize, sync: bool) {
+    let mut batch = ananke_storage::WriteBatch::new();
+    batch.put(b(key), Bytes::from(vec![b'x'; bytes]));
+    db.write(batch, sync).await.unwrap();
 }
 
 /// A manifest names a write as flushed only once the log has synced it, also where the write
@@ -1072,7 +1070,10 @@ fn a_flush_syncs_the_log_through_its_memtable_before_its_manifest() {
                 let mut c = config(200);
                 c.variant = variant;
                 let (db, _) = Engine::open(env.clone(), c).await.unwrap();
-                write_twelve(&db, sync).await;
+                // Every few of them fill a memtable.
+                for i in 0..12 {
+                    write_one(&db, &format!("k{i}"), 40, sync).await;
+                }
                 env.clock().sleep(Duration::from_millis(1)).await;
                 db
             })
@@ -1113,11 +1114,14 @@ fn a_flush_whose_sync_of_the_log_fails_writes_no_manifest() {
             let env = FailingEnv::new(env);
             let (db, _) = Engine::open(env.clone(), config(200)).await.unwrap();
             env.fail_syncs(1);
-            write_twelve(&db, false).await;
+            // The second fills the memtable, and nothing is written after it.
+            for (key, bytes) in [("a", 40), ("b", 400)] {
+                write_one(&db, key, bytes, false).await;
+            }
             env.clock().sleep(Duration::from_millis(1)).await;
-            for i in 0..12 {
-                let read = db.get(format!("k{i}").as_bytes()).await.unwrap();
-                assert_eq!(read, Some(Bytes::from(vec![b'x'; 40])));
+            for (key, bytes) in [("a", 40), ("b", 400)] {
+                let read = db.get(key.as_bytes()).await.unwrap();
+                assert_eq!(read, Some(Bytes::from(vec![b'x'; bytes])));
             }
             assert_eq!(db.manifest().flushed_seq, 0);
         })
