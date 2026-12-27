@@ -24,10 +24,10 @@
 //! have run two elections, a compaction and a range given up together (18,959,811 states), three
 //! elections (9,011,835), four sends with two elections (2,489,860), and another client's write
 //! with two (28,919,634), with the same verdict. Not in it: time, a second split, and a record
-//! trimmed for its size. Its three voters never change, a range that was given up does not come
-//! back, and no snapshot replaces a log. Here an entry that another one has replaced never
-//! commits, so the model says nothing of [`Places`]. The host's tests have the orders in which
-//! such an entry comes back.
+//! trimmed for its size. Its three voters never change. A range that was given up comes back only
+//! where a search says so ([`Budget::returns`]), and no other snapshot replaces a log. Here an
+//! entry that another one has replaced never commits, so the model says nothing of [`Places`]. The
+//! host's tests have the orders in which such an entry comes back.
 //!
 //! **A merge** (SHARD.md §6, D-NNN). In place of the split the range is frozen, so that its left
 //! neighbour can take it in. The freeze ends if the merge is given up. If not, each server applies
@@ -40,11 +40,12 @@
 //! it before its leader does ([`Budget::ahead`]). Larger settings were searched once, with the
 //! same verdict: one merge with a compaction and a range given up (93,106,273 states), with two
 //! elections (47,142,879) and with four sends (7,242,324), and two tries to merge with an election
-//! (12,891,614) or with a compaction and a range given up (19,178,204).
+//! (12,891,614) or with a compaction and a range given up (19,178,204); and a node that gets the
+//! range again from below, with a client that knows of the merge before its leader (8,071,072).
 //!
 //! **What waits for the night.** A debug build takes about 10 µs for a state. So a change runs the
-//! searches that together have 2.9 million states, and a tier of a thousand seeds or more runs all
-//! of them, 21.6 million ([`at_night`]). Every test asks its question at both. Each says what it
+//! searches that together have 4.0 million states, and a tier of a thousand seeds or more runs all
+//! of them, 39.3 million ([`at_night`]). Every test asks its question at both. Each says what it
 //! leaves to the night.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -121,6 +122,9 @@ struct Rules {
     /// The server's: an entry that applied with no effect leaves its record, unless the refusal is
     /// final.
     ends: bool,
+    /// The node's (D-211): it gets a range that it gave up only from a state at or after its removal,
+    /// which holds all that it had applied before.
+    mark: bool,
 }
 
 /// What a client makes of a refusal by a range that is frozen for a merge (D-NNN).
@@ -145,6 +149,7 @@ const ALL: Rules = Rules {
     frozen: Frozen::AsksAgain,
     fence: (true, true),
     ends: true,
+    mark: true,
 };
 
 /// How many of each trouble a run may meet.
@@ -165,6 +170,8 @@ struct Budget {
     /// Before the run begins the range has split and taken its half back. Every log has that, one
     /// server has applied it, and the client knows of it: its write names the merge's generation.
     ahead: bool,
+    /// How often a node that gave the range up gets it again.
+    returns: u8,
     /// How many entries a log holds.
     log: u8,
 }
@@ -187,6 +194,7 @@ const QUIET: Budget = Budget {
     freezes: 0,
     backs: 0,
     ahead: false,
+    returns: 0,
     log: 4,
 };
 
@@ -438,6 +446,10 @@ enum Step {
     },
     Compact(u8),
     GiveUp(u8),
+    Return {
+        from: u8,
+        to: u8,
+    },
     Restart(u8),
 }
 
@@ -476,6 +488,9 @@ impl fmt::Display for Step {
             }
             Step::Compact(at) => write!(f, "{} drops its applied log", name(at)),
             Step::GiveUp(at) => write!(f, "{} gives the range up", name(at)),
+            Step::Return { from, to } => {
+                write!(f, "{} gets the range again from {}", name(to), name(from))
+            }
             Step::Restart(at) => write!(f, "{} restarts", name(at)),
         }
     }
@@ -1005,6 +1020,30 @@ impl State {
                 node.gone = true;
                 node.owes = None;
             }
+            // The node begins with a take of the leader's and has the leader's log above it. Its own
+            // record of the range comes back with the range (`ServerHost::left_records`). The leader
+            // is the last one elected: it has committed that the node is a voter again.
+            Step::Return { from, to } => {
+                state.left.returns = self.left.returns.checked_sub(1)?;
+                let leader = self.nodes[usize::from(from)];
+                let node = &mut state.nodes[usize::from(to)];
+                if !leader.leads
+                    || !node.gone
+                    || self.nodes.iter().any(|node| node.term > leader.term)
+                {
+                    return None;
+                }
+                let least = if rules.mark { node.applied } else { 0 };
+                let take = leader.snap.max(least);
+                *node = Node {
+                    term: leader.term,
+                    log: leader.log,
+                    applied: take,
+                    snap: take,
+                    record: node.record.filter(|_| rules.kept),
+                    ..Node::default()
+                };
+            }
             Step::Restart(at) => {
                 state.left.restarts = self.left.restarts.checked_sub(1)?;
                 let node = &mut state.nodes[usize::from(at)];
@@ -1047,6 +1086,12 @@ impl State {
                     who: at,
                     with: other,
                 });
+                if self.left.returns > 0 {
+                    steps.push(Step::Return {
+                        from: at,
+                        to: other,
+                    });
+                }
             }
             for number in 0..4 {
                 if self.sent[usize::from(at)] & (1 << number) != 0 {
@@ -1662,7 +1707,8 @@ const TAKEN_BACK: Budget = Budget {
 ///
 /// Without the fence one late copy is enough, with no change of leader and nothing lost (13 events).
 /// Either of its two looks alone finds no such order, for a client that sends twice and with one
-/// change of leader: what the look at the apply adds is not shown here. Those two wait for the night,
+/// change of leader. What the look at the apply adds is in
+/// [`a_node_that_gets_the_range_again_does_not_do_the_write_twice`]. Those two wait for the night,
 /// and so do both looks with a change of leader, for a client that sends three times and for a merge
 /// that comes to its end at the second try.
 #[test]
@@ -1725,6 +1771,80 @@ fn a_range_that_takes_its_right_half_back_refuses_what_came_before() {
             assert!(!found.finds(Harm::OneLeader), "{what}: its record holds");
         }
     }
+}
+
+/// A node gives the range up and gets it again, and leads after that.
+const AGAIN: Budget = Budget {
+    sends: 2,
+    elections: 1,
+    given_up: 1,
+    returns: 1,
+    ..TAKEN_BACK
+};
+
+/// The look at the apply is a second line behind D-211's mark. B refused the write when it had applied
+/// the split, so the client has written again in the right half. Then B gives the range up and gets
+/// it again. With the mark it comes back with the split applied, and refuses the late copy as before.
+/// Without the mark a take from below the split will do. B leads before it has applied the split and
+/// the merge a second time, sees a range that still has the key, and takes the late copy in. The
+/// entry stands behind the merge, and only the look at the apply refuses it.
+///
+/// By day this walks that one order. The night searches every order, with the mark and without it.
+/// B and C are alike at the start, so the first send goes to A or to B.
+#[test]
+fn a_node_that_gets_the_range_again_does_not_do_the_write_twice() {
+    let unmarked = Rules { mark: false, ..ALL };
+    let receipt_alone = |rules| Rules {
+        fence: (true, false),
+        ..rules
+    };
+    let (number, a, b) = (0, 0, 1);
+    let steps = [
+        Step::Split(a),
+        Step::Copy { from: a, to: b },
+        Step::Apply(a),
+        Step::Apply(b),
+        Step::Request { number, to: b },
+        Step::GiveUp(b),
+        Step::Answer {
+            number,
+            from: b,
+            says: Says::Span,
+            next: a,
+        },
+        Step::Request { number: 1, to: a },
+        Step::FreezeRight,
+        Step::TakeBack(a),
+        Step::Return { from: a, to: b },
+        Step::Elect { who: b, with: a },
+        Step::Request { number, to: b },
+        Step::Copy { from: b, to: a },
+    ];
+    let after = |rules| walk(rules, State::start(b, AGAIN), &steps).harm(rules);
+    assert_eq!(after(receipt_alone(unmarked)), Some(Harm::TwoNumbers));
+    assert_eq!(after(unmarked), None, "the entry applies as nothing");
+    assert_eq!(after(receipt_alone(ALL)), None, "B refuses the late copy");
+    if !at_night() {
+        return;
+    }
+    let search = |rules, until| Search {
+        first: &[0, 1],
+        until,
+        ..Search::of(rules, AGAIN)
+    };
+    for (what, rules) in [
+        ("the range again", ALL),
+        ("the range again, no look at the apply", receipt_alone(ALL)),
+        ("the range again from below", unmarked),
+    ] {
+        let found = search(rules, None).run(what);
+        assert!(!found.finds(Harm::TwoNumbers), "{what}: two numbers");
+        assert!(!found.finds(Harm::NotThere), "{what}: done, and nowhere");
+        assert!(!found.finds(Harm::OneLeader), "{what}: its record holds");
+    }
+    let found = search(receipt_alone(unmarked), Some(Harm::TwoNumbers))
+        .run("the range again from below, no look at the apply");
+    assert_eq!(found.events(Harm::TwoNumbers), Some(steps.len()));
 }
 
 /// The merge is over, and the write's client knows of it. A server that has not applied it can lead.
