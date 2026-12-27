@@ -59,6 +59,9 @@ pub struct Shape {
     pub drain: Duration,
     /// The quiet window.
     pub quiet: Duration,
+    /// Whether the nodes trace their rounds ([`TraceEvent::NodeRound`]).
+    // D-NNN
+    pub rounds: bool,
 }
 
 impl Shape {
@@ -73,6 +76,7 @@ impl Shape {
             loaded: Duration::from_secs(1),
             drain: Duration::from_millis(500),
             quiet: Duration::from_secs(2),
+            rounds: true,
         }
     }
 
@@ -118,6 +122,7 @@ fn descriptors(count: u64) -> Vec<RangeDescriptor> {
         generation: FIRST_GENERATION,
         voters: (1..=NODES).map(ServerId).collect(),
         state: RangeState::Live,
+        since: 0,
     };
     held(count).into_iter().map(one).collect()
 }
@@ -151,6 +156,7 @@ fn server_config(id: u64, shape: &Shape, node: NodeVariants) -> ServerConfig {
     let own = usize::try_from(shape.ranges).expect("small") * INBOX_BYTES_A_RANGE;
     config.inbox_bytes = ranges::INBOX_BYTES + own;
     config.engine = EngineConfig::new(PathBuf::from(ranges::DIR));
+    config.trace_rounds = shape.rounds;
     config
 }
 
@@ -468,6 +474,18 @@ pub struct Traffic {
     pub bytes: usize,
 }
 
+/// What the rounds of one node were in the quiet window ([`TraceEvent::NodeRound`]).
+// D-NNN
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rounds {
+    /// Those that sent a frame or submitted a persist.
+    pub rounds: usize,
+    /// Those that submitted a persist.
+    pub with_persists: usize,
+    /// The frames that they made, by the node that they are for.
+    pub frames: BTreeMap<u64, u64>,
+}
+
 impl Report {
     /// What a run that stands still has to show, beside every check that a run of the Raft
     /// scenarios is put to ([`raft::Report::check`]): every range got its leader and was
@@ -475,7 +493,9 @@ impl Report {
     /// [`Shape::longest_log`], and in the quiet window no range
     /// changed its leader, no inbox dropped a message, and each node sent each other one both
     /// heartbeats and answers. On a uniform schedule it sent at most one frame of each in a tick
-    /// ([`one_frame_a_tick`]).
+    /// ([`one_frame_a_tick`]). That a round makes one frame for a node is asked by the checks of every
+    /// run ([`ananke_shard::invariants::Rounds`]); here the frames of the rounds have to be those that
+    /// went over the wire, if the nodes traced their rounds.
     ///
     /// # Errors
     ///
@@ -558,7 +578,49 @@ impl Report {
         if self.checked.policy == Policy::Uniform {
             one_frame_a_tick(&self.quiet_frames(), raft::TICK)?;
         }
+        if shape.rounds {
+            let rounds = self.rounds();
+            for ((from, to), sent) in traffic {
+                let made = rounds.get(&from).and_then(|one| one.frames.get(&to));
+                let made = made.copied().unwrap_or_default();
+                if made != sent.frames as u64 {
+                    return Err(format!(
+                        "the rounds of node {from} in the quiet window made {made} frames for node \
+                         {to}, and {} went over the wire",
+                        sent.frames
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// What the rounds of each node were in the quiet window. Nothing, if the nodes did not trace
+    /// them ([`Shape::rounds`]).
+    // D-NNN
+    #[must_use]
+    pub fn rounds(&self) -> BTreeMap<u64, Rounds> {
+        let mut nodes: BTreeMap<u64, Rounds> = BTreeMap::new();
+        for record in &self.checked.records {
+            let TraceEvent::NodeRound {
+                server,
+                persists,
+                frames,
+            } = &record.event
+            else {
+                continue;
+            };
+            if record.at < self.quiet.0 || record.at >= self.quiet.1 {
+                continue;
+            }
+            let node = nodes.entry(*server).or_default();
+            node.rounds += 1;
+            node.with_persists += usize::from(*persists > 0);
+            for (to, count) in frames {
+                *node.frames.entry(*to).or_default() += count;
+            }
+        }
+        nodes
     }
 
     /// The frames of the quiet window ([`frames_in`]).

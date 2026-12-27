@@ -774,6 +774,7 @@ pub fn server_config(
         node,
         range_variants,
         rebalance: None,
+        trace_rounds: false,
     }
 }
 

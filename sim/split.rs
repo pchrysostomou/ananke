@@ -315,6 +315,7 @@ pub fn server_config_with(
         node,
         range_variants,
         rebalance: None,
+        trace_rounds: false,
     }
 }
 

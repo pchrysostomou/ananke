@@ -1,12 +1,13 @@
-//! Nodes that hold many ranges and stand still (SHARD.md §12, Q12; D-NNN): what the rule on their
-//! frames says, clause by clause on frames written by hand, and whole runs.
+//! Nodes that hold many ranges and stand still (SHARD.md §12, Q12; D-NNN): what the rules on their
+//! frames say, clause by clause on frames written by hand, and whole runs.
 
 use std::time::Duration;
 
+use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::variant::NodeVariants;
+use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::lean::lean;
 use ananke_sim::raft::{self, TICK};
 use ananke_sim::scale::{self, SentFrame, Shape, one_frame_a_tick};
@@ -189,6 +190,17 @@ fn a_run_that_did_not_stand_still_is_seen() {
         said(&|run| run.quiet.1 = run.quiet.0),
         "in the quiet window node 1 sent node 2 0 frames with heartbeats and 0 with answers",
     );
+    let unsaid = said(&|run| {
+        let mut records = run.checked.records.to_vec();
+        let of_two = |one: &TraceRecord| {
+            let to_one = |frames: &[(u64, u64)]| frames.iter().any(|(to, _)| *to == 1);
+            matches!(&one.event, TraceEvent::NodeRound { server: 2, frames, .. } if to_one(frames))
+        };
+        let last = records.iter().rposition(of_two).expect("a round of node 2");
+        records.remove(last);
+        run.checked.records = records.into();
+    });
+    has(unsaid, "the rounds of node 2 in the quiet window made");
     let dropped = said(&|run| {
         let mut records = run.checked.records.to_vec();
         let mut last = records.last().expect("a record").clone();
@@ -222,6 +234,44 @@ fn a_lean_trace_gives_the_same_frames() {
     let whole = run();
     assert!(whole.0.len() > 1_000, "{} frames", whole.0.len());
     assert_eq!(whole, lean(run));
+}
+
+/// The switch adds the rounds to a run's records and changes nothing else in it: a node that traces
+/// its rounds does what it does without.
+// D-NNN
+#[test]
+fn a_run_is_the_same_with_its_rounds_and_without() {
+    for seed in 0..4 {
+        let run = |rounds| {
+            let shape = Shape {
+                rounds,
+                ..Shape::of(10)
+            };
+            scale::run(seed, shape).checked.records.to_vec()
+        };
+        let (mut with, without) = (run(true), run(false));
+        let all = with.len();
+        with.retain(|one| !matches!(one.event, TraceEvent::NodeRound { .. }));
+        assert!(all > with.len() + 1_000, "{} rounds", all - with.len());
+        assert!(with == without, "seed {seed}: another run");
+    }
+}
+
+/// A node that gives each message a frame of its own is seen on every seed, by the check on a
+/// round's frames and before any other. With ten ranges it leads some four, so most of its ticks
+/// have two heartbeats or more for one peer.
+// D-NNN
+#[test]
+fn a_frame_for_each_message_breaks_the_rule_on_a_round() {
+    let singly = NodeVariants::of(&[NodeVariant::FrameForEachMessage]);
+    for said in sweep(seeds().min(20), |seed| {
+        let run = scale::run_watched(seed, Shape::of(10), singly, |_, _| {});
+        run.check()
+    }) {
+        let why = said.expect_err("a round with two frames for one peer");
+        assert!(why.contains("a round of node "), "{why}");
+        assert!(why.contains("over the "), "{why}");
+    }
 }
 
 /// What a run of a test here says of itself: when the last range had its leader, when every node

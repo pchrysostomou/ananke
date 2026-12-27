@@ -55,6 +55,7 @@ fn starts(sim: &mut Sim, node: NodeId, id: u64, made: Made) {
             node: NodeVariants::correct(),
             range_variants: RangeVariants::correct(),
             rebalance: None,
+            trace_rounds: false,
         };
         run(env, config).await.expect("the node runs");
     });

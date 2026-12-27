@@ -621,6 +621,11 @@ pub enum NodeVariant {
     /// taken so gets no snapshot of any other range until it starts anew.
     // D-238: a slot whose stream stands still goes to one that asks.
     StuckSlotIsKept,
+    /// A round sends each message in a frame of its own, so a node sends as many frames as it has
+    /// ranges with something to say, and not one for each peer: the instrument of the check on a
+    /// round's frames (SHARD.md §4, Q12).
+    // D-NNN
+    FrameForEachMessage,
 }
 
 impl NodeVariant {
@@ -689,6 +694,7 @@ impl NodeVariant {
         NodeVariant::JobsRunInsideTheSwitch,
         NodeVariant::StreamOfNoTake,
         NodeVariant::StuckSlotIsKept,
+        NodeVariant::FrameForEachMessage,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -940,6 +946,8 @@ impl NodeVariant {
             NodeVariant::JobsRunInsideTheSwitch => 1 << 61,
             // D-226: a stream is known by its take as well. Bit 49 is left.
             NodeVariant::StreamOfNoTake => 1 << 62,
+            // D-NNN: a frame for each message, in place of one for each peer.
+            NodeVariant::FrameForEachMessage => 1 << 64,
         }
     }
 
@@ -1010,6 +1018,7 @@ impl NodeVariant {
             NodeVariant::JobsRunInsideTheSwitch => "JobsRunInsideTheSwitch",
             NodeVariant::StreamOfNoTake => "StreamOfNoTake",
             NodeVariant::StuckSlotIsKept => "StuckSlotIsKept",
+            NodeVariant::FrameForEachMessage => "FrameForEachMessage",
         }
     }
 }
@@ -1137,7 +1146,8 @@ mod tests {
         // D-220
         // D-226
         // D-230: D-180's second one went with its rule.
-        assert_eq!(NodeVariant::BUGS.len(), 63);
+        // D-NNN: one is a frame for each message.
+        assert_eq!(NodeVariant::BUGS.len(), 64);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)

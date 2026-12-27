@@ -71,6 +71,7 @@
 //! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
 //! | `AnswerReturned`                         | `log` `ananke.range.answer-returned`          |
 //! | `FrameUnrouted`                          | `log` `ananke.range.frame-unrouted`           |
+//! | `NodeRound`                              | `log` `ananke.node.round`                     |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `RebalancerOffice` / `LeaderTransferDecided` | `log` `ananke.rebalance.office` / `.transfer` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
@@ -1767,6 +1768,29 @@ fn convert(
                 ("range", int(*range)),
                 ("to", int(*to)),
                 ("answer", Json::Bool(*answer)),
+            ])),
+        ),
+        // D-NNN
+        TraceEvent::NodeRound {
+            server,
+            persists,
+            frames,
+        } => log(
+            "ananke.node.round",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("persists", int(*persists)),
+                (
+                    "frames",
+                    Json::Array(
+                        frames
+                            .iter()
+                            .map(|(to, count)| {
+                                Json::obj(vec![("to", int(*to)), ("count", int(*count))])
+                            })
+                            .collect(),
+                    ),
+                ),
             ])),
         ),
         TraceEvent::RangeSplit {

@@ -462,6 +462,8 @@ pub struct Frames {
 
 /// A round whose persists are still outstanding, and the frames it has cost so far.
 struct Open {
+    /// How many it submitted.
+    persists: usize,
     outstanding: usize,
     frames: BTreeMap<ServerId, usize>,
     flushes: usize,
@@ -480,6 +482,9 @@ pub struct Node<E: Environment, H: Host> {
     next_round: u64,
     open: BTreeMap<u64, Open>,
     frames: Frames,
+    /// Whether each round is traced ([`TraceEvent::NodeRound`]).
+    // D-NNN
+    traces_rounds: bool,
     /// The node's own inputs held for a core whose persist is outstanding, in the
     /// order they arrived (SHARD.md §4).
     deferred: BTreeMap<RangeId, VecDeque<H::Local>>,
@@ -519,11 +524,20 @@ impl<E: Environment, H: Host> Node<E, H> {
             next_round: 0,
             open: BTreeMap::new(),
             frames: Frames::default(),
+            traces_rounds: false,
             deferred: BTreeMap::new(),
             votes: BTreeMap::new(),
             resolved_inside: VecDeque::new(),
             unrouted: BTreeMap::new(),
         }
+    }
+
+    /// The node, tracing each of its rounds as a [`TraceEvent::NodeRound`] if `on`.
+    // D-NNN
+    #[must_use]
+    pub fn tracing_rounds(mut self, on: bool) -> Self {
+        self.traces_rounds = on;
+        self
     }
 
     /// What the node's rounds cost in frames and flushes.
@@ -1025,7 +1039,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                 Some(id) => self.credit(id, &frames),
                 None if submits == 0 => {
                     self.frames.rounds_without_persists += 1;
-                    self.fold(&frames, 1);
+                    self.fold(0, &frames, 1);
                 }
                 None => {}
             }
@@ -1041,6 +1055,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             self.open.insert(
                 id,
                 Open {
+                    persists: submits,
                     outstanding: submits,
                     frames: if credit.is_none() {
                         frames
@@ -1314,7 +1329,16 @@ impl<E: Environment, H: Host> Node<E, H> {
 
     /// One flush of the outbox: one frame per peer with something queued.
     async fn flush(&mut self) -> BTreeMap<ServerId, usize> {
-        let frames = self.outbox.flush();
+        // D-NNN: the variant gives each message a frame of its own.
+        let frames = if self
+            .config
+            .variants
+            .contains(NodeVariant::FrameForEachMessage)
+        {
+            self.outbox.flush_singly()
+        } else {
+            self.outbox.flush()
+        };
         let mut per_peer: BTreeMap<ServerId, usize> = BTreeMap::new();
         for (to, frame) in frames {
             *per_peer.entry(to).or_default() += 1;
@@ -1377,12 +1401,22 @@ impl<E: Environment, H: Host> Node<E, H> {
             open.outstanding == 0
         };
         if done && let Some(open) = self.open.remove(&id) {
-            self.fold(&open.frames, open.flushes);
+            self.fold(open.persists, &open.frames, open.flushes);
         }
     }
 
-    /// Records a finished round's frames and flushes.
-    fn fold(&mut self, frames: &BTreeMap<ServerId, usize>, flushes: usize) {
+    /// Records a finished round's frames and flushes, and traces the round where the node is
+    /// configured to.
+    fn fold(&mut self, persists: usize, frames: &BTreeMap<ServerId, usize>, flushes: usize) {
+        // D-NNN: a round is traced once it is over, by a node that is asked to.
+        if self.traces_rounds && (persists > 0 || !frames.is_empty()) {
+            let count = |many: usize| u64::try_from(many).expect("a round's count fits a u64");
+            self.env.trace(TraceEvent::NodeRound {
+                server: self.config.id.0,
+                persists: count(persists),
+                frames: frames.iter().map(|(to, n)| (to.0, count(*n))).collect(),
+            });
+        }
         let most = frames.values().copied().max().unwrap_or(0);
         self.frames.most_frames_to_a_peer_in_a_round =
             self.frames.most_frames_to_a_peer_in_a_round.max(most);
