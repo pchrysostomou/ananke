@@ -9430,7 +9430,7 @@ mod tests {
             Fold::VERDICT.map(Fold::check),
             [
                 7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 12,
-                26, 9
+                26, 9, 11,
             ],
             "the order the checker's verdict asks the folds in"
         );
@@ -9438,9 +9438,9 @@ mod tests {
             Fold::ALL.map(Fold::check),
             [
                 7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 12, 9,
-                8, 24, 26
+                8, 24, 26, 11,
             ],
-            "every fold: the verdict's but check 26, check 8's right half's clause, check 24, check 26"
+            "every fold: the verdict's but check 26 and check 11, check 8's right half's clause, check 24, check 26 and check 11"
         );
         assert_eq!(
             Fold::GenerationsRise.to_string(),

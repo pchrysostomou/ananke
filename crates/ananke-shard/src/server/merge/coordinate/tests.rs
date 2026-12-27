@@ -809,7 +809,7 @@ fn a_coordinator_keeps_the_rules_that_its_node_keeps() {
 
         led.merges(9);
         led.tick();
-        let named = |right: RangeDescriptor, applied: &[u64]| {
+        let named = |led: &Led, right: RangeDescriptor, applied: &[u64]| {
             let mut state = lock(&led.host.merges.state);
             let attempt = state.attempts.get_mut(&(led.left.range, 9));
             let attempt = attempt.expect("L merges");
@@ -821,7 +821,7 @@ fn a_coordinator_keeps_the_rules_that_its_node_keeps() {
                 open: false,
             });
         };
-        named(led.frozen(9, 5), &[1, 3]);
+        named(&led, led.frozen(9, 5), &[1, 3]);
         led.tick();
         let merges = |led: &Led| led.proposal().map(|(_, command)| command == completes(led));
         let expected = (variants == early).then_some(true);
@@ -830,7 +830,7 @@ fn a_coordinator_keeps_the_rules_that_its_node_keeps() {
         led.merges(9);
         lock(&led.host.merges.state).attempts.clear();
         led.tick();
-        named(moved(led.frozen(9, 5)), &[1, 2, 8]);
+        named(&led, moved(led.frozen(9, 5)), &[1, 2, 8]);
         led.tick();
         let (_, command) = led.proposal().expect("an end of the attempt");
         let gives_up = matches!(command, Command::MergeAbort { .. });
