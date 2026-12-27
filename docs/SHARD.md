@@ -2504,8 +2504,11 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   back, and all three nodes run from then on. The one that has R leads it with `x`'s vote,
   and a client's write is answered; under `PlaceholderNeverVotes` R has no leader for the
   eight seconds that the run goes on. *The same with a long R*, whose snapshot streams for
-  a second at least: no office begins inside the stream that gives R its second replica,
-  and under `RefusedNeverCounts` (D-049) R gets none and answers nothing. *Two candidates
+  a second at least: no office begins between the first acknowledged chunk and the end of the
+  stream that gives R its second replica. Under `RefusedNeverCounts` (D-049) it costs R offices,
+  and with `StreamOfOneOffice` beside it R gets none and answers nothing. *One copy on a slow
+  disk* (D-NNN): each file operation of the one node with R takes 5, 10 or 20 ms, so most offices
+  are over before R's snapshot is open, and R answers all the same, over many of them. *Two candidates
   in one term*: `x` votes for one, which takes office and is cut off, and the other comes
   back to `x` alone and stands in the same term. In between `x` starts again, or it
   applies the split and has a replica of R. `x` gives no second vote in that term. Under
@@ -2662,6 +2665,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `ReturnsBelowRemoval` | §5 (D-211): a node makes no replica of a range it has left from a state of before its removal; the variant's install and split do not ask the mark | check 23 at the replica's `RangeCreated`; leader completeness where the returned replica and a voter that never heard of the removal are cut off together | `sim/collection.rs`, and the core's schedules in `sim/returning.rs` |
 | `ReturnsInTheStreamsTerm` | §5 (D-211): the replica that comes back starts in the mark's term with its vote, or in a later term; the variant's starts in the stream's term with no vote | check 23 at the replica's first term, where the one before it had stood in a later one | `sim/collection.rs` |
 | `OpenSplitsUnnamed` | §5 (D-262): a snapshot of P, and the answer by which a node deletes its replica of P, name the splits that are still open; the variant names none, so a node loses an `s` that it has in its log and has not applied | check 26 at the install or the deletion. Where the only node with R loses its store after that, nobody leads R again and no read of it is answered, which no other check of a trace names | `sim/split/first_copy.rs` |
+| `StreamOfOneOffice` | §4 (D-NNN): a snapshot stream is not known by its leader's term, and outlives the office that opened it; the variant ends it with that office, on both ends, as built before | no check. Where one node has the only copy of R and a slow disk, no office lasts until the first chunk is acknowledged: at 20 ms a file operation R answers within 35 s on 18 of 1,000 seeds, and on every seed without the variant (`a_range_with_one_copy_on_a_slow_disk_seldom_came_back_where_a_stream_was_of_one_office`) |
 | `MoveNeverRetried` | §7: a rebalancer that finds the old voters after a bound traces the move abandoned and may begin it again; the variant keeps waiting on a change a leadership change abandoned (D-032), counted in flight, and traces nothing | the bound of §8 on a move being traced done or abandoned | `sim/move.rs`, a move begun again, whose leader crashes while it feeds the learner; the sharded sweep's leader crash during a learner's catch-up |
 | `RebalancerIgnoresLeaders` | SPEC §4: the rebalancer balances range count and leader count; the variant balances replicas only | the balance check of §8: leaders gathered where splits put them (Q21) stay there | `sim/balance.rs` |
 | `MetaOverwritesByArrival` | §1: the meta range keeps, per key, the descriptor of the highest generation; the variant stores each update as it arrives | check 16 at the first key whose named generation falls; the meta convergence bound of §8 when the regressed record names a range that no longer exists | `Fault::MetaReorder` |
