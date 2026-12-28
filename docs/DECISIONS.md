@@ -50448,10 +50448,11 @@ D-266's test `a_sync_that_fails_covers_no_record` held the old rule, that the ne
   ended (run 52185209978). An engine whose disk refuses its log something at each of ten places, with three ways to end, on 16 seeds. With
   the old writer it is wrong at nine of them (run 52184809365); at the tenth, the name of a new segment, every later rotation fails too.
 - *The servers.* With one group 128 runs lose nothing, and with the old writer 25 of them do (run 52184293144). Three nodes of many ranges, 32
-  runs: each node stops with the disk's error, and all that was acknowledged is read (run 52187394935). In 24 runs an apply met the refusal
-  on one node, which went on until the others were back. With the old writer the test is red on its first run, where two of the three never
-  stop. In one of 32 runs of a first version none did, and after the loss of power no server answered for any of the 30 writes that had
-  been acknowledged (run 52186941190).
+  runs: each node stops with the disk's error, and all that was acknowledged is read (run 52187394935). In 24 runs one node had not stopped
+  when the others started again, and stopped then. Where an earlier version printed it, in 16 of 32 runs, that node had recorded the failure
+  and gone on, as after a failed apply (run 52186158045). With the old writer the test is red on its first run, where two of the three never
+  stop. In one of 32 runs of another version none did, and after the loss of power no server answered for any of the 30 writes that had been
+  acknowledged (run 52186941190).
 - *What an open writes again.* `a_loss_of_power_inside_an_open_costs_no_record` ends an open every 20 microseconds, 58 times with the torn end
   synced and not cut. It is red without the sync, and with one that writes nothing again (run 52188131610), as the test on a real file is
   (run 52185209978).
