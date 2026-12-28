@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use ananke_env::sim::{Sim, SimConfig, Trace, TraceRecord};
 use ananke_env::{Environment, Instant, Network, NodeId, RebalancePhase, Socket, TraceEvent};
-use ananke_raft::apply::{Command, Outcome};
+use ananke_raft::apply::{Command, Outcome, user_key_of};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::Variants;
 use ananke_raft::invariants::{no_vote_after_a_loss, settled_once};
@@ -109,12 +109,18 @@ fn key(n: u64) -> Bytes {
 }
 
 /// The piece that begins with `key`, which is one of [`key`]'s.
-fn piece(key: &Bytes) -> u64 {
+fn piece(key: &[u8]) -> u64 {
     let digits = key
         .get(1..)
         .and_then(|digits| std::str::from_utf8(digits).ok());
     let n = digits.and_then(|digits| digits.parse().ok());
-    n.expect("a range of this run begins and ends with one of `key`'s")
+    n.expect("one of `key`'s")
+}
+
+/// The piece that begins at `bound`, where a user range of this run begins or ends. The trace has it as the
+/// engine does, with the user's table in front of the key.
+fn piece_at(bound: &[u8]) -> u64 {
+    piece(user_key_of(bound).expect("a user range's bound"))
 }
 
 /// The key that the clients draw as `i`: the middle one of ten pieces.
@@ -243,7 +249,7 @@ impl View {
                 if *range >= FIRST_RANGE && held.is_none_or(|held| held < *generation) {
                     let known = Known {
                         generation: *generation,
-                        pieces: (piece(start), piece(end)),
+                        pieces: (piece_at(start), piece_at(end)),
                         voters: voters.iter().copied().collect(),
                     };
                     self.ranges.insert(*range, known);
