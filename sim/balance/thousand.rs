@@ -778,7 +778,10 @@ impl Thousand {
             return Err(format!("not quiet: {moving:?}"));
         }
         if self.uniform {
-            one_frame_a_tick(&frames_in(&self.records, self.quiet), TICK)?;
+            // D-NNN: what the nodes' tasks go on asking each other is no frame of a range.
+            let mut frames = frames_in(&self.records, self.quiet);
+            frames.retain(|frame| !frame.is_asked_at_rest());
+            one_frame_a_tick(&frames, TICK)?;
         }
         Ok(())
     }
@@ -802,8 +805,14 @@ impl Thousand {
             let ended = |record: &&TraceRecord| matches!(record.event, TraceEvent::RebalanceMove { phase: of, .. } if of == phase);
             self.records.iter().filter(ended).count()
         };
+        let mut at_rest: BTreeMap<&str, usize> = BTreeMap::new();
+        for frame in frames_in(&self.records, self.quiet) {
+            *at_rest
+                .entry(frame.asked.unwrap_or("the ranges"))
+                .or_default() += 1;
+        }
         format!(
-            "K {} uniform {} records {} moves {}/{}/{} refused {:?} client ops {} | {}",
+            "K {} uniform {} records {} moves {}/{}/{} refused {:?} client ops {} frames at rest {at_rest:?} | {}",
             self.seed,
             self.uniform,
             self.records.len(),
