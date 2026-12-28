@@ -52479,7 +52479,7 @@ times what it did, for three runs a seed in the place of two. All rows are divid
 
 ---
 
-## D-NNN — A log that release 0.2.0 wrote is read by its own layout, and each release leaves a store for the tests
+## D-NNN — A log that release 0.2.0 wrote is read by its own layout, and each release leaves a store for the tests (SPEC §2.2; ananke#445; amends D-027; decided under the owner's delegation)
 
 **Context.** A store of `ananke-storage` 0.2.0 was opened by 0.3.0 and by the code of today without an error, and every
 write that was in no table yet was gone (#445). D-027 had given each record of the log a checksum of its header, and with
