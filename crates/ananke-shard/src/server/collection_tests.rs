@@ -1293,10 +1293,9 @@ fn read_confirmed_before_a_held_change(variants: ananke_raft::core::Variants, at
         _ => false,
     });
     let accepted = first(&|event| matches!(event, TraceEvent::RaftChangeAccepted { .. }));
-    assert_eq!(
+    assert!(
         answered < accepted,
-        at_once,
-        "a value goes before the change that it is not judged against, a refusal behind it"
+        "answered before the change it is not judged against"
     );
     let voided = Err(CollectionRefusal::Voided);
     assert_eq!(
