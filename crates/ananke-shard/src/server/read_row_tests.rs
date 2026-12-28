@@ -1,9 +1,10 @@
-//! A row of reads at the real host, and a split that is applied while the row goes on (SHARD.md
-//! §3 and §4). What the loop itself does between two reads is in `node/tests/reads.rs`, whose host
+//! A row of reads at the real host: how many of them count against their bound, and a split that is
+//! applied while the row goes on (SHARD.md §3 and §4). What the loop itself does between two reads is in `node/tests/reads.rs`, whose host
 //! is a stand-in.
 // D-279
 
-use ananke_env::sim::TraceRecord;
+use ananke_env::sim::{Sim, SimEnv, TraceRecord};
+use ananke_raft::core::Variant;
 
 use super::tests::{client_addr, led_host};
 use super::*;
@@ -12,6 +13,138 @@ use crate::node::NodeConfig;
 /// How many reads the row has.
 const READS: u64 = 12;
 
+/// A node that leads one range alone, with the loop on it and the real host.
+struct Leader {
+    sim: Sim,
+    env: SimEnv,
+    local: Queue<Local>,
+    store: Arc<RaftStore<SimEnv>>,
+    own: RangeDescriptor,
+}
+
+impl Leader {
+    /// The value of `k71` lies on the disk, which takes 2 ms from now on for whatever it is asked.
+    fn new(variants: RangeVariants, cores: Variants) -> Self {
+        let ms = Duration::from_millis;
+        let (mut sim, mut host, core, own) = led_host();
+        host.range_variants = variants;
+        let env = host.env.clone();
+        let (stores, whole) = (host.stores.clone(), own.clone());
+        env.clone().spawn("store", {
+            let env = env.clone();
+            async move {
+                let prefix = KeyPrefix::group(whole.range.get());
+                let mut config = EngineConfig::new(PathBuf::from("/row"));
+                (config.memtable_bytes, config.segment_bytes) = (4096, 4096);
+                let opened = RaftStore::open_dir(env, config, prefix.clone()).await;
+                let (store, _) = opened.expect("the store opens");
+                let elected = Persist {
+                    term: 1,
+                    vote: Some(ServerId(1)),
+                    truncate_from: None,
+                    append: vec![Entry {
+                        term: 1,
+                        index: 1,
+                        payload: Payload::Noop,
+                    }],
+                    config: None,
+                    compact_to: None,
+                    settled: false,
+                };
+                store.persist(&elected).await.expect("its first entry");
+                for index in 1..=16 {
+                    let mut batch = WriteBatch::new();
+                    batch.put(prefix.descriptor_key(), whole.encode());
+                    let key = Bytes::from(format!("k7{index}"));
+                    batch.put(user_key(&key), Bytes::from(vec![b'v'; 600]));
+                    let written = store.engine().write(batch, true).await;
+                    written.expect("a value");
+                }
+                lock(&stores).insert(whole.range, Arc::new(store));
+            }
+        });
+        sim.run_for(ms(20));
+        let store = lock(&host.stores)[&own.range].clone();
+        let local = host.local.clone();
+        let mut on_it = Cores::new(NodeVariants::correct());
+        on_it.insert(own.range, core);
+        let config = NodeConfig {
+            id: ServerId(1),
+            tick: ms(10),
+            variants: NodeVariants::correct(),
+            cores,
+            ranges: variants,
+        };
+        let mut node = Node::new(env.clone(), config, on_it, Outbox::new(), host);
+        env.clone().spawn("raft", {
+            let local = local.clone();
+            async move {
+                let ended = node.raft(&Inbox::new(1 << 20), &local).await;
+                ended.expect("no disk fails");
+            }
+        });
+        sim.run_for(ms(5));
+        sim.set_disk_delay(env.node(), ms(2), ms(2));
+        Self {
+            sim,
+            env,
+            local,
+            store,
+            own,
+        }
+    }
+
+    /// A client's write as request 0, and behind it `reads` reads of `k71`, from request 1 on.
+    /// With `applied` the test says in front of the reads that the write is applied, for this host
+    /// has no `apply` task. So the reads wait for the write's persist alone.
+    fn asks(&self, reads: u64, applied: bool) {
+        for seq in 0..=reads {
+            let command = if seq == 0 {
+                Command::Put {
+                    key: Bytes::from_static(b"k1"),
+                    value: Bytes::from_static(b"v"),
+                }
+            } else {
+                Command::Get {
+                    key: Bytes::from_static(b"k71"),
+                }
+            };
+            self.local.push(Local::Request {
+                range: self.own.range,
+                from: client_addr(),
+                request: Request {
+                    client: 1,
+                    seq,
+                    command,
+                },
+            });
+            if seq == 0 && applied {
+                self.write_is_applied();
+            }
+        }
+    }
+
+    fn write_is_applied(&self) {
+        self.local.push(Local::Applied {
+            range: self.own.range,
+            index: 2,
+        });
+    }
+
+    /// What the client was answered, by the number of the request, in the order of the answers.
+    fn answers(&self) -> Vec<(u64, Reply)> {
+        let answer = |record: &TraceRecord| match &record.event {
+            TraceEvent::MessageSent { to, payload, .. } if *to == client_addr() => {
+                let answer = RangedResponse::decode(payload.bytes().clone());
+                let answer = answer.expect("the answer decodes").response;
+                Some((answer.seq, answer.reply))
+            }
+            _ => None,
+        };
+        self.sim.trace().iter().filter_map(answer).collect()
+    }
+}
+
 /// What each read of a row was answered, in the order of the answers. The reads ask for one key,
 /// and wait until a write before them is applied, so that one event confirms them all. The disk
 /// takes 2 ms for whatever it is asked, and the value lies there. 6 ms after that event the
@@ -19,94 +152,15 @@ const READS: u64 = 12;
 /// the key.
 fn row_with_a_split(variants: RangeVariants) -> Vec<(u64, Reply)> {
     let ms = Duration::from_millis;
-    let (mut sim, mut host, core, own) = led_host();
-    host.range_variants = variants;
-    let env = host.env.clone();
-    let prefix = KeyPrefix::group(own.range.get());
-    let (stores, whole) = (host.stores.clone(), own.clone());
-    env.clone().spawn("store", {
-        let (env, prefix) = (env.clone(), prefix.clone());
-        async move {
-            let mut config = EngineConfig::new(PathBuf::from("/row"));
-            (config.memtable_bytes, config.segment_bytes) = (4096, 4096);
-            let opened = RaftStore::open_dir(env, config, prefix.clone()).await;
-            let (store, _) = opened.expect("the store opens");
-            let elected = Persist {
-                term: 1,
-                vote: Some(ServerId(1)),
-                truncate_from: None,
-                append: vec![Entry {
-                    term: 1,
-                    index: 1,
-                    payload: Payload::Noop,
-                }],
-                config: None,
-                compact_to: None,
-                settled: false,
-            };
-            store.persist(&elected).await.expect("its first entry");
-            for index in 1..=16 {
-                let mut batch = WriteBatch::new();
-                batch.put(prefix.descriptor_key(), whole.encode());
-                let key = Bytes::from(format!("k7{index}"));
-                batch.put(user_key(&key), Bytes::from(vec![b'v'; 600]));
-                let written = store.engine().write(batch, true).await;
-                written.expect("a value");
-            }
-            lock(&stores).insert(whole.range, Arc::new(store));
-        }
-    });
-    sim.run_for(ms(20));
-    let store = lock(&host.stores)[&own.range].clone();
-    let local = host.local.clone();
-    let mut cores = Cores::new(NodeVariants::correct());
-    cores.insert(own.range, core);
-    let config = NodeConfig {
-        id: ServerId(1),
-        tick: ms(10),
-        variants: NodeVariants::correct(),
-        cores: Variants::correct(),
-        ranges: variants,
-    };
-    let mut node = Node::new(env.clone(), config, cores, Outbox::new(), host);
-    env.clone().spawn("raft", {
-        let local = local.clone();
-        async move {
-            let ended = node.raft(&Inbox::new(1 << 20), &local).await;
-            ended.expect("no disk fails");
-        }
-    });
-    sim.run_for(ms(5));
-    sim.set_disk_delay(env.node(), ms(2), ms(2));
-    let key = Bytes::from_static(b"k71");
-    for seq in 0..=READS {
-        let command = if seq == 0 {
-            Command::Put {
-                key: Bytes::from_static(b"k1"),
-                value: Bytes::from_static(b"v"),
-            }
-        } else {
-            Command::Get { key: key.clone() }
-        };
-        local.push(Local::Request {
-            range: own.range,
-            from: client_addr(),
-            request: Request {
-                client: 1,
-                seq,
-                command,
-            },
-        });
-    }
-    // The write is in the log by then, and this host has no `apply` task: the test says that it is
-    // applied.
-    sim.run_for(ms(20));
-    local.push(Local::Applied {
-        range: own.range,
-        index: 2,
-    });
+    let mut leader = Leader::new(variants, Variants::correct());
+    leader.asks(READS, false);
+    // The write is in the log by then.
+    leader.sim.run_for(ms(20));
+    leader.write_is_applied();
+    let (env, store, own) = (leader.env.clone(), leader.store.clone(), leader.own.clone());
     env.clone().spawn("split", async move {
         env.clock().sleep(ms(6)).await;
+        let prefix = KeyPrefix::group(own.range.get());
         let left = RangeDescriptor {
             end: user_key(b"k5"),
             generation: own.generation + 1,
@@ -117,16 +171,73 @@ fn row_with_a_split(variants: RangeVariants) -> Vec<(u64, Reply)> {
         let written = store.engine().write(batch, true).await;
         written.expect("the split");
     });
-    sim.run_for(ms(300));
-    let answer = |record: &TraceRecord| match &record.event {
-        TraceEvent::MessageSent { to, payload, .. } if *to == client_addr() => {
-            let answer = RangedResponse::decode(payload.bytes().clone());
-            let answer = answer.expect("the answer decodes").response;
-            Some((answer.seq, answer.reply))
+    leader.sim.run_for(ms(300));
+    leader.answers()
+}
+
+/// Reads that come while a write of their range is on its way to the disk are stepped in one event
+/// when it is there, and each stays registered until its turn. However many they are, the server
+/// does not take itself for failed: a read that is confirmed does not count against
+/// `READS_OUTSTANDING`, which is 38. So the most that count at once are those of the loop as it was
+/// (`ReadsBeforeADueTick`), which serves each before it registers the next one.
+// D-279: a confirmed read that waits for its turn does not count against the bound. D-076.
+#[test]
+fn reads_that_wait_for_their_turn_do_not_count_against_the_bound() {
+    for reads in [12, 38, 39, 60] {
+        for cores in [Variants::correct(), Variant::ReadsBeforeADueTick.into()] {
+            let mut leader = Leader::new(RangeVariants::correct(), cores);
+            leader.asks(reads, true);
+            leader.sim.run_for(Duration::from_millis(1500));
+            let answered: Vec<u64> = leader.answers().iter().map(|(seq, _)| *seq).collect();
+            assert_eq!(answered, (1..=reads).collect::<Vec<_>>(), "each once");
+            let mut most = 0;
+            for record in leader.sim.trace() {
+                match record.event {
+                    TraceEvent::RaftServerFailed { reason, .. } => {
+                        panic!("{reads} reads, {cores:?}: {reason}")
+                    }
+                    TraceEvent::RaftReadsOutstanding { outstanding, .. } => {
+                        most = outstanding.max(most);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(most, 1, "{reads} reads, {cores:?}: so many counted at once");
         }
-        _ => None,
-    };
-    sim.trace().iter().filter_map(answer).collect()
+    }
+}
+
+/// What counts is exact however a read ends: served or given up at its turn, or taken back by a
+/// change of the range, confirmed or not (D-166).
+// D-279
+#[test]
+fn a_read_counts_until_it_is_confirmed_and_never_again() {
+    let mut replica = Replica::new();
+    let ids = [None, Some(ServerId(3)), None, Some(ServerId(3))].map(|asker| {
+        let command = Command::Get {
+            key: Bytes::from_static(b"k1"),
+        };
+        let request = Request {
+            client: 1,
+            seq: 1,
+            command,
+        };
+        replica.register_read(client_addr(), request, asker)
+    });
+    assert_eq!(replica.reads_held(), (4, Some(4)));
+    replica.reads.confirm(ids[0]);
+    replica.reads.confirm(ids[1]);
+    assert_eq!(replica.reads_held(), (2, None));
+    assert_eq!(replica.take_collection_reads().len(), 2, "a change");
+    assert_eq!(replica.reads_held(), (1, None));
+    // The core knows nothing of that, and confirms the other one that was taken back.
+    replica.reads.confirm(ids[3]);
+    assert_eq!(replica.reads_held(), (1, None));
+    assert!(replica.reads.remove(ids[0]).is_some(), "it is served");
+    assert_eq!(replica.reads_held(), (1, None));
+    assert!(replica.reads.remove(ids[2]).is_some(), "it is given up");
+    assert_eq!(replica.reads_held(), (0, None));
+    assert!(replica.reads.is_empty());
 }
 
 /// Each read looks the split up when its turn comes, at the version that its value is of. So the

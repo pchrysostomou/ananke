@@ -1166,6 +1166,40 @@ mod tests {
         assert_eq!(inbox.queued_bytes(), 4000);
     }
 
+    /// A message that is taken before its turn takes its length and its bytes along. It is the
+    /// oldest one that is wanted, and never a heartbeat.
+    // D-279: the answers that wait count before an office ends.
+    #[test]
+    fn a_message_taken_before_its_turn_leaves_the_length_and_the_bytes_of_the_rest() {
+        let inbox = Inbox::new(1 << 20);
+        let queued = [
+            message(1, 1, 100),
+            beat(2, 2, 50),
+            message(2, 1, 200),
+            message(2, 2, 300),
+            message(1, 2, 400),
+        ];
+        for one in &queued {
+            assert!(inbox.admit(one.clone()).is_admitted());
+        }
+        let left = || (inbox.len(), inbox.queued_bytes());
+        let of_the_second = |one: &Received| one.range == RangeId(2);
+        assert_eq!(left(), (5, 1050));
+        assert_eq!(inbox.remove_first(of_the_second).as_ref(), Some(&queued[2]));
+        assert_eq!(left(), (4, 850));
+        assert_eq!(inbox.remove_first(of_the_second).as_ref(), Some(&queued[3]));
+        assert_eq!(left(), (3, 550));
+        assert_eq!(
+            inbox.remove_first(of_the_second),
+            None,
+            "a heartbeat is left"
+        );
+        assert_eq!(left(), (3, 550));
+        let rest = [0, 1, 4].map(|at: usize| queued[at].clone());
+        assert_eq!(drain(&inbox), rest);
+        assert_eq!(left(), (0, 0));
+    }
+
     /// A closed inbox admits nothing: nothing will drain it, so `Admitted` would be a
     /// message lost under a word that says it was not.
     #[test]

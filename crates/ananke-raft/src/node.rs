@@ -1118,6 +1118,12 @@ async fn incarnation<E: Environment>(
                 }
             }
         };
+        // D-279: the reads that are confirmed go before the next event.
+        debug_assert!(
+            event.is_none() || node.confirmed.is_empty(),
+            "an event is taken while {} confirmed reads wait for their turn",
+            node.confirmed.len()
+        );
         // PROPOSED(D-050): when the peer's message this step takes was
         // received, for the term change it may trace; none for any other input.
         let mut received = None;

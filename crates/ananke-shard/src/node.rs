@@ -141,6 +141,12 @@ pub trait Host {
     // D-230: an answer without a route goes back to its request's sender.
     fn send_back(&self, sender: SocketAddr, frame: Bytes) -> Boxed<'_, ()>;
 
+    /// The core confirmed a read, which waits for its turn now. The loop answers it through
+    /// [`read_ready`](Self::read_ready) or [`read_dropped`](Self::read_dropped) before it takes
+    /// another event. It is not asked where the loop serves the read at once.
+    // D-279: a tick that is due goes before the next read.
+    fn read_confirmed(&self, _range: RangeId, _id: u64) {}
+
     /// A read the core confirmed: serve it from the state machine and trace it
     /// (SHARD.md §8, §11 raft 15).
     fn read_ready(
@@ -699,6 +705,14 @@ impl<E: Environment, H: Host> Node<E, H> {
                 ticker.step();
                 event
             };
+            // The bound on a range's registered reads rests on this: it does not count those that
+            // are confirmed (`READS_OUTSTANDING`).
+            // D-279
+            debug_assert!(
+                matches!(event, Event::Tick) || self.confirmed.is_empty(),
+                "an event is taken while {} confirmed reads wait for their turn",
+                self.confirmed.len()
+            );
             let round = match event {
                 // A round is a tick's steps, ...
                 Event::Tick => {
@@ -1327,6 +1341,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                 if self.config.cores.contains(Variant::ReadsBeforeADueTick) {
                     self.serve_read(read).await?;
                 } else {
+                    self.host.read_confirmed(range, id);
                     self.confirmed.push_back(read);
                 }
             }
@@ -2883,6 +2898,79 @@ mod tests {
             as_built[1], 20,
             "a round that waits has its answers behind the ticks"
         );
+    }
+
+    /// What goes early is an answer about the range whose office is about to end. Here a node leads
+    /// two ranges, both in term 5. Their windows of check quorum end at one tick, which the node
+    /// owes after it stood still, and the one answer that has come is about the second range. So
+    /// the office of the first one ends there, and that of the second goes on. The answer waits in
+    /// the inbox, or in the round that the node has taken, beside an append for a range that the
+    /// node follows.
+    // D-279: the answers that wait count before an office ends.
+    #[test]
+    fn an_answer_about_one_range_keeps_no_office_of_another() {
+        const R3: RangeId = RangeId(3);
+        let ms = Duration::from_millis;
+        let granted = true;
+        let answer = Message::AppendEntriesResponse {
+            term: 5,
+            success: true,
+            prev_index: 0,
+            match_index: 1,
+            hint: 0,
+            echo: 1,
+            local: 1,
+            incarnation: 1,
+            refused: false,
+            reseeded: false,
+        };
+        let office = [
+            (ms(141), Message::PreVoteResponse { term: 5, granted }),
+            (ms(142), Message::RequestVoteResponse { term: 5, granted }),
+            (ms(190), answer.clone()),
+        ];
+        let of_both = |(at, message): (Duration, Message)| {
+            [R1, R2].map(|range| (at, arrival(range, message.clone())))
+        };
+        let office: Vec<_> = office.into_iter().flat_map(of_both).collect();
+        let cores = || {
+            let config = RaftConfig {
+                election_ticks: (14, 15),
+                ..RaftConfig::default()
+            };
+            vec![
+                (R1, core_in_term(R1, 4, config.clone())),
+                (R2, core_in_term(R2, 4, config)),
+                (R3, core_in_term(R3, 9, RaftConfig::default())),
+            ]
+        };
+        let in_the_inbox = vec![(R2, answer.clone())];
+        let in_hand = vec![(R3, heartbeat(9)), (R2, answer)];
+        for waiting in [in_the_inbox, in_hand] {
+            let mut feed = office.clone();
+            let arrive = |(range, message)| (ms(405), arrival(range, message));
+            feed.extend(waiting.into_iter().map(arrive));
+            for seed in 0..20 {
+                let run = run_with(Setup {
+                    cores,
+                    feed: &feed,
+                    duration: ms(530),
+                    still: Some((ms(401), ms(521))),
+                    seed,
+                    ..Setup::new(NodeVariants::correct(), &[])
+                });
+                let ended = run.trace.iter().filter_map(|record| match record.event {
+                    TraceEvent::RaftQuorumLost { range, .. } => Some(range),
+                    _ => None,
+                });
+                assert_eq!(
+                    ended.collect::<Vec<_>>(),
+                    [R1.get()],
+                    "seed {seed}, {} messages wait: the ranges whose offices end",
+                    feed.len() - office.len()
+                );
+            }
+        }
     }
 
     /// The node stands for R1 at 140 ms, and its windows of check quorum are 140 ms long. It
