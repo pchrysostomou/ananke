@@ -7080,6 +7080,102 @@ impl Report {
         &self,
         resets: TimerResets,
         time: RecordTime,
+        gap: impl FnMut(TimerGap) -> ControlFlow<()>,
+        probe: Option<(usize, u64, u64)>,
+    ) -> TimerReplay {
+        #[cfg(test)]
+        self.the_readings_agree(resets, time, probe);
+        self.replay_timers_asking(Asked::Due, resets, time, gap, probe)
+    }
+
+    /// In this file's own tests every replay is held against the walk over all replicas: the same
+    /// gaps, the same skips and the same state of the probed replica. So each run written by hand
+    /// for the timer check is one for the comparison too.
+    // D-273
+    #[cfg(test)]
+    fn the_readings_agree(
+        &self,
+        resets: TimerResets,
+        time: RecordTime,
+        probe: Option<(usize, u64, u64)>,
+    ) {
+        let read = |asked| {
+            let mut gaps = Vec::new();
+            let gap = |gap: TimerGap| {
+                gaps.push(format!("{gap:?}"));
+                ControlFlow::Continue(())
+            };
+            let replay = self.replay_timers_asking(asked, resets, time, gap, probe);
+            (gaps, replay.skips, replay.probed)
+        };
+        let (due, every) = (read(Asked::Due), read(Asked::Every));
+        assert_eq!(due, every, "the two readings of the timer check part");
+    }
+
+    /// Reads this run's timers both ways, by the walk over every replica and by the replicas on
+    /// which the answer can have changed, with each arm of [`TimerResets`] left out, by both times
+    /// of a record, to the end and to the first gap. It gives the number of gaps that both ways
+    /// found.
+    ///
+    /// # Errors
+    ///
+    /// The seed and the first arm on which the two differ.
+    // D-273
+    pub fn timer_readings_agree(&self) -> Result<usize, String> {
+        let arms = [
+            TimerResets::ALL,
+            TimerResets::WITHOUT_COLLECTION_HOLD,
+            TimerResets::WITHOUT_INSTALL_HOLD,
+            TimerResets::WITHOUT_RESTATEMENT,
+            TimerResets::WITHOUT_ADOPTION,
+            TimerResets::WITHOUT_LIVE_INSTALL,
+            TimerResets::WITHOUT_RELEASED_HOLD,
+        ];
+        let mut found = 0;
+        for resets in arms {
+            for time in [RecordTime::Decided, RecordTime::Durable] {
+                let read = |asked, to_the_first: bool| {
+                    let mut gaps = Vec::new();
+                    let gap = |gap: TimerGap| {
+                        gaps.push(format!("{gap:?}"));
+                        if to_the_first {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    };
+                    let skips = self
+                        .replay_timers_asking(asked, resets, time, gap, None)
+                        .skips;
+                    (gaps, skips)
+                };
+                let walked = read(Asked::Every, false);
+                if read(Asked::Due, false) != walked
+                    || read(Asked::Due, true) != read(Asked::Every, true)
+                {
+                    return Err(format!(
+                        "seed {}: the two readings of the timer check part, {resets:?}, {time:?}",
+                        self.seed
+                    ));
+                }
+                found += walked.0.len();
+            }
+        }
+        Ok(found)
+    }
+
+    /// [`Report::replay_timers`], which asks after each record the replicas that `asked` says. The
+    /// answer is the same for both, and the tests hold them against each other. A replica's
+    /// silence is judged by its clock and by what the arms know of it. So the answer on a replica
+    /// can change only at a record that changes one of these, once its bound has passed, or, where
+    /// a hold for its deletion is left out of its silence, at any record.
+    // D-273: to ask every running replica at every record took 2.7 times as long as the run
+    // itself with 100 ranges on three nodes, and 5.1 times with 300 (run 52131714095).
+    fn replay_timers_asking(
+        &self,
+        asked: Asked,
+        resets: TimerResets,
+        time: RecordTime,
         mut gap: impl FnMut(TimerGap) -> ControlFlow<()>,
         probe: Option<(usize, u64, u64)>,
     ) -> TimerReplay {
@@ -7091,9 +7187,9 @@ impl Report {
         // Every set below is keyed by the replica, (range, server), not the server:
         // one node runs a group per range and each has its own election timer
         // (SHARD.md §8).
-        let mut up: BTreeSet<(u64, u64)> = BTreeSet::new();
-        let mut leaders: BTreeSet<(u64, u64)> = BTreeSet::new();
-        let mut reseeded: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut up = Noted::default();
+        let mut leaders = Noted::default();
+        let mut reseeded = Noted::default();
         // The replicas this replay took out of `up` for a live install's hold, and
         // nothing else. It is a subset of the replicas not in `up`, and it is what
         // tells the arm's close from every other way a replica is down: a crashed
@@ -7119,12 +7215,12 @@ impl Report {
         // timer, and the check skips it. A crash forgets every placeholder on the node,
         // as the node does.
         // D-109: the timer check skips a placeholder.
-        let mut placeholders: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut placeholders = Noted::default();
         // The replicas whose state their node deleted, until the node holds the range
         // again. A crash does not end it, since the deletion is durable, and neither does
         // a term or a configuration traced late.
         // D-174
-        let mut removed: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut removed = Noted::default();
         // The replicas that wait at a merge for a snapshot, each with the index of the merge
         // that it stopped below. The install that brings a replica there ends the wait, and its
         // restatement starts the clock. A crash ends it too: the replica applies its log again,
@@ -7136,6 +7232,12 @@ impl Report {
         // By replica, and by whether it is the silence of its core or the length of its hold.
         let mut reported: BTreeMap<((u64, u64), bool), Instant> = BTreeMap::new();
         let mut replay = TimerReplay::default();
+        // When the bound of each running replica passes at the earliest, one entry for each. A
+        // reset moves the bound and leaves the entry, which is put right when it falls due.
+        let mut deadlines: BTreeSet<(Instant, (u64, u64))> = BTreeSet::new();
+        let mut queued: BTreeSet<(u64, u64)> = BTreeSet::new();
+        // Those past the bound whose silence is within it without a hold for their deletion.
+        let mut waiting: BTreeSet<(u64, u64)> = BTreeSet::new();
         // D-047: the replay's order; stable, so ties keep record order. Every record is
         // replayed at its `time`, and a hold let go with no switch once more, at its
         // durability time, which is where the hold ended: the one record carries both
@@ -7616,10 +7718,36 @@ impl Report {
                 }
                 _ => {}
             }
+            // D-256: an install can end the wait of a replica that stands still at a merge.
+            if let TraceEvent::RaftRecovered { server, range, .. } = &record.event {
+                clocks.moved.push((*range, *server));
+            }
+            let mut ask = std::mem::take(&mut waiting);
+            ask.extend(clocks.moved.drain(..));
+            for set in [
+                &mut up,
+                &mut leaders,
+                &mut reseeded,
+                &mut placeholders,
+                &mut removed,
+            ] {
+                ask.extend(set.moved.drain(..));
+            }
+            while let Some(&(due, replica)) = deadlines.first()
+                && due < at
+            {
+                deadlines.pop_first();
+                queued.remove(&replica);
+                ask.insert(replica);
+            }
+            match asked {
+                Asked::Due => ask.retain(|replica| up.contains(replica)),
+                Asked::Every => ask.clone_from(&up.has),
+            }
             let mut flagged = BTreeSet::new();
             // D-166: and since when a hold that nothing ends has lasted, whether or not its replica
             // owes an election. A follower in one is asked for its silence too.
-            let running = up.iter().map(|&replica| (replica, None));
+            let running = ask.iter().map(|&replica| (replica, None));
             let kept = endless
                 .iter()
                 .filter(|(_, hold)| hold.from <= at && hold.until.is_none_or(|until| until >= at))
@@ -7659,6 +7787,13 @@ impl Report {
                             && self.silence(&holds, (range, server), since, at) > bound
                     }
                 };
+                if hold.is_none() && !past {
+                    if at.duration_since(since) > bound {
+                        waiting.insert((range, server));
+                    } else if queued.insert((range, server)) {
+                        deadlines.insert((since + bound, (range, server)));
+                    }
+                }
                 if past && reported.get(&((range, server), hold.is_some())) != Some(&since) {
                     reported.insert(((range, server), hold.is_some()), since);
                     flagged.insert((range, server));
@@ -8216,6 +8351,58 @@ impl TimerGap {
     }
 }
 
+/// Which replicas the timer check's replay asks after a record.
+// D-273
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    /// Those on which the answer can have changed.
+    Due,
+    /// Every running one, as the check was first built. The tests hold the other against it
+    /// ([`Report::timer_readings_agree`]).
+    Every,
+}
+
+/// A set of replicas that notes which of them came into it or left it.
+// D-273
+#[derive(Default)]
+struct Noted {
+    has: BTreeSet<(u64, u64)>,
+    moved: Vec<(u64, u64)>,
+}
+
+impl Noted {
+    fn contains(&self, replica: &(u64, u64)) -> bool {
+        self.has.contains(replica)
+    }
+
+    fn insert(&mut self, replica: (u64, u64)) -> bool {
+        let new = self.has.insert(replica);
+        if new {
+            self.moved.push(replica);
+        }
+        new
+    }
+
+    fn remove(&mut self, replica: &(u64, u64)) -> bool {
+        let gone = self.has.remove(replica);
+        if gone {
+            self.moved.push(*replica);
+        }
+        gone
+    }
+
+    fn retain(&mut self, stays: impl Fn(&(u64, u64)) -> bool) {
+        let moved = &mut self.moved;
+        self.has.retain(|replica| {
+            let stays = stays(replica);
+            if !stays {
+                moved.push(*replica);
+            }
+            stays
+        });
+    }
+}
+
 /// The per-replica clocks of the timer replay, each keyed by (range, server), and
 /// what arrived since each reset that the replay's arms did not count as one.
 #[derive(Default)]
@@ -8235,6 +8422,9 @@ struct TimerClocks {
     standing: BTreeMap<(u64, u64), Standing>,
     /// The index of the record being replayed.
     replaying: usize,
+    /// The replicas whose clock or standing changed since they were last asked.
+    // D-273
+    moved: Vec<(u64, u64)>,
 }
 
 /// A hold of a replica's core for its deletion (`RangeCollectionHeld`), as the timer check reads it.
@@ -8447,6 +8637,7 @@ impl TimerClocks {
     fn restate(&mut self, replica: (u64, u64), at: Instant, change: impl FnOnce(&mut Standing)) {
         let silent = self.silent(replica);
         change(self.standing.entry(replica).or_default());
+        self.moved.push(replica);
         if silent && !self.silent(replica) {
             self.reset(replica, at);
         }
@@ -8454,6 +8645,7 @@ impl TimerClocks {
 
     fn reset(&mut self, replica: (u64, u64), at: Instant) {
         self.last_reset.insert(replica, at);
+        self.moved.push(replica);
         self.last_reset_record.insert(replica, self.replaying);
         self.installs.remove(&replica);
         self.restatements.remove(&replica);
@@ -14888,6 +15080,54 @@ mod tests {
         ]
     }
 
+    /// A lean trace has the summary of a chunk of a snapshot that is not the last one. The timer
+    /// check reads the same in it as in the chunk's bytes: a word of a leader, which resets the
+    /// follower's clock, or which it counts where only appends reset it.
+    // D-264: no other test asks `crate::lean::from_leaders` for a chunk.
+    #[test]
+    fn a_chunk_of_a_snapshot_tells_the_timer_check_the_same_in_its_summary() {
+        let mut chunk = append_at(ms(300));
+        if let TraceEvent::MessageSent { payload, .. } = &mut chunk[0].event {
+            let message = Message::InstallSnapshot {
+                term: 1,
+                last_index: 7,
+                last_term: 1,
+                take: 1,
+                open: bytes::Bytes::new(),
+                file: bytes::Bytes::from_static(b"snapshot"),
+                offset: 0,
+                total: 2,
+                done: false,
+                data: bytes::Bytes::from_static(b"x"),
+            };
+            let from = ServerId(2);
+            *payload = Frame { from, message }.encode().into();
+        }
+        let mut whole = vec![record(ms(0), ms(0), Some(1), term(1, 1, "follower", None))];
+        whole.extend(chunk);
+        whole.push(silence(ms(1_000)));
+        let lean = crate::lean::summed_up(&whole);
+        assert_ne!(whole, lean, "the chunk's frame has no summary");
+        for (records, from) in [(whole, "its bytes"), (lean, "its summary")] {
+            let run = report(records, Vec::new());
+            let silent = |resets| -> Vec<(Instant, usize)> {
+                let gaps = run.timer_gaps(resets);
+                gaps.iter().map(|gap| (gap.since, gap.installs)).collect()
+            };
+            assert_eq!(
+                silent(TimerResets::ALL),
+                [(ms(300), 0)],
+                "a chunk, from {from}"
+            );
+            let appends = silent(TimerResets::APPEND_ENTRIES_ONLY);
+            assert_eq!(
+                appends,
+                [(ms(0), 1)],
+                "a chunk that is counted, from {from}"
+            );
+        }
+    }
+
     /// What the exemption covers, in both directions — issue #65's first hole, which
     /// no seed holds. The arm is written for a *completed install*, which ends the
     /// incarnation (`Next::Reinstall`, `crates/ananke-raft/src/node.rs`) and leaves
@@ -17209,6 +17449,12 @@ mod tests {
     /// milliseconds. The node's other replica votes all the while. The trace ends at 1 500 ms.
     // D-256
     fn silent_since(then: &[(u64, TraceEvent)]) -> Vec<Instant> {
+        silent_since_by(TimerResets::ALL, then)
+    }
+
+    /// [`silent_since`], as the check reads it with these arms.
+    // D-273
+    fn silent_since_by(resets: TimerResets, then: &[(u64, TraceEvent)]) -> Vec<Instant> {
         let follows = |range| (0, term_of(1, range, 1, "follower"));
         let votes = (1..=15).map(|tenth| (tenth * 100, vote_in(1, SINGLE_GROUP)));
         let mut events = vec![follows(SINGLE_GROUP), follows(OTHER)];
@@ -17217,7 +17463,7 @@ mod tests {
         let records = (events.into_iter())
             .map(|(at, event)| record(ms(at), ms(at), Some(1), event))
             .collect();
-        let gaps = report(records, Vec::new()).timer_gaps(TimerResets::ALL);
+        let gaps = report(records, Vec::new()).timer_gaps(resets);
         for gap in &gaps {
             assert_eq!((gap.range, gap.server), (OTHER, 1), "{gaps:?}");
         }
@@ -17266,6 +17512,16 @@ mod tests {
             since(&[stated(600, 12)]),
             [ms(600)],
             "a snapshot at the merge"
+        );
+        // Without the arm for a restatement the install resets no clock. It ends the wait all the
+        // same, and by then the replica has been silent past the bound.
+        // D-273
+        let no_reset = TimerResets::WITHOUT_RESTATEMENT;
+        let silent = silent_since_by(no_reset, &[waits.clone(), stated(600, 12)]);
+        assert_eq!(
+            silent,
+            [ms(0)],
+            "a snapshot at the merge that resets no clock"
         );
         assert_eq!(since(&[stated(600, 13)]), [ms(600)], "a later one");
         assert_eq!(since(&[stated(600, 11)]), NOBODY, "an older one");
