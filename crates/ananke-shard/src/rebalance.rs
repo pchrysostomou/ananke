@@ -1615,6 +1615,51 @@ mod tests {
         }
     }
 
+    /// The balance and a drain have work at the same time: a node joins a cluster at rest as another one
+    /// is to go, or a node is to go while every range is still on the three that splits left it on. A
+    /// range then makes as many moves as it has voters at the end that it had not before. So no replica
+    /// goes twice, none comes back, and the nodes come to rest as evenly as ever.
+    ///
+    /// Where the balance took ranges that had a replica to give away, 35 of these 528 runs made one move
+    /// too many. Each came to rest with the same loads as here.
+    // D-277
+    #[test]
+    fn the_balance_beside_a_drain_moves_no_replica_twice() {
+        let new = |view| Run::new(view, Settings::default(), IDEAL, 0);
+        let costs_what_it_needs = |mut run: Run, go: u64, what: &str| {
+            let voters = |run: &Run| {
+                let ranges = run.view.ranges.values();
+                ranges.map(|range| range.voters.clone()).collect::<Vec<_>>()
+            };
+            let (before, begun) = (voters(&run), run.begun.0);
+            run.remove(go);
+            run.rest();
+            let after = voters(&run);
+            let both = before.iter().zip(&after);
+            let needed: usize = both
+                .map(|(before, after)| after.difference(before).count())
+                .sum();
+            let moves = run.begun.0 - begun;
+            assert_eq!(moves, needed, "{what}, node {go} is to go");
+        };
+        for user in 1..=24 {
+            for go in 1..=4 {
+                let what = format!("{user} ranges after their splits, and an empty node");
+                costs_what_it_needs(new(as_splits_leave_it(4, user)), go, &what);
+            }
+            for nodes in 3..=6 {
+                let mut rested = new(as_splits_leave_it(nodes, user));
+                rested.rest();
+                for go in 1..=nodes {
+                    let mut run = new(rested.view.clone());
+                    run.add();
+                    let what = format!("{user} ranges on {nodes} nodes at rest, and one joins");
+                    costs_what_it_needs(run, go, &what);
+                }
+            }
+        }
+    }
+
     /// The same with moves that last, fail and are given up, and a node that crashes on the way:
     /// its leaders go elsewhere and the policy brings them back.
     #[test]
