@@ -4196,10 +4196,6 @@ const META_REORDER_BEFORE_OFFICES: [u64; 2] = [20, 146];
 // D-262
 const META_REORDER_BEFORE_NAMES: [u64; 2] = [159, 195];
 
-/// The two seeds that D-NNN moved off the shape. They are compared as they were found.
-// D-NNN
-const META_REORDER_BEFORE_TAKES: [u64; 2] = [20, 146];
-
 /// Check 16 against `MetaOverwritesByArrival` (SHARD.md §12, Stage C's exit): a resend
 /// of a split parent's old descriptor that the variant's meta range stores after the
 /// split's update. Measured, by trace order (D-106): 149 of seeds 0 to 999, 18 of the
