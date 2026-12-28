@@ -1220,6 +1220,17 @@ mod tests {
         let led = Some((2, 1_000));
         assert!(judged(EITHER, led, 2_000), "in time");
         assert!(!judged(EITHER, led, 2_001), "too late");
+        // One whose node crashed before the heal leads no more, though no record says that it stepped down.
+        let after = |crash: Option<u64>| {
+            let freeze = (Some(0), Some(0), Some(ms(1_351)));
+            let led = [None, Some((2, 5_200))];
+            let run = run_frozen(SLOW, EITHER, led, freeze, 5_200);
+            let node = NodeId::new(2);
+            let crash = crash.map(|at| record(ms(at), 2, TraceEvent::NodeCrashed { node }));
+            verdict(&with(run, crash), 100).0
+        };
+        assert!(after(None), "by the clock of the slow leader");
+        assert!(!after(Some(50)), "server 3 could win");
     }
 
     /// While the attempt is open the left range's leader alone can end it, when it has waited by its own clock.

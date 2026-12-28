@@ -1079,6 +1079,30 @@ mod tests {
         assert_eq!(placements_with(&both, &[(sent(12), 2, 4)]), Ok(()));
     }
 
+    /// A merge moves the end of a range to the right, and a split of what came of it cuts the range again. So a
+    /// half of what the merge brought is explained by the move of the range that took it in, which stated a
+    /// shorter span before the merge and has one again. A range beyond every end that this one stated is not.
+    // D-NNN
+    #[test]
+    fn a_half_of_what_a_merge_brought_is_explained_by_the_move_of_the_range_that_took_it_in() {
+        let voters = [1, 2, 4];
+        let mut records = moved();
+        records[0] = stated(0, 1, 2, (0, 8), &[1, 2, 3]);
+        records[4] = stated(100, 4, 2, (0, 8), &voters);
+        records.extend([
+            stated(200, 4, 2, (0, 14), &voters),
+            stated(300, 4, 2, (0, 11), &voters),
+            stated(310, 4, 7, (11, 14), &voters),
+        ]);
+        assert_eq!(placements(&records), Ok(()));
+        records.push(stated(320, 4, 9, (14, 16), &voters));
+        let why = placements(&records).expect_err("range 2 never had that span");
+        assert!(
+            why.contains("range 9 has node 4 among its first voters"),
+            "{why}"
+        );
+    }
+
     /// A change that its range refused explains nothing, so a node that comes all the same is found. It
     /// explains what the node holds wherever the range may have taken it.
     // D-NNN

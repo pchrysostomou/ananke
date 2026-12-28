@@ -19385,6 +19385,49 @@ mod tests {
         assert!(why.contains("`fenced` and names no key"), "{why}");
     }
 
+    /// An apply that a frozen range refused stands behind the entry that froze that range, the first one where
+    /// it was frozen twice. In another range, or before that entry, it is a stamp from nowhere.
+    // D-NNN
+    #[test]
+    fn the_payload_oracle_takes_a_frozen_apply_only_behind_the_entry_that_froze_its_range() {
+        const LEFT: u64 = 1;
+        const RIGHT: u64 = 2;
+        let by_one = |event| record(ms(1), ms(1), Some(1), event);
+        let freezes = |index| {
+            by_one(TraceEvent::RangeSubsumed {
+                range: RIGHT,
+                into: LEFT,
+                begun: 4,
+                index,
+                generation: 2,
+                voters: vec![1, 2, 3],
+            })
+        };
+        let says = |froze: &[TraceRecord], range, index| {
+            let refused = by_one(TraceEvent::RaftApply {
+                server: 1,
+                range,
+                index,
+                entry_term: 1,
+                hash: 9,
+                key: Some(Bytes::from_static(b"m")),
+                effect: ApplyEffect::Frozen,
+            });
+            payload_is_well_formed(&[froze, &[refused]].concat(), &[LEFT, RIGHT])
+        };
+        let froze = [freezes(6), freezes(12)];
+        for index in [7, 9, 13] {
+            assert_eq!(says(&froze, RIGHT, index), Ok(()));
+        }
+        let nowhere = "belongs to a stage this one does not run";
+        for (range, index) in [(RIGHT, 5), (RIGHT, 6), (LEFT, 7)] {
+            let why = says(&froze, range, index).expect_err("no entry froze it before that");
+            assert!(why.contains(nowhere), "{why}");
+        }
+        let why = says(&[], RIGHT, 7).expect_err("nothing was frozen");
+        assert!(why.contains(nowhere), "{why}");
+    }
+
     /// Server 4's answer to node 2's collector: `range`'s descriptor, confirmed at 9 and read
     /// from an engine version at `applied`.
     // D-166

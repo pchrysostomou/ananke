@@ -1902,6 +1902,29 @@ fn a_client_that_keeps_its_number_past_a_pending_send_is_caught_by_the_k3_check_
 // D-NNN
 #[test]
 fn a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharded_sweep() {
+    let words = "membership change on a merging or frozen range";
+    caught_beside_a_merge(RangeVariant::ChangeWhileFrozen, "check 22", words);
+}
+
+/// §10's `MergeNotResumed`: a leader of the left range that finds an attempt leaves it alone, so the right range
+/// stays frozen. The bound on a freeze finds that, and nothing else does. It takes a leader of the left range that
+/// is lost while its attempt is open, on 11 of seeds 0 to 999. So it is asserted from a thousand seeds on, at the
+/// premerge and the nightly tier (D-061). Below that the test runs the share.
+// D-NNN
+#[test]
+fn a_leader_that_leaves_an_attempt_alone_is_caught_by_the_bound_on_a_freeze_on_the_sharded_sweep() {
+    let words = "a freeze ends 1.25s after that at the latest";
+    caught_beside_a_merge(
+        RangeVariant::MergeNotResumed,
+        "the bound on a freeze",
+        words,
+    );
+}
+
+/// Runs `variant` on the sweep's seeds that ask for a merge. What a run's checks find has to have `words`, those of
+/// `check`, and from a thousand seeds on they have to find something.
+// D-NNN
+fn caught_beside_a_merge(variant: RangeVariant, check: &str, words: &str) {
     let run = if seeds() >= 1000 {
         share().max(1000)
     } else {
@@ -1910,27 +1933,28 @@ fn a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharde
     let found = sweep(run, |seed| {
         let schedule = shard::Schedule::draw(seed);
         (!schedule.merges.is_empty()).then(|| {
-            let variant = RangeVariants::of(&[RangeVariant::ChangeWhileFrozen]);
             let (raft, node) = (Variants::default(), NodeVariants::correct());
-            let report = shard::run_with(seed, schedule, raft, node, variant);
-            report.check().err()
+            let variants = RangeVariants::of(&[variant]);
+            let report = shard::run_with(seed, schedule, raft, node, variants);
+            report.check().err().map(|why| (seed, why))
         })
     });
     let asked = found.iter().flatten().count();
-    let caught: Vec<&String> = found.iter().flatten().flatten().collect();
+    let caught: Vec<&(u64, String)> = found.iter().flatten().flatten().collect();
+    let seeds: Vec<u64> = caught.iter().map(|(seed, _)| *seed).collect();
     println!(
-        "shard: ChangeWhileFrozen: check 22 on {} of {asked} seeds that ask for a merge, of {run}, first {:?}",
+        "shard: {}: {check} on {} of {asked} seeds that ask for a merge, of {run}: {seeds:?}, first {:?}",
+        variant.name(),
         caught.len(),
         caught.first()
     );
-    let named = |why: &&String| why.contains("membership change on a merging or frozen range");
     assert!(
-        caught.iter().all(named),
+        caught.iter().all(|(_, why)| why.contains(words)),
         "something else was found: {caught:?}"
     );
     assert!(
         run < 1000 || !caught.is_empty(),
-        "no request met an attempt on {run} seeds, or check 22 is silent"
+        "no request met an attempt on {run} seeds, or {check} is silent"
     );
 }
 
