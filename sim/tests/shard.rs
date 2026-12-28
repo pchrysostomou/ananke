@@ -2618,7 +2618,13 @@ fn as_first_written(retried: &shard::Retried) -> shard::SplitFate {
 /// **On the node as it stands the catch rests on two seeds of the thousand** (D-195; #342). If a
 /// later change leaves none, find a seed that carries it by CONTRIBUTING.md's pin rule. Do not
 /// lower the assertion.
+///
+/// **D-NNN left none, so the sweep runs on the node as those two were found** (`TakesInARow`): what
+/// it asks is that the check sees the variant, and for that it needs an asker that still asks at the
+/// last heal. Over the thousand the variant fires on 22 seeds there, the check asks of 2, and both are
+/// caught. As things stand it fires on 16 of the same thousand, and the check asks of none.
 // PROPOSED(D-137): the retry takes effect, not only gets an answer.
+// D-NNN: over the node as it was found.
 #[test]
 fn a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect() {
     let run = if seeds() >= 1000 {
@@ -2628,12 +2634,9 @@ fn a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_eff
     };
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
     let found = sweep(run, |seed| {
-        let report = shard::run_of(
-            seed,
-            Variants::default(),
-            NodeVariants::correct(),
-            RangeVariants::of(&[RangeVariant::RefusedAfterRefill]),
-        );
+        let (cores, ranges) = before_takes();
+        let ranges = ranges.with(RangeVariant::RefusedAfterRefill);
+        let report = shard::run_of(seed, cores, NodeVariants::correct(), ranges);
         let heal = report.last_fault_healed;
         let refused_after = report
             .driver
