@@ -1030,6 +1030,7 @@ mod tests {
                 range: RangeId(u64::from(range)),
                 generation: 1,
                 voters: [1, 2, 3].map(ServerId).to_vec(),
+                since: 0,
             };
             let end = system::meta_record_key(&[b'b' + range]);
             writes.put(end, record.encode());
