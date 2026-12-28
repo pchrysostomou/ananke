@@ -2330,7 +2330,9 @@ so a range that has no leader for that reason is named. The timer check asks thi
 too, since it excuses such a replica from its election (D-276); a
 subsumed range is merged or unfrozen within a bound, asked
 of each freeze by itself and counted from the later of its first record and the last heal
-(each bound measured on the correct system before it is asserted, Q39).
+(each bound measured on the correct system before it is asserted, Q39). While a range is
+frozen no time counts for a write to its keys, which is owed two seconds after the thaw
+(D-NNN).
 
 In the balance scenario, the balance check judges in windows (D-242). One follows the add
 and one the removal. A window opens one bound after the later of its change and the end of

@@ -34,7 +34,7 @@
 #
 # How a row was weighed belongs in the decision that adds the row. The notes that stood here before
 # D-206 were about weights and shards that are gone: git show e6c0737:scripts/nightly-shards.txt
-# shard 1: 13805.2 cpu s
+# shard 1: 13984.6 cpu s
 1	node	7818.6	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
 1	raft	1258.3	a_leader_that_commits_an_older_terms_entry_by_count_is_caught	5
 1	merge	1061.5	a_node_that_crashes_as_a_merge_is_given_up_comes_back_with_what_it_wrote	5
@@ -44,6 +44,7 @@
 1	first_copy	416.7	both_forms_of_the_first_copys_check_agree_on_whole_nodes	5
 1	balance	348.3	a_rebalancer_that_ignores_leaders_leaves_them_on_one_node	6
 1	shard	260.5	a_meta_range_that_stores_updates_as_they_arrive_is_caught_on_the_sharded_sweep	4
+1	shard	179.4	a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharded_sweep	1
 1	collection	143.0	a_learner_restarted_behind_its_log_collects_when_its_leader_answers	5
 1	ranges	114.2	an_install_loses_the_keys_whose_deletes_run_inside_it	1
 1	shard	95.8	a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep	2
@@ -56,7 +57,7 @@
 1	raft	0.3	seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing_as_built	6
 1	raft	0.2	seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation	6
 1	lean	0.1	a_watcher_that_looks_records_back_refuses_a_lean_run	3
-# shard 2: 13805.2 cpu s
+# shard 2: 13982.2 cpu s
 2	ranges	5941.5	a_range_that_comes_back_removes_no_key_of_its_right_half	4
 2	raft	1763.6	a_server_without_pre_vote_is_caught	5
 2	merge_shapes	1302.2	a_leader_ends_the_attempt_that_it_finds	1
@@ -67,6 +68,7 @@
 2	merge	495.5	a_split_of_r_that_was_taken_before_the_freeze_is_refused_at_its_apply	5
 2	engine	308.7	an_install_that_keeps_its_sources_numbers_is_caught	3
 2	split	294.8	under_trust_stale_descriptor_the_leader_keeps_its_record_past_its_compaction	6
+2	shard	177.0	a_leader_that_leaves_an_attempt_alone_is_caught_by_the_bound_on_a_freeze_on_the_sharded_sweep	1
 2	reseed	135.1	a_leader_after_a_restart_counts_a_told_replica_at_once	2
 2	reseed	96.9	a_leader_that_can_confirm_no_read_refuses_it_and_goes_on_committing	1
 2	ranges	62.7	a_voter_that_was_fed_while_it_ran_starts_again_with_what_the_install_wrote	5
@@ -80,7 +82,7 @@
 2	raft	0.3	seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation	4
 2	raft	0.2	seed_5909_which_the_nightly_found_stays_green	1
 2	node	0.1	seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_the_entry	5
-# shard 3: 13805.2 cpu s
+# shard 3: 13942.5 cpu s
 3	node	5791.0	a_leader_that_trusts_the_clock_is_caught_on_the_node	1
 3	raft	1843.6	a_server_that_resets_its_timer_on_any_message_is_caught	4
 3	merge_coordinated	1345.6	the_leader_of_a_frozen_range_asks_the_left_range_where_its_node_has_no_record	3
@@ -92,6 +94,7 @@
 3	split	331.9	under_trust_stale_descriptor_the_leader_keeps_its_record_past_an_out_of_span_apply_while_its_entry_is_in_its_log	6
 3	shard	286.5	a_node_that_refuses_only_one_range_is_caught_by_the_disks_rot_on_the_sharded_sweep	5
 3	balance	141.3	a_rebalancer_that_never_asks_again_is_caught	3
+3	shard	137.3	an_old_record_of_a_range_that_a_merge_ended_is_caught_by_check_16_on_the_sharded_sweep	1
 3	collection	101.7	a_split_that_comes_again_makes_no_right_half_that_its_node_left	2
 3	collection	57.6	a_leader_elected_again_answers_the_node_its_lost_change_was_adding	3
 3	ranges	55.3	a_voter_that_knows_the_address_of_one_that_was_fed_is_elected_without_an_address_in_the_entry	3
@@ -582,12 +585,13 @@
 23	raft	0.2	seed_1885_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation	1
 23	echo	0.1	same_seed_gives_byte_identical_trace	4
 23	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 24: 13805.1 cpu s
+# shard 24: 14957.9 cpu s
 24	raft	2662.1	a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes	4
 24	split	2594.0	a_placeholder_votes_once_in_a_term_over_a_restart_and_over_the_split	6
 24	split	1934.1	a_range_with_one_store_lost_and_another_node_behind_was_lost_without_a_placeholders_vote	6
 24	raft	1595.1	a_server_that_installs_without_current_last_is_caught	1
 24	engine	1235.5	the_correct_engine_passes_every_seed	4
+24	merge_coordinated	1152.8	a_range_that_has_merged_is_moved_like_any_other	3
 24	ranges	1027.2	every_seed_passes_on_the_correct_node	5
 24	merge_coordinated	726.7	an_ended_range_that_stays_on_a_server_outside_is_seen	1
 24	merge_coordinated	520.5	a_late_copy_from_before_a_merge_takes_no_effect	1
