@@ -928,9 +928,9 @@ pub type Check = (&'static str, fn(&Thousand) -> Result<(), String>);
 
 impl Thousand {
     /// What is asked of every run, each check by its name: that the driver did not give the run up; that no
-    /// node says that something failed in it; the checks of the range layer, Raft's, that no replica settles twice and none votes after it lost its
-    /// store; that each key is linearizable; the cap on moves; that each change of voters was asked for;
-    /// and that the cluster has come to its rest and keeps it.
+    /// node says that something failed in it; the checks of the range layer, Raft's, that no replica settles
+    /// twice and none votes after it lost its store; that each key is linearizable; the cap on moves; that each
+    /// change of voters was asked for; and that the cluster has come to its rest and keeps it.
     pub const CHECKS: [Check; 10] = [
         ("driver", |run| run.stopped.clone().map_or(Ok(()), Err)),
         ("nothing failed", |run| {
@@ -1076,5 +1076,256 @@ impl Thousand {
             self.clients.completed,
             parts.join(", "),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ananke_env::{RangeCause, RangeRemovedCause, RangeState};
+    use ananke_raft::apply::user_key;
+
+    use super::*;
+
+    /// The instant at which everything of a hand-written run was made. Its quiet window begins there.
+    const MADE: Instant = Instant::ZERO;
+    /// The generation that each of its ranges has.
+    const NEWEST: u64 = 7;
+
+    fn by(node: u64, event: TraceEvent) -> TraceRecord {
+        TraceRecord {
+            at: MADE,
+            decided: MADE,
+            node: Some(NodeId::new(u32::try_from(node).expect("small"))),
+            event,
+        }
+    }
+
+    /// The range of piece `n` alone.
+    const fn range_of(n: u64) -> u64 {
+        FIRST_RANGE + n
+    }
+
+    /// `node` makes its replica of piece `n`'s range, by a split or from a snapshot.
+    fn makes(node: u64, n: u64, voters: &[u64]) -> TraceRecord {
+        let event = TraceEvent::RangeCreated {
+            range: range_of(n),
+            cause: RangeCause::Split,
+            parent: None,
+            start: user_key(&key(n)),
+            end: user_key(&key(n + 1)),
+            generation: NEWEST,
+            voters: voters.to_vec(),
+            floor_index: 0,
+            floor_term: 0,
+            incarnation: 1,
+        };
+        by(node, event)
+    }
+
+    /// The replica of piece `n`'s range on `node` comes to `generation`, by its log or by an install.
+    fn comes_to(node: u64, n: u64, generation: u64, voters: &[u64]) -> TraceRecord {
+        let event = TraceEvent::RangeDescriptor {
+            range: range_of(n),
+            index: 9,
+            applied: 9,
+            start: user_key(&key(n)),
+            end: user_key(&key(n + 1)),
+            generation,
+            voters: voters.to_vec(),
+            state: RangeState::Live,
+        };
+        by(node, event)
+    }
+
+    fn removes(node: u64, n: u64) -> TraceRecord {
+        let event = TraceEvent::RangeRemoved {
+            range: range_of(n),
+            generation: NEWEST,
+            incarnation: 1,
+            cause: RangeRemovedCause::Collected,
+            kept: None,
+        };
+        by(node, event)
+    }
+
+    fn leads(node: u64, n: u64, term: u64) -> TraceRecord {
+        let event = TraceEvent::RaftLeader {
+            server: node,
+            range: range_of(n),
+            term,
+            last_index: 9,
+        };
+        by(node, event)
+    }
+
+    /// The voters of the thousand ranges, piece by piece, the leader first. Each node leads a hundred. Nodes 1 to 3
+    /// hold the system ranges too, so each of them has one replica less than its three hundred: node 4, 5 or 6 has it.
+    fn placed() -> Vec<Vec<u64>> {
+        let node = |n: u64| n % ALL + 1;
+        let of = |n: u64| vec![node(n), node(n + 1), node(n + 2)];
+        let mut placed: Vec<Vec<u64>> = (0..PIECES).map(of).collect();
+        for (n, from, to) in [(8, 1, 4), (9, 2, 5), (1, 3, 6)] {
+            let voters: &mut Vec<u64> = &mut placed[n];
+            let voter = voters.iter_mut().find(|voter| **voter == from);
+            *voter.expect("a voter of it") = to;
+        }
+        placed
+    }
+
+    /// The trace of a run that ends as it should.
+    fn right(placed: &[Vec<u64>]) -> Vec<TraceRecord> {
+        let of = |(n, voters): (u64, &Vec<u64>)| {
+            let made = voters.iter().map(|node| makes(*node, n, voters));
+            let mut records: Vec<TraceRecord> = made.collect();
+            records.push(leads(voters[0], n, 1));
+            records
+        };
+        (0..).zip(placed).flat_map(of).collect()
+    }
+
+    /// What the clause "at rest" says of a run with this trace, on a schedule that is not uniform.
+    fn said(records: Vec<TraceRecord>, completed: u64) -> Result<(), String> {
+        let run = Thousand {
+            seed: 0,
+            uniform: false,
+            parts: Vec::new(),
+            quiet: (MADE, MADE + REST),
+            refused: Refusals::new(),
+            again: Again::new(),
+            longest_half: Duration::ZERO,
+            clients: ClientStats {
+                completed,
+                ..ClientStats::default()
+            },
+            records: records.into(),
+            stopped: None,
+        };
+        run.at_rest()
+    }
+
+    /// What the driver reads off `records`, and whether it calls the cluster at rest.
+    fn seen(records: &[TraceRecord]) -> (Option<String>, bool) {
+        let mut view = View::new();
+        for record in records {
+            view.take(record);
+        }
+        (view.behind(), view.rests(MADE + REST))
+    }
+
+    /// A voter without a replica, or with one that has not come to its range's newest descriptor, is behind: the
+    /// driver goes on, and a run that ends so is red. Seed 5 of the first ten was called at rest with such a voter,
+    /// and its replica came by a snapshot in the quiet window.
+    // D-NNN
+    #[test]
+    fn a_cluster_with_a_voter_that_is_behind_is_not_at_rest() {
+        let placed = placed();
+        let (n, voters) = (905, &placed[905]);
+        let (late, right) = (voters[2], right(&placed));
+        assert_eq!(seen(&right), (None, true));
+        assert_eq!(said(right.clone(), 1), Ok(()));
+        let named = |records: &[TraceRecord]| {
+            let (behind, rests) = seen(records);
+            let behind = behind.expect("a voter is behind");
+            assert!(
+                behind.starts_with(&format!("range {} is at", range_of(n))),
+                "{behind}"
+            );
+            assert!(!rests, "{behind}");
+            let said = said(records.to_vec(), 1);
+            assert_eq!(said, Err(format!("a voter is behind: {behind}")));
+        };
+        let is_late = |record: &TraceRecord| {
+            let made = matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == range_of(n));
+            made && record
+                .node
+                .is_some_and(|node| u64::from(node.get()) == late)
+        };
+
+        // It never had one, until a snapshot brings it.
+        let mut records = right.clone();
+        records.retain(|record| !is_late(record));
+        assert_eq!(records.len() + 1, right.len());
+        named(&records);
+        records.push(makes(late, n, voters));
+        assert_eq!(seen(&records), (None, true));
+
+        // The other two have come to a newer descriptor, and it follows.
+        let mut records = right.clone();
+        records.extend(
+            voters[..2]
+                .iter()
+                .map(|node| comes_to(*node, n, NEWEST + 1, voters)),
+        );
+        named(&records);
+        records.push(comes_to(late, n, NEWEST + 1, voters));
+        assert_eq!(seen(&records), (None, true));
+
+        // It had one, and has lost it.
+        let mut records = right.clone();
+        records.push(removes(late, n));
+        named(&records);
+
+        // A node that is no voter may have an old one: nobody waits for it.
+        let other = (1..=ALL).find(|node| !voters.contains(node));
+        let other = other.expect("ten nodes and three voters");
+        let mut records = right;
+        records.push(comes_to(other, n, NEWEST - 1, voters));
+        assert_eq!(seen(&records), (None, true));
+        assert_eq!(said(records, 1), Ok(()));
+    }
+
+    /// The other clauses of "at rest", each asked of the right run in which one thing was changed.
+    #[test]
+    fn a_thousand_ranges_that_are_not_at_rest_are_seen() {
+        let placed = placed();
+        let right = right(&placed);
+        let red = |records: Vec<TraceRecord>, completed, words: &str| {
+            let said = said(records, completed).expect_err(words);
+            assert!(said.contains(words), "{said}");
+        };
+        red(right.clone(), 0, "no client got anything done");
+
+        let without = |n: u64| {
+            let is_of = |record: &TraceRecord| match record.event {
+                TraceEvent::RangeCreated { range, .. } | TraceEvent::RaftLeader { range, .. } => {
+                    range == range_of(n)
+                }
+                _ => false,
+            };
+            let mut records = right.clone();
+            records.retain(|record| !is_of(record));
+            records
+        };
+        red(without(905), 1, "999 ranges, not 1000 of a piece");
+        let mut records = without(905);
+        let two = &placed[905][..2];
+        records.extend(two.iter().map(|node| makes(*node, 905, two)));
+        records.push(leads(two[0], 905, 1));
+        red(records, 1, "range 907 on {");
+
+        // Two hand-overs from one node to another leave it with two ranges fewer than that one has at least.
+        let (from, to) = (placed[0][0], placed[0][1]);
+        let both = |(_, voters): &(u64, &Vec<u64>)| voters[0] == from && voters.contains(&to);
+        let handed: Vec<TraceRecord> = (0..)
+            .zip(&placed)
+            .filter(both)
+            .take(2)
+            .map(|(n, _)| leads(to, n, 2))
+            .collect();
+        assert_eq!(handed.len(), 2);
+        red([right.clone(), handed].concat(), 1, "not even");
+
+        let mut dropped = by(
+            4,
+            TraceEvent::RaftInboxDropped {
+                server: 4,
+                range: range_of(0),
+                kind: "append-entries",
+            },
+        );
+        dropped.at = MADE + SLICE;
+        let mut records = right;
+        records.push(dropped);
+        red(records, 1, "not quiet");
     }
 }

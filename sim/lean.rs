@@ -193,8 +193,8 @@ pub const MOST_BYTES: usize = 2_000_000_000;
 /// each has words of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
-    /// Records, with the polls that a lean trace leaves out. The scenario sets it to twice what a right run
-    /// of its own has. A run that gets there has gone astray.
+    /// Records, with the polls that a lean trace leaves out. The scenario sets it by what its own right runs
+    /// have. A run that gets there has gone astray.
     pub records: usize,
     /// Bytes of the trace ([`Sim::trace_bytes`]). A run that gets there may be right, and is too large for
     /// the machine.
@@ -206,8 +206,8 @@ pub(crate) fn over_the_caps(sim: &Sim, caps: Caps) -> Option<String> {
     let (records, bytes, now) = (sim.whole_trace_len(), sim.trace_bytes(), sim.now());
     if records > caps.records {
         return Some(format!(
-            "runaway: {records} trace records by {now:?}, polls counted, over the {} that are twice a right \
-             run of this scenario",
+            "runaway: {records} trace records by {now:?}, polls counted, over the {} that this scenario \
+             sets by its right runs",
             caps.records
         ));
     }
