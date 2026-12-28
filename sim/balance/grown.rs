@@ -125,6 +125,11 @@ pub enum Shape {
     /// any more. An operator had moved the replicas of [`ONE_LEFT`] ranges off the first of the two,
     /// so these have one quarantined replica and the others two.
     TwoStores,
+    /// The same as [`Shape::Drain`], and [`MIDDLE`] moves after the command a bootstrap node loses its
+    /// store. Some of those moves gave it replicas of ranges that it had been moved off before. Every
+    /// user range ends on the three nodes that are left.
+    // D-277
+    DrainAndStore,
 }
 
 /// How many user ranges, those with the lowest ids, have one quarantined replica and not two in
@@ -283,7 +288,9 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
     let began = Instant::ZERO + wait(shape);
     let mut driver = cluster(seed, shape, variants);
     let (gone, unheard) = match shape {
-        Shape::Drain | Shape::DrainAndLeader => (Some(take_out(&mut driver, leaver(seed))), None),
+        Shape::Drain | Shape::DrainAndLeader | Shape::DrainAndStore => {
+            (Some(take_out(&mut driver, leaver(seed))), None)
+        }
         Shape::DrainAndOffices => {
             let (gone, unheard) = take_out_unheard(&mut driver, leaver(seed), began);
             (Some(gone), Some(unheard))
@@ -291,9 +298,12 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         _ => (None, None),
     };
     let struck = match shape {
-        Shape::Calm | Shape::Drain | Shape::DrainAndOffices | Shape::Store | Shape::TwoStores => {
-            None
-        }
+        Shape::Calm
+        | Shape::Drain
+        | Shape::DrainAndOffices
+        | Shape::Store
+        | Shape::TwoStores
+        | Shape::DrainAndStore => None,
         Shape::DrainAndLeader => Some(strike(&mut driver, Shape::Leader)),
         Shape::Leader | Shape::Destination => Some(strike(&mut driver, shape)),
         Shape::Office | Shape::Crash | Shape::Back => {
@@ -308,14 +318,14 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
     }
     // The operator's command counts from its apply. The driver has its answer a little later.
     let lost = match shape {
-        Shape::Store => vec![lose_one(&mut driver)],
+        Shape::Store | Shape::DrainAndStore => vec![lose_one(&mut driver)],
         Shape::TwoStores => lose_two(&mut driver, began),
         _ => Vec::new(),
     };
     // In the run with three offices it is the heal, and the last hand-over gets no time of its own.
     let last = match (struck, gone, unheard) {
         (_, _, Some(unheard)) => unheard.until,
-        (None, Some(gone), None) => gone.at,
+        (None, Some(gone), None) if lost.is_empty() => gone.at,
         _ => driver.now(),
     };
     let calm = last.max(began);
@@ -476,7 +486,8 @@ fn lose(driver: &mut Driver, node: u64) -> Lost {
     Lost { node, at }
 }
 
-/// [`Shape::Store`]: one of the bootstrap nodes loses its store while replicas move.
+/// [`Shape::Store`] and [`Shape::DrainAndStore`]: one of the bootstrap nodes loses its store while
+/// replicas move.
 fn lose_one(driver: &mut Driver) -> Lost {
     let done = |event: &TraceEvent| {
         let done = RebalancePhase::Done;
@@ -982,13 +993,16 @@ impl Grown {
     /// change had replaced: it counts a replica where it was, has another one moved between nodes that
     /// are even already, and after that one goes back. A leader that says that no change is under way
     /// says at which generation its descriptor is, so its rebalancer has the voters in force (D-269).
-    /// A range that comes back to a node from a third one is not named.
+    /// A range that comes back to a node from a third one is not named. Nor is a pair of moves between
+    /// which an operator took a node out or a node lost its store: the balance goes by other nodes then.
     ///
     /// # Errors
     ///
     /// The first that went back.
     pub fn went_back(&self) -> Result<(), String> {
         let moves = self.moves();
+        let gone = self.gone.iter().map(|gone| gone.at);
+        let turned: Vec<Instant> = gone.chain(self.lost.iter().map(|lost| lost.at)).collect();
         for (index, back) in moves.iter().enumerate() {
             // What a node was given goes anywhere once an operator takes the node out.
             let leaves = |gone: Gone| gone.node == back.from && back.began >= gone.at;
@@ -996,8 +1010,14 @@ impl Grown {
                 continue;
             }
             let ends = (back.range, back.to, back.from);
+            let others = |there: &Moved| {
+                let mut turned = turned.iter();
+                turned.any(|at| there.began < *at && *at <= back.began)
+            };
             let mut before = moves[..index].iter();
-            if let Some(there) = before.find(|there| (there.range, there.from, there.to) == ends) {
+            if let Some(there) =
+                before.find(|there| (there.range, there.from, there.to) == ends && !others(there))
+            {
                 return Err(format!(
                     "a replica goes back: {there:?}, and later {back:?}"
                 ));
@@ -1198,6 +1218,23 @@ impl Grown {
             .ok_or_else(|| format!("node {who} is called empty"))
     }
 
+    /// The ranges that name `node` in every descriptor up to `at`: configuration placed them there, and
+    /// no change has taken them off.
+    fn never_left(&self, node: u64, at: Instant) -> BTreeSet<u64> {
+        let mut stayed: BTreeMap<u64, bool> = BTreeMap::new();
+        for record in self.records.iter().filter(|record| record.at <= at) {
+            if let TraceEvent::RangeCreated { range, voters, .. }
+            | TraceEvent::RangeDescriptor { range, voters, .. } = &record.event
+            {
+                *stayed.entry(*range).or_insert(true) &= voters.contains(&node);
+            }
+        }
+        let stayed = stayed.into_iter();
+        stayed
+            .filter_map(|(range, named)| named.then_some(range))
+            .collect()
+    }
+
     /// How long after the operator's command the last replica was moved off the node.
     #[must_use]
     pub fn left_after(&self) -> Option<Duration> {
@@ -1210,8 +1247,10 @@ impl Grown {
 
     /// What became of the replicas on the stores that were lost (SHARD.md §7, Q33):
     ///
-    /// - Each node was refused with every range that it had, so none of its replicas may vote, and
-    ///   no store of a replica there opened as one that may, from then on.
+    /// - Each node was refused with every range that configuration placed there and that never left it,
+    ///   and no store of a replica there opened as one that may vote, from then on. A range that came to
+    ///   the node by a move, or came back, need not be named: it is fed by a snapshot after the loss, or
+    ///   is off the node at the end.
     /// - No move begins while a range that has more quarantined replicas waits: those with two go
     ///   first, then those with one, then the balance. This counts from three rounds after the last
     ///   of the nodes was back, so that a rebalancer has heard of it, and from two rounds after
@@ -1237,9 +1276,17 @@ impl Grown {
         let is_lost = |node: &u64| self.lost.iter().any(|lost| lost.node == *node);
         let quarantined = |voters: &BTreeSet<u64>| voters.iter().filter(|on| is_lost(on)).count();
         for Lost { node, at } in &self.lost {
-            let mut refused = BTreeSet::new();
+            let (mut refused, mut fed) = (BTreeSet::new(), BTreeSet::new());
             for record in self.records.iter().filter(|record| record.at >= *at) {
                 match &record.event {
+                    TraceEvent::RaftSnapshot {
+                        server,
+                        range,
+                        taken: false,
+                        ..
+                    } if server == node => {
+                        fed.insert(*range);
+                    }
                     TraceEvent::RaftReplicaRefused { server, range } if server == node => {
                         refused.insert(*range);
                     }
@@ -1259,10 +1306,22 @@ impl Grown {
             let had = self.voters_at(*at).into_iter();
             let had = had.filter(|(_, voters)| voters.contains(node));
             let had: BTreeSet<u64> = had.map(|(range, _)| range).collect();
+            let stayed = self.never_left(*node, *at);
             // It also names one that had left the node and was not deleted there yet.
-            if !refused.is_superset(&had) {
+            if !refused.is_superset(&stayed) {
                 return Err(format!(
-                    "node {node} had {had:?} and was refused with {refused:?}"
+                    "node {node} had {stayed:?} and was refused with {refused:?}"
+                ));
+            }
+            // What came back to the node is not named: the node knows that it had left, and not that it
+            // came back. Whatever feeds it there finds a store that may not vote.
+            let ends = self.voters();
+            let mut given = had.difference(&stayed);
+            if let Some(range) = given.find(|range| {
+                !refused.contains(*range) && !fed.contains(*range) && ends[*range].contains(node)
+            }) {
+                return Err(format!(
+                    "range {range} had come back to node {node}, which lost its store, and nothing feeds it there"
                 ));
             }
         }
@@ -1772,8 +1831,8 @@ mod tests {
     }
 
     /// An operator takes node 4 out. What the node was given goes anywhere from then on, also to where
-    /// it came from. A replica that left it before the command may not go back, and neither may one
-    /// that leaves node 5, which stays, whenever that is.
+    /// it came from, whenever it came. Of two moves on the same side of the command no other replica may
+    /// go back: not one that left node 4 before the command, and not one that leaves node 5, which stays.
     // D-277
     #[test]
     fn only_what_leaves_a_node_that_is_to_go_may_go_back() {
@@ -1782,8 +1841,10 @@ mod tests {
         let verdict = |moves: &[[TraceRecord; 2]]| drained(command, moves.concat()).went_back();
         let off_the_drained = [moved(2, (1, 4), second(1)), moved(2, (4, 1), command)];
         assert_eq!(verdict(&off_the_drained), Ok(()));
+        let came_late = [moved(2, (1, 4), second(4)), moved(2, (4, 1), second(5))];
+        assert_eq!(verdict(&came_late), Ok(()));
         let before_the_command = [moved(2, (1, 4), second(1)), moved(2, (4, 1), second(2))];
-        let off_another = [moved(3, (2, 5), second(1)), moved(3, (5, 2), second(4))];
+        let off_another = [moved(3, (2, 5), second(4)), moved(3, (5, 2), second(5))];
         let both = [off_the_drained.clone(), off_another.clone()].concat();
         for (what, moves) in [
             ("before the command", &before_the_command[..]),
@@ -1794,6 +1855,109 @@ mod tests {
             assert!(said.starts_with("a replica goes back"), "{what}: {said}");
             let range = if what == "before the command" { 2 } else { 3 };
             assert!(said.contains(&format!("range: {range}")), "{what}: {said}");
+        }
+    }
+
+    /// At 3 s an operator takes node 4 out, or node 1 loses its store. The balance goes by other nodes
+    /// from then on, so a replica that went from node 2 to node 5 before that may go back after it. One
+    /// that goes there and back on one side of that moment is named, and so is one that went there a
+    /// second time after it.
+    // D-277
+    #[test]
+    fn a_replica_may_go_back_once_the_balance_goes_by_other_nodes() {
+        let ms = |n: u64| Instant::ZERO + Duration::from_millis(n);
+        let taken_out = |records| drained(ms(3_000), records);
+        let lost = |records| Grown {
+            shape: Shape::Store,
+            gone: None,
+            lost: vec![Lost {
+                node: 1,
+                at: ms(3_000),
+            }],
+            ..drained(ms(3_000), records)
+        };
+        let there = |at: u64| moved(3, (2, 5), ms(at));
+        let back = |at: u64| moved(3, (5, 2), ms(at));
+        let turns: [(&str, &dyn Fn(Vec<TraceRecord>) -> Grown); 2] = [
+            ("a node is taken out", &taken_out),
+            ("a store is lost", &lost),
+        ];
+        for (what, run) in turns {
+            for back_at in [3_000, 5_000] {
+                let across = run([there(2_999), back(back_at)].concat());
+                assert_eq!(across.went_back(), Ok(()), "{what}, back at {back_at} ms");
+            }
+            for (side, moves) in [
+                ("before", [there(1_000), back(2_999)].concat()),
+                ("after", [there(3_000), back(5_000)].concat()),
+                (
+                    "again",
+                    [there(1_000), back(4_000), there(5_000), back(6_000)].concat(),
+                ),
+            ] {
+                let said = run(moves).went_back().expect_err(what);
+                let named = said.starts_with("a replica goes back") && said.contains("range: 3");
+                assert!(named, "{what}, {side}: {said}");
+            }
+        }
+    }
+
+    /// Node 2 loses its store after 100 ms and has two ranges then. Range 3 never left it, so the node
+    /// is refused with it. Range 5 did not leave it either, or had left it and came back. In the second
+    /// case nothing has to name it, and something has to feed it there, or it is off the node at the end.
+    // D-277
+    #[test]
+    fn a_lost_store_is_refused_with_what_never_left_it_and_fed_with_what_came_back() {
+        let names = |generation: u64, voters: [u64; 3]| TraceEvent::RangeDescriptor {
+            range: 5,
+            index: generation,
+            applied: generation,
+            start: Bytes::new(),
+            end: Bytes::new(),
+            generation,
+            voters: voters.to_vec(),
+            state: RangeState::Live,
+        };
+        let refused = TraceEvent::RaftReplicaRefused {
+            server: 2,
+            range: 5,
+        };
+        let snapshot = |server: u64, taken: bool| TraceEvent::RaftSnapshot {
+            server,
+            range: 5,
+            last_index: 9,
+            last_term: 1,
+            taken,
+        };
+        let first = (0, names(1, [1, 2, 3]));
+        let off = (9_000, names(4, [1, 3, 4]));
+        let came_back = [
+            first.clone(),
+            (10, names(2, [1, 3, 4])),
+            (20, names(3, [1, 2, 3])),
+        ];
+        // The balance begins before the check of the order looks.
+        let run = |of_5: &[&[(u64, TraceEvent)]]| with_a_lost_store(&of_5.concat(), 300);
+        let stayed = [first, off.clone()];
+        assert_eq!(run(&[&stayed, &[(100, refused)]]), Ok(()));
+        let said = run(&[&stayed]).expect_err("it never left the node and nothing refuses it");
+        let had = "node 2 had {3, 5} and was refused with {3}";
+        assert_eq!(said, had);
+        assert_eq!(run(&[&came_back, &[off]]), Ok(()), "it is off at the end");
+        let not_fed = "range 5 had come back to node 2";
+        for (what, then, says) in [
+            ("nothing feeds it", vec![], not_fed),
+            ("another is fed", vec![(200, snapshot(3, false))], not_fed),
+            (
+                "it takes one itself",
+                vec![(200, snapshot(2, true))],
+                not_fed,
+            ),
+            ("before the loss", vec![(99, snapshot(2, false))], not_fed),
+            ("fed", vec![(200, snapshot(2, false))], "range 5 is left on"),
+        ] {
+            let said = run(&[&came_back, &then]).expect_err(what);
+            assert!(said.starts_with(says), "{what}: {said}");
         }
     }
 }

@@ -175,7 +175,7 @@ const STORE_BOUND: Duration = Duration::from_secs(36);
 /// The bound on the rest of `shape`, which says how long its runs go on too.
 const fn bound(shape: grown::Shape) -> Duration {
     match shape {
-        grown::Shape::Store => STORE_BOUND,
+        grown::Shape::Store | grown::Shape::DrainAndStore => STORE_BOUND,
         _ => GROWN_BOUND,
     }
 }
@@ -442,6 +442,16 @@ fn what_was_on_a_lost_store_is_replaced_before_anything_is_evened_out() {
 #[test]
 fn a_range_with_two_replicas_on_lost_stores_goes_before_one_with_one() {
     replaced(grown::Shape::TwoStores);
+}
+
+/// An operator takes a node out, and ten moves later one of the first three loses its store. Some of
+/// those moves gave it replicas again that it had handed to the node that goes, and those come back as
+/// what may not vote, like all the others there. Both nodes are emptied, and each of the three that are
+/// left ends with every user range.
+// D-277
+#[test]
+fn a_store_is_lost_while_a_node_that_is_to_go_is_emptied() {
+    replaced(grown::Shape::DrainAndStore);
 }
 
 /// The runs in which nodes lose their stores.
