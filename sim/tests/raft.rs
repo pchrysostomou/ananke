@@ -20,8 +20,8 @@ use ananke_sim::raft::DRIFT_BOUND_PPM;
 use ananke_sim::raft::slow_clock::few_went_on;
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
 use ananke_sim::{
-    VariantOutcome, assert_decided, lease, released_seeds, seeds, sweep, tally, traced,
-    variant_violation, verdict, violations, write_trace,
+    VariantOutcome, assert_decided, before_due_ticks, lease, released_seeds, seeds, sweep, tally,
+    traced, variant_violation, verdict, violations, write_trace,
 };
 use moirae_trace::trace_hash;
 
@@ -53,12 +53,17 @@ fn same_seed_gives_byte_identical_trace() {
 /// It was `782138d592518d9b` until D-249. The first record that differs is at 1.544068 s: a client
 /// was refused by a server that does not lead, and waits out its pause, where it sent the same
 /// command to another server at once.
+/// It was `047ca638828d0717` until D-279. The first record that differs is at 266.402 ms: server 3
+/// leads and has confirmed a read of `k0`, and an append to server 1 goes out before the read is
+/// served. The rule for the answers that wait first counts at 7.880 s: server 1 stays in office
+/// there, where it gave its office up.
+// D-279: the value once a tick that is due goes before the next read.
 // D-249: the value once the client waits after a refusal.
 // D-231: the value once a rejection serves the reads that it confirms.
 // D-226: the value with the take in the decoding.
 // D-221: the value after D-212, D-215 and D-219.
 // D-105: seed 42's one-group trace asserted, not only written (#97).
-const SEED_42_BODY_HASH: &str = "047ca638828d0717";
+const SEED_42_BODY_HASH: &str = "f0c1ee13959af4f4";
 
 /// The seed-42 trace is written for the studio, and its body hashes to the pinned
 /// value. The run is the studio's example and not a seed a sweep found, so what is
@@ -125,6 +130,14 @@ fn run_before_d_254(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     let before = variants.into().with(Variant::StreamBeginsAnywhere);
     let before = before.with(Variant::ReadsBeforeADueTick);
     raft::run(seed, before.with(Variant::WaitingAnswersDoNotCount))
+}
+
+/// The run of `seed` as it was before D-279: a row of reads goes before the ticks that are due, and
+/// the answers that wait do not count before an office ends. Nothing else is changed. It is for the
+/// pins that D-279 moved. Each runs as it was found and asserts there what it asserted before.
+// D-279
+fn run_before_d_279(seed: u64, variants: impl Into<Variants>) -> raft::Report {
+    raft::run(seed, before_due_ticks(variants))
 }
 
 /// The cores' set of a run with rule 1 of D-231 off as well: the leader lets a read that a
@@ -374,7 +387,16 @@ fn seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the
     // timer bound is asked of it. The liveness check is asked first (D-231).
     // PROPOSED(D-078): a follower compacts its log to its own applied index.
     // D-249, D-250: as things stand the timer check itself catches the variant here.
-    let buggy = raft::run(2605, Variant::ResetTimerOnAnyRpc);
+    // D-279: that is the run before it. As things stand the replay finds two gaps, and the run ends
+    // without a majority, so the bound is not asked of it (D-035).
+    let now = raft::run(2605, Variant::ResetTimerOnAnyRpc);
+    let found = now.timer_gaps(TimerResets::ALL).len();
+    assert_eq!(
+        (now.check(), now.majority_up(), found),
+        (Ok(()), false, 2),
+        "seed 2605 under ResetTimerOnAnyRpc: where it is caught as things stand, run the pin there"
+    );
+    let buggy = run_before_d_279(2605, Variant::ResetTimerOnAnyRpc);
     let gaps = buggy.timer_gaps(TimerResets::ALL);
     let first = "timers: server 3's replica of range 2 heard from no leader of its term and granted \
                  no vote since Instant(6.9076554s) and had not campaigned by Instant(7.223671595s)";
@@ -634,24 +656,31 @@ fn seed_6325_which_the_nightly_found_stays_green() {
     );
 
     // D-231: the whole mechanism, on a seed that reaches it under both servers.
-    let built = raft::run(9, Variant::AdoptionAsBuilt);
-    let violation = built.check().expect_err("seed 9 as built is caught");
-    assert!(
-        violation.starts_with(
-            "seed 9: committed entries stay: server 1 truncated group 2 from index 1 with commit \
-             index 258"
-        ),
-        "seed 9 as built is caught over something else: {violation}"
-    );
-    let correct = raft::run(9, Variant::Correct);
-    correct.check().unwrap();
-    for report in [&built, &correct] {
+    // D-279: seed 9 as found, and seed 11, the lowest of 26 in the first thousand as things stand.
+    let runs: [(Run, u64, u64, u64); 2] = [(run_before_d_279, 9, 1, 258), (raft::run, 11, 2, 373)];
+    for (run, seed, server, commit) in runs {
+        let built = run(seed, Variant::AdoptionAsBuilt);
+        let violation = built.check().expect_err("the seed as built is caught");
         assert!(
-            crashed(report).iter().any(|&(server, _)| server == 1),
-            "seed 9 under {:?} no longer crashes server 1 inside an adoption: pin another seed",
-            report.variants
+            violation.starts_with(&format!(
+                "seed {seed}: committed entries stay: server {server} truncated group 2 from index \
+                 1 with commit index {commit}"
+            )),
+            "seed {seed} as built is caught over something else: {violation}"
         );
+        let correct = run(seed, Variant::Correct);
+        correct.check().unwrap();
+        for report in [&built, &correct] {
+            assert!(
+                crashed(report).iter().any(|&(of, _)| of == server),
+                "seed {seed} under {:?} no longer crashes server {server} inside an adoption: pin \
+                 another seed",
+                report.variants
+            );
+        }
     }
+    // D-279: as built seed 9 passes as things stand.
+    raft::run(9, Variant::AdoptionAsBuilt).check().unwrap();
 
     // As the seed was before D-231.
     for variant in [Variant::Correct, Variant::AdoptionAsBuilt] {
@@ -718,7 +747,7 @@ fn seed_6325_which_the_nightly_found_stays_green() {
 // D-231: the path on the run as it was, and why the run does not take it now.
 #[test]
 fn seed_5909_which_the_nightly_found_stays_green() {
-    let now = raft::run(5909, Variant::Correct);
+    let now = run_before_d_279(5909, Variant::Correct);
     now.check().unwrap();
     assert!(
         refusals(&now).is_empty(),
@@ -825,7 +854,7 @@ fn seed_5909_passes_under_both_bugs_together_which_is_the_finding() {
         Variants::from(Variant::SharedSnapshotDir),
         both,
     ] {
-        let report = raft::run(5909, variants);
+        let report = run_before_d_279(5909, variants);
         assert_eq!(
             report.check().err(),
             None,
@@ -1836,7 +1865,7 @@ fn seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark() {
         );
     }
 
-    let report = raft::run(4, Variant::Correct);
+    let report = run_before_d_279(4, Variant::Correct);
     report.check().unwrap();
     let records = &report.records;
     let on = |r: &TraceRecord| r.node.map(|at| u64::from(at.get())) == Some(2);
@@ -2777,7 +2806,7 @@ fn seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_ti
     let report = raft::run_with(
         1,
         raft::Schedule::term_raise_behind_a_step(TERM_RAISE_TRIES),
-        Variant::Correct,
+        before_due_ticks(Variant::Correct),
     );
     assert_eq!(
         report.isolation_received_straddles(),
@@ -2888,7 +2917,7 @@ fn seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolati
         ),
         // D-249, D-250: a seed that has it on the server as it stands.
         (
-            directed(35, Variants::default()),
+            directed(35, before_due_ticks(Variants::default())),
             (2, 8, 9),
             [6_203_209_988, 6_203_210_000, 6_205_891_605, 6_503_210_000],
             "pre-vote: server 2 raised its term from 8 to 9 while isolated from \
@@ -3442,8 +3471,8 @@ type Run = fn(u64, Variant) -> raft::Report;
 fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
     let bound = raft::FOLLOWER_LOG_BOUND;
 
+    // D-279: 33 of seeds 0..1000 pass the bound as things stand, where two did, and seed 512 again.
     for seed in [
-        FOLLOWER_LOG_SEED_AS_FOUND,
         FOLLOWER_LOG_SEED_BEFORE_D_249,
         FOLLOWER_LOG_SEED_BEFORE_D_254,
     ] {
@@ -3454,8 +3483,9 @@ fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
             "seed {seed} outgrows the bound again on the server as it stands: run the pin there"
         );
     }
-    let runs: [(u64, Run); 4] = [
+    let runs: [(u64, Run); 5] = [
         (FOLLOWER_LOG_SEED, raft::run),
+        (FOLLOWER_LOG_SEED_AS_FOUND, raft::run),
         (FOLLOWER_LOG_SEED_BEFORE_D_254, run_before_d_254),
         (FOLLOWER_LOG_SEED_BEFORE_D_249, run_before_d_249),
         (FOLLOWER_LOG_SEED_AS_FOUND, raft::run_as_found),
@@ -3696,12 +3726,19 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
 // D-249, D-250: seed 0 with server 1. D-254: seed 0 as it was before the rule.
 #[test]
 fn seed_21_a_refused_followers_zero_opens_no_window() {
-    let now = raft::run(21, Variant::RefusalNotDurable);
+    // D-279: the lowest of 71 in the first thousand that the fold catches as things stand.
+    a_refused_followers_zero_opens_no_window(
+        &raft::run(21, Variant::RefusalNotDurable),
+        (1, 10),
+        2,
+        371,
+    );
+    let now = run_before_d_279(21, Variant::RefusalNotDurable);
     assert!(
         !refusals(&now).iter().any(
             |e| matches!(e, TraceEvent::RaftRefused { reason, .. } if reason.starts_with(LOST_STATE))
         ) && raft::match_starts_are_first_rises(&now.records).is_ok(),
-        "seed 21 refuses a store for lost state again on the server as it stands: run the pin there"
+        "seed 21 refuses a store for lost state again before D-279: run the pin there"
     );
     a_refused_followers_zero_opens_no_window(
         &raft::run_as_found(21, Variant::RefusalNotDurable),
@@ -3890,15 +3927,15 @@ fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it()
 
     // D-249, D-250: as things stand the pair of seed 102 is on server 2. As built it loses table 2 at
     // two opens in a row, and the correct server refuses the second one on the mark.
-    let built = raft::run(102, Variant::RefusalNotDurable);
+    let built = run_before_d_279(102, Variant::RefusalNotDurable);
     assert_eq!(built.check().err(), None, "seed 102 as built is caught");
     laundering_begins(&built, 2);
-    let correct = raft::run(102, Variant::Correct);
+    let correct = run_before_d_279(102, Variant::Correct);
     correct.check().unwrap();
     let mark = "the engine's recovery lost state: dropped tables [2]";
     refused_on_its_marker_after_a_loss(&correct, 2, mark);
     // The store that lost state is opened on seed 574, and not on seed 3905 any more.
-    let built = raft::run(574, Variant::RefusalNotDurable);
+    let built = run_before_d_279(574, Variant::RefusalNotDurable);
     laundering_begins(&built, 2);
     let violation = built.check().expect_err("seed 574 as built is caught");
     assert!(
@@ -3908,12 +3945,31 @@ fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it()
         ),
         "seed 574 as built is caught over something else: {violation}"
     );
-    raft::run(574, Variant::Correct).check().unwrap();
+    run_before_d_279(574, Variant::Correct).check().unwrap();
     assert_eq!(
-        raft::run(3905, Variant::RefusalNotDurable).check().err(),
+        run_before_d_279(3905, Variant::RefusalNotDurable)
+            .check()
+            .err(),
         None,
-        "seed 3905 as built is caught again on the server as it stands: run the pin there"
+        "seed 3905 as built is caught again before D-279: run the pin there"
     );
+    // D-279: the pair on seed 76 as things stand, with server 1. The variant opens a store that lost
+    // state on none of seeds 0..1000 there, and not on the two that had it.
+    let built = raft::run(76, Variant::RefusalNotDurable);
+    assert_eq!(built.check().err(), None, "seed 76 as built is caught");
+    laundering_begins(&built, 1);
+    let correct = raft::run(76, Variant::Correct);
+    correct.check().unwrap();
+    let mark = "the engine's recovery lost state: dropped tables [35]";
+    refused_on_its_marker_after_a_loss(&correct, 1, mark);
+    for seed in [574, 3905] {
+        let built = raft::run(seed, Variant::RefusalNotDurable);
+        assert_eq!(
+            built.check().err(),
+            None,
+            "seed {seed} is a catch again: run the pin there"
+        );
+    }
 
     // The runs before D-249 and D-250.
     let built = run_before_d_249(102, Variant::RefusalNotDurable);
@@ -4012,7 +4068,8 @@ fn seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_l
     // D-249, D-250: as things stand the built server loses table 61 of server 3 at two opens in a row.
     // The second open finds the loss itself, so nothing is forgotten and the run passes. The
     // correct server loses nothing.
-    let built = raft::run(158, Variant::RefusalNotDurable);
+    // D-279: so it was before it, and that is the run here.
+    let built = run_before_d_279(158, Variant::RefusalNotDurable);
     let times = [20_050_205_939, 20_133_416_119].map(Instant::from_nanos);
     assert_eq!(
         (built.check().err(), lost_state(&built)),
@@ -4024,13 +4081,25 @@ fn seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_l
         [(3, times[0], Instant::from_nanos(20_077_000_000))],
         "seed 158 as built no longer starts server 3 again after its refusal for lost state"
     );
-    let correct = raft::run(158, Variant::Correct);
+    let correct = run_before_d_279(158, Variant::Correct);
     correct.check().unwrap();
     assert!(
         !refusals(&correct).is_empty() && lost_state(&correct).is_empty(),
-        "seed 158 refuses no store, or refuses one for lost state on the server as it stands: \
-         run the pin of the mark there"
+        "seed 158 refuses no store, or refuses one for lost state before D-279: run the pin \
+         of the mark there"
     );
+    // D-279: as things stand the built server finds one loss and starts no more, and the correct one
+    // refuses the store again on the mark.
+    let built = raft::run(158, Variant::RefusalNotDurable);
+    assert_eq!(
+        (built.check().err(), lost_state(&built)),
+        (None, vec![(3, Instant::from_nanos(11_863_738_618))]),
+        "seed 158 as built, on the server as it stands: re-audit the pin"
+    );
+    let correct = raft::run(158, Variant::Correct);
+    correct.check().unwrap();
+    let mark = "the engine's recovery lost state: dropped tables [83]";
+    refused_on_its_marker_after_a_loss(&correct, 3, mark);
 
     // The runs before D-249 and D-250.
     let built = run_before_d_249(158, Variant::RefusalNotDurable);
@@ -6124,7 +6193,7 @@ fn seed_1268_a_late_chunk_begins_a_stream_that_no_answer_ends_as_built() {
         ),
         "the violation seed 1268 is pinned for: {why}"
     );
-    let now = raft::run(1268, Variant::Correct);
+    let now = run_before_d_279(1268, Variant::Correct);
     assert_eq!(now.check(), Ok(()), "seed 1268 on the server as it stands");
 
     let from_the_refusal = |report: &raft::Report| -> Vec<(Instant, String)> {
