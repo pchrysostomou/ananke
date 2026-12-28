@@ -190,8 +190,8 @@ workload (Raft log + MVCC versions) is write-heavy.
   write. So before the open hands a record on it writes that segment over itself and syncs
   it, and before it reads `CURRENT` it syncs the store's directory (D-NNN).
 - The first write or sync of the log that fails ends the log. Every record that is not
-  acknowledged yet gets the error, nothing more is written, and the server stops. The next
-  open says which of the refused records are there (D-NNN).
+  acknowledged yet gets the error, nothing more is written, and the server stops at its next
+  append at the latest. The next open says which of the refused records are there (D-NNN).
 
 ### 2.3 Memtable
 

@@ -50368,6 +50368,8 @@ left unsynced is on the disk. What an open reads, and who synced it:
 | the last segment | the group that asked for a sync | **may be missing**: `Wal::open` writes it again and syncs it before it hands a record on |
 | the marker of a server's store (D-041) | its writer, in place | **may be missing**: `marker` syncs content and name before it answers |
 | the format record | its writer, before the rename | the name goes with the directory, which the engine's open syncs |
+| the marks beside the engine of a node of many ranges (D-166, D-211), which are names | their writer's sync of the directory | **may be missing**: the start syncs that directory before it reads them |
+| a staged store (D-041) | its receiver, the name of its `CURRENT` last | may be missing, and nothing hangs on it: the adoption copies the store and syncs the copy before it deletes anything |
 
 *How the environment does it.* `FileSystem::sync_left_behind(path)`, for a file or a directory. On a disk it syncs, and writes what it
 reads of a file over itself first (3 says why). The simulator knows what a killed process left (`Sim::kill`), and where that is nothing the call takes no time and draws nothing. What the running process
@@ -50397,11 +50399,11 @@ record and no mark, and the next start takes the store for what it is, one that 
 has told nobody anything of the first one.
 
 **3. A write or a sync of the log that fails (#425).** *What it cost.* The log's writer told the error to whoever waited, and went on with
-the next group. After a failed write the numbers of the refused records were spent, so the next open found a hole there, took it for the
-log's end or, where the log begins, for damage, and what had been acknowledged behind it was gone. After a failed sync the refused records
-stayed in the file, in front of those that were acknowledged later. Nobody could say whether they were on the disk: a system may take a page
-for written once it has said that it could not write it, and then the next sync leaves it out. And the engine applied a refused batch with
-the next write that was acknowledged, so reads saw it.
+the next group. After a failed write the numbers of the refused records were spent, so the next open found a hole there. An engine by itself
+cut its log at the hole, and what had been acknowledged behind it was gone. A server takes a hole for damage and refuses its store, with
+everything that it had acknowledged. After a failed sync the refused records stayed in the file, in front of those that were acknowledged
+later. Nobody could say whether they were on the disk: a system may take a page for written once it has said that it could not write it, and
+then the next sync leaves it out. And the engine applied a refused batch with the next write that was acknowledged, so reads saw it.
 
 *The rule.* The first write or sync of the log that fails ends the log. The creation of a segment counts, and so does the sync of the one
 before it or of the directory. Every record that is not acknowledged yet gets the error, and so does every call that waits for a sync, and
@@ -50437,22 +50439,24 @@ D-266's test `a_sync_that_fails_covers_no_record` held the old rule, that the ne
 `the_first_write_or_sync_that_fails_ends_the_log` stands in its place.
 
 **What holds it.** Each test is green, and red for its own words with the break beside it.
-- *A kill, then a loss of power.* The sweep `a_kill_and_then_a_crash_never_cost_an_acknowledged_write` (sim/tests/engine.rs), and behind it two
-  tests that catch an open without the sync of the segment and one without the directory's. Three servers of one group: without the rule
-  writes are gone on 14 of 16 seeds, with it on none (run 52181566528). The marker, without the sync of its content or of its name
-  (run 52176383065). A new directory, without the sync of the one that holds it (runs 52181210617, 52184293144).
+- *A kill, then a loss of power.* The sweep `a_kill_and_then_a_crash_never_cost_an_acknowledged_write` (sim/tests/engine.rs), and behind it
+  two tests that catch an open without the sync of the segment and one without the directory's. Three servers of one group: without the rule
+  writes are gone on 14 of 16 seeds, with it on none (run 52181566528). The marker, without the sync of its content or of its name (run
+  52176383065). The marks beside the engine of a node of many ranges: `a_mark_that_a_start_goes_by_is_on_the_disk`, killed after each step,
+  red without the sync (run @MARKS@). A new directory, without the sync of the one that holds it (runs 52181210617, 52184293144).
 - *A first open cut short.* `a_first_open_that_is_cut_short_begins_again`, with a crash and a kill at each step on 16 seeds; nine directories,
   one for each clause; and a server at each step before its mark. Five breaks: the old rule, and a table, a segment, a later manifest or a
   first one that holds something passed over (runs 52181805481, 52182101729).
 - *The log's end.* `the_first_write_or_sync_that_fails_ends_the_log`, red where an append or a wait for a sync does not ask whether the log has
   ended (run 52185209978). An engine whose disk refuses its log something at each of ten places, with three ways to end, on 16 seeds. With
   the old writer it is wrong at nine of them (run 52184809365); at the tenth, the name of a new segment, every later rotation fails too.
-- *The servers.* With one group 128 runs lose nothing, and with the old writer 25 of them do (run 52184293144). Three nodes of many ranges, 32
-  runs: each node stops with the disk's error, and all that was acknowledged is read (run 52187394935). In 24 runs one node had not stopped
-  when the others started again, and stopped then. Where an earlier version printed it, in 16 of 32 runs, that node had recorded the failure
-  and gone on, as after a failed apply (run 52186158045). With the old writer the test is red on its first run, where two of the three never
-  stop. In one of 32 runs of another version none did, and after the loss of power no server answered for any of the 30 writes that had been
-  acknowledged (run 52186941190).
+- *The servers.* With one group 128 runs lose nothing. With the old writer the next start refuses the store in 25 of them, and the group,
+  whose only server that is, answers for none of its writes (run 52184293144). Three nodes of many ranges, 32 runs: each node stops with the
+  disk's error, and all that was acknowledged is read (run 52187394935). In 24 runs one node had not stopped when the others started again,
+  and stopped then. Where an earlier version printed it, in 16 of 32 runs, that node had recorded the failure and gone on, as after a failed
+  apply (run 52186158045). With the old writer the test is red on its first run, where two of the three never stop. In one of 32 runs of
+  another version none did, and after the loss of power no server answered for any of the 30 writes that had been acknowledged (run
+  52186941190).
 - *What an open writes again.* `a_loss_of_power_inside_an_open_costs_no_record` ends an open every 20 microseconds, 58 times with the torn end
   synced and not cut. It is red without the sync, and with one that writes nothing again (run 52188131610), as the test on a real file is
   (run 52185209978).
@@ -50465,6 +50469,10 @@ D-266's test `a_sync_that_fails_covers_no_record` held the old rule, that the ne
 - A crash in the middle of a server's first mark leaves a marker that reads as a lost store (#431).
 - The simulator's directories are durable at once, so no run shows the loss of a new directory's name. The test counts syncs.
 - No real disk was made to fail. That a failed sync can leave a page out of the next one is taken from how operating systems behave.
+- The simulator's disk refuses four things, one at a time: the creation of a file, a write, the sync of a file and the sync of a directory. No
+  run has a rename, a removal, a cut or a read refused. Of a refused write it keeps the beginning and of a refused sync the oldest writes, and
+  what it gave up is read until the power goes. A real disk may keep others, and a system may drop such a page sooner. A kill never leaves a
+  write cut short, and only the engine's sweep and the directed runs have one: no sweep of the groups or of the nodes kills a process.
 - A directory whose sync failed is synced again, and taken at its word: what it holds are names, which nothing can write again.
 - The echo server's journal is written and never synced. It acknowledges nothing that has to last.
 

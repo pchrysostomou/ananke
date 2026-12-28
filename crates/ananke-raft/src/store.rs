@@ -494,10 +494,10 @@ impl std::error::Error for LostState {}
 /// manifests and `CURRENT.tmp`. Before the engine opens, a directory that carries
 /// the marker but no valid `CURRENT` is refused with [`LostState`]: it once held a
 /// Raft store, so it is a lost store, never a fresh one (RAFT.md §3, D-022). The
-/// engine's own rule (D-024) refuses a missing `CURRENT` only while manifests or
-/// tables remain; a directory emptied past that opened fresh, which is how the
-/// nightly's seed 6325 turned a voter with a hundred and nineteen committed
-/// entries into a blank one.
+/// engine's own rule (D-024) refuses a missing `CURRENT` only while a table, a segment
+/// of the log or a manifest other than an empty or torn first one remains; a directory
+/// emptied past that opened fresh, which is how the nightly's seed 6325 turned a voter
+/// with a hundred and nineteen committed entries into a blank one.
 ///
 /// The marker also carries the refusal itself (D-044): a store whose
 /// recovery lost state is marked lost, with the reason, before the server traces

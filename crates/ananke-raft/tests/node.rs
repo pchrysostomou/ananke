@@ -685,8 +685,8 @@ fn after_a_refusal(
 }
 
 /// A server whose disk refuses its log a write, or a sync, stops with that error. It starts again
-/// and has every write that it acknowledged, also after a loss of power. A log that goes on after
-/// a failure loses some, where the refused write was that of an apply: the server goes on then.
+/// and has every write that it acknowledged, also after a loss of power. After a log that goes on
+/// behind a failure the next start can find a hole, take it for damage and refuse the store.
 // D-NNN
 #[test]
 fn a_server_whose_disk_refuses_a_write_of_its_log_stops_and_keeps_what_it_acknowledged() {

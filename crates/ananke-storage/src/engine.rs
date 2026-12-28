@@ -1504,9 +1504,11 @@ impl<E: Environment> Engine<E> {
     /// exist or must be empty, as a store of its own: a copy of every table in
     /// service, one table of what the memtables hold at that version, a manifest
     /// listing them, and `CURRENT`, each synced, in that order. A crash leaves either
-    /// a complete checkpoint or one without `CURRENT`, which `open` refuses. A fresh
-    /// [`Engine::open`] on `dir` is the store at that version (SPEC §2.7, D-024).
-    /// Holds the turnstile, so no flush or compaction runs meanwhile.
+    /// a complete checkpoint or one without `CURRENT`, which `open` refuses, unless it
+    /// lists no table and its manifest is torn or that of an empty store. Then it held
+    /// nothing, and `open` begins an empty store. A fresh [`Engine::open`] on `dir` is
+    /// the store at that version (SPEC §2.7, D-024). Holds the turnstile, so no flush or
+    /// compaction runs meanwhile.
     ///
     /// # Errors
     ///
@@ -1597,8 +1599,9 @@ impl<E: Environment> Engine<E> {
     /// key order, then a manifest listing them and `CURRENT`, each synced in that
     /// order. Deleted keys leave nothing: the checkpoint is the span's state, not its
     /// history. A crash leaves either a complete checkpoint or one without
-    /// `CURRENT`, which `open` and [`open_span_source`](Self::open_span_source)
-    /// refuse. Holds the turnstile, as [`checkpoint`](Self::checkpoint) does.
+    /// `CURRENT`. [`open_span_source`](Self::open_span_source) refuses that, and `open`
+    /// does too unless it held nothing, as with [`checkpoint`](Self::checkpoint).
+    /// Holds the turnstile, as that does.
     ///
     /// # Errors
     ///

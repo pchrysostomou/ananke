@@ -6251,15 +6251,9 @@ async fn generations<E: Environment>(
     env: &E,
     base: &Path,
 ) -> io::Result<(Vec<Candidate>, Vec<(RangeId, Mark)>)> {
-    let directory = crate::collection::inventory_dir(base);
-    let listed = match env.fs().read_dir(directory).await {
-        Ok(listed) => listed,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(error) => return Err(error),
-    };
     let mut marked = Vec::new();
     let mut candidates = Vec::new();
-    for entry in listed {
+    for entry in crate::collection::beside(env, base).await? {
         // A listing hands back names, not paths: the parent is put back on, or the
         // marker below would be read from wherever a relative name happened to land.
         let Some(name) = entry.file_name() else {
