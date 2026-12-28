@@ -405,13 +405,19 @@ fn waits_for_the_merge(seed: u64, shape: &Unapplied, (began, over): (Instant, In
 }
 
 /// A leader that has the `Merge` in its log and has applied nothing of its own term proposes no end of the attempt,
-/// though its wait is over. The same run without that rule says when that is, since the two are one until then:
-/// there node 1 appends an abort above the `Merge` on every seed, and the check of the proposals names it. The
-/// checks at apply hold alone: the merge wins in both, and nothing else has anything to say.
+/// though a wait that began with its office is over. Two rules see to that, and each would do. It takes no attempt up
+/// before it has applied such an entry, and it proposes nothing before that either.
+///
+/// The first two runs are of a leader that takes the attempt up at once, as every leader did before D-NNN: one without
+/// the rule on proposals and one with it. The first says when the wait is over, since the two are one until then.
+/// There node 1 appends an abort above the `Merge` on every seed, and the check of the proposals names it. The
+/// checks at apply hold alone: the merge wins in both, and nothing else has anything to say. The third run is of the
+/// nodes as they ship.
 #[test]
 fn a_new_leader_proposes_nothing_above_a_merge_that_it_has_not_applied() {
+    let at_once = RangeVariants::of(&[RangeVariant::AttemptTakenUpAtOnce]);
     let shown = sweep(seeds(), |seed| {
-        let without = unapplied(seed, RangeVariants::correct(), Some(Rule::Gate));
+        let without = unapplied(seed, at_once, Some(Rule::Gate));
         let (began, office) = leads_below_the_merge(seed, &without);
         let over = aborts_above(seed, &without, &office);
         the_merge_wins(seed, &without.run);
@@ -428,9 +434,11 @@ fn a_new_leader_proposes_nothing_above_a_merge_that_it_has_not_applied() {
         run.linearizable().expect("the clients see nothing");
         let named = run.proposals().verdict();
 
-        let shape = unapplied(seed, RangeVariants::correct(), None);
-        shape.run.check().expect("the run is right");
-        waits_for_the_merge(seed, &shape, (began, over));
+        for variants in [at_once, RangeVariants::correct()] {
+            let shape = unapplied(seed, variants, None);
+            shape.run.check().expect("the run is right");
+            waits_for_the_merge(seed, &shape, (began, over));
+        }
         named.expect_err("the rule on proposals on every seed")
     });
     println!(
@@ -443,10 +451,14 @@ fn a_new_leader_proposes_nothing_above_a_merge_that_it_has_not_applied() {
 /// Without the rule, and with the right range freed at the abort's proposal: it is free on node 2 or 3 while node 1
 /// leads the left range and has yet to take it in. Check 12's first clause names it on every seed, and
 /// so does its second, since node 1 takes that range in all the same. What else sees it is counted. With the rule in
-/// place the same node frees nothing: it proposes nothing, and every check holds.
+/// place the same node frees nothing: it proposes nothing, and every check holds. Both runs are of a leader that
+/// takes the attempt up at once, as before D-NNN: one as it ships has none in hand here.
 #[test]
 fn a_right_range_that_is_freed_above_a_merge_is_seen() {
-    let early = RangeVariants::of(&[RangeVariant::UnfreezeBeforeAbortCommitted]);
+    let early = RangeVariants::of(&[
+        RangeVariant::UnfreezeBeforeAbortCommitted,
+        RangeVariant::AttemptTakenUpAtOnce,
+    ]);
     let shown = sweep(seeds(), |seed| {
         let shape = unapplied(seed, early, Some(Rule::Gate));
         let (began, office) = leads_below_the_merge(seed, &shape);

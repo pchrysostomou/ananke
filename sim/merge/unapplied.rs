@@ -12,11 +12,12 @@
 //! range early, they arrive once that has happened. Node 2 is heard again only after all that, since its word
 //! would free the right range on node 1 too.
 //!
-//! A correct node proposes no end of the attempt in all that time. One without that rule appends an abort above the
-//! `Merge`. The checks at apply hold all the same, and the merge wins. If that node also frees the right range with
-//! its proposal, both ranges have the right one's keys. With the rule in place it frees nothing, since it proposes
-//! nothing.
-// D-271
+//! A correct node proposes no end of the attempt in all that time. It does not even take the attempt up before it has
+//! applied an entry of its own term (D-NNN). One that takes it up at once, as every leader did before, proposes
+//! nothing either, and that is the rule on when it may. Without that rule it appends an abort above the `Merge`. The
+//! checks at apply hold all the same, and the merge wins. If that node also frees the right range with its proposal,
+//! both ranges have the right one's keys. With the rule in place it frees nothing, since it proposes nothing.
+// D-271, D-NNN
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;

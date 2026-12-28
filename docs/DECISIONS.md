@@ -50990,6 +50990,10 @@ that of `ChangeWhileFrozen` its run. README.md: 56 faults of the range layer.
 **The night.** The fourteen new tests take every seed of their tier. They were weighed on two machines (52161848083; 52181350410 for the one
 with two runs of (e)): 14,699 CPU seconds at 10,000 seeds, 5.5 % more than the night had. Its rows are divided again, 11,678 s a shard.
 
+**Amended by D-NNN.** Shape (e): the runs without the rule on proposals, and those beside them, are of a leader that
+takes an attempt up at once, as every leader did when this was written. One as it ships has no attempt in hand there. A
+run of the nodes as they ship stands beside them.
+
 ---
 
 ## D-272 — A server that slept through a merge is fed by a snapshot, and an old replica of the range that ended goes (SHARD.md §5, §6, §7, §10; Stage E, M8a; after D-166, D-208, D-211, D-240, D-255, D-260, D-262 and the entry of `Merge`; decided under the owner's delegation)
@@ -51723,7 +51727,7 @@ the first had none ([52237240267](https://github.com/pchrysostomou/ananke/action
 everything that its log held when it was elected. If L is still in the attempt then, no end of it stood there. Its wait
 counts from there too. This is mostly one round to the followers later than before: a leader appends an entry of its own
 as it takes office. A leader that cannot commit that entry has no majority, and could end no attempt either. One that
-began the attempt itself has applied such an entry, since it accepts no `MergeBegin` before.
+began the attempt itself has applied such an entry: its own `MergeBegin`.
 
 D-261's rule 8 stays, though a leader now has no attempt in hand for which it could matter. It is what keeps the data
 safe, and it stands where the entry is proposed.
@@ -51732,13 +51736,30 @@ safe, and it stands where the entry is proposed.
 (SHARD.md §6, Q24). R's leader ends that.
 
 **What shows it.** `a_right_replica_that_is_behind_ends_the_attempt` moves the lead of L right after the abort. After
-the abort has taken effect anywhere, nobody sends a request for that attempt's freeze: @CORRECT@. The variant
-`AttemptTakenUpAtOnce` is the leader as it was: @VARIANT@. With the rule taken out, the first test fails on @BREAK@
-(@RUN@). A test of the host has the same for one leader without a cluster.
+the abort has taken effect anywhere, nobody sends a request for that attempt's freeze: none on 1,000 seeds, and on none
+of them is R frozen again. The variant `AttemptTakenUpAtOnce` is the leader as it was. It asks again on 374 of the 1,000
+seeds, and on 272 R is frozen once more, for 1.02 to 1.05 s. With the rule taken out, the first test fails on 374 seeds
+too ([52240305276](https://github.com/pchrysostomou/ananke/actions/runs/52240305276)). A test of the host has the same
+for one leader without a cluster. Of the clients that read a key of R after the lead has moved, the first has its answer
+on 988 of 1,000 seeds, and on 798 under the variant
+([52241279002](https://github.com/pchrysostomou/ananke/actions/runs/52241279002)).
 
-@TIMES@
+**Two older tests had to say which leader they are of.** In shape (e) of SHARD.md §10 a new leader has the `Merge` in
+its log and has not applied it, which shows what rule 8 is for. A leader as it ships has no attempt in hand there, so
+with rule 8 taken away nothing happened any more, and both tests were red on every seed (the same run). The runs without
+rule 8, and those beside them, are of `AttemptTakenUpAtOnce` now. The first of the two tests has a third run for each
+seed, of the nodes as they ship. They propose nothing either, and the merge wins. @SHAPE-E@
 
-SHARD.md §6 has the rule, and §10 the variant. The night's table has one row more, for the variant, @WEIGHED@.
+**What it costs.** The tests of an attempt were run at 1,000 seeds before and after
+([52238772953](https://github.com/pchrysostomou/ananke/actions/runs/52238772953),
+[52240305276](https://github.com/pchrysostomou/ananke/actions/runs/52240305276)). Where L keeps its leader, each time is
+the same to the microsecond. Where the next leader of L carries the attempt on, it lasts up to 23 ms longer in the
+median (1.242 s in the place of 1.219), since that leader begins later. The longest freeze of all shapes is shorter:
+2.63 s in the place of 2.73.
+
+SHARD.md §6 has the rule, and §10 the variant. The night's table has one row more, for the variant. It weighs a tenth of
+the test that has the same run, since it takes a tenth of the seeds. The first test of shape (e) weighs one and a half
+times what it did, for three runs a seed in the place of two. All rows are divided again.
 
 ---
 
