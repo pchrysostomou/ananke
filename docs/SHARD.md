@@ -2125,7 +2125,11 @@ only when its consequence lands.
     descriptor before `s` is `[x, y)` at g, `Live`: P's value at `s` is `[x, k)` at g +
     1 with P's voters, and R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with
     the voters of P's plain configuration in force at `s`, floor index `s` and floor
-    term 1 (Q20). A split that takes effect where P is merging or frozen is a violation,
+    term 1 (Q20). The clause on R is asked at the first apply by a voter of that
+    configuration, for no other node makes R (Q23), and a node without a vote can be the
+    first to apply the split: R's creation has to be traced by then. A split that only
+    nodes without a vote have applied when the run ends is counted, and its R is not
+    judged (D-NNN). A split that takes effect where P is merging or frozen is a violation,
     whatever it leaves: only the merge's own entries take effect there (§6). One that
     its apply refuses there is right. At a merge of R into L at `m`: L was in the
     attempt that the merge names, and L's value at `m` is `[L's start, R's end at f)` at
