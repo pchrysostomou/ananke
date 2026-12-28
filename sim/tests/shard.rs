@@ -3556,6 +3556,8 @@ fn before_d249() -> Sets {
         RangeVariant::OpenSplitsUnnamed,
         // D-278
         RangeVariant::TakesInARow,
+        // D-NNN
+        RangeVariant::MetaReadAtEachApply,
     ];
     (
         cores
@@ -3580,20 +3582,19 @@ fn before_d231() -> Sets {
     (cores, range)
 }
 
-/// The sets of a pin's run whose seed was found after D-252 and before D-262: what D-262, D-278 and
-/// D-279 changed is off, and nothing else.
-// D-262, D-278, D-279
+/// The sets of a pin's run whose seed was found after D-252 and before D-262: what D-262, D-278,
+/// D-279 and D-NNN changed is off, and nothing else.
+// D-262, D-278, D-279, D-NNN
 fn before_names() -> Sets {
-    let range = [RangeVariant::OpenSplitsUnnamed, RangeVariant::TakesInARow];
-    let cores = before_due_ticks(Variants::default());
-    (cores, RangeVariants::of(&range))
+    let (cores, range) = before_takes();
+    (cores, range.with(RangeVariant::OpenSplitsUnnamed))
 }
 
 /// The sets of a pin's run whose seed was found after D-262 and before D-278 and D-279, which came
-/// together: what the two changed is off, and nothing else.
-// D-278, D-279
+/// together: what the two and D-NNN changed is off, and nothing else.
+// D-278, D-279, D-NNN
 fn before_takes() -> Sets {
-    let range = RangeVariants::of(&[RangeVariant::TakesInARow]);
+    let range = RangeVariants::of(&[RangeVariant::TakesInARow, RangeVariant::MetaReadAtEachApply]);
     (before_due_ticks(Variants::default()), range)
 }
 

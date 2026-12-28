@@ -2407,7 +2407,8 @@ fn check_checkpoint(
         segment_bytes: schedule.segment_bytes,
         variant: Variant::Correct,
         wal_variant: wal::Variant::Correct,
-        walk_variant: WalkVariant::Correct,
+        // The run's own: what this open reads takes the run's time.
+        walk_variant: schedule.walk_variant,
         refuse_log_damage: false,
         allow_head_gap: false,
         allow_manifest_fallback: false,

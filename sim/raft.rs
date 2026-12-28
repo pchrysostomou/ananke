@@ -476,6 +476,7 @@ impl Cluster {
                 env.spawn("raft", async move {
                     let mut config = node_config(id, variants);
                     storage.put_under(&mut config.engine);
+                    config.engine.walk_variant = crate::walks_of(range);
                     let _ = run_server(inner, config).await;
                 });
             }

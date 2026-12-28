@@ -672,7 +672,9 @@ fn spawn_server(
     match cluster {
         Cluster::OneGroup => {
             env.spawn("raft", async move {
-                let _ = run_server(inner, node_config(id, variants)).await;
+                let mut config = node_config(id, variants);
+                config.engine.walk_variant = crate::walks_of(range);
+                let _ = run_server(inner, config).await;
             });
         }
         Cluster::Node => {
@@ -3026,6 +3028,7 @@ mod tests {
                 RangeVariant::ClientTakesAnyRefusal,
                 RangeVariant::SpanBeforeRecord,
                 RangeVariant::TakesInARow,
+                RangeVariant::MetaReadAtEachApply,
             ]),
         );
         assert!(report.uniform(), "seed 4088 is uniformly scheduled");

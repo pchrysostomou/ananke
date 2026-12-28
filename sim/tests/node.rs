@@ -200,6 +200,8 @@ fn ranges_before_d249(range: RangeVariants) -> RangeVariants {
         RangeVariant::OpenSplitsUnnamed,
         // D-278
         RangeVariant::TakesInARow,
+        // D-NNN
+        RangeVariant::MetaReadAtEachApply,
     ]
     .iter()
     .fold(range, |set, variant| set.with(*variant))
@@ -218,13 +220,12 @@ fn found_before_d249(
     raft::run_on_the_node(seed, before_d250(cores), node, ranges_before_d249(range))
 }
 
-/// The range set of a pin's run whose seed was found after D-252 and before D-262: what D-262 and
-/// D-278 changed is off, and nothing else. The cores of such a run are [`before_due_ticks`]'s.
-// D-262, D-278, D-279
+/// The range set of a pin's run whose seed was found after D-252 and before D-262: what D-262,
+/// D-278 and D-NNN changed is off, and nothing else. The cores of such a run are
+/// [`before_due_ticks`]'s.
+// D-262, D-278, D-279, D-NNN
 fn ranges_before_names(range: RangeVariants) -> RangeVariants {
-    [RangeVariant::OpenSplitsUnnamed, RangeVariant::TakesInARow]
-        .iter()
-        .fold(range, |set, variant| set.with(*variant))
+    ranges_before_takes(range).with(RangeVariant::OpenSplitsUnnamed)
 }
 
 /// [`buggy`] as a seed of it was found before D-262 ([`ranges_before_names`]).
@@ -238,12 +239,14 @@ fn buggy_before_names(seed: u64, variants: impl Into<Variants>) -> raft::Report 
     )
 }
 
-/// The range set of a pin's run whose seed was found after D-262 and before D-278: what D-278 changed
-/// is off, and nothing else. The cores of such a run are [`before_due_ticks`]'s, for D-279 came with
-/// D-278.
-// D-278, D-279
+/// The range set of a pin's run whose seed was found after D-262 and before D-278: what D-278 and
+/// D-NNN changed is off, and nothing else. The cores of such a run are [`before_due_ticks`]'s, for
+/// D-279 came with D-278.
+// D-278, D-279, D-NNN
 fn ranges_before_takes(range: RangeVariants) -> RangeVariants {
-    range.with(RangeVariant::TakesInARow)
+    range
+        .with(RangeVariant::TakesInARow)
+        .with(RangeVariant::MetaReadAtEachApply)
 }
 
 /// [`correct`] as a seed of it was found before D-278 and D-279 ([`ranges_before_takes`]).

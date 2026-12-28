@@ -28,6 +28,7 @@ use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::{self, Checker, Traced};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
+use ananke_storage::engine::WalkVariant;
 use bytes::Bytes;
 
 pub mod answers;
@@ -285,7 +286,22 @@ pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     RangeVariant::OpenSplitsUnnamed,
     // D-278
     RangeVariant::TakesInARow,
+    // D-NNN
+    RangeVariant::MetaReadAtEachApply,
 ];
+
+/// Which tables the reads of a server's engine enter in a run with `range`. A node asks the set
+/// itself. A server of one group has no range layer, so its launch asks here, for the runs that were
+/// found on the walks of before D-NNN.
+// D-NNN
+#[must_use]
+pub fn walks_of(range: RangeVariants) -> WalkVariant {
+    if range.contains(RangeVariant::MetaReadAtEachApply) {
+        WalkVariant::EntersEveryTable
+    } else {
+        WalkVariant::Correct
+    }
+}
 
 /// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on
 /// as well. The node set of such a run is [`node_as_found`], and the test files' own `as_found`
