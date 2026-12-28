@@ -32,6 +32,7 @@ use ananke_raft::client::Reply;
 use ananke_raft::core::Variants;
 use ananke_shard::client::Cache;
 use ananke_shard::invariants::balance::{After, Balance};
+use ananke_shard::invariants::cap::Cap;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::{Range, RebalanceConfig, ServerConfig};
@@ -41,7 +42,7 @@ use moirae_sched::{Pcg32, Policy};
 
 use super::changes::{Changes, asked_for};
 use super::grown::{AT_ONCE, Moved, moves_of};
-use super::{Driver, EVERY, capped, even, lead};
+use super::{Driver, EVERY, even, lead};
 use crate::r#move::checked;
 use crate::raft::{self, ClientKeys, ClientStats, server_addr};
 use crate::ranges::fixture::{Cluster, add, remove, start};
@@ -58,6 +59,9 @@ pub const ALL: u64 = AT_FIRST + 1;
 pub const CLIENTS: u64 = 3;
 /// How many voters each range has whenever nothing moves.
 pub const FACTOR: usize = 3;
+/// How many moves to one node a rebalancer may have under way at once: the part that a receiver has in the
+/// policy's `per_node`.
+pub const TO_EACH: usize = 2;
 /// How long after a node's start its rebalancer begins. Nodes 4 and 5 are registered by then.
 pub const WAIT: Duration = Duration::from_secs(3);
 /// How long nothing has moved when the driver calls it rest: fifteen rounds of the rebalancer.
@@ -597,36 +601,40 @@ impl Run {
         last.map_or(Duration::ZERO, |last| last.at.max(calm) - calm)
     }
 
-    /// The most moves to one node that one rebalancer had under way at once. The policy lets a node take
-    /// part in two at a time (Q31).
+    /// The cap on moves (Q31) over the whole run: [`AT_ONCE`] of one rebalancer, and [`TO_EACH`] of them to
+    /// one node.
     #[must_use]
-    pub fn most_to_one(&self) -> usize {
-        let mut open: BTreeMap<u64, BTreeMap<u64, u64>> = BTreeMap::new();
-        let mut most = 0;
-        for record in self.records.iter() {
-            let by = record.node.map(|node| u64::from(node.get()));
-            match &record.event {
-                TraceEvent::RebalanceMove {
-                    range, to, phase, ..
-                } => {
-                    let open = open.entry(by.expect("a rebalancer's node")).or_default();
-                    if *phase == RebalancePhase::Began {
-                        open.insert(*range, *to);
-                        most = most.max(open.values().filter(|other| *other == to).count());
-                    } else {
-                        open.remove(range);
-                    }
-                }
-                TraceEvent::RebalancerOffice { .. } => {
-                    open.remove(&by.expect("a rebalancer's node"));
-                }
-                TraceEvent::NodeCrashed { node } => {
-                    open.remove(&u64::from(node.get()));
-                }
-                _ => {}
-            }
-        }
-        most
+    pub fn cap(&self) -> Cap {
+        let mut cap = Cap::new(AT_ONCE).to_each(TO_EACH);
+        cap.extend(self.records.iter());
+        cap
+    }
+
+    /// The crashes that a run of this kind is for, each with whether this one had it while moves were
+    /// open: of the node whose rebalancer was at work, in each phase; of the node that had just joined,
+    /// and of the node that was to go.
+    #[must_use]
+    pub fn met(&self) -> [(&'static str, bool); 5] {
+        let struck = |phase: usize, which: &dyn Fn(&Fault) -> bool| {
+            let mut crashes = (self.faults.iter()).filter(|fault| {
+                fault.kind == Kind::Crash && fault.phase == phase && fault.open > 0
+            });
+            crashes.any(which)
+        };
+        let office: &dyn Fn(&Fault) -> bool = &|fault| fault.office;
+        [
+            ("the rebalancer's node as five fill", struck(0, office)),
+            ("the rebalancer's node as six fill", struck(1, office)),
+            ("the rebalancer's node as one empties", struck(2, office)),
+            (
+                "the node that has joined",
+                struck(1, &|fault| fault.node == ALL),
+            ),
+            (
+                "the node that is to go",
+                struck(2, &|fault| fault.node == self.leaver),
+            ),
+        ]
     }
 
     /// Whether no move and no change of voters is left open at the end, but for a move whose rebalancer
@@ -715,7 +723,7 @@ impl Run {
             ("driver", stopped),
             ("checks", checked(self.seed, &self.records).map(|_| ())),
             ("linearizable", linearizable),
-            ("cap", capped(&self.records, AT_ONCE)),
+            ("cap", self.cap().verdict()),
             ("asked for", asked_for(&self.records)),
             ("hangs", self.nothing_hangs()),
             ("end", self.ends_whole()),
@@ -755,8 +763,10 @@ impl Run {
             )
         });
         let phases: Vec<String> = phases.collect();
+        let cap = self.cap();
         format!(
-            "X {} uniform {} slow {:?} leaver {} records {} end {} settled {} to one {} client ops {} {}",
+            "X {} uniform {} slow {:?} leaver {} records {} end {} settled {} moves in all {} to one {:?} \
+             off one {} client ops {} {}",
             self.seed,
             self.uniform,
             self.slow,
@@ -764,7 +774,9 @@ impl Run {
             self.records.len(),
             self.records.last().map_or(0, |last| ms(last.at)),
             self.settled_in().as_millis(),
-            self.most_to_one(),
+            cap.most_in_all(),
+            cap.most_to_one(),
+            cap.most_off_one(),
             self.clients.completed,
             phases.join(" "),
         )

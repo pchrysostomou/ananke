@@ -13,6 +13,10 @@
 //! until then it knows what an earlier office left behind, and counts it among its own. An older one can
 //! have a range whose leader it never heard.
 //!
+//! If it is told how many moves one node may receive at once ([`Cap::to_each`]), it asks each office for
+//! that too. What another office left behind may come on top, and how much that was is a figure
+//! ([`Cap::most_to_one`]).
+//!
 //! A move counts from its `Began` until its change is out of the range's way. That is, whichever
 //! comes first:
 //!
@@ -26,7 +30,9 @@
 //! A change that was lost with its leader may be asked for again. The next leader that takes it
 //! makes the move count again.
 //!
-//! **What it does not see.** A move that no office asked for, an operator's, is not counted. A
+//! **What it does not see.** The policy lets a node take part in two moves, as the one that receives the
+//! replica or as the leader that sends it. The leader's part is not asked for here: a leader can change
+//! while its range moves. A move that no office asked for, an operator's, is not counted. A
 //! request that a leader takes after the rebalancer gave the move up, because it was long on its
 //! way, counts for nobody. One office alone that is older than [`MOVE_BOUND`] may have eight under way
 //! while a change of an earlier one goes on, though a right one counts that change among its own four
@@ -103,6 +109,8 @@ impl Move {
 #[derive(Clone, Debug)]
 pub struct Cap {
     at_once: usize,
+    /// How many moves to one node an office may have under way, if that is asked.
+    to_each: Option<usize>,
     /// Each node in office, with its term.
     offices: Map<u64, u64>,
     /// When each node last took office.
@@ -113,6 +121,10 @@ pub struct Cap {
     most: usize,
     /// The most that the cluster had under way at once.
     most_in_all: usize,
+    /// The most moves to one node that one office had under way at once, and that all of them had.
+    most_to_one: (usize, usize),
+    /// The most moves off one node that all of them had.
+    most_off_one: usize,
     broken: Option<String>,
 }
 
@@ -122,13 +134,27 @@ impl Cap {
     pub fn new(at_once: usize) -> Self {
         Self {
             at_once,
+            to_each: None,
             offices: Map::new(),
             since: Map::new(),
             moves: Vec::new(),
             joint: Map::new(),
             most: 0,
             most_in_all: 0,
+            most_to_one: (0, 0),
+            most_off_one: 0,
             broken: None,
+        }
+    }
+
+    /// The same fold, which also asks that no office has more than `moves` moves to one node under way:
+    /// the part that a receiver has in the policy's `per_node`.
+    // D-NNN
+    #[must_use]
+    pub fn to_each(self, moves: usize) -> Self {
+        Self {
+            to_each: Some(moves),
+            ..self
         }
     }
 
@@ -162,6 +188,7 @@ impl Cap {
                     self.count_all(record.at);
                     if *phase == RebalancePhase::Began {
                         self.count_alone(record.at, node);
+                        self.count_ends(record.at, node, [*from, *to]);
                     }
                 }
             }
@@ -261,6 +288,20 @@ impl Cap {
     #[must_use]
     pub fn most_in_all(&self) -> usize {
         self.most_in_all
+    }
+
+    /// The most moves to one node that were under way at once: of one office, and of all together.
+    // D-NNN
+    #[must_use]
+    pub fn most_to_one(&self) -> (usize, usize) {
+        self.most_to_one
+    }
+
+    /// The most moves off one node that were under way at once, of all offices together. No rule bounds it.
+    // D-NNN
+    #[must_use]
+    pub fn most_off_one(&self) -> usize {
+        self.most_off_one
     }
 
     /// Whether `node` is in office.
@@ -389,6 +430,34 @@ impl Cap {
                  with which {} are under way, and {} are allowed: ranges {ranges:?}",
                 ranges.len(),
                 self.at_once,
+            ));
+        }
+    }
+
+    /// Counts the moves off the one and to the other of the two nodes between which the office of `node`
+    /// has just begun one.
+    // D-NNN
+    fn count_ends(&mut self, at: Instant, node: u64, [from, to]: [u64; 2]) {
+        let office = self.offices.get(&node).map(|term| (node, *term));
+        let under_way = || self.moves.iter().filter(|open| open.counts());
+        let ranges = |of: &dyn Fn(&Move) -> bool| -> Set<u64> {
+            let these = under_way().filter(|open| of(open));
+            these.map(|open| open.range).collect()
+        };
+        let own = ranges(&|open| open.to == to && Some(open.of) == office);
+        let (all, off) = (
+            ranges(&|open| open.to == to).len(),
+            ranges(&|open| open.from == from).len(),
+        );
+        let (most_own, most_all) = self.most_to_one;
+        self.most_to_one = (most_own.max(own.len()), most_all.max(all));
+        self.most_off_one = self.most_off_one.max(off);
+        let allowed = self.to_each.unwrap_or(usize::MAX);
+        if own.len() > allowed && self.broken.is_none() {
+            self.broken = Some(format!(
+                "at {at:?} the rebalancer on node {node} has {} moves to node {to} under way at once, and \
+                 {allowed} are allowed: ranges {own:?}",
+                own.len(),
             ));
         }
     }

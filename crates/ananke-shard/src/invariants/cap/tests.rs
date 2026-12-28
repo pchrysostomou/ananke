@@ -342,3 +342,36 @@ fn a_request_that_a_crash_left_on_its_way_counts_once_it_is_taken() {
     assert_eq!(in_all_after(&[], &crash(1), &[accepted(2, 7)]), 2);
     assert_eq!(in_all_after(&[], &office(false), &[accepted(2, 7)]), 1);
 }
+
+/// No office has more moves to one node under way than it may, and what an earlier one left behind comes on
+/// top: that is a figure. A move that is over makes room.
+// D-NNN
+#[test]
+fn an_office_has_no_more_moves_to_one_node_than_it_may() {
+    let cap = |records: &[&[TraceRecord]]| {
+        let mut cap = Cap::new(4).to_each(1);
+        for records in records {
+            cap.extend(*records);
+        }
+        cap
+    };
+    let (first, second) = (has_moved(1, FIRST), has_moved(1, SECOND));
+    let office = [takes_office(1)];
+    let both = cap(&[&office, &first, &second]);
+    let said = both.verdict().expect_err("two to one node");
+    assert!(said.contains("has 2 moves to node"), "{said}");
+    assert_eq!((both.most_to_one(), both.most_off_one()), ((2, 2), 2));
+    let over = [config(5, true), config(5, false)];
+    let one_by_one = cap(&[&office, &first, &over, &second]);
+    assert_eq!(
+        (one_by_one.verdict(), one_by_one.most_to_one()),
+        (Ok(()), (1, 1))
+    );
+    let on_top = cap(&[
+        &office,
+        &first,
+        &[crash(1), takes_office(2)],
+        &has_moved(2, SECOND),
+    ]);
+    assert_eq!((on_top.verdict(), on_top.most_to_one()), (Ok(()), (1, 2)));
+}

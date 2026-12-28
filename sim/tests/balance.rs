@@ -726,9 +726,20 @@ fn gets_a_node_and_loses_one(faults: bool, count: u64) {
         if let Some((name, why)) = red.first() {
             return Err(format!("seed {seed}: {name}: {why}"));
         }
-        Ok::<_, String>(())
+        Ok::<_, String>(run.met())
     });
-    verdict(&runs).expect("a cluster gets a node, loses one, and is balanced");
+    let judged = |run: &Result<_, String>| run.as_ref().map(|_| ()).map_err(Clone::clone);
+    let judged: Vec<Result<(), String>> = runs.iter().map(judged).collect();
+    verdict(&judged).expect("a cluster gets a node, loses one, and is balanced");
+    let met: Vec<_> = runs.iter().filter_map(|run| run.as_ref().ok()).collect();
+    let crashes = met.first().map_or(&[][..], |met| &met[..]);
+    for (index, (which, _)) in crashes.iter().enumerate() {
+        let runs = met.iter().filter(|met| met[index].1).count();
+        println!(
+            "S a crash of {which}, with moves open: in {runs} of {} runs",
+            met.len()
+        );
+    }
 }
 
 /// With nothing in its way.
