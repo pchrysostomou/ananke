@@ -91,8 +91,8 @@ pub const OVER_WITHIN: Duration = Duration::from_secs(4);
 /// range's leader waits a second by its own clock before it gives the merge up, and the frozen range's leader
 /// as long by its own before it asks what became of it. So this is time by the clock of the one that has to
 /// act, and the two seconds count by that one too for as long as the key is frozen.
-// D-NNN: reasoned and not measured: a second of a leader's wait and an election. On seeds 0 to 999 no freeze
-// ended after the last heal.
+// D-NNN: reasoned and not measured: a second of a leader's wait and an election that succeeds at once. On seeds
+// 0 to 999 no freeze ended after the last heal.
 pub const FREE_WITHIN: Duration = Duration::from_millis(1250);
 
 /// One drawn merge, as numbers that the operator reads when it fires.
