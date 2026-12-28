@@ -19,6 +19,9 @@
 //! that can win that range, by the same rule. Where nobody can win for another reason, true time
 //! counts.
 //!
+//! A range that was merged into the one on its left has ended, and that one holds its keys. So the servers
+//! that count are that one's, whatever servers the ended range had, or the range that it was split from.
+//!
 //! A run that ends 2.2 s after the heal cannot say what happens at 5 s. So the driver goes on
 //! (`go_on`) while such a range has time left. That asks the same question later. It is no
 //! excuse: a range that has no write when its time is over fails as before.
@@ -63,22 +66,34 @@ pub(super) fn first_of(late: Vec<Late>) -> Result<(), String> {
     late.into_iter().next().map_or(Ok(()), |late| Err(late.why))
 }
 
-/// `range` and every range that `splits` cut from it, in the order in which they were taken.
+/// Whether a step of `Report::splits_taken` is a merge and no split. A merge takes every key of the
+/// range that ends, so it names no first one.
+// D-NNN
+pub(super) fn is_merge(first: &Bytes) -> bool {
+    first.is_empty()
+}
+
+/// `range` and every range that `splits` cut from it, in the order in which they were taken. A range that
+/// was merged into another has ended, and that other one stands in its place.
 pub(super) fn cut_from(splits: &[(u64, u64, Bytes, Instant)], range: u64) -> BTreeSet<u64> {
     let mut cut = BTreeSet::from([range]);
-    for (parent, right, _, _) in splits {
+    for (parent, right, first, _) in splits {
         if cut.contains(parent) {
+            if is_merge(first) {
+                cut.remove(parent);
+            }
             cut.insert(*right);
         }
     }
     cut
 }
 
-/// `range`, the range that it was split from, the one that this was split from, and so on.
+/// `range`, the range that it was split from, the one that this was split from, and so on. A merge gives
+/// a range no replica, so what it took in is not in the line.
 fn line_of(splits: &[(u64, u64, Bytes, Instant)], range: u64) -> Vec<u64> {
     let mut line = vec![range];
-    for (parent, right, _, _) in splits.iter().rev() {
-        if line.last() == Some(right) {
+    for (parent, right, first, _) in splits.iter().rev() {
+        if line.last() == Some(right) && !is_merge(first) {
             line.push(*parent);
         }
     }
@@ -486,6 +501,32 @@ mod tests {
         )
     }
 
+    /// [`run`] with [`RIGHT`] split off and merged into [`SINGLE_GROUP`] again before the heal. The log of
+    /// [`RIGHT`] ended at `rights` on servers 2 and 3.
+    fn run_merged(logs: [u64; 2], rights: [u64; 2], ret: u64) -> Report {
+        let on = |(server, last)| {
+            let entries = (1..=last).map(move |index| append(ms(0), server, RIGHT, index));
+            let split = split(0, server, SINGLE_GROUP, RIGHT).into_iter();
+            split.chain(entries)
+        };
+        let merged = TraceEvent::RangeMerged {
+            range: SINGLE_GROUP,
+            right: RIGHT,
+            begun: 9,
+            index: 10,
+            right_index: 4,
+            right_generation: 1,
+            right_applied: 4,
+        };
+        let halves = [(1, 4), (2, rights[0]), (3, rights[1])]
+            .into_iter()
+            .flat_map(on);
+        with(
+            run(SLOW, logs, vec![put("r", 0, Some(ret))], 8000),
+            halves.chain([record(ms(0), 2, merged)]),
+        )
+    }
+
     /// How many microseconds of the time from the heal to `to` count for a write to `range`.
     fn counted(run: &Report, range: u64, to: u64) -> u128 {
         (run.counted(&BTreeSet::from([range]), ms(0), ms(to))).as_micros()
@@ -598,6 +639,27 @@ mod tests {
         assert!(!waits(&none));
         none.ended = ms(7730);
         assert!(waits(&none));
+    }
+
+    /// Behind a merge the left range holds the right one's keys, so its servers alone say how long a write
+    /// to them may take: ten timeouts of server 2's clock where that server alone can win the left range,
+    /// and two seconds where a fast one can. The servers of the range that has ended say nothing, though
+    /// they are others in both cases.
+    // D-NNN
+    #[test]
+    fn behind_a_merge_the_servers_of_the_left_range_say_how_long_a_write_may_take() {
+        let slow = |ret| run_merged(ONLY_SERVER_2, [4, 5], ret);
+        assert_eq!(
+            slow(7730).final_range_of(&Bytes::from_static(b"r")),
+            SINGLE_GROUP
+        );
+        assert_eq!(slow(7730).liveness_by_final_range(), Ok(()));
+        assert!(slow(7731).liveness_by_final_range().is_err());
+        assert_eq!(slow(7730).liveness(), Ok(()));
+        let fast = |ret| run_merged([5, 8], [5, 4], ret);
+        assert_eq!(fast(2000).liveness_by_final_range(), Ok(()));
+        assert!(fast(2001).liveness_by_final_range().is_err());
+        assert!(fast(2001).liveness().is_err());
     }
 
     /// The same right half beside a range that a fast server can win: server 2, or server 3, which

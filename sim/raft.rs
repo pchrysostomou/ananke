@@ -4969,7 +4969,12 @@ impl Report {
     /// The splits the run took, in the trace's order, by the first `RangeSplit` of
     /// each: (the parent, the right half, the right half's first key, when that first
     /// `RangeSplit` was traced).
+    ///
+    /// A merge is a step among them, by the first `RangeMerged` of the two: (the right range, the left one,
+    /// no key, when it was traced). The keys that the right range served are the left one's from then on
+    /// (`slow_clock::is_merge`).
     // PROPOSED(D-102): the exemption's evidence is the serving range's.
+    // D-NNN: and the merges.
     fn splits_taken(&self) -> Vec<(u64, u64, Bytes, Instant)> {
         let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut splits = Vec::new();
@@ -4980,6 +4985,11 @@ impl Report {
                 && seen.insert((*range, *right))
             {
                 splits.push((*range, *right, key.clone(), record.at));
+            }
+            if let TraceEvent::RangeMerged { range, right, .. } = &record.event
+                && seen.insert((*right, *range))
+            {
+                splits.push((*right, *range, Bytes::new(), record.at));
             }
         }
         splits

@@ -702,6 +702,10 @@ fn resolved(
 struct First {
     start: Bytes,
     end: Bytes,
+    /// The end furthest to the right that any replica stated: a merge moves it there, and a split of the
+    /// merged range cuts from that span.
+    // D-NNN
+    widest: Bytes,
     generation: u64,
     voters: Vec<u64>,
 }
@@ -763,16 +767,21 @@ pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
                 let lower = first
                     .get(range)
                     .is_none_or(|at| *generation < at.generation);
+                let before = first.get(range).map(|at| at.widest.clone());
+                let widest = before.map_or_else(|| end.clone(), |before| before.max(end.clone()));
                 if lower {
                     first.insert(
                         *range,
                         First {
                             start: start.clone(),
                             end: end.clone(),
+                            widest,
                             generation: *generation,
                             voters: voters.clone(),
                         },
                     );
+                } else if let Some(at) = first.get_mut(range) {
+                    at.widest = widest;
                 }
             }
             _ => {}
@@ -798,7 +807,7 @@ pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
     for (at, (range, own)) in elders.iter().enumerate() {
         for &voter in own.voters.iter().filter(|voter| **voter > BOOTSTRAP) {
             let explains = (elders[..at].iter())
-                .filter(|(_, wider)| own.end <= wider.end)
+                .filter(|(_, wider)| own.end <= wider.widest)
                 .map(|(elder, _)| **elder)
                 .chain([**range])
                 .filter_map(|range| placed.get(&(range, voter)).copied())
