@@ -674,10 +674,10 @@ fn a_rebalancer_that_counts_nothing_in_flight_is_caught() {
     verdict(&runs).expect("the check of the cap names the policy that ignores it");
 }
 
-/// How long after the last fault or change of its nodes the cluster that gets a node and loses one is
-/// balanced. The first phase, in which 144 replicas move, took 42.9 s at the most on four seeds without
-/// faults, and this is a quarter more.
-const CLUSTER_BOUND: Duration = Duration::from_secs(55);
+/// How long after the last fault, or after a node was added or taken out, the cluster that gets a node and
+/// loses one is balanced. The longest of these two phases took 23.6 s on four seeds without faults, and this is
+/// a quarter more. The first phase has more to move and a bound of its own ([`cluster::FILLING`]).
+const CLUSTER_BOUND: Duration = Duration::from_secs(30);
 
 /// How many seeds a run with 118 ranges has: 2 at the gate, 5 in CI, 100 before a merge and 1,000 in the
 /// night. One costs as much as dozens of the other runs here (D-040).
@@ -726,12 +726,19 @@ fn gets_a_node_and_loses_one(faults: bool, count: u64) {
         if let Some((name, why)) = red.first() {
             return Err(format!("seed {seed}: {name}: {why}"));
         }
-        Ok::<_, String>(run.met())
+        Ok::<_, String>((run.uniform, run.met()))
     });
     let judged = |run: &Result<_, String>| run.as_ref().map(|_| ()).map_err(Clone::clone);
     let judged: Vec<Result<(), String>> = runs.iter().map(judged).collect();
     verdict(&judged).expect("a cluster gets a node, loses one, and is balanced");
-    let met: Vec<_> = runs.iter().filter_map(|run| run.as_ref().ok()).collect();
+    // Only a uniform schedule is asked for balance, so a tier without one would have asked nothing.
+    let uniform = runs
+        .iter()
+        .filter(|run| matches!(run, Ok((true, _))))
+        .count();
+    println!("S balance was asked on {uniform} of {count} seeds, those with a uniform schedule");
+    assert!(uniform > 0, "no seed of {count} has a uniform schedule");
+    let met: Vec<_> = runs.iter().flatten().map(|(_, met)| met).collect();
     let crashes = met.first().map_or(&[][..], |met| &met[..]);
     for (index, (which, _)) in crashes.iter().enumerate() {
         let runs = met.iter().filter(|met| met[index].1).count();

@@ -11,7 +11,9 @@
 //!    stopped for good. Each of the five that stay has 72 again.
 //!
 //! A phase is over when the cluster rests: the replicas and the leaders are even, no move is open, and
-//! nothing has moved for [`QUIET`]. So it takes as long as it takes, and [`WITHIN`] at most.
+//! nothing has moved for [`QUIET`]. So it takes as long as it takes, and [`WITHIN`] at most. After the second
+//! phase and after the third the run goes on without a fault until the balance check has asked whether the
+//! cluster is even: once with six nodes and once without the one that went.
 //!
 //! **The faults** are those of [`crate::ranges`]. Messages are lost, doubled and late. A node is cut off
 //! from everybody or crashes, one at a time, and each cut heals and each crash has a restart. A crash
@@ -66,6 +68,10 @@ pub const TO_EACH: usize = 2;
 pub const WAIT: Duration = Duration::from_secs(3);
 /// How long nothing has moved when the driver calls it rest: fifteen rounds of the rebalancer.
 pub const QUIET: Duration = Duration::from_millis(1_500);
+/// How long after their begin the rebalancers may take to fill nodes 4 and 5. The balance check has one
+/// bound for all changes, and more replicas move here than in the other two phases together. On four seeds
+/// without faults it took 42.9 s at the most, and this is a quarter more.
+pub const FILLING: Duration = Duration::from_secs(55);
 /// How long a phase may take at the most. A run in which one takes longer is stopped, and says so.
 pub const WITHIN: Duration = Duration::from_secs(240);
 /// How many records a run may have, the polls of a lean one among them (D-264).
@@ -392,6 +398,14 @@ impl Life {
         self.phases.push(phase);
     }
 
+    /// Goes on for [`QUIET`], and until `afterwards` has passed since the last fault of the phase that has
+    /// just ended, or since it began if it had none.
+    fn stay_calm(&mut self, afterwards: Duration) {
+        let calm = self.phases.last().map_or(self.now(), |phase| phase.calm);
+        let end = (self.now() + QUIET).max(calm + afterwards);
+        self.go(end.duration_since(self.now()));
+    }
+
     /// The next fault. It is over when this returns.
     fn strike(&mut self, phase: usize, about: Option<u64>) {
         let nodes: Vec<u64> = self.nodes.iter().copied().collect();
@@ -444,8 +458,9 @@ impl Life {
     }
 }
 
-/// The run of `seed`, with `faults` or without. It goes on until `afterwards` has passed since the last
-/// fault and the last change of the nodes, and for [`QUIET`] after its last phase at least.
+/// The run of `seed`, with `faults` or without. Before the operator takes a node out, and at the end, it goes
+/// on until `afterwards` has passed since the last fault and the last change of the nodes, and for [`QUIET`]
+/// after the phase at least.
 ///
 /// # Panics
 ///
@@ -533,6 +548,7 @@ pub fn run(seed: u64, faults: bool, variants: RangeVariants, afterwards: Duratio
         life.command(&add(ALL, address), &address.to_string());
         let six = life.nodes.clone();
         life.phase(began, &six, Some(ALL));
+        life.stay_calm(afterwards);
     }
 
     let leaver = leaver(seed);
@@ -547,9 +563,7 @@ pub fn run(seed: u64, faults: bool, variants: RangeVariants, afterwards: Duratio
         let (at, _) = life.driver.cluster.node(leaver);
         life.driver.cluster.sim.crash(at);
         life.nodes.remove(&leaver);
-        let calm = life.phases.last().map_or(life.now(), |phase| phase.calm);
-        let end = (life.now() + QUIET).max(calm + afterwards);
-        life.go(end.duration_since(life.now()));
+        life.stay_calm(afterwards);
     }
 
     let mut total = ClientStats::default();
@@ -688,26 +702,26 @@ impl Run {
         })
     }
 
-    /// The balance check of SHARD.md §8, `bound` after the last fault and the last change of the nodes.
-    /// Its window has to be open at the end.
+    /// The balance check of SHARD.md §8, `bound` after the last fault and the last change of the nodes, and
+    /// [`FILLING`] after the rebalancers began. Two windows have to open: the one after the sixth node was
+    /// added, and the one after a node was taken out, which has to be open at the end.
     ///
     /// # Errors
     ///
-    /// What is out of balance, or that there was no window.
+    /// What is out of balance, or which window did not open.
     pub fn balanced(&self, bound: Duration) -> Result<(), String> {
-        let began = After::Instant(Instant::ZERO + WAIT);
-        let changes = [began, After::Added(ALL), After::Removed(self.leaver)];
-        let mut balance = Balance::new(1..=NODES, bound, changes);
+        let began = After::Instant(Instant::ZERO + WAIT + FILLING.saturating_sub(bound));
+        let (added, removed) = (After::Added(ALL), After::Removed(self.leaver));
+        let mut balance = Balance::new(1..=NODES, bound, [began, added, removed]);
         balance.extend(self.records.iter());
-        let judged = balance.verdict();
-        let window = balance.windows().last();
-        let last = window.is_some_and(|window| window.after == After::Removed(self.leaver));
-        judged
-            .and_then(|()| {
-                let none = || format!("no window at the end: {window:?}");
-                last.then_some(()).ok_or_else(none)
-            })
-            .map_err(|what| format!("seed {}: {what}", self.seed))
+        let windows = balance.windows();
+        let both = windows.iter().any(|window| window.after == added)
+            && windows.last().is_some_and(|window| window.after == removed);
+        let judged = balance.verdict().and_then(|()| {
+            let missing = || format!("no window after {added:?}, or none at the end: {windows:?}");
+            both.then_some(()).ok_or_else(missing)
+        });
+        judged.map_err(|what| format!("seed {}: {what}", self.seed))
     }
 
     /// Every check that is asked on every seed, by its name, with its verdict: that the driver did not stop
