@@ -52486,7 +52486,9 @@ So the bounds, each a quarter above the longest: a phase takes 79 s at the most 
 to rest (`CALM`); without faults the first filling takes 28 s (`FILLING`); the cluster is even 19 s after a change or a
 fault (`CLUSTER_BOUND`); a lean trace has 7 million records at the most, its polls among them (`RECORDS`). A run that
 passes one of them is red. These runs were made while `CLUSTER_BOUND` was still 31 s, so their last phase began 12 s
-later than it does now.
+later than it does now. With the bounds as they stand 200 seeds without faults are green
+([52296613041](https://github.com/pchrysostomou/ananke/actions/runs/52296613041)). Their first two phases are the same
+to the millisecond, and the last one is at rest after 14.7 s at the most.
 
 **The shares.** On each of the thousand seeds every phase had four faults or more, and its replicas in place while they
 still came. A crash with moves open struck the node whose rebalancer is at work in 98.6, 88.3 and 82.9 of a hundred
@@ -52509,8 +52511,8 @@ practically never.
   nothing about the move; the change is judged as before. Each of the thousand seeds has 4 to 55 such moves.
 - *A bound closed the window that it was for.* For the first filling the balance check takes the instant `CLUSTER_BOUND`
   before the end of `FILLING` as a change. Once the store was mended the sixth node came before that instant, which then
-  ended this node's window before it opened, on each of the 100 seeds without faults that have a uniform schedule. The
-  instant is now no later than the begin of the second phase.
+  ended this node's window before it opened, on each of the 100 seeds without faults that have a uniform schedule
+  (52280330876). The instant is now no later than the begin of the second phase.
 - *The reader of answers cost more than the run.* `sim/answers.rs` kept what waits for check 13 in one list for the
   whole cluster, and with moves always open the list only grew: 49 of 51 s of the checks of one seed. It now stands by
   node and range. The old reader is the tests' second reading (3,643 runs, the same answers at the same records).
@@ -52525,7 +52527,11 @@ store has its own runs (D-277).
 **Q42's figures.** Without faults a run has 144, 60 and 60 to 67 moves in its phases, and none of the 53,330 on 200
 seeds was given up. With faults it has 154, 62 and 69 in the median and 173, 71 and 84 at the most. Of these, 8.1 % were
 given up, a quarter of a phase's at the most, and of 8.5 % nobody said how they ended, since the rebalancer's node
-crashed.
+crashed. Read one by one on seeds 0 to 19
+([52297307768](https://github.com/pchrysostomou/ananke/actions/runs/52297307768)), 396 of 460 were given up before the
+patience ended, 302 of these with a fault at one of the move's two nodes or at the rebalancer's, and 64 at its end. The
+changes of 293 were done all the same. In 56 cases the same move began again, and four of those were given up once more,
+so nothing goes round and round.
 - *Two moves for a node* is what fills the sixth: 60 replicas in 10.7 s, so 0.4 s for a move with two at once. D-265
   measured it against no limit.
 - *Four moves in all* (Q30): each run reaches it and none passes it. In the first phase two nodes with two each make the
