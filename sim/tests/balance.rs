@@ -760,3 +760,35 @@ fn a_cluster_gets_a_node_and_loses_one() {
 fn a_cluster_gets_a_node_and_loses_one_under_faults() {
     gets_a_node_and_loses_one(true, cluster_share());
 }
+
+/// The two twins of this run, without faults: a rebalancer that evens out replicas and no leaders, and one
+/// that leaves a node that is to go as it is. Neither cluster comes to rest, so the driver stops each run, and
+/// on a uniform schedule the balance check has to say what is wrong. `RebalancerIgnoresQuarantine` is none of
+/// them, for no node loses its store here: the runs of `sim/balance/grown.rs` in which one does catch it.
+#[test]
+fn a_rebalancer_that_ignores_leaders_or_drains_leaves_the_cluster_uneven() {
+    for variant in [
+        RangeVariant::RebalancerIgnoresLeaders,
+        RangeVariant::RebalancerIgnoresDrains,
+    ] {
+        let broken = RangeVariants::of(&[variant]);
+        let runs = sweep(cluster_share().div_ceil(10), |seed| {
+            let run = lean(|| cluster::run(seed, false, broken, CLUSTER_BOUND + REST));
+            let red = |(name, verdict): (_, Result<(), String>)| Some((name, verdict.err()?));
+            let mut red: Vec<(&str, String)> = run.verdicts().into_iter().filter_map(red).collect();
+            let unbalanced = run.balanced(CLUSTER_BOUND).err().filter(|_| run.uniform);
+            red.extend(unbalanced.map(|why| ("balance", why)));
+            for (name, why) in &red {
+                println!(
+                    "B {seed} {variant:?} {name}: {}",
+                    why.chars().take(300).collect::<String>()
+                );
+            }
+            let by = |check| red.iter().any(|(name, _)| *name == check);
+            let caught = by("driver") && (by("balance") || !run.uniform);
+            let missed = || format!("seed {seed}: {variant:?} is named by {red:?}");
+            caught.then_some(()).ok_or_else(missed)
+        });
+        verdict(&runs).expect("the driver and the balance check name the broken rebalancer");
+    }
+}
