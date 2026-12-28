@@ -566,7 +566,7 @@ struct Pin<'a> {
 ///   that has no replica any more;
 /// - on seed 5 a leader has committed the last configuration of a change and not applied it yet. The
 ///   change is still under way then, and only other ranges are moved. If a leader calls it over at the
-///   commit, that range is moved too, by the voters of before, as on 25 of 284 seeds (52280202849);
+///   commit, that range is moved too, by the voters of before, as on 24 of 284 seeds (52280202849);
 /// - on seed 0 with nothing in the way one replica more is where the leader says and not where meta
 ///   does. If no leader names a generation, two even nodes look uneven, and a replica goes there and
 ///   later back, as on 21 of 283 seeds (52280202849).

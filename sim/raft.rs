@@ -693,6 +693,17 @@ fn refuses_for_now(
     })
 }
 
+/// Whether the replica that refused a write lags behind the descriptor that the write went by: its own is older
+/// than the `generation` that the write named. It holds `key` once it has caught up, as behind a merge that gave
+/// its range the key, so its refusal ends nothing ([`once::is_final`]). Where the same refusal names another
+/// range that holds `key` at a newer generation, the key has moved on and the refusal is final.
+// D-280
+fn lags_behind(descriptors: &[Named], (range, generation, key): (u64, u64, &Bytes)) -> bool {
+    let behind = |own: &Named| own.0 == range && own.1 < generation;
+    let moved_on = |of: &Named| of.0 != range && of.1 > generation && spans(of, key);
+    descriptors.iter().any(behind) && !descriptors.iter().any(moved_on)
+}
+
 /// D-195's K3 read off `records` (SHARD.md §3), for every write whose client counted a refusal
 /// from a node with no replica: a `ClientMismatch` that carries no descriptor of the range its
 /// last send under that number named.
@@ -703,12 +714,15 @@ fn refuses_for_now(
 ///   node, the write sends nothing more: no `ClientSend` of the operation follows. It also sends
 ///   nothing more once a replica has refused it after such a node had, since that replica's span
 ///   no longer holds the key and the number stays on the range.
-/// - A merge adds two refusals to these (D-259, D-267). A range that is frozen for one still holds the
+/// - A merge adds three refusals to these (D-259, D-267). A range that is frozen for one still holds the
 ///   key, and so does one that has not applied one yet when it takes the write in. Such a replica refuses
 ///   the write for now (`refuses_for_now`), and the write goes back to that server under its number and
 ///   its range. That server can have no replica of the range by then, and name the range that took it in.
 ///   It never serves the old one again, so this refusal ends the number. The write may go on under a new
-///   one if every send of the old one went to that server, and sends nothing more otherwise.
+///   one if every send of the old one went to that server, and sends nothing more otherwise. The third
+///   is of a replica that lags behind the merge which gave its range the key (`lags_behind`). It ends
+///   nothing: the write goes on under its number and its range, to the next voter, or back to that
+///   server where the range is still frozen there. Which of the two it has to be is not asked.
 ///
 /// A replica's `NotLeader` leaves no record of the client's, and K3 is not asked at it: a
 /// write that follows one after such a refusal breaks nothing here. A get, which moves on
@@ -808,6 +822,10 @@ pub fn writes_keep_their_seq(records: &[TraceRecord]) -> Result<(), String> {
                         if let Some(held) = held.get_mut(&write) {
                             held.back_to = Some(under.last);
                         }
+                        continue;
+                    }
+                    // D-280: it holds the key once it has caught up, and the write goes on.
+                    if lags_behind(descriptors, (range, generation, key)) {
                         continue;
                     }
                     if let Some(held) = held.get_mut(&write) {
@@ -22516,7 +22534,7 @@ mod refusers {
     /// The K3 read off the trace behind a refusal that is not final (D-267). A node with no replica refused
     /// the write, and then a replica that still holds the key: the write may go back to that server, under its
     /// number and its range, and nowhere else and as nothing else. A replica that the key has left ends its
-    /// sends as before, and so do one that lags and one that refuses for good what is from before a merge.
+    /// sends as before, and so does one that refuses for good what is from before a merge.
     // D-280
     #[test]
     fn the_trace_lets_a_write_go_back_to_a_replica_that_refused_it_for_now() {
@@ -22542,12 +22560,13 @@ mod refusers {
         assert!(fresh.contains("keeps its number"), "{fresh}");
         let elsewhere = told(&then(for_now(), send(0, 1, 3, 0)));
         assert!(elsewhere.contains("keeps its number"), "{elsewhere}");
-        for (why, own) in [
-            ("the key has left the range", (2, 2, false)),
-            ("the replica lags", (2, 0, true)),
-        ] {
-            let ended = told(&then(refused_by(0, &[own]), send(0, 1, 2, 0)));
-            assert!(ended.contains("sends nothing more"), "{why}: {ended}");
+        for generation in [1, 2] {
+            let left = refused_by(0, &[(2, generation, false)]);
+            let ended = told(&then(left, send(0, 1, 2, 0)));
+            assert!(
+                ended.contains("sends nothing more"),
+                "the key left: {ended}"
+            );
         }
         // The same refusal, of a range that took another in after the generation that the write named, and
         // of one that did so at that generation.
@@ -22559,6 +22578,48 @@ mod refusers {
         let fenced = told(&behind(2));
         assert!(fenced.contains("sends nothing more"), "{fenced}");
         assert_eq!(writes_keep_their_seq(&behind(1)), Ok(()));
+    }
+
+    /// The K3 read off the trace behind the refusal of a replica that lags (D-267): its descriptor is older than
+    /// the one that the write names, as where it has not come to the merge that gave its range the key. The
+    /// write goes on under its number and its range, to the next voter or back to that server, and as nothing
+    /// else. Where the answer names another range that holds the key at a newer generation the key has moved on,
+    /// and the write sends nothing more.
+    // D-280
+    #[test]
+    fn the_trace_lets_a_write_go_on_past_a_replica_that_lags() {
+        let then = |named: &[(u64, u64, bool)], next: TraceRecord| {
+            [
+                invoke(0, true),
+                send(0, 4, 2, 0),
+                refused(0, &[]),
+                send(0, 1, 2, 0),
+                refused_by(0, named),
+                next,
+            ]
+        };
+        let told = |records: &[TraceRecord]| {
+            writes_keep_their_seq(records).expect_err("a send that the write may not make")
+        };
+        // Generation 0 is older than the write's 1. Another range that is as old as the write says nothing.
+        for lags in [
+            &[(2, 0, false)][..],
+            &[(2, 0, true)],
+            &[(2, 0, false), (3, 1, true)],
+        ] {
+            for to in [1, 3] {
+                assert_eq!(
+                    writes_keep_their_seq(&then(lags, send(0, to, 2, 0))),
+                    Ok(())
+                );
+            }
+            for next in [send(1, 3, 2, 0), send(0, 3, 3, 0)] {
+                let kept = told(&then(lags, next));
+                assert!(kept.contains("keeps its number"), "{kept}");
+            }
+        }
+        let moved_on = told(&then(&[(2, 0, false), (3, 2, true)], send(0, 3, 2, 0)));
+        assert!(moved_on.contains("sends nothing more"), "{moved_on}");
     }
 
     /// The K3 read off the trace where the range of a write that went back has ended (D-259): its server has
