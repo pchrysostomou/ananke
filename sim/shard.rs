@@ -1006,7 +1006,7 @@ pub struct DriverStats {
     // D-NNN
     pub beside_merges: Vec<merges::Asked>,
     /// The ranges of which a mover on the driver's node has a move open, or is about to begin one
-    /// ([`moves::begin_alone`]).
+    /// (`moves::begin_alone`).
     // D-NNN
     pub moving: BTreeSet<u64>,
     /// Where the drawn move's operator sent the change when it first began it: the range's leader.

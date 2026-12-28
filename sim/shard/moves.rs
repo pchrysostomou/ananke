@@ -1165,7 +1165,7 @@ mod tests {
     // D-NNN
     #[test]
     fn a_change_that_its_range_refused_explains_no_joiner() {
-        let sent = Instant::ZERO + Duration::from_millis(20);
+        let sent = Instant::ZERO + Duration::from_millis(1_020);
         let own = |range: u64| RangeDescriptor {
             range: RangeId(range),
             start: user_key(&key(0)),
@@ -1182,7 +1182,8 @@ mod tests {
         let refusal = || Some(Reply::Outcome(Outcome::Refused(SplitRefusal::NotLive)));
         let nobody = || Some(Reply::NotLeader { leader: None });
         let done = || Some(Reply::Outcome(Outcome::Done));
-        // Node 4 comes to range 2 at 30 ms, and no move brings it.
+        // Node 4 comes to range 2 ten milliseconds behind the change, and no move brings it. All this is a second
+        // into the run, so that no clock of it is behind so far that it still shows zero.
         let mut report = crate::shard::run(0);
         let clock = &report.checked.run;
         let sent = (clock.node_time(report.admin, sent)).expect("a node of the run");
@@ -1198,8 +1199,19 @@ mod tests {
                 })
             })
             .collect();
-        records.push(record(10, 1, TraceEvent::NodeAdded { node: 4 }));
-        records.push(placeholder(30, 4, 2));
+        records.push(record(1_010, 1, TraceEvent::NodeAdded { node: 4 }));
+        let (asker, server) = (admin_addr(80), server_addr(1));
+        let change = TraceEvent::MessageSent {
+            id: MessageId::new(76),
+            from: asker,
+            to: server,
+            payload: Bytes::new().into(),
+        };
+        records.push(TraceRecord {
+            node: Some(report.admin),
+            ..record(1_020, 1, change)
+        });
+        records.push(placeholder(1_030, 4, 2));
         let mut shape = |heard: &[Option<Reply>], extra: Option<TraceRecord>| {
             report.driver.beside_merges = vec![merges::Asked {
                 drawn: merges::Beside {
@@ -1218,6 +1230,7 @@ mod tests {
             }];
             let mut all = records.clone();
             all.extend(extra);
+            all.sort_by_key(|record| record.at);
             report.checked.records = all.into();
             report.shape()
         };
@@ -1261,14 +1274,13 @@ mod tests {
                 },
             ))
         };
-        let (asker, server) = (admin_addr(80), server_addr(1));
         for (from, to) in [(asker, server), (server, asker)] {
-            assert_eq!(shape(&[names(&[2])], twice(29, from, to, true)), Ok(()));
+            assert_eq!(shape(&[names(&[2])], twice(1_029, from, to, true)), Ok(()));
             // A first copy, one from before the change, and one between two others say nothing of it.
             for other in [
-                twice(29, from, to, false),
-                twice(19, from, to, true),
-                twice(29, server_addr(2), server, true),
+                twice(1_029, from, to, false),
+                twice(1_019, from, to, true),
+                twice(1_029, server_addr(2), server, true),
             ] {
                 shape(&[names(&[2])], other).expect_err("the range refused it");
             }

@@ -534,7 +534,7 @@ pub(crate) fn go_on(
     report.ended.duration_since(from)
 }
 
-/// Why a run goes on past its settling time ([`go_on`]).
+/// Why a run goes on past its settling time (`go_on`).
 // D-NNN
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoesOnFor {

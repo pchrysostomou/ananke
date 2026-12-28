@@ -51716,7 +51716,8 @@ wrong clocks, and no range of it ever ended.
    driver beside a merge live on one node, so they are one operator, who knows what it has begun: it begins no move of a range on which it has
    one open, and says so in words of its own and not as a refusal (`begin_alone`, `sim/shard/moves.rs`). Two such moves had made the bound on a
    move red on a correct run, on seeds 57, 156, 179, 258, 873 and 929 of point 4's instrument and on none of the sweep's (there one of the two
-   finds the range taken on three of 1,000: 202, 258, 511); two operators of different nodes, the rebalancer and this one, still meet on a range.
+   finds the range taken on three of 1,000: 202, 258, 511). The sweep's nodes run no rebalancer, so no run of it has two operators on different
+   nodes, and with this rule no two moves meet on one range there.
 3. *What a merge owes is asked of every such run:* check 12, check 22's clause on a merge, the rule on who may end an attempt, and the run's
    half of the order of the bounds (point 4).
 4. *A freeze ends 2.26 s after the last heal at the latest* (`FREE_WITHIN`, `over_after_the_heal`). Nobody can write to a frozen range, so a
