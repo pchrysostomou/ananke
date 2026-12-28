@@ -1845,9 +1845,18 @@ pub enum TraceEvent {
         /// The descriptors the answer carried, as (range, generation, start, end).
         descriptors: Vec<(u64, u64, Bytes, Bytes)>,
     },
-    /// A node's tasks were killed and the filesystem fault model applied to its disk.
+    /// A node's tasks were killed and the filesystem fault model applied to its disk. Right
+    /// behind a `NodeKilled` only the tasks were killed.
     NodeCrashed {
         /// The crashed node.
+        node: NodeId,
+    },
+    /// The end of a node's process, whose `NodeCrashed` follows at once, is no loss of power:
+    /// what the process wrote and did not sync is still pending on the node's disk, where the
+    /// next process reads it and a later crash can tear it.
+    // D-275
+    NodeKilled {
+        /// The node.
         node: NodeId,
     },
     /// A task was polled more than `SimConfig::poll_budget` times at one virtual instant

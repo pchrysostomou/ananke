@@ -14,6 +14,7 @@
 //! | `LinkBlocked` / `LinkUnblocked`          | `log` `ananke.link.blocked` / `.unblocked`    |
 //! | `LinkLimited` / `LinkUnlimited`          | `log` `ananke.link.limited` / `.unlimited`    |
 //! | `NodePaused` / `NodeResumed`             | `log` `ananke.node.paused` / `.resumed`       |
+//! | `NodeKilled`                             | `log` `ananke.node.killed`                    |
 //! | `DiskDelaySet`                           | `log` `ananke.fs.delay-set`                   |
 //! | `ClockStarted`                           | `log` `ananke.clock.started`                  |
 //! | `FramesHeld` / `FramesReleased`          | `log` `ananke.link.held` / `.released`        |
@@ -2172,6 +2173,12 @@ fn convert(
             t,
             node: node.get(),
         }),
+        TraceEvent::NodeKilled { node } => Some(Event::Log {
+            t,
+            node: node.get(),
+            event: "ananke.node.killed".to_owned(),
+            data: None,
+        }),
         TraceEvent::NodePaused { node } => Some(Event::Log {
             t,
             node: node.get(),
@@ -2427,6 +2434,7 @@ mod tests {
         sim.run_for(Duration::from_micros(500));
         assert_eq!(sim.hold_frames(node, peer), 1);
         assert_eq!(sim.release_frames(node, peer), 1);
+        sim.kill(node);
         sim.crash(node);
         sim.start_clock(node);
         let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
@@ -2439,6 +2447,10 @@ mod tests {
         );
         assert!(
             has("\"node\":2,\"event\":\"ananke.node.paused\""),
+            "{jsonl}"
+        );
+        assert!(
+            has("\"node\":2,\"event\":\"ananke.node.killed\""),
             "{jsonl}"
         );
         assert!(

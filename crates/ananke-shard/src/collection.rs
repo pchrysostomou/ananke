@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -575,6 +575,29 @@ pub(crate) fn inventory_dir(base: &Path) -> &Path {
     }
 }
 
+/// What a start finds beside the engine configured at `base`, the marks among it; nothing where the
+/// directory is not there yet. A mark is a name and no more, and the start goes by it. A process that
+/// was killed between a mark and the sync of the directory leaves a name that a loss of power still
+/// takes, and with it a vote or a term that the node has gone by since. So the directory is synced
+/// before it is read.
+///
+/// # Errors
+///
+/// The directory could not be synced or read. The start stops.
+// D-166, D-211
+// D-275: a start goes by nothing that a loss of power can still take.
+pub(crate) async fn beside<E: Environment>(env: &E, base: &Path) -> io::Result<Vec<PathBuf>> {
+    let directory = inventory_dir(base);
+    let listed = match env.fs().sync_left_behind(directory).await {
+        Ok(()) => env.fs().read_dir(directory).await,
+        Err(error) => Err(error),
+    };
+    match listed {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        listed => listed,
+    }
+}
+
 /// The mark whose file has the name `name`, beside the engine configured at `base`, or `None`
 /// where the name is not a mark's of that engine.
 ///
@@ -857,8 +880,6 @@ impl Queries {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::PathBuf;
-
     use super::*;
     use crate::install::tests::on_a_node;
     use crate::variant::NodeVariants;
@@ -1296,9 +1317,7 @@ pub(crate) mod tests {
     /// The marks that a node's directory names after a crash, read as a start reads them.
     async fn read_back(env: &SimEnv, base: &Path) -> Found {
         let directory = inventory_dir(base).to_path_buf();
-        let read = env
-            .fs()
-            .read_dir(&directory)
+        let read = beside(env, base)
             .await
             .expect("a directory")
             .iter()
@@ -1309,6 +1328,57 @@ pub(crate) mod tests {
             .expect("a settled mark");
         let left = env.fs().read_dir(&directory).await.expect("a directory");
         (marks, left)
+    }
+
+    /// A mark whose writer was killed before it synced the directory is read by the next start, which
+    /// goes by it: by its vote, by its term, and by the range's having left the node. A loss of power
+    /// after that start takes nothing of it. The first life ends after each of its steps, so the name
+    /// is there and unsynced on some of them.
+    // D-275, D-166, D-211
+    #[test]
+    fn a_mark_that_a_start_goes_by_is_on_the_disk() {
+        let ms = Duration::from_millis(1);
+        let base = Path::new("/n1/store");
+        let two = RangeId(2);
+        let left = mark(3, 4, Some(1));
+        let mut read = 0;
+        for (seed, steps) in (0..8).flat_map(|seed| (1..40).map(move |steps| (seed, steps))) {
+            let mut sim = Sim::new(SimConfig::new(seed));
+            let node = sim.add_node();
+            sim.set_disk_delay(node, ms, ms);
+            let env = sim.env(node);
+            env.clone().spawn("the first life", async move {
+                (env.fs().create_dir_all(Path::new("/n1")).await).expect("a directory");
+                let marks = Marks::default();
+                (marks
+                    .raise(&env, base, two, left, RangeVariants::correct())
+                    .await)
+                    .expect("a mark");
+                std::future::pending::<()>().await;
+            });
+            sim.run_steps(steps);
+            sim.kill(node);
+            let mut starts = [(); 2].map(|()| {
+                sim.restart(node);
+                let out = Arc::new(Mutex::new(None));
+                let (found, env) = (out.clone(), sim.env(node));
+                env.clone().spawn("a start", async move {
+                    (env.fs().create_dir_all(Path::new("/n1")).await).expect("a directory");
+                    let (marks, _) = read_back(&env, base).await;
+                    *found.lock().expect("not poisoned") = Some(marks.of(two));
+                });
+                sim.run_for(200 * ms);
+                sim.crash(node);
+                let found = out.lock().expect("not poisoned").take();
+                found.expect("a start that ended")
+            });
+            assert_eq!(
+                starts[0], starts[1],
+                "seed {seed}, killed after {steps} steps: a start went by it, and a loss of power took it"
+            );
+            read += usize::from(starts[0].take().is_some());
+        }
+        assert!(read > 100, "a start read the mark in {read} of 312 runs");
     }
 
     /// A node that leaves a range for the second time has one file of it at the end, with the

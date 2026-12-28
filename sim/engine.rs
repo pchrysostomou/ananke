@@ -2173,11 +2173,8 @@ fn swept(schedule: &Schedule, variant: Variant) -> EngineConfig {
     }
 }
 
-fn open_as(
-    sim: &mut Sim,
-    node: NodeId,
-    config: EngineConfig,
-) -> std::io::Result<(Db, EngineRecovery)> {
+/// Starts an open of the store on `node`, which leaves its outcome in what this returns.
+fn begin_open(sim: &mut Sim, node: NodeId, config: EngineConfig) -> Opened {
     let env = sim.env(node);
     let opened: Opened = Arc::default();
     let o = opened.clone();
@@ -2187,6 +2184,15 @@ fn open_as(
             .map(|(db, recovery)| (Arc::new(db), recovery));
         *o.lock().unwrap_or_else(PoisonError::into_inner) = Some(opened);
     });
+    opened
+}
+
+fn open_as(
+    sim: &mut Sim,
+    node: NodeId,
+    config: EngineConfig,
+) -> std::io::Result<(Db, EngineRecovery)> {
+    let opened = begin_open(sim, node, config);
     // Recovery reads files, which take time; nothing else is running yet.
     while opened
         .lock()
@@ -3040,6 +3046,31 @@ fn spawn_clients(sim: &Sim, node: NodeId, db: Db, schedule: &Schedule, model: &S
     }
 }
 
+/// Opens the store as [`open_as`] does, a step at a time, and looks at the disk when the open has
+/// removed its first file: the manifest that `CURRENT` names there, where a crash would find it.
+// D-275
+fn open_watched(
+    sim: &mut Sim,
+    node: NodeId,
+    config: EngineConfig,
+) -> (std::io::Result<(Db, EngineRecovery)>, Option<Option<u64>>) {
+    let opened = begin_open(sim, node, config);
+    let (mut seen, mut at_the_first) = (sim.trace_len(), None);
+    loop {
+        let done = opened.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(done) = done {
+            return (done, at_the_first);
+        }
+        sim.run_steps(1);
+        let removed = |r: &TraceRecord| matches!(r.event, TraceEvent::OrphanRemoved { .. });
+        if at_the_first.is_none() && sim.trace_from(seen).iter().any(removed) {
+            let current = sim.durable_contents(node, &manifest::current_path(Path::new(DIR)));
+            at_the_first = Some(current.as_deref().and_then(manifest::parse_current));
+        }
+        seen = sim.trace_len();
+    }
+}
+
 /// How often the node of [`run_crash_alone`] crashes.
 pub const CRASHES_ALONE: usize = 6;
 
@@ -3114,6 +3145,24 @@ struct Written {
 /// segment of its own, and the pauses are long enough that a flush ends before the next write.
 #[must_use]
 pub fn run_crash_alone(seed: u64, variant: Variant, wal_variant: wal::Variant) -> CrashAlone {
+    die_and_open(seed, variant, wal_variant, false)
+}
+
+/// **A process that is killed takes nothing with it** (D-275), on one seed: the runs of
+/// [`run_crash_alone`], where about half of the deaths are kills. The next process then reads what
+/// the killed one had not synced, goes on from there and acknowledges more, until a later crash
+/// takes whatever is still not on the disk.
+///
+/// Each open has to hold what was synced, as there, and what an open goes by has to be on the
+/// disk before it removes anything: the `CURRENT` that it read is the one that a crash would
+/// leave when the first file goes.
+#[must_use]
+pub fn run_killed(seed: u64, variant: Variant, wal_variant: wal::Variant) -> CrashAlone {
+    die_and_open(seed, variant, wal_variant, true)
+}
+
+/// The one body of [`run_crash_alone`] and [`run_killed`].
+fn die_and_open(seed: u64, variant: Variant, wal_variant: wal::Variant, kills: bool) -> CrashAlone {
     let mut harness = moirae_sched::stream(seed, "harness");
     let one_in = 1 + harness.below(16);
     let (memtable_bytes, segment_bytes, gap_max_us) = if harness.below(2) == 0 {
@@ -3142,13 +3191,27 @@ pub fn run_crash_alone(seed: u64, variant: Variant, wal_variant: wal::Variant) -
             allow_manifest_fallback: false,
             ..swept(&schedule, variant)
         };
-        let (db, recovery) = match open_as(&mut sim, node, config) {
+        let (opened, at_the_first) = if kills {
+            open_watched(&mut sim, node, config)
+        } else {
+            (open_as(&mut sim, node, config), None)
+        };
+        let (db, recovery) = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 refused = Some(error.to_string());
                 break;
             }
         };
+        let goes_by = Some(recovery.manifest);
+        if let Some(on_disk) = at_the_first
+            && on_disk != goes_by
+        {
+            lost = Some(format!(
+                "an open went by {goes_by:?} and removed a file while {on_disk:?} was on the disk"
+            ));
+            break;
+        }
         let held = usize::try_from(recovery.wal.next_seq - 1).expect("small");
         lost = holds(&mut sim, node, &db, &written, held).err();
         if lost.is_some() || crash == CRASHES_ALONE {
@@ -3163,7 +3226,11 @@ pub fn run_crash_alone(seed: u64, variant: Variant, wal_variant: wal::Variant) -
         drop(db);
         let longest = u64::try_from(schedule.run_max.as_nanos()).expect("small");
         sim.run_for(Duration::from_nanos(harness.below(longest)));
-        sim.crash(node);
+        if kills && harness.below(2) == 0 {
+            sim.kill(node);
+        } else {
+            sim.crash(node);
+        }
         sim.restart(node);
     }
     CrashAlone {

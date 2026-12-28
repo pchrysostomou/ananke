@@ -6575,15 +6575,9 @@ async fn generations<E: Environment>(
     env: &E,
     base: &Path,
 ) -> io::Result<(Vec<Candidate>, Vec<(RangeId, Mark)>)> {
-    let directory = crate::collection::inventory_dir(base);
-    let listed = match env.fs().read_dir(directory).await {
-        Ok(listed) => listed,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(error) => return Err(error),
-    };
     let mut marked = Vec::new();
     let mut candidates = Vec::new();
-    for entry in listed {
+    for entry in crate::collection::beside(env, base).await? {
         // A listing hands back names, not paths: the parent is put back on, or the
         // marker below would be read from wherever a relative name happened to land.
         let Some(name) = entry.file_name() else {
@@ -9695,6 +9689,197 @@ mod tests {
             },
             "silent until range 0 answers"
         );
+    }
+
+    /// Three nodes of many ranges, whose disks refuse their logs one write each, or one sync. Each
+    /// stops with that error and starts again, by itself or after a loss of power, and none stops
+    /// for another reason. Then all lose power at once, and every write that was acknowledged is
+    /// read, whether before the refusals or after them.
+    ///
+    /// Where an apply met the refusal, the node goes on until it has to write again. The last of
+    /// the three, alone, has nothing to write before the others are back.
+    // D-275: the first write or sync that fails ends the log.
+    #[test]
+    fn nodes_whose_disks_refuse_a_write_of_the_log_stop_and_keep_what_they_acknowledged() {
+        use ananke_env::NodeId;
+        use ananke_env::sim::{Refused, Sim, SimConfig};
+
+        type Answers = Arc<Mutex<BTreeMap<u64, Outcome>>>;
+        let at = |id: u64| SocketAddr::from(([10, 0, 0, id as u8], 7000));
+        let key = |n: u64| Bytes::from(format!("k{n}"));
+        // Asks whoever leads range 2 for one command after the other. A follower leaves a read
+        // without an answer, so after a while the next server is asked.
+        let ask = |sim: &Sim, node: NodeId, client: u64, commands: Vec<(u64, Command)>| {
+            let (env, answers) = (sim.env(node), Answers::default());
+            let log = answers.clone();
+            env.clone().spawn("client", async move {
+                let sock = env.net().bind(at(client)).await.expect("bound");
+                let mut target = 1;
+                for (seq, command) in commands {
+                    let request = RangedRequest {
+                        range: RangeId(2),
+                        generation: FIRST_GENERATION,
+                        request: Request {
+                            client,
+                            seq,
+                            command,
+                        },
+                    };
+                    loop {
+                        sock.send(at(target), request.encode()).await.expect("sent");
+                        let answer = pin!(async {
+                            loop {
+                                let (_, bytes) = sock.recv().await.expect("an answer");
+                                let answer = RangedResponse::decode(bytes).expect("a response");
+                                if answer.response.seq == seq {
+                                    break answer.response.reply;
+                                }
+                            }
+                        });
+                        let late = pin!(env.clock().sleep(Duration::from_millis(100)));
+                        match race(&env, answer, late).await {
+                            Either::Left(Reply::Outcome(outcome)) => {
+                                log.lock().expect("the log").insert(seq, outcome);
+                                break;
+                            }
+                            Either::Left(Reply::NotLeader { leader: Some(id) }) => target = id.0,
+                            _ => target = target % 3 + 1,
+                        }
+                        env.clock().sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            });
+            answers
+        };
+        let run_of = |seed: u64, refused: Refused, power: bool| {
+            let mut sim = Sim::new(SimConfig::new(seed));
+            let nodes = [1, 2, 3].map(|id: u64| (id, sim.add_node()));
+            let clients = sim.add_node();
+            let stopped: Arc<Mutex<Vec<(u64, String)>>> = Arc::default();
+            let start = |sim: &mut Sim, which: &[(u64, NodeId)]| {
+                for &(id, node) in which {
+                    sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(3));
+                    let config = ServerConfig {
+                        id: ServerId(id),
+                        listen: at(id),
+                        servers: [1, 2, 3].map(|id| (ServerId(id), at(id))).to_vec(),
+                        ranges: vec![Range {
+                            id: RangeId(2),
+                            start: Bytes::from_static(b"a"),
+                            end: Bytes::from_static(b"z"),
+                        }],
+                        bootstrap: [1, 2, 3].map(ServerId).to_vec(),
+                        raft: RaftConfig::default(),
+                        engine: EngineConfig::new(PathBuf::from("/n")),
+                        inbox_bytes: 1 << 20,
+                        snapshot_cap: 4,
+                        id_block: 8,
+                        refill_at: 2,
+                        merge_wait: None,
+                        merge_without: None,
+                        node: NodeVariants::correct(),
+                        range_variants: RangeVariants::correct(),
+                        rebalance: None,
+                        trace_rounds: false,
+                    };
+                    let (env, stopped) = (sim.env(node), stopped.clone());
+                    env.clone().spawn("node", async move {
+                        let error = run(env, config).await.expect_err("its socket stays open");
+                        let of = (id, error.to_string());
+                        stopped.lock().expect("those that stopped").push(of);
+                    });
+                }
+                // Each range elects its leader.
+                sim.run_for(Duration::from_secs(1));
+            };
+            let again = |sim: &mut Sim, which: &[(u64, NodeId)]| {
+                for &(_, node) in which {
+                    if power {
+                        sim.crash(node);
+                    } else {
+                        sim.kill(node);
+                    }
+                    sim.restart(node);
+                }
+                start(sim, which);
+            };
+            let puts = |client: u64| {
+                let put = |n| {
+                    let (key, value) = (key(n), key(n));
+                    (n, Command::Put { key, value })
+                };
+                (1_000 * client..).take(60).map(put).collect::<Vec<_>>()
+            };
+            start(&mut sim, &nodes);
+            let answers = [4, 5].map(|client| ask(&sim, clients, client, puts(client)));
+            let acknowledged = || -> Vec<u64> {
+                let of = |log: &Answers| log.lock().expect("the log").keys().copied().collect();
+                answers.iter().flat_map::<Vec<u64>, _>(of).collect()
+            };
+            sim.run_for(Duration::from_micros(300_000 + 370 * seed));
+            let before = acknowledged().len();
+            for (_, node) in nodes {
+                let log: fn(&Path) -> bool = |path| path.extension() == Some("wal".as_ref());
+                sim.env(node).fs().refuse_next(refused, log);
+            }
+            sim.run_for(Duration::from_secs(1));
+            let has_stopped = |id: u64| {
+                let stopped = stopped.lock().expect("those that stopped");
+                stopped.iter().any(|(stopped, _)| *stopped == id)
+            };
+            let (first, rest): (Vec<_>, Vec<_>) =
+                nodes.into_iter().partition(|&(id, _)| has_stopped(id));
+            again(&mut sim, &first);
+            again(&mut sim, &rest);
+            sim.run_for(Duration::from_secs(1));
+            for (_, node) in nodes {
+                sim.crash(node);
+                sim.restart(node);
+            }
+            // The clients that write end here.
+            sim.crash(clients);
+            sim.restart(clients);
+            start(&mut sim, &nodes);
+            let written = acknowledged();
+            let gets = written.iter().map(|&n| (n, Command::Get { key: key(n) }));
+            let read = ask(&sim, clients, 6, gets.collect());
+            for _ in 0..40 {
+                if read.lock().expect("the log").len() < written.len() {
+                    sim.run_for(Duration::from_secs(1));
+                }
+            }
+            let read = read.lock().expect("the log");
+            let there = |n: u64| Some(Outcome::Value(Some(key(n))));
+            let gone: Vec<(u64, Option<Outcome>)> = written
+                .iter()
+                .map(|&n| (n, read.get(&n).cloned()))
+                .filter(|(n, found)| *found != there(*n))
+                .collect();
+            let mut stopped = stopped.lock().expect("those that stopped").clone();
+            stopped.sort();
+            (stopped, rest.len(), before, written.len(), gone)
+        };
+        let mut later = 0;
+        for seed in 0..4 {
+            for (refused, what) in [
+                (Refused::Write { kept: 0 }, "write"),
+                (Refused::Write { kept: 30 }, "write"),
+                (Refused::Sync { kept: 0 }, "sync"),
+                (Refused::Sync { kept: 1 }, "sync"),
+            ] {
+                for power in [false, true] {
+                    let of = format!("seed {seed}, {refused:?}, power lost: {power}");
+                    let (stopped, went_on, before, written, gone) = run_of(seed, refused, power);
+                    println!("{of}: {went_on} went on, {before} written before, {written} in all");
+                    let refusal = format!("the disk refused the {what}");
+                    assert_eq!(stopped, [1, 2, 3].map(|id| (id, refusal.clone())), "{of}");
+                    assert!(before > 10 && written > 2 * before, "{of}: {written}");
+                    assert!(gone.is_empty(), "{of}: of {written} are gone {gone:?}");
+                    later += went_on;
+                }
+            }
+        }
+        println!("{later} of 96 nodes went on until the others were back");
     }
 
     /// A grant that went back to where a request came from counts for the server that its frame

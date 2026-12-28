@@ -507,10 +507,10 @@ impl std::error::Error for LostState {}
 /// manifests and `CURRENT.tmp`. Before the engine opens, a directory that carries
 /// the marker but no valid `CURRENT` is refused with [`LostState`]: it once held a
 /// Raft store, so it is a lost store, never a fresh one (RAFT.md §3, D-022). The
-/// engine's own rule (D-024) refuses a missing `CURRENT` only while manifests or
-/// tables remain; a directory emptied past that opened fresh, which is how the
-/// nightly's seed 6325 turned a voter with a hundred and nineteen committed
-/// entries into a blank one.
+/// engine's own rule (D-024) refuses a missing `CURRENT` only while a table, a segment
+/// of the log or a manifest other than an empty or torn first one remains; a directory
+/// emptied past that opened fresh, which is how the nightly's seed 6325 turned a voter
+/// with a hundred and nineteen committed entries into a blank one.
 ///
 /// The marker also carries the refusal itself (D-044): a store whose
 /// recovery lost state is marked lost, with the reason, before the server traces
@@ -604,7 +604,15 @@ impl Marker {
 /// The filesystem's.
 // D-044: a durable refusal, and a refused engine that does no work.
 pub async fn marker<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<Marker> {
-    let bytes = read_whole(env, &marker_path(engine_dir)).await?;
+    let path = marker_path(engine_dir);
+    let bytes = read_whole(env, &path).await?;
+    // The marker is written in place. A process that was killed before its sync leaves one that
+    // reads whole, and a loss of power can still cut it short: the store would then be a lost
+    // one, with all that was acknowledged in it since (D-275).
+    if bytes.is_some() {
+        env.fs().sync_left_behind(&path).await?;
+        env.fs().sync_left_behind(engine_dir).await?;
+    }
     Ok(Marker::of(bytes.as_deref()))
 }
 
