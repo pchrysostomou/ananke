@@ -2872,7 +2872,9 @@ impl<E: Environment> Shared<E> {
         // The flusher looks at level 0. The install's hold wakes it as its task ends, and the
         // install does not wait for the rounds.
         // D-NNN
-        lock(&self.flusher).looks = true;
+        if self.config.l0_after_installs.is_some() {
+            lock(&self.flusher).looks = true;
+        }
         let top = repair_seq.unwrap_or(seq);
         let manifest = lock(&self.tables).manifest.number;
         // PROPOSED(D-054): the switch is durable, so the install is in force and
