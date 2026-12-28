@@ -22,10 +22,17 @@
 //! A range that was merged into the one on its left has ended, and that one holds its keys. So the servers
 //! that count are that one's, whatever servers the ended range had, or the range that it was split from.
 //!
-//! The end of a freeze for a merge has a bound of its own (`Owed::Thaw`). The frozen range's leader asks
-//! what became of the merge when it has waited by its own clock, and while it leads nobody asks for it. So
-//! the time counts by the leader's clock where that is slow, though a faster server could win. Where nobody
-//! leads, it counts as for a write.
+//! The end of a freeze for a merge has a bound of its own (`Owed::Thaw`), and it waits for a leader and
+//! not for an election. While the attempt is open the left range's leader alone can end it, and that one
+//! gives it up when it has waited by its own clock. After that the frozen range's leader asks what became
+//! of it, when it has waited by its own. So the time counts by the clock of the leader that has to act,
+//! where that is slow, though a faster server could win. Where nobody leads that range, it counts as for a
+//! write. Before the attempt began nobody waited for anything, and true time counts.
+//!
+//! Nobody can take a write to a frozen key, whoever could win its range. So while the freeze lasts, the
+//! time for that write counts by the same clock as the end of the freeze, and from then on as for any
+//! other. A write that any of several keys could have brought counts so only while each key that a client
+//! has asked for is frozen.
 //!
 //! A run that ends 2.2 s after the heal cannot say what happens at 5 s. So the driver goes on
 //! (`go_on`) while such a range has time left. That asks the same question later. It is no
@@ -46,6 +53,7 @@ use super::{
     range_of, says_who_votes,
 };
 use crate::lin::History;
+use crate::shard::merges::{Attempted, attempts_of};
 
 /// From how many parts per million behind true time a clock is slow. `draw_clocks` draws a
 /// server at 650,000 to 750,000, or at 100,000 at most. At 100,000 the 2 s are still nine
@@ -58,16 +66,24 @@ pub fn is_slow(ppm: i64) -> bool {
     ppm <= -SLOW_CLOCK_PPM
 }
 
-/// What a range owes after the last heal.
-// D-NNN: the end of a freeze.
-#[derive(Clone, Copy, Debug)]
+/// What is owed after the last heal.
+// D-NNN: the end of a freeze, and the keys of a write.
+#[derive(Clone, Debug)]
 pub(crate) enum Owed {
     /// A completed write, within [`LIVENESS_TIMEOUTS`] maximum election timeouts, by the clock of a
-    /// server that can win the range.
-    Write,
-    /// The end of a freeze for a merge, `within` of `healed`, by the clock of the range's leader or, where
-    /// nobody leads it, of a server that can win.
+    /// server that can win one of the ranges `of`. While each of `keys` that was asked for is frozen, it is
+    /// the clock of the leader that has to end the freeze.
+    Write {
+        /// The ranges of which any one could have been in time.
+        of: BTreeSet<u64>,
+        /// The keys of which any one could have been written, each from when on it was asked for.
+        keys: BTreeMap<Bytes, Instant>,
+    },
+    /// The end of the freeze for one attempt at a merge, `within` of `healed`, by the clock of the leader
+    /// that has to act ([`Attempted::waits_for`]).
     Thaw {
+        /// The attempt.
+        one: Attempted,
         /// When the last fault healed.
         healed: Instant,
         /// The time by that clock.
@@ -75,28 +91,20 @@ pub(crate) enum Owed {
     },
 }
 
-/// What a reading of the time after the last heal finds against a run.
-pub(crate) struct Late {
-    /// The ranges of which any one could have been in time.
-    of: BTreeSet<u64>,
-    /// What they owe.
-    owed: Owed,
-    /// What the check says.
-    pub(super) why: String,
+/// Whom something that is owed waits for at a moment.
+struct Awaited {
+    /// The ranges whose leader has to end a freeze.
+    leaders_of: BTreeSet<u64>,
+    /// Whether one of the ranges that owe a write could take it.
+    writable: bool,
 }
 
-impl Late {
-    /// A write that any of the ranges `of` could have completed.
-    pub(super) fn write(of: BTreeSet<u64>, why: String) -> Self {
-        let owed = Owed::Write;
-        Self { of, owed, why }
-    }
-
-    /// The end of the freeze of `range`.
-    pub(crate) fn thaw(range: u64, owed: Owed, why: String) -> Self {
-        let of = BTreeSet::from([range]);
-        Self { of, owed, why }
-    }
+/// What a reading of the time after the last heal finds against a run.
+pub(crate) struct Late {
+    /// What is owed.
+    pub(crate) owed: Owed,
+    /// What the check says.
+    pub(crate) why: String,
 }
 
 /// The verdict of a reading that found `late`: the first of it.
@@ -195,13 +203,12 @@ impl Moment {
         }
     }
 
-    /// The servers by whose clock the time counts in which a range has to do what is `owed`. `line` is
-    /// that range and those that it came from ([`line_of`]).
-    fn servers_for(&self, owed: Owed, line: &[u64]) -> BTreeSet<u64> {
-        let leader = match owed {
-            Owed::Write => None,
-            Owed::Thaw { .. } => line.first().and_then(|range| self.leaders.get(range)),
-        };
+    /// The server by whose clock the time counts in which a range's leader has to act, and where nobody
+    /// leads it the servers of [`Moment::servers_for_a_write`]. `line` is that range and those that it
+    /// came from ([`line_of`]).
+    // D-NNN
+    fn servers_for_a_thaw(&self, line: &[u64]) -> BTreeSet<u64> {
+        let leader = line.first().and_then(|range| self.leaders.get(range));
         leader.map_or_else(
             || self.servers_for_a_write(line),
             |(_, server)| BTreeSet::from([*server]),
@@ -272,39 +279,89 @@ impl Report {
         })
     }
 
-    /// Whether the time from `from` to `to` is within the write bound for a write that any of
-    /// the ranges `of` could complete.
-    pub(super) fn in_time(&self, of: &BTreeSet<u64>, from: Instant, to: Instant) -> bool {
+    /// Whether the time from `from` to `to` is within the write bound for `write`
+    /// ([`Owed::Write`]).
+    pub(super) fn in_time(&self, write: &Owed, from: Instant, to: Instant) -> bool {
         let bound = election_max() * LIVENESS_TIMEOUTS;
-        to.duration_since(from) <= bound || self.counted(Owed::Write, of, from, to) <= bound
+        to.duration_since(from) <= bound || self.counted(write, from, to) <= bound
     }
 
-    /// Whether at `to` there was time left for what is `late`.
-    fn has_time(&self, late: &Late, to: Instant) -> bool {
-        let (from, bound) = match late.owed {
-            Owed::Write => (self.last_heal, election_max() * LIVENESS_TIMEOUTS),
-            Owed::Thaw { healed, within } => (healed, within),
+    /// Whether at `to` there was time left for what is `owed`, which counts from the last heal.
+    pub(crate) fn has_time(&self, owed: &Owed, to: Instant) -> bool {
+        let (from, bound) = match owed {
+            Owed::Write { .. } => (self.last_heal, election_max() * LIVENESS_TIMEOUTS),
+            Owed::Thaw { healed, within, .. } => (*healed, *within),
         };
-        self.counted(late.owed, &late.of, from, to) <= bound
+        self.counted(owed, from, to) <= bound
     }
 
     /// Whether the time in which `late` had to come was over when the run ended. A run that a check
     /// stopped, or that did not go on ([`go_on`]), can end before that, and then nothing is judged.
     // D-NNN
     pub(crate) fn time_is_over(&self, late: &Late) -> bool {
-        !self.has_time(late, self.ended)
+        !self.has_time(&late.owed, self.ended)
     }
 
-    /// Whether `range`, which froze for a merge, had time left at `to` to be let go.
+    /// A write to `key`, which `range` serves where the run stopped.
     // D-NNN
-    pub(crate) fn thaws_in_time(&self, range: u64, owed: Owed, to: Instant) -> bool {
-        self.has_time(&Late::thaw(range, owed, String::new()), to)
+    pub(super) fn write_of_a_key(&self, key: &Bytes, range: u64) -> Owed {
+        Owed::Write {
+            of: BTreeSet::from([range]),
+            keys: BTreeMap::from([(key.clone(), self.last_heal)]),
+        }
     }
 
-    /// The time from `from` to `to` by the clock that the ranges `of` need for what is `owed`: at each
-    /// moment the fastest among the servers that count for one of them just then
-    /// ([`Moment::servers_for`]), and true time where that one is not slow or there is none.
-    fn counted(&self, owed: Owed, of: &BTreeSet<u64>, from: Instant, to: Instant) -> Duration {
+    /// The first write after the last heal that any of the ranges `of` completes, of those that `counts`
+    /// picks: each key from its first call on.
+    // D-NNN
+    pub(super) fn first_write_of(
+        &self,
+        of: BTreeSet<u64>,
+        counts: impl Fn(&crate::lin::Op) -> bool,
+    ) -> Owed {
+        let mut keys: BTreeMap<Bytes, Instant> = BTreeMap::new();
+        for op in self.post_heal_writes().filter(|op| counts(op)) {
+            let asked = keys.entry(op.op.key().clone()).or_insert(op.call);
+            *asked = (*asked).min(op.call);
+        }
+        Owed::Write { of, keys }
+    }
+
+    /// Whom what is `owed` waits for at `at`. `freezes` are the attempts that froze a range.
+    // D-NNN
+    fn awaited(
+        &self,
+        owed: &Owed,
+        splits: &[(u64, u64, Bytes, Instant)],
+        freezes: &[Attempted],
+        at: Instant,
+    ) -> Awaited {
+        let mut awaited = Awaited {
+            leaders_of: BTreeSet::new(),
+            writable: false,
+        };
+        match owed {
+            Owed::Thaw { one, .. } => {
+                (awaited.leaders_of).extend((one.at <= at).then(|| one.waits_for(at)));
+            }
+            Owed::Write { keys, .. } => {
+                for (key, _) in keys.iter().filter(|(_, asked)| **asked <= at) {
+                    let range = self.serving_at(splits, key, at);
+                    let freeze = freezes.iter().find(|one| one.freezes(range, at));
+                    awaited.writable |= freeze.is_none();
+                    (awaited.leaders_of).extend(freeze.map(|one| one.waits_for(at)));
+                }
+                // Where nobody has asked for a write yet, a range that could take one counts.
+                awaited.writable |= awaited.leaders_of.is_empty();
+            }
+        }
+        awaited
+    }
+
+    /// The time from `from` to `to` by the clock that what is `owed` needs: at each moment the fastest
+    /// among the servers that count for it just then ([`Moment::servers_for_a_write`],
+    /// [`Moment::servers_for_a_thaw`]), and true time where that one is not slow or there is none.
+    fn counted(&self, owed: &Owed, from: Instant, to: Instant) -> Duration {
         let clocks = &self.schedule.drifts;
         if !clocks.iter().copied().any(is_slow) {
             return to.duration_since(from);
@@ -314,20 +371,51 @@ impl Report {
             clocks.get(place).copied().unwrap_or(0)
         };
         let splits = self.splits_taken();
-        let lines: Vec<Vec<u64>> = of.iter().map(|range| line_of(&splits, *range)).collect();
-        let read: BTreeSet<u64> = lines.iter().flatten().copied().collect();
+        // The ranges that owe a write, and the freezes that anything here can wait for.
+        let (of, freezes) = match owed {
+            Owed::Write { of, .. } => {
+                let mut freezes = attempts_of(&self.records);
+                freezes.retain(|one| one.frozen.is_some_and(|frozen| frozen <= to));
+                freezes.retain(|one| one.free.is_none_or(|free| from < free));
+                (of.clone(), freezes)
+            }
+            Owed::Thaw { one, .. } => (BTreeSet::new(), vec![one.clone()]),
+        };
+        let named = freezes.iter().flat_map(|one| [one.name.0, one.name.1]);
+        let line = |range: u64| (range, line_of(&splits, range));
+        let lines: BTreeMap<u64, Vec<u64>> = of.iter().copied().chain(named).map(line).collect();
+        let read: BTreeSet<u64> = lines.values().flatten().copied().collect();
+        // When a freeze begins, waits for another leader and is over, and when a key is asked for. Each is
+        // the time of a record.
+        let mut turns: BTreeSet<Instant> = BTreeSet::new();
+        for one in &freezes {
+            let ended = one.ended.map(|(at, _)| at);
+            turns.extend([Some(one.at), one.frozen, ended, one.free].iter().flatten());
+        }
+        if let Owed::Write { keys, .. } = owed {
+            turns.extend(keys.values());
+        }
         let start = self.records.partition_point(|record| record.at <= from);
         let mut moment = Moment::after(&self.records[..start], &read);
         // How many parts per million of true time count.
-        let rate = |moment: &Moment| {
-            let servers = (lines.iter()).flat_map(|line| moment.servers_for(owed, line));
-            let fastest = servers.map(clock).max();
-            let slow = fastest.filter(|ppm| is_slow(*ppm)).unwrap_or(0);
+        let rate = |moment: &Moment, at: Instant| {
+            let slowness = |servers: BTreeSet<u64>| {
+                let fastest = servers.into_iter().map(clock).max();
+                fastest.filter(|ppm| is_slow(*ppm)).unwrap_or(0)
+            };
+            let awaited = self.awaited(owed, &splits, &freezes, at);
+            let writers = of
+                .iter()
+                .flat_map(|range| moment.servers_for_a_write(&lines[range]));
+            let write = awaited.writable.then(|| slowness(writers.collect()));
+            let leaders = awaited.leaders_of.iter();
+            let thaws = leaders.map(|range| slowness(moment.servers_for_a_thaw(&lines[range])));
+            let slow = thaws.chain(write).max().unwrap_or(0);
             u128::try_from(1_000_000 + slow).expect("a clock goes forward")
         };
         let mut counted = 0;
         let mut at = from;
-        let mut now = rate(&moment);
+        let mut now = rate(&moment, from);
         for (i, record) in self.records.iter().enumerate().skip(start) {
             if record.at > to {
                 break;
@@ -338,12 +426,12 @@ impl Report {
                 moment = Moment::after(&self.records[..=i], &read);
             } else if crash || range_of(&record.event).is_some_and(|range| read.contains(&range)) {
                 moment.follow(std::slice::from_ref(record), &read);
-            } else {
+            } else if !turns.contains(&record.at) {
                 continue;
             }
             counted += record.at.duration_since(at).as_nanos() * now;
             at = record.at;
-            now = rate(&moment);
+            now = rate(&moment, at);
         }
         counted += to.duration_since(at).as_nanos() * now;
         Duration::from_nanos(u64::try_from(counted / 1_000_000).expect("a run is short"))
@@ -358,17 +446,13 @@ impl Report {
             .min()
     }
 
-    /// The slowest write to `key` after the last heal that `of`, the range that serves it, did
-    /// not complete in time, if there is one.
-    pub(super) fn slowest_over_the_bound(
-        &self,
-        key: &Bytes,
-        of: &BTreeSet<u64>,
-    ) -> Option<Duration> {
+    /// The slowest write to `key` after the last heal that did not complete in time, if there is one.
+    /// `write` is what the key's range owes ([`Report::write_of_a_key`]).
+    pub(super) fn slowest_over_the_bound(&self, key: &Bytes, write: &Owed) -> Option<Duration> {
         self.post_heal_writes()
             .filter(|op| op.op.key() == key)
             .filter_map(|op| Some((op.call.max(self.last_heal), op.ret?)))
-            .filter(|(from, ret)| !self.in_time(of, *from, *ret))
+            .filter(|(from, ret)| !self.in_time(write, *from, *ret))
             .map(|(from, ret)| ret.duration_since(from))
             .max()
     }
@@ -378,7 +462,7 @@ impl Report {
     /// that is found of a range without any is final, and the run ends with it.
     fn waits(&self, late: impl Fn(&Self) -> Vec<Late>) -> bool {
         let late = late(self);
-        !late.is_empty() && late.iter().all(|late| self.has_time(late, self.ended))
+        !late.is_empty() && !late.iter().any(|late| self.time_is_over(late))
     }
 }
 
@@ -617,27 +701,40 @@ mod tests {
             let split = split(0, server, SINGLE_GROUP, RIGHT).into_iter();
             split.chain(entries)
         };
-        let merged = TraceEvent::RangeMerged {
-            range: SINGLE_GROUP,
-            right: RIGHT,
-            begun: 9,
-            index: 10,
-            right_index: 4,
-            right_generation: 1,
-            right_applied: 4,
-        };
         let halves = [(1, 4), (2, rights[0]), (3, rights[1])]
             .into_iter()
             .flat_map(on);
         with(
             run(SLOW, logs, vec![put("r", 0, Some(ret))], 8000),
-            halves.chain([record(ms(0), 2, merged)]),
+            halves.chain([merged(0, 9)]),
         )
+    }
+
+    /// Server 2 merges [`RIGHT`] into [`SINGLE_GROUP`] at `at`, for the attempt that began at index `begun`.
+    fn merged(at: u64, begun: u64) -> TraceRecord {
+        let event = TraceEvent::RangeMerged {
+            range: SINGLE_GROUP,
+            right: RIGHT,
+            begun,
+            index: 10,
+            right_index: 4,
+            right_generation: 1,
+            right_applied: 4,
+        };
+        record(ms(at), 2, event)
+    }
+
+    /// A write that any of the ranges `of` could complete, of which nobody has asked for a key yet.
+    fn a_write<const N: usize>(of: [u64; N]) -> Owed {
+        Owed::Write {
+            of: BTreeSet::from(of),
+            keys: BTreeMap::new(),
+        }
     }
 
     /// How many microseconds of the time from the heal to `to` count for a write to `range`.
     fn counted(run: &Report, range: u64, to: u64) -> u128 {
-        (run.counted(Owed::Write, &BTreeSet::from([range]), ms(0), ms(to))).as_micros()
+        run.counted(&a_write([range]), ms(0), ms(to)).as_micros()
     }
 
     /// Ten timeouts of the clock that the range needs: its first 90 ms, in which server 1 could
@@ -843,11 +940,8 @@ mod tests {
         let run = run_split(SLOW, ONLY_SERVER_2, Vec::new(), 2200);
         let run = with(run, made.into_iter().chain(entries));
         assert_eq!(counted(&run, SINGLE_GROUP, 2000), 567_500);
-        let both = BTreeSet::from([SINGLE_GROUP, RIGHT]);
-        assert_eq!(
-            run.counted(Owed::Write, &both, ms(0), ms(2000)),
-            Duration::from_secs(2)
-        );
+        let both = a_write([SINGLE_GROUP, RIGHT]);
+        assert_eq!(run.counted(&both, ms(0), ms(2000)), Duration::from_secs(2));
     }
 
     /// Server 3's replica is refused after 100 ms and is back after 1.5 s. Between the two nobody can
@@ -919,14 +1013,15 @@ mod tests {
         assert!((200..=300).contains(&slow), "{slow} of 1000 seeds");
     }
 
-    /// A run of [`SINGLE_GROUP`] and [`RIGHT`] beside it, whose log ends at `logs` on servers 2 and 3. A merge
-    /// that began before the heal froze [`RIGHT`] at `froze` and was given up, and `free` is when it was let go.
-    /// `led` says who led [`RIGHT`] and until when, `ended` when the run ended.
+    /// A run of [`SINGLE_GROUP`] and [`RIGHT`] beside it, whose log ends at `logs` on servers 2 and 3. `led` says
+    /// who led each of the two and until when. A merge froze [`RIGHT`] as it began, at `froze`, or began at the
+    /// start and froze nothing. It was given up at `over` and let [`RIGHT`] go at `free`. `ended` is when the
+    /// run ended.
     fn run_frozen(
         drifts: [i64; 3],
         logs: [u64; 2],
-        led: Option<(u64, u64)>,
-        (froze, free): (Option<u64>, Option<Instant>),
+        led: [Option<(u64, u64)>; 2],
+        (froze, over, free): (Option<u64>, Option<u64>, Option<Instant>),
         ended: u64,
     ) -> Report {
         let voters = vec![1, 2, 3];
@@ -952,6 +1047,12 @@ mod tests {
             generation: 2,
             voters,
         };
+        let given_up = TraceEvent::RangeMergeAborted {
+            range: SINGLE_GROUP,
+            right: RIGHT,
+            begun: 7,
+            index: 8,
+        };
         let let_go = TraceEvent::RangeUnfrozen {
             range: RIGHT,
             from: SINGLE_GROUP,
@@ -959,15 +1060,16 @@ mod tests {
             subsumed: 5,
             index: 6,
         };
-        let mut more = vec![record(ms(0), 2, begun)];
+        let mut more = vec![record(ms(froze.unwrap_or(0)), 2, begun)];
         more.extend(froze.map(|at| record(ms(at), 2, frozen)));
+        more.extend(over.map(|at| record(ms(at), 2, given_up)));
         more.extend(free.map(|at| record(at, 2, let_go)));
-        if let Some((server, until)) = led {
-            let (range, term) = (RIGHT, 1);
+        for (range, led) in [SINGLE_GROUP, RIGHT].into_iter().zip(led) {
+            let Some((server, until)) = led else { continue };
             let leader = TraceEvent::RaftLeader {
                 server,
                 range,
-                term,
+                term: 1,
                 last_index: 5,
             };
             let steps_down = TraceEvent::RaftTerm {
@@ -982,7 +1084,8 @@ mod tests {
                 record(ms(until), server, steps_down),
             ]);
         }
-        let run = run_of(&[SINGLE_GROUP, RIGHT], drifts, logs, Vec::new(), ended);
+        let mut run = run_of(&[SINGLE_GROUP, RIGHT], drifts, logs, Vec::new(), ended);
+        run.key_range = |key| SINGLE_GROUP + u64::from(key.as_ref() == b"r");
         with(run, more)
     }
 
@@ -1007,8 +1110,8 @@ mod tests {
         let limit = ms(1_000) + FREE_WITHIN;
         let late = limit + Duration::from_nanos(1);
         let of = |froze, free| {
-            let led = Some((2, FOR_GOOD));
-            run_frozen(TRUE_CLOCKS, EITHER, led, (froze, free), 3_300)
+            let led = [Some((2, FOR_GOOD)); 2];
+            run_frozen(TRUE_CLOCKS, EITHER, led, (froze, froze, free), 3_300)
         };
         let judged = |froze, free| verdict(&of(froze, free), 1_000);
         assert_eq!(judged(Some(200), Some(ms(999))), (true, false), "over");
@@ -1030,14 +1133,15 @@ mod tests {
         }
     }
 
-    /// The frozen range's leader waits by its own clock. So under one that runs at a quarter of the true rate
-    /// 1.25 s are 5 s, though server 3 could win. Until then the run goes on and nothing is judged, and
-    /// a freeze that never ends is found as soon as the time is over. A leader with a fast clock has 1.25 s.
+    /// Behind the attempt's end the frozen range's leader waits by its own clock. So under one that runs at a
+    /// quarter of the true rate 1.25 s are 5 s, though server 3 could win. Until then the run goes on and
+    /// nothing is judged, and a freeze that never ends is found as soon as the time is over. A leader with a
+    /// fast clock has 1.25 s, though the left range's is slow.
     #[test]
     fn a_freeze_under_a_slow_leader_has_the_time_of_that_leaders_clock() {
         let judged = |leader, free: Option<u64>, ended| {
-            let led = Some((leader, FOR_GOOD));
-            let run = run_frozen(SLOW, EITHER, led, (Some(0), free.map(ms)), ended);
+            let led = [Some((2, FOR_GOOD)), Some((leader, FOR_GOOD))];
+            let run = run_frozen(SLOW, EITHER, led, (Some(0), Some(0), free.map(ms)), ended);
             verdict(&run, 0)
         };
         for free in [3_000, 5_000] {
@@ -1057,8 +1161,8 @@ mod tests {
     #[test]
     fn a_frozen_range_that_nobody_leads_has_the_time_of_the_servers_that_can_win_it() {
         let judged = |logs, led, free| {
-            let run = run_frozen(SLOW, logs, led, (Some(0), Some(ms(free))), 5_200);
-            verdict(&run, 0).0
+            let freeze = (Some(0), Some(0), Some(ms(free)));
+            verdict(&run_frozen(SLOW, logs, [None, led], freeze, 5_200), 0).0
         };
         assert!(judged(ONLY_SERVER_2, None, 4_730), "just in time");
         assert!(!judged(ONLY_SERVER_2, None, 4_731), "too late");
@@ -1068,5 +1172,124 @@ mod tests {
         let led = Some((2, 1_000));
         assert!(judged(EITHER, led, 2_000), "in time");
         assert!(!judged(EITHER, led, 2_001), "too late");
+    }
+
+    /// While the attempt is open the left range's leader alone can end it, when it has waited by its own clock.
+    /// So the time counts by that clock until the end, and from then on by the clock of the frozen range's
+    /// leader, which is fast here. A left range that nobody leads waits for a server that can win it, and what
+    /// was before the attempt counts whole.
+    // D-NNN
+    #[test]
+    fn a_freeze_whose_attempt_is_open_has_the_time_of_the_left_ranges_leader() {
+        let judged = |leader: Option<u64>, over, free: Option<u64>, ended| {
+            let led = [leader, Some(3)].map(|server| server.map(|server| (server, FOR_GOOD)));
+            let freeze = (Some(0), over, free.map(ms));
+            verdict(&run_frozen(SLOW, ONLY_SERVER_2, led, freeze, ended), 0)
+        };
+        let given_up = |leader, at| judged(leader, Some(at), Some(at), 5_200);
+        assert_eq!(given_up(Some(2), 3_000), (true, false), "a slow leader");
+        assert_eq!(given_up(Some(2), 5_000), (true, false), "just in time");
+        assert_eq!(given_up(Some(2), 5_001), (false, false), "too late");
+        assert_eq!(given_up(Some(3), 1_250), (true, false), "a fast one");
+        assert_eq!(given_up(Some(3), 3_000), (false, false), "too late");
+        assert_eq!(given_up(None, 4_730), (true, false), "server 2 can win");
+        assert_eq!(given_up(None, 4_731), (false, false), "too late");
+        let open = |leader, ended| judged(Some(leader), None, None, ended);
+        assert_eq!(open(2, 5_000), (true, true), "it has time left");
+        assert_eq!(open(2, 5_001), (false, false), "it never ends the attempt");
+        assert_eq!(open(3, 2_200), (false, false), "nor does a fast one");
+        // A quarter of the first 200 ms, and all of what follows.
+        let after = |free| judged(Some(2), Some(200), free, 5_200);
+        assert_eq!(after(Some(1_400)), (true, false), "just in time");
+        assert_eq!(after(Some(1_401)), (false, false), "too late");
+        assert_eq!(after(None), (false, false), "never let go");
+        let later = |free| {
+            let led = [Some((2, FOR_GOOD)); 2];
+            let freeze = (Some(1_000), Some(1_000), Some(ms(free)));
+            verdict(&run_frozen(SLOW, EITHER, led, freeze, 5_200), 0)
+        };
+        assert_eq!(later(2_000), (true, false), "just in time");
+        assert_eq!(later(2_001), (false, false), "too late");
+    }
+
+    /// The run of a freeze that `leader` of the left range ends after 3 s, as the last fault heals at its
+    /// begin, with `ops` as its history. Server 3 has a fast clock and could win either range. The merge
+    /// gives the range back, or `merges`.
+    fn run_written(leader: u64, merges: bool, ops: Vec<Op>) -> Report {
+        let led = [Some((leader, FOR_GOOD)), Some((3, FOR_GOOD))];
+        let over = (!merges).then_some(3_000);
+        let freeze = (Some(0), over, over.map(ms));
+        let mut run = run_frozen(SLOW, EITHER, led, freeze, 8_000);
+        run.history.ops = ops;
+        with(run, merges.then(|| merged(3_000, 7)))
+    }
+
+    /// How many of the three readings of the write bound find something: per key, per range from its first
+    /// call and per range from the heal. The verdict without the ranges of the end agrees.
+    fn late_in(run: &Report) -> usize {
+        let late = run.late_writes_by_final_range().len();
+        assert_eq!(run.liveness().is_err(), late > 0, "{late}");
+        late
+    }
+
+    /// Nobody can take a write to a frozen key, whoever could win its range. So the time of the freeze counts by
+    /// the clock of the leader that ends it, 750 ms for these 3 s where that is server 2, and from the thaw
+    /// on as for any other write. All three readings go by it, whether the range was let go or merged, and so
+    /// does the run that goes on.
+    // D-NNN
+    #[test]
+    fn a_write_to_a_frozen_key_has_the_time_of_the_leader_that_ends_the_freeze() {
+        for merges in [false, true] {
+            let written =
+                |leader, ret| late_in(&run_written(leader, merges, vec![put("r", 0, Some(ret))]));
+            assert_eq!(written(2, 3_001), 0, "at once");
+            assert_eq!(written(2, 4_250), 0, "just in time");
+            assert_eq!(written(2, 4_251), 3, "too late");
+            assert_eq!(written(2, 5_100), 3, "2.1 s after the thaw");
+            assert_eq!(written(3, 3_001), 3, "a leader with a fast clock");
+        }
+        let pending = |ended| {
+            let led = [Some((2, FOR_GOOD)), Some((3, FOR_GOOD))];
+            let mut run = run_frozen(SLOW, EITHER, led, (Some(0), None, None), ended);
+            run.history.ops = vec![put("r", 0, None)];
+            assert_eq!(late_in(&run), 3);
+            run.waits(Report::late_writes_by_final_range)
+        };
+        assert!(pending(8_000), "it has time left");
+        assert!(!pending(8_001), "never let go");
+    }
+
+    /// The left range's own key is not frozen, and server 3 could win that range, so a write to it has two
+    /// seconds of true time. It also ends the freeze's clock for the range that the two are after the merge,
+    /// from when on a client asked for it: before that only the frozen key could have been written.
+    // D-NNN
+    #[test]
+    fn a_key_that_is_not_frozen_has_the_time_that_it_had() {
+        let own = |merges, ret| late_in(&run_written(2, merges, vec![put("k", 0, Some(ret))]));
+        for merges in [false, true] {
+            assert_eq!(own(merges, 2_000), 0);
+            assert_eq!(own(merges, 2_001), 3);
+        }
+        // Both keys were one range's when the run started.
+        let both = |asked| {
+            let own = put("k", asked, Some(3_001));
+            let call = TraceEvent::ClientInvoke {
+                client: own.process,
+                seq: own.seq,
+                op: own.op.clone(),
+            };
+            let [cut, _] = split(0, 2, SINGLE_GROUP, RIGHT);
+            let run = run_written(2, true, vec![put("r", 0, Some(3_002)), own]);
+            let mut run = with(run, [cut, record(ms(asked), 1, call)]);
+            run.key_range = |_| SINGLE_GROUP;
+            late_in(&run)
+        };
+        assert_eq!(both(2_900), 0, "725 ms and 101 ms");
+        assert_eq!(both(1_335), 0, "333.75 ms and 1.666 s");
+        assert_eq!(
+            both(1_334),
+            2,
+            "333.5 ms and 1.667 s, by both readings of the range"
+        );
     }
 }

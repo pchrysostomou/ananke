@@ -109,7 +109,7 @@ use crate::lin::{self, History};
 pub mod judged;
 pub mod slow_clock;
 pub use judged::Judged;
-use slow_clock::{Late, cut_from, first_of};
+use slow_clock::{Late, Owed, cut_from, first_of};
 
 /// How many servers.
 pub const SERVERS: u64 = 3;
@@ -5669,7 +5669,9 @@ impl Report {
             "liveness: no client write completed after the last heal at {:?}",
             self.last_heal
         );
-        Late::write(live, why)
+        let keys = BTreeMap::new();
+        let owed = Owed::Write { of: live, keys };
+        Late { owed, why }
     }
 
     /// [`Report::liveness`]'s per-range answer: the arms it asks of the ranges, in its
@@ -5735,12 +5737,12 @@ impl Report {
                 continue;
             }
             asked += 1;
-            let of = BTreeSet::from([range]);
+            let owed = self.write_of_a_key(&key, range);
             let name = String::from_utf8_lossy(&key).into_owned();
             let why = match took {
                 Some(took) if took <= bound => continue,
                 Some(_) => {
-                    let Some(took) = self.slowest_over_the_bound(&key, &of) else {
+                    let Some(took) = self.slowest_over_the_bound(&key, &owed) else {
                         continue;
                     };
                     format!(
@@ -5752,7 +5754,7 @@ impl Report {
                     self.last_heal
                 ),
             };
-            late.push(Late::write(of, why));
+            late.push(Late { owed, why });
         }
         (asked, late)
     }
@@ -5775,13 +5777,15 @@ impl Report {
             if !live.contains(&range) {
                 continue;
             }
-            // Any range that serves a part of this span could complete the write.
-            // D-268
-            let of = cut_from(splits, range);
+            if took.is_some_and(|took| took <= bound) {
+                continue;
+            }
+            let owed = self.first_write_to_the_span(splits, range);
             let why = match took {
-                Some(took) if took <= bound => continue,
                 // D-268
-                Some(took) if self.in_time(&of, self.last_heal, self.last_heal + took) => continue,
+                Some(took) if self.in_time(&owed, self.last_heal, self.last_heal + took) => {
+                    continue;
+                }
                 // D-235
                 Some(took) if self.first_write_was_asked_late(range, took) => continue,
                 Some(took) => format!(
@@ -5795,9 +5799,17 @@ impl Report {
                     self.last_heal
                 ),
             };
-            late.push(Late::write(of, why));
+            late.push(Late { owed, why });
         }
         late
+    }
+
+    /// The first write after the last heal to the keys that `range` had when the run started. Any range that
+    /// serves a part of them could complete it.
+    // D-268, D-NNN
+    fn first_write_to_the_span(&self, splits: &[(u64, u64, Bytes, Instant)], range: u64) -> Owed {
+        let of = cut_from(splits, range);
+        self.first_write_of(of, |op| (self.key_range)(op.op.key()) == range)
     }
 
     /// Whether it was the clients that made `range`'s first write after the last heal late,
@@ -5874,7 +5886,7 @@ impl Report {
                 live.contains(range)
                     && *took > bound
                     && !self.in_time(
-                        &cut_from(&self.splits_taken(), *range),
+                        &self.first_write_to_the_span(&self.splits_taken(), *range),
                         self.last_heal,
                         self.last_heal + *took,
                     )
@@ -5903,12 +5915,17 @@ impl Report {
             if !live.contains(&range) || !asked(range) {
                 continue;
             }
+            let from = recovery.first_call.max(self.last_heal);
+            let took = (recovery.first_completed).map(|completed| completed.duration_since(from));
+            if took.is_some_and(|took| took <= bound) {
+                continue;
+            }
             let of = BTreeSet::from([range]);
+            let owed = self.first_write_of(of, |op| self.serving_write(splits, op) == range);
             let why = match recovery.first_completed {
                 Some(completed) => {
-                    let from = recovery.first_call.max(self.last_heal);
                     // D-268
-                    if self.in_time(&of, from, completed) {
+                    if self.in_time(&owed, from, completed) {
                         continue;
                     }
                     let took = completed.duration_since(from);
@@ -5921,7 +5938,7 @@ impl Report {
                     self.last_heal
                 ),
             };
-            late.push(Late::write(of, why));
+            late.push(Late { owed, why });
         }
         late
     }

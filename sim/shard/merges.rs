@@ -86,9 +86,10 @@ const EARLY: u64 = 2;
 pub const OVER_WITHIN: Duration = Duration::from_secs(4);
 
 /// From the last heal to the end of the last freeze, at the most ([`over_after_the_heal`]). It is short of the
-/// two seconds in which each key has to take a write, so that a key which was frozen still takes one. The
-/// frozen range's leader waits a second by its own clock before it asks what became of the merge, so this
-/// is time by that clock.
+/// two seconds in which each key has to take a write, so that a key which was frozen still takes one. The left
+/// range's leader waits a second by its own clock before it gives the merge up, and the frozen range's leader
+/// as long by its own before it asks what became of it. So this is time by the clock of the one that has to
+/// act, and the two seconds count by that one too for as long as the key is frozen.
 // D-NNN: first value; it is settled on the measured attempts.
 pub const FREE_WITHIN: Duration = Duration::from_millis(1250);
 
@@ -795,6 +796,22 @@ pub struct Attempted {
     pub written: Option<Instant>,
 }
 
+impl Attempted {
+    /// Whether it held `range` frozen at `at`.
+    pub(crate) fn freezes(&self, range: u64, at: Instant) -> bool {
+        let begun = self.frozen.is_some_and(|frozen| frozen <= at);
+        self.name.1 == range && begun && self.free.is_none_or(|free| at < free)
+    }
+
+    /// The range whose leader has to act at `at` for the freeze to end: the left one's while the attempt is
+    /// open, for nobody else can end it, and the right one's from then on.
+    pub(crate) fn waits_for(&self, at: Instant) -> u64 {
+        let (left, right, _) = self.name;
+        let open = self.ended.is_none_or(|(ended, _)| at < ended);
+        if open { left } else { right }
+    }
+}
+
 /// The freezes of `run` that were not over [`FREE_WITHIN`] of `healed`, when the last fault healed, by the
 /// clock that they need ([`Owed::Thaw`]). One that nobody has ended yet is among them from the start: the
 /// run goes on for it, and is judged when its time is over ([`over_after_the_heal`]).
@@ -804,26 +821,30 @@ pub struct Attempted {
 // D-NNN
 pub(crate) fn late_thaws(run: &raft::Report, healed: Instant) -> Vec<Late> {
     let within = FREE_WITHIN;
-    let owed = Owed::Thaw { healed, within };
     let live = run.ranges_with_a_majority_up();
-    let late = |one: &Attempted| {
-        let right = one.name.1;
-        let never = live.contains(&right);
-        let ends = (one.free).map_or(never, |free| !run.thaws_in_time(right, owed, free));
-        one.frozen.is_some() && ends
-    };
-    let attempts = attempts_of(&run.records).into_iter().filter(late);
-    let why = |one: Attempted| {
+    let late = |one: Attempted| {
+        one.frozen?;
         let (left, right, begun) = one.name;
         let why = format!(
             "the merge of range {right} into range {left} that began at index {begun} froze range {right} \
-             at {:?} and let it go at {:?}, where the last fault healed at {healed:?} and a freeze ends \
-             {within:?} after that at the latest, by the clock of the leader of range {right}",
-            one.frozen, one.free
+             at {:?}, ended at {:?} and let it go at {:?}, where the last fault healed at {healed:?} and a \
+             freeze ends {within:?} after that at the latest, by the clock of the leader of range {left} \
+             until the merge has ended and then by that of range {right}",
+            one.frozen, one.ended, one.free
         );
-        Late::thaw(right, owed, why)
+        let (free, never) = (one.free, live.contains(&right));
+        let owed = Owed::Thaw {
+            one,
+            healed,
+            within,
+        };
+        let late = free.map_or(never, |free| !run.has_time(&owed, free));
+        late.then_some(Late { owed, why })
     };
-    attempts.map(why).collect()
+    attempts_of(&run.records)
+        .into_iter()
+        .filter_map(late)
+        .collect()
 }
 
 /// Whether each range that was frozen when the last fault healed, at `healed`, or froze after that, was let
