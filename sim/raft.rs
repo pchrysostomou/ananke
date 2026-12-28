@@ -2688,8 +2688,8 @@ pub struct Report {
     /// What the split arms' admins recorded (D-100).
     pub splits: SplitStats,
     /// How much longer than its settling time the run went on, for a range that only a server
-    /// with a slow clock can win ([`slow_clock`]).
-    // D-268
+    /// with a slow clock can win, or a freeze under a leader with one ([`slow_clock`]).
+    // D-268, D-NNN
     pub went_on: Duration,
 }
 
@@ -5665,13 +5665,11 @@ impl Report {
 
     /// The clients wrote nothing after the last heal, though each range of `live` could serve.
     fn nothing_written(&self, live: BTreeSet<u64>) -> Late {
-        Late {
-            of: live,
-            why: format!(
-                "liveness: no client write completed after the last heal at {:?}",
-                self.last_heal
-            ),
-        }
+        let why = format!(
+            "liveness: no client write completed after the last heal at {:?}",
+            self.last_heal
+        );
+        Late::write(live, why)
     }
 
     /// [`Report::liveness`]'s per-range answer: the arms it asks of the ranges, in its
@@ -5754,7 +5752,7 @@ impl Report {
                     self.last_heal
                 ),
             };
-            late.push(Late { of, why });
+            late.push(Late::write(of, why));
         }
         (asked, late)
     }
@@ -5797,7 +5795,7 @@ impl Report {
                     self.last_heal
                 ),
             };
-            late.push(Late { of, why });
+            late.push(Late::write(of, why));
         }
         late
     }
@@ -5923,7 +5921,7 @@ impl Report {
                     self.last_heal
                 ),
             };
-            late.push(Late { of, why });
+            late.push(Late::write(of, why));
         }
         late
     }

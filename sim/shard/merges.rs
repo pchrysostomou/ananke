@@ -16,7 +16,9 @@
 //! whose faults leave no room for that draws no merge ([`Schedule::merges_end_before_the_heal`]).
 //!
 //! That is the draw's half. The run has a half of its own: what is frozen when the last fault heals, or
-//! freezes after that, is free again or merged [`FREE_WITHIN`] of that heal ([`over_after_the_heal`]).
+//! freezes after that, is free again or merged [`FREE_WITHIN`] of that heal ([`over_after_the_heal`]). That
+//! counts by the clock of the frozen range's leader where it is slow, as the write bound counts by the one
+//! that its range needs (`sim/raft/slow_clock.rs`), and the run goes on until the time is over.
 //! Nobody can write to a range that stays frozen. The write bound cannot say so, for it reads the clients'
 //! history, and a write that no leader proposed is not in it (ananke#197).
 //!
@@ -35,6 +37,7 @@ use ananke_env::RebalancePhase;
 use ananke_shard::movement::{MoveDriver, MoveStart, PATIENCE};
 
 use super::*;
+use crate::raft::slow_clock::{Late, Owed, first_of};
 
 /// The admin number under which drawn merge `i`'s operator reads the meta range, `MERGE_READS + i`: past
 /// the moves' numbers, and short of the restart arm's.
@@ -83,7 +86,9 @@ const EARLY: u64 = 2;
 pub const OVER_WITHIN: Duration = Duration::from_secs(4);
 
 /// From the last heal to the end of the last freeze, at the most ([`over_after_the_heal`]). It is short of the
-/// two seconds in which each key has to take a write, so that a key which was frozen still takes one.
+/// two seconds in which each key has to take a write, so that a key which was frozen still takes one. The
+/// frozen range's leader waits a second by its own clock before it asks what became of the merge, so this
+/// is time by that clock.
 // D-NNN: first value; it is settled on the measured attempts.
 pub const FREE_WITHIN: Duration = Duration::from_millis(1250);
 
@@ -790,38 +795,48 @@ pub struct Attempted {
     pub written: Option<Instant>,
 }
 
-/// Whether each of `attempts` whose right range was frozen when the last fault healed, at `healed`, or froze
-/// after that, had let it go [`FREE_WITHIN`] of it: the run's half of the order of the bounds.
+/// The freezes of `run` that were not over [`FREE_WITHIN`] of `healed`, when the last fault healed, by the
+/// clock that they need ([`Owed::Thaw`]). One that nobody has ended yet is among them from the start: the
+/// run goes on for it, and is judged when its time is over ([`over_after_the_heal`]).
 ///
-/// `live` are the ranges that had a majority up ([`raft::Report::ranges_with_a_majority_up`]). Where the
-/// servers lost the data of a majority of the right range, nobody can lead it or let it go, and the write
-/// bound leaves it out as well. One that was let go had a leader, and is judged.
+/// Where the servers lost the data of a majority of the right range, nobody can lead it or let it go, and
+/// the write bound leaves it out as well. One that was let go had a leader, and is judged.
+// D-NNN
+pub(crate) fn late_thaws(run: &raft::Report, healed: Instant) -> Vec<Late> {
+    let within = FREE_WITHIN;
+    let owed = Owed::Thaw { healed, within };
+    let live = run.ranges_with_a_majority_up();
+    let late = |one: &Attempted| {
+        let right = one.name.1;
+        let never = live.contains(&right);
+        let ends = (one.free).map_or(never, |free| !run.thaws_in_time(right, owed, free));
+        one.frozen.is_some() && ends
+    };
+    let attempts = attempts_of(&run.records).into_iter().filter(late);
+    let why = |one: Attempted| {
+        let (left, right, begun) = one.name;
+        let why = format!(
+            "the merge of range {right} into range {left} that began at index {begun} froze range {right} \
+             at {:?} and let it go at {:?}, where the last fault healed at {healed:?} and a freeze ends \
+             {within:?} after that at the latest, by the clock of the leader of range {right}",
+            one.frozen, one.free
+        );
+        Late::thaw(right, owed, why)
+    };
+    attempts.map(why).collect()
+}
+
+/// Whether each range that was frozen when the last fault healed, at `healed`, or froze after that, was let
+/// go in time (`late_thaws`): the run's half of the order of the bounds. A freeze that has time left when
+/// the run ends is not judged.
 ///
 /// # Errors
 ///
-/// The first attempt that had not, with its times.
+/// The first freeze that was too long, with its times.
 // D-NNN
-pub fn over_after_the_heal(
-    attempts: &[Attempted],
-    healed: Instant,
-    live: &BTreeSet<u64>,
-) -> Result<(), String> {
-    let late = |one: &&Attempted| {
-        let ends = (one.free).map_or(live.contains(&one.name.1), |free| {
-            free > healed + FREE_WITHIN
-        });
-        one.frozen.is_some() && ends
-    };
-    let Some(one) = attempts.iter().find(late) else {
-        return Ok(());
-    };
-    let (left, right, begun) = one.name;
-    Err(format!(
-        "the merge of range {right} into range {left} that began at index {begun} froze range {right} at \
-         {:?} and let it go at {:?}, where the last fault healed at {healed:?} and a freeze ends \
-         {FREE_WITHIN:?} after that at the latest",
-        one.frozen, one.free
-    ))
+pub fn over_after_the_heal(run: &raft::Report, healed: Instant) -> Result<(), String> {
+    let late = late_thaws(run, healed).into_iter();
+    first_of(late.filter(|late| run.time_is_over(late)).collect())
 }
 
 /// Every attempt at a merge in `records`, in the order in which they began.

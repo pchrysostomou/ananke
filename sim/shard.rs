@@ -2507,13 +2507,21 @@ fn run_watched(
     } {
         advance(&mut sim, SLICE, &mut watch);
     }
-    // D-268: the two seconds are too short where only a server with a slow clock can win.
+    // D-268: the two seconds are too short where only a server with a slow clock can win. D-NNN: and so is
+    // the time for a freeze whose range such a server leads.
+    let drawn = !schedule.merges.is_empty();
     let went_on = raft::slow_clock::go_on(
         &mut sim,
         &schedule.drifts,
         watch.checks.stopped.is_some(),
         |sim, records| raft::Report::so_far(sim, records, last_heal, first_range_of_key),
-        raft::Report::late_writes_by_final_range,
+        |run| {
+            let mut late = run.late_writes_by_final_range();
+            if drawn {
+                late.extend(merges::late_thaws(run, last_fault_healed));
+            }
+            late
+        },
         |sim, step| {
             advance(sim, step, &mut watch);
             watch.checks.stopped.is_none()
@@ -4701,9 +4709,7 @@ impl Report {
         if self.checked.stopped.is_some() {
             return Ok(());
         }
-        let live = self.checked.ranges_with_a_majority_up();
-        let attempts = merges::attempts_of(records);
-        merges::over_after_the_heal(&attempts, self.last_fault_healed, &live)
+        merges::over_after_the_heal(&self.checked, self.last_fault_healed)
             .map_err(|why| format!("seed {}: {why}", self.seed))
     }
 
@@ -6935,43 +6941,6 @@ mod tests {
             merges > 1000 && beside > 400,
             "{merges} merges, {beside} with a request beside"
         );
-    }
-
-    /// The run's half of the order of the bounds. A range that is frozen when the last fault heals, or that
-    /// freezes after that, is let go in time. One that was let go before the heal is no matter here, and
-    /// neither is an attempt that froze nothing.
-    // D-NNN
-    #[test]
-    fn a_freeze_that_outlasts_the_last_heal_ends_in_time() {
-        let at = |millis| Instant::ZERO + Duration::from_millis(millis);
-        let healed = at(5_000);
-        let limit = healed + merges::FREE_WITHIN;
-        let late = limit + Duration::from_nanos(1);
-        let live = BTreeSet::from([2, 3]);
-        let judged_among =
-            |live: &BTreeSet<u64>, frozen: Option<Instant>, free: Option<Instant>| {
-                let one = merges::Attempted {
-                    name: (2, 3, 7),
-                    at: at(100),
-                    frozen,
-                    ended: free.map(|at| (at, false)),
-                    free,
-                    written: None,
-                };
-                merges::over_after_the_heal(&[one], healed, live).is_ok()
-            };
-        let judged = |frozen, free| judged_among(&live, frozen, free);
-        assert!(judged(Some(at(200)), Some(at(4_999))), "over by the heal");
-        assert!(judged(None, None), "nothing was frozen");
-        for frozen in [at(4_900), at(5_300)] {
-            assert!(judged(Some(frozen), Some(limit)), "just in time");
-            assert!(!judged(Some(frozen), Some(late)), "just too late");
-            assert!(!judged(Some(frozen), None), "never let go");
-            // Range 3 has lost a majority of its replicas. If somebody let it go after all, it had one.
-            let left = BTreeSet::from([2]);
-            assert!(judged_among(&left, Some(frozen), None), "nobody could");
-            assert!(!judged_among(&left, Some(frozen), Some(late)), "late");
-        }
     }
 
     /// A shape is a schedule the sweep can take: a drawn schedule keeps every draw of the plain
