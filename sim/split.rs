@@ -113,6 +113,7 @@ use ananke_raft::invariants;
 use ananke_raft::message::Message;
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::invariants::{Checker, Fold};
 use ananke_shard::once;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
@@ -802,7 +803,7 @@ impl Report {
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
-        checked(self.seed, &self.records)
+        checked(self.seed, &self.records, None)
     }
 }
 
@@ -821,8 +822,15 @@ fn failures_of(records: &[TraceRecord]) -> Vec<String> {
 
 /// A run's verdict, the file's one and `sim/merge.rs`'s: checks 1 to 4, the range layer's folds
 /// (checks 7 to 26, check 15 among them), no node stopped, and no vote after a loss.
+///
+/// `shrunk` is the range that the run's operator leaves with two voters on purpose, if it does. Check 15
+/// has to name that change then, and is asked of every other range as ever.
 // D-NNN: check 15.
-pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+pub(crate) fn checked(
+    seed: u64,
+    records: &[TraceRecord],
+    shrunk: Option<u64>,
+) -> Result<(), String> {
     if let Some(failed) = failures_of(records).first() {
         return Err(format!("seed {seed}: a node stopped: {failed}"));
     }
@@ -833,12 +841,42 @@ pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> 
     if let Err(violation) = crate::raft_checks(records, BOOTSTRAP, Variants::default()) {
         return Err(format!("seed {seed}: {violation}"));
     }
-    if let Err(violation) = ananke_shard::invariants::all_for_moves(records) {
+    let layer = match shrunk {
+        None => ananke_shard::invariants::all_for_moves(records),
+        Some(range) => ananke_shard::invariants::all(records)
+            .and_then(|()| names_the_change_alone(records, range)),
+    };
+    if let Err(violation) = layer {
         return Err(format!("seed {seed}: {violation}"));
     }
     // D-212
     invariants::no_vote_after_a_loss(crate::traced(records))
         .map_err(|violation| format!("seed {seed}: {violation}"))
+}
+
+/// Check 15 on a run whose operator leaves `range` with two voters on purpose: it names the joint entry of
+/// that change, and nothing where the configurations of `range` are left out.
+// D-NNN
+fn names_the_change_alone(records: &[TraceRecord], range: u64) -> Result<(), String> {
+    let asked = |with: bool| {
+        let mut checker = Checker::for_moves();
+        for record in records {
+            let own =
+                matches!(record.event, TraceEvent::RaftConfig { range: of, .. } if of == range);
+            if with || !own {
+                checker.push(record);
+            }
+        }
+        checker.verdict_of(Fold::ReplicationFactor)
+    };
+    asked(false)?;
+    let named = format!("of range {range} holds 3 voters, new Some(2),");
+    match asked(true) {
+        Err(what) if what.contains(&named) => Ok(()),
+        said => Err(format!(
+            "check 15 does not name the change of range {range} to two voters: {said:?}"
+        )),
+    }
 }
 
 /// The range a key is in, and its generation, as the writer last learnt them.
@@ -1791,7 +1829,7 @@ impl LateCopy {
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
-        checked(self.seed, &self.records)
+        checked(self.seed, &self.records, None)
     }
 
     /// The history's verdict: the client's operations, abandoned ones closed by their
@@ -3281,7 +3319,7 @@ impl UnheldClient {
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
-        checked(self.seed, &self.records)
+        checked(self.seed, &self.records, None)
     }
 
     /// D-195's K3 read off the trace (`raft::writes_keep_their_seq`): from the first

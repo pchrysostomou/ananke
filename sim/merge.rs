@@ -331,6 +331,7 @@ impl Pair {
             records: self.cluster.sim.trace(),
             stats,
             split_open: self.split_open(),
+            shrunk: None,
         }
     }
 
@@ -485,6 +486,9 @@ pub struct Report {
     /// had an open split (SHARD.md §6).
     // D-267
     pub split_open: usize,
+    /// The range that the operator left with two voters on purpose, if it did.
+    // D-NNN
+    pub shrunk: Option<u64>,
 }
 
 impl Report {
@@ -496,7 +500,7 @@ impl Report {
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
         let named = |violation: String| format!("seed {}: {violation}", self.seed);
-        crate::split::checked(self.seed, &self.records)?;
+        crate::split::checked(self.seed, &self.records, self.shrunk)?;
         let merges = self.merges();
         merges.verdict().map_err(named)?;
         merges.change_verdict().map_err(named)?;

@@ -80,7 +80,9 @@ pub fn asked_in_the_window(seed: u64, entry: Entry) -> Asked {
     } else {
         attempt.is_frozen_with_others(leader, &answer, from);
     }
-    attempt.serves_on()
+    let mut asked = attempt.serves_on();
+    asked.run.shrunk = Some(entry.range());
+    asked
 }
 
 /// How a server let go of its replica of R after it had left R.
@@ -138,8 +140,10 @@ pub fn left_in_the_window(seed: u64) -> Left {
              after the thaw"
         ));
     };
+    let mut run = attempt.pair.end();
+    run.shrunk = Some(RIGHT);
     Left {
-        run: attempt.pair.end(),
+        run,
         while_frozen: left_as.is_some_and(|state| state.is_subsumed()),
         after: gone.duration_since(thawed),
     }
