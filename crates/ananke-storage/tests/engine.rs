@@ -12,7 +12,7 @@ use std::path::Path;
 use ananke_env::{
     Clock, Environment, File, FileSystem, OpenOptions, RangeRemovedCause, TraceEvent,
 };
-use ananke_storage::engine::{self, Variant};
+use ananke_storage::engine::{self, Variant, WalkVariant};
 use ananke_storage::manifest::{self, Manifest, current_path, sst_path};
 use ananke_storage::sst::{BLOCK_BYTES, SstWriter};
 use ananke_storage::{Engine, EngineConfig, EngineRecovery, OpenRefused, Rejected, Value, wal};
@@ -25,6 +25,7 @@ fn config(memtable_bytes: u64) -> EngineConfig {
         segment_bytes: 4096,
         variant: Variant::Correct,
         wal_variant: wal::Variant::Correct,
+        walk_variant: WalkVariant::Correct,
         refuse_log_damage: false,
         allow_head_gap: false,
         allow_manifest_fallback: false,
@@ -1898,6 +1899,92 @@ fn an_install_is_refused_when_it_cannot_be_made() {
             );
         })
     });
+}
+
+/// Ranges to walk over a store with three tables of one block each, which hold the keys `a0` and
+/// `a9`, `b0` and `b9`, `c0` and `c9`, and how many of the tables can hold a key of each.
+// D-NNN
+const RANGES: [(&str, &str, u64); 6] = [
+    // It ends where the third table begins, and holds no key of that.
+    ("b0", "c0", 1),
+    // It begins with the last key of the second.
+    ("b9", "c", 1),
+    // Between the keys of the second: only a read can say that there is none.
+    ("b1", "b9", 1),
+    ("a9", "b00", 2),
+    // Past every table.
+    ("c91", "d", 0),
+    ("a", "d", 3),
+];
+
+/// How many blocks a scan and a seek over each of [`RANGES`] read, with the keys that the scan
+/// found, and how many operations of the disk a checkpoint of the second table's span takes. Each
+/// takes a millisecond on this disk, and nothing else that a walk does takes time.
+fn disk_reads(walk_variant: WalkVariant) -> (Vec<(Vec<Bytes>, u64, u64)>, u64) {
+    let millisecond = Duration::from_millis(1);
+    let mut simulation = SimConfig::new(38);
+    simulation.fs.latency_min = millisecond;
+    simulation.fs.latency_max = millisecond;
+    let mut sim = Sim::new(simulation);
+    let node = sim.add_node();
+    on_node_for(&mut sim, node, Duration::from_secs(2), move |env| {
+        Box::pin(async move {
+            let store = EngineConfig {
+                walk_variant,
+                ..config(200)
+            };
+            let (db, _) = Engine::open(env.clone(), store).await.unwrap();
+            for of in ["a", "b", "c"] {
+                // The second fills the memtable, which is a table before the next is written.
+                write_one(&db, &format!("{of}0"), 40, false).await;
+                write_one(&db, &format!("{of}9"), 400, false).await;
+                env.clock().sleep(100 * millisecond).await;
+            }
+            assert_eq!((db.ssts(), db.immutable_memtables()), (3, 0));
+            let since = |began| {
+                let long = env.clock().now().duration_since(began);
+                u64::try_from(long.as_millis()).unwrap()
+            };
+            let snapshot = db.snapshot();
+            let mut walked = Vec::new();
+            for (from, to, _) in RANGES {
+                let (from, to) = (from.as_bytes(), to.as_bytes());
+                let began = env.clock().now();
+                let found = db.scan(from..to, &snapshot).await.unwrap();
+                let scan = since(began);
+                let began = env.clock().now();
+                let first = db.seek(from..to, 1, &snapshot).await.unwrap();
+                let seek = since(began);
+                assert_eq!(first[..], found[..found.len().min(1)]);
+                let keys = found.into_iter().map(|(key, _)| key).collect();
+                walked.push((keys, scan, seek));
+            }
+            let began = env.clock().now();
+            let taken = db.checkpoint_span(b"b"..b"c", Path::new("/taken")).await;
+            assert_eq!(taken.unwrap().tables, 1);
+            (walked, since(began))
+        })
+    })
+}
+
+/// A walk over a range enters only the tables whose first and last keys leave room for a key of
+/// it, and reads no block of the others. There is no cache of blocks, so a store with fifty tables
+/// paid fifty reads for one record. Before D-NNN every walk entered every table: the same answers,
+/// and a read for each table.
+// D-NNN
+#[test]
+fn a_walk_reads_no_block_of_a_table_outside_its_range() {
+    let (now, taken_now) = disk_reads(WalkVariant::Correct);
+    let (before, taken_before) = disk_reads(WalkVariant::EntersEveryTable);
+    for ((from, to, tables), (now, before)) in RANGES.iter().zip(now.iter().zip(&before)) {
+        assert_eq!(now.0, before.0, "the keys from {from} to {to}");
+        assert_eq!((now.1, now.2), (*tables, *tables), "from {from} to {to}");
+        assert_eq!((before.1, before.2), (3, 3), "from {from} to {to}, before");
+    }
+    let keys: Vec<usize> = now.iter().map(|(keys, ..)| keys.len()).collect();
+    assert_eq!(keys, [2, 1, 0, 2, 0, 6]);
+    // The copy of a span leaves out the same two.
+    assert_eq!(taken_before - taken_now, 2);
 }
 
 /// The bounded, ordered seek (D-055, SHARD.md §11 storage 2): the first `limit`

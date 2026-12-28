@@ -45,7 +45,7 @@ use ananke_storage::sst::SstWriter;
 use ananke_storage::{Engine, EngineConfig, EngineRecovery, Value, WriteBatch, wal};
 use bytes::Bytes;
 
-pub use ananke_storage::engine::Variant;
+pub use ananke_storage::engine::{Variant, WalkVariant};
 
 use crate::wal::{Excuse, Model as LogModel, Recovered, check_epoch, rotted, syncs};
 
@@ -108,6 +108,14 @@ pub struct Schedule {
     /// seeks of a few keys at a time (D-055).
     // PROPOSED(D-055): the bounded seek's crash test.
     pub seeks: bool,
+    /// Whether every recovery is also walked over one range of keys after another, and each answer
+    /// compared with that part of the walk over all of them, which enters every table.
+    // D-NNN
+    pub ranges: bool,
+    /// Which tables the engine's walks enter. [`WalkVariant::Correct`] everywhere but in the tests
+    /// of the walk.
+    // D-NNN
+    pub walk_variant: WalkVariant,
     /// Which log the engine runs. [`wal::Variant::Correct`] everywhere but the pin
     /// that runs seed 3123 beside the reader that trusts a stale segment (D-062):
     /// the variant changes recovery's decision, never a draw or a byte written, so
@@ -142,6 +150,9 @@ impl Default for Schedule {
             installs: true,
             range_deletes: true,
             seeks: true,
+            // A run with these walks is another run: the default is the one that the pins are on.
+            ranges: false,
+            walk_variant: WalkVariant::Correct,
             // PROPOSED(D-062): the WAL's supersede rule.
             wal_variant: wal::Variant::Correct,
         }
@@ -367,6 +378,9 @@ pub struct Model {
     pub seeks_limited: u64,
     /// Bounded seeks that walked a recovered engine.
     pub recovery_seeks: u64,
+    /// Walks over a range of a recovered engine, and the tables that lay outside the range of one,
+    /// each counted once for each walk.
+    pub range_walks: (u64, u64),
     /// Live reads, scans and seeks left unjudged, in whole or in part, because an
     /// install or a range delete of their span was in progress (D-054).
     pub reads_unjudged_for_installs: u64,
@@ -983,6 +997,9 @@ pub struct Report {
     pub seeks: (u64, u64),
     /// Bounded seeks that walked a recovered engine.
     pub recovery_seeks: u64,
+    /// Walks over a range of a recovered engine, and the tables that lay outside the range of one,
+    /// each counted once for each walk.
+    pub range_walks: (u64, u64),
     /// The whole trace.
     pub records: Vec<TraceRecord>,
     /// The places among the records where a checkpoint was opened beside the store: that log is
@@ -1928,9 +1945,12 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
                 let n = end.min(m.ops.len());
                 m.state_after(n)
             };
-            if let Err(violation) =
-                check_state(&mut sim, node, &db, expected, end, schedule.seeks, &model)
-            {
+            let state = check_state(&mut sim, node, &db, expected, end, schedule.seeks, &model);
+            let state = match (state, schedule.ranges) {
+                (Ok(()), true) => check_ranges(&mut sim, node, &db, end, &model),
+                (state, _) => state,
+            };
+            if let Err(violation) = state {
                 verdict = Err(match recovery.wal.head_gap {
                     Some((expected, found)) => format!(
                         "after a missing head (expected record {expected}, found {found}) the state is not the manifest's prefix: {violation}"
@@ -2069,12 +2089,13 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
         )
     };
     let reads_unjudged_for_installs = lock(&model).reads_unjudged_for_installs;
-    let (deletes_started, seeks, recovery_seeks) = {
+    let (deletes_started, seeks, recovery_seeks, range_walks) = {
         let m = lock(&model);
         (
             m.deletes_started,
             (m.seeks, m.seeks_limited),
             m.recovery_seeks,
+            m.range_walks,
         )
     };
     Report {
@@ -2100,6 +2121,7 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
         deletes_started,
         seeks,
         recovery_seeks,
+        range_walks,
         jsonl: sim
             .to_moirae(&Export::new(&bytes_decoder))
             .expect("the engine trace exports to moirae v2"),
@@ -2159,6 +2181,7 @@ fn swept(schedule: &Schedule, variant: Variant) -> EngineConfig {
         variant,
         // PROPOSED(D-062): the WAL's supersede rule.
         wal_variant: schedule.wal_variant,
+        walk_variant: schedule.walk_variant,
         // A missing head is judged by the oracle, so the run goes on past it.
         refuse_log_damage: false,
         allow_head_gap: true,
@@ -2299,6 +2322,73 @@ fn check_state(
     violations.into_iter().next().map_or(Ok(()), Err)
 }
 
+/// A walk from `from` to below `to`, with the number of the write that each value is of.
+async fn numbered(
+    db: &Engine<SimEnv>,
+    from: &Bytes,
+    to: &Bytes,
+    snapshot: &engine::Snapshot<SimEnv>,
+) -> Vec<(Bytes, u64, Bytes)> {
+    let found = db.scan_numbered(&from[..]..&to[..], snapshot).await;
+    found.expect("tables read")
+}
+
+/// Walks the recovered engine over ranges that begin at every key, and compares each answer, the
+/// writes' numbers included, with that part of the walk over all the keys. That one enters every
+/// table, since each holds a key of the space, and [`check_state`] has compared it with the model.
+// D-NNN
+fn check_ranges(
+    sim: &mut Sim,
+    node: NodeId,
+    db: &Db,
+    end: usize,
+    model: &SharedModel,
+) -> Result<(), String> {
+    /// How many keys a range is long, from each key on.
+    const LONG: [u64; 5] = [1, 2, 5, 13, KEYS];
+    let env = sim.env(node);
+    let (db, model) = (db.clone(), model.clone());
+    let out: Arc<Mutex<Option<Result<(), String>>>> = Arc::default();
+    let told = out.clone();
+    env.spawn("recovery-ranges", async move {
+        let check = async {
+            let snapshot = db.snapshot();
+            let whole = numbered(&db, &key(0), &key(KEYS), &snapshot).await;
+            let tables = db.levels().concat();
+            for (lo, long) in (0..KEYS).flat_map(|lo| LONG.map(|long| (lo, long))) {
+                let (from, to) = (key(lo), key((lo + long).min(KEYS)));
+                let mut want = whole.clone();
+                want.retain(|(user, ..)| from <= *user && *user < to);
+                let walked = numbered(&db, &from, &to, &snapshot).await;
+                let sought = db.seek(&from[..]..&to[..], 2, &snapshot).await;
+                let sought = sought.expect("tables read");
+                let first_two = want.iter().take(2).map(|(user, _, value)| (user, value));
+                if walked != want || !sought.iter().map(|(user, value)| (user, value)).eq(first_two) {
+                    return Err(format!(
+                        "after recovering through record {end}, a walk from {from:?} to {to:?} found {} keys and a seek of two {}, where the walk over all keys has {}",
+                        walked.len(),
+                        sought.len(),
+                        want.len()
+                    ));
+                }
+                let outside = |t: &&manifest::SstMeta| t.last_key < from || t.first_key >= to;
+                let mut m = lock(&model);
+                m.range_walks.0 += 1;
+                m.range_walks.1 += tables.iter().filter(outside).count() as u64;
+            }
+            Ok(())
+        };
+        let found = check.await;
+        *told.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+    });
+    loop {
+        sim.run_for(Duration::from_millis(1));
+        if let Some(found) = out.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            return found;
+        }
+    }
+}
+
 /// Opens `checkpoint`'s directory as a fresh store and compares every key and a
 /// scan with what the model says it holds.
 fn check_checkpoint(
@@ -2317,6 +2407,7 @@ fn check_checkpoint(
         segment_bytes: schedule.segment_bytes,
         variant: Variant::Correct,
         wal_variant: wal::Variant::Correct,
+        walk_variant: WalkVariant::Correct,
         refuse_log_damage: false,
         allow_head_gap: false,
         allow_manifest_fallback: false,

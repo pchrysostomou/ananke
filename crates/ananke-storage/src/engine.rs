@@ -199,6 +199,23 @@ pub enum Variant {
     OpenTrustsItsDirectory,
 }
 
+/// Which tables a walk over a range of keys enters: [`Engine::scan`], [`Engine::scan_numbered`],
+/// [`Engine::seek`] and the copy of each span of a [checkpoint](Engine::checkpoint_spans). It is
+/// not one of [`Variant`]'s, so that a run can have one of those as well.
+// D-NNN: a walk reads only the tables that can hold its keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalkVariant {
+    /// Those whose first and last keys leave room for a key of the range.
+    #[default]
+    Correct,
+    /// Every table in service, as before D-NNN. Each of them costs the read of a block, also one
+    /// whose keys all lie outside the range.
+    EntersEveryTable,
+    /// The bug: a table whose last key is the first that the range asks for is left out, and that
+    /// key is missed or read as an older table has it.
+    LeavesOutLastKey,
+}
+
 /// How to open an [`Engine`].
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -212,6 +229,9 @@ pub struct EngineConfig {
     pub variant: Variant,
     /// Which log to run underneath; `wal::Variant::Correct` outside a sweep.
     pub wal_variant: wal::Variant,
+    /// Which tables a walk enters; [`WalkVariant::Correct`] outside a sweep.
+    // D-NNN
+    pub walk_variant: WalkVariant,
     /// Whether to open when `CURRENT` or the manifest it names cannot be read. Off,
     /// `open` fails with an error carrying an [`OpenRefused`]; on, recovery uses the
     /// newest older manifest whose every table is on disk and passes its checks,
@@ -269,6 +289,7 @@ impl EngineConfig {
             segment_bytes: 16 << 20,
             variant: Variant::Correct,
             wal_variant: wal::Variant::Correct,
+            walk_variant: WalkVariant::Correct,
             allow_manifest_fallback: false,
             allow_head_gap: false,
             refuse_log_damage: false,
@@ -1388,10 +1409,11 @@ impl<E: Environment> Engine<E> {
     }
 
     /// Every present key in `range` as of `snapshot`, in key order, with its value:
-    /// one merge over every memtable and table, taking the newest write per key at
-    /// or below the snapshot. A scan reads the tables in service when it starts to
-    /// the end; one that starts after an install or a range delete switched reads
-    /// the replaced span as [`Snapshot`] says (D-054).
+    /// one merge over every memtable and each table that can hold a key of `range`
+    /// (D-NNN), taking the newest write per key at or below the snapshot. A scan
+    /// reads the tables in service when it starts to the end; one that starts after
+    /// an install or a range delete switched reads the replaced span as [`Snapshot`]
+    /// says (D-054).
     ///
     /// # Errors
     ///
@@ -1418,7 +1440,7 @@ impl<E: Environment> Engine<E> {
         range: Range<&[u8]>,
         snapshot: &Snapshot<E>,
     ) -> io::Result<Vec<(Bytes, Seq, Bytes)>> {
-        let mut merge = self.shared.merge_all();
+        let mut merge = self.shared.merge_over(&range);
         merge.seek(&ikey::lower_bound(range.start)).await?;
         let mut out = Vec::new();
         let mut last_user: Option<Bytes> = None;
@@ -1659,7 +1681,7 @@ impl<E: Environment> Engine<E> {
                 // The bug: each span at the version applied when its copy begins.
                 version = shared.visible.load(Ordering::Acquire);
             }
-            let mut merge = shared.merge_all();
+            let mut merge = shared.merge_over(range);
             merge.seek(&ikey::lower_bound(range.start)).await?;
             let mut last_user: Option<Bytes> = None;
             while let Some((key, value)) = merge.next().await? {
@@ -1766,7 +1788,7 @@ impl<E: Environment> Engine<E> {
         if limit == 0 {
             return Ok(out);
         }
-        let mut merge = self.shared.merge_all();
+        let mut merge = self.shared.merge_over(&range);
         merge.seek(&ikey::lower_bound(range.start)).await?;
         let mut last_user: Option<Bytes> = None;
         let mut counted = 0;
@@ -2152,12 +2174,28 @@ impl<E: Environment> Shared<E> {
         Ok(None)
     }
 
-    /// One merge over every memtable and table in service right now.
-    fn merge_all(&self) -> MergeIter<FileOf<E>> {
+    /// One merge for a walk over `range`, which is half open: every memtable, and of the tables in
+    /// service right now those that can hold a key of it.
+    ///
+    /// A table is entered with the read of a block whatever keys it holds, and there is no cache of
+    /// blocks. Its first and last key are those of the file: the writer's own, or compared with the
+    /// file at the open (D-233).
+    // D-NNN
+    fn merge_over(&self, range: &Range<&[u8]>) -> MergeIter<FileOf<E>> {
+        let meets = |table: &SstMeta| {
+            let behind = match self.config.walk_variant {
+                WalkVariant::Correct => table.last_key[..] < *range.start,
+                WalkVariant::EntersEveryTable => return true,
+                // The bug: its last key is the first that is asked for.
+                WalkVariant::LeavesOutLastKey => table.last_key[..] <= *range.start,
+            };
+            table.entries > 0 && !behind && table.first_key[..] < *range.end
+        };
         let tables = lock(&self.tables);
         let mut sources = vec![Source::memtable(tables.active.clone())];
         sources.extend(tables.immutable.iter().cloned().map(Source::memtable));
-        sources.extend(tables.ssts.iter().map(|(_, r)| Source::Sst(r.iter())));
+        let met = tables.ssts.iter().filter(|(table, _)| meets(table));
+        sources.extend(met.map(|(_, r)| Source::Sst(r.iter())));
         MergeIter::new(sources)
     }
 

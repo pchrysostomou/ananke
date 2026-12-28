@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use ananke_env::TraceEvent;
-use ananke_sim::engine::{self, Variant};
+use ananke_sim::engine::{self, Variant, WalkVariant};
 use ananke_sim::wal::syncs;
 use ananke_sim::{released_seeds, seeds, sweep, tally, verdict, write_trace};
 use ananke_storage::wal;
@@ -590,6 +590,73 @@ fn a_seek_that_counts_tombstones_is_caught() {
         caught.first().map_or("", String::as_str)
     );
     assert!(!caught.is_empty(), "SeekCountsTombstones was never caught");
+}
+
+/// The default schedule, and each recovery walked over 240 ranges of keys as well.
+fn walked(walk_variant: WalkVariant) -> engine::Schedule {
+    engine::Schedule {
+        ranges: true,
+        walk_variant,
+        ..engine::Schedule::default()
+    }
+}
+
+/// A walk over a range answers with that part of the whole walk, value for value and number for
+/// number, after every recovery of a run with deletes, installs, range deletes and compactions.
+/// So it does where it leaves out the tables that lie outside the range, and where it enters
+/// every table, as before D-NNN.
+// D-NNN
+#[test]
+fn a_walk_over_a_range_is_that_part_of_the_whole_walk() {
+    for walk_variant in [WalkVariant::Correct, WalkVariant::EntersEveryTable] {
+        let totals = Mutex::new((Coverage::default(), 0, 0));
+        let verdicts = sweep(seeds(), |seed| {
+            let report = engine::run_with(seed, walked(walk_variant), Variant::Correct);
+            {
+                let mut t = tally(&totals);
+                t.0.add(&report);
+                t.1 += report.range_walks.0;
+                t.2 += report.range_walks.1;
+            }
+            report.check().map_err(|violation| {
+                write_trace(&format!("engine-ranges-{seed}"), &report.jsonl);
+                format!("{walk_variant:?}, seed {seed}: {violation}")
+            })
+        });
+        let (coverage, walks, outside) = totals.into_inner().unwrap();
+        eprintln!("{walk_variant:?}: {walks} walks over a range, {outside} tables outside one");
+        if let Err(violation) = verdict(&verdicts) {
+            panic!("{violation}");
+        }
+        coverage.assert_complete();
+        assert!(outside > walks, "the walks had hardly a table to leave out");
+    }
+}
+
+/// A wrong bound beside it: a table whose last key is the first that a walk asks for is left out.
+/// The walks of a recovery find it, in their own words, on most seeds.
+// D-NNN
+#[test]
+fn a_walk_that_leaves_out_a_tables_last_key_is_caught() {
+    let caught: Vec<String> = sweep(seeds(), |seed| {
+        let schedule = walked(WalkVariant::LeavesOutLastKey);
+        let report = engine::run_with(seed, schedule, Variant::Correct);
+        report.check().err()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    let by_a_range = caught
+        .iter()
+        .filter(|why| why.contains("a walk from "))
+        .count();
+    eprintln!(
+        "LeavesOutLastKey: caught on {} of {} seeds, {by_a_range} of them by a walk over a range, first: {}",
+        caught.len(),
+        seeds(),
+        caught.first().map_or("", String::as_str)
+    );
+    assert!(by_a_range > 0, "no walk over a range missed a key");
 }
 
 /// The install that keeps its source's sequence numbers beside the same crash test
