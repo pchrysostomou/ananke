@@ -50767,7 +50767,8 @@ lost nothing and served nothing stale.
 
 **What follows for the names of open splits (D-262).** Each first byte of a file carries the names of the splits that were open at
 the sender when it opened the stream, and a stream that outlives its office keeps them. For one state the list only gets shorter.
-A name too many lets a replica of the parent apply a split first which it has to apply anyway.
+A name too many lets a replica of the parent apply a split first which it has to apply anyway. A replica that stands still at a
+merge cannot, and for its sake the last chunk names what is open when it is sent (D-276).
 
 **What follows for D-049.** With the rule that an acknowledged chunk counts for nothing (`RefusedNeverCounts`) the range with a
 long stream comes back now, over many offices, where it never did. The test that held the rule by that runs with
@@ -50847,12 +50848,12 @@ because a stream is in memory. On the commit where #410 was found the node that 
 
 ---
 
-## D-271 — What holds a merge when its leaders fail, the run that shows each fault, and one question for all requests (SHARD.md §3, §6, §8, §10; ananke#420; Stage E, M9 and M10; after D-191, D-208, D-249, D-261 and the entry before this one; decided under the owner's delegation)
+## D-271 — What holds a merge when its leaders fail, the run that shows each fault, and one question for all requests (SHARD.md §3, §6, §8, §10; ananke#420; Stage E, M9 and M10; after D-191, D-208, D-249, D-261 and D-267; decided under the owner's delegation)
 
 **Decided 2026-12-27** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
 
-The entry before this one makes one range of two. This one is about what goes wrong on the way.
+D-267 makes one range of two. This entry is about what goes wrong on the way.
 
 **The words.** *L* takes in its right neighbour *R*. L's leader is the *coordinator*. It writes `MergeBegin` into L's log, then has
 `Subsume` written into R's log, at the index `f`. From there on R is *frozen* and serves nobody. When every voter of R has applied R's
@@ -50871,7 +50872,7 @@ every seed that it got there. Every line was seen on 1,000 seeds, the correct sy
 | (f) `found.rs` | L's next leader finds the attempt begun, and nothing after the begin | `MergeNotResumed`: it leaves the attempt alone. The bound of 4 s on a freeze | 52157800114 |
 | `changed.rs` | An operator asks L while it merges, and R while it is frozen, for other voters | `ChangeWhileFrozen`: the leader takes the change. Check 22, at the acceptance | 52157800114 |
 
-The shapes (a) and (b) and their four faults are the entry before this one. So each of the eight faults has a run that shows it on each seed.
+The shapes (a) and (b) and their four faults are D-267's. So each of the eight faults has a run that shows it on each seed.
 
 **What a new leader does.**
 
@@ -50944,7 +50945,7 @@ range was open for about 35 ms, and the break was red on 1 of 200. That was befo
 red on 200 of 200 with the ordinary ones too, but there 58 of 175 requests get no answer on one seed, also on the right server (52179334684).
 
 **The second late copy** (D-249; `late.rs`, `late_copy_of_an_entry`). A write that a split refuses is sent again in the new range, and a
-merge brings the key back. If a copy of the first request comes then, it must not write a second time. The entry before this one has the
+merge brings the key back. If a copy of the first request comes then, it must not write a second time. D-267 has the
 request that was refused when it came. Here its write has an entry behind the split's and is refused where that applies. Two things hold
 it, and each alone is enough, on 1,000 of 1,000 seeds (52159302598): the leader's record of a write whose entry stands in its log, and
 the *fence*, by which a range refuses a write from before its last merge. Without the fence the record holds it. After the leader failed
@@ -51136,7 +51137,8 @@ rows are divided again (D-206).
   next piece (M8b) bounds how long a replica stands still at `m`. That will not name this server, since its log never leads it there.
 - `merge::may_join`, which would hold back a new voter that has not come past the last merge, has no caller. Here the runs cut the logs,
   so the server gets a snapshot and is past `m`. With the logs whole the leader leads it to `m` by the log and counts it as caught up,
-  and the old R never goes, on 20 of 20 seeds. That, and what a replica of L does that stands at `m` without R, is M8b's.
+  and the old R never goes, on 20 of 20 seeds. That, and what a replica of L does that stands at `m` without R, is M8b's. D-276 does
+  both: the leader asks `may_join`, and a replica that stands at `m` without R stands still until a snapshot comes.
 - An old R stays while its node can reach neither `meta` nor the merged range's leader. It asks again every two seconds.
 - A node that has R frozen and no L lets R go for the new range's snapshot. An L that comes later, by a split that the node had still to
   apply or by a stream from before `m`, finds no R at `m` and stands there. M8b's snapshot for a replica that stands still brings it right.
@@ -51172,8 +51174,8 @@ takes at a thousand ranges, are green (run
 
 **The rule on frames.** Q12 asks for its proof at a thousand ranges in two parts. *In a quiet window a node sends each
 other node at most one frame of heartbeats and one of answers in a tick* (`one_frame_a_tick`). *On every run, a round
-that writes nothing to the disk sends at most one frame to each node.* No trace says yet what a round was, so the
-second waits for that event (L5).
+that writes nothing to the disk sends at most one frame to each node.* The second is held by D-274, whose event says
+what a round was.
 
 The first form of the rule asked that two frames of one kind are at least a tick apart, and a right run broke it by
 half a microsecond. The network was the reason: a frame's last byte is written at a gigabit, so a frame with one
@@ -51529,8 +51531,8 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
 5. **A server that joins a merged range counts as caught up only behind the last merge that the leader has applied.**
    The joint entry waits for the host's word on that, as it does for an address (D-223). The host asks the new server
    for the descriptor of its replica (`ProbeReplica`), which names the generation that the last merge gave the range. An
-   answer counts for the change that asked, and for no other term or server. The rule is `merge::may_join`, which the
-   entry before left without a caller. A range that never merged asks nothing and waits for nothing. A server that
+   answer counts for the change that asked, and for no other term or server. The rule is `merge::may_join`, which
+   D-272 left without a caller. A range that never merged asks nothing and waits for nothing. A server that
    answers and never gets there keeps the change open, as one that never catches up does (D-245 is not touched).
 6. **The stall of a server that is fed has a bound of 4 s,** `STALL_BOUND`: ten maximum election timeouts in which the
    range has a leader again, and ten for the snapshot, which is what a node may hold a core for one install (D-237). It
@@ -51568,6 +51570,12 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
    longer, and the snapshot is let in. The node gets the right half by a snapshot too. To pass the split over at once is
    not safe: check 26 names it. A replica that does not stand still goes by the names of the first chunk, applies the
    split and has both halves, as D-262 has it.
+   The sender need not come with its last chunk by itself. A late answer can take it back to the beginning. Or it has
+   ended its stream and opened another one: after four chunks without an answer, after a restart of its node, or because
+   a merge took the right half in (D-272). Both were told that the stream waits, and so nobody ever sent the word that
+   the wait was for. Now a sender that comes with any other chunk of the same snapshot is told that all is here but the
+   last chunk, and sends that next. One that comes with a later snapshot never comes back to the one that waits. So the
+   later one takes its place, and waits in turn.
 10. **A replica that stands still and that its range has left out is deleted.** A leader takes a server in, the server
    comes to `m` and stands still, and the leader crashes. By rule 5 no joint entry was in the log, so the change ends
    with that leader's office. Nobody has to ask for it again, and then no snapshot comes. The server's node asks about
@@ -51603,7 +51611,7 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
 | 8 | `a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it`, `what_stood_behind_a_stall_applies_once_after_the_snapshot`, `an_install_past_a_stall_takes_back_what_waits_for_the_core_of_r` | the stall ends with the store; no marker; a marker that ends nothing; one for every install; the parked jobs stay; a gap is never told | 52179803853 |
 | 8, an entry that failed | `an_install_between_an_entry_that_failed_and_a_merge_lets_the_range_go_on` | the replica stands still at `m` and not at the entry that failed | 52188956629 |
 | 8, whole nodes | `a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes`: when the run ends, the server has applied all that any node had when the last cut ended | the stall ends with the store: "apply of 39 after 34" on seed 614; no marker: "the snapshot at 51 ended the stall, and the server has 51 of the 62 entries", so on 20 of 20 seeds; the two tasks have a table of the last entry begun each | 52179402140; 52179803853; 52188956629 |
-| 9 | `a_replica_that_stands_still_is_installed_once_the_leader_has_the_split_open_no_longer`, `a_replica_that_stands_still_below_a_split_waits_until_the_stream_names_it_no_longer`, `a_stream_that_meets_an_open_split_waits_for_it_and_is_installed` | the last chunk has the first names; the receiver does not go by it; every replica goes by it; the task is not told; the split is passed over; the last chunk goes by the sender's list alone; a last chunk of another take counts, or one from the middle of the stream | 52190924627; 52229791945; @GUARDS@ |
+| 9 | `a_replica_that_stands_still_is_installed_once_the_leader_has_the_split_open_no_longer`, `a_replica_that_stands_still_below_a_split_waits_until_the_stream_names_it_no_longer`, `a_stream_that_meets_an_open_split_waits_for_it_and_is_installed` | the last chunk has the first names; the receiver does not go by it; every replica goes by it; the task is not told; the split is passed over; the last chunk goes by the sender's list alone; a last chunk of another take counts, or one from the middle of the stream; a sender that comes with another chunk is told to wait and no more; a later snapshot does not take the place, or only one of a later index | 52190924627; 52229791945; @GUARDS@ |
 | 9, whole nodes | `a_split_behind_the_merge_keeps_no_snapshot_from_a_server_that_stands_still` | the last chunk has the first names, and the bound on a stall names the server; the split is passed over: "a right half keeps its majority", on seeds 163, 242, 264 and more of 1,000 | 52224999742 |
 | 10 | `a_replica_that_stands_still_is_deleted_once_no_answer_names_a_split_that_it_holds`, `a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not` | it waits for what it knows to be committed; the split is passed over; the answer goes by the record alone | 52226776348; 52229791945 |
 | 10, the bound | `a_server_that_its_range_has_left_out_goes_within_a_bound_of_its_own`, `a_change_that_is_open_has_the_server_fed`, `a_leader_whose_term_is_over_opens_no_change` | one bound for all; no change counts; each end of a change unread; another server's or an earlier leader's word ends one; the time is not begun anew; a leader whose term is over opens one; so does one that began to lead after a later one | 52226776348; 52229791945 |
@@ -51649,7 +51657,7 @@ the core.
 
 **Not covered**
 
-- A server that an old replica of R keeps from every snapshot (the entry before, `EndedRangeStandsInTheWay`) is not
+- A server that an old replica of R keeps from every snapshot (D-272, `EndedRangeStandsInTheWay`) is not
   named by the bound. Its log never leads it to `m`, so it never says that it stands still.
 - An answer to `ProbeReplica` names no store, and no older message is changed for that. So a word that a server gave
   before it lost its store can count after the loss. The new store is fed by a snapshot that is not from before the last
