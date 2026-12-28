@@ -565,3 +565,135 @@ fn a_descriptor_that_is_traced_late_names_no_voter() {
     ];
     assert_eq!(found_out(&events), None);
 }
+
+/// The rebalancer on [`OPERATOR`] takes office, or its office ends.
+fn office(began: bool) -> TraceEvent {
+    TraceEvent::RebalancerOffice { term: 3, began }
+}
+
+/// The leader of range 6, node 1, takes the change of the move.
+fn taken() -> TraceEvent {
+    TraceEvent::RaftChangeAccepted {
+        range: 6,
+        voters: vec![1, 2, 4],
+        applied: 9,
+        term: 1,
+    }
+}
+
+fn configured(server: u64, joint: bool) -> TraceEvent {
+    let (old, new) = if joint {
+        (vec![1, 2, 3], vec![1, 2, 4])
+    } else {
+        (vec![1, 2, 4], vec![])
+    };
+    TraceEvent::RaftConfig {
+        server,
+        range: 6,
+        index: if joint { 10 } else { 11 },
+        old,
+        new,
+        joint,
+        learners: Vec::new(),
+    }
+}
+
+fn leads(server: u64, term: u64) -> TraceEvent {
+    TraceEvent::RaftLeader {
+        server,
+        range: 6,
+        term,
+        last_index: 10,
+    }
+}
+
+fn crashed(id: u64) -> TraceEvent {
+    TraceEvent::NodeCrashed { node: node(id) }
+}
+
+/// What is said of a rebalancer's move and `events` once the bound is over.
+fn said_of(events: &[(u64, u64, TraceEvent)]) -> String {
+    let mut events = events.to_vec();
+    events.push((60_000, 8, tick()));
+    bound(&run(events)).expect_err("nobody said its end")
+}
+
+/// A rebalancer in office begins a move, a leader takes it, and the rebalancer's node crashes.
+fn left_behind() -> Vec<(u64, u64, TraceEvent)> {
+    vec![
+        (0, OPERATOR, office(true)),
+        (0, OPERATOR, moved(Began)),
+        (0, 1, taken()),
+        (0, OPERATOR, crashed(OPERATOR)),
+    ]
+}
+
+/// Nobody is asked for a word on it, but its change has an end within the bound. A server on which it
+/// never ends and that says nothing is named.
+// D-269
+#[test]
+fn a_move_that_a_crash_left_behind_is_judged_by_its_change() {
+    assert_eq!(found_out(&left_behind()), IN_TIME);
+    let said = said_of(&left_behind());
+    assert!(said.contains("the change is still in flight"), "{said}");
+    let given_up = TraceEvent::RaftChangeGivenUp {
+        range: 6,
+        voters: vec![1, 2, 4],
+        silent: 4,
+        term: 1,
+    };
+    let gone = vec![(9, 2, leads(2, 2))];
+    let done = vec![(9, 1, configured(1, true)), (9, 1, configured(1, false))];
+    for end in [done, vec![(9, 1, given_up)], gone] {
+        let mut events = left_behind();
+        events.extend(end);
+        assert_eq!(found_out(&events), None, "{events:?}");
+    }
+    // The next leader has the joint entry, so the change goes on under it.
+    let mut goes_on = left_behind();
+    goes_on.extend([(0, 2, configured(2, true)), (0, 2, leads(2, 2))]);
+    assert_eq!(found_out(&goes_on), IN_TIME);
+}
+
+/// A request that no leader had taken is over with the crash. If a leader takes it after all, its
+/// time runs from then on.
+// D-269
+#[test]
+fn a_request_that_a_crash_left_on_its_way_is_judged_once_it_is_taken() {
+    let mut events = left_behind();
+    let taken = events.remove(2);
+    assert_eq!(found_out(&events), None);
+    events.push((7_000, 1, taken.2));
+    assert_eq!(found_out(&events), IN_TIME);
+}
+
+/// An office that ends aloud says how its moves ended. Of one that it leaves out it is asked for a
+/// word, also if its node crashes later, and whatever became of the change. So is an operator that is
+/// no rebalancer.
+// D-269
+#[test]
+fn an_office_that_ended_aloud_and_an_operator_are_asked_for_a_word() {
+    let back = |events: &mut Vec<(u64, u64, TraceEvent)>| {
+        let restarted = TraceEvent::NodeRestarted {
+            node: node(OPERATOR),
+        };
+        events.extend([
+            (0, 1, configured(1, true)),
+            (0, 1, configured(1, false)),
+            (0, OPERATOR, restarted),
+        ]);
+    };
+    let mut crashes = left_behind();
+    back(&mut crashes);
+    assert_eq!(found_out(&crashes), None);
+    let mut aloud = left_behind();
+    aloud.insert(3, (0, OPERATOR, office(false)));
+    let mut operator = left_behind();
+    operator.remove(0);
+    for mut asked in [aloud, operator] {
+        back(&mut asked);
+        assert_eq!(found_out(&asked), IN_TIME, "{asked:?}");
+        let said = said_of(&asked);
+        assert!(said.contains("move bound: the operator"), "{said}");
+    }
+}

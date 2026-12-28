@@ -31,6 +31,10 @@ pub const VALUE: &str = "below the freeze";
 /// The client that writes it, and the one that reads it.
 const WRITER: u64 = 8;
 const READER: u64 = 9;
+/// How many clients carry one script out at most, one after the other. A write goes out once, a client waits
+/// 60 ms for it, and the network loses one message of twenty. So about one client of four has no answer, though
+/// it asks the leader. Ten were too few for a night: in 2 of 9,000 runs a writer needed eight.
+const TRIES: usize = 40;
 
 /// What a run left.
 pub struct Behind {
@@ -66,7 +70,7 @@ pub fn behind(seed: u64, variants: RangeVariants) -> Behind {
         },
         first: Some(raft::leader_of_range(&pair.cluster.sim, RIGHT)),
     };
-    pair.scripted(WRITER, &put);
+    pair.scripted(WRITER, &[put]);
     let from = pair.cluster.sim.trace_len();
     let begun = pair.asks();
     pair.freed(from, begun, 2);
@@ -78,7 +82,7 @@ pub fn behind(seed: u64, variants: RangeVariants) -> Behind {
         first: Some(server),
     };
     let from = pair.cluster.sim.trace_len();
-    let reader = pair.scripted(READER, &get);
+    let reader = pair.scripted(READER, &[get]);
     pair.run_for(Duration::from_secs(1));
     let answers = pair.cluster.sim.trace_from(from);
     let read = answers.iter().find_map(|record| match &record.event {
@@ -102,20 +106,24 @@ pub fn behind(seed: u64, variants: RangeVariants) -> Behind {
 }
 
 impl Pair {
-    /// A client on a node of its own carries out one operation, and the run goes on until it has returned.
-    /// A client gives an operation up that has no answer in time, and its script is over then. So another one
-    /// carries the same out after a second: the first is `n`, and each next one has a number ten higher.
-    /// Returns whose answer came.
-    fn scripted(&mut self, n: u64, one: &Scripted) -> u64 {
-        for client in (n..).step_by(10).take(10) {
+    /// A client on a node of its own carries out `script`, and the run goes on until the last operation of
+    /// it has returned. A client gives an operation up that has no answer in time, and its script is over
+    /// then. So another one carries the same out after a second: the first is `n`, and each next one has a
+    /// number two higher, [`TRIES`] in all. Returns whose answer came.
+    pub(super) fn scripted(&mut self, n: u64, script: &[Scripted]) -> u64 {
+        for client in (n..).step_by(2).take(TRIES) {
             let at = self.cluster.sim.add_node();
             let from = self.cluster.sim.trace_len();
             let cache = Cache::seeded(&raft::node_descriptors());
-            self.client(at, client, cache, Some(vec![one.clone()]));
+            self.client(at, client, cache, Some(script.to_vec()));
             let long = Duration::from_secs(1);
+            let mut open = script.len();
             let answered = watch(&mut self.cluster.sim, from, long, SLICE, |record| {
-                matches!(record.event, TraceEvent::ClientReturn { client: of, .. } if of >> 32 == client)
-                    .then_some(())
+                if matches!(record.event, TraceEvent::ClientReturn { client: of, .. } if of >> 32 == client)
+                {
+                    open -= 1;
+                }
+                (open == 0).then_some(())
             });
             if answered.is_some() {
                 return client;
@@ -125,20 +133,25 @@ impl Pair {
     }
 
     /// The operator gives [`LEFT`]'s lead to `server`, again until it has it.
-    fn leads_next(&mut self, server: u64) {
+    pub(super) fn leads_next(&mut self, server: u64) {
+        self.leads(LEFT, server);
+    }
+
+    /// The operator gives `range`'s lead to `server`, again until it has it.
+    pub(super) fn leads(&mut self, range: u64, server: u64) {
         let limit = self.cluster.sim.now() + STUCK;
         while self.cluster.sim.now() < limit {
-            if raft::leader_of_range(&self.cluster.sim, LEFT) == server {
+            if raft::leader_of_range(&self.cluster.sim, range) == server {
                 return;
             }
             let from = self.cluster.sim.trace_len();
-            self.send(LEFT, Command::Transfer { to: server });
+            self.send(range, Command::Transfer { to: server });
             watch(&mut self.cluster.sim, from, AGAIN * 3, SLICE, |record| {
-                matches!(record.event, TraceEvent::RaftLeader { server: of, range: LEFT, .. }
-                    if of == server)
+                matches!(record.event, TraceEvent::RaftLeader { server: of, range: led, .. }
+                    if of == server && led == range)
                 .then_some(())
             });
         }
-        self.give_up("the server that was behind never led the left range")
+        self.give_up(&format!("server {server} never led range {range}"))
     }
 }

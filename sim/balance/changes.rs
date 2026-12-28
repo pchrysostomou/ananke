@@ -40,6 +40,19 @@ struct Taken {
     at: Instant,
 }
 
+/// A change that is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Over {
+    /// The range.
+    pub range: u64,
+    /// When its leader took the change.
+    pub taken: Instant,
+    /// When it was over.
+    pub at: Instant,
+    /// Whether it came to its last configuration.
+    pub completed: bool,
+}
+
 /// The changes of a run, by how they ended.
 #[derive(Clone, Debug, Default)]
 pub struct Changes {
@@ -54,6 +67,8 @@ pub struct Changes {
     pub given_up: usize,
     /// How many went with their leader.
     lost: usize,
+    /// Those that are over, in the order in which they ended.
+    pub over: Vec<Over>,
     /// The first change that a leader took while another one of the range was not over.
     broken: Option<String>,
 }
@@ -114,7 +129,7 @@ impl Changes {
                 }
             }
             TraceEvent::RaftChangeGivenUp { range, voters, .. } => {
-                if self.ends(*range, |open| open.voters == *voters) {
+                if self.ends(*range, record.at, |open| open.voters == *voters) {
                     self.given_up += 1;
                 }
             }
@@ -133,8 +148,9 @@ impl Changes {
                 };
                 self.configs.insert((*range, *server), config);
                 let last = |open: &Taken| open.voters == *old && open.applied < *index;
-                if !joint && self.ends(*range, last) {
+                if !joint && self.ends(*range, record.at, last) {
                     self.completed += 1;
+                    self.over.last_mut().expect("it is over").completed = true;
                 }
             }
             TraceEvent::RaftLeader {
@@ -143,7 +159,8 @@ impl Changes {
                 term,
                 ..
             } if !self.is_joint(*range, *server) => {
-                self.lost += usize::from(self.ends(*range, |open| open.term < *term));
+                let lost = self.ends(*range, record.at, |open| open.term < *term);
+                self.lost += usize::from(lost);
             }
             _ => {}
         }
@@ -154,9 +171,39 @@ impl Changes {
         config.is_some_and(|config| config.new.is_some())
     }
 
-    /// The open change of `range` is over, if there is one and `is_it` says so.
-    fn ends(&mut self, range: u64, is_it: impl Fn(&Taken) -> bool) -> bool {
-        self.open.get(&range).is_some_and(is_it) && self.open.remove(&range).is_some()
+    /// The open change of `range` is over at `at`, if there is one and `is_it` says so.
+    fn ends(&mut self, range: u64, at: Instant, is_it: impl Fn(&Taken) -> bool) -> bool {
+        if !self.open.get(&range).is_some_and(is_it) {
+            return false;
+        }
+        let over = self.open.remove(&range).map(|open| Over {
+            range,
+            taken: open.at,
+            at,
+            completed: false,
+        });
+        self.over.extend(over);
+        true
+    }
+
+    /// The ranges with a change in flight at `at`, by when it was over. One that never was has none.
+    #[must_use]
+    pub fn in_flight(&self, at: Instant) -> BTreeMap<u64, Option<Instant>> {
+        let over = self.over.iter();
+        let over = over.filter(|over| over.taken <= at && over.at > at);
+        let open = self.open.iter().filter(|(_, open)| open.at <= at);
+        over.map(|over| (over.range, Some(over.at)))
+            .chain(open.map(|(range, _)| (*range, None)))
+            .collect()
+    }
+
+    /// The most changes that were in flight at once, from `from` on.
+    #[must_use]
+    pub fn most_at_once(&self, from: Instant) -> usize {
+        let taken = self.over.iter().map(|over| over.taken);
+        let taken = taken.chain(self.open.values().map(|open| open.at));
+        let at = taken.map(|taken| taken.max(from));
+        at.map(|at| self.in_flight(at).len()).max().unwrap_or(0)
     }
 
     /// Whether every change is over, none was taken before the one before it was over, and no range
@@ -310,6 +357,8 @@ mod tests {
     fn judged(records: &[TraceRecord]) -> ([usize; 3], Result<(), String>) {
         let changes = Changes::of(records);
         let ended = [changes.completed, changes.given_up, changes.lost];
+        let completed = changes.over.iter().filter(|over| over.completed);
+        assert_eq!(completed.count(), changes.completed);
         (ended, changes.verdict())
     }
 

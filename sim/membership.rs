@@ -648,12 +648,14 @@ pub fn node_server_config(
         id_block: crate::ranges::ID_BLOCK,
         refill_at: crate::ranges::REFILL_AT,
         merge_wait: None,
+        merge_without: None,
         node,
         // D-105: the range layer's set beside the node's.
         // PROPOSED(D-108): `AnyFreshNodeBootstraps` is the one range-layer variant this
         // scenario runs.
         range_variants: range,
         rebalance: None,
+        trace_rounds: false,
     }
 }
 
@@ -2334,6 +2336,7 @@ mod tests {
     use ananke_raft::core::Variant;
     use ananke_raft::node::SINGLE_GROUP;
     use ananke_shard::range_variant::RangeVariant;
+    use ananke_shard::variant::NodeVariant;
 
     use super::*;
     use crate::raft::{OP_TIMEOUT, WRITE_TIMEOUT, client_addr};
@@ -2506,10 +2509,15 @@ mod tests {
     /// D-231 serves some reads earlier, which moved seed 1969 off the shape: where range 5 is cut,
     /// range 4 is still owed a write. The first from 1969 on that has the whole shape is seed 1972
     /// again. 327 of the 1,000 from 1969 on have it, where 329 did.
+    ///
+    /// D-270 moved seed 1972 off the shape: once its office is over a leader sends no chunk again,
+    /// and the run parts where the node before did. No range of the seed is asked only reads, each
+    /// answered, before its first write after the heal. The first from 1969 on that has the whole
+    /// shape is seed 1973. 343 of the 1,000 from 1969 on have it, and 309 on the node before.
     // PROPOSED(D-127)
     // D-195: from seed 1972. D-166: back to it from seed 1973. D-221: to seed 1969. D-231: back
-    // to seed 1972.
-    const SHAPE_SEED: u64 = 1972;
+    // to seed 1972. D-270: to seed 1973.
+    const SHAPE_SEED: u64 = 1973;
 
     /// Seed 1969, pinned in CONTRIBUTING.md's absence form: **on this tree no range of its run
     /// is left unasked for a write after the heal**, so the situation it was pinned for is
@@ -2570,8 +2578,8 @@ mod tests {
     /// holds moved its schedule so that no range of it was asked reads before its first write
     /// after the heal any more, and seed 1972's until D-195 moved that one's schedule off the
     /// shape. Then it was seed 1973's until D-166, seed 1972's again until D-209 and D-213, and
-    /// seed 1969's own until D-231. It is seed 1972's once more, the first from 1969 on that
-    /// carries it ([`SHAPE_SEED`]).
+    /// seed 1969's own until D-231. Then it was seed 1972's once more, until D-270. It is seed
+    /// 1973's now, the first from 1969 on that carries it ([`SHAPE_SEED`]).
     ///
     /// On 314ac8f the seed's range 5 was asked for reads and no write after the heal, and
     /// answered every read. On this tree no range of the run is left so (the pin above),
@@ -2605,6 +2613,7 @@ mod tests {
     // D-166: built on seed 1972 again, since D-166 moved seed 1973 off it and 1972 back.
     // D-221: built on seed 1969 again, since D-209 and D-213 moved seed 1972 off it.
     // D-231: built on seed 1972 again, since D-231 moved seed 1969 off it.
+    // D-270: built on seed 1973 again, since D-270 moved seed 1972 off it.
     #[test]
     fn a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is() {
         let mut report = run_on(Cluster::Node, SHAPE_SEED, Variant::Correct);
@@ -2988,9 +2997,10 @@ mod tests {
     ///
     /// D-249 changed what the clients do with a refusal, so that every run of this scenario is
     /// another one again, and D-250 changed when a leader takes a snapshot and a write. The
-    /// clients and the cores are those from before as well.
+    /// clients and the cores are those from before as well. So is what a leader's stream of a snapshot
+    /// does when its office ends (D-270).
     // D-222: a write that no server heard is no evidence. D-223, D-230: the run as it was found.
-    // D-249, D-250: the run as it was found, as before.
+    // D-249, D-250, D-270: the run as it was found, as before.
     #[test]
     fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
         const RANGE: u64 = 2;
@@ -2998,7 +3008,7 @@ mod tests {
             Cluster::Node,
             4088,
             Variants::of(&[Variant::TakesWhileItStreams, Variant::WritesDuringAHandOver]),
-            NodeVariants::correct(),
+            NodeVariants::of(&[NodeVariant::StreamOfOneOffice]),
             RangeVariants::of(&[
                 RangeVariant::EntryLeavesOutAddresses,
                 RangeVariant::UnroutedAnswerDropped,

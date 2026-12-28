@@ -14,6 +14,7 @@
 use super::super::collection_tests::dropped_from;
 use super::*;
 
+mod replaced;
 mod taken;
 
 const L: RangeId = X;
@@ -68,6 +69,8 @@ enum Other {
     /// An install of L to a snapshot at the `Merge`. The job of L's last entry alone comes to the
     /// `apply` task [`LATE`] after the one before it, as behind a long job of another range.
     InstallOfLBeforeAJob,
+    /// An install of L from past the merge, with both spans.
+    InstallOfWhole,
 }
 
 /// What a run with a `Merge` that can take R in needs beside.
@@ -77,6 +80,43 @@ struct Attempt {
     frozen: bool,
     /// When L had come to the entry while R's hold was another's than the merge's, if it was.
     met: Arc<Mutex<Option<Instant>>>,
+    /// How the replica of L stands when all is done.
+    stands: Arc<Mutex<Option<Stands>>>,
+}
+
+/// Whether L's core knows that its replica has stalled, and what the node answers an append then.
+#[derive(Clone, Debug)]
+struct Stands {
+    stalled: bool,
+    answer: Message,
+    /// The number of the replica's store.
+    store: u64,
+}
+
+impl Stands {
+    /// The leader sends the replica of L on `node` an append behind its last entry.
+    fn of(env: &SimEnv, node: &Node<SimEnv, ServerHost<SimEnv>>) -> Self {
+        let mut core = node.cores().core(L).expect("L's core").clone();
+        let sent = append(env, L, core.last_index(), Vec::new(), 0);
+        let stalled = core.stalled();
+        let outputs = core.step(Input::Message {
+            from: sent.from,
+            message: sent.message,
+            now: 0,
+        });
+        let mut answers = outputs.into_iter().filter_map(|output| match output {
+            Output::Send { message, .. } => Some(message),
+            _ => None,
+        });
+        let mut answer = answers.next().expect("it answers");
+        node.host().stamp(L, &mut answer);
+        let store = lock(&node.host().stores)[&L].incarnation();
+        Self {
+            stalled,
+            answer,
+            store,
+        }
+    }
 }
 
 fn left() -> Range {
@@ -224,12 +264,31 @@ async fn streamed(
     held: Option<RangeDescriptor>,
 ) -> Local {
     let staged = completed(task, range.id, identity(at));
+    let (store, spans) = leads(env, range, by, at, held, &[]).await;
+    checkpoint(&store, &spans, &staged).await;
+    ready(range.id, at)
+}
+
+/// The store of server `by`, whose replica of `range` has applied `at` entries, has the descriptor
+/// `held` if one is given and a value of its own at each of `keys`, and has recorded a snapshot at
+/// `at`. Beside it the spans that a checkpoint of the snapshot covers.
+async fn leads(
+    env: &SimEnv,
+    range: &Range,
+    by: u64,
+    at: Index,
+    held: Option<RangeDescriptor>,
+    keys: &[&'static [u8]],
+) -> (Arc<RaftStore<SimEnv>>, Vec<KeyRange<Bytes>>) {
     let (_, leader) = replica(env, by, range, log(range.id, 0, at), &Queue::new()).await;
     leader.run(job(range.id, 0, at)).await;
     let store = lock(&leader.stores)[&range.id].clone();
     if let Some(held) = held {
         let mut state = WriteBatch::new();
         state.put(store.prefix().descriptor_key(), held.encode());
+        for key in keys {
+            state.put(user_key(key), Bytes::from_static(b"the leader's"));
+        }
         let written = store.engine().write(state, true).await;
         written.expect("a write");
     }
@@ -243,13 +302,17 @@ async fn streamed(
     };
     store.record_snapshot(&record).await.expect("a record");
     let spans = leader.checkpoint_spans(range.id).expect("it has a span");
+    (store, spans)
+}
+
+/// The files of a snapshot that [`leads`] has made ready, in the directory `staged`.
+async fn checkpoint(store: &RaftStore<SimEnv>, spans: &[KeyRange<Bytes>], staged: &Path) {
     let spans: Vec<KeyRange<&[u8]>> = spans
         .iter()
         .map(|span| &span.start[..]..&span.end[..])
         .collect();
-    let taken = store.engine().checkpoint_spans(&spans, &staged).await;
+    let taken = store.engine().checkpoint_spans(&spans, staged).await;
     taken.expect("a checkpoint");
-    ready(range.id, at)
 }
 
 /// The first key and the last of L's span and of R's are each in one range of the node's table, and
@@ -311,6 +374,15 @@ async fn both_come(
         Other::CollectionOfR => comes.push(Local::RemovalVerified(proof)),
         Other::InstallOfL | Other::InstallOfLBeforeAJob => {
             comes.push(streamed(env, &mut task, &left(), 2, MERGE, None).await);
+            floor_of_l = MERGE;
+        }
+        Other::InstallOfWhole => {
+            let held = replaced::whole();
+            let range = Range {
+                end: right().end,
+                ..left()
+            };
+            comes.push(streamed(env, &mut task, &range, 2, MERGE, Some(held)).await);
             floor_of_l = MERGE;
         }
         Other::InstallOfLBelow => {
@@ -413,6 +485,9 @@ async fn both_come(
     };
     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
     node.raft(&inbox, &local).await.expect("the raft task ends");
+    if let Some(attempt) = attempt {
+        *lock(&attempt.stands) = Some(Stands::of(env, &node));
+    }
     (applied(L).expect("L is not deleted"), applied(R))
 }
 
@@ -759,7 +834,7 @@ fn a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it() {
 /// had left here: a later `Merge` that waits for the core of R, and what waits behind that. The new
 /// core names those again. A `Merge` for which R's core was held already is dropped in the queue, and
 /// R's core has its word. Where L stood still nowhere, nothing is taken back and nothing is pushed.
-// D-267
+// D-267, D-276
 #[test]
 fn an_install_past_a_stall_takes_back_what_waits_for_the_core_of_r() {
     for stood in [true, false] {
@@ -895,6 +970,45 @@ fn a_merge_behind_an_entry_that_failed_leaves_the_reason_to_it() {
             "an entry fails: {fails}"
         );
     }
+}
+
+/// An entry of L fails, and the `Merge` behind it stands still. An install ends between the two. L stood
+/// still at the entry that failed, and the snapshot has that one, so L goes on: the new core names what
+/// lies behind the snapshot, the `Merge` too, and all of it applies.
+// D-276
+#[test]
+fn an_install_between_an_entry_that_failed_and_a_merge_lets_the_range_go_on() {
+    let failed = MERGE - 1;
+    let run = move |env: SimEnv| async move {
+        let local = Queue::new();
+        let (host, applier) = holding_both(&env, &local).await;
+        let store = lock(&host.stores)[&L].clone();
+        applier.begins(L, failed, &store);
+        let [merge] = &log(L, failed, MERGE)[..] else {
+            panic!("one entry");
+        };
+        let work = ApplyWork::Merge {
+            entry: merge.clone(),
+            right: R,
+            held: false,
+        };
+        applier.run(ApplyJob { range: L, work }).await;
+        assert_eq!(store.applied(), BEFORE, "it stands still");
+        let snapshot = store.apply(failed, WriteBatch::new()).await;
+        snapshot.expect("the store moves on");
+        host.installed_past(L, failed);
+        host.hand_over(job(L, failed, LAST_OF_L));
+        run_all(&host, &applier).await;
+        let question = local.remove_first(|_| true).expect("a question");
+        let held = host.local_core(&question, &core(R));
+        assert!(matches!(held, CoreWork::Hold(HeldFor::Merge)));
+        run_all(&host, &applier).await;
+        store.applied()
+    };
+    let (applied, trace) = crate::install::tests::on_a_node_with_a_disk(run);
+    assert_eq!(applied, LAST_OF_L, "L applies what the new core named");
+    let fails = |record: &TraceRecord| matches!(record.event, TraceEvent::RaftServerFailed { .. });
+    assert!(!trace.iter().any(fails));
 }
 
 /// A split of L stands right before the `Merge` and makes the range that the entry takes in. R's

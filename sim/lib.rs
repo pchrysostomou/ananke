@@ -56,6 +56,7 @@ pub mod reseed;
 pub mod reseed_cut_short;
 pub mod resets;
 pub mod returning;
+pub mod scale;
 pub mod shard;
 pub mod split;
 pub mod switch;
@@ -228,6 +229,8 @@ pub const NODE_AS_FOUND: &[NodeVariant] = &[
     NodeVariant::StreamOfNoTake,
     // D-238
     NodeVariant::StuckSlotIsKept,
+    // D-270
+    NodeVariant::StreamOfOneOffice,
 ];
 
 /// The node set of a pin's run as its seed was found: `node` with [`NODE_AS_FOUND`] on as well.

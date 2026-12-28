@@ -85,7 +85,7 @@ impl Shape {
 }
 
 /// What `at` says of the attempt at `begun`, if `event` says that it took this step.
-fn takes(at: At, event: &TraceEvent, begun: u64) -> bool {
+pub(super) fn takes(at: At, event: &TraceEvent, begun: u64) -> bool {
     match (at, event) {
         (
             At::Begun,
@@ -134,9 +134,20 @@ impl Pair {
         waited_for: &str,
         found: impl FnMut(&TraceRecord) -> Option<T>,
     ) -> T {
-        match watch(&mut self.cluster.sim, from, STUCK, SLICE, found) {
+        self.until_within(STUCK, from, waited_for, found)
+    }
+
+    /// As [`Self::until`], but for `long` at most.
+    pub(super) fn until_within<T>(
+        &mut self,
+        long: Duration,
+        from: usize,
+        waited_for: &str,
+        found: impl FnMut(&TraceRecord) -> Option<T>,
+    ) -> T {
+        match watch(&mut self.cluster.sim, from, long, SLICE, found) {
             Some(found) => found,
-            None => self.give_up(&format!("{waited_for} did not come within {STUCK:?}")),
+            None => self.give_up(&format!("{waited_for} did not come within {long:?}")),
         }
     }
 
@@ -170,11 +181,16 @@ impl Pair {
     /// An operator asks [`LEFT`]'s leader to take [`RIGHT`] in, again after every [`AGAIN`] until the
     /// attempt has begun. Returns its index.
     pub(super) fn asks(&mut self) -> u64 {
-        let from = self.cluster.sim.trace_len();
+        self.asks_every(AGAIN)
+    }
+
+    /// The same, after every `pause`. Each request has a number of its own.
+    pub(super) fn asks_every(&mut self, pause: Duration) -> u64 {
         let limit = self.cluster.sim.now() + STUCK;
         while self.cluster.sim.now() < limit {
+            let from = self.cluster.sim.trace_len();
             self.send(LEFT, Command::RequestMerge { right: RIGHT });
-            let begun = watch(&mut self.cluster.sim, from, AGAIN, SLICE, begins);
+            let begun = watch(&mut self.cluster.sim, from, pause, SLICE, begins);
             if let Some(begun) = begun {
                 return begun;
             }
@@ -233,7 +249,7 @@ impl Pair {
 }
 
 /// The server that `record` shows as a new leader of `range`.
-fn leads(record: &TraceRecord, range: u64) -> Option<u64> {
+pub(super) fn leads(record: &TraceRecord, range: u64) -> Option<u64> {
     match record.event {
         TraceEvent::RaftLeader {
             server, range: of, ..
@@ -243,7 +259,7 @@ fn leads(record: &TraceRecord, range: u64) -> Option<u64> {
 }
 
 /// The attempt that a descriptor of [`LEFT`] shows.
-fn begins(record: &TraceRecord) -> Option<u64> {
+pub(super) fn begins(record: &TraceRecord) -> Option<u64> {
     match record.event {
         TraceEvent::RangeDescriptor {
             range: LEFT,
@@ -355,8 +371,26 @@ impl Pair {
                 if shape == Shape::LateSubsumeAfterStart {
                     pair.each_starts_again();
                 }
+                // The freeze to wait for is the late copy's. While the servers started again, a new leader
+                // of the left range can have frozen the right one once more itself (#436).
+                let freezes = |record: &TraceRecord| match record.event {
+                    TraceEvent::RangeSubsumed {
+                        range: RIGHT,
+                        index,
+                        ..
+                    } => Some(index),
+                    _ => None,
+                };
+                let from = pair.cluster.sim.trace_len();
+                let earlier = pair
+                    .cluster
+                    .sim
+                    .trace_from(0)
+                    .iter()
+                    .filter_map(freezes)
+                    .max();
                 pair.repeats(RIGHT, &subsume, from, |record| {
-                    takes(At::Frozen, &record.event, begun).then_some(())
+                    (freezes(record) > earlier).then_some(())
                 });
                 pair.freed(from, begun, pair.cluster.nodes.len());
             }

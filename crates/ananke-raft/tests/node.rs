@@ -5,13 +5,14 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::on_node;
 
-use ananke_env::sim::{Sim, SimConfig, TraceRecord};
+use ananke_env::sim::{Refused, Sim, SimConfig, TraceRecord};
 use ananke_env::{Clock, Environment, FileSystem, Instant, Network, NodeId, Socket, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request, Response};
@@ -20,11 +21,13 @@ use ananke_raft::format::{FORMAT_FILE, STORE_FORMAT, Verdict, check_format, enco
 use ananke_raft::message::{Frame, Message};
 use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::snapshot;
-use ananke_raft::store::{KeyPrefix, RaftStore, mark_store_lost, marker_path};
+use ananke_raft::store::{
+    KeyPrefix, Marker, RaftStore, mark_store, mark_store_lost, marker, marker_path,
+};
 use ananke_raft::types::{Entry, Payload};
 use ananke_raft::{NodeConfig, RaftConfig, ServerId, invariants, run};
-use ananke_storage::EngineConfig;
 use ananke_storage::manifest::sst_path;
+use ananke_storage::{EngineConfig, wal};
 use bytes::Bytes;
 
 const DIR: &str = "/raft";
@@ -431,6 +434,382 @@ fn three_servers_elect_a_leader_and_a_clients_write_is_applied_on_every_server()
             assert_eq!(a, b, "servers 1 and {server} applied differently");
         }
     }
+}
+
+/// What each command of [`spawn_client`]'s was answered, by the command's number.
+type Answers = Arc<Mutex<BTreeMap<u64, Outcome>>>;
+
+/// Client `id` on `node`: asks one command after the other of whoever leads, and leaves each
+/// answer in `answers`.
+// D-275
+fn spawn_client(
+    sim: &Sim,
+    node: NodeId,
+    id: u64,
+    commands: impl Iterator<Item = (u64, Command)> + Send + 'static,
+    answers: Answers,
+) {
+    let env = sim.env(node);
+    env.clone().spawn("client", async move {
+        let port = u16::try_from(id).expect("small");
+        let sock = env.net().bind((addr(9).ip(), port).into()).await.unwrap();
+        let mut target = 1;
+        for (seq, command) in commands {
+            let request = Request {
+                client: id,
+                seq,
+                command,
+            };
+            loop {
+                sock.send(addr(target), request.encode()).await.unwrap();
+                // An answer to the client that had this port in an earlier life can still come.
+                let reply = loop {
+                    let (_, bytes) = sock.recv().await.unwrap();
+                    let response = Response::decode(bytes).unwrap();
+                    if (response.client, response.seq) == (id, seq) {
+                        break response.reply;
+                    }
+                };
+                match reply {
+                    Reply::NotLeader { leader: Some(l) } => target = l.0,
+                    Reply::NotLeader { leader: None } => target = target % 3 + 1,
+                    Reply::Outcome(outcome) => {
+                        answers.lock().unwrap().insert(seq, outcome);
+                        break;
+                    }
+                    reply @ Reply::RangeMismatch { .. } => panic!("{reply:?}"),
+                }
+                env.clock().sleep(Duration::from_millis(5)).await;
+            }
+        }
+    });
+}
+
+/// Runs on until `node` has written something into the newest segment of its log that no sync has
+/// covered yet: a server that ends now leaves a tail there.
+// D-275
+fn run_until_its_log_has_a_tail(sim: &mut Sim, node: NodeId) {
+    for _ in 0..100_000 {
+        let names = sim.durable_names(node, Path::new(DIR));
+        let newest = names.iter().filter_map(|name| wal::segment_of(name)).max();
+        let newest = newest.map(|n| wal::segment_path(Path::new(DIR), n));
+        if newest.is_some_and(|path| sim.unsynced(node, &path) > 0) {
+            return;
+        }
+        sim.run_steps(1);
+    }
+    panic!("no moment at which the log of {node} had a tail");
+}
+
+/// The writes that three servers of one group acknowledged and do not have at the end, and how
+/// many they acknowledged. Under load each server in turn is killed four times, at a moment at
+/// which it has not synced its last write to its log, and starts again on what its machine's
+/// memory holds. Then all three machines lose power together, and a client asks for every write.
+///
+/// The loss of power leaves such a last write whole in one case of two. So a server whose starts
+/// all go by what they read, without a sync of it, keeps its log in one case of sixteen.
+// D-275
+fn lost_after_kills_and_a_loss_of_power(seed: u64, log: wal::Variant) -> (Vec<u64>, usize) {
+    let mut sim = Sim::new(SimConfig::new(seed));
+    let servers: Vec<NodeId> = (0..3).map(|_| sim.add_node()).collect();
+    let clients = sim.add_node();
+    for &node in &servers {
+        sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(3));
+    }
+    let start = |sim: &Sim, server: usize| {
+        let id = u64::try_from(server).expect("small") + 1;
+        let mut config = node_config(id, &[1, 2, 3]);
+        config.engine.wal_variant = log;
+        // One segment for each life of a server, and no table.
+        config.engine.memtable_bytes = 1 << 20;
+        config.engine.segment_bytes = 1 << 20;
+        spawn_server(sim, servers[server], config);
+    };
+    let answers = Answers::default();
+    let key = |n: u64| Bytes::from(format!("k{n}"));
+    (0..3).for_each(|server| start(&sim, server));
+    for kills in 0..=12 {
+        // A client does not ask twice, so new ones come with each kill.
+        for client in 1..=3 {
+            let puts = (0..).map(move |n| {
+                let n = 100_000 * kills + 1_000 * client + n;
+                let (key, value) = (key(n), key(n));
+                (n, Command::Put { key, value })
+            });
+            spawn_client(&sim, clients, client, puts, answers.clone());
+        }
+        sim.run_for(Duration::from_micros(500_000 + 370 * seed));
+        if kills < 12 {
+            let server = usize::try_from(kills % 3).expect("small");
+            run_until_its_log_has_a_tail(&mut sim, servers[server]);
+            sim.kill(servers[server]);
+            sim.restart(servers[server]);
+            start(&sim, server);
+        }
+        sim.crash(clients);
+        sim.restart(clients);
+    }
+    for &node in &servers {
+        sim.crash(node);
+        sim.restart(node);
+    }
+    (0..3).for_each(|server| start(&sim, server));
+    let written: Vec<u64> = answers.lock().unwrap().keys().copied().collect();
+    let read = Answers::default();
+    for _ in 0..60 {
+        // Each second a new client asks for what has no answer yet.
+        let answered = |n: &u64| read.lock().unwrap().contains_key(n);
+        let left: Vec<u64> = written.iter().filter(|n| !answered(n)).copied().collect();
+        if left.is_empty() {
+            break;
+        }
+        let gets = left
+            .into_iter()
+            .map(move |n| (n, Command::Get { key: key(n) }));
+        spawn_client(&sim, clients, 1, gets, read.clone());
+        sim.run_for(Duration::from_secs(1));
+        sim.crash(clients);
+        sim.restart(clients);
+    }
+    let read = read.lock().unwrap();
+    assert_eq!(read.len(), written.len(), "seed {seed}: answers to reads");
+    let there = |n: &u64| read.get(n) == Some(&Outcome::Value(Some(key(*n))));
+    let lost = written.iter().filter(|n| !there(n)).copied().collect();
+    (lost, written.len())
+}
+
+/// A group whose servers are killed, start again, acknowledge writes and then lose power together
+/// still has every write that it acknowledged. With a log whose open does not sync what it has
+/// read, the loss of power tears an older segment of a server, whose next start throws the newer
+/// ones away with what was acknowledged in them.
+// D-275
+#[test]
+fn a_group_that_is_killed_and_then_loses_power_keeps_what_it_acknowledged() {
+    let runs = |log| {
+        let run = move |seed| (seed, lost_after_kills_and_a_loss_of_power(seed, log));
+        (0..16).map(run).collect::<Vec<_>>()
+    };
+    for (seed, (lost, written)) in runs(wal::Variant::Correct) {
+        assert!(written > 100, "seed {seed}: {written} writes");
+        assert!(
+            lost.is_empty(),
+            "seed {seed}: {lost:?} of {written} are gone"
+        );
+    }
+    let without = runs(wal::Variant::OpenTrustsTheMemory);
+    let gone = without.iter().filter(|(_, (lost, _))| !lost.is_empty());
+    let gone: Vec<_> = gone.map(|(seed, (lost, _))| (seed, lost.len())).collect();
+    println!(
+        "without the sync writes are gone on {} of 16 seeds: {gone:?}",
+        gone.len()
+    );
+    assert!(gone.len() > 8, "more than half of the seeds: {gone:?}");
+}
+
+/// A server that is its group's only one runs under load on a disk that refuses it `refused`, once,
+/// in its log. Its process ends, by a kill or with a loss of `power`. It starts again, acknowledges
+/// more, loses power, starts once more, and is asked for every write that it acknowledged. The
+/// errors with which [`run`] returned, how many writes were acknowledged, and which are gone.
+// D-275
+fn after_a_refusal(
+    seed: u64,
+    refused: Refused,
+    power: bool,
+    log: wal::Variant,
+) -> (Vec<String>, usize, Vec<u64>) {
+    let mut sim = Sim::new(SimConfig::new(seed));
+    let (server, clients) = (sim.add_node(), sim.add_node());
+    sim.set_disk_delay(server, Duration::from_millis(1), Duration::from_millis(3));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::default();
+    let start = |sim: &mut Sim| {
+        let mut config = node_config(1, &[1]);
+        config.engine.wal_variant = log;
+        let (env, errors) = (sim.env(server), errors.clone());
+        env.clone().spawn("raft", async move {
+            let error = run(env, config).await.expect_err("its socket stays open");
+            errors.lock().unwrap().push(error.to_string());
+        });
+        // It elects itself.
+        sim.run_for(Duration::from_secs(1));
+    };
+    let key = |n: u64| Bytes::from(format!("k{n}"));
+    let answers = Answers::default();
+    let writes = |sim: &Sim, client: u64| {
+        let puts = (1_000 * client..).map(move |n| {
+            let (key, value) = (key(n), key(n));
+            (n, Command::Put { key, value })
+        });
+        spawn_client(sim, clients, client, puts, answers.clone());
+    };
+    start(&mut sim);
+    writes(&sim, 1);
+    writes(&sim, 2);
+    sim.run_for(Duration::from_micros(200_000 + 370 * seed));
+    let disk = sim.env(server);
+    disk.fs()
+        .refuse_next(refused, |path| path.extension() == Some("wal".as_ref()));
+    sim.run_for(Duration::from_millis(100));
+    // Where the refused write was that of an apply, the two clients wait for ever, and the server
+    // hears of its log with the next command.
+    writes(&sim, 3);
+    sim.run_for(Duration::from_millis(100));
+    assert!(!disk.fs().refusal_is_due());
+    if power {
+        sim.crash(server);
+    } else {
+        sim.kill(server);
+    }
+    sim.restart(server);
+    let before = answers.lock().unwrap().len();
+    start(&mut sim);
+    writes(&sim, 4);
+    sim.run_for(Duration::from_millis(200));
+    let written: Vec<u64> = answers.lock().unwrap().keys().copied().collect();
+    assert!(
+        log != wal::Variant::Correct || written.len() > before + 10,
+        "seed {seed}: the next process acknowledges"
+    );
+    sim.crash(server);
+    sim.restart(server);
+    start(&mut sim);
+    let read = Answers::default();
+    let gets = written.clone().into_iter();
+    let gets = gets.map(move |n| (n, Command::Get { key: key(n) }));
+    spawn_client(&sim, clients, 5, gets, read.clone());
+    sim.run_for(Duration::from_secs(10));
+    let read = read.lock().unwrap();
+    let there = |n: &u64| read.get(n) == Some(&Outcome::Value(Some(key(*n))));
+    let gone = written.iter().filter(|n| !there(n)).copied().collect();
+    let errors = errors.lock().unwrap().clone();
+    (errors, written.len(), gone)
+}
+
+/// A server whose disk refuses its log a write, or a sync, stops with that error. It starts again
+/// and has every write that it acknowledged, also after a loss of power. After a log that goes on
+/// behind a failure the next start can find a hole, take it for damage and refuse the store.
+// D-275
+#[test]
+fn a_server_whose_disk_refuses_a_write_of_its_log_stops_and_keeps_what_it_acknowledged() {
+    let mut gone_with_the_old_log = Vec::new();
+    for seed in 0..16 {
+        for (refused, what) in [
+            (Refused::Write { kept: 0 }, "write"),
+            (Refused::Write { kept: 30 }, "write"),
+            (Refused::Sync { kept: 0 }, "sync"),
+            (Refused::Sync { kept: 1 }, "sync"),
+        ] {
+            for power in [false, true] {
+                let of = format!("seed {seed}, {refused:?}, power lost: {power}");
+                let (errors, written, gone) =
+                    after_a_refusal(seed, refused, power, wal::Variant::Correct);
+                assert_eq!(errors, [format!("the disk refused the {what}")], "{of}");
+                assert!(gone.is_empty(), "{of}: {gone:?} of {written} are gone");
+                let old = wal::Variant::GoesOnAfterAFailure;
+                let (_, written, gone) = after_a_refusal(seed, refused, power, old);
+                if !gone.is_empty() {
+                    gone_with_the_old_log.push((of, gone.len(), written));
+                }
+            }
+        }
+    }
+    println!(
+        "with the old log writes are gone in {} of 128 runs: {gone_with_the_old_log:?}",
+        gone_with_the_old_log.len()
+    );
+    assert!(gone_with_the_old_log.len() > 12, "one run in ten");
+}
+
+/// The marker of a store is written in place, so a process that is killed before its sync leaves
+/// one that reads whole and is not on the disk. Whoever reads it has it on the disk, name and
+/// content: a loss of power later does not turn the store into a lost one.
+// D-275
+#[test]
+fn a_marker_that_was_read_stays_after_a_loss_of_power() {
+    let whole = |sim: &mut Sim, node| {
+        let read = on_node(sim, node, |env| async move {
+            marker(&env, Path::new(DIR)).await
+        });
+        read.unwrap() == Marker::Whole
+    };
+    let mut met = 0;
+    for (seed, steps) in (0..8).flat_map(|seed| (1..24).map(move |steps| (seed, steps))) {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let node = sim.add_node();
+        sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(1));
+        let env = sim.env(node);
+        env.clone().spawn("marks", async move {
+            env.fs().create_dir_all(Path::new(DIR)).await.unwrap();
+            mark_store(&env, Path::new(DIR)).await.unwrap();
+        });
+        sim.run_steps(steps);
+        sim.kill(node);
+        sim.restart(node);
+        let on_disk = sim.durable_contents(node, &marker_path(Path::new(DIR)));
+        if on_disk.is_none_or(|bytes| Marker::of(Some(&bytes)) != Marker::Whole)
+            && whole(&mut sim, node)
+        {
+            met += 1;
+            sim.crash(node);
+            sim.restart(node);
+            assert!(
+                whole(&mut sim, node),
+                "seed {seed}, killed after {steps} steps"
+            );
+        }
+    }
+    assert!(
+        met >= 8,
+        "a marker that was not on the disk read whole {met} times"
+    );
+}
+
+/// A server that loses its power inside the first open of its store, at whatever step before it
+/// begins to mark that store as its own, comes up as one that starts for the first time: it takes
+/// the half-made store neither for a lost one nor for one that it knew. It has told nobody
+/// anything by then: it speaks once its store is open and marked.
+// D-275
+#[test]
+fn a_server_that_loses_power_in_its_first_open_starts_for_the_first_time() {
+    let mut unmarked_without_current = 0;
+    for seed in 0..8 {
+        for steps in 1.. {
+            let mut sim = Sim::new(SimConfig::new(seed));
+            let node = sim.add_node();
+            sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(1));
+            spawn_server(&sim, node, node_config(1, &[1]));
+            sim.run_steps(steps);
+            let marker = marker_path(Path::new(DIR));
+            sim.crash(node);
+            sim.restart(node);
+            // Its open is over.
+            if sim.durable_contents(node, &marker).is_some() {
+                break;
+            }
+            let names = sim.durable_names(node, Path::new(DIR));
+            let has = |name: &str| names.iter().any(|n| n == Path::new(name));
+            unmarked_without_current += u32::from(has("MANIFEST-000001") && !has("CURRENT"));
+            let crashed = sim.trace_len();
+            spawn_server(&sim, node, node_config(1, &[1]));
+            sim.run_for(Duration::from_secs(2));
+            let after = sim.trace_from(crashed);
+            let refused = after.iter().find(|record| {
+                matches!(
+                    record.event,
+                    TraceEvent::RaftRefused { .. } | TraceEvent::RaftServerFailed { .. }
+                )
+            });
+            assert!(refused.is_none(), "seed {seed}, {steps} steps: {refused:?}");
+            let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
+            let on_disk = sim.durable_contents(node, &marker);
+            assert!(
+                on_disk.is_some_and(|bytes| Marker::of(Some(&bytes)) == Marker::Whole)
+                    && after.iter().any(|record| leads(&record.event)),
+                "seed {seed}, {steps} steps: the server did not come up"
+            );
+        }
+    }
+    println!("a first manifest without a CURRENT: {unmarked_without_current} times");
+    assert!(unmarked_without_current >= 8);
 }
 
 /// A leader whose own disk is slow is late too. Meanwhile ticks fall due, and the answers that

@@ -57,6 +57,7 @@ use ananke_env::{
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{RaftConfig, Role, SnapshotAction, Variant, Variants};
+use ananke_raft::message::NO_STORE;
 use ananke_raft::node::{Start, StartOrder, start_store};
 use ananke_raft::queue::Queue;
 use ananke_raft::snapshot::Repair;
@@ -72,6 +73,7 @@ use bytes::Bytes;
 
 use self::merge::coordinate::Merges;
 pub use self::merge::coordinate::{merge_client, merge_tick_client};
+pub(crate) use self::merge::joins::JoinLookup;
 use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use crate::collection::{
     ASKS_AFTER, Candidate as RemovalCandidate, Collection, Mark, Marks, Observed, Queries,
@@ -98,12 +100,13 @@ use crate::registry::{self, Joining, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
 use crate::round::{Cores, HeldFor, Unheld};
 use crate::snapshot::{self, Identity, Snapshots};
-use crate::summary::NodeSummary;
+use crate::summary::{Described, NodeSummary};
 use crate::system::{self, FIRST_USER_RANGE, LeaseRecord, META_RANGE, MetaRecord, ROOT_RANGE};
 use crate::variant::{NodeVariant, NodeVariants};
 
 mod merge;
 mod parked;
+pub(crate) use parked::Owed;
 
 /// One range as configuration fixes it at bootstrap (SHARD.md §2): a user range,
 /// whose bounds are user keys, or one of the two system ranges, whose bounds are
@@ -225,6 +228,11 @@ pub struct ServerConfig {
     /// refuses none.
     // D-261
     pub merge_wait: Option<NonZeroU64>,
+    /// A test's instrument and no variant of §10: a rule that this node's coordinators do without. It is
+    /// there for [`Rule::Gate`](crate::merge::Rule::Gate), which shape (e) of SHARD.md §10 proves by its
+    /// absence. A node that ships has `None`.
+    // D-271
+    pub merge_without: Option<crate::merge::Rule>,
     /// The node's known-buggy variants (the round's and the wire's).
     pub node: NodeVariants,
     /// The range layer's known-buggy variants (SHARD.md §10, Q37), carried beside
@@ -241,6 +249,10 @@ pub struct ServerConfig {
     /// that is to be rebalanced needs it, since any bootstrap node can come to lead range 0.
     // D-257
     pub rebalance: Option<RebalanceConfig>,
+    /// Whether the node traces each round of its `raft` task ([`TraceEvent::NodeRound`]). It has some
+    /// hundred rounds a second with nothing to do, so a run asks for them only to read them.
+    // D-274
+    pub trace_rounds: bool,
 }
 
 /// How many bootstrap nodes a cluster has: exactly as many as the replication factor,
@@ -504,7 +516,7 @@ struct WaitingRead {
 }
 
 /// One replica's bookkeeping: everything the host keeps about a range.
-struct Replica {
+pub(crate) struct Replica {
     /// Entries proposed and not yet applied, by index.
     pending: BTreeMap<Index, Waiting>,
     /// Requests this replica proposed, by client and sequence number, with the index
@@ -548,7 +560,22 @@ struct Replica {
     taken_by: Option<(RangeDescriptor, Index)>,
 }
 
+/// The host's table of what each replica on the node owes its clients.
+pub(crate) type Replicas = BTreeMap<RangeId, Arc<Mutex<Replica>>>;
+
 impl Replica {
+    /// A snapshot of `by` has replaced this replica, whose own descriptor was `own`
+    /// ([`ServerHost::refuse_waiting`]). One that had not come to its freeze does not know where its
+    /// log ended, so nothing is said of a write that waits there.
+    // D-272
+    pub(crate) fn replaced_by(&mut self, by: &RangeDescriptor, own: &RangeDescriptor) {
+        let frozen_at = match own.state {
+            RangeState::Subsumed { index, .. } => index,
+            _ => Index::MAX,
+        };
+        self.taken_by = Some((by.clone(), frozen_at));
+    }
+
     fn new() -> Self {
         Self {
             pending: BTreeMap::new(),
@@ -923,7 +950,19 @@ pub enum Local {
         /// The entry's index there.
         at: Index,
     },
-    /// The job of a `Merge` has ended, for which the core of `range` was held.
+    /// An install of `range` ends the replica of `right` and waits for its core: an input for
+    /// `right`, as [`Self::MergeAsks`] is.
+    // D-272: a snapshot replaces a replica whose range has ended.
+    InstallAsks {
+        /// The range whose core is asked for.
+        right: RangeId,
+        /// The range that is installed.
+        range: RangeId,
+        /// The sender of its snapshot.
+        from: ServerId,
+    },
+    /// The job of a `Merge` has ended, for which the core of `range` was held, or an install that
+    /// ends the replica.
     // D-260: a merge gets the core of R from the `raft` task.
     MergeFinished {
         /// The range on the right.
@@ -974,6 +1013,17 @@ pub enum Local {
         range: RangeId,
         /// The index of the final configuration.
         index: Index,
+    },
+    /// This node's replica of a range stands still before a `Merge`, for want of the range that the
+    /// entry takes in ([`Input::Stalled`]).
+    // D-276
+    Stalled {
+        /// The range whose log has the entry.
+        range: RangeId,
+        /// The entry.
+        index: Index,
+        /// The replica's store. One that comes to the node later has another.
+        incarnation: u64,
     },
     /// The `snapshot` task has something for a range's core, or for the `raft` task
     /// itself (the two halves of a live install).
@@ -1430,13 +1480,17 @@ impl<E: Environment> ServerHost<E> {
     /// stands there. That can be its effect, so nothing is said of it either. A read has no effect,
     /// and every one is refused.
     ///
-    /// A replica that a collection ends has nobody to name, and its clients hear nothing.
-    // D-267
+    /// A replica that its own range dropped has nobody to name, and its clients hear nothing. One whose
+    /// range has ended was collected on the word of another range, which is named here.
+    // D-272
     fn refuse_waiting(&self, range: RangeId, replica: &mut Replica) {
         let Some((by, frozen_at)) = replica.taken_by.take() else {
             return;
         };
-        let writes = replica.pending.split_off(&(frozen_at + 1)).into_values();
+        let writes = replica
+            .pending
+            .split_off(&frozen_at.saturating_add(1))
+            .into_values();
         let writes: Vec<_> = writes
             .filter(|waiting| {
                 let places = replica.proposed.get(&(waiting.client, waiting.seq));
@@ -1463,15 +1517,14 @@ impl<E: Environment> ServerHost<E> {
     /// read one after the other, since another task may hold one while it waits for the other.
     // D-246
     fn summary(&self, cores: &Cores) -> NodeSummary {
-        let live = |held: &RangeDescriptor| held.state == RangeState::Live;
-        let described: BTreeMap<_, _> = lock(&self.descriptors)
+        let mut described: BTreeMap<_, _> = lock(&self.descriptors)
             .iter()
-            .map(|(range, held)| (*range, live(held)))
+            .map(|(range, held)| (*range, Described::from(held)))
             .collect();
         let held: BTreeSet<_> = lock(&self.stores).keys().copied().collect();
-        NodeSummary::read(cores, self.on_a_reseed, |range| {
+        NodeSummary::read(cores, self.on_a_reseed, self.range_variants, |range| {
             let held = held.contains(&range);
-            held.then(|| described.get(&range).copied().unwrap_or(false))
+            held.then(|| described.remove(&range).unwrap_or_default())
         })
     }
 
@@ -1980,6 +2033,7 @@ impl<E: Environment> Host for ServerHost<E> {
             | Local::Write { range, .. }
             | Local::Applied { range, .. }
             | Local::ConfigurationApplied { range, .. }
+            | Local::Stalled { range, .. }
             | Local::RangeAdded { range, .. } => *range,
             Local::CollectionRead { read, .. } => read.range,
             Local::Snapshot(answer) => answer.range(),
@@ -1987,7 +2041,7 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::CollectionFinished { range, .. }
             | Local::MergeFinished { range, .. }
             | Local::RemovalAppended { range } => *range,
-            Local::MergeAsks { right, .. } => *right,
+            Local::MergeAsks { right, .. } | Local::InstallAsks { right, .. } => *right,
         }
     }
 
@@ -2032,6 +2086,15 @@ impl<E: Environment> Host for ServerHost<E> {
     fn unheld_local(&self, local: Self::Local) {
         if let Local::MergeAsks { left, at, .. } = &local {
             return self.merge_without_core(*left, *at);
+        }
+        if let &Local::InstallAsks { right, range, from } = &local {
+            let held = false;
+            return self.snaps.push(SnapJob::CoreOf {
+                right,
+                range,
+                from,
+                held,
+            });
         }
         if let Local::Request {
             range,
@@ -2287,6 +2350,16 @@ impl<E: Environment> Host for ServerHost<E> {
                 return Some(Input::Applied(index));
             }
             Local::RangeAdded { .. } => return None,
+            // D-276
+            Local::Stalled {
+                range,
+                index,
+                incarnation,
+            } => {
+                let store = lock(&self.stores).get(&range).cloned();
+                let same = store.is_some_and(|store| store.incarnation() == incarnation);
+                return same.then_some(Input::Stalled { index });
+            }
             // D-262
             Local::RemovalVerified(proof) => {
                 let range = proof.candidate.descriptor.range;
@@ -2296,6 +2369,7 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::RemovalAppended { .. }
             | Local::CollectionFinished { .. }
             | Local::MergeAsks { .. }
+            | Local::InstallAsks { .. }
             | Local::MergeFinished { .. } => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
@@ -2412,7 +2486,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 held.get(&range)
                     .filter(|own| {
                         !own.contains(key)
-                            || own.state.is_subsumed()
+                            || merge::is_closed(own, self.range_variants)
                             || (fence && once::is_fenced(own, &request.command, generation))
                     })
                     .map(|own| descriptors_for(&held, Some(own), key))
@@ -2451,7 +2525,12 @@ impl<E: Environment> Host for ServerHost<E> {
                 if core.role() == Role::Leader
                     && !self.may_change(range, state.begin, core)
                     && !(matches!(request.command, Command::Transfer { .. })
-                        && self.range_variants.contains(RangeVariant::MergesByHand)) =>
+                        && self.range_variants.contains(RangeVariant::MergesByHand))
+                    // `ChangeWhileFrozen` (§10) takes a change, and no hand-over.
+                    && (matches!(request.command, Command::Transfer { .. })
+                        || !self
+                            .range_variants
+                            .contains(RangeVariant::ChangeWhileFrozen)) =>
             {
                 drop(state);
                 let own = lock(&self.descriptors)
@@ -2849,6 +2928,19 @@ impl<E: Environment> Host for ServerHost<E> {
         if let Local::MergeAsks { right, left, at } = local {
             return self.hold_to_merge(*right, *left, *at);
         }
+        // The answer goes behind what the `apply` task owes the replica still, as a collection does.
+        // D-272
+        if let &Local::InstallAsks { right, range, from } = local {
+            self.jobs.push(ApplyJob {
+                range: right,
+                work: ApplyWork::HeldForInstall { range, from },
+            });
+            self.env.trace(TraceEvent::RangeCollectionHeld {
+                server: self.id.0,
+                range: right.get(),
+            });
+            return CoreWork::Hold(HeldFor::Merge);
+        }
         let ended = match local {
             Local::CollectionFinished { range, result } => Some((range, result, HeldFor::Removal)),
             Local::MergeFinished { range, result } => Some((range, result, HeldFor::Merge)),
@@ -2912,8 +3004,13 @@ impl<E: Environment> Host for ServerHost<E> {
             // of the configuration, and only answers its answers. Holding out for that
             // entry to apply would keep such a replica for good.
             // D-166: the proof rests on what the leader held, and not on this log.
+            //
+            // Nor is a replica that stands still at a merge waited for. It applies nothing of
+            // what is committed from there on, and once the range has left it out no snapshot
+            // comes to bring it past that. A split behind the merge was asked for above.
+            // D-276
             if core.role() != Role::Leader
-                && core.commit() <= core.applied()
+                && (core.commit() <= core.applied() || core.stalled())
                 && self
                     .quiet
                     .as_ref()
@@ -2944,6 +3041,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 self.snaps.push(SnapJob::SplitFirst {
                     range: *range,
                     from: *from,
+                    stands_still: core.stalled(),
                 });
                 CoreWork::Step
             }
@@ -3180,7 +3278,8 @@ impl<E: Environment> Host for ServerHost<E> {
                 ..
             } => {
                 *local = now_nanos(&self.env);
-                *mine = incarnation;
+                // D-276: a replica that stands still at a merge answers as one with no store.
+                *mine = if *mine == NO_STORE { 0 } else { incarnation };
             }
             Message::InstallSnapshotResponse {
                 incarnation: mine, ..
@@ -3264,6 +3363,12 @@ impl<E: Environment> Host for ServerHost<E> {
                 } else {
                     (bytes, open)
                 };
+                // A node whose replica stands still at a merge waits for a split only while the
+                // answer names it.
+                // D-276
+                let open = open
+                    .map(|record| open_splits::still_open(record, &self.stores, &self.marks))
+                    .transpose()?;
                 let descriptor = bytes.clone().map(RangeDescriptor::decode).transpose()?;
                 let server = self.id.0;
                 let generation = descriptor.as_ref().map(|d| d.generation);
@@ -3380,7 +3485,7 @@ impl<E: Environment> Host for ServerHost<E> {
             drop(version);
             let encoded = user_key(&key);
             if let Some(own) = descriptor
-                && (!own.contains(&encoded) || own.state.is_subsumed())
+                && (!own.contains(&encoded) || merge::is_closed(&own, self.range_variants))
             {
                 let descriptors = descriptors_for(&lock(&self.descriptors), Some(&own), &encoded);
                 let waiting = self
@@ -4433,6 +4538,15 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     self.local.push(Local::MergeAsks { right, left, at });
                     return;
                 }
+                (_, ApplyWork::HeldForInstall { range: by, from }) => {
+                    self.snaps.push(SnapJob::CoreOf {
+                        right: range,
+                        range: by,
+                        from,
+                        held: true,
+                    });
+                    return;
+                }
                 (None, _) => return,
                 // D-267
                 (_, ApplyWork::PastTheMerge) => return self.goes_on(range),
@@ -4472,10 +4586,12 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 }
                 if entry.index != applied + 1 {
                     // The entry that failed has said why, and that is the reason. The merge behind
-                    // it would only say that an entry is missing.
-                    // D-267
+                    // it would only say that an entry is missing. The replica stands still at the
+                    // one that failed: an install that ends between the two has that one, and its
+                    // core names the merge again.
+                    // D-267, D-276
                     if merges && self.failed_before(range, &store) {
-                        self.stands_still_at(range, entry.index, &store);
+                        self.stands_still_at(range, applied + 1, &store);
                         return;
                     }
                     self.env.trace(TraceEvent::RaftServerFailed {
@@ -4538,7 +4654,9 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         };
                         held.and_then(|bytes| RangeDescriptor::decode(bytes).ok())
                             .filter(|own| {
-                                !own.contains(&encoded) || own.state.is_subsumed() || fenced(own)
+                                !own.contains(&encoded)
+                                    || merge::is_closed(own, self.range_variants)
+                                    || fenced(own)
                             })
                     }
                     _ => None,
@@ -4716,7 +4834,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         // entry, and what comes behind it does not apply.
                         // D-267
                         Ok(None) => {
-                            self.stands_still_at(range, entry.index, &store);
+                            self.stalls_at(range, entry.index, &store);
                             return;
                         }
                         // Where a core is held for the entry, the `raft` task waits for the word
@@ -5551,9 +5669,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         id_block,
         refill_at,
         merge_wait,
+        merge_without,
         node: node_variants,
         range_variants,
         rebalance,
+        trace_rounds,
     } = config;
     // D-169: every core of this server is built from this configuration, at a start, at an
     // install and at a split.
@@ -5645,7 +5765,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // each with the range it is from (D-098, D-209).
     let meta_answers: Queue<RangedResponse> = Queue::new();
     let meta_jobs = Queue::new();
-    let merges = Merges::new(listen, merge_wait);
+    let merges = Merges::new(listen, merge_wait, merge_without);
     let silence = Duration::from_nanos(
         raft.tick_nanos
             .saturating_mul(raft.election_ticks.1)
@@ -6231,6 +6351,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         };
         cores.share_addresses(named, read_those_held);
     }
+    // D-270: a stream outlives the office that opened it.
+    let offices = cores.offices();
+    cores.share_joins(JoinLookup::new(
+        merges.clone(),
+        descriptors.clone(),
+        range_variants,
+    ));
     let host = ServerHost {
         marks: marks.clone(),
         env: env.clone(),
@@ -6360,7 +6487,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             raft: raft.clone(),
             sock: sock.clone(),
             stores: stores.clone(),
-            replicas,
+            replicas: replicas.clone(),
             local: local.clone(),
             snaps: snaps.clone(),
             engine_dir: engine.dir.clone(),
@@ -6434,8 +6561,10 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             installing,
         );
         task.peer_lookup = Some(peer_lookup);
+        task.offices = Some(offices);
         task.quiet = Some(quiet);
         task.marks = marks;
+        task.replicas = replicas;
         task.base_dir = base_dir;
         async move {
             task.run().await;
@@ -6454,7 +6583,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         cores,
         Outbox::new(),
         host,
-    );
+    )
+    .tracing_rounds(trace_rounds);
     let ran = node.raft(&inbox, &local).await;
     jobs.close();
     answers.close();
@@ -6489,15 +6619,9 @@ async fn generations<E: Environment>(
     env: &E,
     base: &Path,
 ) -> io::Result<(Vec<Candidate>, Vec<(RangeId, Mark)>)> {
-    let directory = crate::collection::inventory_dir(base);
-    let listed = match env.fs().read_dir(directory).await {
-        Ok(listed) => listed,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(error) => return Err(error),
-    };
     let mut marked = Vec::new();
     let mut candidates = Vec::new();
-    for entry in listed {
+    for entry in crate::collection::beside(env, base).await? {
         // A listing hands back names, not paths: the parent is put back on, or the
         // marker below would be read from wherever a relative name happened to land.
         let Some(name) = entry.file_name() else {
@@ -7967,6 +8091,7 @@ mod tests {
                 excluded_at: descriptor.generation + 1,
                 seq: 1,
                 open: Vec::new(),
+                heir: None,
                 candidate: RemovalCandidate {
                     node: host.id,
                     incarnation: lock(&host.stores)[&range].incarnation(),
@@ -8101,7 +8226,7 @@ mod tests {
             office: None,
             switching: Arc::default(),
             votes: None,
-            merges: Merges::new(client_addr(), None),
+            merges: Merges::new(client_addr(), None, None),
         }
     }
 
@@ -9610,6 +9735,197 @@ mod tests {
         );
     }
 
+    /// Three nodes of many ranges, whose disks refuse their logs one write each, or one sync. Each
+    /// stops with that error and starts again, by itself or after a loss of power, and none stops
+    /// for another reason. Then all lose power at once, and every write that was acknowledged is
+    /// read, whether before the refusals or after them.
+    ///
+    /// Where an apply met the refusal, the node goes on until it has to write again. The last of
+    /// the three, alone, has nothing to write before the others are back.
+    // D-275: the first write or sync that fails ends the log.
+    #[test]
+    fn nodes_whose_disks_refuse_a_write_of_the_log_stop_and_keep_what_they_acknowledged() {
+        use ananke_env::NodeId;
+        use ananke_env::sim::{Refused, Sim, SimConfig};
+
+        type Answers = Arc<Mutex<BTreeMap<u64, Outcome>>>;
+        let at = |id: u64| SocketAddr::from(([10, 0, 0, id as u8], 7000));
+        let key = |n: u64| Bytes::from(format!("k{n}"));
+        // Asks whoever leads range 2 for one command after the other. A follower leaves a read
+        // without an answer, so after a while the next server is asked.
+        let ask = |sim: &Sim, node: NodeId, client: u64, commands: Vec<(u64, Command)>| {
+            let (env, answers) = (sim.env(node), Answers::default());
+            let log = answers.clone();
+            env.clone().spawn("client", async move {
+                let sock = env.net().bind(at(client)).await.expect("bound");
+                let mut target = 1;
+                for (seq, command) in commands {
+                    let request = RangedRequest {
+                        range: RangeId(2),
+                        generation: FIRST_GENERATION,
+                        request: Request {
+                            client,
+                            seq,
+                            command,
+                        },
+                    };
+                    loop {
+                        sock.send(at(target), request.encode()).await.expect("sent");
+                        let answer = pin!(async {
+                            loop {
+                                let (_, bytes) = sock.recv().await.expect("an answer");
+                                let answer = RangedResponse::decode(bytes).expect("a response");
+                                if answer.response.seq == seq {
+                                    break answer.response.reply;
+                                }
+                            }
+                        });
+                        let late = pin!(env.clock().sleep(Duration::from_millis(100)));
+                        match race(&env, answer, late).await {
+                            Either::Left(Reply::Outcome(outcome)) => {
+                                log.lock().expect("the log").insert(seq, outcome);
+                                break;
+                            }
+                            Either::Left(Reply::NotLeader { leader: Some(id) }) => target = id.0,
+                            _ => target = target % 3 + 1,
+                        }
+                        env.clock().sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            });
+            answers
+        };
+        let run_of = |seed: u64, refused: Refused, power: bool| {
+            let mut sim = Sim::new(SimConfig::new(seed));
+            let nodes = [1, 2, 3].map(|id: u64| (id, sim.add_node()));
+            let clients = sim.add_node();
+            let stopped: Arc<Mutex<Vec<(u64, String)>>> = Arc::default();
+            let start = |sim: &mut Sim, which: &[(u64, NodeId)]| {
+                for &(id, node) in which {
+                    sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(3));
+                    let config = ServerConfig {
+                        id: ServerId(id),
+                        listen: at(id),
+                        servers: [1, 2, 3].map(|id| (ServerId(id), at(id))).to_vec(),
+                        ranges: vec![Range {
+                            id: RangeId(2),
+                            start: Bytes::from_static(b"a"),
+                            end: Bytes::from_static(b"z"),
+                        }],
+                        bootstrap: [1, 2, 3].map(ServerId).to_vec(),
+                        raft: RaftConfig::default(),
+                        engine: EngineConfig::new(PathBuf::from("/n")),
+                        inbox_bytes: 1 << 20,
+                        snapshot_cap: 4,
+                        id_block: 8,
+                        refill_at: 2,
+                        merge_wait: None,
+                        merge_without: None,
+                        node: NodeVariants::correct(),
+                        range_variants: RangeVariants::correct(),
+                        rebalance: None,
+                        trace_rounds: false,
+                    };
+                    let (env, stopped) = (sim.env(node), stopped.clone());
+                    env.clone().spawn("node", async move {
+                        let error = run(env, config).await.expect_err("its socket stays open");
+                        let of = (id, error.to_string());
+                        stopped.lock().expect("those that stopped").push(of);
+                    });
+                }
+                // Each range elects its leader.
+                sim.run_for(Duration::from_secs(1));
+            };
+            let again = |sim: &mut Sim, which: &[(u64, NodeId)]| {
+                for &(_, node) in which {
+                    if power {
+                        sim.crash(node);
+                    } else {
+                        sim.kill(node);
+                    }
+                    sim.restart(node);
+                }
+                start(sim, which);
+            };
+            let puts = |client: u64| {
+                let put = |n| {
+                    let (key, value) = (key(n), key(n));
+                    (n, Command::Put { key, value })
+                };
+                (1_000 * client..).take(60).map(put).collect::<Vec<_>>()
+            };
+            start(&mut sim, &nodes);
+            let answers = [4, 5].map(|client| ask(&sim, clients, client, puts(client)));
+            let acknowledged = || -> Vec<u64> {
+                let of = |log: &Answers| log.lock().expect("the log").keys().copied().collect();
+                answers.iter().flat_map::<Vec<u64>, _>(of).collect()
+            };
+            sim.run_for(Duration::from_micros(300_000 + 370 * seed));
+            let before = acknowledged().len();
+            for (_, node) in nodes {
+                let log: fn(&Path) -> bool = |path| path.extension() == Some("wal".as_ref());
+                sim.env(node).fs().refuse_next(refused, log);
+            }
+            sim.run_for(Duration::from_secs(1));
+            let has_stopped = |id: u64| {
+                let stopped = stopped.lock().expect("those that stopped");
+                stopped.iter().any(|(stopped, _)| *stopped == id)
+            };
+            let (first, rest): (Vec<_>, Vec<_>) =
+                nodes.into_iter().partition(|&(id, _)| has_stopped(id));
+            again(&mut sim, &first);
+            again(&mut sim, &rest);
+            sim.run_for(Duration::from_secs(1));
+            for (_, node) in nodes {
+                sim.crash(node);
+                sim.restart(node);
+            }
+            // The clients that write end here.
+            sim.crash(clients);
+            sim.restart(clients);
+            start(&mut sim, &nodes);
+            let written = acknowledged();
+            let gets = written.iter().map(|&n| (n, Command::Get { key: key(n) }));
+            let read = ask(&sim, clients, 6, gets.collect());
+            for _ in 0..40 {
+                if read.lock().expect("the log").len() < written.len() {
+                    sim.run_for(Duration::from_secs(1));
+                }
+            }
+            let read = read.lock().expect("the log");
+            let there = |n: u64| Some(Outcome::Value(Some(key(n))));
+            let gone: Vec<(u64, Option<Outcome>)> = written
+                .iter()
+                .map(|&n| (n, read.get(&n).cloned()))
+                .filter(|(n, found)| *found != there(*n))
+                .collect();
+            let mut stopped = stopped.lock().expect("those that stopped").clone();
+            stopped.sort();
+            (stopped, rest.len(), before, written.len(), gone)
+        };
+        let mut later = 0;
+        for seed in 0..4 {
+            for (refused, what) in [
+                (Refused::Write { kept: 0 }, "write"),
+                (Refused::Write { kept: 30 }, "write"),
+                (Refused::Sync { kept: 0 }, "sync"),
+                (Refused::Sync { kept: 1 }, "sync"),
+            ] {
+                for power in [false, true] {
+                    let of = format!("seed {seed}, {refused:?}, power lost: {power}");
+                    let (stopped, went_on, before, written, gone) = run_of(seed, refused, power);
+                    println!("{of}: {went_on} went on, {before} written before, {written} in all");
+                    let refusal = format!("the disk refused the {what}");
+                    assert_eq!(stopped, [1, 2, 3].map(|id| (id, refusal.clone())), "{of}");
+                    assert!(before > 10 && written > 2 * before, "{of}: {written}");
+                    assert!(gone.is_empty(), "{of}: of {written} are gone {gone:?}");
+                    later += went_on;
+                }
+            }
+        }
+        println!("{later} of 96 nodes went on until the others were back");
+    }
+
     /// A grant that went back to where a request came from counts for the server that its frame
     /// names, and for no other (SHARD.md §5; D-230). Server 1 stands for election, and server 3
     /// grants it each vote: in a frame for server 1, and then in a frame for server 2, as it comes
@@ -9639,9 +9955,11 @@ mod tests {
                 id_block: 8,
                 refill_at: 2,
                 merge_wait: None,
+                merge_without: None,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
                 rebalance: None,
+                trace_rounds: false,
             };
             let mut sim = Sim::new(SimConfig::new(7));
             let (node, other) = (sim.add_node(), sim.add_node());
@@ -10040,7 +10358,7 @@ mod tests {
             office: None,
             switching: Arc::default(),
             votes: None,
-            merges: Merges::new(client_addr(), None),
+            merges: Merges::new(client_addr(), None, None),
         };
         // The store half of the guard: Q's store in place and no descriptor of Q, a state
         // neither a split's apply nor an install passes through.
@@ -10270,7 +10588,7 @@ mod tests {
             office: None,
             switching: Arc::default(),
             votes: None,
-            merges: Merges::new(client_addr(), None),
+            merges: Merges::new(client_addr(), None, None),
         };
         let ask = |core: &Raft, seq: u64| -> Asked {
             let input = host.local_input(

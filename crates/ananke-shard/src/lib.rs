@@ -88,6 +88,7 @@ pub mod merge;
 pub mod meta;
 pub mod movement;
 pub mod node;
+mod offices;
 pub mod once;
 mod open_splits;
 pub mod outbox;

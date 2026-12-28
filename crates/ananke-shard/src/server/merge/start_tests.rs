@@ -12,6 +12,8 @@ use super::super::collection_tests::{at, servers};
 use super::super::*;
 use crate::collection::NEVER;
 
+mod ended;
+
 const L: RangeId = RangeId(2);
 const R: RangeId = RangeId(3);
 
@@ -33,6 +35,20 @@ fn span(id: RangeId, start: &'static [u8], end: &'static [u8]) -> Range {
 
 /// Runs server `id` on `node` until it is stopped.
 fn starts(sim: &mut Sim, node: NodeId, id: u64, made: Made) {
+    starts_with(sim, node, id, made, RaftConfig::default());
+}
+
+fn starts_with(sim: &mut Sim, node: NodeId, id: u64, made: Made, raft: RaftConfig) {
+    starts_under(sim, node, id, (made, raft), RangeVariants::correct());
+}
+
+fn starts_under(
+    sim: &mut Sim,
+    node: NodeId,
+    id: u64,
+    (made, raft): (Made, RaftConfig),
+    range_variants: RangeVariants,
+) {
     let env = sim.env(node);
     let ranges = match made {
         Made::ByConfiguration => vec![span(L, b"k0", b"k5"), span(R, b"k5", b"k9")],
@@ -45,16 +61,18 @@ fn starts(sim: &mut Sim, node: NodeId, id: u64, made: Made) {
             servers: [1, 2, 3].map(|id| (ServerId(id), at(id))).to_vec(),
             ranges,
             bootstrap: servers(&[1, 2, 3]),
-            raft: RaftConfig::default(),
+            raft,
             engine: EngineConfig::new(PathBuf::from("/n1")),
             inbox_bytes: 1 << 20,
             snapshot_cap: 4,
             id_block: 8,
             refill_at: 2,
             merge_wait: None,
+            merge_without: None,
             node: NodeVariants::correct(),
-            range_variants: RangeVariants::correct(),
+            range_variants,
             rebalance: None,
+            trace_rounds: false,
         };
         run(env, config).await.expect("the node runs");
     });
@@ -66,8 +84,9 @@ fn crashes(sim: &mut Sim, node: NodeId) {
 }
 
 /// The disk just before the entry: L is `Merging` and has the `Merge` last in its log, and R is
-/// frozen at all that it has applied and has the record of an attempt that ended.
-async fn into_the_attempt(env: SimEnv, made: Made) {
+/// frozen at all that it has applied and has the record of an attempt that ended. A node that is not to
+/// hear of the entry has it not in its log.
+async fn into_the_attempt(env: SimEnv, made: Made, hears: bool) {
     let config = EngineConfig::new(PathBuf::from("/n1"));
     let opened = RaftStore::open_dir(env, config, KeyPrefix::group(L.get())).await;
     let (left, had) = opened.expect("L's store opens");
@@ -126,7 +145,9 @@ async fn into_the_attempt(env: SimEnv, made: Made) {
         compact_to: None,
         settled: false,
     };
-    left.persist(&last).await.expect("a persist");
+    if hears {
+        left.persist(&last).await.expect("a persist");
+    }
     let mut state = WriteBatch::new();
     state.put(key, of_l.encode());
     state.put(right.prefix().descriptor_key(), of_r.encode());
@@ -138,6 +159,16 @@ async fn into_the_attempt(env: SimEnv, made: Made) {
 /// Three nodes that have the entry in their logs and are down, on disks whose every operation takes
 /// a millisecond or two. The fourth has a store and runs no server: see [`crash_at`].
 fn before_the_entry(made: Made) -> (Sim, [NodeId; 3], NodeId) {
+    before_the_entry_with(made, &RaftConfig::default(), true)
+}
+
+/// [`before_the_entry`], with cores as `raft` says. Where `first_hears` is not set, the first node has
+/// no such entry in its log.
+fn before_the_entry_with(
+    made: Made,
+    raft: &RaftConfig,
+    first_hears: bool,
+) -> (Sim, [NodeId; 3], NodeId) {
     let mut config = SimConfig::new(5);
     config.fs.latency_min = Duration::from_millis(1);
     config.fs.latency_max = Duration::from_millis(2);
@@ -150,15 +181,18 @@ fn before_the_entry(made: Made) -> (Sim, [NodeId; 3], NodeId) {
         let opened = RaftStore::open_dir(env, config, KeyPrefix::group(L.get())).await;
         opened.expect("a store opens");
     });
-    all_start(&mut sim, nodes, made);
+    for (node, id) in nodes.into_iter().zip(1..) {
+        starts_with(&mut sim, node, id, made, raft.clone());
+    }
     sim.run_for(Duration::from_secs(5));
     for node in nodes {
         crashes(&mut sim, node);
     }
     for node in nodes {
         let env = sim.env(node);
+        let hears = first_hears || node != nodes[0];
         env.clone()
-            .spawn("the attempt", into_the_attempt(env, made));
+            .spawn("the attempt", into_the_attempt(env, made, hears));
     }
     sim.run_for(Duration::from_secs(1));
     for node in nodes {

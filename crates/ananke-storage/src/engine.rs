@@ -192,6 +192,11 @@ pub enum Variant {
     /// for it, though nothing was lost.
     // D-266: the log is synced through what a manifest names as flushed.
     FlushAheadOfTheLog,
+    /// An open goes by the `CURRENT` that it reads, and removes what that does not list,
+    /// without a sync of the directory first. A process that was killed between the rename and
+    /// that sync leaves a `CURRENT` that a loss of power still takes back.
+    // D-275: an open makes durable what it goes by.
+    OpenTrustsItsDirectory,
 }
 
 /// How to open an [`Engine`].
@@ -683,9 +688,10 @@ pub(crate) struct Shared<E: Environment> {
 pub enum OpenRefused {
     /// `CURRENT` exists but cannot be read: torn, or a bit flipped.
     CurrentUnreadable,
-    /// `CURRENT` is missing while manifests or tables are on disk: a checkpoint
-    /// written only part way, or a store damaged past recognition. Every store has
-    /// a `CURRENT` from its first open on.
+    /// `CURRENT` is missing while manifests, tables or segments of the log are on disk: a
+    /// checkpoint written only part way, or a store damaged past recognition. Every store has
+    /// a `CURRENT` from the end of its first open on. One whose first open was cut short is not
+    /// refused: it begins again.
     CurrentMissing,
     /// The manifest `CURRENT` names cannot be read.
     ManifestUnreadable(u64),
@@ -717,7 +723,7 @@ impl std::fmt::Display for OpenRefused {
             OpenRefused::CurrentMissing => {
                 write!(
                     f,
-                    "CURRENT is missing while manifests or tables are on disk"
+                    "CURRENT is missing while manifests, tables or segments are on disk"
                 )
             }
             OpenRefused::ManifestUnreadable(n) => {
@@ -927,6 +933,41 @@ async fn read_manifest<E: Environment>(
         .and_then(|bytes| Manifest::decode(&bytes).ok()))
 }
 
+/// Whether a store without a `CURRENT`, whose directory holds `names`, was never open: its first
+/// open was cut short, by a crash or a kill, before that name was there.
+///
+/// The first open writes the first manifest, which is the empty state, then `CURRENT`, and syncs
+/// the directory. Only then does it begin the log, and only with a log can a store take a write.
+/// So without a `CURRENT` such an open leaves no segment and no table, and at most the first
+/// manifest, whole or not. Nothing was acknowledged there, and the store begins again. Whatever
+/// else lacks its `CURRENT` was a store, or was to be one that holds something: a checkpoint
+/// writes its tables first, and its manifest says what they hold.
+// D-275
+async fn never_open<E: Environment>(env: &E, dir: &Path, names: &[PathBuf]) -> io::Result<bool> {
+    let first = Manifest {
+        number: 1,
+        ..Manifest::empty()
+    };
+    for name in names {
+        if manifest::sst_of(name).is_some() || crate::wal::segment_of(name).is_some() {
+            return Ok(false);
+        }
+        let Some(number) = manifest::manifest_of(name) else {
+            continue;
+        };
+        if number != first.number {
+            return Ok(false);
+        }
+        if read_manifest(env, dir, number)
+            .await?
+            .is_some_and(|whole| whole != first)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Opens and checks whole every table `manifest` lists, and compares it with its entry
 /// there: the readers of those that are on disk, intact and the ones listed, and the
 /// rest, reported as dropped with what was wrong when `report` is set.
@@ -1014,7 +1055,13 @@ impl<E: Environment> Engine<E> {
         let fs = env.fs();
         let dir = config.dir.clone();
         fs.create_dir_all(&dir).await?;
-        let names = fs.read_dir(&dir).await?;
+        // A process that was killed between a rename and the sync of the directory leaves a
+        // `CURRENT` that is not on the disk yet. This open goes by it, and removes what it does
+        // not list. The files that it names were synced before it (D-275).
+        if config.variant != Variant::OpenTrustsItsDirectory {
+            fs.sync_left_behind(&dir).await?;
+        }
+        let mut names = fs.read_dir(&dir).await?;
         let manifests: BTreeSet<u64> = names
             .iter()
             .filter_map(|n| manifest::manifest_of(n))
@@ -1040,13 +1087,27 @@ impl<E: Environment> Engine<E> {
         if current_bytes.is_none() {
             // A fresh store gets its first manifest, the empty state, and CURRENT
             // naming it, so that from here on a missing CURRENT is damage: a
-            // checkpoint written only part way, or a store past recognition.
-            if !manifests.is_empty() || !sst_files.is_empty() {
+            // checkpoint written only part way, or a store past recognition. Unless
+            // the first open itself was cut short before CURRENT had its name.
+            if !never_open(&env, &dir, &names).await? {
                 let refused = OpenRefused::CurrentMissing;
                 env.trace(TraceEvent::OpenRefused {
                     reason: refused.to_string(),
                 });
                 return Err(refused.into_io());
+            }
+            // What that open left is written anew, whole or not: a process that was
+            // killed may not have synced it (D-275).
+            let mut left: Vec<PathBuf> =
+                manifests.iter().map(|&n| manifest_path(&dir, n)).collect();
+            let tmp = |name: &PathBuf| name.as_path() == Path::new("CURRENT.tmp");
+            if names.iter().any(tmp) {
+                left.push(current_tmp_path(&dir));
+                names.retain(|name| !tmp(name));
+            }
+            for path in left {
+                fs.remove_file(&path).await?;
+                env.trace(TraceEvent::OrphanRemoved { path });
             }
             manifest.number = 1;
             write_manifest_in(&env, &dir, &manifest, false).await?;
@@ -1262,6 +1323,10 @@ impl<E: Environment> Engine<E> {
     /// written, and the next synced write, rotation or close makes it durable, so a
     /// crash before then loses it though it was acknowledged and read (D-024). An
     /// empty batch still takes a number.
+    ///
+    /// The first write that the disk refuses is the engine's last: it and every later one get the
+    /// error, and no read sees them. They may be there or not after the next open, the oldest
+    /// first (D-275).
     pub fn write(&self, batch: WriteBatch, sync: bool) -> Write<E> {
         let ops = batch.ops;
         let payload = encode_batch(&ops);
@@ -1439,9 +1504,11 @@ impl<E: Environment> Engine<E> {
     /// exist or must be empty, as a store of its own: a copy of every table in
     /// service, one table of what the memtables hold at that version, a manifest
     /// listing them, and `CURRENT`, each synced, in that order. A crash leaves either
-    /// a complete checkpoint or one without `CURRENT`, which `open` refuses. A fresh
-    /// [`Engine::open`] on `dir` is the store at that version (SPEC §2.7, D-024).
-    /// Holds the turnstile, so no flush or compaction runs meanwhile.
+    /// a complete checkpoint or one without `CURRENT`, which `open` refuses, unless it
+    /// lists no table and its manifest is torn or that of an empty store. Then it held
+    /// nothing, and `open` begins an empty store. A fresh [`Engine::open`] on `dir` is
+    /// the store at that version (SPEC §2.7, D-024). Holds the turnstile, so no flush or
+    /// compaction runs meanwhile.
     ///
     /// # Errors
     ///
@@ -1532,8 +1599,9 @@ impl<E: Environment> Engine<E> {
     /// key order, then a manifest listing them and `CURRENT`, each synced in that
     /// order. Deleted keys leave nothing: the checkpoint is the span's state, not its
     /// history. A crash leaves either a complete checkpoint or one without
-    /// `CURRENT`, which `open` and [`open_span_source`](Self::open_span_source)
-    /// refuse. Holds the turnstile, as [`checkpoint`](Self::checkpoint) does.
+    /// `CURRENT`. [`open_span_source`](Self::open_span_source) refuses that, and `open`
+    /// does too unless it held nothing, as with [`checkpoint`](Self::checkpoint).
+    /// Holds the turnstile, as that does.
     ///
     /// # Errors
     ///
@@ -2094,7 +2162,11 @@ impl<E: Environment> Shared<E> {
     }
 
     /// Applies every pending write up to and including `seq`, oldest first: the log
-    /// acknowledged `seq`, so all of them are durable.
+    /// acknowledged `seq`, so it wrote all of them, and synced those that asked for it.
+    ///
+    /// None of them was refused. The log ends with its first failure, so it numbers a write that
+    /// it refuses behind every one that it acknowledges (D-275). A refused one stays pending for as
+    /// long as the engine lives, and no read sees it.
     fn apply_through(&self, seq: Seq) {
         // PROPOSED(D-054): one applier at a time, so the pop order is the apply order.
         let _order = lock(&self.apply_order);

@@ -28,7 +28,7 @@ use ananke_env::{RecoveredAs, TraceEvent};
 use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction, Variant, Variants};
 use ananke_raft::invariants;
 use ananke_raft::message::Message;
-use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId};
+use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use bytes::Bytes;
 
 fn s(n: u64) -> ServerId {
@@ -155,7 +155,9 @@ impl Group {
                     match &mut message {
                         Message::AppendEntries { sent, .. } => *sent = self.now,
                         Message::AppendEntriesResponse { incarnation, .. } => {
-                            *incarnation = self.incarnation(id);
+                            // D-276: a replica that stalled answers as one with no store.
+                            let none = *incarnation == ananke_raft::message::NO_STORE;
+                            *incarnation = if none { 0 } else { self.incarnation(id) };
                         }
                         _ => {}
                     }
@@ -4689,4 +4691,259 @@ fn an_entry_that_is_gone_from_its_proposers_log_can_commit_after_a_move() {
     group.settle_where(|from, to, _| pair.contains(&from) && pair.contains(&to));
     assert_eq!(at_w(&group, [3, 4]), [Some(term); 2]);
     assert!(group.commit(s(4)) >= w, "W is committed");
+}
+
+/// Servers 1 to 3 of a group whose log was never compacted, with three writes in it that
+/// everybody has. Server 1 leads and has applied them.
+// D-276
+fn written_and_never_compacted() -> Group {
+    let mut group = Group::new(
+        &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3]), (4, &[])],
+        Variant::Correct,
+    );
+    group.elect(s(1));
+    group.settle();
+    for command in ["a", "b", "c"] {
+        group.propose(s(1), command);
+    }
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    group.apply_committed(s(1));
+    group
+}
+
+/// Has `id` stand still before the last entry that the leader has committed.
+fn stall(group: &mut Group, id: u64) -> Index {
+    let index = group.commit(s(1));
+    group.step(s(id), Input::Applied(index - 1));
+    group.step(s(id), Input::Stalled { index });
+    index
+}
+
+/// A follower stalls, the leader's log reaches down to index 1, and nobody writes. The leader feeds
+/// it a snapshot after a few round trips. It is not asked for the same entries without an end. Its
+/// log, its term and its vote stay.
+// D-276
+#[test]
+fn a_stalled_replica_is_fed_a_snapshot_by_a_leader_that_has_every_entry() {
+    let mut group = written_and_never_compacted();
+    let core = &group.cores[&s(3)];
+    let before = (core.log().to_vec(), core.term(), core.vote());
+    stall(&mut group, 3);
+    group.asked.clear();
+    group.tick(s(1), 4);
+    let mut trips = 0;
+    while group.deliver_where(&|_, _, _| true) {
+        trips += 1;
+        assert!(trips < 20, "the same entries go round without an end");
+    }
+    assert!(
+        group.asked.contains(&(s(1), SnapshotAction::Take)),
+        "the leader never takes a snapshot for it: {:?}",
+        group.asked
+    );
+    let (index, term) = (group.cores[&s(1)].applied(), group.cores[&s(1)].term());
+    group.step(s(1), Input::SnapshotTaken { index, term });
+    group.tick(s(1), 4);
+    group.settle();
+    let install = SnapshotAction::Install {
+        to: s(3),
+        index,
+        term,
+    };
+    assert!(group.asked.contains(&(s(1), install)), "{:?}", group.asked);
+    let core = &group.cores[&s(3)];
+    assert_eq!((core.log().to_vec(), core.term(), core.vote()), before);
+}
+
+/// A stalled replica grants no vote and no pre-vote that the same replica grants while it applies,
+/// and it does not stand, however long it hears nobody. A word about an entry that it has applied
+/// says nothing.
+// D-276
+#[test]
+fn a_stalled_replica_grants_no_vote_and_does_not_stand() {
+    for stalls in [false, true] {
+        let mut group = written_and_never_compacted();
+        let index = group.commit(s(1));
+        if stalls {
+            stall(&mut group, 3);
+        } else {
+            group.step(s(3), Input::Applied(index));
+            group.step(s(3), Input::Stalled { index });
+        }
+        assert_eq!(group.cores[&s(3)].stalled(), stalls);
+        let min = group.cores[&s(3)].config().election_ticks.0;
+        group.tick(s(3), min);
+        group.events.clear();
+        let (last_index, last_term) = (index + 1, group.cores[&s(1)].term() + 1);
+        for (term, pre) in [(last_term, true), (last_term, false)] {
+            let message = if pre {
+                Message::PreVote {
+                    term,
+                    last_index,
+                    last_term,
+                }
+            } else {
+                Message::RequestVote {
+                    term,
+                    last_index,
+                    last_term,
+                    transfer: false,
+                }
+            };
+            let now = group.now;
+            group.step(
+                s(3),
+                Input::Message {
+                    from: s(2),
+                    message,
+                    now,
+                },
+            );
+        }
+        let votes: Vec<bool> = group
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                TraceEvent::RaftVote {
+                    server: 3, granted, ..
+                } => Some(*granted),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(votes, [!stalls, !stalls]);
+        group.tick(s(3), 200);
+        let stands = group.cores[&s(3)].role() != Role::Follower;
+        assert_eq!(stands, !stalls, "it stands");
+    }
+}
+
+/// A leader that stalls has another voter take over. Where nobody can hear it, it steps down after
+/// the shortest election timeout, and not before.
+// D-276
+#[test]
+fn a_leader_that_stalls_gives_its_lead_up() {
+    let mut group = written_and_never_compacted();
+    let index = group.commit(s(1));
+    group.propose(s(1), "d");
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    group.step(s(1), Input::Stalled { index: index + 1 });
+    group.settle();
+    let leads = |group: &Group| [1, 2, 3].map(|n| group.cores[&s(n)].role() == Role::Leader);
+    assert_eq!(
+        leads(&group),
+        [false, true, false],
+        "server 2 took over at once"
+    );
+
+    let mut group = written_and_never_compacted();
+    let min = group.cores[&s(1)].config().election_ticks.0;
+    let index = group.commit(s(1)) + 1;
+    group.step(s(1), Input::Stalled { index });
+    group.tick(s(1), min - 1);
+    assert_eq!(group.cores[&s(1)].role(), Role::Leader);
+    group.tick(s(1), 1);
+    assert_eq!(group.cores[&s(1)].role(), Role::Follower);
+}
+
+/// Server 1 of three takes on 2 and 4 in a range whose last merge has the generation 7, and 4
+/// catches up with the log. Gives back the change's name.
+// D-276
+fn waits_for_the_merge(group: &mut Group, voters: &[u64]) -> (Term, Index) {
+    group.step(s(1), Input::Change(ids(voters)));
+    group
+        .cores
+        .get_mut(&s(1))
+        .expect("the leader")
+        .joins_past(7);
+    let change = group.cores[&s(1)].change_id().expect("a change");
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    assert_eq!(group.rounds(4).last().map(|round| round.2), Some(true));
+    change
+}
+
+fn tell(group: &mut Group, change: (Term, Index), server: u64, merge: u64) {
+    let core = group.cores.get_mut(&s(1)).expect("the leader");
+    core.tell_merged(change, s(server), merge);
+    group.tick(s(1), 4);
+    group.settle();
+}
+
+fn waits_for(group: &Group) -> Vec<ServerId> {
+    let core = &group.cores[&s(1)];
+    let before = Configuration::of(&ids(&[1, 2, 3]));
+    assert_eq!(core.membership(), &before, "there is no joint entry");
+    core.merges_wanted().collect()
+}
+
+/// In a range that has merged the joint entry waits for the word that the new server has applied the
+/// last merge. The word of an older merge is not enough, nor is a word of another server. Without
+/// it the change goes on waiting, and is not given up, since the server answers.
+// D-276
+#[test]
+fn the_joint_entry_waits_until_the_new_server_has_applied_the_last_merge() {
+    let mut group = written_and_never_compacted();
+    let change = waits_for_the_merge(&mut group, &[1, 2, 4]);
+    for (server, merge) in [(4, 6), (3, 7), (9, 7)] {
+        tell(&mut group, change, server, merge);
+        assert_eq!(waits_for(&group), [s(4)]);
+    }
+    for _ in 0..100 {
+        group.tick(s(1), 4);
+        group.settle();
+    }
+    assert_eq!(waits_for(&group), [s(4)]);
+    let rounds = group.rounds(4).len();
+    tell(&mut group, change, 4, 7);
+    assert_eq!(
+        group.rounds(4).len(),
+        rounds + 1,
+        "one round more after the wait"
+    );
+    assert!(group.takes_on(4));
+
+    // A range that never merged waits for nothing.
+    let mut group = written_and_never_compacted();
+    group.step(s(1), Input::Change(ids(&[1, 2, 4])));
+    group
+        .cores
+        .get_mut(&s(1))
+        .expect("the leader")
+        .joins_past(0);
+    group.settle();
+    assert!(group.takes_on(4));
+}
+
+/// A word for a change that is over says nothing to the next one: neither after a later office of
+/// the same leader began, nor where the server has lost its store since.
+// D-276
+#[test]
+fn a_word_about_a_merge_counts_for_its_own_change_and_store() {
+    let mut group = written_and_never_compacted();
+    let old = waits_for_the_merge(&mut group, &[1, 2, 4]);
+    group.elect(s(2));
+    group.elect(s(1));
+    group.settle();
+    group.apply_committed(s(1));
+    let new = waits_for_the_merge(&mut group, &[1, 2, 4]);
+    assert_ne!(old, new);
+    tell(&mut group, old, 4, 7);
+    assert_eq!(waits_for(&group), [s(4)]);
+    // Told, and then on another store before the joint entry.
+    let core = group.cores.get_mut(&s(1)).expect("the leader");
+    core.tell_merged(new, s(4), 7);
+    assert_eq!(core.merges_wanted().count(), 0);
+    group.reseed(s(4));
+    group.tick(s(1), 4);
+    group.settle();
+    assert_eq!(
+        waits_for(&group),
+        [s(4)],
+        "the new store has to say it for itself"
+    );
 }

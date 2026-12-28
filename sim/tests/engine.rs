@@ -927,6 +927,63 @@ fn a_torn_first_record_taken_for_damage_costs_a_store_at_a_crash_alone() {
     assert!(refused.iter().all(first), "{refused:?}");
 }
 
+/// A process that is killed leaves in the machine's memory what it had not synced. The next one
+/// goes by it, acknowledges more and dies with the machine: every write that was synced is there,
+/// and no open removed a file before the disk had what it went by.
+// D-275
+#[test]
+fn a_kill_and_then_a_crash_never_cost_an_acknowledged_write() {
+    let runs = sweep(seeds(), |seed| {
+        let run = engine::run_killed(seed, Variant::Correct, wal::Variant::Correct);
+        (run.check(), run.torn())
+    });
+    let torn = runs.iter().filter(|(_, torn)| *torn > 0).count();
+    println!("a crash tore the log on {torn} of {} seeds", seeds());
+    let verdicts: Vec<_> = runs.into_iter().map(|(checked, _)| checked).collect();
+    if let Err(violation) = verdict(&verdicts) {
+        panic!("{violation}");
+    }
+    assert!(torn > 0);
+}
+
+/// What went wrong on each seed of [`engine::run_killed`] on which something did, and that this is
+/// so on one seed in `one_in` at least.
+fn caught_after_a_kill(variant: Variant, wal_variant: wal::Variant, one_in: u64) -> Vec<String> {
+    let caught: Vec<String> = sweep(seeds(), |seed| {
+        let run = engine::run_killed(seed, variant, wal_variant);
+        run.check().err()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    let (of, count) = (seeds(), caught.len() as u64);
+    let first = caught.first();
+    println!("{variant:?} {wal_variant:?}: caught on {count} of {of} seeds: {first:?}");
+    assert!(count >= of / one_in, "caught on {count} of {of} seeds");
+    caught
+}
+
+/// The log's half of the pair of the test above: an open that does not sync the last segment
+/// that it reads.
+// D-275
+#[test]
+fn an_open_that_trusts_the_memory_loses_acknowledged_writes_after_a_kill() {
+    caught_after_a_kill(Variant::Correct, wal::Variant::OpenTrustsTheMemory, 40);
+}
+
+/// The directory's half: an open that goes by a `CURRENT` whose rename is not on the disk yet.
+// D-275
+#[test]
+fn an_open_that_trusts_its_directory_removes_files_too_early() {
+    let caught = caught_after_a_kill(
+        Variant::OpenTrustsItsDirectory,
+        wal::Variant::Correct,
+        1_000,
+    );
+    let too_early = |why: &String| why.contains("removed a file while");
+    assert!(caught.iter().all(too_early), "{caught:?}");
+}
+
 /// The negative controls: each known bug is caught on some seed.
 fn is_caught(variant: Variant) {
     let caught: Vec<String> = sweep(released_seeds(), |seed| {

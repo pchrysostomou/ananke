@@ -2,6 +2,12 @@
 //! [`MOVE_BOUND`]. An operator that begins another move of a range says first how its last one there
 //! ended.
 //!
+//! A rebalancer whose node crashes says nothing more, and the next one ends nothing in its name. So
+//! from the crash on the move is judged by its *change* of voters, and by the same bound: its last
+//! configuration comes, or its leader gives it up, or it goes with a leader and nothing of it is in a
+//! log. [`Cap`] says when. A move that no leader has taken is over with the crash, and one that a
+//! leader takes later counts from then on.
+//!
 //! The operator learns how a move stands from the range's leader alone. So its time does not run
 //! while it could reach none. Whether it could is read off the simulator's records of crashes,
 //! pauses and links, and never off a node's word that it leads. A node that said so wrongly would
@@ -18,11 +24,12 @@ use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, NodeId, RebalancePhase, TraceEvent};
 use ananke_raft::steps::{Map, Set};
 
+use super::cap::Cap;
 use crate::movement::PATIENCE;
 
 /// Ten maximum election timeouts of the default configuration: the time after the last fault in
 /// which SHARD.md §8 has a range take a write again. So by then it has a leader that answers.
-const LEADER_AGAIN: Duration = Duration::from_secs(2);
+pub(super) const LEADER_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long an operator may take to say how its move ended, once nothing keeps the range's leader
 /// from it: its own patience, and the time that the range may take to have a leader.
@@ -43,6 +50,17 @@ struct Open {
     since: Option<Instant>,
     /// Whether the operator's node has crashed since. What runs there now may not know of the move.
     forgotten: bool,
+    /// Whether the operator is a rebalancer in office. From its crash on nobody is asked for a word,
+    /// and the move's change is asked for its end.
+    // D-269
+    office: bool,
+}
+
+impl Open {
+    /// Whether its rebalancer crashed: its change alone is judged.
+    const fn left_behind(&self) -> bool {
+        self.office && self.forgotten
+    }
 }
 
 /// The bound, folded over the records.
@@ -70,6 +88,9 @@ pub(super) struct MoveBound {
     /// Whether a voter counts that holds no replica, for [`move_bound_counting_placeholders`].
     // D-239
     counts_placeholders: bool,
+    /// Where the changes of the rebalancers' moves stand. `None` until there is a rebalancer.
+    // D-269
+    offices: Option<Cap>,
     open: Vec<Open>,
     /// The longest that a move took of its bound, and how many ended.
     pub(super) ended: (Duration, usize),
@@ -110,6 +131,15 @@ impl MoveBound {
                 .then_some((open, since))
         });
         if let Some((open, since)) = late {
+            if open.left_behind() {
+                self.error = Some(format!(
+                    "move bound: the rebalancer on node {:?} began to move range {} from node {} to \
+                     node {} at {:?} and crashed, and {MOVE_BOUND:?} after {since:?}, when nothing \
+                     kept the range from having a leader any more, the change is still in flight",
+                    open.operator, open.range, open.from, open.to, open.began
+                ));
+                return;
+            }
             self.error = Some(format!(
                 "move bound: the operator {:?} began to move range {} from node {} to node {} at \
                  {:?}, and {MOVE_BOUND:?} after {since:?}, when nothing kept a leader from it any \
@@ -146,6 +176,45 @@ impl MoveBound {
             } => self.moved(record, (*range, *from, *to), *phase),
             event => self.fault(record.at, event),
         }
+        self.changes(record);
+    }
+
+    /// Takes in what a record says of the changes of the rebalancers' moves, and ends the moves that
+    /// a crash left behind and whose change is over. The time of one runs while its change is in
+    /// flight and a leader has to come.
+    // D-269
+    fn changes(&mut self, record: &TraceRecord) {
+        if let TraceEvent::RebalancerOffice { began, .. } = record.event {
+            self.offices.get_or_insert_with(|| Cap::new(usize::MAX));
+            // An office that ends aloud says how each of its moves ended. One that it left out is
+            // asked for a word, also if its node crashes later.
+            let node = record.node.map(id);
+            let left_out = self.open.iter_mut().filter(|one| one.operator == node);
+            left_out.for_each(|one| one.office &= began);
+        }
+        let Some(mut offices) = self.offices.take() else {
+            return;
+        };
+        offices.push(record);
+        let mut open = std::mem::take(&mut self.open);
+        open.retain_mut(|one| {
+            if !one.left_behind() {
+                return true;
+            }
+            let moved = (one.range, one.from, one.to);
+            let under_way = one.operator.map(|node| offices.left_behind(node, moved));
+            let Some(under_way) = under_way.flatten() else {
+                let took = one.since.map(|since| record.at.duration_since(since));
+                self.ended.0 = self.ended.0.max(took.unwrap_or_default());
+                self.ended.1 += 1;
+                return false;
+            };
+            let runs = under_way && self.reaches(one);
+            one.since = runs.then_some(one.since.unwrap_or(record.at));
+            true
+        });
+        self.open = open;
+        self.offices = Some(offices);
     }
 
     /// A record that says who can vote. It lets the time of a move stand still, or run again, and
@@ -217,6 +286,9 @@ impl MoveBound {
                 voters: voters.unwrap_or_default(),
                 since: None,
                 forgotten: false,
+                office: (self.offices.as_ref())
+                    .zip(operator)
+                    .is_some_and(|(offices, node)| offices.in_office(node)),
             };
             open.since = self.reaches(&open).then_some(record.at);
             self.open.push(open);
@@ -333,24 +405,66 @@ impl MoveBound {
             && (!self.refused.contains(&node) || self.replicas.contains(&(range, node)))
     }
 
+    /// Whether no link among these nodes has a fault.
+    fn whole(&self, core: &Set<u64>) -> bool {
+        let mut faults = (self.blocked.iter()).chain(&self.limited).chain(&self.held);
+        !faults.any(|(from, to)| core.contains(from) && core.contains(to))
+            && (self.groups.iter()).all(|group| core.is_subset(group) || core.is_disjoint(group))
+    }
+
+    /// Whether the descriptor of `range` names `node` as a voter.
+    // D-276
+    pub(super) fn names(&self, range: u64, node: u64) -> bool {
+        (self.voters.get(&range)).is_some_and(|(_, voters)| voters.contains(&node))
+    }
+
+    /// Whether nothing passes between `a` and `b`, in either direction: both ways of their link are cut,
+    /// or the network has fallen apart between them.
+    // D-276
+    fn apart(&self, a: u64, b: u64) -> bool {
+        let cut = |from, to| self.blocked.contains(&(from, to));
+        let one_of_them = |group: &Set<u64>| group.contains(&a) != group.contains(&b);
+        (cut(a, b) && cut(b, a)) || self.groups.iter().any(one_of_them)
+    }
+
+    /// Whether a leader of `range` that reaches `server` has to come: `server` is up, a majority of the
+    /// voters can elect a leader, and no link among these and `server` has a fault. A voter that cannot
+    /// vote is left out. So is one that is cut off, both ways, from `server` and from every other voter
+    /// that can vote: it leads nobody. One that is cut off from some of these alone counts as a fault, as
+    /// for an operator, since it may be the leader that the others still follow. What is left out counts
+    /// as gone: the rest have to be a majority of all the voters.
+    // D-276
+    pub(super) fn a_leader_reaches(&self, range: u64, server: u64) -> bool {
+        let Some((_, voters)) = self.voters.get(&range) else {
+            return false;
+        };
+        let able = |node: &u64| self.votes(range, *node);
+        let able: Set<u64> = voters.iter().copied().filter(able).collect();
+        let alone = |node: &u64| {
+            let mut others = able.iter().chain([&server]).filter(|other| *other != node);
+            *node != server && others.all(|other| self.apart(*node, *other))
+        };
+        let mut core: Set<u64> = able.iter().copied().filter(|node| !alone(node)).collect();
+        let majority = 2 * core.len() > voters.len();
+        core.insert(server);
+        majority && self.up(server) && self.whole(&core)
+    }
+
     /// Whether a leader that answers the operator has to come: the operator is up, a majority of the
     /// voters can elect one, and of the voters that the move ends with, and no link among all of
     /// these has a fault. A voter that is cut off counts as such a fault, since it may be the leader
     /// that the others still follow. One that cannot vote does not lead, and is left out. The
     /// destination may lead too, once the change is made. So its link to the operator counts as long
     /// as a voter that stays is in contact with it. One that is cut off from all of them leads
-    /// nobody, and the operator has to say that the move came to nothing (#317).
+    /// nobody, and the operator has to say that the move came to nothing (#317). Of a move that a
+    /// crash left behind nobody is told anything, so the operator is left out.
     fn reaches(&self, open: &Open) -> bool {
+        let operator = open.operator.filter(|_| !open.left_behind());
         let able = |node: &u64| self.votes(open.range, *node);
         let comes = self.could_vote(open.range, open.to);
         let voters: Set<u64> = open.voters.iter().copied().filter(able).collect();
         let stay = voters.iter().filter(|node| **node != open.from).count();
-        let whole = |core: &Set<u64>| {
-            let mut faults = (self.blocked.iter()).chain(&self.limited).chain(&self.held);
-            !faults.any(|(from, to)| core.contains(from) && core.contains(to))
-                && (self.groups.iter())
-                    .all(|group| core.is_subset(group) || core.is_disjoint(group))
-        };
+        let whole = |core: &Set<u64>| self.whole(core);
         let with_the_new = |core: &Set<u64>| {
             let mut more = core.clone();
             more.insert(open.to);
@@ -360,11 +474,11 @@ impl MoveBound {
         let follows = |node: &u64| *node != open.from && pair(*node, open.to);
         let may_lead = comes && voters.iter().any(follows);
         let mut core = voters.clone();
-        core.extend(open.operator);
-        open.operator.is_none_or(|node| self.up(node))
+        core.extend(operator);
+        operator.is_none_or(|node| self.up(node))
             && 2 * voters.len() > open.voters.len()
             && 2 * (stay + with_the_new(&core)) > open.voters.len()
             && whole(&core)
-            && (!may_lead || open.operator.is_none_or(|node| pair(node, open.to)))
+            && (!may_lead || operator.is_none_or(|node| pair(node, open.to)))
     }
 }
