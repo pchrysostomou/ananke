@@ -3673,8 +3673,14 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
         }
     }
     let mut fenced = false;
+    // D-NNN: each range that a merge has frozen, by the first entry that did.
+    let mut froze: BTreeMap<u64, u64> = BTreeMap::new();
     for record in records {
         let range = range_of(&record.event);
+        if let TraceEvent::RangeSubsumed { range, index, .. } = &record.event {
+            let first = froze.entry(*range).or_insert(*index);
+            *first = (*first).min(*index);
+        }
         if let Some(range) = range
             && !hosted.contains(&range)
         {
@@ -3728,6 +3734,12 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
                 | ApplyEffect::Refused => {}
                 // D-267: whether a merge stands before it, its own check says.
                 ApplyEffect::Fenced => fenced = true,
+                // D-NNN: a frozen range applies its writes so, behind the entry that froze it. Whether it
+                // still was frozen there, check 12 says.
+                ApplyEffect::Frozen
+                    if range
+                        .and_then(|range| froze.get(&range))
+                        .is_some_and(|first| first < index) => {}
                 other => {
                     return Err(format!(
                         "the trace's payload: server {server}'s apply of {index} is `{}`, which \
