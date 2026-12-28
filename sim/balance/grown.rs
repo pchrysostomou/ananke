@@ -1524,7 +1524,7 @@ impl Hanging {
                 RebalancePhase::Abandoned => {
                     self.given_up.insert(*range, (*to, record.at));
                 }
-                RebalancePhase::Done => {}
+                _ => {}
             },
             _ => {}
         }
@@ -1569,7 +1569,6 @@ fn counted(nodes: impl Iterator<Item = u64>) -> BTreeMap<u64, usize> {
 mod tests {
     use ananke_env::{MessageId, NodeId, RangeState};
     use ananke_raft::client::{Request, Response};
-    use ananke_raft::types::Term;
     use ananke_shard::client::{RangedRequest, RangedResponse};
     use ananke_shard::range::RangeId;
     use ananke_shard::summary::{NodeSummary, ReplicaSummary};
@@ -1975,7 +1974,7 @@ mod tests {
         };
         let replicas = [5, 6].map(|range| ReplicaSummary {
             range: RangeId(range),
-            term: Term(1),
+            term: 1,
             generation: 1,
             leads: true,
             quarantined: false,
