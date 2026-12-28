@@ -738,6 +738,22 @@ fn print_merges(seen: &[Seen]) {
         met(|met| met.snapshots),
         met(|met| met.repeated),
     );
+    // D-NNN: no server refused these. An operator knows what it has begun, and has one move of a range open.
+    let beside = |s: &&Seen| {
+        let mut asked = s.driver.beside_merges.iter();
+        asked.any(|asked| asked.answer == shard::moves::OWN_OPEN)
+    };
+    let drawn = |s: &&Seen| s.fates.iter().any(|fate| fate.own_open > 0);
+    let on = |of: &dyn Fn(&&Seen) -> bool| -> Vec<u64> {
+        seen.iter().filter(|s| of(s)).map(|s| s.seed).collect()
+    };
+    println!(
+        "shard: moves that were not begun, since {}: beside a merge on the seeds {:?}, and drawn ones, which \
+         looked again, on the seeds {:?}",
+        shard::moves::OWN_OPEN,
+        on(&beside),
+        on(&drawn),
+    );
     let left_out = |why: merges::Lost| -> Vec<u64> {
         let named = |s: &&Seen| s.left_out.iter().any(|(_, lost)| *lost == why);
         seen.iter().filter(named).map(|s| s.seed).collect()

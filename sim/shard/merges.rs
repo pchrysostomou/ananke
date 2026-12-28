@@ -35,7 +35,7 @@
 use std::io;
 
 use ananke_env::RebalancePhase;
-use ananke_shard::movement::{MoveDriver, MoveStart, PATIENCE};
+use ananke_shard::movement::{MoveDriver, MoveStart};
 
 use super::*;
 use crate::raft::slow_clock::{Late, Owed, first_of};
@@ -691,7 +691,8 @@ async fn ask_beside<E: Environment>(
 ) {
     env.clock().sleep(drawn.after).await;
     let mut changed = None;
-    let sent = sent_beside(&env, i, drawn, &of, target, (variants, until), &mut changed);
+    let heard = (&stats, &mut changed);
+    let sent = sent_beside(&env, i, drawn, &of, target, (variants, until), heard);
     let answer = sent.await.unwrap_or("failed");
     let mut stats = lock(&stats);
     stats.beside_merges.push(Asked {
@@ -719,13 +720,14 @@ fn replaced(range: &RangeDescriptor, pick: u64) -> Option<(ServerId, ServerId)> 
 }
 
 /// Moves a replica of the live range `own` from the first node to the second, as the moves' operator does,
-/// and follows the move to its end.
-async fn moved<E: Environment>(
+/// and follows the move to its end. Where that operator has a move of `own` open it begins none.
+pub(super) async fn moved<E: Environment>(
     env: &E,
     i: u64,
     own: &RangeDescriptor,
-    (from, to): (ServerId, ServerId),
+    parties: (ServerId, ServerId),
     (variants, until): (RangeVariants, Instant),
+    stats: &Driver,
 ) -> io::Result<&'static str> {
     if env.clock().now() + moves::BEGINNING + MOVE_BOUND > until {
         return Ok("out-of-time");
@@ -736,19 +738,25 @@ async fn moved<E: Environment>(
     let at = admin_addr(MERGE_MOVES + i);
     let driver = MoveDriver::bind(env.clone(), at, MOVER | (i + 1), roots, ANSWER).await?;
     let mut driver = driver.with_variants(variants);
-    let mut attempt = match driver.begin(own, from, to, PATIENCE).await? {
-        MoveStart::Started(attempt) => attempt,
-        MoveStart::Ineligible => return Ok("ineligible"),
-        MoveStart::Occupied => return Ok("occupied"),
-        MoveStart::Changed => return Ok("changed"),
-        MoveStart::Unavailable => return Ok("unavailable"),
+    let mut attempt = match moves::begin_alone(&mut driver, own, parties, stats).await? {
+        None => return Ok(moves::OWN_OPEN),
+        Some(MoveStart::Started(attempt)) => attempt,
+        Some(MoveStart::Ineligible) => return Ok("ineligible"),
+        Some(MoveStart::Occupied) => return Ok("occupied"),
+        Some(MoveStart::Changed) => return Ok("changed"),
+        Some(MoveStart::Unavailable) => return Ok("unavailable"),
     };
     while env.clock().now() < until {
-        match driver.poll(&mut attempt).await? {
-            RebalancePhase::Began => env.clock().sleep(LOOKS).await,
-            RebalancePhase::Done => return Ok("moved"),
-            _ => return Ok("abandoned"),
-        }
+        let ended = match driver.poll(&mut attempt).await? {
+            RebalancePhase::Began => {
+                env.clock().sleep(LOOKS).await;
+                continue;
+            }
+            RebalancePhase::Done => "moved",
+            _ => "abandoned",
+        };
+        lock(stats).moving.remove(&own.range.get());
+        return Ok(ended);
     }
     Ok(OPEN)
 }
@@ -765,7 +773,7 @@ async fn sent_beside<E: Environment>(
     of: &RangeDescriptor,
     target: ServerId,
     (variants, until): (RangeVariants, Instant),
-    changed: &mut Option<Changed>,
+    (stats, changed): (&Driver, &mut Option<Changed>),
 ) -> io::Result<&'static str> {
     let from = admin_addr(MERGE_BESIDE + i);
     let sock = env.net().bind(from).await?;
@@ -783,7 +791,7 @@ async fn sent_beside<E: Environment>(
                 return Ok("ineligible");
             };
             if own.state == RangeState::Live {
-                return moved(env, i, &own, (out, to), (variants, until)).await;
+                return moved(env, i, &own, (out, to), (variants, until), stats).await;
             }
             *changed = Some(Changed {
                 sent: env.clock().now(),

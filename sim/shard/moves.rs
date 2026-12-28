@@ -172,6 +172,11 @@ pub(super) fn without_joiners(mut config: ServerConfig) -> ServerConfig {
     config
 }
 
+/// What came of a move that was not begun, since the operator has one of that range open. No server refused it:
+/// nothing was sent.
+// D-NNN
+pub const OWN_OPEN: &str = "the operator has one open there";
+
 /// How a drawn move ended, as its operator has it.
 // D-239
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,6 +238,10 @@ pub struct Fate {
     pub attempts: Vec<Attempt>,
     /// How often each refusal came, by its name.
     pub refused: BTreeMap<&'static str, u64>,
+    /// How often it was to begin while the operator had a move of that range open, the one beside a merge
+    /// ([`OWN_OPEN`]). It looked again each time.
+    // D-NNN
+    pub own_open: u64,
     /// How it ended.
     pub last: Last,
 }
@@ -245,6 +254,7 @@ impl Fate {
             what: None,
             attempts: Vec::new(),
             refused: BTreeMap::new(),
+            own_open: 0,
             last: Last::Open,
         }
     }
@@ -438,6 +448,32 @@ async fn bound<E: Environment>(
     Ok(driver.with_variants(variants))
 }
 
+/// Begins a move as [`MoveDriver::begin`] does, or says `None` and sends nothing where the operator has one of
+/// that range open.
+///
+/// The operator of a drawn move and the mover beside a merge live on one node, and the bound on a move takes a
+/// node for one operator (`ananke_shard::invariants::Moves`). That is what an operator is: one hand that knows
+/// what it has begun. So the two share [`DriverStats::moving`]. The look and the entry there are one step
+/// before the first read, so of two that would begin at the same time one finds the range taken. A move that
+/// did not begin gives it back here, and one that did gives it back once its end is said.
+// D-NNN
+pub(super) async fn begin_alone<E: Environment>(
+    driver: &mut MoveDriver<E>,
+    descriptor: &RangeDescriptor,
+    (from, to): (ServerId, ServerId),
+    stats: &Driver,
+) -> io::Result<Option<MoveStart>> {
+    let range = descriptor.range.get();
+    if !lock(stats).moving.insert(range) {
+        return Ok(None);
+    }
+    let start = driver.begin(descriptor, from, to, PATIENCE).await;
+    if !matches!(start, Ok(MoveStart::Started(_))) {
+        lock(stats).moving.remove(&range);
+    }
+    start.map(Some)
+}
+
 /// Makes the move of `fate`: the drawn one, or the second of a [`Kind::Back`], which `back` names
 /// by the draw of the voter that goes and the node that comes. `looked` is a key of the range, and
 /// `left` is that range once a split that was asked for has taken effect. The node that comes to
@@ -496,7 +532,12 @@ async fn carry_out<E: Environment>(
                 continue;
             }
         }
-        let refusal = match driver.begin(&descriptor, from, to, PATIENCE).await? {
+        let Some(start) = begin_alone(driver, &descriptor, (from, to), stats).await? else {
+            fate.own_open += 1;
+            env.clock().sleep(LOOKS).await;
+            continue;
+        };
+        let refusal = match start {
             MoveStart::Started(mut attempt) => {
                 left = None;
                 lock(stats).sent_to.get_or_insert(attempt.leader());
@@ -513,6 +554,7 @@ async fn carry_out<E: Environment>(
                         phase => break phase,
                     }
                 };
+                lock(stats).moving.remove(&descriptor.range.get());
                 if let Some(attempt) = fate.attempts.last_mut() {
                     attempt.ended = Some((env.clock().now(), phase));
                 }
@@ -1214,6 +1256,93 @@ mod tests {
                 shape(&[names(&[2])], other).expect_err("the range refused it");
             }
         }
+    }
+
+    /// Both movers of the driver's node set out at once to move range 20 from node 1 to node 4, and nobody answers
+    /// them. The operator has a move of the ranges `open` open. What each came to, how many messages went out,
+    /// and which ranges are taken at the end.
+    fn both_set_out(open: &[u64]) -> (Fate, &'static str, usize, BTreeSet<u64>) {
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let own = RangeDescriptor {
+            range: RangeId(20),
+            start: user_key(&key(0)),
+            end: user_key(&key(9)),
+            generation: 3,
+            voters: (1..=BOOTSTRAP).map(ServerId).collect(),
+            state: RangeState::Live,
+            since: 0,
+        };
+        let stats: Driver = Arc::default();
+        lock(&stats).moving.extend(open);
+        let until = Instant::ZERO + MOVE_BOUND + BEGINNING + Duration::from_secs(1);
+        let correct = RangeVariants::correct();
+        let drawn = Move {
+            at: Duration::ZERO,
+            kind: Kind::Replace,
+            key: 0,
+            from: 0,
+            to: 0,
+        };
+        let fate = Arc::new(Mutex::new(Fate::of(drawn, false)));
+        let beside = Arc::new(Mutex::new("still at work"));
+        let (env, share, of, said) = (sim.env(node), stats.clone(), own.clone(), fate.clone());
+        sim.env(node).spawn("the drawn mover", async move {
+            let mut driver = bound(&env, 0, correct).await.expect("bound");
+            let (mut looked, mut fate) = (0, Fate::of(drawn, false));
+            let left = LeftHalf {
+                descriptor: of,
+                until,
+            };
+            let what = (None, Some(left));
+            let last = carry_out(
+                &env,
+                &mut driver,
+                until,
+                &share,
+                &mut looked,
+                &mut fate,
+                what,
+            );
+            fate.last = last.await.expect("a socket");
+            *lock(&said) = fate;
+        });
+        let (env, share, said) = (sim.env(node), stats.clone(), beside.clone());
+        sim.env(node).spawn("the mover beside a merge", async move {
+            let parties = (ServerId(1), ServerId(4));
+            let came = merges::moved(&env, 0, &own, parties, (correct, until), &share);
+            *lock(&said) = came.await.expect("a socket");
+        });
+        sim.run_until(until);
+        let sent = |record: &&TraceRecord| matches!(record.event, TraceEvent::MessageSent { .. });
+        let sent = sim.trace_from(0).iter().filter(sent).count();
+        let (fate, beside) = (lock(&fate).clone(), *lock(&beside));
+        let taken = lock(&stats).moving.clone();
+        (fate, beside, sent, taken)
+    }
+
+    /// An operator knows what it has begun: the two movers of its node have one move of a range open between them.
+    /// Neither calls the other's a refusal, since no server was asked.
+    // D-NNN
+    #[test]
+    fn an_operator_begins_no_move_of_a_range_on_which_it_has_one_open() {
+        let (fate, beside, sent, taken) = both_set_out(&[20]);
+        assert_eq!(beside, OWN_OPEN);
+        assert!(fate.own_open > 1, "the drawn one looks again: {fate:?}");
+        assert!(fate.refused.is_empty(), "nobody refused it: {fate:?}");
+        assert_eq!(fate.last, Last::OutOfTime);
+        assert_eq!((sent, taken), (0, BTreeSet::from([20])), "none is begun");
+        // One of another range holds up neither, and a move that did not begin leaves its range free.
+        let (fate, beside, sent, taken) = both_set_out(&[21]);
+        assert!(sent > 0);
+        assert_eq!(taken, BTreeSet::from([21]), "each gave its range back");
+        // The two set out for the same range at the same time, and one of them finds it taken.
+        let held_up = (beside == OWN_OPEN, fate.own_open > 0);
+        assert!(
+            held_up.0 != held_up.1,
+            "one of two that begin at once finds the range taken: {beside}, {fate:?}"
+        );
+        assert!(fate.refused.contains_key("unavailable"), "{fate:?}");
     }
 
     /// Without the move, or beside it, a joiner holds nothing: not a placeholder, not a vote.
