@@ -1491,9 +1491,11 @@ mod tests {
                 }
             }
             assert_eq!(role(&cores), Role::Leader, "it is elected in term 1");
-            // Its first entry is committed, and then the change is asked. Follower 2 has both.
+            // Its first entry is committed and applied, and then the change is asked. Follower 2
+            // has both.
             step(&mut cores, has(2, 1));
             step(&mut cores, has(3, 1));
+            step(&mut cores, Input::Applied(1));
             step(&mut cores, Input::Change(five[..4].to_vec()));
             step(&mut cores, has(2, 2));
             let ends = |cores: &Cores| cores.core(R1).is_some_and(Raft::next_tick_ends_office);
