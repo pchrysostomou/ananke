@@ -52509,7 +52509,10 @@ reads the whole trace for one replica at a time. The two agree on 4,000 drawn li
 tenth of the sharded sweep's seeds (`sim/tests/first_copy.rs`): on 100 seeds 501 replicas go, and 193,009 applies and
 reads are judged ([52301115778](https://github.com/pchrysostomou/ananke/actions/runs/52301115778)).
 No correct run trips it at 1,000 seeds of merges, collections, installs, balance and the sharded sweep
-([52282225750](https://github.com/pchrysostomou/ananke/actions/runs/52282225750)).
+([52282225750](https://github.com/pchrysostomou/ananke/actions/runs/52282225750)). That run is red by pins of its base, and by
+three seeds of the sharded sweep that are red on the base too: 123 and 252 by the bound on a move, and 479 by a client's
+write that was sent once more (D-280 has it). Asked by itself on those three, the clause finds nothing
+([52304389840](https://github.com/pchrysostomou/ananke/actions/runs/52304389840)).
 
 **The pair is two breaks by patch.** No line of the server makes a node serve from such a replica. Its store leaves the
 tables with it, and a request for a range that the node has not got is refused (`refuse_unheld`). So a patch lets the
@@ -52523,7 +52526,10 @@ entry: check 1 takes a replica that has gone for an empty one, and names any lat
 refusal cost as much as the node has replicas.
 
 **Not covered.** The clause asks nothing of what a leader says of its own descriptor (`RangeDescriptorRead`,
-`RangeCollectionAnswered`): neither is a read of a key.
+`RangeCollectionAnswered`): neither is a read of a key. It does not see the old copy where that goes on after the node
+has a replica of the range again: a record of an apply or a read names no incarnation, and the clause asks only about the
+time between an end and the next beginning. And it does not ask about a snapshot that a node takes of a replica that it
+no longer has (`RaftSnapshot` with `taken: true`).
 
 ---
 
