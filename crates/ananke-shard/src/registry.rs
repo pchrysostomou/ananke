@@ -266,7 +266,7 @@ pub struct NodeRecord {
 
 impl NodeRecord {
     /// Active records have the bootstrap format used since D-096. The count stands behind the address
-    /// where it is not 1, so a record from before the count is read as one with 1.
+    /// where it is not 1. A record from before the count has none ([`Self::decode`]).
     #[must_use]
     pub fn encode(self) -> Bytes {
         let mark = if self.draining { "draining " } else { "" };
@@ -277,7 +277,8 @@ impl NodeRecord {
         Bytes::from(format!("{mark}{}{count}", self.address))
     }
 
-    /// Read a record stored in range 0 or returned by a root lookup.
+    /// Read a record stored in range 0 or returned by a root lookup. One from before the count was
+    /// changed once at least, and twice where the node is to go: it was added before it was removed.
     ///
     /// # Errors
     ///
@@ -287,10 +288,12 @@ impl NodeRecord {
         let mut parts = marked.unwrap_or(bytes).splitn(2, |byte| *byte == b' ');
         let address = parts.next().and_then(parse_address);
         // D-NNN
-        let changes = parts.next().map_or(Some(1), |count| {
-            let count: u64 = std::str::from_utf8(count).ok()?.parse().ok()?;
-            (count > 1).then_some(count)
-        });
+        let changes = parts
+            .next()
+            .map_or(Some(1 + u64::from(marked.is_some())), |count| {
+                let count: u64 = std::str::from_utf8(count).ok()?.parse().ok()?;
+                (count > 1).then_some(count)
+            });
         let (Some(address), Some(changes)) = (address, changes) else {
             let invalid = io::Error::new(io::ErrorKind::InvalidData, "invalid node record");
             return Err(invalid);
@@ -474,10 +477,9 @@ mod tests {
     /// is one with 1, and bytes with a count that no record has are none.
     // D-NNN
     #[test]
-    fn a_record_carries_its_count_and_one_from_before_it_has_one_change() {
+    fn a_record_carries_its_count_and_one_from_before_it_has_the_least_that_it_can_have() {
         for (bytes, draining, changes) in [
             ("10.0.0.4:7000", false, 1),
-            ("draining 10.0.0.4:7000", true, 1),
             ("draining 10.0.0.4:7000 2", true, 2),
             ("10.0.0.4:7000 3", false, 3),
         ] {
@@ -490,6 +492,10 @@ mod tests {
             assert_eq!(record.encode(), bytes);
             assert_eq!(record.address_alone(), "10.0.0.4:7000");
         }
+        // What a build from before the count wrote of a node that was added and then removed. With 1 an
+        // `AddNode` without a count would undo the removal.
+        let before = NodeRecord::decode(b"draining 10.0.0.4:7000").unwrap();
+        assert_eq!((before.draining, before.changes), (true, 2));
         for bytes in ["", "10.0.0.4:7000 ", "10.0.0.4:7000 1", "10.0.0.4:7000 x"] {
             assert!(NodeRecord::decode(bytes.as_bytes()).is_err(), "{bytes:?}");
         }
