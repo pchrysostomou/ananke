@@ -150,10 +150,8 @@ fn a_node_does_nothing_for_a_range_between_two_replicas_of_it() {
                     begin.clone(),
                 ];
                 let said = verdict(&in_order(&wrong)).expect_err("it had none");
-                assert!(
-                    said.contains("has had no replica of it since 2ns"),
-                    "{said}"
-                );
+                let since = format!("no replica of it since {:?}: ", Instant::from_nanos(2));
+                assert!(said.contains(&since), "{said}");
             }
         }
     }
