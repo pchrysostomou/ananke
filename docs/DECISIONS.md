@@ -1000,6 +1000,9 @@ explains; the Raft store refuses it.
 **Amended by D-266.** A torn record that the log begins with is judged by the
 number in its header, and a write in flight there costs no store.
 
+**Amended by D-NNN.** There was a released store to migrate: 0.2.0 had been tagged some
+hours before. A log that it wrote is read by its own layout.
+
 ---
 
 ## D-028 — Reads, leases, the guard as built, check quorum, the vote rule, and leadership transfer
@@ -52473,6 +52476,54 @@ median (1.242 s in the place of 1.219), since that leader begins later. The long
 SHARD.md §6 has the rule, and §10 the variant. The night's table has one row more, for the variant. It weighs a tenth of
 the test that has the same run, since it takes a tenth of the seeds. The first test of shape (e) weighs one and a half
 times what it did, for three runs a seed in the place of two. All rows are divided again.
+
+---
+
+## D-NNN — A log that release 0.2.0 wrote is read by its own layout, and each release leaves a store for the tests
+
+**Context.** A store of `ananke-storage` 0.2.0 was opened by 0.3.0 and by the code of today without an error, and every
+write that was in no table yet was gone (#445). D-027 had given each record of the log a checksum of its header, and with
+it 20 bytes before the payload in the place of 16. It says that no released store had to be migrated, but 0.2.0 had been
+tagged some hours before. A log says nowhere how its records are laid out. So an open took the first record of an old
+segment for a damaged one, and cut the log there. The simulator could not see it: whatever it opens, the same build wrote.
+It was found by hand, when stores of both releases were opened before this phase is closed.
+
+**Decided 2026-12-28** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**1. How an old segment is told.** By its first record: it is whole by the layout of 0.2.0, `len | crc32c | seq |
+payload`, and its header is not whole by today's. One segment has one layout, since an open never writes on in a segment
+that it finds. Such a segment is read by the old layout to its end, and all rules on stops, gaps and old copies hold as for
+any other. A segment of today with a damaged first header is still a damaged one. For it to pass as an old one, a checksum
+of 32 bits would have to be right by chance.
+
+**2. What an old segment cannot have.** A flipped bit in the length of an old record still looks like a write that a crash
+cut short, which is why D-027 changed the layout. Such a log ends there without a word, as it did in its own release. What
+is written from the first open on has the layout of today.
+
+**3. Every release leaves a store.** `crates/ananke-storage/tests/fixtures` holds one of 0.2.0 and one of 0.3.0, each written
+on a real disk by the unchanged code of its tag: one table, and a log with each kind of record. `tests/releases.rs` opens
+each, once as the engine does by default and once as a server under Raft does, reads all of it, writes, and opens it again.
+The test asks for a store of its own version too. So with the next release it is red until that release has written one
+(`examples/release_store.rs`).
+
+**What was not done.** The log gets no number of its layout: that would be one more layout to tell apart, and the first
+record says it already. To refuse an old store would be honest too, but the reader's few lines are cheaper than what every
+user would have to do. The way back stays closed: 0.2.0 loses the log of a later build in the same way, and no change here
+can reach it. The release notes say both. For whoever goes from 0.2.0 to 0.3.0, which has the fault, a checkpoint made with
+0.2.0 is a way around it: it has no log, and 0.3.0 opens it whole. A Raft store is not concerned: `ananke-raft` begins with
+0.3.0, and a store of that release is refused by its format (D-059).
+
+**What shows it.** Each of the three builds wrote 300,000 puts and deletes over 20,000 keys to a real disk, once with all of
+it in the log and once with five tables beside it, and each read all six stores. Of 0.2.0's two stores the build of today
+read 17,143 and 20,000 keys wrong before, and reads none wrong now. Those of 0.3.0 it read whole before too. In the tests of
+the log every bit of an old record is flipped, and an old segment is cut at every length: what stands before the damage is
+read, and nothing else. Every bit of the first record of a segment of today is flipped as well, and none makes it an old one.
+Five changes to the mend each turn one of these tests red: no look at the old layout, a look that takes every damaged
+segment for an old one, an old record stepped over by today's length, its payload not checked, and its header held to a
+checksum of its own.
+
+SPEC §2.2 names the old layout, and D-027 has a note.
 
 ---
 

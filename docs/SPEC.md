@@ -171,6 +171,8 @@ workload (Raft log + MVCC versions) is write-heavy.
 - Append-only, segmented. Record = `len | header crc32c | crc32c | seq | payload`; the
   header CRC covers `len` and `seq`, the record CRC covers those and the payload, and
   `seq` numbers records from 1 (D-018, D-019, D-027).
+- Release 0.2.0 wrote `len | crc32c | seq | payload`. A segment whose first record is whole
+  by that layout, and whose header is not by the one above, is read by it (D-NNN).
 - Group commit: batch writers waiting on the same fsync.
 - Recovery reads until the first CRC failure, torn record or gap *forward* in the
   numbering (which is how a missing segment shows); everything after is discarded (the
