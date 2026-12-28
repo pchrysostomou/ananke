@@ -819,8 +819,9 @@ fn failures_of(records: &[TraceRecord]) -> Vec<String> {
         .collect()
 }
 
-/// A run's verdict, the file's one: checks 1 to 4, the range layer's folds (checks 7 to
-/// 20), no node stopped, and no vote after a loss.
+/// A run's verdict, the file's one and `sim/merge.rs`'s: checks 1 to 4, the range layer's folds
+/// (checks 7 to 26, check 15 among them), no node stopped, and no vote after a loss.
+// D-NNN: check 15.
 pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Some(failed) = failures_of(records).first() {
         return Err(format!("seed {seed}: a node stopped: {failed}"));
@@ -832,7 +833,7 @@ pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> 
     if let Err(violation) = crate::raft_checks(records, BOOTSTRAP, Variants::default()) {
         return Err(format!("seed {seed}: {violation}"));
     }
-    if let Err(violation) = ananke_shard::invariants::all(records) {
+    if let Err(violation) = ananke_shard::invariants::all_for_moves(records) {
         return Err(format!("seed {seed}: {violation}"));
     }
     // D-212
