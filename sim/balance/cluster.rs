@@ -11,15 +11,16 @@
 //!    stopped for good. Each of the five that stay has 72 again.
 //!
 //! A phase is over when the cluster rests: the replicas and the leaders are even, no move is open, and
-//! nothing has moved for [`QUIET`]. So it takes as long as it takes, and [`WITHIN`] at most. After the second
-//! phase and after the third the run goes on without a fault until the balance check has asked whether the
-//! cluster is even: once with six nodes and once without the one that went.
+//! nothing has moved for [`QUIET`]. So it takes as long as it takes, [`WITHIN`] at most, and [`CALM`] at most after
+//! its last fault. After the second phase and after the third the run goes on without a fault until the balance
+//! check has asked whether the cluster is even: once with six nodes and once without the one that went.
 //!
 //! **The faults** are those of [`crate::ranges`]. Messages are lost, doubled and late. A node is cut off
 //! from everybody or crashes, one at a time, and each cut heals and each crash has a restart. A crash
 //! strikes the node that leads range 0, the node that the phase is about, or any node, in equal parts.
-//! They come until the replicas of the phase are in place for the first time. On a quarter of the seeds one node's
-//! clock is slow. The faults and the clocks are drawn from streams of their own.
+//! They come until the replicas of the phase are in place for the first time, and for [`STRUCK`] at the most:
+//! what is not in place by then gets there in the calm. On a quarter of the seeds one node's clock is slow. The
+//! faults and the clocks are drawn from streams of their own.
 //!
 //! **What does not run here.** The timer check, as Q39 says. No client asks for a split or a merge.
 
@@ -75,8 +76,17 @@ pub const QUIET: Duration = Duration::from_millis(1_500);
 /// bound for all changes, and more replicas move here than in the other two phases together. On twenty
 /// seeds without faults it took 45.8 s at the most, and this is more than a quarter above that.
 pub const FILLING: Duration = Duration::from_secs(60);
+/// How long after its begin the last fault of a phase is over at the latest. A correct cluster can miss any
+/// bound on a stretch that has faults without end, for each of them can throw it back. So each phase has a last
+/// fault, also where its replicas are not in place yet, and [`CALM`] asks for its rest from there.
+pub const STRUCK: Duration = Duration::from_secs(90);
 /// How long a phase may take at the most. A run in which one takes longer is stopped, and says so.
 pub const WITHIN: Duration = Duration::from_secs(240);
+/// How long after the last fault of a phase the cluster may take to come to rest. A run in which it takes longer
+/// is stopped, and says so. A phase without a fault is held to [`WITHIN`] alone.
+pub const CALM: Duration = Duration::from_secs(80);
+/// How long a fault lasts at the most.
+const LONGEST: Duration = Duration::from_millis(600);
 /// How many records a run may have, the polls of a lean one among them (D-264).
 pub const RECORDS: usize = 24_000_000;
 /// How often the driver looks at the trace.
@@ -98,8 +108,21 @@ pub struct Phase {
     pub calm: Instant,
     /// When every replica was where it is to be, for the first time.
     pub placed: Option<Instant>,
+    /// From when it was spared any further fault although its replicas were not in place, for [`STRUCK`] was
+    /// about to end. `None` if they came there under the faults.
+    pub spared: Option<Instant>,
     /// When the driver found the cluster at rest.
     pub rested: Option<Instant>,
+}
+
+impl Phase {
+    /// Whether every replica was where it is to be before the faults stopped for good, and how long after the
+    /// last fault the cluster was at rest. `None` for a phase without a fault and for one without rest.
+    #[must_use]
+    pub fn came_to_rest(&self) -> Option<(bool, Duration)> {
+        let rested = self.rested.filter(|_| self.calm > self.began)?;
+        Some((self.spared.is_none(), rested.duration_since(self.calm)))
+    }
 }
 
 /// What a fault does to a node.
@@ -363,7 +386,8 @@ impl Life {
     }
 
     /// A phase that began at `began`, in which the replicas are to come to `goal`, and that is about
-    /// node `about` if it is about one. It has its faults, and then the driver waits for rest.
+    /// node `about` if it is about one. It has its faults, for [`STRUCK`] at the most, and then the driver
+    /// waits for rest.
     fn phase(&mut self, began: Instant, goal: &BTreeSet<u64>, about: Option<u64>) {
         let index = self.phases.len();
         self.go(began.max(self.now()).duration_since(self.now()));
@@ -371,16 +395,24 @@ impl Life {
             began,
             calm: began,
             placed: None,
+            spared: None,
             rested: None,
         };
+        // A fault that begins later than this could last longer than the phase may have any.
+        let latest = began + STRUCK.saturating_sub(LONGEST + SLICE);
         while self.stopped.is_none() && phase.rested.is_none() {
             if self.view.placed(goal) {
                 phase.placed.get_or_insert(self.now());
             }
-            let gap = self.rng.as_mut().filter(|_| phase.placed.is_none());
+            if self.rng.is_some() && phase.placed.is_none() && self.now() >= latest {
+                phase.spared.get_or_insert(self.now());
+            }
+            let struck = phase.placed.is_none() && phase.spared.is_none();
+            let gap = self.rng.as_mut().filter(|_| struck);
             if let Some(gap) = gap.map(|rng| ms(rng, 500, 2_500)) {
                 let end = self.now() + gap;
-                while self.stopped.is_none() && self.now() < end && !self.view.placed(goal) {
+                let until = end.min(latest);
+                while self.stopped.is_none() && self.now() < until && !self.view.placed(goal) {
                     self.go(SLICE);
                 }
                 if self.now() >= end {
@@ -393,16 +425,17 @@ impl Life {
                 let said = left.is_none_or(|node| self.view.drained.contains(&node));
                 phase.rested = (said && self.rests(goal)).then(|| self.now());
             }
-            if self.now() > began + WITHIN && self.stopped.is_none() && phase.rested.is_none() {
+            let since_the_last = phase.calm > began && self.now() > phase.calm + CALM;
+            let late = self.now() > began + WITHIN || since_the_last;
+            if late && self.stopped.is_none() && phase.rested.is_none() {
                 let led = counted(
                     goal,
                     self.driver.leaders.values().map(|(leader, _)| *leader),
                 );
                 let voters = self.view.voters.values().flat_map(|(_, voters)| voters);
                 self.stopped = Some(format!(
-                    "no rest in phase {index} within {WITHIN:?}: placed {:?}, replicas {:?}, leaders \
-                     {led:?}, open {:?}, last moved {:?}, called empty {:?}",
-                    phase.placed,
+                    "no rest in phase {index} within {WITHIN:?}, or within {CALM:?} of its last fault: {phase:?}, \
+                     replicas {:?}, leaders {led:?}, open {:?}, last moved {:?}, called empty {:?}",
                     counted(goal, voters.copied()),
                     self.view.open,
                     self.view.moved,
@@ -427,12 +460,13 @@ impl Life {
         let root = self.driver.leader(ROOT_RANGE);
         let rng = self.rng.as_mut().expect("a run with faults");
         let any = nodes[usize::try_from(rng.below(nodes.len() as u64)).expect("small")];
+        let longest = u64::try_from(LONGEST.as_millis()).expect("small");
         let (kind, node, lasts) = match rng.below(4) {
-            0 => (Kind::Cut, any, ms(rng, 150, 600)),
+            0 => (Kind::Cut, any, ms(rng, 150, longest)),
             // The leader of a range, as in `sim/ranges.rs`: a node is struck as often as it leads.
             1 => {
                 let range = FIRST_RANGE + rng.below(self.ranges);
-                (Kind::Cut, self.driver.leader(range), ms(rng, 150, 600))
+                (Kind::Cut, self.driver.leader(range), ms(rng, 150, longest))
             }
             _ => {
                 let node = match rng.below(3) {
@@ -828,7 +862,8 @@ impl Run {
             let (crashes, cuts): (Vec<&Fault>, Vec<&Fault>) =
                 faults.partition(|fault| fault.kind == Kind::Crash);
             format!(
-                "[began {} placed {:?} rested {:?} moves {} done {} given up {} handed {} crashes {} cuts {}]",
+                "[began {} placed {:?} rested {:?} moves {} done {} given up {} handed {} crashes {} cuts {} \
+                 last fault {} spared {}]",
                 ms(phase.began),
                 phase.placed.map(|at| ms(at) - ms(phase.began)),
                 phase.rested.map(|at| ms(at) - ms(phase.began)),
@@ -838,6 +873,8 @@ impl Run {
                 handed.count(),
                 crashes.len(),
                 cuts.len(),
+                ms(phase.calm) - ms(phase.began),
+                phase.spared.is_some(),
             )
         });
         let phases: Vec<String> = phases.collect();

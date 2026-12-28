@@ -755,6 +755,13 @@ fn gets_a_node_and_loses_one(faults: bool, count: u64) {
         }
         let differ = run.read_twice(CLUSTER_BOUND).err();
         red.extend(differ.map(|why| ("balance read twice", why)));
+        let late = (run.phases.iter()).find(|phase| phase.calm > phase.began + cluster::STRUCK);
+        red.extend(late.map(|phase| {
+            (
+                "faults",
+                format!("a phase had them for too long: {phase:?}"),
+            )
+        }));
         for (name, why) in &red {
             println!(
                 "R {seed} {name}: {}",
@@ -764,7 +771,10 @@ fn gets_a_node_and_loses_one(faults: bool, count: u64) {
         if let Some((name, why)) = red.first() {
             return Err(format!("seed {seed}: {name}: {why}"));
         }
-        Ok::<_, String>((run.uniform, run.met()))
+        let rests: Vec<_> = (run.phases.iter())
+            .map(cluster::Phase::came_to_rest)
+            .collect();
+        Ok::<_, String>((run.uniform, run.met(), rests))
     });
     let judged = |run: &Result<_, String>| run.as_ref().map(|_| ()).map_err(Clone::clone);
     let judged: Vec<Result<(), String>> = runs.iter().map(judged).collect();
@@ -772,11 +782,11 @@ fn gets_a_node_and_loses_one(faults: bool, count: u64) {
     // Only a uniform schedule is asked for balance, so a tier without one would have asked nothing.
     let uniform = runs
         .iter()
-        .filter(|run| matches!(run, Ok((true, _))))
+        .filter(|run| matches!(run, Ok((true, ..))))
         .count();
     println!("S balance was asked on {uniform} of {count} seeds, those with a uniform schedule");
     assert!(uniform > 0, "no seed of {count} has a uniform schedule");
-    let met: Vec<_> = runs.iter().flatten().map(|(_, met)| met).collect();
+    let met: Vec<_> = runs.iter().flatten().map(|(_, met, _)| met).collect();
     let crashes = met.first().map_or(&[][..], |met| &met[..]);
     for (index, (which, _)) in crashes.iter().enumerate() {
         let runs = met.iter().filter(|met| met[index].1).count();
@@ -785,6 +795,50 @@ fn gets_a_node_and_loses_one(faults: bool, count: u64) {
             met.len()
         );
     }
+    if faults {
+        let rests: Vec<_> = runs
+            .iter()
+            .flatten()
+            .map(|(.., rests)| &rests[..])
+            .collect();
+        comes_to_rest(&rests);
+    }
+}
+
+/// How the phases of the runs with faults ended. In most runs some phase has its replicas in place while faults
+/// still come, so the rebalancer finishes its work under them, and not only once they have stopped.
+fn comes_to_rest(rests: &[&[Option<(bool, Duration)>]]) {
+    for (index, which) in ["five fill", "six fill", "one empties"].iter().enumerate() {
+        let of = rests.iter().filter_map(|phases| *phases.get(index)?);
+        let (mut under, mut after): (Vec<_>, Vec<_>) = of.partition(|(under, _)| *under);
+        for (how, ended) in [
+            ("under the faults", &mut under),
+            ("after they had stopped", &mut after),
+        ] {
+            ended.sort_unstable();
+            let rest = |at: usize| ended.get(at).map(|(_, rest)| *rest);
+            println!(
+                "S {which}: in place {how} in {} of {} runs, and at rest {:?} after the last fault in the median, {:?} \
+                 at the most",
+                ended.len(),
+                rests.len(),
+                rest(ended.len() / 2),
+                ended.last().map(|(_, rest)| *rest),
+            );
+        }
+    }
+    let some =
+        |phases: &&&[Option<(bool, Duration)>]| phases.iter().flatten().any(|(under, _)| *under);
+    let under = rests.iter().filter(some).count();
+    println!(
+        "S some phase ended under faults in {under} of {} runs",
+        rests.len()
+    );
+    assert!(
+        2 * under > rests.len(),
+        "in {under} of {} runs only was a phase over under faults",
+        rests.len()
+    );
 }
 
 /// With nothing in its way.
@@ -793,7 +847,7 @@ fn a_cluster_gets_a_node_and_loses_one() {
     gets_a_node_and_loses_one(false, seeds().min(1));
 }
 
-/// With faults from the first move to the last.
+/// With faults from the first move of each phase until its replicas are in place, or for [`cluster::STRUCK`].
 #[test]
 fn a_cluster_gets_a_node_and_loses_one_under_faults() {
     gets_a_node_and_loses_one(true, cluster_share());
