@@ -51770,23 +51770,30 @@ waits 2 s for a move (`PATIENCE`). The changes end by themselves, and node 4 hol
 seeds of each of 93 kinds (runs 52185783974 and 52185801020). The variant is outside §10's count and belongs to `RANGES_AS_FOUND`.
 
 **What moved beside it.** The jobs of a node with many ranges come in another order now, so the runs of pinned seeds part from
-their old ones. `shard.rs` and `node.rs` were run whole over 1,000 seeds, on the tree before (runs 52188816572, 52192021606,
-52192078270, 52207417103 and 52190534509) and with the rule (52187490959 and 52187471594). Ten pins had moved. Their seeds run as
-they were found now, and beside them stands what a thousand seeds show as things stand:
+their old ones, and the tick that goes before a read (D-279) does the same. With both rules `node.rs` and `shard.rs` were run
+whole over 1,000 seeds (runs 52236367648 and 52240928921). Each pin that had moved runs as it was found now, and beside it
+stands what a thousand seeds show as things stand (runs 52244098073 and 52250380646). `raft.rs` has one group and one queue, so
+what moved there moved by D-279 alone.
 
 | the situation of the pin | as found | as things stand |
 |---|---|---|
-| a client that never converges completes no write | 397 | 928 |
-| an install onto a re-seeded replica, beside a right half | 19 | 33 |
-| a leader that cannot confirm a read keeps it | 128, 643, 986 | none of the three |
-| an install refused for overlap beside its split's apply | 58, 865 | none |
-| a crash between the switch of one range and its trace | 695, 720 | 91 |
-| a wedge that the run's true end alone would excuse | 61 | 133 |
-| a wedged half beside its live sibling | 137 | 25 |
-| a half that answers past the bound of the heal | 309 | 105 |
-| a gap of the timers held by a live install | 246 | 964 |
-| an old descriptor that meta applies after the split's update | 20, 146 | 409, 433 |
+| a client that never converges completes no write, or its first one late | 397, 248 | 152, 288 |
+| an install onto a re-seeded replica, beside a right half | 11 | 4 |
+| a leader that can confirm no read, with two stores refused | 137 | 657 |
+| a quarantine that a split made, restated at a restart | 313 | 329 |
+| a quarantine that goes down a chain of three splits | 262 | 129, without the votes |
+| a rejection sent back that tells a leader so | 880 | 159 |
+| a range that a split and an install both make | 345 | 200 |
+| a crash between the switch of one range and its trace | 12 | 509 |
+| a wedge that the run's true end alone would excuse | 232, 61 | 136, 48 |
+| a wedged half beside its live sibling | 137 | 48 |
+| a half that answers past the bound of the heal | 229 | 280, 477 |
+| a gap of the timers held by a live install | 16 | 95, 1320 |
+| an old descriptor that meta applies after the split's update | 69, 142 | 99, 284 |
+| a stall that older evidence would excuse | 504 | 369 |
 
+What follows was measured with this rule alone, on the tree before D-279 (runs 52188816572, 52192021606, 52192078270,
+52207417103 and 52190534509 without it, 52187490959 and 52187471594 with it).
 - *Check 20 is asked of its own fold.* Where a placeholder grants every vote, a range can have two leaders in one term. On seed
   512 check 20 and election safety both trip, and the second names the run, for it is asked first. The test wants check 20's fold
   on every caught seed, and takes no other verdict beside it than election safety.
