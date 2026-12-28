@@ -616,7 +616,23 @@ fn print_merges(seen: &[Seen]) {
                 Some((_, false)) => given_up += 1,
                 None => open += 1,
             }
-            let over = one.free.or(one.ended.map(|(at, _)| at));
+            // A range that froze is let go by its unfreeze or its merge, and not by the end of the attempt.
+            let over = if one.frozen.is_some() {
+                one.free
+            } else {
+                one.ended.map(|(at, _)| at)
+            };
+            if one.frozen.is_some() && one.free.is_none() {
+                let red = if s.verdict.is_err() {
+                    ", in a red run"
+                } else {
+                    ""
+                };
+                println!(
+                    "shard: attempt: seed {}: {:?} NEVER LET GO{red}",
+                    s.seed, one.name
+                );
+            }
             spans.extend(since(over));
             // A run that a check stopped did not come to its last heal.
             late += usize::from(s.verdict.is_ok() && over.is_none_or(|over| over > s.healed));
