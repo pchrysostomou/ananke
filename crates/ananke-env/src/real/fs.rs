@@ -266,12 +266,23 @@ mod tests {
         assert_eq!(synced(&c).unwrap(), vec![(b.clone(), 3)]);
         std::fs::remove_dir(&c).unwrap();
         assert_eq!(synced(&c).unwrap(), vec![(a.clone(), 2), (b.clone(), 3)]);
-        // A file in the way is an error, and so is a sync that fails.
+        // A file in the way is an error.
         std::fs::write(base.join("file"), b"").unwrap();
         assert!(synced(&base.join("file/under")).is_err());
-        let failed = make_dirs(&base.join("new"), |_| Err(io::Error::other("no disk")));
-        assert_eq!(failed.unwrap_err().to_string(), "no disk");
-        assert!(!base.join("new").exists());
+        // So is each sync that fails, and no directory is made after it.
+        for good in 0..3 {
+            let [new, under] = ["", "/under"].map(|name| base.join(format!("new-{good}{name}")));
+            let mut asked = 0;
+            let made = make_dirs(&under, |dir| {
+                asked += 1;
+                if asked > good {
+                    return Err(io::Error::other("no disk"));
+                }
+                sync_path(dir)
+            });
+            assert_eq!(made.unwrap_err().to_string(), "no disk", "after {good}");
+            assert_eq!([new.is_dir(), under.is_dir()], [good > 0, good > 1]);
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 
