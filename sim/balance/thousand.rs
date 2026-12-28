@@ -80,7 +80,8 @@ pub const WAIT: Duration = Duration::from_secs(3);
 pub const REST: Duration = Duration::from_millis(1_500);
 /// How long one part may take before the run is given up.
 pub const WITHIN: Duration = Duration::from_secs(240);
-/// How many splits the driver has under way at once.
+/// How many splits the driver has under way at once. A split is under way until the right half has a leader
+/// and a replica on each of its voters.
 pub const AT_ONCE: usize = 10;
 /// How long the nodes are left alone before the quiet window, for what the clients left.
 pub const DRAIN: Duration = Duration::from_millis(500);
@@ -215,6 +216,8 @@ struct View {
     ranges: BTreeMap<u64, Known>,
     /// Each range's leader of the highest term, and the term.
     leaders: BTreeMap<u64, (u64, u64)>,
+    /// The nodes that have made a replica of each range, by a split or by an install.
+    made: BTreeMap<u64, BTreeSet<u64>>,
     /// The moves that a rebalancer has begun and not ended, by its node and the range.
     open: BTreeSet<(u64, u64)>,
     /// When something last moved: a replica, a leader or the bounds of a range.
@@ -226,6 +229,7 @@ impl View {
         Self {
             ranges: BTreeMap::new(),
             leaders: BTreeMap::new(),
+            made: BTreeMap::new(),
             open: BTreeSet::new(),
             moved: Instant::ZERO,
         }
@@ -233,6 +237,18 @@ impl View {
 
     fn take(&mut self, record: &TraceRecord) {
         lead(&mut self.leaders, record);
+        // A replica is made by a split or by the install of a snapshot.
+        if let TraceEvent::RangeCreated { range, .. }
+        | TraceEvent::RaftSnapshot {
+            range,
+            taken: false,
+            ..
+        } = &record.event
+            && let Some(by) = record.node
+        {
+            let made = self.made.entry(*range).or_default();
+            made.insert(u64::from(by.get()));
+        }
         match &record.event {
             TraceEvent::RangeCreated {
                 range,
@@ -279,6 +295,17 @@ impl View {
         }
     }
 
+    /// Whether the range that begins with piece `at` has a leader and a replica on each of its voters.
+    fn whole(&self, at: u64) -> bool {
+        let mut ranges = self.ranges.iter();
+        let found = ranges.find(|(_, known)| known.pieces.0 == at);
+        found.is_some_and(|(range, known)| {
+            let made = self.made.get(range);
+            self.leaders.contains_key(range)
+                && made.is_some_and(|made| known.voters.is_subset(made))
+        })
+    }
+
     /// How many replicas each node holds, those of the system ranges included.
     fn replicas(&self) -> BTreeMap<u64, usize> {
         let mut held: BTreeMap<u64, usize> = (1..=ALL).map(|node| (node, 0)).collect();
@@ -317,6 +344,8 @@ pub type Refusals = BTreeMap<(&'static str, u64), usize>;
 struct Asked {
     /// The generation of the range when it was.
     generation: u64,
+    /// The piece that the right half is to begin with.
+    at: u64,
     /// The server that it was asked of.
     of: u64,
     since: Instant,
@@ -409,7 +438,7 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
             let now = life.now();
             under_way.retain(|range, asked| {
                 if life.view.ranges[range].generation > asked.generation {
-                    return false;
+                    return !life.view.whole(asked.at);
                 }
                 let refusal = match asked.answer.lock().expect("a split's answer").as_ref() {
                     Some(Reply::Outcome(Outcome::Refused(reason))) => reason.name(),
@@ -448,6 +477,7 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                     let answer = life.ask_for_split(*range, *generation, *at, leader);
                     let asked = Asked {
                         generation: *generation,
+                        at: *at,
                         of: leader,
                         since: now,
                         answer,
