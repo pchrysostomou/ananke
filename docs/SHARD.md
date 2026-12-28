@@ -207,6 +207,16 @@ does not host, uninitialised until a split or a snapshot gives it state (§5). A
 that joins without a record in range 0, and that only configuration files name, has to
 be in the file of every node (D-223).
 
+**The register of nodes.** Range 0 keeps one record for each node: its address, whether it
+is to go, and how often the record has changed. `AddNode` and `RemoveNode` name the count
+that they were made for, 0 for a node without a record. One that names another count is
+refused, so an old copy that the network brings late undoes no newer command. One whose
+effect is there already is answered as before (D-277). A node whose address a leader does not
+know is looked up in range 0. That is a confirmed read, but for one case: where range 0 can
+confirm none, as with two of its three voters on lost stores, its leader still tells a node
+the address that it has applied. An id never changes its address, so an old answer is right.
+It never says in that case that there is no record, nor whether the node is to go (D-277).
+
 **A client's first request.** A cache miss reads range 1's descriptor from range 0 and
 then the record for the key from range 1, each a read served by that range's leader by
 read-index or lease (RAFT.md §1). These lookups stay out of the linearizability history
@@ -1526,19 +1536,28 @@ every free move slot, in this order:
 
 - A quarantined replica is moved off its node (Q33): first for the ranges with two of
   them, then for those with one.
+  While one waits for a node that is full, no move that is less urgent begins, also where a slot is
+  free: it would take the room that the replica waits for (D-277). The leaders are evened out all the
+  same, and a range whose leader is being asked to hand over holds no move back. The five rounds in which its
+  range is left alone after a move or a hand-over that came to nothing are such a wait too. A move
+  that was given up and is not known to have ended holds nothing back: its range has its slot and
+  its place already, and nobody knows when it ends.
 - A node being removed (Q8) has every replica moved off.
 - Replicas: take the node holding the most and the node holding the fewest, if they differ
   by at least two; choose a range that has a replica on the first and nothing on the
   second, one that the first does not lead before one that it leads, and then the lowest
   id; move that replica from the first to the second. If there is no such range, the next
-  two nodes are asked.
+  two nodes are asked. A range that the first leads is handed over before it moves, and then to
+  no node that is to go, which would have to hand it on again. Where nobody else is awake, the
+  next range is taken (D-277).
 
 No node takes part in more than two moves at once, be it as the one that receives the replica
 or as the one that leads the range and sends it (D-265). Either end costs the node's one
 `snapshot` task, which does one thing after the other. A node with two is full. A replica that
-has to leave its node waits while the emptiest node that can take it is full. When loads are
-evened out, the next two nodes are asked instead, but then a node that has its share gets
-nothing, or it would have to give the replica away again. A full node holds a move back while
+has to leave its node waits while the emptiest node that can take it is full. But it passes over
+one that is full with abandoned moves alone, whose leaders have not spoken, since that can last
+for good (D-277). When loads are evened out, the next two nodes are asked instead, but then a node that has its share gets
+nothing, or it would have to give the replica away again. A full node holds such a move back while
 others go on, and an abandoned one whose leader has not spoken is among those. Once all of them
 have ended, the policy rests where it would without this.
 
@@ -1720,10 +1739,15 @@ silently, and is issue #44 (Q33).
 
 **Node add and remove (SPEC exit criterion 2).** A node is added by `AddNode` and
 removed by `RemoveNode`, operator writes to range 0 carrying the node's id and address
-(Q8); a removed node is drained by moves before it stops. A node that crashes and stays
-down is not detected in Phase 3: the rebalancer counts it and its replicas until an
-operator removes it (Q8). A bootstrap node is never removed, and the exit criterion's
-add and remove use non-bootstrap nodes (Q9).
+(Q8) and the count of the record that they replace (§4); a removed node is drained by moves before it stops. The rebalancer says once in its office
+that the node is empty (`NodeDrained`, D-277): no descriptor in meta names it, it answers that it
+holds nothing, so what was removed there is deleted too, and since the node is to go a leader of every
+range has answered, or the bound on a move has passed, and none has named a change of voters that can
+bring it a replica. While a node holds a range that meta does not have, the word waits. Then the operator can stop it. Its record in range 0 stays as it is. A
+node that crashes and stays down is not detected in Phase 3: the rebalancer counts it and its
+replicas until an operator removes it (Q8). Its replicas are then moved off although it is silent,
+and it is never called empty, since it says nothing. A bootstrap node is never removed: range 0
+refuses the command. The exit criterion's add and remove use non-bootstrap nodes (Q9).
 
 ## 8. The invariants and how the trace checks each
 
@@ -1797,6 +1821,7 @@ New events:
 | `MetaApplied` | a replica of the meta range applied a `MetaUpdate`, and at bootstrap for range 1's initial record (index 0) | `index`, and per descriptor `range`, `start`, `end`, `generation`, `voters` and the sub-intervals it won |
 | `RebalanceMove` | the rebalancer began a move, saw it done, or gave it up | `range`, `from`, `to`, `phase` |
 | `NodeAdded`, `NodeRemoved` | a replica of range 0 applied an operator's `AddNode` or `RemoveNode` | `node` |
+| `NodeDrained` | the rebalancer saw that a node which is to go is empty: no range names it, it holds nothing, and no leader has named a change that can bring it a replica since the node is to go (§7, Q8; D-277). It is said once in an office, and again if the node was taken back and is to go again, or if a replica came to it after the word and has left it | `node` |
 | `RangeIdsLeased` | a replica of range 0 applied a refill of a node's block of range ids (§5, Q17) | `node`, `run`, the nonce the refill carried, `first`, `last`, the block's first and last id, and `index` |
 | `ClientSend` | a client sent an operation's request | `client`, `seq`, `range`, `generation`, `to`, and `invoked`, the `seq` of the operation's `ClientInvoke`, which differs from `seq` on a resend after a replica's `RangeMismatch`, and on a get's resend after any (Q10, §9; D-195) |
 | `ClientMismatch` | a client received `RangeMismatch` | `client`, `seq`, `descriptors` as (range, generation, start, end) |
@@ -2778,6 +2803,9 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   timer check (Q39). So far it has sixty ranges on three nodes. In D-257's shapes their
   leaders alone are spread out. In D-265's two empty nodes join and replicas move too, with
   nothing in the way, or while a leader, a destination or the rebalancer's node goes away.
+  In D-277's an operator takes one of those two out again, with nothing in the way, while a
+  leader crashes, or while the rebalancer changes its node, or one first node loses its store,
+  or two do.
   Each keeps a whole trace. A lean one (D-264) keeps a summary in the place of each payload,
   so the timer check can be asked of it.
 
@@ -2834,6 +2862,12 @@ moves in flight across the cluster and two per node. For the variant nothing in 
 every round fills every slot. The check of the cap in `sim/balance.rs` names the first moment at
 which one rebalancer has a fifth move under way.
 
+Two more take a node that all replicas are to leave for any other node (D-277). For
+`RebalancerIgnoresDrains` it is one that an operator is taking out (Q8): the node still gets
+replicas after the command, and `Grown::emptied` in `sim/balance/grown.rs` names the first such
+move. For `RebalancerIgnoresQuarantine` it is one whose store was lost and built anew (Q33): replicas
+are evened out while some that may not vote wait, and `Grown::replaced` names the first move that
+goes before one of those.
 Two more spoil what a leader tells the rebalancer of its range (D-269), and three pinned runs of
 `sim/balance.rs` fail with them. `LeaderNamesNoGeneration`: no answer says at which generation a
 replica is, so the rebalancer goes by meta where that is behind. `ChangeOverAtItsCommit`: a leader
@@ -3713,8 +3747,8 @@ shipped (Q38). Check 19's variant as question 2 settles it.
 
 **Builds.**
 
-- The operator's `AddNode` and `RemoveNode`, writes to range 0 carrying the node's id and
-  address, traced `NodeAdded` and `NodeRemoved` (Q8); a leader reaches a non-bootstrap
+- The operator's `AddNode` and `RemoveNode`, writes to range 0 carrying the node's id,
+  address and the count of the record that they replace (§4, D-277), traced `NodeAdded` and `NodeRemoved` (Q8); a leader reaches a non-bootstrap
   node through its record, and the configurations of its ranges carry the address from
   there (§7, D-223). An answer reaches a server that its node has no address of through
   the frame of its request (§5, D-180, D-230).
@@ -4194,7 +4228,8 @@ the proposal left unchecked, into range 0's state (§2).
 
 **Q8. Nodes: membership, removal, failure.** _Tunable._ Operator `AddNode`/`RemoveNode`
 records in range 0 carrying node id and address; a node removed by draining (moving its
-replicas off) before it stops; no automatic failure detection in Phase 3. Reason: SPEC's
+replicas off) before it stops, and the rebalancer says when it is empty (§7, D-277); no automatic
+failure detection in Phase 3. Reason: SPEC's
 exit criterion says "after node add/remove" (SPEC.md:308) and not how; liveness records
 would bring failure detection into Phase 3 (§7).
 

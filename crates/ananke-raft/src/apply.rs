@@ -131,6 +131,12 @@ pub enum Command {
         node: u64,
         /// Socket address in the root record's text format.
         address: Bytes,
+        /// How many times the node's record had been changed when the command was made: 0 for a node
+        /// that is not in the register. Range 0 refuses the command for a record with another count,
+        /// so a copy that comes late undoes no newer command. `None` is a command from before the
+        /// count, which is refused only where a record was changed since the node was added.
+        // D-277
+        replaces: Option<u64>,
     },
     /// Mark a node for draining at its registered address (SHARD.md §7, Q8).
     RemoveNode {
@@ -138,6 +144,9 @@ pub enum Command {
         node: u64,
         /// Socket address the operator expects to remove.
         address: Bytes,
+        /// As in [`Command::AddNode`].
+        // D-277
+        replaces: Option<u64>,
     },
     /// Read a node's registration from the leader of the root range.
     LookupNode {
@@ -546,15 +555,30 @@ impl Command {
                 out.put_u64_le(*node);
                 out.put_u64_le(*run);
             }
-            Command::AddNode { node, address } | Command::RemoveNode { node, address } => {
-                let tag = if matches!(self, Command::AddNode { .. }) {
-                    10
-                } else {
-                    11
+            Command::AddNode {
+                node,
+                address,
+                replaces,
+            }
+            | Command::RemoveNode {
+                node,
+                address,
+                replaces,
+            } => {
+                // D-277: 25 and 26 are 10 and 11 with the count behind them. A command that says no
+                // count has the bytes from before it, and one from before it is read as saying none.
+                let tag = match (matches!(self, Command::AddNode { .. }), replaces) {
+                    (true, None) => 10,
+                    (false, None) => 11,
+                    (true, Some(_)) => 25,
+                    (false, Some(_)) => 26,
                 };
                 out.put_u8(tag);
                 out.put_u64_le(*node);
                 put_bytes(&mut out, address);
+                if let Some(count) = replaces {
+                    out.put_u64_le(*count);
+                }
             }
             Command::LookupNode { node } => {
                 out.put_u8(12);
@@ -740,16 +764,31 @@ impl Command {
                     right: bytes.get_u64_le(),
                 }
             }
-            tag @ (10 | 11) => {
+            tag @ (10 | 11 | 25 | 26) => {
                 if bytes.len() < 8 {
                     return Err(bad("command torn"));
                 }
                 let node = bytes.get_u64_le();
                 let address = get_bytes(&mut bytes)?;
-                if tag == 10 {
-                    Command::AddNode { node, address }
+                let replaces = if tag < 25 {
+                    None
+                } else if bytes.len() < 8 {
+                    return Err(bad("command torn"));
                 } else {
-                    Command::RemoveNode { node, address }
+                    Some(bytes.get_u64_le())
+                };
+                if matches!(tag, 10 | 25) {
+                    Command::AddNode {
+                        node,
+                        address,
+                        replaces,
+                    }
+                } else {
+                    Command::RemoveNode {
+                        node,
+                        address,
+                        replaces,
+                    }
                 }
             }
             12 => {
@@ -1001,10 +1040,22 @@ mod tests {
             Command::AddNode {
                 node: 4,
                 address: Bytes::from_static(b"127.0.0.1:7014"),
+                replaces: None,
+            },
+            Command::AddNode {
+                node: 4,
+                address: Bytes::from_static(b"127.0.0.1:7014"),
+                replaces: Some(0),
             },
             Command::RemoveNode {
                 node: 4,
                 address: Bytes::from_static(b"[::1]:7014"),
+                replaces: None,
+            },
+            Command::RemoveNode {
+                node: 4,
+                address: Bytes::from_static(b"[::1]:7014"),
+                replaces: Some(3),
             },
             Command::LookupNode { node: 4 },
             Command::DescribeRange,

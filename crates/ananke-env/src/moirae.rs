@@ -76,6 +76,7 @@
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `RebalancerOffice` / `LeaderTransferDecided` | `log` `ananke.rebalance.office` / `.transfer` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
+//! | `NodeDrained`                            | `log` `ananke.node.drained`                   |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
 //! | `ClientSend` / `ClientMismatch`          | `log` `ananke.client.send` / `.mismatch`      |
 //! | `TimeAdvanced`                           | nothing: every line carries `t`               |
@@ -2069,6 +2070,10 @@ fn convert(
         ),
         TraceEvent::NodeRemoved { node } => log(
             "ananke.node.removed",
+            Some(Json::obj(vec![("node", int(*node))])),
+        ),
+        TraceEvent::NodeDrained { node } => log(
+            "ananke.node.drained",
             Some(Json::obj(vec![("node", int(*node))])),
         ),
         TraceEvent::RangeIdsLeased {

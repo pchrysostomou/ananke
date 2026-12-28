@@ -79,6 +79,8 @@
 //!   [`RangeVariant::SpanBeforeRecord`] the server's.
 //!   [`RangeVariant::RebalancerIgnoresTheCap`] counts nothing that is in flight, and is the
 //!   instrument of the check of the cap on moves (D-265).
+//!   [`RangeVariant::RebalancerIgnoresDrains`] and [`RangeVariant::RebalancerIgnoresQuarantine`]
+//!   take a node that is to go, and one that lost its store, for any other (D-277).
 //!   Two spoil what a leader tells the rebalancer of its range, and the pinned seeds of its runs
 //!   are caught with them (D-269): [`RangeVariant::LeaderNamesNoGeneration`] and
 //!   [`RangeVariant::ChangeOverAtItsCommit`].
@@ -582,6 +584,16 @@ pub enum RangeVariant {
     /// had left before it keeps the replica for good. An instrument outside §10's count.
     // D-272
     EndedRangeStandsInTheWay,
+    /// The rebalancer takes a node that an operator is taking out for one that stays (SHARD.md §7,
+    /// Q8). It moves nothing off it for that reason, and gives it replicas and leaders until it has
+    /// its share. Outside §10's count.
+    // D-277
+    RebalancerIgnoresDrains,
+    /// The rebalancer takes a node whose store was lost and built anew for any other (SHARD.md §7,
+    /// Q33). The replicas there, which may not vote, wait among all others for their turn, and the
+    /// node keeps its share of them. Outside §10's count.
+    // D-277
+    RebalancerIgnoresQuarantine,
     /// In a node's answer to the rebalancer every replica has generation 0. Where meta is behind a
     /// range's leader, the rebalancer then goes by meta. Outside §10's count.
     // D-269
@@ -639,6 +651,8 @@ impl RangeVariant {
         RangeVariant::ReplicaForgetsPromise,
         RangeVariant::VoteRequestNotKept,
         RangeVariant::RebalancerIgnoresTheCap,
+        RangeVariant::RebalancerIgnoresDrains,
+        RangeVariant::RebalancerIgnoresQuarantine,
         RangeVariant::RebalancerIgnoresLeaders,
         RangeVariant::MergesByHand,
         RangeVariant::ReplicaInTheWayWaits,
@@ -761,7 +775,9 @@ impl RangeVariant {
             RangeVariant::UnfreezeBeforeAbortCommitted => 1 << 54,
             RangeVariant::MergeNotResumed => 1 << 55,
             RangeVariant::ChangeWhileFrozen => 1 << 56,
-            // D-269: the bits between are kept for the pieces that are built beside this one.
+            // D-277: bit 57 is kept for a piece that is built beside this one.
+            RangeVariant::RebalancerIgnoresDrains => 1 << 58,
+            RangeVariant::RebalancerIgnoresQuarantine => 1 << 59,
             // D-276
             RangeVariant::JoinWithoutTheMerge => 1 << 60,
             RangeVariant::EndedRangeStandsInTheWay => 1 << 61,
@@ -835,6 +851,8 @@ impl RangeVariant {
             | RangeVariant::RefusedEntryKeepsRecord
             | RangeVariant::JoinWithoutTheMerge
             | RangeVariant::EndedRangeStandsInTheWay
+            | RangeVariant::RebalancerIgnoresDrains
+            | RangeVariant::RebalancerIgnoresQuarantine
             | RangeVariant::LeaderNamesNoGeneration
             | RangeVariant::ChangeOverAtItsCommit => false,
         }
@@ -903,6 +921,8 @@ impl RangeVariant {
             RangeVariant::RefusedEntryKeepsRecord => "RefusedEntryKeepsRecord",
             RangeVariant::JoinWithoutTheMerge => "JoinWithoutTheMerge",
             RangeVariant::EndedRangeStandsInTheWay => "EndedRangeStandsInTheWay",
+            RangeVariant::RebalancerIgnoresDrains => "RebalancerIgnoresDrains",
+            RangeVariant::RebalancerIgnoresQuarantine => "RebalancerIgnoresQuarantine",
             RangeVariant::LeaderNamesNoGeneration => "LeaderNamesNoGeneration",
             RangeVariant::ChangeOverAtItsCommit => "ChangeOverAtItsCommit",
         }
@@ -1055,13 +1075,14 @@ mod tests {
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, D-251's four for a placeholder's
         // vote, D-255's one for a replica in the way of a new one, D-262's one for the names of
-        // open splits, D-265's one for a cap that counts nothing in flight, and D-269's two for
-        // what a leader tells the rebalancer, none of them §10's.
+        // open splits, D-265's one for a cap that counts nothing in flight, D-269's two for what a
+        // leader tells the rebalancer, and D-277's two for a node that it takes for any other,
+        // none of them §10's.
         // Neither are D-261's one, by which a run carries a merge out by hand, D-267's two, by
         // which a range does without the fence of a merge and a write that was refused for now keeps
         // its record, D-272's one, by which no merge ends a range for a node that slept through it,
         // and D-276's one, by which a server joins a range without its last merge.
-        assert_eq!(RangeVariant::BUGS.len(), 61);
+        assert_eq!(RangeVariant::BUGS.len(), 63);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -1118,6 +1139,8 @@ mod tests {
                 "ReplicaForgetsPromise",
                 "VoteRequestNotKept",
                 "RebalancerIgnoresTheCap",
+                "RebalancerIgnoresDrains",
+                "RebalancerIgnoresQuarantine",
                 "MergesByHand",
                 "ReplicaInTheWayWaits",
                 "OpenSplitsUnnamed",

@@ -148,6 +148,12 @@ fn grown_share() -> u64 {
 /// | the rebalancer's node is cut off | 19.1 s | 15.5 s |
 /// | it crashes, and is back after 10 s | 15.3 s | 12.1 s |
 /// | it crashes, and is back within half a second | 20.7 s | 16.5 s |
+/// | an operator takes a node out | 18.5 s | 12.8 s |
+/// | the same, and the leader of a range crashes | 18.9 s | 11.8 s |
+/// | the same before the node holds anything, and range 0 is handed over twice | 17.1 s | 16.4 s |
+/// | two first nodes lose their stores, with 36 ranges | 21.4 s | 18.3 s |
+///
+/// The last four were measured on seeds 0 to 999 (52183984298, 52187756442).
 ///
 /// On 1,000 seeds with an earlier rebalancer the first four took 21.7, 19.7, 22.1 and 20.1 s at most
 /// (52096316403, 52123411539). The bound is 35 % longer than the longest of all.
@@ -157,6 +163,22 @@ fn grown_share() -> u64 {
 /// the longest calm run, seed 909, they led the ranges of 25 of its 74 moves, and fewer than four were
 /// open for 20.7 of its 21.7 s. In the shortest, seed 378, they led none of them, and it took 11.7 s.
 const GROWN_BOUND: Duration = Duration::from_secs(30);
+
+/// The same where a first node loses its store. It took 28.4 s at most and 19.8 s in the mean on 1,000
+/// seeds (52190301989), so the bound is a quarter longer than that. Where it takes long, the last ten
+/// moves or so are of ranges that nodes 4 and 5 lead: they go two at a time, and slowly, since both nodes
+/// install other ranges without a pause (seed 14, 52179346992;
+/// [ananke#428](https://github.com/pchrysostomou/ananke/issues/428)).
+// D-277
+const STORE_BOUND: Duration = Duration::from_secs(36);
+
+/// The bound on the rest of `shape`, which says how long its runs go on too.
+const fn bound(shape: grown::Shape) -> Duration {
+    match shape {
+        grown::Shape::Store => STORE_BOUND,
+        _ => GROWN_BOUND,
+    }
+}
 
 /// How many moves the run without a fault may give up. It was four at most, on one of 1,000 seeds,
 /// and none on 538 (52096316403). Since a change is under way until it is applied it is four at most
@@ -355,6 +377,142 @@ fn an_office_that_ends_leaves_no_move_without_an_end() {
     });
 }
 
+/// An operator takes a node out that has got half of its share, leads ranges and is about to get more.
+/// Its replicas go to the four others, the rebalancer says once that it is empty, nothing goes to it
+/// from the command on, and the four rest with 45 replicas and 15 leaders each, give or take one.
+#[test]
+fn a_node_that_is_to_go_is_emptied() {
+    drained(grown::Shape::Drain);
+}
+
+/// The same, and the leader of a range crashes that has just taken a move.
+#[test]
+fn a_node_that_is_to_go_is_emptied_although_a_leader_crashes() {
+    drained(grown::Shape::DrainAndLeader);
+}
+
+/// An operator takes a node out that holds nothing yet, while the first moves to it are under way, and
+/// range 0 is handed over at once. All that the next rebalancer hears at first says that the node is
+/// empty, since the leader of those ranges cannot answer it. It says so only when it has heard of every
+/// range, which is after those replicas have come and gone. Range 0 is handed back then, and that
+/// office says it once more.
+#[test]
+fn a_new_office_calls_no_node_empty_while_a_move_to_it_may_be_under_way() {
+    drained(grown::Shape::DrainAndOffices);
+}
+
+/// The runs in which an operator takes a node out.
+fn drained(shape: grown::Shape) {
+    let runs = sweep(grown_share(), |seed| {
+        let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let after = |at: ananke_env::Instant| {
+            let command = report.gone.map(|gone| gone.at);
+            command.map(|command| at.max(command).duration_since(command).as_millis())
+        };
+        let emptied = report.emptied();
+        println!(
+            "D {shape:?} {seed} {:?} left after {:?} empty after {:?} settled {:?} moves {} given up {}",
+            report.gone,
+            report.left_after().map(|after| after.as_millis()),
+            emptied.map(|at| at.and_then(after)),
+            report.settled_in().map(|after| after.as_millis()),
+            report.moves().len(),
+            report.abandoned(),
+        );
+        let offices = match shape {
+            grown::Shape::DrainAndOffices => report.unheard_of(),
+            _ => Ok(()),
+        };
+        offices.map_err(|what| format!("seed {seed}: {what}"))?;
+        report.check(GROWN_BOUND)
+    });
+    verdict(&runs).expect("the node is emptied and the others rest");
+}
+
+/// A node loses its store while replicas move, so none of its replicas may vote any more. Each is
+/// moved off it before any replica is moved to even the nodes out, and the four others rest.
+#[test]
+fn what_was_on_a_lost_store_is_replaced_before_anything_is_evened_out() {
+    replaced(grown::Shape::Store);
+}
+
+/// Two nodes lose their stores one after the other while a third leads every range. The ranges with
+/// two replicas that may not vote are moved before those with one, which have the lowest ids, and no
+/// replica is moved twice.
+#[test]
+fn a_range_with_two_replicas_on_lost_stores_goes_before_one_with_one() {
+    replaced(grown::Shape::TwoStores);
+}
+
+/// The runs in which nodes lose their stores.
+fn replaced(shape: grown::Shape) {
+    let runs = sweep(grown_share(), |seed| {
+        let report = grown::run(seed, shape, RangeVariants::correct(), bound(shape) + REST);
+        let took = report.replacing();
+        let given_up: Vec<_> = report.given_up_after().collect();
+        println!(
+            "Q {shape:?} {seed} {:?} off after {:?} each in {:?} {:?} settled {:?} moves {} given up {} {given_up:?}",
+            report.lost,
+            report
+                .replaced()
+                .map(|after| after.map(|after| after.as_millis())),
+            took.get(took.len() / 2).map(Duration::as_millis),
+            took.last().map(Duration::as_millis),
+            report.settled_in().map(|after| after.as_millis()),
+            report.moves().len(),
+            report.abandoned(),
+        );
+        let once = || match shape {
+            grown::Shape::TwoStores => report.replaced_once(),
+            _ => Ok(()),
+        };
+        report.check(bound(shape)).and_then(|()| once())
+    });
+    verdict(&runs).expect("what may not vote is replaced first and the others rest");
+}
+
+/// `RebalancerIgnoresDrains`: the node that an operator takes out gets replicas until it has its share,
+/// and the check of the drain says so, whatever another check says of the same run.
+#[test]
+fn a_rebalancer_that_ignores_drains_is_caught() {
+    ignored(
+        RangeVariant::RebalancerIgnoresDrains,
+        grown::Shape::Drain,
+        |report| report.emptied().err(),
+        "a move to the node that is to go",
+    );
+}
+
+/// `RebalancerIgnoresQuarantine`: replicas are evened out while some that may not vote wait, and the
+/// check of the order says so, whatever another check says of the same run.
+#[test]
+fn a_rebalancer_that_ignores_quarantine_is_caught() {
+    ignored(
+        RangeVariant::RebalancerIgnoresQuarantine,
+        grown::Shape::Store,
+        |report| report.replaced().err(),
+        "and range",
+    );
+}
+
+/// The runs of `shape` with a policy that ignores something: `check` says `words` of each.
+fn ignored(
+    variant: RangeVariant,
+    shape: grown::Shape,
+    check: fn(&grown::Grown) -> Option<String>,
+    words: &str,
+) {
+    let runs = sweep(grown_share(), |seed| {
+        let variants = RangeVariants::of(&[variant]);
+        let said = check(&grown::run(seed, shape, variants, GROWN_BOUND + REST));
+        println!("I {variant:?} {seed} {said:?}");
+        let named = said.as_ref().is_some_and(|said| said.contains(words));
+        let why = || format!("seed {seed}: {said:?}");
+        named.then_some(()).ok_or_else(why)
+    });
+    verdict(&runs).expect("the check names the policy that ignores it");
+}
+
 /// It crashes and stays away. Nobody says how its moves end.
 #[test]
 fn a_rebalancer_that_crashes_leaves_no_change_without_an_end() {
@@ -383,15 +541,15 @@ struct Pin<'a> {
 
 /// Three runs in which meta is behind a range's leader in the very round in which a rebalancer begins
 /// a move. The leader's word is what it goes by, and every check of the shape holds. A share of a tier
-/// can miss these moments, so the seeds are fixed. Each comes to its moment in 1, 5 and 22 rounds of its
-/// 308 to 384. Where the leader's word is spoiled, each fails for what it is pinned for:
+/// can miss these moments, so the seeds are fixed. Each comes to its moment in 1, 3 and 22 rounds of its
+/// 308 to 385. Where the leader's word is spoiled, each fails for what it is pinned for:
 ///
 /// - on seed 6 of the crash it moves a range whose change is over, and meta has the voters from before
 ///   that change. If no leader names a generation, it goes by those and asks for a move from a node
 ///   that has no replica any more;
-/// - on seed 4 a leader has committed the last configuration of a change and not applied it yet. The
+/// - on seed 14 a leader has committed the last configuration of a change and not applied it yet. The
 ///   change is still under way then, and only other ranges are moved. If a leader calls it over at the
-///   commit, that range is moved too, by the voters of before;
+///   commit, that range is moved too, by the voters of before, as on 31 of 300 seeds (52172311713);
 /// - on seed 49 with nothing in the way one replica more is where the leader says and not where meta
 ///   does. If no leader names a generation, two even nodes look uneven, and a replica goes there and
 ///   later back, as on 62 of 890 seeds (52148899446).
@@ -416,7 +574,7 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
         },
         Pin {
             shape: grown::Shape::Crash,
-            seed: 4,
+            seed: 14,
             moment: &|round| beside(round, Ahead::Unapplied),
             broken: RangeVariant::ChangeOverAtItsCommit,
             says: "a move of range 2 began",
