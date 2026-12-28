@@ -333,6 +333,18 @@ pub enum Variant {
     /// never fed.
     // D-254: a snapshot stream begins with its first file and goes on in one order.
     StreamBeginsAnywhere,
+    /// The loop serves a read as soon as its core has confirmed it, whatever ticks are due: both
+    /// servers as built before D-279. The reads that one event confirms are served one after
+    /// another, and while a row of them goes on no range of the node gets a tick (#380). The loops
+    /// are the servers' business ([`crate::ticker`]), and the core ignores this variant.
+    // D-279: a tick that is due goes before the next read.
+    ReadsBeforeADueTick,
+    /// The loop steps a tick that ends a leader's office for want of answers, whatever answers to
+    /// that office wait in the server's inbox: both servers as built before D-279. A loop that was
+    /// late then ends the office of a leader whose followers have all answered (#379). The loops
+    /// are the servers' business ([`crate::ticker`]), and the core ignores this variant.
+    // D-279: the answers that wait count before an office ends.
+    WaitingAnswersDoNotCount,
 }
 
 impl Variant {
@@ -382,6 +394,8 @@ impl Variant {
         Variant::TakesWhileItStreams,
         Variant::WritesDuringAHandOver,
         Variant::StreamBeginsAnywhere,
+        Variant::ReadsBeforeADueTick,
+        Variant::WaitingAnswersDoNotCount,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -432,6 +446,8 @@ impl Variant {
             Variant::TakesWhileItStreams => 1 << 38,
             Variant::WritesDuringAHandOver => 1 << 40,
             Variant::StreamBeginsAnywhere => 1 << 41,
+            Variant::ReadsBeforeADueTick => 1 << 39,
+            Variant::WaitingAnswersDoNotCount => 1 << 42,
         }
     }
 }
@@ -2577,17 +2593,17 @@ impl Raft {
                 // Check quorum (RAFT.md §1): a leader that heard from no majority
                 // within the minimum election timeout has lost its followers to
                 // another leader or a partition, and stops serving.
+                let ends = self.next_tick_ends_office();
                 self.quorum_elapsed += 1;
                 if self.quorum_elapsed >= self.config.election_ticks.0 {
                     self.quorum_elapsed = 0;
-                    let (mut heard, uncounted) = self.heard_this_window();
-                    heard.push(self.id);
+                    let (_, uncounted) = self.heard_this_window();
                     for progress in self.progress.values_mut() {
                         progress.active = false;
                         progress.refused_answered = false;
                         progress.stream_acked = false;
                     }
-                    if !self.membership.has_majority(&heard) {
+                    if ends {
                         self.trace(TraceEvent::RaftQuorumLost {
                             server: self.id.0,
                             range: self.config.range,
@@ -2673,6 +2689,21 @@ impl Raft {
                 }
             }
         }
+    }
+
+    /// Whether the next tick ends this leader's office for want of answers: it is the last one of
+    /// the window of check quorum (RAFT.md §1), and no majority has answered in that window. The
+    /// question changes nothing. The tick decides by it too, so a loop that asks first hears what
+    /// the tick will do ([`crate::ticker`]).
+    // D-279: the answers that wait count before an office ends.
+    #[must_use]
+    pub fn next_tick_ends_office(&self) -> bool {
+        if self.role != Role::Leader || self.quorum_elapsed + 1 < self.config.election_ticks.0 {
+            return false;
+        }
+        let (mut heard, _) = self.heard_this_window();
+        heard.push(self.id);
+        !self.membership.has_majority(&heard)
     }
 
     /// The followers check quorum counts for the window since the last check, and

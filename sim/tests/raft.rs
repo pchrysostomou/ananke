@@ -82,9 +82,10 @@ fn the_seed_42_trace_is_written_for_the_studio() {
 /// The run of `seed` as it was before D-249 and D-250: the client takes any refusal for an answer
 /// and carries no record of what it sent, and a leader takes a snapshot while it streams one and
 /// takes writes while it hands over. Any file begins a snapshot's stream at its receiver as well,
-/// for D-254 came later still. It is for the pins that were settled on those runs, after the
-/// other decisions of [`raft::run_as_found`], which takes those out as well.
-// D-249, D-250, D-254
+/// and a row of reads goes before the ticks that are due, for D-254 and D-279 came later still. It
+/// is for the pins that were settled on those runs, after the other decisions of
+/// [`raft::run_as_found`], which takes those out as well.
+// D-249, D-250, D-254, D-279
 fn run_before_d_249(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     run_scheduled_before_d_249(seed, raft::Schedule::draw(seed), variants)
 }
@@ -104,7 +105,9 @@ fn run_scheduled_before_d_249(
             .into()
             .with(Variant::TakesWhileItStreams)
             .with(Variant::WritesDuringAHandOver)
-            .with(Variant::StreamBeginsAnywhere),
+            .with(Variant::StreamBeginsAnywhere)
+            .with(Variant::ReadsBeforeADueTick)
+            .with(Variant::WaitingAnswersDoNotCount),
         NodeVariants::correct(),
         RangeVariants::correct()
             .with(RangeVariant::ClientTakesAnyRefusal)
@@ -113,12 +116,15 @@ fn run_scheduled_before_d_249(
 }
 
 /// The run of `seed` as it was before D-254: any file begins a snapshot's stream at its receiver,
-/// and nothing else is changed. It is for the pins that were settled on the runs that D-249 and
-/// D-250 left: D-254 moves about half of the sweep's runs, and each of these pins holds the run it
-/// was settled on and asserts there what it asserted before.
-// D-254
+/// a row of reads goes before the ticks that are due, for D-279 came later still, and nothing else
+/// is changed. It is for the pins that were settled on the runs that D-249 and D-250 left: D-254
+/// moves about half of the sweep's runs, and each of these pins holds the run it was settled on and
+/// asserts there what it asserted before.
+// D-254, D-279
 fn run_before_d_254(seed: u64, variants: impl Into<Variants>) -> raft::Report {
-    raft::run(seed, variants.into().with(Variant::StreamBeginsAnywhere))
+    let before = variants.into().with(Variant::StreamBeginsAnywhere);
+    let before = before.with(Variant::ReadsBeforeADueTick);
+    raft::run(seed, before.with(Variant::WaitingAnswersDoNotCount))
 }
 
 /// The cores' set of a run with rule 1 of D-231 off as well: the leader lets a read that a

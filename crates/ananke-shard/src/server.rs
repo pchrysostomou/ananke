@@ -7328,6 +7328,9 @@ mod fence_tests;
 mod promise_tests;
 
 #[cfg(test)]
+mod read_row_tests;
+
+#[cfg(test)]
 mod split_first_tests;
 
 #[cfg(test)]

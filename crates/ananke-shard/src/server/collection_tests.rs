@@ -1263,6 +1263,16 @@ pub(super) fn running(
     host: ServerHost<SimEnv>,
     core: Raft,
 ) -> Node<SimEnv, ServerHost<SimEnv>> {
+    running_under(env, host, core, ananke_raft::core::Variants::correct())
+}
+
+/// [`running`], with `variants` for the node's loop.
+fn running_under(
+    env: &SimEnv,
+    host: ServerHost<SimEnv>,
+    core: Raft,
+    variants: ananke_raft::core::Variants,
+) -> Node<SimEnv, ServerHost<SimEnv>> {
     let mut cores = Cores::new(host.node);
     let range = lock(&host.stores).keys().copied().next();
     cores.insert(range.expect("the host holds a range"), core);
@@ -1270,20 +1280,33 @@ pub(super) fn running(
         id: host.id,
         tick: Duration::from_secs(60),
         variants: host.node,
-        cores: ananke_raft::core::Variants::correct(),
+        cores: variants,
         ranges: RangeVariants::correct(),
     };
     Node::new(env.clone(), task, cores, Outbox::new(), host)
 }
 
 /// The node answers a collector in the order its core takes the reads and the changes. A read
-/// whose round is confirmed while a persist holds the core is answered, and the answer sent,
-/// before the change that waited behind the same persist is stepped and accepted. A read asked
-/// behind the change is judged against it. And a read the core still holds as a change is
-/// stepped is refused there, so the confirmation that comes later answers nobody.
+/// whose round is confirmed while a persist holds the core waits for its turn behind that event,
+/// and the change that waited behind the same persist is stepped in it. So the change takes the
+/// read back, and the collector asks again (D-279, D-166). A read asked behind the change is judged
+/// against it. And a read the core still holds as a change is stepped is refused there, so the
+/// confirmation that comes later answers nobody.
+///
+/// The pair is the loop as it was, [`Variant::ReadsBeforeADueTick`]: there the first read is
+/// answered, and the answer sent, before the change is stepped and accepted.
+///
+/// [`Variant::ReadsBeforeADueTick`]: ananke_raft::core::Variant::ReadsBeforeADueTick
 #[test]
 fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
-    let (_, trace) = on_a_node_with_a_disk(|env| async move {
+    use ananke_raft::core::{Variant, Variants};
+    read_confirmed_before_a_held_change(Variant::ReadsBeforeADueTick.into(), true);
+    read_confirmed_before_a_held_change(Variants::correct(), false);
+}
+
+/// One run of the test above. `at_once`: the read is served as soon as it is confirmed.
+fn read_confirmed_before_a_held_change(variants: ananke_raft::core::Variants, at_once: bool) {
+    let (_, trace) = on_a_node_with_a_disk(move |env| async move {
         let held = described(1, &[1, 2, 3]);
         let (local, inbox) = (Queue::new(), Inbox::new(1024));
         let (host, _) = server_one(&env, &held, &local).await;
@@ -1325,12 +1348,14 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
                 let mut answers = heard(&env, &four).await;
                 answers.sort_by_key(|answered| answered.response.seq);
                 let nobody = Reply::NotLeader { leader: None };
+                let first = if at_once {
+                    holding(&held)
+                } else {
+                    nobody.clone()
+                };
                 assert_eq!(
                     answers,
-                    [
-                        answer(client, 1, holding(&held)),
-                        answer(client, 2, nobody.clone())
-                    ]
+                    [answer(client, 1, first), answer(client, 2, nobody.clone())]
                 );
 
                 // 5's read waits for a round as the change is asked again.
@@ -1351,7 +1376,7 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
                 local.close();
             }
         });
-        let mut node = running(&env, host, leading(&[1, 2, 3]));
+        let mut node = running_under(&env, host, leading(&[1, 2, 3]), variants);
         node.raft(&inbox, &local).await.expect("the raft task ends");
         assert_eq!(
             node.meters().locals_held,
@@ -1376,10 +1401,11 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
         answered < accepted,
         "answered before the change it is not judged against"
     );
+    let voided = Err(CollectionRefusal::Voided);
     assert_eq!(
         collectors(&trace),
         [
-            (4, Ok(1)),
+            (4, if at_once { Ok(1) } else { voided }),
             (4, Err(CollectionRefusal::InChange)),
             (5, Err(CollectionRefusal::Voided)),
             (5, Ok(2)),

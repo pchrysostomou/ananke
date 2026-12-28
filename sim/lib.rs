@@ -196,13 +196,16 @@ pub const RAFT_AS_FOUND: &[Variant] = &[
     Variant::WritesDuringAHandOver,
     // D-254
     Variant::StreamBeginsAnywhere,
+    // D-279
+    Variant::ReadsBeforeADueTick,
+    Variant::WaitingAnswersDoNotCount,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as
 /// well. The node set of such a run is the test files' own `as_found` (D-195). This set alone does
 /// not make a run of one group the one its seed was found on, for the client has a set of its own:
 /// such a pin calls [`raft::run_as_found`].
-// D-212, D-213, D-215, D-226, D-231, D-245, D-249, D-250, D-254
+// D-212, D-213, D-215, D-226, D-231, D-245, D-249, D-250, D-254, D-279
 #[must_use]
 pub fn raft_as_found(variants: impl Into<Variants>) -> Variants {
     RAFT_AS_FOUND

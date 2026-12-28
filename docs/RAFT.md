@@ -259,6 +259,17 @@ Nothing else waits, since a leader needs the answers of its followers to stay in
 append of an earlier term does not, since the core refuses it whatever comes first, and that
 promises nothing. On the node the whole round waits if an append in it does (§3).
 
+The answers of a majority can wait in the inbox of a late loop while the tick is due that
+ends the leader's window of check quorum. So before the loop steps a tick it asks the core
+whether that tick would end its office for want of answers. If it would, the loop steps the
+answers to that office which wait in the inbox, the oldest first, until the tick would not
+end it any more or none is left. Then it steps the tick (D-279). What counts is the core's
+judgement, as for every answer. Nothing else is taken before its turn, an append least of
+all, so the rule on promises above stays as it is. It helps a leader whose loop was busy
+while its process went on. Where the process itself stood still, the ticks of a whole window
+can be due at once. No heartbeat left in that window, so nobody has answered in it, and the
+office ends. `crates/ananke-raft/src/ticker.rs` has this rule too.
+
 A leader counts the answers to its present office only. If it led before, one of its old
 appends can reach a follower that is in the new term already. The follower refuses it in
 that term, and echoes its `sent`. That says nothing about a promise to this office. It can
@@ -582,7 +593,7 @@ nothing compares timestamps from two nodes except the lease guard above, which i
 built to. Check quorum runs on the leader's ticks: every minimum election timeout it
 asks whether a majority answered since the last time, and steps down
 (`RaftQuorumLost`) if not, so a leader on the wrong side of a partition stops serving
-within two of them. A follower that answered without the refused
+within two of them. A loop that is late steps the answers which wait first (above, D-279). A follower that answered without the refused
 mark counts, unless its fence is open (above, D-212): a leader that may commit nothing with
 a follower does not keep its office by it, and `uncounted` in its step-down names that
 follower too. A refused server's marked
@@ -1104,8 +1115,12 @@ waits in the inbox for the next:
   proposals and completions; executes every output in order, awaiting each `Persist`
   before the `Send`s that follow it. If the loop is late, an append of the core's own term or
   of a later one waits for the ticks that were due when the loop took it, all but the last
-  (§1, D-215). It stamps a decision time before each step of the core and traces the step's
-  events with it once they are durable (§2, D-047).
+  (§1, D-215). It serves each read that the core has confirmed itself, one at a time, behind the
+  other outputs of the event that confirmed it, and before it takes the next event. Before each
+  it steps every tick that was due when that read's turn came. It then asks once more whether it
+  leads, and gives the read up if a tick has ended its office (D-279). It stamps a decision time
+  before each step of the core and traces the step's events with it once they are durable (§2,
+  D-047).
 
   On the node (SHARD.md §4, Q41) one `raft` task holds *every* core, keyed by range, on
   one ticker, and keeps that order per core rather than for the task: the outputs that
@@ -1356,6 +1371,8 @@ no known-buggy variant: its crash test,
 | `TakesWhileItStreams` | §1: a leader takes no snapshot while it streams the last one, nor compacts past it, up to four thresholds (D-250); the variant does both, the core as built before | tests of the cores, `crates/ananke-raft/tests/snapshot.rs`: the entry that a fed server needs next is not in the leader's log. The sweeps see it as time alone: on 3 of 50,000 seeds of the membership scenario the servers that join were fed one snapshot after another until its driver stopped | a server whose install lasts longer than the leader needs for `snapshot_threshold` entries |
 | `WritesDuringAHandOver` | §1: a leader takes no new write while it hands over (D-250); the variant takes them, the core as built before | tests of the cores, `crates/ananke-raft/tests/hand_over.rs`: the leader appends a write after the operator's request. It breaks no safety and no liveness check of the sweeps | a write between the leader's last append to the server that is to take over and that server's vote request |
 | `StreamBeginsAnywhere` | §1: a stream begins with its format record, and its files come in one order (D-254); at the variant's receiver any file begins a stream, and between two files it takes any that it lacks, the server as built before | tests of the snapshot path, `crates/ananke-raft/tests/retaken.rs`: the leader and the receiver answer each other with one place for ever. The liveness check of the raft sweep caught it on one seed of 10,000 | a first chunk of a later file that was sent before the stream was started over, and comes after it |
+| `ReadsBeforeADueTick` | §3: a tick that is due goes before the next read (D-279); the variant's loop serves every read that an event confirms before it steps a tick, as both servers did before | directed runs of both loops: `crates/ananke-raft/tests/node.rs`, `crates/ananke-shard/src/node/tests/reads.rs`. No check of a sweep names it: no answer is wrong, a node's timers are only late | a row of reads that lasts longer than a tick |
+| `WaitingAnswersDoNotCount` | §1: before a tick ends an office for want of answers, the answers to that office which wait in the inbox are stepped (D-279); the variant's loop steps the tick whatever waits, as both servers did before. It is a rule of the two loops, and the core ignores the variant | directed runs of both loops: `crates/ananke-raft/tests/node.rs`, `crates/ananke-shard/src/node.rs` and `crates/ananke-shard/src/node/tests/reads.rs`. No check of a sweep names it: no answer is wrong, the range only has no leader for a while | a leader whose loop is late by a window of check quorum: a long row of reads, or a process that stood still |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

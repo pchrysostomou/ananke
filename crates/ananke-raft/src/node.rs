@@ -101,7 +101,7 @@
 //! handed; re-seed mode stamps the stream it has staged; and a refusal is stamped
 //! when the open returns it, before the lost mark is written.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -117,7 +117,7 @@ use ananke_storage::{Engine, EngineConfig};
 
 use crate::apply::{Command, Outcome, apply_command, user_key};
 use crate::client::{self, Reply, Request, Response};
-use crate::core::{Input, Output, Raft, RaftConfig, SnapshotAction, Variant, Variants};
+use crate::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction, Variant, Variants};
 use crate::format::{self, FormatChecked, FormatRefused};
 use crate::message::{Frame, Message, SnapshotStatus};
 use crate::queue::Queue;
@@ -1074,6 +1074,7 @@ async fn incarnation<E: Environment>(
         proposed: BTreeMap::new(),
         reads: BTreeMap::new(),
         next_read: 0,
+        confirmed: VecDeque::new(),
         take_in_flight: false,
         fresh_take: false,
     };
@@ -1081,9 +1082,18 @@ async fn incarnation<E: Environment>(
     // What the loop has taken from its inbox and steps next.
     let mut taken = None;
     let next = loop {
+        // D-279: a tick that is due goes before the next read, and the reads that are confirmed
+        // before the next event.
+        if !node.confirmed.is_empty() {
+            ticker.read_waits(|| env.clock().now());
+        }
         let event = if ticker.goes_first() {
             ticker.step();
             None
+        } else if let Some(read) = node.confirmed.pop_front() {
+            ticker.read_goes();
+            node.serve_in_turn(&core, read).await?;
+            continue;
         } else if let Some(event) = taken.take() {
             Some(event)
         } else {
@@ -1123,6 +1133,25 @@ async fn incarnation<E: Environment>(
                     // PROPOSED(D-050): re-seed progress is no peer's message
                     // on the inbox, so the step carries no receipt.
                     node.execute(&core, outputs, decided, None).await?;
+                }
+                // D-279: before the tick ends the office for want of answers, those that wait in
+                // the inbox count, the oldest first. The event in hand is none of them, for a tick
+                // goes before that only if it is an append.
+                while Ticker::answers_first(&core)
+                    && let Some(Event::Message {
+                        from,
+                        message,
+                        received,
+                    }) = inbox.remove_first(|event| {
+                        matches!(event, Event::Message { message, .. }
+                            if Ticker::answers(message, core.term()))
+                    })
+                {
+                    let decided = env.decision();
+                    let now = now_nanos(env);
+                    let outputs = core.step(Input::Message { from, message, now });
+                    node.execute(&core, outputs, decided, Some(received))
+                        .await?;
                 }
                 (Input::Tick, None, None, None)
             }
@@ -2615,6 +2644,10 @@ struct Server<E: Environment> {
     /// Reads waiting on the core, by the id handed to it.
     reads: BTreeMap<u64, (SocketAddr, Request)>,
     next_read: u64,
+    /// The reads that the core has confirmed and that wait for their turn in the loop, in the
+    /// order in which it confirmed them. It is empty whenever the loop takes an event.
+    // D-279: a tick that is due goes before the next read.
+    confirmed: VecDeque<Confirmed>,
     /// A take is with the `apply` task: a stream that finds no usable version
     /// meanwhile waits for it rather than asking for another (D-043).
     take_in_flight: bool,
@@ -2622,6 +2655,16 @@ struct Server<E: Environment> {
     /// for is a [`Job::Retake`], a fresh version even at the record's index
     /// (D-043).
     fresh_take: bool,
+}
+
+/// A read that the core has confirmed ([`Output::ReadReady`]) and that is not served yet.
+// D-279
+struct Confirmed {
+    id: u64,
+    index: Index,
+    lease: bool,
+    /// When the core confirmed it (D-047).
+    decided: Decision,
 }
 
 /// How many proposals a server remembers against duplicates.
@@ -2653,6 +2696,78 @@ impl<E: Environment> Server<E> {
             };
             let _ = self.sock.send(from, response.encode()).await;
         }
+    }
+
+    /// Serves the read whose turn has come, if this server still leads. A tick that went before it
+    /// can have ended the office. The read is answered then as the core answers those that it
+    /// still holds when its office ends, confirmed or not: the client asks the next leader.
+    // D-279: a tick that is due goes before the next read.
+    async fn serve_in_turn(&mut self, core: &Raft, read: Confirmed) -> io::Result<()> {
+        if core.role() == Role::Leader {
+            return self.serve_read(read).await;
+        }
+        self.answer_read(read.id, Reply::NotLeader { leader: None })
+            .await;
+        Ok(())
+    }
+
+    /// Serves a read that the core has confirmed, and answers its client.
+    // PROPOSED(D-069): the read is served here and traced here (SHARD.md §8). The value and the
+    // applied index come from one engine version, so the record says which state the client was
+    // answered from: a check can place the read in the log's order, and the descriptor a later
+    // stage reads at that version is the one the value was read under (§11, raft 15).
+    async fn serve_read(&mut self, read: Confirmed) -> io::Result<()> {
+        let Confirmed {
+            id,
+            index,
+            lease,
+            decided,
+        } = read;
+        let key = match self.reads.get(&id) {
+            Some((_, request)) => match request.command.key() {
+                Some(key) => key.clone(),
+                None => return Ok(()),
+            },
+            None => return Ok(()),
+        };
+        let version = self.store.engine().snapshot();
+        let value = match self.store.engine().get_at(&user_key(&key), &version).await {
+            Ok(value) => value,
+            Err(error) => {
+                self.env.trace(TraceEvent::RaftServerFailed {
+                    server: self.id.0,
+                    reason: error.to_string(),
+                });
+                return Err(error);
+            }
+        };
+        let served_at = match self.store.applied_at(&version).await {
+            Ok(applied) => applied,
+            Err(error) => {
+                self.env.trace(TraceEvent::RaftServerFailed {
+                    server: self.id.0,
+                    reason: error.to_string(),
+                });
+                return Err(error);
+            }
+        };
+        drop(version);
+        // D-047: decided when the core confirmed the read, recorded now, when the server
+        // answered it from that version.
+        self.env.trace_decided(
+            decided,
+            TraceEvent::RaftRead {
+                server: self.id.0,
+                range: SINGLE_GROUP,
+                index,
+                lease,
+                key,
+                applied: served_at,
+            },
+        );
+        self.answer_read(id, Reply::Outcome(Outcome::Value(value)))
+            .await;
+        Ok(())
     }
 
     /// Hands the `apply` task the entries after `apply_sent` through `through`.
@@ -2725,57 +2840,19 @@ impl<E: Environment> Server<E> {
                 }
                 Output::Apply { through } => self.apply_through(core, through),
                 Output::Rejected { .. } => {}
-                // PROPOSED(D-069): the read is served here and traced here
-                // (SHARD.md §8). The value and the applied index come from one
-                // engine version, so the record says which state the client was
-                // answered from: a check can place the read in the log's order,
-                // and the descriptor a later stage reads at that version is the
-                // one the value was read under (§11, raft 15).
+                // D-279: a tick that is due goes before the next read.
                 Output::ReadReady { id, index, lease } => {
-                    let key = match self.reads.get(&id) {
-                        Some((_, request)) => match request.command.key() {
-                            Some(key) => key.clone(),
-                            None => continue,
-                        },
-                        None => continue,
-                    };
-                    let version = self.store.engine().snapshot();
-                    let value = match self.store.engine().get_at(&user_key(&key), &version).await {
-                        Ok(value) => value,
-                        Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return Err(error);
-                        }
-                    };
-                    let served_at = match self.store.applied_at(&version).await {
-                        Ok(applied) => applied,
-                        Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return Err(error);
-                        }
-                    };
-                    drop(version);
-                    // D-047: decided when the core confirmed the read, recorded
-                    // now, when the server answered it from that version.
-                    self.env.trace_decided(
+                    let read = Confirmed {
+                        id,
+                        index,
+                        lease,
                         decided,
-                        TraceEvent::RaftRead {
-                            server: self.id.0,
-                            range: SINGLE_GROUP,
-                            index,
-                            lease,
-                            key,
-                            applied: served_at,
-                        },
-                    );
-                    self.answer_read(id, Reply::Outcome(Outcome::Value(value)))
-                        .await;
+                    };
+                    if self.variants.contains(Variant::ReadsBeforeADueTick) {
+                        self.serve_read(read).await?;
+                    } else {
+                        self.confirmed.push_back(read);
+                    }
                 }
                 Output::ReadDropped { id } => {
                     self.answer_read(id, Reply::NotLeader { leader: None })

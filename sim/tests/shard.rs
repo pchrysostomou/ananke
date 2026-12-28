@@ -3125,14 +3125,17 @@ fn as_it_stands() -> Sets {
 }
 
 /// The sets of a pin's run whose seed was found before D-249, and on all that came before it: what
-/// D-249, D-250, D-251, D-262 and D-278 changed is off, and nothing else. Each of the five moves such
-/// a run by itself, so a seed that was found before them needs all seven variants.
-// D-252, D-262, D-278
+/// D-249, D-250, D-251, D-262, D-278 and D-279 changed is off, and nothing else. Each of the six moves
+/// such a run by itself, so a seed that was found before them needs all nine variants.
+// D-252, D-262, D-278, D-279
 fn before_d249() -> Sets {
     let cores = [
         // D-250
         Variant::TakesWhileItStreams,
         Variant::WritesDuringAHandOver,
+        // D-279
+        Variant::ReadsBeforeADueTick,
+        Variant::WaitingAnswersDoNotCount,
     ];
     let range = [
         // D-249

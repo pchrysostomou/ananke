@@ -41,7 +41,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ananke_env::{Clock, Decision, Either, Environment, Rng, TraceEvent, race};
-use ananke_raft::core::{SnapshotAction, Variants};
+use ananke_raft::core::{Role, SnapshotAction, Variant, Variants};
 use ananke_raft::queue::Queue;
 use ananke_raft::ticker::Ticker;
 use ananke_raft::{Entry, Index, Input, Message, Output, Persist, Raft, ServerId};
@@ -151,7 +151,8 @@ pub trait Host {
         lease: bool,
     ) -> Boxed<'_, io::Result<()>>;
 
-    /// A read this server will not serve: it stopped leading first.
+    /// A read this server will not serve: it stopped leading first, or the range stands still when
+    /// the read's turn comes (D-279).
     fn read_dropped(&self, range: RangeId, id: u64) -> Boxed<'_, ()>;
 
     /// A proposal or a read refused because this server is not `range`'s leader.
@@ -529,6 +530,20 @@ pub struct Node<E: Environment, H: Host> {
     /// the sender of its request and leaves nothing here.
     // D-230: an answer without a route goes back to its request's sender.
     returns: Returns,
+    /// The reads that the cores have confirmed and that wait for their turn in the loop, in the
+    /// order in which they were confirmed. It is empty whenever the loop takes an event.
+    // D-279: a tick that is due goes before the next read.
+    confirmed: VecDeque<Confirmed>,
+}
+
+/// A read that its range's core has confirmed ([`Output::ReadReady`]) and that is not served yet.
+// D-279
+#[derive(Clone, Copy, Debug)]
+struct Confirmed {
+    range: RangeId,
+    id: u64,
+    index: Index,
+    lease: bool,
 }
 
 impl<E: Environment, H: Host> Node<E, H> {
@@ -549,6 +564,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             votes: BTreeMap::new(),
             resolved_inside: VecDeque::new(),
             unrouted: BTreeMap::new(),
+            confirmed: VecDeque::new(),
         }
     }
 
@@ -605,9 +621,14 @@ impl<E: Environment, H: Host> Node<E, H> {
     /// the ticks that were due when the task took them are stepped, all but one
     /// ([`ananke_raft::ticker`], D-215). They are at most what the inbox may hold, and they are not
     /// counted against its bound while they wait, as a round's messages are not while they are
-    /// stepped. The answers among them wait with the append, so of the ranges that the node leads
-    /// one or another can lose its leader to check quorum where the lot might have kept it. D-215
-    /// says how many.
+    /// stepped.
+    ///
+    /// Before a tick ends an office of this node for want of answers, those that wait count: the
+    /// answers to that office among the messages in hand, and then those in the inbox (D-279).
+    ///
+    /// The task serves every read itself, one at a time. The reads that an event confirms are
+    /// served before the next event is taken, and each waits for the ticks that were due when its
+    /// turn came (D-279).
     ///
     /// # Errors
     ///
@@ -619,9 +640,18 @@ impl<E: Environment, H: Host> Node<E, H> {
         // What the task has taken and steps next.
         let mut taken = None;
         loop {
+            // D-279: a tick that is due goes before the next read, and the reads that are confirmed
+            // before the next event.
+            if !self.confirmed.is_empty() {
+                ticker.read_waits(|| self.env.clock().now());
+            }
             let event = if ticker.goes_first() {
                 ticker.step();
                 Event::Tick
+            } else if let Some(read) = self.confirmed.pop_front() {
+                ticker.read_goes();
+                self.serve_in_turn(read).await?;
+                continue;
             } else if let Some(event) = taken.take() {
                 event
             } else {
@@ -673,7 +703,23 @@ impl<E: Environment, H: Host> Node<E, H> {
                 // A round is a tick's steps, ...
                 Event::Tick => {
                     self.host.ticked(&self.cores);
-                    self.cores.tick(&self.env)
+                    // D-279: before a tick ends an office for want of answers, those that wait
+                    // count: of the messages in hand first, which came before what is queued.
+                    let env = &self.env;
+                    self.cores.tick_behind(env, |range, term| {
+                        let wanted = |one: &Received| {
+                            one.range == range && Ticker::answers(&one.message, term)
+                        };
+                        let in_hand = match &mut taken {
+                            Some(Event::Messages(drained)) => {
+                                drained.iter().position(wanted).map(|at| drained.remove(at))
+                            }
+                            _ => None,
+                        };
+                        let answer = in_hand.or_else(|| inbox.remove_first(wanted))?;
+                        let (_, input, receipt, bytes) = received(env, answer);
+                        Some((input, receipt, bytes))
+                    })
                 }
                 // ... or the messages drained since the last round.
                 Event::Messages(drained) => {
@@ -1270,10 +1316,18 @@ impl<E: Environment, H: Host> Node<E, H> {
                 });
             }
             Output::Rejected { leader } => self.host.rejected(range, leader),
+            // D-279: a tick that is due goes before the next read.
             Output::ReadReady { id, index, lease } => {
-                if let Err(error) = self.host.read_ready(range, id, index, lease).await {
-                    self.host.failed(error.to_string());
-                    return Err(error);
+                let read = Confirmed {
+                    range,
+                    id,
+                    index,
+                    lease,
+                };
+                if self.config.cores.contains(Variant::ReadsBeforeADueTick) {
+                    self.serve_read(read).await?;
+                } else {
+                    self.confirmed.push_back(read);
                 }
             }
             Output::ReadDropped { id } => self.host.read_dropped(range, id).await,
@@ -1343,6 +1397,40 @@ impl<E: Environment, H: Host> Node<E, H> {
                 }
                 self.env.trace_decided(stamps.decided, event);
             }
+        }
+        Ok(())
+    }
+
+    /// Serves the read whose turn has come, if this node still leads its range and the range does
+    /// not stand still. Both held when the core confirmed the read. A tick that went before it can
+    /// have ended the office. And what the range held behind the read can have been stepped in the
+    /// same event, and with it the hold for a removal, a merge or an install: another task takes
+    /// the range's keys away from then on, so nothing may be read there any more. The read is
+    /// answered then as the core answers those that it still holds when its office ends,
+    /// confirmed or not: the client asks the next leader. What a split has made of the range the
+    /// host looks up as it serves the read ([`Host::read_ready`]), for this one as for every other.
+    // D-279: a tick that is due goes before the next read.
+    async fn serve_in_turn(&mut self, read: Confirmed) -> io::Result<()> {
+        let core = self.cores.core(read.range);
+        let leads = core.is_some_and(|core| core.role() == Role::Leader);
+        if leads && !self.cores.stands_still(read.range) {
+            return self.serve_read(read).await;
+        }
+        self.host.read_dropped(read.range, read.id).await;
+        Ok(())
+    }
+
+    /// Has the host serve a read that its range's core has confirmed.
+    async fn serve_read(&mut self, read: Confirmed) -> io::Result<()> {
+        let Confirmed {
+            range,
+            id,
+            index,
+            lease,
+        } = read;
+        if let Err(error) = self.host.read_ready(range, id, index, lease).await {
+            self.host.failed(error.to_string());
+            return Err(error);
         }
         Ok(())
     }
@@ -1699,6 +1787,9 @@ mod tests {
     use super::*;
     use crate::frame::decode;
     use crate::round::Stamps;
+
+    // D-279
+    mod reads;
 
     const R1: RangeId = RangeId(1);
     const R2: RangeId = RangeId(2);
@@ -2713,6 +2804,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A node that leads stands still for 120 ms, and the last tick of a window of check quorum is
+    /// the second one that it owes then. No follower has answered in that window before, and one
+    /// answer has come meanwhile. It counts before that tick, so the node keeps its office. The
+    /// answer waits in the inbox, or in the round that the node has taken and that waits itself:
+    /// an append for a range that the node follows is in it.
+    ///
+    /// The pair: with `WaitingAnswersDoNotCount` the lot decides in the first case. In the second
+    /// one the round waits for eleven ticks, and every office ends. Without an answer the office
+    /// ends at that tick, with the variant and without.
+    // D-279: the answers that wait count before an office ends.
+    #[test]
+    fn a_node_that_stood_still_counts_an_answer_before_the_tick_that_ends_its_office() {
+        let ms = Duration::from_millis;
+        let granted = true;
+        let (pre_vote, vote) = (
+            Message::PreVoteResponse { term: 5, granted },
+            Message::RequestVoteResponse { term: 5, granted },
+        );
+        let answer = Message::AppendEntriesResponse {
+            term: 5,
+            success: true,
+            prev_index: 0,
+            match_index: 1,
+            hint: 0,
+            echo: 1,
+            local: 1,
+            incarnation: 1,
+            refused: false,
+            reseeded: false,
+        };
+        let lost = |seed, waiting: &[(RangeId, Message)], old: bool| {
+            let cores: fn() -> Vec<(RangeId, Raft)> = if old {
+                || leads_from_142_ms(Variant::WaitingAnswersDoNotCount.into())
+            } else {
+                || leads_from_142_ms(Variants::correct())
+            };
+            let mut feed = vec![
+                (ms(141), arrival(R1, pre_vote.clone())),
+                (ms(142), arrival(R1, vote.clone())),
+                (ms(190), arrival(R1, answer.clone())),
+            ];
+            let waiting = waiting.iter().cloned();
+            feed.extend(waiting.map(|(range, message)| (ms(405), arrival(range, message))));
+            let run = run_with(Setup {
+                cores,
+                feed: &feed,
+                duration: ms(530),
+                still: Some((ms(401), ms(521))),
+                seed,
+                ..Setup::new(NodeVariants::correct(), &[])
+            });
+            let events = || run.trace.iter().map(|record| &record.event);
+            let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
+            assert!(events().any(leads), "seed {seed}: it is never elected");
+            events().any(|event| matches!(event, TraceEvent::RaftQuorumLost { .. }))
+        };
+        let in_the_inbox = [(R1, answer.clone())];
+        let in_hand = [(R2, heartbeat(9)), (R1, answer.clone())];
+        let mut as_built = [0, 0];
+        for seed in 0..20 {
+            for (at, waiting) in [&in_the_inbox[..], &in_hand[..]].into_iter().enumerate() {
+                assert!(
+                    !lost(seed, waiting, false),
+                    "seed {seed}, case {at}: it gives up its office with an answer there"
+                );
+                as_built[at] += usize::from(lost(seed, waiting, true));
+            }
+            for old in [false, true] {
+                assert!(lost(seed, &[], old), "seed {seed}: nobody answers");
+            }
+        }
+        println!("as built {as_built:?} of 20 nodes give up with an answer there");
+        assert!(as_built[0] > 0, "the lot never gives it to the tick");
+        assert_eq!(
+            as_built[1], 20,
+            "a round that waits has its answers behind the ticks"
+        );
+    }
+
+    /// The node stands for R1 at 140 ms, and its windows of check quorum are 140 ms long. It
+    /// follows in R2, in term 9.
+    fn leads_from_142_ms(variants: Variants) -> Vec<(RangeId, Raft)> {
+        let config = RaftConfig {
+            election_ticks: (14, 15),
+            variants,
+            ..RaftConfig::default()
+        };
+        let other = core_in_term(R2, 9, RaftConfig::default());
+        vec![(R1, core_in_term(R1, 4, config)), (R2, other)]
     }
 
     /// A node-local input for a core whose persist is outstanding is **held**, and
@@ -4231,7 +4413,7 @@ mod tests {
     /// check catches it.
     #[test]
     fn every_output_of_a_step_goes_where_section_four_sends_it() {
-        fn routed(variants: NodeVariants) -> Vec<Note> {
+        fn routed(variants: NodeVariants, raft: impl Into<Variants>) -> Vec<Note> {
             let mut sim = Sim::new(SimConfig::new(3));
             let id = sim.add_node();
             let env = sim.env(id);
@@ -4245,7 +4427,7 @@ mod tests {
                     id: ME,
                     tick: TICK,
                     variants,
-                    cores: Variants::correct(),
+                    cores: raft.into(),
                     ranges: RangeVariants::correct(),
                 },
                 cores,
@@ -4302,25 +4484,35 @@ mod tests {
                     .await
                     .expect("no act here fails");
                 }
+                // D-279: a read waits for its turn in the loop, behind the step's other outputs.
+                while let Some(read) = node.confirmed.pop_front() {
+                    node.serve_read(read).await.expect("no read here fails");
+                }
             });
             sim.run_for(TICK);
             log.lock().expect("the log").clone()
         }
 
-        assert_eq!(
-            routed(NodeVariants::correct()),
-            vec![
-                Note::Applied(R1, Job::Take),
-                Note::Snapshotted(R1, "stream"),
-                Note::Applied(R1, Job::Entries(vec![1])),
-                Note::Rejected(R1),
-                Note::ReadReady(R1, 7),
-                Note::ReadDropped(R1, 8),
-            ],
-            "an output went somewhere §4 does not send it"
-        );
+        let but_the_reads = vec![
+            Note::Applied(R1, Job::Take),
+            Note::Snapshotted(R1, "stream"),
+            Note::Applied(R1, Job::Entries(vec![1])),
+            Note::Rejected(R1),
+        ];
+        let (served, dropped) = (Note::ReadReady(R1, 7), Note::ReadDropped(R1, 8));
+        for (raft, reads) in [
+            (Variant::Correct, [dropped.clone(), served.clone()]),
+            (Variant::ReadsBeforeADueTick, [served, dropped]),
+        ] {
+            assert_eq!(
+                routed(NodeVariants::correct(), raft),
+                [but_the_reads.clone(), reads.to_vec()].concat(),
+                "an output went somewhere §4 does not send it under {raft:?}"
+            );
+        }
 
-        let buggy = routed(NodeVariants::correct().with(NodeVariant::TakeToSnapshotTask));
+        let take = NodeVariants::correct().with(NodeVariant::TakeToSnapshotTask);
+        let buggy = routed(take, Variant::Correct);
         assert_eq!(
             buggy.first(),
             Some(&Note::Snapshotted(R1, "take")),
