@@ -114,7 +114,8 @@ fn the_last_split_that_a_stream_names_and_the_replica_has_not_applied_goes_befor
                         told()[..],
                         [SnapJob::SplitFirst {
                             range: X,
-                            from: ServerId(2)
+                            from: ServerId(2),
+                            stands_still: false,
                         }]
                     ),
                     "{what}: the stream waits"
@@ -135,6 +136,76 @@ fn the_last_split_that_a_stream_names_and_the_replica_has_not_applied_goes_befor
     }
 }
 
+/// The same where the replica stands still at a merge below the split. It applies neither, and all
+/// the same no hold is taken while the stream names the split: its log may be the second copy that
+/// the right half has. The stream waits, and hears that this replica waits in vain. Once the split
+/// is named no longer, the core is held and the stream installed.
+// D-276
+#[test]
+fn a_replica_that_stands_still_below_a_split_waits_until_the_stream_names_it_no_longer() {
+    on_a_node(|env| async move {
+        let held = described(1, &[1, 2, 3]);
+        let (host, _) = server_one(&env, &held, &Queue::new()).await;
+        let mut core = behind(1);
+        core.step(Input::Stalled { index: 2 });
+        assert!(core.stalled(), "the core has the word");
+        let mut looks = |open: &[(Index, Term)]| {
+            let ready = || {
+                Local::Snapshot(SnapAnswer::Ready {
+                    range: X,
+                    from: ServerId(2),
+                    at: Identity {
+                        term: 2,
+                        last_index: 30,
+                        last_term: 2,
+                        take: 0,
+                    },
+                    open: open.to_vec(),
+                })
+            };
+            let held = matches!(
+                host.local_core(&ready(), &core),
+                CoreWork::Hold(HeldFor::Install)
+            );
+            if let Some(input) = host.local_input(ready(), &core) {
+                core.step(input);
+            }
+            let told: Vec<SnapJob> =
+                std::iter::from_fn(|| host.snaps.remove_first(|_| true)).collect();
+            (held, told)
+        };
+        for look in 1..=3 {
+            let (held, told) = looks(&[(3, 1)]);
+            assert!(!held, "no hold is taken at look {look}");
+            assert!(
+                matches!(
+                    told[..],
+                    [SnapJob::SplitFirst {
+                        range: X,
+                        from: ServerId(2),
+                        stands_still: true,
+                    }]
+                ),
+                "the stream waits, and hears why, at look {look}"
+            );
+        }
+        let (held, told) = looks(&[]);
+        assert!(held, "nothing is named any more");
+        assert!(matches!(told[..], [SnapJob::Finish { range: X, .. }]));
+    });
+}
+
+/// Whether `host` holds `core` for the deletion that `proof` allows, and whether it tells the `apply`
+/// task to delete.
+fn deletes(host: &ServerHost<SimEnv>, proof: &RemovalProof, core: &Raft) -> (bool, bool) {
+    let work = host.local_core(&Local::RemovalVerified(proof.clone()), core);
+    let told = (host.jobs).remove_first(|job| matches!(job.work, ApplyWork::Collect(_)));
+    (
+        matches!(work, CoreWork::Hold(HeldFor::Removal)),
+        told.is_some(),
+    )
+}
+
 /// An answer proves that server 1 is out of X, and names a split that the replica holds and has not
 /// applied. The replica is not deleted: its core hears of the commit first. While the split is
 /// committed and not applied the deletion waits still, and once it is applied the same proof has
@@ -148,17 +219,7 @@ fn a_replica_is_deleted_only_after_the_split_that_the_answer_names() {
         let unnamed = silent(&env, &mut host);
         let mut named = unnamed.clone();
         named.open = vec![(3, 1)];
-        // Whether the core is held, and whether the `apply` task is told to delete.
-        let asked = |proof: &RemovalProof, core: &Raft| {
-            let work = host.local_core(&Local::RemovalVerified(proof.clone()), core);
-            let told = host
-                .jobs
-                .remove_first(|job| matches!(job.work, ApplyWork::Collect(_)));
-            (
-                matches!(work, CoreWork::Hold(HeldFor::Removal)),
-                told.is_some(),
-            )
-        };
+        let asked = |proof: &RemovalProof, core: &Raft| deletes(&host, proof, core);
         assert_eq!(asked(&unnamed, &core), (true, true), "no split is named");
         assert_eq!(asked(&named, &core), (false, false), "the split goes first");
         let proof = Local::RemovalVerified(named.clone());
@@ -166,5 +227,33 @@ fn a_replica_is_deleted_only_after_the_split_that_the_answer_names() {
         assert_eq!(asked(&named, &core), (false, false), "it is not applied");
         applies(&host, &mut core, 3).await;
         assert_eq!(asked(&named, &core), (true, true), "it is applied");
+    });
+}
+
+/// The same where the replica stands still at a merge below the split. It never applies the split, so
+/// the deletion waits while an answer names it, and goes ahead on the first that does not. Whatever
+/// else the replica knows to be committed and has not applied, it waits for none of that.
+// D-276
+#[test]
+fn a_replica_that_stands_still_is_deleted_once_no_answer_names_a_split_that_it_holds() {
+    on_a_node(|env| async move {
+        let held = described(1, &[1, 2, 3]);
+        let (mut host, _) = server_one(&env, &held, &Queue::new()).await;
+        let mut core = behind(1);
+        let unnamed = silent(&env, &mut host);
+        let mut named = unnamed.clone();
+        named.open = vec![(3, 1)];
+        core.step(Input::Committed { index: 4, term: 2 });
+        assert_eq!((core.commit(), core.applied()), (4, 1));
+        let asked = |proof: &RemovalProof, core: &Raft| deletes(&host, proof, core);
+        let goes_on = (false, false);
+        assert_eq!(asked(&unnamed, &core), goes_on, "it applies what it can");
+        core.step(Input::Stalled { index: 2 });
+        assert!(core.stalled(), "the core has the word");
+        for look in 1..=3 {
+            let what = format!("its log may be the right half's second copy, look {look}");
+            assert_eq!(asked(&named, &core), (false, false), "{what}");
+        }
+        assert_eq!(asked(&unnamed, &core), (true, true), "no split is open");
     });
 }

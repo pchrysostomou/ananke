@@ -32,6 +32,7 @@ use ananke_raft::{Command, Outcome, Raft, ServerId};
 use bytes::Bytes;
 
 use super::super::{Local, ServerHost, Target, lock, meta_client};
+use super::joins::Joins;
 use super::rules_under;
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
@@ -118,7 +119,7 @@ pub(in crate::server) struct Merges {
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     /// The node's ticks.
     now: u64,
     /// The number of the last request. The first is the run's own, as for the `meta` task (D-100).
@@ -145,6 +146,9 @@ struct State {
     questions: BTreeMap<(RangeId, RangeId), Errand>,
     /// The frozen ranges that this node leads.
     thaws: BTreeMap<RangeId, Thaw>,
+    /// The servers that join a range which this node leads and which has merged.
+    // D-276
+    pub(super) joins: Joins,
 }
 
 /// The numbers under which the tick has asked its own core for one act, from the first to the last.
@@ -467,6 +471,7 @@ impl State {
             .chain(self.questions.values())
             .chain(thaws)
             .filter_map(|errand| errand.target.due)
+            .chain(self.joins.due())
             .min()
     }
 
@@ -496,6 +501,8 @@ impl State {
                 }
             }
         }
+        // As for an attempt: a change waits for the answer, and nothing else goes on in the range.
+        sends.extend(self.joins.sends(seq, now, soon));
         sends
     }
 
@@ -536,6 +543,9 @@ impl State {
     /// An answer to one of the requests. Gives back the operators' requests that can go on with it.
     fn heard(&mut self, answer: &RangedResponse, sent_by: impl Fn(ServerId) -> bool) -> Vec<Local> {
         let (number, reply) = (answer.response.seq, &answer.response.reply);
+        if self.joins.heard(answer, &sent_by) {
+            return Vec::new();
+        }
         for attempt in self.attempts.values_mut() {
             if attempt.errand.number == Some(number) {
                 match attempt.errand.hear(reply, &sent_by) {
@@ -611,6 +621,19 @@ impl Merges {
             answers: Queue::new(),
             state: Mutex::default(),
         })
+    }
+
+    pub(super) fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+
+    /// A server that joins has to be asked something new. Before the `merge` task runs, the next
+    /// tick starts it ([`ServerHost::coordinate`]).
+    // D-276
+    pub(super) fn wake_for_a_join(&self) {
+        if lock(&self.state).running {
+            self.wake.push(());
+        }
     }
 
     /// Hands the `merge` task an answer. Before the task runs there is none that anybody waits for: the
@@ -860,6 +883,12 @@ impl<E: Environment> ServerHost<E> {
             leads(*range, thaw.term) && own(*range).is_some_and(|own| own.state == thaw.freeze)
         });
         self.give_up_requests(state);
+        // D-276: the core of a server that joins is told by the `raft` task before each step.
+        let change = |range| cores.core(range).and_then(Raft::change_id);
+        state.joins.keep(change);
+        if !state.running && !state.joins.is_empty() {
+            self.wake_merges(state);
+        }
         if self.range_variants.contains(RangeVariant::MergesByHand) {
             return;
         }

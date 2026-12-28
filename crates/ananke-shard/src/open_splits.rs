@@ -234,6 +234,24 @@ pub(crate) fn retain_open<E: Environment>(
     });
 }
 
+/// The `record` of a range's open splits, but for those that this node knows to be closed. What
+/// closes a split can leave the record as it is ([`close`]), until the right half has another
+/// entry. A leader that tells others what is open says no more than it knows.
+///
+/// # Errors
+///
+/// `InvalidData` where the record is no list.
+// D-276
+pub(crate) fn still_open<E: Environment>(
+    record: Bytes,
+    stores: &Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>,
+    marks: &Marks,
+) -> io::Result<Bytes> {
+    let mut splits = decode(record)?;
+    retain_open(&mut splits, stores, marks);
+    Ok(encode(&splits))
+}
+
 /// The open splits that `store`'s range has on record.
 ///
 /// # Errors

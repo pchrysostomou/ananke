@@ -1080,8 +1080,11 @@ such an entry, in that term, and has not applied it, learns from the name that t
 committed (RAFT.md §1). It applies its log up to there, and has R, before the snapshot is
 installed or the replica deleted. Until then the sender hears that it has to wait. P's log and
 P's voters are not held for any of this. So a node that had `s` does not lose it without
-having R. While P's leader has `s` open, P neither merges nor is frozen for a merge
-(§6).
+having R. A replica that stands still at a merge (§6) applies no split behind that. The last
+chunk of a snapshot says what is open as far as the sender's node knows when it sends the
+chunk, and such a replica goes by that. It takes the snapshot, or is deleted (§7, step 5),
+once R has an entry of its own, and gets R by a snapshot too (D-276). While P's leader has
+`s` open, P neither merges nor is frozen for a merge (§6).
 
 **A range comes back no older than it left (D-211).** A node that deletes its replica of R
 keeps a *mark* of R: the generation of the descriptor that told it that it was out, and
@@ -1316,7 +1319,14 @@ other replicas run on, and no quarantine follows, since D-035's reason, a vote t
 may have lost, does not arise. Its log and hard state stay, and it keeps nothing
 volatile that a restart needs: restarted, it re-applies up to `m − 1` and stalls again.
 To be fed, it answers L's AppendEntries as a placeholder does (§5), with a rejection
-hinting index 1, an echo of zero and incarnation 0, and grants no vote while it waits.
+hinting index 1, an echo of zero and incarnation 0. The leader then forgets what it knew
+of that log, and takes a snapshot for it even where its own log still reaches back to
+index 1. While it waits the replica grants no vote and no pre-vote, and it does not stand
+for election. A leader that comes to `m` like that hands its lead over, and steps down
+after one shortest election timeout in any case. None of this is written down, since a
+start brings the replica to `m` again. Where L has split behind `m` and the replica's log has
+that entry, the snapshot is let in once the new right half has an entry of its own (§5). The
+wait has a bound (§8, D-276).
 The snapshot's span `[a, b)` overlaps this node's replica of R where that replica is
 initialised below `f`. The overlap rule has an exception for it (Q27, D-272). The
 descriptor of a range other than R that holds R's start key, at a generation above that
@@ -1600,7 +1610,11 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    last merge that X's leader has applied. An earlier change that came to nothing can
    have left a replica of X from before that merge on `d`. It gets the rest of the log,
    and it stops at the merge if `d` has no replica of the range that was merged (§6). It
-   would become a voter that grants no vote (D-208).
+   would become a voter that grants no vote (D-208). The leader asks `d` for the
+   descriptor of its replica, which names the generation that the last merge gave it, and
+   the joint entry waits for that word as it does for an address. An answer counts only for
+   the change that asked. A range that never merged asks nothing and waits for nothing
+   (D-276).
 3. The joint entry, and once it commits, `C_new` (`after_commit`, core.rs:2033-2058).
    The joint entry waits until range 0 has said where `d` is, or that it has no record
    of it, unless `d` is a bootstrap node or X's leader has been told its address before.
@@ -1640,10 +1654,13 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    the leader answers once a majority has acknowledged a round that it sent at or after
    the question. Its lease does not answer: a leader whose machine was suspended can
    wake with a lease that is good by its own clock, long after another leader took `s`
-   back, and a deletion cannot be undone (D-211). The answer names X's open splits as well.
+   back, and a deletion cannot be undone (D-211). The answer names X's open splits as well,
+   but for one that the leader's node knows to be closed.
    Where the log of `s` has the entry of one and has not applied it, `s` applies it and asks
-   again (§5, D-262). Before it deletes anything `s` makes
-   its mark of X durable: the generation of that descriptor, and its replica's last term
+   again (§5, D-262). A replica that stands still at a merge (§6) applies nothing more. It is
+   deleted whatever it knows to be committed, as soon as an answer names no split that its
+   log has (D-276). Before it deletes anything `s` makes its mark of X durable: the
+   generation of that descriptor, and its replica's last term
    and vote. X comes back to `s` only at or above that (§5). Then X's Raft state and X's
    span go in one switch of the engine's manifest. `s` traces `RangeRemoved` as soon as
    that switch is durable, and cleans up behind it after that. A crash inside the switch
@@ -2294,7 +2311,22 @@ of them up and able to vote, and with `d` where `d` may lead them. A replica in
 quarantine, on a refused store or removed by its node is not able to vote. Nor is a voter
 that holds no replica yet, with a placeholder or without one, and this bound alone asks
 that of a voter (#220, D-239). An operator that begins a move of a range has said how its
-last one there ended (D-234); a subsumed range is merged or unfrozen within a bound, asked
+last one there ended (D-234); a replica that stands still at a merge (§6) is brought to the
+merge by an install within 4 s, unless its node crashes or deletes it. That is the ten
+maximum election timeouts in which a range has a leader again, and as many for the
+snapshot, which is what one install may hold a core. A server that its range has left out
+gets no snapshot: the descriptor does not name it, and no change that is open takes it in.
+Its node deletes the replica (§7, step 5) within 22 s, ten timeouts for a leader and ten
+questions. Either bound runs from the replica's first `RangeMergeStalled` since its node's
+start, or from the last fault that came or went at its server or at a voter, or from when
+the range left the server out or took it in again, if that is later. It runs only while the
+server and a majority of the voters, each of them up and able to vote, are all in contact
+with one another. A voter that is cut off from all of these, both ways, leads nobody and
+counts as gone. One that is cut off from some of them alone may be the leader that the
+others follow, so the time stands still. A voter that stands still itself counts as able,
+so a range that has no leader for that reason is named. The timer check asks this bound
+too, since it excuses such a replica from its election (D-276); a
+subsumed range is merged or unfrozen within a bound, asked
 of each freeze by itself and counted from the later of its first record and the last heal
 (each bound measured on the correct system before it is asserted, Q39).
 
@@ -2792,6 +2824,10 @@ timeouts, as before D-255.
 
 `OpenSplitsUnnamed` (D-262) is another one. A node keeps no record of its open splits, and no
 snapshot and no answer names one, as before D-262 (§5).
+
+`JoinWithoutTheMerge` (D-276) is a third. A leader counts a server that joins once its log has
+caught up, and never asks whether it is past the last merge (§7, step 2). The server becomes a
+voter that stands still, and check 13 names it.
 
 Beside the table, as a test instrument: `RebalancerIgnoresTheCap` (D-265). §7 has at most four
 moves in flight across the cluster and two per node. For the variant nothing in flight counts, so

@@ -45,6 +45,7 @@ use crate::RangeId;
 use crate::offices::Offices;
 use crate::registry::{PeerLookup, Question};
 use crate::returned::Asked;
+use crate::server::JoinLookup;
 use crate::variant::{NodeVariant, NodeVariants};
 
 /// The stamps a step's outputs carry.
@@ -328,6 +329,9 @@ pub struct Cores {
     /// The ranges that these cores lead, for the node's `snapshot` task.
     // D-270: a stream outlives the office that opened it.
     offices: Offices,
+    /// What the servers that join a range say of its last merge.
+    // D-276
+    joins: Option<JoinLookup>,
 }
 
 impl Cores {
@@ -342,6 +346,7 @@ impl Cores {
             meters: Meters::default(),
             addresses: None,
             offices: Offices::default(),
+            joins: None,
         }
     }
 
@@ -420,6 +425,12 @@ impl Cores {
     // D-270: a stream outlives the office that opened it.
     pub(crate) fn offices(&self) -> Offices {
         self.offices.clone()
+    }
+
+    /// Gives the cores what the servers that join a range say of its last merge.
+    // D-276
+    pub(crate) fn share_joins(&mut self, joins: JoinLookup) {
+        self.joins = Some(joins);
     }
 
     /// Has the cores put what they learn of their voters' addresses into `addresses`, and
@@ -843,6 +854,10 @@ impl Cores {
                     slot.core.tell_address(server, address);
                 }
             }
+        }
+        // D-276: and in a range that has merged until each of them has applied the last merge.
+        if let Some(joins) = &self.joins {
+            joins.tell(range, &mut slot.core);
         }
         // D-230: an answer without a route goes back to its request's sender.
         let asked = match &input {

@@ -59,11 +59,13 @@ pub mod moved;
 pub mod outside;
 mod placed;
 pub mod resplit;
+pub mod stalled;
 pub mod told;
 pub mod unapplied;
 pub mod unaware;
 pub mod unfed;
 pub mod unheard;
+pub mod whole;
 pub mod window;
 /// The range that would take its neighbour in.
 pub const LEFT: u64 = FIRST_RANGE;

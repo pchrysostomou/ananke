@@ -183,7 +183,15 @@ impl<E: Environment> ServerHost<E> {
     /// say that an entry is missing. It is in the queue or parked here, and the new core names every
     /// entry of it once more. A question for R's core that is out already finds nothing parked, or the
     /// same entry, parked again.
-    // D-267
+    ///
+    /// So a stall ends in this order. The new core is built. No word tells it that the stall is
+    /// over: the word that it began ([`Local::Stalled`]) was for the core before, and one that
+    /// waited beside the install names an entry that the new core is past, so it does nothing
+    /// there. Then the marker goes into the queue. Only then the new core takes its place and names
+    /// entries, all of them behind the marker. What the install had to ask of R, where it ends an
+    /// old replica of R ([`ApplyWork::HeldForInstall`]), is no entry, so it is never dropped, and
+    /// the switch has waited for it.
+    // D-267, D-276
     pub(super) fn installed_past(&self, left: RangeId, index: Index) {
         let store = lock(&self.stores).get(&left).cloned();
         if store.is_some_and(|store| merge::is_past_where_it_stood(&self.last_begun, left, &store))

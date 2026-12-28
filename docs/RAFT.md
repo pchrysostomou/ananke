@@ -278,7 +278,10 @@ count for nothing until a round of replication to them takes less than an electi
 timeout, at which point the leader proposes the joint entry, if every fence that it raised
 (above) is committed. In a range the joint entry also waits until the leader knows where
 each server is that the change adds, or that nobody has a record of it. If it had to wait
-for that, each server that had caught up runs one round more (D-223). On accepting a
+for that, each server that had caught up runs one round more (D-223). In a range that has
+merged another one it waits in the same way until the host has said that each server which
+the change adds is past the last merge that the leader has applied (SHARD.md §7, D-276).
+That word counts for this change and for the store that the server has now. On accepting a
 change that adds servers the leader appends a no-op of its term, and the learners' first
 round runs to it: only an answer to an append sent
 after the acceptance acknowledges it, so an answer sent before, such as one a removed
@@ -293,6 +296,17 @@ office, starts with none. A leadership change before the joint entry exists ther
 abandons the change, and the operator asks again, which a request for the same voters
 makes harmless (D-029); from the joint entry on, the change is in the log and drives
 itself on whichever leader holds it. One change is in flight at a time.
+
+*A replica that stands still at a merge (D-276).* A host can come to an entry that its node
+cannot apply: a merge whose other range it does not hold (SHARD.md §6). It tells the core so
+(`Input::Stalled`). From then on the core rejects every append with a hint of 1 and
+incarnation 0, grants no vote and no pre-vote, and begins no election. The rejection has the
+refused mark too, so for the leader's check quorum it counts only while its snapshot stream
+moves (D-049). The leader forgets that follower's progress and feeds it a snapshot, wherever
+its own log begins. A leader that is told so itself hands over to the voter with the most of
+its log, and steps down after one minimum election timeout in any case. None of it is
+persisted: refusing is safe at any moment, and a start comes to the same entry again. The core
+that a snapshot's switch makes begins without it.
 
 *A new server that is silent (D-245).* Before the joint entry the leader waits for the
 servers that it adds, and until it has them it refuses every other change and every split.
