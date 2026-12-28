@@ -105,8 +105,10 @@ move between nodes (tag `phase-3-stage-d`; D-258 goes through the stage's exit c
 clause). Of Stage E these pieces are in:
 
 - Two neighbouring ranges become one when an operator asks for it (D-256, D-259 to D-261,
-  D-267). That holds too where their leaders fail, and where a server sleeps through the
-  merge or loses its store (D-271, D-272, D-276).
+  D-267). Every replica of the right one has to be frozen first. If one stays away, the
+  attempt is given up and has to be asked for again. If a leader fails, the next one
+  carries the attempt on or gives it up. A server that sleeps through the merge itself or
+  loses its store is brought on afterwards (D-271, D-272, D-276).
 - A new range stands on a majority before anything can take its split away (D-262, #406).
 - A rebalancer spreads the leaders and the replicas over the nodes, and one that takes
   over begins nothing blind (D-257, D-265, D-269).
