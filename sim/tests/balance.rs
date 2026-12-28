@@ -725,9 +725,9 @@ fn a_rebalancer_that_counts_nothing_in_flight_is_caught() {
 }
 
 /// How long after the last fault, or after a node was added or taken out, the cluster that gets a node and
-/// loses one is balanced. The longest of these two phases took 24.6 s on twenty seeds without faults, and this
+/// loses one is balanced. The longest of these two phases took 15.2 s on 200 seeds without faults, and this
 /// is a quarter more. The first phase has more to move and a bound of its own ([`cluster::FILLING`]).
-const CLUSTER_BOUND: Duration = Duration::from_secs(31);
+const CLUSTER_BOUND: Duration = Duration::from_secs(19);
 
 /// How many seeds a run with 118 ranges has: 2 at the gate, 5 in CI, 100 before a merge and 1,000 in the
 /// night. One costs as much as dozens of the other runs here (D-040).
@@ -794,6 +794,10 @@ fn gets_a_node_and_loses_one(faults: bool, count: u64) {
             "S a crash of {which}, with moves open: in {runs} of {} runs",
             met.len()
         );
+        if faults {
+            let what = format!("a crash of {which}, with moves open:");
+            at_least(CRASHES_MET[index], runs, met.len(), &what);
+        }
     }
     if faults {
         let rests: Vec<_> = runs
@@ -805,8 +809,32 @@ fn gets_a_node_and_loses_one(faults: bool, count: u64) {
     }
 }
 
+/// From how many runs on the shares below are asked: before a merge and in the night. Fewer runs say too little
+/// of a share (D-061).
+const SHARES_FROM: usize = 100;
+
+/// In how many of a hundred runs with faults the replicas of each phase are in place while faults still come, at
+/// the least: as five fill, as six fill and as one empties. On the first thousand seeds it was so in every run,
+/// with four faults or more in each phase. [`cluster::WITHIN`] ends before [`cluster::STRUCK`] here, so a phase
+/// that is not in place under its faults is red already, and what this asks is that the phases have faults.
+const UNDER_FAULTS: [usize; 3] = [90, 90, 90];
+
+/// In how many of a hundred runs with faults each crash of [`cluster::Run::met`] strikes while moves are open, at
+/// the least, in its order. On the first thousand seeds it did in 98.6, 88.3, 82.9, 87.2 and 85.9 of a hundred,
+/// and of their eight parts of 125 the leanest had it in 97.6, 81.6, 77.6, 80.8 and 80.0.
+const CRASHES_MET: [usize; 5] = [90, 70, 70, 70, 70];
+
+/// Asks that `what` is so in `floor` of a hundred runs at the least, where there are runs enough to ask.
+fn at_least(floor: usize, count: usize, of: usize, what: &str) {
+    assert!(
+        of < SHARES_FROM || 100 * count >= floor * of,
+        "{what} in {count} of {of} runs, and it should be in {floor} of a hundred at the least"
+    );
+}
+
 /// How the phases of the runs with faults ended. In most runs some phase has its replicas in place while faults
-/// still come, so the rebalancer finishes its work under them, and not only once they have stopped.
+/// still come, so the rebalancer finishes its work under them, and not only once they have stopped. Where there
+/// are runs enough that is asked of each phase by itself ([`UNDER_FAULTS`]).
 fn comes_to_rest(rests: &[&[Option<(bool, Duration)>]]) {
     for (index, which) in ["five fill", "six fill", "one empties"].iter().enumerate() {
         let of = rests.iter().filter_map(|phases| *phases.get(index)?);
@@ -826,6 +854,8 @@ fn comes_to_rest(rests: &[&[Option<(bool, Duration)>]]) {
                 ended.last().map(|(_, rest)| *rest),
             );
         }
+        let what = format!("{which}: in place under the faults");
+        at_least(UNDER_FAULTS[index], under.len(), rests.len(), &what);
     }
     let some =
         |phases: &&&[Option<(bool, Duration)>]| phases.iter().flatten().any(|(under, _)| *under);

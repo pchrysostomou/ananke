@@ -73,22 +73,27 @@ pub const WAIT: Duration = Duration::from_secs(3);
 /// How long nothing has moved when the driver calls it rest: fifteen rounds of the rebalancer.
 pub const QUIET: Duration = Duration::from_millis(1_500);
 /// How long after their begin the rebalancers may take to fill nodes 4 and 5. The balance check has one
-/// bound for all changes, and more replicas move here than in the other two phases together. On twenty
-/// seeds without faults it took 45.8 s at the most, and this is more than a quarter above that.
-pub const FILLING: Duration = Duration::from_secs(60);
+/// bound for all changes, and more replicas move here than in the other two phases together. On 200 seeds
+/// without faults it took 22.0 s at the most, and this is a quarter more.
+pub const FILLING: Duration = Duration::from_secs(28);
 /// How long after its begin the last fault of a phase is over at the latest. A correct cluster can miss any
 /// bound on a stretch that has faults without end, for each of them can throw it back. So each phase has a last
-/// fault, also where its replicas are not in place yet, and [`CALM`] asks for its rest from there.
+/// fault, also where its replicas are not in place yet, and [`CALM`] asks for its rest from there. A run of this
+/// size is stopped by [`WITHIN`] before that, so this end acts only where the same phases are given longer, as a
+/// thousand ranges need it.
 pub const STRUCK: Duration = Duration::from_secs(90);
-/// How long a phase may take at the most. A run in which one takes longer is stopped, and says so.
-pub const WITHIN: Duration = Duration::from_secs(240);
+/// How long a phase may take at the most. A run in which one takes longer is stopped, and says so. On the first
+/// thousand seeds with faults the longest took 62.5 s, and this is a quarter more.
+pub const WITHIN: Duration = Duration::from_secs(79);
 /// How long after the last fault of a phase the cluster may take to come to rest. A run in which it takes longer
-/// is stopped, and says so. A phase without a fault is held to [`WITHIN`] alone.
-pub const CALM: Duration = Duration::from_secs(80);
+/// is stopped, and says so. A phase without a fault is held to [`WITHIN`] alone. On the first thousand seeds it
+/// took 13.4 s at the most, and this is a quarter more.
+pub const CALM: Duration = Duration::from_secs(17);
 /// How long a fault lasts at the most.
 const LONGEST: Duration = Duration::from_millis(600);
-/// How many records a run may have, the polls of a lean one among them (D-264).
-pub const RECORDS: usize = 24_000_000;
+/// How many records a run may have, the polls of a lean one among them (D-264). The longest of the first
+/// thousand seeds had 5.3 million, and this is a quarter more, to the next million.
+pub const RECORDS: usize = 7_000_000;
 /// How often the driver looks at the trace.
 const SLICE: Duration = Duration::from_millis(20);
 
