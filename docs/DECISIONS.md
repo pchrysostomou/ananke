@@ -52635,7 +52635,10 @@ last fault, or from the change of the nodes.
   stream that was going, and 97 made it start anew from a fresh take. Nothing wrong is installed. It is left as it is here,
   and ananke#444 has it. (Counted on cbd3624b, before the driver's rule for the rest had its last two clauses.)
 
-**Measured** on this tree, on every seed that a tier runs (1415e915, run 52339378725, the bounds out of the way):
+**Measured** on this tree, on every seed that a tier runs (1415e915, run 52339378725, the bounds out of the way). The times are
+in seconds and the peak is in GB. For the two changes the seconds count from the phase's last fault, or from the change where
+there are no faults. *Balanced from* is the smallest bound, in steps of 5 s, with which the balance check passes. A star marks
+a schedule that is not uniform, and there no tier asks that check:
 
 | seed | 900 splits; even again | longest half | node 11: even / at rest | a node goes: even / at rest | records; trace | real; peak | balanced from |
 |---|---|---|---|---|---|---|---|
