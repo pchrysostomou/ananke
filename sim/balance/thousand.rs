@@ -347,6 +347,27 @@ impl View {
 /// How often each refusal of a split came, and how often no answer did, by the server that was asked.
 pub type Refusals = BTreeMap<(&'static str, u64), usize>;
 
+/// The splits that were refused or not answered and asked for again, by the reason: how many they are, how
+/// often that was in all, and the piece of the split that it met most often, with how often. A refusal that
+/// never ends shows there.
+pub type Again = BTreeMap<&'static str, (usize, usize, (u64, usize))>;
+
+/// [`Again`] of what each split met, by its piece.
+fn again(met: &BTreeMap<u64, BTreeMap<&'static str, usize>>) -> Again {
+    let mut again = Again::new();
+    for (at, reasons) in met {
+        for (reason, times) in reasons {
+            let (splits, all, most) = again.entry(*reason).or_default();
+            *splits += 1;
+            *all += times;
+            if *times > most.1 {
+                *most = (*at, *times);
+            }
+        }
+    }
+    again
+}
+
 /// A split that the driver has asked for.
 struct Asked {
     /// The generation of the range when it was.
@@ -374,6 +395,8 @@ struct Life<W> {
     refused: Refusals,
     /// The last of them: the range, its generation, the server and the refusal.
     last_refused: Option<(u64, u64, u64, &'static str)>,
+    /// What each split was refused for, by its piece, and how often. It was asked for again each time.
+    met: BTreeMap<u64, BTreeMap<&'static str, usize>>,
     /// The longest time from the request for a split until its right half had come.
     longest_half: Duration,
     stopped: Option<String>,
@@ -413,13 +436,14 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                 let why = if long { "time" } else { "requests" };
                 self.stopped = Some(format!(
                     "{name} was not over within {WITHIN:?} and {MOST_ASKED} requests, and is out of {why} at {:?}: {} \
-                     ranges, splits asked for {}, refused {:?}, the last {:?}, replicas {replicas:?}, leaders {led:?}, \
+                     ranges, splits asked for {}, refused {:?}, the last {:?}, asked again {:?}, replicas {replicas:?}, leaders {led:?}, \
                      open {:?}, last moved {:?}",
                     self.now(),
                     self.view.ranges.len(),
                     self.asked,
                     self.refused,
                     self.last_refused,
+                    again(&self.met),
                     self.view.open,
                     self.view.moved
                 ));
@@ -477,6 +501,8 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                     return true;
                 };
                 *life.refused.entry((refusal, asked.of)).or_default() += 1;
+                let met = life.met.entry(asked.at).or_default();
+                *met.entry(refusal).or_default() += 1;
                 life.last_refused = Some((*range, asked.generation, asked.of, refusal));
                 alone.insert(*range, now + PAUSE);
                 false
@@ -610,6 +636,8 @@ pub struct Thousand {
     pub quiet: (Instant, Instant),
     /// How often each refusal of a split came, and how often no answer did, by the server.
     pub refused: Refusals,
+    /// The splits that were asked for again, by the reason.
+    pub again: Again,
     /// The longest time from the request for a split until its right half had come.
     pub longest_half: Duration,
     /// What the clients did.
@@ -739,6 +767,7 @@ pub fn run_watched(
         cluster,
         parts,
         refused,
+        met,
         longest_half,
         stopped,
         ..
@@ -750,6 +779,7 @@ pub fn run_watched(
         parts,
         quiet: grown.quiet,
         refused,
+        again: again(&met),
         longest_half,
         clients,
         records,
@@ -820,6 +850,7 @@ fn grow<W: FnMut(&'static str, &Sim)>(
         parts: Vec::new(),
         refused: BTreeMap::new(),
         last_refused: None,
+        met: BTreeMap::new(),
         longest_half: Duration::ZERO,
         stopped: None,
         caps,
@@ -990,7 +1021,7 @@ impl Thousand {
         }
         let without = invariants::folded_for_moves(&self.records).splits_without_a_voter();
         format!(
-            "K {} uniform {} records {} moves {}/{}/{} refused {:?} longest half {:?} splits without a voter {without} \
+            "K {} uniform {} records {} moves {}/{}/{} refused {:?} asked again {:?} longest half {:?} splits without a voter {without} \
              client ops {} frames at rest {at_rest:?} | {}",
             self.seed,
             self.uniform,
@@ -999,6 +1030,7 @@ impl Thousand {
             moves(RebalancePhase::Done),
             moves(RebalancePhase::Abandoned),
             self.refused,
+            self.again,
             self.longest_half,
             self.clients.completed,
             parts.join(", "),
