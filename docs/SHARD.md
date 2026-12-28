@@ -1549,9 +1549,9 @@ every free move slot, in this order:
   by at least two; choose a range that has a replica on the first and nothing on the
   second, one that the first does not lead before one that it leads, and then the lowest
   id; move that replica from the first to the second. If there is no such range, the next
-  two nodes are asked. A range that the first leads is handed over before it moves, and then to
-  no node that is to go, which would have to hand it on again. Where nobody else is awake, the
-  next range is taken (D-277).
+  two nodes are asked. A range that the first leads is handed over before it moves. A range
+  with a replica on a lost store or on a node that is to go is not chosen (D-277): that replica
+  goes to the emptiest node that has nothing of the range, so it evens the nodes out as well.
 
 No node takes part in more than two moves at once, be it as the one that receives the
 replica or as the one that leads the range and sends it (D-265). Either end costs the node's

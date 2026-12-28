@@ -51715,8 +51715,10 @@ the rebalancer move such replicas, when may the operator stop the node, and what
 5. A leader of range 0 drops a copy of a command that it proposed itself. The next leader does not know the command. So
    an old copy of `AddNode` that the network brought late took the mark of a later `RemoveNode` away: the drain ended
    without a word and the node filled again. An old `RemoveNode` undid a later `AddNode` the same way.
-6. A leader was handed to a node that was to go, so that a replica of the balance could leave the leader's own node. The
-   third voter's node was silent: on 1 of 890 seeds, 4.9 s after the operator's command (52174178791, seed 345).
+6. The balance took ranges that had a replica to give away. It took another one of their replicas between two nodes that
+   stay, and took it back 2.4 s later, so that a range moved three times where once was enough: on 8 of 1,000 seeds with a
+   drain and a lost store (52241274911, 52242178314). It also handed a leader to a node that was to go, where the third
+   voter's node was silent: on 1 of 890 seeds, 4.9 s after the operator's command (52174178791, seed 345).
 7. Two rules of D-269 were held by no unit test: the wait of a new office, and a leader's look at the voters.
 
 **Decided 2026-12-27** under the owner's delegation of 2026-12-10
@@ -51733,10 +51735,11 @@ which a node leads range 0, and with it does the rebalancer's work.
 2. *A replica that has to go waits for a full node, and not for one that is full with given-up moves alone.* A change
    that the task found, of the office before it or of an operator, counts as given up too once it has taken as long as
    the task waits for a move of its own, 2 s, also where a leader still calls it under way. Nothing is said of that.
-3. *A move for the balance gives the lead to no node that is to go.* The leader of a range hands over before its own
-   replica is moved. Where nobody else is awake than a voter on a node that is to go, such a move does not begin, and the
-   next range is taken: that voter would have to hand the lead on again. Only a leader that has to go itself may hand over
-   there.
+3. *The balance takes no range that has a replica on a lost store or on a node that is to go.* That replica goes to the
+   emptiest node that has nothing of the range, so it evens the nodes out as well, and a move for the balance before it is
+   one too many: where three nodes stay, each of them ends with the range. This holds the balance back for no longer than
+   that replica waits, since a node that could take the one could take the other. So no lead goes to a node that is to go
+   for the balance either. Only a leader that has to go itself may hand over there, where nobody else is awake.
 4. *`NodeDrained` says that the node is empty.* No descriptor in meta names it, the node itself says that it holds nothing, and since the node is to go a leader of every range has answered, or the bound on a move has passed,
    and none has named a change of voters that can bring it a replica. While a node holds a range that meta does not
    have, the word waits: that can be the right half of a split, which can vote on the node. The word is said once in an
@@ -51776,7 +51779,8 @@ which a node leads range 0, and with it does the rebalancer's work.
 | 1 | `the_balance_waits_while_a_quarantined_replica_is_left_alone` | the policy does not hear that a range is left alone after a move; or after a hand-over | 52183597798 |
 | 1 | `the_balance_goes_on_while_the_move_of_a_quarantined_replica_hangs`, `the_balance_goes_on_while_any_other_range_is_left_alone` | a move that was given up and has not ended holds the rest back; a range that is left alone and has no quarantined replica does | 52184068949 |
 | check of 1 | `a_range_does_not_wait_while_a_change_of_it_is_in_flight`, `a_range_waits_again_two_rounds_after_a_change_of_it_was_over`, `a_range_waits_whose_move_was_given_up_and_never_became_a_change` | a change in flight counts as waiting; one that was seen once excuses the range for good; its end does not count; a move that was given up excuses the range | 52189844054, 52191031139 |
-| 3 | `a_move_for_the_balance_has_no_node_that_is_to_go_lead` | the lead goes there for the balance; a leader that has to go itself may not hand over there | 52183597798 |
+| 3 | `a_range_that_has_a_replica_to_give_away_is_not_taken_for_the_balance`, `the_balance_beside_a_drain_moves_no_replica_twice`, and the shape with a drain and a lost store | the balance takes such a range; it leaves one alone only for a node that is to go; only for a lost store | @RULE@ |
+| 3 | `a_move_for_the_balance_has_no_node_that_is_to_go_lead` | a leader that has to go itself may not hand over there | 52183597798 |
 | 4 | `a_node_that_is_to_go_is_called_empty_once_and_only_when_it_is` | any of the reasons to stay quiet is left out: it is not to go, it is silent, meta names it, it holds one, a move or a change may bring one; it is said twice; it is not said again | 52158726284, 52179995302, 52184489976, 52184761576, 52185168126 |
 | 4 | `the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command` | the answers since the office began count; none is waited for; the wait has no bound; it is not begun anew for a node that was taken back | @WORD@ |
 | 4 | `the_word_waits_while_a_node_has_a_range_that_meta_does_not_have` | the leaving node's own answer alone is asked | @WORD@ |
@@ -51789,6 +51793,7 @@ which a node leads range 0, and with it does the rebalancer's work.
 | 6 | `the_root_retains_a_draining_nodes_address_across_restart`, `the_operator_adds_a_node_again_...` | a repeat is refused; the operator's command does not read the record first | 52186220266 |
 | check of 4 | `a_rebalancer_knows_of_a_drain_from_the_second_round_after_its_own_replica` | the first replica of range 0 counts for every node; a third round may still go by what was read before; no time ends it; a replica that says nothing is never asked; one whose node has the office may be behind for 4 s | 52180601756, 52181097390, @CHECK@ |
 | check of 4 | `a_node_is_not_empty_while_it_holds_a_replica_or_a_change_can_bring_one` | the word is judged by what the node holds after its next record; a change that is given up later is not named | @CHECK@ |
+| check of 1 | `a_range_does_not_wait_while_its_leader_hangs`, `a_range_does_not_wait_while_each_node_that_could_take_it_hangs`, `a_range_that_nobody_could_take_is_not_excused` | the nodes that could take the range do not count; one of them is enough; the node that is to go is one; one given-up move is enough; the end that a leader told is not heard; nor that the office had room there; where there is no such node the range is excused | @CLAUSE@ |
 | check of 1 | `a_healthy_replica_does_not_go_before_the_quarantined_one_of_its_range` | the range that moves does not count | @CHECK@ |
 | check of 1 | `a_lost_store_is_refused_with_what_never_left_it_and_fed_with_what_came_back` | the node is asked to be refused with a range that had left it and came back; nothing asks whether such a range is fed; nor whether it is refused with one that never left | @BOTH@ |
 | check of the balance | `a_replica_may_go_back_once_the_balance_goes_by_other_nodes`, `only_what_leaves_a_node_that_is_to_go_may_go_back` | a pair of moves across the command or the loss is named; one before it, or one after it, is not; what came late to a node that is to go may not leave it for where it was | @BOTH@ |
@@ -51862,6 +51867,7 @@ where the rejection is dropped: node 4 passed its bound of 38 reads at 12.33 s, 
 |---|---|---|
 | §4 | nothing on the register's records | the count of a record, what a command names, and what a leader of range 0 tells that can confirm no read |
 | §7, lost stores | quarantined replicas go before any balancing move | also: no move that is less urgent begins while one waits for a full node |
+| §7, the balance | takes any range with a replica on the fuller node and nothing on the emptier one | but none that has a replica on a lost store or on a node that is to go |
 | §7, a full node | a replica that has to leave waits while the emptiest node is full | but passes over one that is full with given-up moves alone |
 | §7, add and remove; Q8 | a removed node is drained before it stops | the rebalancer says when it is empty, what it waits for before that, and of what it never says so |
 | §8, §10 | | `NodeDrained`; `RebalancerIgnoresDrains` and `RebalancerIgnoresQuarantine`; the six new shapes |
