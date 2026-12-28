@@ -8702,8 +8702,9 @@ fn seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes() {
 /// **D-NNN moved seed 61**, which runs as it was found. As things stand the variant leaves no key with
 /// only pending writes on it, nor on seed 76 any more, which is asserted. Seed 133 stands for the second
 /// shape, the lowest of 12 in the first thousand: range 4 split at `k5` with its left half wedged on `k4`.
-/// Seed 232 keeps the first, which 24 seeds have now, 73 the lowest. Seeds 4 and 17 leave a key pending
-/// so and have neither shape: no split cut its range, and the liveness clause reports another key's wedge.
+/// Seed 232 keeps the first, which 24 seeds have now, 73 the lowest. Seeds 4 and 17 leave keys pending so
+/// on ranges that no split cut, and have neither shape. On seed 4 the liveness clause reports another key.
+/// On seed 17 the range of the key that it reports still committed 0.56 s before the end.
 // PROPOSED(D-102): the exemption keeps the wedges the true end alone would excuse.
 // D-109: the split range's shape moved from seed 8 to seed 76.
 // PROPOSED(D-127): re-pinned from seeds 12 and 76, whose schedules D-127 moved.
@@ -8767,28 +8768,40 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
         "seed 4 reports another wedge than k0's, so its shape may be back: re-audit the pin \
          (CONTRIBUTING.md): {reported}"
     );
-    // D-262, D-NNN: as things stand it leaves k1 so, on range 2, and seed 17 leaves k3 and k6, on ranges 3
-    // and 5. No split cut any of these ranges. And the liveness clause reports the wedge of another key,
-    // which has a write from before the end's bound, so the true end alone would not excuse the run.
-    for (seed, keys, ranges) in [
-        (4, &["k1"][..], &[2u64][..]),
-        (17, &["k3", "k6"][..], &[3, 5][..]),
-    ] {
-        let now = buggy(seed, shared);
-        assert_eq!(keys_with_only_a_tail(&now), keys, "seed {seed}");
-        for range in ranges {
-            assert_eq!(splits_of(&now, *range), Vec::<String>::new(), "seed {seed}");
-        }
-        let reported = now.liveness().expect_err("the variant wedges the seed");
-        println!("seed {seed}: as things stand: {reported}");
-        assert!(
-            !keys
-                .iter()
-                .any(|key| reported.contains(&format!("to {key} completed"))),
-            "seed {seed} reports the wedge of {keys:?}, so its shape may be back: re-audit the pin \
-             (CONTRIBUTING.md): {reported}"
+    // D-262, D-NNN: as things stand it leaves k1 so, on range 2, which no split cut. The liveness clause
+    // reports k0, which has a write from before the end's bound, so the true end would not excuse it.
+    let four = buggy(4, shared);
+    assert_eq!(keys_with_only_a_tail(&four), ["k1"], "seed 4");
+    assert_eq!(splits_of(&four, 2), Vec::<String>::new(), "seed 4");
+    let reported = four.liveness().expect_err("the variant wedges seed 4");
+    assert!(
+        reported.contains("no client write to k0 completed"),
+        "seed 4 reports another wedge than k0's, so its shape may be back: re-audit the pin \
+         (CONTRIBUTING.md): {reported}"
+    );
+    // D-NNN: and seed 17 leaves k3 and k6 so, on ranges 3 and 5, which no split cut. The liveness clause
+    // reports k3, and range 3 committed 0.56 s before the end, which is no wedge for longer than the bound.
+    // Range 5 last committed 13 s before the end, but its k6 is not what is reported.
+    let seventeen = buggy(17, shared);
+    assert_eq!(keys_with_only_a_tail(&seventeen), ["k3", "k6"], "seed 17");
+    for range in [3, 5] {
+        assert_eq!(
+            splits_of(&seventeen, range),
+            Vec::<String>::new(),
+            "seed 17"
         );
     }
+    let reported = seventeen
+        .liveness()
+        .expect_err("the variant wedges seed 17");
+    let last = last_commit_of(&seventeen, 3).expect("range 3 committed once");
+    let quiet = seventeen.ended.duration_since(last);
+    assert!(
+        reported.contains("no client write to k3 completed")
+            && quiet <= raft::election_max() * raft::LIVENESS_TIMEOUTS,
+        "seed 17 may have the first shape again, so re-audit the pin (CONTRIBUTING.md): {reported}; \
+         range 3 last committed {quiet:?} before the end"
+    );
     // The other seeds that carried a shape until a decision moved their schedules: the variant leaves
     // no key with only a tail there, and so no wedge that the true end alone would excuse.
     // PROPOSED(D-127), D-221, D-226, D-231, D-262, D-NNN

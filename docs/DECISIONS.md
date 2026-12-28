@@ -50346,4 +50346,117 @@ The four new tests have their rows in the shard list. Each ran alone at 1,000 se
 
 ---
 
+## D-NNN — A node does what waits between two takes of snapshots (SHARD.md §4, Q14; ananke#421; after D-036 and D-083; decided under the owner's delegation)
+
+**Decided 2026-12-28** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**What was wrong.** A node has one `apply` task for all its ranges, and it did its jobs in the order in which they came. A take of
+a snapshot is one of these jobs. It writes a checkpoint and reads the replica back, and no range of the node applies anything
+meanwhile. Q14 accepts that for one take. It did not speak of takes in a row. A node that leads many ranges while replicas move is
+asked for a snapshot of each at about the same time. In a run of the rebalancer one node took the snapshots of seven other ranges
+in a row, about half a second each, and applied an entry 3.7 s after it had committed it (run 52133651619). A write is answered at
+its apply. So a node that was up, and had its majorities, answered nobody on its ranges. Nothing was lost or served stale.
+
+**The rule.** After a take the task does every other job that waits then, of any range, before it begins the next take (`Turns`,
+`crates/ananke-shard/src/node/turns.rs`). The takes keep their order among each other, and so do the other jobs.
+- *A job may be done before a take of its own range that was asked for sooner.* The take is of the applied index at the time when
+  it runs, which is what the core asks for (RAFT.md §1), and it is of a newer one then. The module says of `Entries`,
+  `AsksForRight`, `Merge` and `Record` why each may pass. A new kind of job does not compile until the same is said of it.
+- *One kind may not: `Collect`, the order to delete a replica, stays behind the takes of its own range.* The `snapshot` task
+  begins the deletion as soon as it has the order, and a take and a deletion of one range exclude each other (D-220). So the
+  deletion would be given up and asked for again, or this task would wait in the take until the whole deletion is over, and every
+  range with it. What stands behind such a `Collect` passes it. The range's core is held by then, so no job there needs it.
+- *No take starves.* Only the jobs that waited when the last take ended go before the next one. What comes while they are done
+  waits behind it. So the next take has a fixed number of jobs before it, also where entries never end. And no job waits for more
+  than one take: for the rest of the one that is on, or for the whole of the next.
+- *Two waiting takes of one range are not made one.* A core asks again only when it was answered. A leader with a short log takes
+  the same snapshot twice when two followers need it. That is ananke#430, and this rule makes it neither better nor worse.
+
+**What it changes.** `sim/takes.rs` has one node lead twelve ranges, with a client on each that writes all the time. All twelve
+get a voter on node 4 at once, so the node is asked for twelve snapshots. No node crashes and no link fails: what a client waits
+for is this one task. Over 1,000 seeds, with the rule and with the node as it was (`TakesInARow`; run 52184923350):
+
+| while the moves go on | with the rule | takes in a row |
+|---|---|---|
+| takes with no apply between them | 1 | 2 to 12 |
+| the longest time of the node without an apply | 45 to 92 ms, median 62 | 85 to 537 ms, median 207 |
+| the longest wait of a client | 84 to 137 ms, median 106 | 510 to 624 ms, median 569 |
+
+The bounds are 120 ms without an apply and 200 ms for a client, 30 % and 46 % above the longest with the rule. With takes in a row
+every seed is beyond the second. 966 are beyond the first, 19 of the gate's 20, and the pair asks for three quarters (D-061).
+
+The sharded sweep, 1,000 seeds of each (run 52186381909):
+
+| | with the rule | takes in a row |
+|---|---|---|
+| the usual wait of a write after the last heal (median) | 30.4 ms | 30.4 ms |
+| the longest one, which has 2 s | 650 ms | 806 ms |
+| the longest wait of a write in the whole run, faults and all | 1.8 s | 2.5 s |
+| the longest time of a node without an apply while a committed entry waited | 178 ms | 464 ms |
+| seeds with 100 ms or more of it | 128 | 224 |
+| entries applied 100 ms or more after their commit, of 1.3 million | 2,182 | 3,721 |
+
+On no seed of either did a node go a second without an apply. A node of this sweep is seldom asked for many snapshots at once.
+
+**What a take still costs.** It holds up every range of its node, as before. That is up to 92 ms in the directed run, whose ranges
+have one key, and was half a second in the run of the rebalancer. How long the take of a large range lasts was not measured, and
+nothing bounds it. That is the open point of Q14.
+
+**The moves that are given up.** The operator gives up two to five of the twelve moves of the directed run, with the rule and
+without. The takes are not the cause. In the three seeds that were read (0, 1 and 15, run 52186381909) the last take is over 1.0
+to 1.2 s after the asking. Node 4 has one `snapshot` task and installs one replica after the other, one in some 0.2 s, and the
+chunks of the other streams wait meanwhile. So it has the twelfth replica after 2.6 to 2.7 s, and the operator waits 2 s for a
+move (`PATIENCE`). The changes end by themselves, and node 4 holds all twelve. This is ananke#428, which stays open.
+
+**What was compared.** With `TakesInARow` a run is the one of the tree before this entry, record for record: 18,600 runs, 200
+seeds of each of 93 kinds (runs 52185783974 and 52185801020). The variant is outside §10's count and belongs to `RANGES_AS_FOUND`.
+
+**What moved beside it.** The jobs of a node with many ranges come in another order now, so the runs of pinned seeds part from
+their old ones. `shard.rs` and `node.rs` were run whole over 1,000 seeds, on the tree before (runs 52188816572, 52192021606,
+52192078270, 52207417103 and 52190534509) and with the rule (52187490959 and 52187471594). Ten pins had moved. Their seeds run as
+they were found now, and beside them stands what a thousand seeds show as things stand:
+
+| the situation of the pin | as found | as things stand |
+|---|---|---|
+| a client that never converges completes no write | 397 | 928 |
+| an install onto a re-seeded replica, beside a right half | 19 | 33 |
+| a leader that cannot confirm a read keeps it | 128, 643, 986 | none of the three |
+| an install refused for overlap beside its split's apply | 58, 865 | none |
+| a crash between the switch of one range and its trace | 695, 720 | 91 |
+| a wedge that the run's true end alone would excuse | 61 | 133 |
+| a wedged half beside its live sibling | 137 | 25 |
+| a half that answers past the bound of the heal | 309 | 105 |
+| a gap of the timers held by a live install | 246 | 964 |
+| an old descriptor that meta applies after the split's update | 20, 146 | 409, 433 |
+
+- *Check 20 is asked of its own fold.* Where a placeholder grants every vote, a range can have two leaders in one term. On seed
+  512 check 20 and election safety both trip, and the second names the run, for it is asked first. The test wants check 20's fold
+  on every caught seed, and takes no other verdict beside it than election safety.
+- *No placeholder's install is refused for overlap* on the first thousand seeds of the node's sweep. It was 5 of 1,000 before, and
+  41 of 10,000 in the night before. No cause was found: on none of the five did the refusing node take a snapshot while it was
+  behind (run 52191998183). Chance alone shows none about once in 60. The sweep prints its count, and a thousand seeds of the node
+  as found are asked for one. Every seed of a directed run meets it as things stand (`sim/tests/split.rs`).
+- *A refused split's retry without effect* came on 2 of 1,000 seeds and comes on none. Its sweep runs on the node as found.
+- *Two more rates fell by more than a fifth*, of 1,000 seeds: `NoRangeId` from 22 to 17 and `ApplyIgnoresSpan` alone from 40 to
+  30. These are 0.8 and 1.2 standard errors, which is chance.
+
+**What holds it.** T is `node/turns/tests.rs`, whose tests drive the real task. Each break is red in its own words.
+- *What waits comes between two takes, in its order*: T `what_waits_comes_between_two_takes`. Breaks: takes in a row, the end of a
+  take that is not seen, jobs that came later let through (runs 52183800278 and 52184264353).
+- *Which job passes which take*: T `a_merge_and_a_record_pass_the_takes_that_wait` and
+  `a_collection_stays_behind_the_takes_of_its_own_range_alone`. Breaks: a merge that waits, a record that waits, a collection that
+  passes the take of its range, and one that holds up what stands behind it (the same runs).
+- *No take starves*: T `a_take_waits_for_no_job_that_came_after_the_last_one_ended`. The break lets every waiting job go before
+  the next take. It is red there (run 52183800278), and in the directed run no snapshot is taken at all, on 20 of 20 (run
+  52186993647).
+- *The queue wakes a task that chooses its job*: two tests of `ananke-raft`'s `queue.rs`, with one break (run 52183498849).
+- *Both bounds*: `sim/tests/takes.rs`. With the break that takes in a row, the rule's test names the node's time without an apply,
+  the wait of the client and the takes in a row, on 20 of 20 seeds (run 52186993647).
+
+*Cost.* The rule's test weighs 3,784 CPU seconds in a night and its pair 388 (run 52187592884). The heaviest shard of a night goes
+from 10,807 to 14,538, about 61 minutes on four cores.
+
+---
+
 _Next entry: D-267. Add one before implementing anything not covered above._
