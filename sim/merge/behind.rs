@@ -13,12 +13,12 @@ use std::time::Duration;
 
 use ananke_env::{ClientOp, ClientResult, TraceEvent};
 use ananke_raft::apply::{Command, user_key};
-use ananke_shard::client::Cache;
+use ananke_shard::client::{Cache, RangedRequest};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
 use bytes::Bytes;
 
-use super::coordinated::{STUCK, WAIT};
+use super::coordinated::{At, STUCK, WAIT, takes};
 use super::{AGAIN, FAULTS, LEFT, Pair, RIGHT, Report, SLICE};
 use crate::raft::{self, Scripted};
 use crate::ranges::{NODES, fixture};
@@ -46,6 +46,83 @@ pub struct Behind {
     pub read: Option<Option<Bytes>>,
     /// Whether the server that was cut off answered it.
     pub answered: bool,
+    /// The attempt: the index of its begin in the left range's log.
+    pub begun: u64,
+}
+
+/// What became of the right range once it had been let go.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Again {
+    /// How many requests for its freeze went out for the same attempt after the abort had taken effect on
+    /// a first server.
+    pub asked: usize,
+    /// How long no server had it free again, where it was frozen once more for that attempt.
+    pub frozen: Option<Duration>,
+}
+
+impl Behind {
+    /// Whether the attempt that was given up froze the right range once more. The coordinator that proposed
+    /// the abort has nothing more to ask of that range but its `Unfreeze`. One that takes the left range over
+    /// can ask for the freeze again, if it does not know yet that the attempt is over.
+    ///
+    /// The network can bring an earlier request twice or late. Such a copy freezes the range as well
+    /// (SHARD.md §6), and is not counted as asked.
+    #[must_use]
+    pub fn again(&self) -> Again {
+        let records = &self.run.records;
+        let from = |which: &dyn Fn(&TraceEvent) -> bool, from: usize| {
+            let found = records[from..].iter().position(|one| which(&one.event));
+            found.map(|at| from + at)
+        };
+        let abort = |event: &TraceEvent| takes(At::GivenUp, event, self.begun);
+        let asked = from(&abort, 0).map_or(0, |at| {
+            (records[at..].iter())
+                .filter(|record| asks_for_the_freeze(&record.event, self.begun))
+                .count()
+        });
+        let freed = |event: &TraceEvent| matches!(event, TraceEvent::RangeUnfrozen { range: RIGHT, begun, .. } if *begun == self.begun);
+        let first = from(&freed, 0);
+        // The freezes behind the first `Unfreeze`, by their entry: a server that is late applies the first one still.
+        let let_go = first.map(|at| match records[at].event {
+            TraceEvent::RangeUnfrozen { subsumed, .. } => subsumed,
+            _ => unreachable!("the record that was found"),
+        });
+        let frozen = |event: &TraceEvent| {
+            matches!(event, TraceEvent::RangeSubsumed { range: RIGHT, begun, index, .. }
+                if *begun == self.begun && Some(*index) > let_go)
+        };
+        let second = first.and_then(|at| from(&frozen, at));
+        let over = second.and_then(|at| {
+            let TraceEvent::RangeSubsumed { index: of, .. } = records[at].event else {
+                unreachable!("the record that was found");
+            };
+            from(
+                &|event| matches!(event, TraceEvent::RangeUnfrozen { range: RIGHT, subsumed, .. } if *subsumed == of),
+                at,
+            )
+        });
+        let end = records.last().map(|record| record.at);
+        Again {
+            asked,
+            frozen: second.map(|at| {
+                let until = over.map(|over| records[over].at).or(end);
+                until
+                    .expect("a run has records")
+                    .duration_since(records[at].at)
+            }),
+        }
+    }
+}
+
+/// Whether `event` is a request for the freeze of the attempt `begun` that goes out.
+fn asks_for_the_freeze(event: &TraceEvent, begun: u64) -> bool {
+    let TraceEvent::MessageSent { payload, .. } = event else {
+        return false;
+    };
+    let decoded = RangedRequest::decode(payload.bytes().clone());
+    decoded.is_ok_and(
+        |one| matches!(one.request.command, Command::Subsume { begun: of, .. } if of == begun),
+    )
 }
 
 /// One run on nodes with `variants`.
@@ -102,6 +179,7 @@ pub fn behind(seed: u64, variants: RangeVariants) -> Behind {
         server,
         read,
         answered,
+        begun,
     }
 }
 

@@ -120,6 +120,7 @@
 // D-267: `RefusedEntryKeepsRecord`, by which a write that may go again hears nothing.
 // D-272: `EndedRangeStandsInTheWay`, a node that knows no proof that a range was merged away.
 // D-276: `JoinWithoutTheMerge`, by which a server votes that stands still at a merge.
+// D-281: `AttemptTakenUpAtOnce`, a leader that goes on with a merge whose end it may have in its log.
 
 use std::fmt;
 
@@ -610,6 +611,12 @@ pub enum RangeVariant {
     /// instrument outside §10's count, for the runs that were found on it.
     // D-278: a node does what waits between two takes.
     TakesInARow,
+    /// A leader that finds an attempt at a merge takes it up in its first tick, and not only once it
+    /// has applied an entry of its own term (SHARD.md §6). It can have the abort in its log then. The
+    /// right range has been freed on that abort, and this leader has it frozen once more. Outside
+    /// §10's count.
+    // D-281
+    AttemptTakenUpAtOnce,
 }
 
 impl RangeVariant {
@@ -679,6 +686,7 @@ impl RangeVariant {
         RangeVariant::LeaderNamesNoGeneration,
         RangeVariant::ChangeOverAtItsCommit,
         RangeVariant::TakesInARow,
+        RangeVariant::AttemptTakenUpAtOnce,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -794,6 +802,7 @@ impl RangeVariant {
             RangeVariant::EndedRangeStandsInTheWay => 1 << 61,
             RangeVariant::LeaderNamesNoGeneration => 1 << 62,
             RangeVariant::ChangeOverAtItsCommit => 1 << 63,
+            RangeVariant::AttemptTakenUpAtOnce => 1 << 64,
         }
     }
 
@@ -866,7 +875,8 @@ impl RangeVariant {
             | RangeVariant::RebalancerIgnoresQuarantine
             | RangeVariant::LeaderNamesNoGeneration
             | RangeVariant::ChangeOverAtItsCommit
-            | RangeVariant::TakesInARow => false,
+            | RangeVariant::TakesInARow
+            | RangeVariant::AttemptTakenUpAtOnce => false,
         }
     }
 
@@ -938,6 +948,7 @@ impl RangeVariant {
             RangeVariant::LeaderNamesNoGeneration => "LeaderNamesNoGeneration",
             RangeVariant::ChangeOverAtItsCommit => "ChangeOverAtItsCommit",
             RangeVariant::TakesInARow => "TakesInARow",
+            RangeVariant::AttemptTakenUpAtOnce => "AttemptTakenUpAtOnce",
         }
     }
 }
@@ -1094,9 +1105,9 @@ mod tests {
         // Neither are D-261's one, by which a run carries a merge out by hand, D-267's two, by
         // which a range does without the fence of a merge and a write that was refused for now keeps
         // its record, D-272's one, by which no merge ends a range for a node that slept through it,
-        // D-276's one, by which a server joins a range without its last merge, and D-278's one for
-        // takes in a row.
-        assert_eq!(RangeVariant::BUGS.len(), 64);
+        // D-276's one, by which a server joins a range without its last merge, D-278's one for takes
+        // in a row, and D-281's one, by which a leader takes up a merge that it may have to give up.
+        assert_eq!(RangeVariant::BUGS.len(), 65);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -1165,6 +1176,7 @@ mod tests {
                 "LeaderNamesNoGeneration",
                 "ChangeOverAtItsCommit",
                 "TakesInARow",
+                "AttemptTakenUpAtOnce",
             ],
             "the range layer's instruments outside §10's count"
         );

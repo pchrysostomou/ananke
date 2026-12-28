@@ -49875,6 +49875,9 @@ record of a proposed end. §8, check 12: the two new clauses, and the two on a p
 **Amended by D-262.** A request is refused with `split-open` where L or R has an open split. A coordinator gives its
 attempt up where R's leader has one and R is not frozen for the attempt.
 
+**Amended by D-281.** Rules 1 and 2: a leader takes an attempt up, and begins to count its wait, once it has applied an
+entry of its own term. Before that it can have the end of the attempt in its log.
+
 ---
 
 ## D-262 — A split is named until its right half has an entry of its own (RAFT.md §1, SHARD.md §5, §7; #406; decided under the owner's delegation)
@@ -50982,6 +50985,10 @@ that of `ChangeWhileFrozen` its run. README.md: 56 faults of the range layer.
 
 **The night.** The fourteen new tests take every seed of their tier. They were weighed on two machines (52161848083; 52181350410 for the one
 with two runs of (e)): 14,699 CPU seconds at 10,000 seeds, 5.5 % more than the night had. Its rows are divided again, 11,678 s a shard.
+
+**Amended by D-281.** Shape (e): the runs without the rule on proposals, and those beside them, are of a leader that
+takes an attempt up at once, as every leader did when this was written. One as it ships has no attempt in hand there. A
+run of the nodes as they ship stands beside them.
 
 ---
 
@@ -52333,4 +52340,72 @@ with one.
 
 ---
 
-_Next entry: D-281. Add one before implementing anything not covered above._
+## D-281 — A leader goes on with a merge that it finds only once it has applied an entry of its own term, so that no range is frozen again for an attempt that is over (SHARD.md §6, §10; Stage E; after D-208, D-261, D-267; closes ananke#436)
+
+**Decided 2026-12-28** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Before.** A merge makes one range of two neighbours, L and R. L's leader carries the attempt: it has R frozen by
+`Subsume`, and ends the attempt by `Merge` or by `MergeAbort` in L's log. After an abort it has R freed. The next leader
+of L goes on with an attempt that it finds, and it looked for one in what its node had *applied*. A leader that has just
+been elected can have the abort in its log and not have applied it. So it took the attempt up, and asked for the freeze
+of a range that had been freed a moment before. R was frozen once more. This leader then applied the abort and dropped
+the attempt, and nobody had R in hand until R's own leader had waited its 100 ticks and asked. Until then R served
+nobody.
+
+No write is lost by it. A leader ends an attempt only once it has applied an entry of its own term (D-261, rule 8), and
+a `Merge` of an attempt that is over does nothing where it applies. So no check named it. It was seen as clients that
+got no answer: in the runs of `sim/merge/behind.rs` clients read a key of R, one a second, and on 215 of 1,000 seeds
+the first had none ([52237240267](https://github.com/pchrysostomou/ananke/actions/runs/52237240267) shows the cause on
+60 seeds).
+
+**What is decided.** A leader takes an attempt up once it has applied an entry of its own term. By then it has applied
+everything that its log held when it was elected. If L is still in the attempt then, no end of it stood there. Its wait
+counts from there too. This is mostly one round to the followers later than before: a leader appends an entry of its own
+as it takes office. A leader that cannot commit that entry has no majority, and could end no attempt either. One that
+began the attempt itself has applied such an entry: its own `MergeBegin`.
+
+D-261's rule 8 stays, though a leader now has no attempt in hand for which it could matter. It is what keeps the data
+safe, and it stands where the entry is proposed.
+
+**What is left.** An earlier `Subsume` that comes late or twice freezes R again as before (SHARD.md §6, Q24). So does a
+leader of L that stood still, has been replaced and has not heard so: it asks once more in its old term. With such a
+leader paused until the next one had given the attempt up, one asked after the abort on 251 of 1,000 seeds, and R was
+frozen again on 84, for 1.02 s (the case `rvfz-still` of
+[52242564613](https://github.com/pchrysostomou/ananke/actions/runs/52242564613); that run is red for a first form of a
+test, see below). R's leader ends both.
+
+**What shows it.** `a_right_replica_that_is_behind_ends_the_attempt` moves the lead of L right after the abort. After
+the abort has taken effect anywhere, nobody sends a request for that attempt's freeze: none on 1,000 seeds, and on none
+of them is R frozen again. The variant `AttemptTakenUpAtOnce` is the leader as it was. It asks again on 374 of the 1,000
+seeds, and on 272 R is frozen once more, for 1.02 to 1.05 s. With the rule taken out, the first test fails on 374 seeds
+too ([52240305276](https://github.com/pchrysostomou/ananke/actions/runs/52240305276)). A test of the host has the same
+for one leader without a cluster. Of the clients that read a key of R after the lead has moved, the first has its answer
+on 988 of 1,000 seeds, and on 798 under the variant
+([52241279002](https://github.com/pchrysostomou/ananke/actions/runs/52241279002)).
+
+**Two older tests had to say which leader they are of.** In shape (e) of SHARD.md §10 a new leader has the `Merge` in
+its log and has not applied it, which shows what rule 8 is for. A leader as it ships has no attempt in hand there, so
+with rule 8 taken away nothing happened any more, and both tests were red on every seed
+([52240305276](https://github.com/pchrysostomou/ananke/actions/runs/52240305276)). The runs without rule 8, and those
+beside them, are of `AttemptTakenUpAtOnce` now: rule 8 is shown on that variant. The first of the two tests has a third
+run for each seed, of the nodes as they ship. They propose nothing either, and the merge wins. That run is judged by
+itself. A first form asked for the same schedule as the variant's, and one seed of 1,000 had another, since a leader
+that has no attempt in hand asks nobody (the red case of 52242564613). Now all twelve tests of
+`sim/tests/merge_shapes.rs` are green at 1,000 seeds
+([52245420240](https://github.com/pchrysostomou/ananke/actions/runs/52245420240)).
+
+**What it costs.** The tests of an attempt were run at 1,000 seeds before and after
+([52238772953](https://github.com/pchrysostomou/ananke/actions/runs/52238772953),
+[52240305276](https://github.com/pchrysostomou/ananke/actions/runs/52240305276)). Where L keeps its leader, each time is
+the same to the microsecond. Where the next leader of L carries the attempt on, it lasts up to 23 ms longer in the
+median (1.242 s in the place of 1.219), since that leader begins later. The longest freeze of all shapes is shorter:
+2.63 s in the place of 2.73.
+
+SHARD.md §6 has the rule, and §10 the variant. The night's table has one row more, for the variant. It weighs a tenth of
+the test that has the same run, since it takes a tenth of the seeds. The first test of shape (e) weighs one and a half
+times what it did, for three runs a seed in the place of two. All rows are divided again.
+
+---
+
+_Next entry: D-282. Add one before implementing anything not covered above._

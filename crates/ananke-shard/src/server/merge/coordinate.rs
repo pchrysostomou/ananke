@@ -3,8 +3,10 @@
 //!
 //! **By level and not by event.** Nothing starts a [`Coordinator`] when an entry applies or when a
 //! leader takes office. The tick makes one for every range that this node leads and whose descriptor
-//! says `Merging`. So it finds an attempt too that applies long after its leader took office. It
-//! drops it with the office, or once the attempt has ended and nothing is left to do for it.
+//! says `Merging`, once an entry of the leader's own term has applied: until then the end of the
+//! attempt can stand in its log (D-281). So it finds an attempt too that applies long after its
+//! leader took office. It drops it with the office, or once the attempt has ended and nothing is
+//! left to do for it.
 //!
 //! **Who does what.** The tick reads what the node knows ([`View`]), asks the rules what comes next,
 //! and waits for nothing. What L has to do goes into L's log as any request of this node does. What R
@@ -896,7 +898,14 @@ impl<E: Environment> ServerHost<E> {
             if let (Some(core), Some(own)) = (led(range), own(range)) {
                 match own.state {
                     RangeState::Merging { .. } => {
-                        state.take_up(&own, core, rules_under(self.range_variants));
+                        // Before it has applied an entry of its own term, a leader can have the abort in
+                        // its log and not know it. The right range may be free on that abort, and to ask
+                        // for its freeze would take it from the clients for one more wait.
+                        // D-281
+                        let early = RangeVariant::AttemptTakenUpAtOnce;
+                        if core.applied_own_term() || self.range_variants.contains(early) {
+                            state.take_up(&own, core, rules_under(self.range_variants));
+                        }
                     }
                     RangeState::Subsumed { .. } => self.thaw(state, &own, core),
                     _ => {}
