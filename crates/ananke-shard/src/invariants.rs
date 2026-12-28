@@ -178,7 +178,7 @@ use removal::RemovalEvidence;
 mod returning;
 use returning::Returning;
 mod stalls;
-pub use stalls::{STALL_BOUND, stall_bound};
+pub use stalls::{LEFT_OUT_BOUND, STALL_BOUND, stall_bound};
 mod untraced;
 use untraced::Untraced;
 

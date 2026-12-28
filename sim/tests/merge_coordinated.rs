@@ -24,7 +24,7 @@ use ananke_sim::merge::outside::outside;
 use ananke_sim::merge::resplit::{Hears, Resplit, resplit};
 use ananke_sim::merge::stalled::stalled;
 use ananke_sim::merge::unfed::{Run, Unfed, unfed};
-use ananke_sim::merge::whole::{leaderless, taken_in};
+use ananke_sim::merge::whole::{leaderless, left_out, taken_in};
 use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::raft::node_range_of_key;
 use ananke_sim::shard::{meta_convergence_bound, meta_lags_of};
@@ -1304,6 +1304,26 @@ fn a_server_that_the_log_leads_to_the_merge_becomes_a_voter_only_behind_it() {
         "taken in again by the log: {} seeds; the server stood still for {:?} at most and in the median",
         stood.len(),
         span(stood)
+    );
+}
+
+/// **Left out while it stands still.** The leader that is taking the server in crashes just as the server has come
+/// to the merge. No joint entry was in the log, so the change is gone with that leader, and nobody asks for it
+/// again. The server gets no snapshot. Its node asks the range about the replica and deletes it, although the
+/// replica knows of entries that are committed and that it has not applied.
+// D-NNN, D-166
+#[test]
+fn a_server_that_is_left_out_while_it_stands_still_is_removed() {
+    let took = sweep(seeds(), |seed| {
+        let run = left_out(seed);
+        run.run.check().expect("the run is right");
+        (run.took).unwrap_or_else(|| panic!("seed {seed}: the replica is still there"))
+    });
+    println!(
+        "left out while it stands still: {} seeds; the replica was there for {:?} after the crash, at most and \
+         in the median",
+        took.len(),
+        span(took)
     );
 }
 

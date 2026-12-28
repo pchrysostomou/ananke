@@ -2991,8 +2991,13 @@ impl<E: Environment> Host for ServerHost<E> {
             // of the configuration, and only answers its answers. Holding out for that
             // entry to apply would keep such a replica for good.
             // D-166: the proof rests on what the leader held, and not on this log.
+            //
+            // Nor is a replica that stands still at a merge waited for. It applies nothing of
+            // what is committed from there on, and once the range has left it out no snapshot
+            // comes to bring it past that. A split behind the merge was asked for above.
+            // D-NNN
             if core.role() != Role::Leader
-                && core.commit() <= core.applied()
+                && (core.commit() <= core.applied() || core.stalled())
                 && self
                     .quiet
                     .as_ref()

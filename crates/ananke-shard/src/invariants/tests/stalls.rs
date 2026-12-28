@@ -1,7 +1,7 @@
 //! §8's bound on a stall, on traces written by hand (D-NNN).
 //!
-//! Range 6 has the voters 1, 2 and 3, and in two of the tests 4 and 5 as well. Each holds a replica of it.
-//! Server 3 stands still with it at 1 s, before the merge at index 21.
+//! Range 6 has the voters 1, 2 and 3, and in two of the tests 4 and 5 as well. In two more it has 1, 2 and 4.
+//! Each holds a replica of it. Server 3 stands still with its own at 1 s, before the merge at index 21.
 
 use std::time::Duration;
 
@@ -23,6 +23,11 @@ fn after(ms: u64) -> u64 {
 /// The bound in milliseconds.
 fn bound() -> u64 {
     u64::try_from(STALL_BOUND.as_millis()).expect("small")
+}
+
+/// The bound of a server that its range has left out.
+fn left_out() -> u64 {
+    u64::try_from(LEFT_OUT_BOUND.as_millis()).expect("small")
 }
 
 fn stands_still(on: u64) -> (u64, u64, TraceEvent) {
@@ -96,7 +101,53 @@ fn healed(ms: u64, from: u64, to: u64) -> (u64, u64, TraceEvent) {
     (ms, 0, TraceEvent::LinkUnblocked { from, to })
 }
 
+/// Leader `on` accepts the change of range 6 to `voters`, in its term 4.
+fn accepts(ms: u64, on: u64, voters: &[u64]) -> (u64, u64, TraceEvent) {
+    let event = TraceEvent::RaftChangeAccepted {
+        range: 6,
+        voters: voters.to_vec(),
+        applied: 30,
+        term: 4,
+    };
+    (ms, on, event)
+}
+
+/// Server `on` takes `role` in `term` of `range`.
+fn takes(ms: u64, on: u64, range: u64, term: u64, role: &'static str) -> (u64, u64, TraceEvent) {
+    let event = TraceEvent::RaftTerm {
+        server: on,
+        range,
+        term,
+        role,
+        received: None,
+    };
+    (ms, on, event)
+}
+
+/// Range 6 has `voters` from here on, by the word of node 1.
+fn moved(ms: u64, voters: &[u64]) -> (u64, u64, TraceEvent) {
+    let mut event = stated(1, 6, 30, b"a", b"z", 6).event;
+    if let TraceEvent::RangeDescriptor { voters: has, .. } = &mut event {
+        *has = voters.to_vec();
+    }
+    (ms, 1, event)
+}
+
+/// Node `on` deletes its replica of `range`.
+fn removes(ms: u64, on: u64, range: u64) -> (u64, u64, TraceEvent) {
+    let event = TraceEvent::RangeRemoved {
+        range,
+        generation: 5,
+        incarnation: 1,
+        cause: ananke_env::RangeRemovedCause::Collected,
+        kept: None,
+    };
+    (ms, on, event)
+}
+
 const FIVE: [u64; 5] = [1, 2, 3, 4, 5];
+/// The voters once server 3 has lost its place to server 4.
+const OUTSIDE: [u64; 3] = [1, 2, 4];
 
 /// Cuts each of `alone` off from the others of the five, both ways, at `ms`.
 fn isolated(ms: u64, alone: &[u64]) -> Vec<(u64, u64, TraceEvent)> {
@@ -129,15 +180,13 @@ fn a_replica_stands_still_at_a_merge_for_no_longer_than_the_bound() {
 
 #[test]
 fn a_removal_and_a_crash_end_a_stall_and_a_start_begins_a_new_one() {
-    let removed = TraceEvent::RangeRemoved {
-        range: 6,
-        generation: 5,
-        incarnation: 1,
-        cause: ananke_env::RangeRemovedCause::Collected,
-        kept: None,
-    };
-    is_never_late(&[(after(900), 3, removed.clone())], "its removal");
-    is_late_after(&[(after(900), 2, removed)], after(bound()), "another's");
+    is_never_late(&[removes(after(900), 3, 6)], "its removal");
+    is_late_after(&[removes(after(900), 2, 6)], after(bound()), "another's");
+    let other = [removes(after(900), 3, 7)];
+    is_late_after(&other, after(bound()), "another range goes from it");
+    let installed = |on, range| [(after(900), on, recovered(on, range, MERGE).event)];
+    is_late_after(&installed(3, 7), after(bound()), "another range came to it");
+    is_late_after(&installed(2, 6), after(bound()), "a snapshot to another");
     let down = [crashes(after(900), 3)];
     is_never_late(&down, "a crash");
     let mut again = stands_still(3);
@@ -165,7 +214,9 @@ fn the_time_of_a_stall_runs_from_when_a_leader_can_reach_the_server() {
     }
     let strangers = [cut(after(300), 3, 9), cut(after(400), 8, 9)];
     is_late_after(&strangers, after(bound()), "a link to no voter");
-    // One voter of three is down. The others elect a leader, and that one reaches the server.
+    // One voter of three is down, and server 3 gives no vote, so the range has no leader. The bound
+    // names server 3 all the same: a voter that stands still is no excuse. In a run such a voter has
+    // lost its store and counts as unable to vote, and then the time stands still.
     let one = [crashes(after(300), 1)];
     is_late_after(&one, after(300 + bound()), "a voter is down");
     let both = [crashes(after(300), 1), crashes(after(350), 2)];
@@ -219,9 +270,98 @@ fn a_majority_that_stands_still_is_no_excuse() {
     is_late_after(&[other], after(bound()), "two of three stand still");
 }
 
+/// The range has moved from server 3 to server 4, and nobody takes 3 in again. No snapshot comes, and its
+/// node has to find out and to delete the replica. That takes longer, and has a bound of its own.
 #[test]
-fn the_bound_is_the_time_for_a_leader_and_the_longest_that_an_install_holds_a_core() {
+fn a_server_that_its_range_has_left_out_goes_within_a_bound_of_its_own() {
+    late_among(&OUTSIDE, &[], after(left_out()), "nobody takes it in");
+    let goes = [removes(after(left_out()), 3, 6)];
+    never_late_among(&OUTSIDE, &goes, "it goes at the bound");
+    let away = [moved(after(1_000), &OUTSIDE)];
+    is_late_after(&away, after(1_000 + left_out()), "it is moved out");
+    let back = [moved(after(9_000), &[1, 2, 3])];
+    late_among(&OUTSIDE, &back, after(9_000 + bound()), "it is moved back");
+    // The time runs on and stands still as it does for a voter.
+    let away = [cut(after(300), 1, 3), healed(after(9_000), 1, 3)];
+    late_among(
+        &OUTSIDE,
+        &away,
+        after(9_000 + left_out()),
+        "a link was cut in the stall",
+    );
+    // It is no voter, and one voter of three makes no majority with it.
+    let both = [crashes(after(300), 1), crashes(after(350), 2)];
+    never_late_among(&OUTSIDE, &both, "one of the voters is up");
+}
+
+/// While a leader has a change open that takes server 3 in, it feeds the server, and the shorter bound holds.
+#[test]
+fn a_change_that_is_open_has_the_server_fed() {
+    let takes_in = |ms| accepts(ms, 1, &[1, 2, 3]);
+    let soon = after(bound());
+    late_among(&OUTSIDE, &[takes_in(500)], soon, "open before the stall");
+    let twice = [takes_in(after(3_000)), takes_in(after(4_000))];
+    late_among(
+        &OUTSIDE,
+        &twice,
+        after(3_000 + bound()),
+        "opened in the stall, and asked for again",
+    );
+    let of_others = [accepts(500, 1, &[1, 2, 5])];
+    late_among(
+        &OUTSIDE,
+        &of_others,
+        after(left_out()),
+        "a change of others",
+    );
+    let mut elsewhere = takes_in(500);
+    if let TraceEvent::RaftChangeAccepted { range, .. } = &mut elsewhere.2 {
+        *range = 7;
+    }
+    late_among(&OUTSIDE, &[elsewhere], after(left_out()), "another range's");
+
+    let gives_up = |on| {
+        let event = TraceEvent::RaftChangeGivenUp {
+            range: 6,
+            voters: vec![1, 2, 3],
+            silent: 3,
+            term: 4,
+        };
+        (after(1_000), on, event)
+    };
+    for (end, what) in [
+        (gives_up(1), "its leader gives it up"),
+        (crashes(after(1_000), 1), "its leader crashes"),
+        (
+            takes(after(1_000), 1, 6, 5, "follower"),
+            "its leader follows",
+        ),
+        (takes(after(1_000), 2, 6, 5, "leader"), "a later leader"),
+    ] {
+        let ended = [takes_in(500), end];
+        late_among(&OUTSIDE, &ended, after(1_000 + left_out()), what);
+    }
+    for (no_end, what) in [
+        (gives_up(2), "another server's word"),
+        (takes(after(1_000), 2, 6, 5, "candidate"), "a candidate"),
+        (takes(after(1_000), 2, 6, 3, "leader"), "an earlier leader"),
+        (
+            takes(after(1_000), 2, 7, 5, "leader"),
+            "another range's leader",
+        ),
+        (
+            takes(after(1_000), 1, 7, 5, "follower"),
+            "its leader follows another range's",
+        ),
+    ] {
+        late_among(&OUTSIDE, &[takes_in(500), no_end], soon, what);
+    }
+}
+
+#[test]
+fn each_bound_is_the_time_for_a_leader_and_for_what_only_a_leader_can_do() {
     let raft = RaftConfig::default();
     let timeouts = Duration::from_nanos(raft.tick_nanos * raft.election_ticks.1 * 10);
     assert_eq!(STALL_BOUND, 2 * timeouts);
+    assert_eq!(LEFT_OUT_BOUND, 11 * timeouts, "a leader, and ten questions");
 }

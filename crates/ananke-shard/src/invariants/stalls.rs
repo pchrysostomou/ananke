@@ -1,5 +1,5 @@
 //! SHARD.md §8's bound on a stall: a replica that stands still at a merge does so for no longer than
-//! [`STALL_BOUND`].
+//! [`STALL_BOUND`], or than [`LEFT_OUT_BOUND`] where its range has left it out.
 //!
 //! A replica of L stands still where it comes to the entry `Merge` and its node holds no R that the
 //! entry can take. It says so ([`TraceEvent::RangeMergeStalled`]), and only a snapshot from behind the
@@ -14,12 +14,20 @@
 //! off the simulator's records of crashes, pauses and links, as [`MoveBound`] reads it, and never off
 //! a node's word that it leads. That voters stand still themselves is no such fault: a range that has
 //! no leader for that reason is named.
+//!
+//! **A server that its range has left out** gets no snapshot. Its node has to ask the leader about the
+//! replica and to delete it (§7, step 5), which takes longer. The range takes a server in, or has it,
+//! while its descriptor names the server as a voter or a change that is open does. Any other server is
+//! left out: one that was moved away, or one whose change was given up or ended with its leader's
+//! office. The bound that goes by that has its time begun anew each time that this changes. That a
+//! change is open is the one thing here that is read off a leader's own word. A false word can cost a
+//! server that is no voter the shorter of the two bounds, and no voter anything.
 
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, NodeId, TraceEvent};
-use ananke_raft::steps::Map;
+use ananke_raft::steps::{Map, Set};
 
 use super::moves::{LEADER_AGAIN, MoveBound};
 
@@ -33,14 +41,45 @@ const SNAPSHOT_THERE: Duration = Duration::from_secs(2);
 // D-NNN
 pub const STALL_BOUND: Duration = LEADER_AGAIN.saturating_add(SNAPSHOT_THERE);
 
+/// How long a replica may stand still that its range has left out, once nothing keeps the range's
+/// leader from its node: the time that the range may take to have a leader, and ten questions.
+///
+/// A node asks about a replica after ten maximum election timeouts without a leader's word, and once
+/// more after each ten (D-166). A question is four messages at the least: it goes out, the leader has
+/// a round of its own confirmed, and it answers. Where the network loses one message of twenty, one
+/// question in five comes to nothing, and ten in a row about once in twenty million.
+// D-NNN
+pub const LEFT_OUT_BOUND: Duration = LEADER_AGAIN.saturating_add(Duration::from_secs(20));
+
 /// A replica that stands still.
 #[derive(Clone, Debug)]
 struct Stall {
     /// The merge's index in the range's log.
     merge: u64,
     began: Instant,
+    /// Whether its range has left it out.
+    left_out: bool,
     /// From when its time runs. `None` while a fault may keep every leader from its node.
     since: Option<Instant>,
+}
+
+/// A change of a range's voters that its leader said it accepted, and that is still open as far as the
+/// records say.
+#[derive(Clone, Debug)]
+struct Change {
+    leader: u64,
+    term: u64,
+    voters: Set<u64>,
+}
+
+impl Stall {
+    const fn bound(&self) -> Duration {
+        if self.left_out {
+            LEFT_OUT_BOUND
+        } else {
+            STALL_BOUND
+        }
+    }
 }
 
 /// The bound, folded over the records.
@@ -48,6 +87,8 @@ struct Stall {
 pub(super) struct StallBound {
     /// The stalls that last, by range and server.
     open: Map<(u64, u64), Stall>,
+    /// The last change of each range, until its leader gives it up or leads no longer.
+    changes: Map<u64, Change>,
     /// The longest that a stall took of its bound, and how many ended.
     ended: (Duration, usize),
     /// The first violation.
@@ -83,26 +124,36 @@ impl StallBound {
         }
         let late = self.open.iter().find_map(|(replica, stall)| {
             let since = stall.since?;
-            (record.at > since && record.at.duration_since(since) > STALL_BOUND)
+            (record.at > since && record.at.duration_since(since) > stall.bound())
                 .then_some((replica, stall, since))
         });
         if let Some(((range, server), stall, since)) = late {
+            let missing = if stall.left_out {
+                "when its range had left it out and nothing kept a leader from it any more, its node has \
+                 not removed it"
+            } else {
+                "when nothing kept a leader from it any more, no snapshot has brought it on"
+            };
             self.error = Some(format!(
                 "stall bound: server {server} stands still with range {range} before the merge at \
-                 index {} since {:?}, and {STALL_BOUND:?} after {since:?}, when nothing kept a leader \
-                 from it any more, no snapshot has brought it on",
-                stall.merge, stall.began
+                 index {} since {:?}, and {:?} after {since:?}, {missing}",
+                stall.merge,
+                stall.began,
+                stall.bound()
             ));
             return;
         }
         let on = record.node.map(id);
+        self.changes(record, on);
         match &record.event {
             TraceEvent::RangeMergeStalled { range, index, .. } => {
                 if let Some(server) = on {
                     let runs = cluster.a_leader_reaches(*range, server);
+                    let left_out = self.leaves_out(*range, server, cluster);
                     self.open.entry((*range, server)).or_insert(Stall {
                         merge: *index,
                         began: record.at,
+                        left_out,
                         since: runs.then_some(record.at),
                     });
                 }
@@ -128,6 +179,56 @@ impl StallBound {
         self.time(record, cluster);
     }
 
+    /// A leader's word on a change of its range, or a record that ends the leader's office. A change is
+    /// open from the leader's word that it accepted it. It ends when the leader gives it up, takes
+    /// another role or term, or crashes, and when another server leads in a later term: a leader that
+    /// is cut off or paused says nothing itself. One that is made is in the descriptor.
+    fn changes(&mut self, record: &TraceRecord, on: Option<u64>) {
+        match &record.event {
+            TraceEvent::RaftChangeAccepted {
+                range,
+                voters,
+                term,
+                ..
+            } => {
+                if let Some(leader) = on {
+                    let (term, voters) = (*term, voters.iter().copied().collect());
+                    let change = Change {
+                        leader,
+                        term,
+                        voters,
+                    };
+                    self.changes.insert(*range, change);
+                }
+            }
+            TraceEvent::RaftChangeGivenUp { range, .. } => {
+                self.changes
+                    .retain(|of, change| of != range || Some(change.leader) != on);
+            }
+            TraceEvent::RaftTerm {
+                server,
+                range,
+                term,
+                role,
+                ..
+            } => self.changes.retain(|of, change| {
+                let later = *role == "leader" && *term > change.term;
+                of != range || (change.leader != *server && !later)
+            }),
+            TraceEvent::NodeCrashed { node } => {
+                self.changes.retain(|_, change| change.leader != id(*node));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `range` has left `server` out: it is no voter, and no change that is open makes it one.
+    fn leaves_out(&self, range: u64, server: u64, cluster: &MoveBound) -> bool {
+        let change = self.changes.get(&range);
+        !cluster.names(range, server)
+            && change.is_none_or(|change| !change.voters.contains(&server))
+    }
+
     /// The stalls that `over` names have ended.
     fn end(&mut self, at: Instant, over: impl Fn((u64, u64), &Stall) -> bool) {
         let ended = &mut self.ended;
@@ -144,7 +245,8 @@ impl StallBound {
 
     /// Lets the time of each stall stand still or run on. A fault that comes or goes at the stall's
     /// server or at a voter of its range begins it anew. A link is such a fault only between two of
-    /// these. A record that says who can vote begins nothing anew that runs.
+    /// these. So does a record by which the range leaves the server out, or has it again. Another one
+    /// that says who can vote begins nothing anew that runs.
     fn time(&mut self, record: &TraceRecord, cluster: &MoveBound) {
         let nodes: Option<Vec<u64>> = match &record.event {
             TraceEvent::NodeCrashed { node }
@@ -166,14 +268,22 @@ impl StallBound {
             | TraceEvent::RangeCreated { .. }
             | TraceEvent::RangeDescriptor { .. }
             | TraceEvent::RaftRecovered { .. }
-            | TraceEvent::RangeRemoved { .. } => None,
+            | TraceEvent::RangeRemoved { .. }
+            | TraceEvent::RaftChangeAccepted { .. }
+            | TraceEvent::RaftChangeGivenUp { .. }
+            | TraceEvent::RaftTerm { .. } => None,
             _ => return,
         };
-        for ((range, server), stall) in &mut self.open {
+        let mut open = std::mem::take(&mut self.open);
+        for ((range, server), stall) in &mut open {
             let party = |node: &u64| node == server || cluster.names(*range, *node);
-            let anew = nodes.as_ref().is_some_and(|all| all.iter().all(party));
+            let left_out = self.leaves_out(*range, *server, cluster);
+            let anew = nodes.as_ref().is_some_and(|all| all.iter().all(party))
+                || left_out != stall.left_out;
             let since = stall.since.filter(|_| !anew).unwrap_or(record.at);
+            stall.left_out = left_out;
             stall.since = (cluster.a_leader_reaches(*range, *server)).then_some(since);
         }
+        self.open = open;
     }
 }

@@ -10,13 +10,17 @@
 //!   that stands still. [`leaderless`] cuts the leader off at that moment, so nobody has a majority without
 //!   the server's vote. This is the run in which a stalled replica is asked for its vote: elsewhere only a
 //!   server that lost its store stalls, and that one votes for nobody anyhow (RAFT.md §3).
+//! - In [`left_out`] the leader that is taking the server in crashes while the server stands still. The change
+//!   goes with that leader's office, and nobody asks for it again. So no snapshot comes, and the server's node
+//!   has to delete the replica (§7, step 5).
 // D-NNN
 
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, TraceEvent};
+use ananke_env::{ClientOp, Instant, NodeId, TraceEvent};
 use ananke_raft::apply::Command;
+use ananke_shard::invariants::LEFT_OUT_BOUND;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use bytes::Bytes;
 
@@ -70,7 +74,9 @@ pub fn leaderless(seed: u64) -> Whole {
     )
 }
 
-fn run(seed: u64, variants: RangeVariants, cuts_the_leader: bool) -> Whole {
+/// A run on nodes with `variants` up to the merge, whose index comes last. The server between is cut off, and
+/// its place in both ranges is another's. No leader cuts a log.
+fn moved_out(seed: u64, variants: RangeVariants) -> (Pair, u64, u64) {
     let config = move |node| {
         let mut config = across::config(variants)(node);
         config.raft.snapshot_threshold = NEVER;
@@ -81,21 +87,66 @@ fn run(seed: u64, variants: RangeVariants, cuts_the_leader: bool) -> Whole {
     pair.clients_work();
     pair.run_for(Duration::from_millis(300));
     let server = pair.one_is_down();
-    let node = pair.cluster.node(server).0;
     for range in [LEFT, RIGHT] {
         pair.moves(range, server, AWAY);
     }
     pair.asks_until_the_merge_is_proposed();
     let merge = pair.merges_and_is_written();
+    (pair, server, merge)
+}
+
+/// When `record` says that the replica of the merged range on `node` stands still.
+fn stalls(record: &TraceRecord, node: NodeId) -> Option<Instant> {
+    let stalls = matches!(
+        record.event,
+        TraceEvent::RangeMergeStalled { range: LEFT, .. }
+    );
+    (stalls && record.node == Some(node)).then_some(record.at)
+}
+
+/// What a run left in which the server was left out while it stood still.
+pub struct LeftOut {
+    /// The run.
+    pub run: Report,
+    /// How long after the crash of the leader that was taking it in its node had deleted the replica, if it did
+    /// within the bound.
+    pub took: Option<Duration>,
+}
+
+/// The change that is to take the server in is gone with its leader while the server stands still.
+#[must_use]
+pub fn left_out(seed: u64) -> LeftOut {
+    let (mut pair, server, _) = moved_out(seed, RangeVariants::correct());
+    let node = pair.cluster.node(server).0;
     let from = pair.cluster.sim.trace_len();
-    let stalls = |record: &TraceRecord| {
-        (record.node == Some(node)
-            && matches!(
-                record.event,
-                TraceEvent::RangeMergeStalled { range: LEFT, .. }
-            ))
-        .then_some(record.at)
-    };
+    pair.begins_to_take_in();
+    pair.until(from, "the stall at the merge", |record| {
+        stalls(record, node)
+    });
+    let leader = raft::leader_of_range(&pair.cluster.sim, LEFT);
+    pair.cluster.sim.crash(pair.cluster.node(leader).0);
+    let crashed = pair.cluster.sim.now();
+    let from = pair.cluster.sim.trace_len();
+    // Long enough for the check to name a replica that stays.
+    let long = LEFT_OUT_BOUND + Duration::from_secs(1);
+    let gone = watch(&mut pair.cluster.sim, from, long, SLICE, |record| {
+        let gone = matches!(record.event, TraceEvent::RangeRemoved { range: LEFT, .. });
+        (gone && record.node == Some(node)).then_some(record.at)
+    });
+    pair.start_again(leader);
+    let whole = pair.cluster.sim.trace_len();
+    pair.every_key(whole, |op| matches!(op, ClientOp::Get { .. }));
+    LeftOut {
+        run: pair.end(),
+        took: gone.map(|at| at.duration_since(crashed)),
+    }
+}
+
+fn run(seed: u64, variants: RangeVariants, cuts_the_leader: bool) -> Whole {
+    let (mut pair, server, merge) = moved_out(seed, variants);
+    let node = pair.cluster.node(server).0;
+    let from = pair.cluster.sim.trace_len();
+    let stalls = |record: &TraceRecord| stalls(record, node);
     let installs = |record: &TraceRecord| match record.event {
         TraceEvent::RaftSnapshot {
             range: LEFT,

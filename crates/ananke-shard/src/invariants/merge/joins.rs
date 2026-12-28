@@ -132,7 +132,7 @@ impl Joins {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::{Instant, NodeId, RangeRemovedCause};
+    use ananke_env::{Instant, NodeId, RangeRemovedCause, RecoveredAs};
 
     use super::*;
 
@@ -168,6 +168,19 @@ mod tests {
             last_index,
             last_term: 1,
             taken: false,
+        };
+        record(node, event)
+    }
+
+    fn started(node: u32, applied: u64) -> TraceRecord {
+        let event = TraceEvent::RaftRecovered {
+            server: u64::from(node),
+            range: L,
+            term: 1,
+            applied,
+            last_index: applied,
+            incarnation: 1,
+            state: RecoveredAs::Neither,
         };
         record(node, event)
     }
@@ -209,14 +222,22 @@ mod tests {
     // D-NNN
     #[test]
     fn a_new_voter_of_a_range_that_merged_has_to_have_come_to_the_merge() {
-        // The entry took it there, or a snapshot from there or later.
-        for past in [merged(4), installed(4, MERGE), installed(4, MERGE + 2)] {
+        // The entry took it there, or a snapshot from there or later. Where a crash cut the record of
+        // that, its start says how far it is.
+        for past in [
+            merged(4),
+            installed(4, MERGE),
+            installed(4, MERGE + 2),
+            started(4, MERGE),
+        ] {
             assert_eq!(says(&[merged(1), past, joint(1), joint(2)]), (Ok(()), 1));
         }
         let below = "server 1 took server 4 into range 2 by the configuration at 12. That server had applied \
                      6, below the range's last merge at 7";
-        let from_below = [merged(1), installed(4, MERGE - 1), joint(1)];
-        assert_eq!(says(&from_below), (Err(below.to_owned()), 1));
+        for from_below in [installed(4, MERGE - 1), started(4, MERGE - 1)] {
+            let records = [merged(1), from_below, joint(1)];
+            assert_eq!(says(&records), (Err(below.to_owned()), 1));
+        }
         // It was there once, and its replica left it since.
         let again = [merged(1), merged(4), left(4), joint(1)];
         let (verdict, _) = says(&again);

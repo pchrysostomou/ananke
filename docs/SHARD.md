@@ -1074,9 +1074,9 @@ installed or the replica deleted. Until then the sender hears that it has to wai
 P's voters are not held for any of this. So a node that had `s` does not lose it without
 having R. A replica that stands still at a merge (§6) applies no split behind that. The last
 chunk of a snapshot says what the sender has open when it sends the chunk, and such a replica
-goes by that. It takes the snapshot once R has an entry of its own, and gets R by a snapshot
-too (D-NNN). While P's leader has `s` open, P neither merges nor is frozen for a merge
-(§6).
+goes by that. It takes the snapshot, or is deleted (§7, step 5), once R has an entry of its
+own, and gets R by a snapshot too (D-NNN). While P's leader has `s` open, P neither merges
+nor is frozen for a merge (§6).
 
 **A range comes back no older than it left (D-211).** A node that deletes its replica of R
 keeps a *mark* of R: the generation of the descriptor that told it that it was out, and
@@ -1611,8 +1611,10 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    wake with a lease that is good by its own clock, long after another leader took `s`
    back, and a deletion cannot be undone (D-211). The answer names X's open splits as well.
    Where the log of `s` has the entry of one and has not applied it, `s` applies it and asks
-   again (§5, D-262). Before it deletes anything `s` makes
-   its mark of X durable: the generation of that descriptor, and its replica's last term
+   again (§5, D-262). A replica that stands still at a merge (§6) applies nothing more. It is
+   deleted whatever it knows to be committed, as soon as an answer names no split that its
+   log has (D-NNN). Before it deletes anything `s` makes its mark of X durable: the
+   generation of that descriptor, and its replica's last term
    and vote. X comes back to `s` only at or above that (§5). Then X's Raft state and X's
    span go in one switch of the engine's manifest. `s` traces `RangeRemoved` as soon as
    that switch is durable, and cleans up behind it after that. A crash inside the switch
@@ -2253,18 +2255,21 @@ of them up and able to vote, and with `d` where `d` may lead them. A replica in
 quarantine, on a refused store or removed by its node is not able to vote. Nor is a voter
 that holds no replica yet, with a placeholder or without one, and this bound alone asks
 that of a voter (#220, D-239). An operator that begins a move of a range has said how its
-last one there ended (D-234); a replica that stands still at a merge (§6) is brought to
-the merge by an install, or removed, within 4 s, unless its node crashes. That is the ten
+last one there ended (D-234); a replica that stands still at a merge (§6) is brought to the
+merge by an install within 4 s, unless its node crashes or deletes it. That is the ten
 maximum election timeouts in which a range has a leader again, and as many for the
-snapshot, which is what one install may hold a core. It runs from its first
-`RangeMergeStalled` since its node's start, or from the last fault that came or went at
-its server or at a voter if that is later. It runs only while the server and a majority of
-the voters, each of them up and able to vote, are all in contact with one another. A voter
-that is cut off from all of these, both ways, leads nobody and counts as gone. One that is
-cut off from some of them alone may be the leader that the others follow, so the time
-stands still. A voter that stands still itself counts as able, so a range that has no
-leader for that reason is named. The timer check asks this bound too, since it excuses
-such a replica from its election (D-NNN); a
+snapshot, which is what one install may hold a core. A server that its range has left out
+gets no snapshot: the descriptor does not name it, and no change that is open takes it in.
+Its node deletes the replica (§7, step 5) within 22 s, ten timeouts for a leader and ten
+questions. Either bound runs from the replica's first `RangeMergeStalled` since its node's
+start, or from the last fault that came or went at its server or at a voter, or from when
+the range left the server out or took it in again, if that is later. It runs only while the
+server and a majority of the voters, each of them up and able to vote, are all in contact
+with one another. A voter that is cut off from all of these, both ways, leads nobody and
+counts as gone. One that is cut off from some of them alone may be the leader that the
+others follow, so the time stands still. A voter that stands still itself counts as able,
+so a range that has no leader for that reason is named. The timer check asks this bound
+too, since it excuses such a replica from its election (D-NNN); a
 subsumed range is merged or unfrozen within a bound, asked
 of each freeze by itself and counted from the later of its first record and the last heal
 (each bound measured on the correct system before it is asserted, Q39).
