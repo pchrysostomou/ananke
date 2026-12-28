@@ -2413,7 +2413,9 @@ impl<E: Environment> Task<E> {
             // says that. So a sender that comes with another chunk of the same snapshot is told that
             // all is here but the last: it has begun its stream anew, or an answer that was late has
             // taken it back. One that comes with a later snapshot has ended this stream. Its last
-            // chunk will never come, so what it sends now takes the place of what waits.
+            // chunk will never come, so what it sends now takes the place of what waits. Later is
+            // what was sent later: by the sender's term, and in one term by the index and the take.
+            // A sender that has lost its store counts both from the beginning.
             // D-276
             let at = install.at;
             let of_it = at.echoed() == echoed;
@@ -2422,7 +2424,10 @@ impl<E: Environment> Task<E> {
                 let answer = snapshot::ack(held_term(), echoed, want, at_offset);
                 return self.answer(range, asker, answer, incarnation()).await;
             }
-            if inbound.stands_still && (last_index, take) > (at.last_index, at.take) {
+            if inbound.stands_still
+                && !of_it
+                && (term, last_index, take) > (at.term, at.last_index, at.take)
+            {
                 self.receiving.remove(&(range, from));
                 self.plan.not_begun(range, from);
             } else {
