@@ -110,6 +110,10 @@ pub enum Shape {
     Crash,
     /// The same, but the node is back within half a second ([`away`]), and may lead range 0 again.
     Back,
+    /// The same as [`Shape::Crash`], and from the strike on nodes 4 and 5 stand still for [`STILL`]. So
+    /// the changes that were in flight outlast the takeover, and the next rebalancer finds them all.
+    // D-NNN
+    CrashAndStill,
     /// An operator takes a node out that has joined ([`leaver`]), once [`GIVEN`] moves to it are done,
     /// it leads a range, and one more move to it is open.
     Drain,
@@ -136,6 +140,10 @@ pub enum Shape {
     DrainAndStore,
 }
 
+/// How long nodes 4 and 5 stand still in [`Shape::CrashAndStill`]. The next rebalancer is at work by then,
+/// and it is less than the 2 s after which a leader gives a new server up (D-245).
+const STILL: Duration = Duration::from_millis(1_500);
+
 /// How many user ranges, those with the lowest ids, have one quarantined replica and not two in
 /// [`Shape::TwoStores`]. By the ids alone they would go first.
 pub const ONE_LEFT: u64 = 8;
@@ -154,7 +162,7 @@ pub const fn leaver(seed: u64) -> u64 {
 impl Shape {
     /// Whether that node crashes.
     const fn crashes_the_office(self) -> bool {
-        matches!(self, Self::Crash | Self::Back)
+        matches!(self, Self::Crash | Self::Back | Self::CrashAndStill)
     }
 }
 
@@ -171,7 +179,7 @@ pub const LONG: Duration = Duration::from_secs(10);
 pub fn away(seed: u64, shape: Shape) -> Duration {
     match shape {
         Shape::Destination => Duration::from_millis(500 + 100 * (seed % 31 * 7 % 31)),
-        Shape::Crash => LONG,
+        Shape::Crash | Shape::CrashAndStill => LONG,
         Shape::Back => Duration::from_millis(100 + 50 * (seed % 9)),
         _ => AWAY,
     }
@@ -310,14 +318,22 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         | Shape::DrainAndStore => None,
         Shape::DrainAndLeader => Some(strike(&mut driver, Shape::Leader)),
         Shape::Leader | Shape::Destination => Some(strike(&mut driver, shape)),
-        Shape::Office | Shape::Crash | Shape::Back => {
+        Shape::Office | Shape::Crash | Shape::Back | Shape::CrashAndStill => {
             Some(strike_the_office(&mut driver, variants))
         }
     };
     if let Some(Struck { node, .. }) = struck {
         let crashes = shape != Shape::Office;
         driver.leaves(node, crashes);
-        driver.cluster.sim.run_for(away(seed, shape));
+        let mut gone = away(seed, shape);
+        if shape == Shape::CrashAndStill {
+            let joined = [NODES + 1, NODES + 2].map(|node| driver.at(node));
+            joined.map(|node| driver.cluster.sim.pause(node));
+            driver.cluster.sim.run_for(STILL);
+            joined.map(|node| driver.cluster.sim.resume(node));
+            gone = gone.saturating_sub(STILL);
+        }
+        driver.cluster.sim.run_for(gone);
         driver.returns(node, crashes);
     }
     // The operator's command counts from its apply. The driver has its answer a little later.

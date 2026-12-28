@@ -537,6 +537,14 @@ fn a_rebalancer_that_crashes_leaves_no_change_without_an_end() {
     another_takes_over(grown::Shape::Crash, |_| true);
 }
 
+/// The same, and its changes outlast the takeover, since the nodes that get the replicas stand still. The
+/// next rebalancer counts them among its own four, which the cap asks of an office that is alone and
+/// young (D-NNN).
+#[test]
+fn a_rebalancer_counts_the_changes_that_it_finds() {
+    another_takes_over(grown::Shape::CrashAndStill, |_| true);
+}
+
 /// It crashes and is back within half a second. It knows nothing of its moves then, and may lead range
 /// 0 again.
 #[test]

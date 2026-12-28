@@ -222,7 +222,7 @@ fn takes_office(node: u64) -> TraceRecord {
 /// leader.
 fn later<const N: usize>(mut records: [TraceRecord; N]) -> [TraceRecord; N] {
     for record in &mut records {
-        record.at = record.at + MOVE_BOUND;
+        record.at += MOVE_BOUND;
     }
     records
 }
