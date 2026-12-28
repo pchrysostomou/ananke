@@ -223,6 +223,8 @@ struct View {
     leaders: BTreeMap<u64, (u64, u64)>,
     /// The nodes that have made a replica of each range, by a split or by an install.
     made: BTreeMap<u64, BTreeSet<u64>>,
+    /// The generation of the descriptor that each node's replica of a range has come to.
+    stands: BTreeMap<u64, BTreeMap<u64, u64>>,
     /// The moves that a rebalancer has begun and not ended, by its node and the range.
     open: BTreeSet<(u64, u64)>,
     /// When something last moved: a replica, a leader or the bounds of a range.
@@ -235,6 +237,7 @@ impl View {
             ranges: BTreeMap::new(),
             leaders: BTreeMap::new(),
             made: BTreeMap::new(),
+            stands: BTreeMap::new(),
             open: BTreeSet::new(),
             moved: Instant::ZERO,
         }
@@ -271,6 +274,10 @@ impl View {
                 end,
                 ..
             } => {
+                if let Some(by) = record.node {
+                    let stands = self.stands.entry(*range).or_default();
+                    stands.insert(u64::from(by.get()), *generation);
+                }
                 let held = self.ranges.get(range).map(|known| known.generation);
                 if *range >= FIRST_RANGE && held.is_none_or(|held| held < *generation) {
                     let known = Known {
@@ -280,6 +287,11 @@ impl View {
                     };
                     self.ranges.insert(*range, known);
                     self.moved = record.at;
+                }
+            }
+            TraceEvent::RangeRemoved { range, .. } => {
+                if let (Some(by), Some(stands)) = (record.node, self.stands.get_mut(range)) {
+                    stands.remove(&u64::from(by.get()));
                 }
             }
             TraceEvent::RebalanceMove { range, phase, .. } => {
@@ -315,6 +327,20 @@ impl View {
         })
     }
 
+    /// The first range with a voter that has no replica of it, or one that has not come to the range's newest
+    /// descriptor, in words. Its leader still has to bring that voter up, by its log or with a snapshot.
+    // D-NNN
+    fn behind(&self) -> Option<String> {
+        self.ranges.iter().find_map(|(range, known)| {
+            let (stands, newest) = (self.stands.get(range), known.generation);
+            let there = |voter| stands.and_then(|stands| stands.get(voter)) == Some(&newest);
+            (!known.voters.iter().all(there)).then(|| {
+                let voters = &known.voters;
+                format!("range {range} is at generation {newest} on {voters:?}, and its replicas at {stands:?}")
+            })
+        })
+    }
+
     /// How many replicas each node holds, those of the system ranges included.
     fn replicas(&self) -> BTreeMap<u64, usize> {
         let mut held: BTreeMap<u64, usize> = (1..=ALL).map(|node| (node, 0)).collect();
@@ -336,13 +362,15 @@ impl View {
         led
     }
 
-    /// Whether the replicas and the leaders are even at `now`, no move is open and nothing has moved for
-    /// [`REST`].
+    /// Whether the replicas and the leaders are even at `now`, no move is open, no voter is [`Self::behind`] and
+    /// nothing has moved for [`REST`]. The voters of a right half are its parent's, and one of them that was
+    /// behind at the split gets the right half with a snapshot, which can take longer than every move.
     fn rests(&self, now: Instant) -> bool {
         self.open.is_empty()
             && now >= self.moved + REST
             && even(&self.replicas())
             && even(&self.led())
+            && self.behind().is_none()
     }
 }
 
@@ -439,7 +467,7 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                 self.stopped = Some(format!(
                     "{name} was not over within {WITHIN:?} and {MOST_ASKED} requests, and is out of {why} at {:?}: {} \
                      ranges, splits asked for {}, refused {:?}, the last {:?}, asked again {:?}, replicas {replicas:?}, leaders {led:?}, \
-                     open {:?}, last moved {:?}",
+                     open {:?}, last moved {:?}, a voter behind {:?}",
                     self.now(),
                     self.view.ranges.len(),
                     self.asked,
@@ -447,7 +475,8 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                     self.last_refused,
                     again(&self.met),
                     self.view.open,
-                    self.view.moved
+                    self.view.moved,
+                    self.view.behind()
                 ));
             }
         }
@@ -975,6 +1004,9 @@ impl Thousand {
         let (replicas, led) = (view.replicas(), view.led());
         if !even(&replicas) || !even(&led) {
             return Err(format!("not even: replicas {replicas:?}, leaders {led:?}"));
+        }
+        if let Some(behind) = view.behind() {
+            return Err(format!("a voter is behind: {behind}"));
         }
         if self.clients.completed == 0 {
             return Err("no client got anything done".to_owned());
