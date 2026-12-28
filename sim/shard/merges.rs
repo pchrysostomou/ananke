@@ -18,7 +18,8 @@
 //! That is the draw's half. The run has a half of its own: what is frozen when the last fault heals, or
 //! freezes after that, is free again or merged [`FREE_WITHIN`] of that heal ([`over_after_the_heal`]). That
 //! counts by the clock of the frozen range's leader where it is slow, as the write bound counts by the one
-//! that its range needs (`sim/raft/slow_clock.rs`), and the run goes on until the time is over.
+//! that its range needs (`sim/raft/slow_clock.rs`), and the run goes on until the time is over. A key that is
+//! frozen after the last heal is owed its write from the thaw on.
 //! Nobody can write to a range that stays frozen. The write bound cannot say so, for it reads the clients'
 //! history, and a write that no leader proposed is not in it (ananke#197).
 //!
@@ -86,14 +87,16 @@ const EARLY: u64 = 2;
 // and a quarter of it, and the time that a request waits, are 3 s.
 pub const OVER_WITHIN: Duration = Duration::from_secs(4);
 
-/// From the last heal to the end of the last freeze, at the most ([`over_after_the_heal`]). It is short of the
-/// two seconds in which each key has to take a write, so that a key which was frozen still takes one. The left
-/// range's leader waits a second by its own clock before it gives the merge up, and the frozen range's leader
-/// as long by its own before it asks what became of it. So this is time by the clock of the one that has to
-/// act, and the two seconds count by that one too for as long as the key is frozen.
-// D-NNN: reasoned and not measured: a second of a leader's wait and an election that succeeds at once. On seeds
-// 0 to 999 no freeze ended after the last heal.
-pub const FREE_WITHIN: Duration = Duration::from_millis(1250);
+/// From the last heal to the end of the last freeze, at the most ([`over_after_the_heal`]). The left range's
+/// leader waits a second by its own clock before it gives the merge up, and the frozen range's leader as long by
+/// its own, from its election on, before it asks what became of it. So this is time by the clock of the one that
+/// has to act. The two seconds in which each key has to take a write do not count for a key while it is frozen,
+/// and begin at the thaw.
+// D-NNN: measured on 1,000 seeds, with each merge given up at its freeze and the node that leads both ranges
+// down as the last fault heals. By the clock that it needs the longest freeze ended 1.80 s after the heal: two
+// elections, the second of the wait and the ask. This is a quarter more. As the sweep draws its merges no freeze
+// of seeds 0 to 999 outlasts the last heal.
+pub const FREE_WITHIN: Duration = Duration::from_millis(2260);
 
 /// One drawn merge, as numbers that the operator reads when it fires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -860,6 +863,13 @@ impl Attempted {
         self.name.1 == range && begun && self.free.is_none_or(|free| at < free)
     }
 
+    /// Whether it held its right range frozen when the last fault healed, at `healed`, or froze it after that.
+    // D-NNN
+    #[must_use]
+    pub fn outlasts(&self, healed: Instant) -> bool {
+        self.frozen.is_some() && self.free.is_none_or(|free| healed < free)
+    }
+
     /// The range whose leader has to act at `at` for the freeze to end: the left one's while the attempt is
     /// open, for nobody else can end it, and the right one's from then on.
     pub(crate) fn waits_for(&self, at: Instant) -> u64 {
@@ -893,6 +903,51 @@ pub enum Lost {
     Right,
     /// The left one and not the right one, while the attempt is open. Its leader alone could end that.
     Left,
+}
+
+/// What the trace of a run that still goes says of its freezes, so that nobody has to copy that trace to know
+/// whether one outlasts the last heal (D-264).
+// D-NNN
+#[derive(Debug, Default)]
+pub(crate) struct Freezes {
+    /// How many records it has read.
+    read: usize,
+    /// Those of them that say when an attempt began, froze its right range and let it go.
+    kept: Vec<TraceRecord>,
+}
+
+impl Freezes {
+    /// Reads the next records of the trace.
+    pub(crate) fn extend(&mut self, records: &[TraceRecord]) {
+        self.read += records.len();
+        self.kept
+            .extend(records.iter().filter(of_an_attempt).cloned());
+    }
+
+    /// How many records it has read.
+    pub(crate) fn read(&self) -> usize {
+        self.read
+    }
+
+    /// Whether a range was frozen when the last fault healed, at `healed`, or froze after that. `rest` is what
+    /// the trace has behind the records that were read.
+    pub(crate) fn outlast(&self, rest: &[TraceRecord], healed: Instant) -> bool {
+        let all = self.kept.iter().chain(rest.iter().filter(of_an_attempt));
+        let all: Vec<TraceRecord> = all.cloned().collect();
+        attempts_of(&all).iter().any(|one| one.outlasts(healed))
+    }
+}
+
+/// Whether [`attempts_of`] reads `record` for the times of an attempt.
+fn of_an_attempt(record: &&TraceRecord) -> bool {
+    match &record.event {
+        TraceEvent::RangeDescriptor { state, .. } => matches!(state, RangeState::Merging { .. }),
+        TraceEvent::RangeSubsumed { .. }
+        | TraceEvent::RangeMerged { .. }
+        | TraceEvent::RangeMergeAborted { .. }
+        | TraceEvent::RangeUnfrozen { .. } => true,
+        _ => false,
+    }
 }
 
 /// The freezes of `run` that were not over [`FREE_WITHIN`] of `healed`, when the last fault healed, by the

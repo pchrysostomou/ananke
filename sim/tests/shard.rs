@@ -33,7 +33,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
-use ananke_sim::raft::slow_clock::few_went_on;
+use ananke_sim::raft::slow_clock::{GoesOnFor, few_went_on};
 use ananke_sim::shard::merges;
 use ananke_sim::shard::moves::Kind;
 use ananke_sim::shard::reached::{Phase, Reached};
@@ -1102,10 +1102,14 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
             println!("shard: red: {why}");
         }
     }
-    // D-268
+    // D-268. D-NNN: a run with a freeze after the last heal counts apart, whatever its clocks.
     let went_on = seen.iter().filter(|s| !s.went_on.is_zero());
-    let went_on = went_on.map(|s| (s.seed, s.went_on)).collect();
-    few_went_on("shard", seeds(), &went_on);
+    let (froze, slow): (Vec<&Seen>, Vec<&Seen>) =
+        went_on.partition(|s| s.attempts.iter().any(|one| one.outlasts(s.healed)));
+    for (why, runs) in [(GoesOnFor::ASlowClock, slow), (GoesOnFor::AFreeze, froze)] {
+        let went_on = runs.iter().map(|s| (s.seed, s.went_on)).collect();
+        few_went_on("shard", seeds(), why, &went_on);
+    }
     print_merges(&seen);
     merges_meet(&seen, seeds());
     print_moves(&seen);
@@ -1913,7 +1917,7 @@ fn a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharde
 // D-NNN
 #[test]
 fn a_leader_that_leaves_an_attempt_alone_is_caught_by_the_bound_on_a_freeze_on_the_sharded_sweep() {
-    let words = "a freeze ends 1.25s after that at the latest";
+    let words = "a freeze ends 2.26s after that at the latest";
     caught_beside_a_merge(
         RangeVariant::MergeNotResumed,
         "the bound on a freeze",

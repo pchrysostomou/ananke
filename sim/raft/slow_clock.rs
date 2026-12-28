@@ -32,14 +32,15 @@
 //! A left range that lost the data of a majority of its replicas has no leader, and then nobody can end an
 //! open attempt. While that is so nothing counts, and the time begins anew when it has its majority again.
 //!
-//! Nobody can take a write to a frozen key, whoever could win its range. So while the freeze lasts, the
-//! time for that write counts by the same clock as the end of the freeze, and from then on as for any
-//! other. A write that any of several keys could have brought counts so only while each key that a client
+//! Nobody can take a write to a frozen key, whoever could win its range. So while the freeze lasts no
+//! time counts for that write: it is owed two seconds after the thaw, and until then the freeze has its own
+//! bound. A write that any of several keys could have brought waits so only while each key that a client
 //! has asked for is frozen. And where nobody can end the freeze, nobody is asked for that write.
 //!
 //! A run that ends 2.2 s after the heal cannot say what happens at 5 s. So the driver goes on
-//! (`go_on`) while such a range has time left. That asks the same question later. It is no
-//! excuse: a range that has no write when its time is over fails as before.
+//! (`go_on`) while something that is owed has time left, where a clock is slow or a freeze outlasts the
+//! last heal. That asks the same question later. It is no excuse: a range that has no write when its time
+//! is over fails as before.
 // D-268, D-NNN
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,8 +75,8 @@ pub fn is_slow(ppm: i64) -> bool {
 #[derive(Clone, Debug)]
 pub(crate) enum Owed {
     /// A completed write, within [`LIVENESS_TIMEOUTS`] maximum election timeouts, by the clock of a
-    /// server that can win one of the ranges `of`. While each of `keys` that was asked for is frozen, it is
-    /// the clock of the leader that has to end the freeze.
+    /// server that can win one of the ranges `of`. While each of `keys` that was asked for is frozen nothing
+    /// counts, and the time begins at the thaw.
     Write {
         /// The ranges of which any one could have been in time.
         of: BTreeSet<u64>,
@@ -95,11 +96,11 @@ pub(crate) enum Owed {
 }
 
 /// Whom something that is owed waits for at a moment.
-struct Awaited {
-    /// The ranges whose leader has to end a freeze.
-    leaders_of: BTreeSet<u64>,
-    /// Whether one of the ranges that owe a write could take it.
-    writable: bool,
+enum Awaited {
+    /// The leader of this range, who has to end a freeze.
+    Leader(u64),
+    /// A server that can win one of the ranges that owe a write. The end of a freeze has none.
+    Winner,
 }
 
 /// What a reading of the time after the last heal finds against a run.
@@ -353,9 +354,9 @@ impl Report {
         Owed::Write { of, keys }
     }
 
-    /// Whom what is `owed` waits for at `at`, the time of `moment`. `None` where it waits for the end of a
-    /// freeze that nobody can end: the attempt is open, and the left range has no majority. `freezes` are the
-    /// attempts that froze a range.
+    /// Whom what is `owed` waits for at `at`, the time of `moment`. `None` where no time counts: each key of
+    /// a write that a client has asked for is frozen, or nobody can end the freeze, since the attempt is open
+    /// and the left range has no majority. `freezes` are the attempts that froze a range.
     // D-NNN
     fn awaited(
         &self,
@@ -365,46 +366,31 @@ impl Report {
         moment: &Moment,
         at: Instant,
     ) -> Option<Awaited> {
-        let mut leaders_of = BTreeSet::new();
-        let (mut writable, mut shut) = (false, false);
-        let mut wait_for = |one: &Attempted| {
-            let range = one.waits_for(at);
-            if range == one.name.0 && !moment.has_a_majority(range) {
-                shut = true;
-            } else {
-                leaders_of.insert(range);
-            }
-        };
         match owed {
-            Owed::Thaw { one, .. } if at < one.at => {}
-            Owed::Thaw { one, .. } => wait_for(one),
+            Owed::Thaw { one, .. } if at < one.at => Some(Awaited::Winner),
+            Owed::Thaw { one, .. } => {
+                let range = one.waits_for(at);
+                let nobody = range == one.name.0 && !moment.has_a_majority(range);
+                (!nobody).then_some(Awaited::Leader(range))
+            }
             Owed::Write { keys, .. } => {
-                for (key, _) in keys.iter().filter(|(_, asked)| **asked <= at) {
+                let frozen = |key: &Bytes| {
                     let range = self.serving_at(splits, key, at);
-                    match freezes.iter().find(|one| one.freezes(range, at)) {
-                        Some(one) => wait_for(one),
-                        None => writable = true,
-                    }
-                }
+                    freezes.iter().any(|one| one.freezes(range, at))
+                };
+                let mut asked = (keys.iter()).filter(|(_, asked)| **asked <= at);
+                // Where nobody has asked for a write yet, a range that could take one counts.
+                let shut = (asked.clone().next()).is_some() && asked.all(|(key, _)| frozen(key));
+                (!shut).then_some(Awaited::Winner)
             }
         }
-        let waits_for_no_leader = leaders_of.is_empty();
-        if shut && waits_for_no_leader && !writable {
-            return None;
-        }
-        // Where nobody has asked for a write yet, a range that could take one counts.
-        writable |= waits_for_no_leader;
-        Some(Awaited {
-            leaders_of,
-            writable,
-        })
     }
 
     /// The time from `from` to `to` by the clock that what is `owed` needs: at each moment the fastest
     /// among the servers that count for it just then ([`Moment::servers_for_a_write`],
-    /// [`Moment::servers_for_a_thaw`]), and true time where that one is not slow or there is none. Where
-    /// nobody can do what is owed ([`Report::awaited`]) nothing counts, and what follows counts anew. So it
-    /// is the longest stretch without such a moment.
+    /// [`Moment::servers_for_a_thaw`]), and true time where that one is not slow or there is none. While
+    /// nobody can do what is owed ([`Report::awaited`]) nothing counts, and what follows counts anew: a write
+    /// to a frozen key has its whole time after the thaw. So it is the longest stretch without such a moment.
     fn counted(&self, owed: &Owed, from: Instant, to: Instant) -> Duration {
         let clocks = &self.schedule.drifts;
         let clock = |server: u64| {
@@ -443,18 +429,14 @@ impl Report {
         let mut moment = Moment::after(&self.records[..start], &read);
         // How many parts per million of true time count, where somebody can do what is owed.
         let rate = |moment: &Moment, at: Instant| -> Option<u128> {
-            let slowness = |servers: BTreeSet<u64>| {
-                let fastest = servers.into_iter().map(clock).max();
-                fastest.filter(|ppm| is_slow(*ppm)).unwrap_or(0)
+            let servers = match self.awaited(owed, &splits, &freezes, moment, at)? {
+                Awaited::Leader(range) => moment.servers_for_a_thaw(&lines[&range]),
+                Awaited::Winner => (of.iter())
+                    .flat_map(|range| moment.servers_for_a_write(&lines[range]))
+                    .collect(),
             };
-            let awaited = self.awaited(owed, &splits, &freezes, moment, at)?;
-            let writers = of
-                .iter()
-                .flat_map(|range| moment.servers_for_a_write(&lines[range]));
-            let write = awaited.writable.then(|| slowness(writers.collect()));
-            let leaders = awaited.leaders_of.iter();
-            let thaws = leaders.map(|range| slowness(moment.servers_for_a_thaw(&lines[range])));
-            let slow = thaws.chain(write).max().unwrap_or(0);
+            let fastest = servers.into_iter().map(clock).max();
+            let slow = fastest.filter(|ppm| is_slow(*ppm)).unwrap_or(0);
             Some(u128::try_from(1_000_000 + slow).expect("a clock goes forward"))
         };
         let (mut counted, mut longest) = (0, 0);
@@ -515,24 +497,26 @@ impl Report {
 }
 
 /// Goes on with a run whose settling time is over, in steps of a maximum election timeout, for as
-/// long as something is late that waits for a slow clock, a write or the end of a freeze, and has time
-/// left (`Report::waits`). It says how much longer than its settling time the run went on.
-/// `drifts` are the servers' clocks, `stopped` says whether a check has stopped the run, `so_far`
-/// makes a report of the trace, `late` is the reading that the run's check asks, and `advance`
-/// moves the run on and says whether it still goes.
+/// long as something is late, a write or the end of a freeze, and has time left (`Report::waits`). It
+/// says how much longer than its settling time the run went on.
+/// `drifts` are the servers' clocks, `frozen` says whether a merge held a range frozen at the last heal
+/// or after it, `stopped` whether a check has stopped the run, `so_far` makes a report of the trace,
+/// `late` is the reading that the run's check asks, and `advance` moves the run on and says whether it
+/// still goes.
 ///
-/// A run without a slow clock ends where it did, and so does one of which liveness is not asked.
-/// Neither is read here, so its trace is not copied (D-264).
+/// A run with neither a slow clock nor such a freeze ends where it did, and so does one of which liveness
+/// is not asked. None of them is read here, so its trace is not copied (D-264).
 pub(crate) fn go_on(
     sim: &mut Sim,
     drifts: &[i64],
+    frozen: bool,
     stopped: bool,
     so_far: impl FnOnce(&Sim, Trace) -> Report,
     late: impl Fn(&Report) -> Vec<Late>,
     mut advance: impl FnMut(&mut Sim, Duration) -> bool,
 ) -> Duration {
     let slow = drifts.iter().copied().any(is_slow);
-    if stopped || !slow || sim.policy() != Policy::Uniform {
+    if stopped || !(slow || frozen) || sim.policy() != Policy::Uniform {
         return Duration::ZERO;
     }
     let from = sim.now();
@@ -548,22 +532,54 @@ pub(crate) fn go_on(
     report.ended.duration_since(from)
 }
 
-/// Prints the runs of `scenario`'s sweep over `seeds` seeds that went on ([`Report::went_on`]) and
-/// asserts that they are few: a slow clock that nobody can do without is rare.
+/// Why a run goes on past its settling time ([`go_on`]).
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoesOnFor {
+    /// A range that only a server with a slow clock can win.
+    ASlowClock,
+    /// A range that a merge held frozen when the last fault healed, or after that. A slow clock can be there
+    /// too.
+    AFreeze,
+}
+
+impl GoesOnFor {
+    /// How many of `seeds` runs may go on for it.
+    ///
+    /// For a slow clock two and one in 250: a slow clock that nobody can do without is rare. Of seeds 0 to 999
+    /// none did in the one-group sweep, the node's and the sharded one, and one did on the sharded sweep's
+    /// plain schedule (577).
+    ///
+    /// For a freeze one and three in 1,000. The draw has each merge over before the last heal
+    /// (`crate::shard::merges::OVER_WITHIN`), and on seeds 0 to 999 no freeze lasted to it. None of 1,000 says
+    /// with 95 in 100 that fewer than three in 1,000 do. More of them would say that the draw's rule fails.
+    #[must_use]
+    pub fn at_most(self, seeds: u64) -> u64 {
+        match self {
+            Self::ASlowClock => 2 + seeds / 250,
+            Self::AFreeze => 1 + seeds * 3 / 1000,
+        }
+    }
+}
+
+/// Prints the runs of `scenario`'s sweep over `seeds` seeds that went on for `why` ([`Report::went_on`]) and
+/// asserts that they are few.
 ///
 /// # Panics
 ///
-/// Where more than two and one in 250 seeds did. Of seeds 0 to 999 none did in the one-group sweep,
-/// the node's and the sharded one, and one did on the sharded sweep's plain schedule (577).
-pub fn few_went_on(scenario: &str, seeds: u64, went_on: &BTreeMap<u64, Duration>) {
+/// Where more did than [`GoesOnFor::at_most`] says.
+pub fn few_went_on(scenario: &str, seeds: u64, why: GoesOnFor, went_on: &BTreeMap<u64, Duration>) {
     let count = went_on.len() as u64;
+    let (long, short) = match why {
+        GoesOnFor::ASlowClock => ("a range that only a slow clock can win", "a slow clock"),
+        GoesOnFor::AFreeze => ("a freeze that outlasted the last heal", "a freeze"),
+    };
     println!(
-        "{scenario}: runs that went on for a range that only a slow clock can win: {count} of \
-         {seeds} seeds, as seed and time: {went_on:?}"
+        "{scenario}: runs that went on for {long}: {count} of {seeds} seeds, as seed and time: {went_on:?}"
     );
     assert!(
-        count <= 2 + seeds / 250,
-        "{scenario}: {count} of {seeds} runs went on for a slow clock"
+        count <= why.at_most(seeds),
+        "{scenario}: {count} of {seeds} runs went on for {short}"
     );
 }
 
@@ -580,7 +596,9 @@ mod tests {
     use ananke_raft::node::SINGLE_GROUP;
 
     use crate::lin::Op;
-    use crate::shard::merges::{FREE_WITHIN, Lost, late_thaws, left_out, over_after_the_heal};
+    use crate::shard::merges::{
+        FREE_WITHIN, Freezes, Lost, late_thaws, left_out, over_after_the_heal,
+    };
 
     fn ms(n: u64) -> Instant {
         Instant::from_nanos(n * 1_000_000)
@@ -1144,6 +1162,11 @@ mod tests {
         (held, run.waits(|run| late_thaws(run, ms(healed))))
     }
 
+    /// [`FREE_WITHIN`] in milliseconds. Under server 2's clock of [`SLOW`] it is four times as long.
+    fn within() -> u64 {
+        u64::try_from(FREE_WITHIN.as_millis()).expect("small")
+    }
+
     const TRUE_CLOCKS: [i64; 3] = [0; 3];
     /// Either of servers 2 and 3 can win.
     const EITHER: [u64; 2] = [5, 5];
@@ -1159,7 +1182,7 @@ mod tests {
         let late = limit + Duration::from_nanos(1);
         let of = |froze, free| {
             let led = [Some((2, FOR_GOOD)); 2];
-            run_frozen(TRUE_CLOCKS, EITHER, led, (froze, froze, free), 3_300)
+            run_frozen(TRUE_CLOCKS, EITHER, led, (froze, froze, free), 3_400)
         };
         let judged = |froze, free| verdict(&of(froze, free), 1_000);
         assert_eq!(judged(Some(200), Some(ms(999))), (true, false), "over");
@@ -1182,9 +1205,9 @@ mod tests {
     }
 
     /// Behind the attempt's end the frozen range's leader waits by its own clock. So under one that runs at a
-    /// quarter of the true rate 1.25 s are 5 s, though server 3 could win. Until then the run goes on and
-    /// nothing is judged, and a freeze that never ends is found as soon as the time is over. A leader with a
-    /// fast clock has 1.25 s, though the left range's is slow.
+    /// quarter of the true rate the time is four times as long, though server 3 could win. Until then the run
+    /// goes on and nothing is judged, and a freeze that never ends is found as soon as the time is over. A
+    /// leader with a fast clock has the time as it is, though the left range's is slow.
     #[test]
     fn a_freeze_under_a_slow_leader_has_the_time_of_that_leaders_clock() {
         let judged = |leader, free: Option<u64>, ended| {
@@ -1192,16 +1215,18 @@ mod tests {
             let run = run_frozen(SLOW, EITHER, led, (Some(0), Some(0), free.map(ms)), ended);
             verdict(&run, 0)
         };
-        for free in [3_000, 5_000] {
-            assert_eq!(judged(2, Some(free), 5_200), (true, false), "{free}");
+        let (fast, slow) = (within(), 4 * within());
+        for free in [3_000, slow] {
+            assert_eq!(judged(2, Some(free), 10_000), (true, false), "{free}");
         }
-        assert_eq!(judged(2, Some(5_001), 5_200), (false, false), "too late");
+        assert_eq!(judged(2, Some(slow + 1), 10_000), (false, false), "late");
         assert_eq!(judged(2, None, 3_000), (true, true), "it has time left");
-        assert_eq!(judged(2, None, 5_000), (true, true), "just");
-        assert_eq!(judged(2, None, 5_001), (false, false), "never let go");
-        assert_eq!(judged(3, Some(1_250), 3_000), (true, false), "in time");
+        assert_eq!(judged(2, None, slow), (true, true), "just");
+        assert_eq!(judged(2, None, slow + 1), (false, false), "never let go");
+        assert_eq!(judged(3, Some(fast), 3_000), (true, false), "in time");
         assert_eq!(judged(3, Some(3_000), 3_000), (false, false), "too late");
-        assert_eq!(judged(3, None, 2_200), (false, false), "never let go");
+        assert_eq!(judged(3, None, fast), (true, true), "it has time left");
+        assert_eq!(judged(3, None, fast + 1), (false, false), "never let go");
     }
 
     /// Where nobody leads the frozen range, the time counts by the clock of the servers that can win it, as for
@@ -1210,19 +1235,20 @@ mod tests {
     fn a_frozen_range_that_nobody_leads_has_the_time_of_the_servers_that_can_win_it() {
         let judged = |logs, led, free| {
             let freeze = (Some(0), Some(0), Some(ms(free)));
-            verdict(&run_frozen(SLOW, logs, [None, led], freeze, 5_200), 0).0
+            verdict(&run_frozen(SLOW, logs, [None, led], freeze, 10_000), 0).0
         };
-        assert!(judged(ONLY_SERVER_2, None, 4_730), "just in time");
-        assert!(!judged(ONLY_SERVER_2, None, 4_731), "too late");
-        assert!(judged(EITHER, None, 1_250), "in time");
-        assert!(!judged(EITHER, None, 1_251), "server 3 could win");
+        let (fast, slow) = (within(), 4 * within() - 270);
+        assert!(judged(ONLY_SERVER_2, None, slow), "just in time");
+        assert!(!judged(ONLY_SERVER_2, None, slow + 1), "too late");
+        assert!(judged(EITHER, None, fast), "in time");
+        assert!(!judged(EITHER, None, fast + 1), "server 3 could win");
         // The slow leader has gone after a second, of which a quarter counts.
         let led = Some((2, 1_000));
-        assert!(judged(EITHER, led, 2_000), "in time");
-        assert!(!judged(EITHER, led, 2_001), "too late");
+        assert!(judged(EITHER, led, fast + 750), "in time");
+        assert!(!judged(EITHER, led, fast + 751), "too late");
         // One whose node crashed before the heal leads no more, though no record says that it stepped down.
         let after = |crash: Option<u64>| {
-            let freeze = (Some(0), Some(0), Some(ms(1_351)));
+            let freeze = (Some(0), Some(0), Some(ms(fast + 101)));
             let led = [None, Some((2, 5_200))];
             let run = run_frozen(SLOW, EITHER, led, freeze, 5_200);
             let node = NodeId::new(2);
@@ -1245,30 +1271,31 @@ mod tests {
             let freeze = (Some(0), over, free.map(ms));
             verdict(&run_frozen(SLOW, ONLY_SERVER_2, led, freeze, ended), 0)
         };
-        let given_up = |leader, at| judged(leader, Some(at), Some(at), 5_200);
+        let (fast, slow) = (within(), 4 * within());
+        let given_up = |leader, at| judged(leader, Some(at), Some(at), 10_000);
         assert_eq!(given_up(Some(2), 3_000), (true, false), "a slow leader");
-        assert_eq!(given_up(Some(2), 5_000), (true, false), "just in time");
-        assert_eq!(given_up(Some(2), 5_001), (false, false), "too late");
-        assert_eq!(given_up(Some(3), 1_250), (true, false), "a fast one");
+        assert_eq!(given_up(Some(2), slow), (true, false), "just in time");
+        assert_eq!(given_up(Some(2), slow + 1), (false, false), "too late");
+        assert_eq!(given_up(Some(3), fast), (true, false), "a fast one");
         assert_eq!(given_up(Some(3), 3_000), (false, false), "too late");
-        assert_eq!(given_up(None, 4_730), (true, false), "server 2 can win");
-        assert_eq!(given_up(None, 4_731), (false, false), "too late");
+        assert_eq!(given_up(None, slow - 270), (true, false), "server 2 can");
+        assert_eq!(given_up(None, slow - 269), (false, false), "too late");
         let open = |leader, ended| judged(Some(leader), None, None, ended);
-        assert_eq!(open(2, 5_000), (true, true), "it has time left");
-        assert_eq!(open(2, 5_001), (false, false), "it never ends the attempt");
-        assert_eq!(open(3, 2_200), (false, false), "nor does a fast one");
+        assert_eq!(open(2, slow), (true, true), "it has time left");
+        assert_eq!(open(2, slow + 1), (false, false), "it never ends it");
+        assert_eq!(open(3, fast + 1), (false, false), "nor does a fast one");
         // A quarter of the first 200 ms, and all of what follows.
-        let after = |free| judged(Some(2), Some(200), free, 5_200);
-        assert_eq!(after(Some(1_400)), (true, false), "just in time");
-        assert_eq!(after(Some(1_401)), (false, false), "too late");
+        let after = |free| judged(Some(2), Some(200), free, 10_000);
+        assert_eq!(after(Some(fast + 150)), (true, false), "just in time");
+        assert_eq!(after(Some(fast + 151)), (false, false), "too late");
         assert_eq!(after(None), (false, false), "never let go");
         let later = |free| {
             let led = [Some((2, FOR_GOOD)); 2];
             let freeze = (Some(1_000), Some(1_000), Some(ms(free)));
-            verdict(&run_frozen(SLOW, EITHER, led, freeze, 5_200), 0)
+            verdict(&run_frozen(SLOW, EITHER, led, freeze, 10_000), 0)
         };
-        assert_eq!(later(2_000), (true, false), "just in time");
-        assert_eq!(later(2_001), (false, false), "too late");
+        assert_eq!(later(slow - 3_000), (true, false), "just in time");
+        assert_eq!(later(slow - 2_999), (false, false), "too late");
     }
 
     /// Server 3's replica of `range` is refused at `at`. Server 1's was before, so then `range` has lost the
@@ -1304,7 +1331,7 @@ mod tests {
         for drifts in [TRUE_CLOCKS, SLOW] {
             let open = |lost: Option<TraceRecord>| {
                 let led = [Some((2, FOR_GOOD)), Some((3, FOR_GOOD))];
-                let run = run_frozen(drifts, EITHER, led, (Some(0), None, None), 5_200);
+                let run = run_frozen(drifts, EITHER, led, (Some(0), None, None), 10_000);
                 let run = with(run, lost);
                 let left_out: Vec<Lost> = left_out(&run).into_iter().map(|(_, why)| why).collect();
                 (verdict(&run, 0), left_out)
@@ -1325,14 +1352,15 @@ mod tests {
         let judged = |leader, free: Option<u64>| {
             let led = [Some((3, FOR_GOOD)), Some((leader, FOR_GOOD))];
             let freeze = (Some(0), Some(200), free.map(ms));
-            let run = run_frozen(SLOW, EITHER, led, freeze, 5_300);
+            let run = run_frozen(SLOW, EITHER, led, freeze, 10_000);
             verdict(&with(run, [lost(100, SINGLE_GROUP)]), 0)
         };
-        assert_eq!(judged(3, Some(1_450)), (true, false), "just in time");
-        assert_eq!(judged(3, Some(1_451)), (false, false), "too late");
+        let (fast, slow) = (200 + within(), 200 + 4 * within());
+        assert_eq!(judged(3, Some(fast)), (true, false), "just in time");
+        assert_eq!(judged(3, Some(fast + 1)), (false, false), "too late");
         assert_eq!(judged(3, None), (false, false), "never let go");
-        assert_eq!(judged(2, Some(5_200)), (true, false), "a slow leader");
-        assert_eq!(judged(2, Some(5_201)), (false, false), "too late");
+        assert_eq!(judged(2, Some(slow)), (true, false), "a slow leader");
+        assert_eq!(judged(2, Some(slow + 1)), (false, false), "too late");
         assert_eq!(judged(2, None), (false, false), "never let go");
     }
 
@@ -1345,19 +1373,20 @@ mod tests {
             let led = [Some((2, FOR_GOOD)), Some((3, FOR_GOOD))];
             let freeze = (Some(0), free, free.map(ms));
             let run = run_frozen(drifts, EITHER, led, freeze, ended);
-            let again = [lost(gone, SINGLE_GROUP), back(2_000, SINGLE_GROUP)];
+            let again = [lost(gone, SINGLE_GROUP), back(3_000, SINGLE_GROUP)];
             verdict(&with(run, again), 0)
         };
-        for (drifts, last) in [(TRUE_CLOCKS, 3_250), (SLOW, 7_000)] {
+        for (drifts, times) in [(TRUE_CLOCKS, 1), (SLOW, 4)] {
+            let last = 3_000 + times * within();
             let of = |free, ended| judged(drifts, 100, free, ended);
-            assert_eq!(of(Some(last), 8_000), (true, false), "just in time");
-            assert_eq!(of(Some(last + 1), 8_000), (false, false), "too late");
+            assert_eq!(of(Some(last), 13_000), (true, false), "just in time");
+            assert_eq!(of(Some(last + 1), 13_000), (false, false), "too late");
             assert_eq!(of(None, last), (true, true), "it has time left");
             assert_eq!(of(None, last + 1), (false, false), "it never ends");
         }
-        let before = |gone| judged(TRUE_CLOCKS, gone, Some(2_100), 8_000);
-        assert_eq!(before(1_250), (true, false), "just in time");
-        assert_eq!(before(1_251), (false, false), "late before the loss");
+        let before = |gone| judged(TRUE_CLOCKS, gone, Some(3_100), 13_000);
+        assert_eq!(before(within()), (true, false), "just in time");
+        assert_eq!(before(within() + 1), (false, false), "late before the loss");
     }
 
     /// The run of a freeze that `leader` of the left range ends after 3 s, as the last fault heals at its
@@ -1380,36 +1409,168 @@ mod tests {
         late
     }
 
-    /// Nobody can take a write to a frozen key, whoever could win its range. So the time of the freeze counts by
-    /// the clock of the leader that ends it, 750 ms for these 3 s where that is server 2, and from the thaw
-    /// on as for any other write. All three readings go by it, whether the range was let go or merged, and so
-    /// does the run that goes on.
+    /// Nobody can take a write to a frozen key, whoever could win its range. So the 3 s of the freeze do not count
+    /// for it, whichever leader ends them, and it has its two seconds from the thaw on. All three readings go by
+    /// it, whether the range was let go or merged. That the freeze was too long under a leader with a fast clock
+    /// is for its own bound to say.
     // D-NNN
     #[test]
-    fn a_write_to_a_frozen_key_has_the_time_of_the_leader_that_ends_the_freeze() {
-        for merges in [false, true] {
-            let written =
-                |leader, ret| late_in(&run_written(leader, merges, vec![put("r", 0, Some(ret))]));
-            assert_eq!(written(2, 3_001), 0, "at once");
-            assert_eq!(written(2, 4_250), 0, "just in time");
-            assert_eq!(written(2, 4_251), 3, "too late");
-            assert_eq!(written(2, 5_100), 3, "2.1 s after the thaw");
-            assert_eq!(written(3, 3_001), 3, "a leader with a fast clock");
+    fn a_write_to_a_frozen_key_has_two_seconds_from_the_thaw_on() {
+        for (leader, merges) in [(2, false), (2, true), (3, false), (3, true)] {
+            let written = |ret| {
+                let run = run_written(leader, merges, vec![put("r", 0, Some(ret))]);
+                assert_eq!(verdict(&run, 0).0, leader == 2, "the bound on the freeze");
+                late_in(&run)
+            };
+            assert_eq!(written(3_001), 0, "at once");
+            assert_eq!(written(5_000), 0, "just in time");
+            assert_eq!(written(5_001), 3, "too late");
         }
-        let pending = |ended| {
-            let led = [Some((2, FOR_GOOD)), Some((3, FOR_GOOD))];
-            let mut run = run_frozen(SLOW, EITHER, led, (Some(0), None, None), ended);
-            run.history.ops = vec![put("r", 0, None)];
-            assert_eq!(late_in(&run), 3);
-            run.waits(Report::late_writes_by_final_range)
+    }
+
+    /// The two bounds side by side, with true clocks: the range is let go at `free` and its key `r` written at
+    /// `ret`, or not at all. Beside it is `k`, which is never frozen and is written at `beside`. Whether the bound
+    /// on the freeze holds, how many readings of the write bound find something, and whether the run goes on.
+    fn side_by_side(
+        free: Option<u64>,
+        ret: Option<u64>,
+        beside: Option<u64>,
+        ended: u64,
+    ) -> (bool, usize, bool) {
+        let led = [Some((2, FOR_GOOD)); 2];
+        let freeze = (Some(0), free, free.map(ms));
+        let mut run = run_frozen(TRUE_CLOCKS, EITHER, led, freeze, ended);
+        run.history.ops = vec![put("r", 0, ret), put("k", 1, beside)];
+        let goes_on = run.waits(|run| {
+            let mut late = run.late_writes_by_final_range();
+            late.extend(late_thaws(run, ms(0)));
+            late
+        });
+        (verdict(&run, 0).0, late_in(&run), goes_on)
+    }
+
+    /// A freeze has its own time after the last heal, the write behind it two seconds after the thaw, and a key
+    /// beside it that is not frozen two seconds after the heal, as ever.
+    // D-NNN
+    #[test]
+    fn a_freeze_the_write_behind_it_and_a_key_beside_it_have_a_bound_each() {
+        let of = |free, ret, beside| side_by_side(Some(free), Some(ret), beside, 6_000);
+        let early = Some(10);
+        assert_eq!(of(2_200, 4_100, early), (true, 0, false), "1.9 s after it");
+        assert_eq!(
+            of(2_200, 4_300, early),
+            (true, 3, false),
+            "the write is late"
+        );
+        assert_eq!(of(2_300, 2_301, early), (false, 0, false), "the freeze is");
+        assert_eq!(of(2_200, 4_100, Some(2_100)), (true, 3, false), "so is `k`");
+        assert_eq!(of(2_200, 4_100, None), (true, 3, false), "`k` never comes");
+    }
+
+    /// The run goes on until both are judged: while the freeze lasts and has time left, and behind the thaw while
+    /// the write has. It ends with the first of them that has none, and with a key that was never frozen.
+    // D-NNN
+    #[test]
+    fn a_run_goes_on_until_the_freeze_and_the_write_behind_it_are_judged() {
+        let goes_on = |free, beside, ended| side_by_side(free, None, beside, ended).2;
+        let early = Some(10);
+        assert!(goes_on(None, early, within()), "the freeze has time left");
+        assert!(!goes_on(None, early, within() + 1), "it has none");
+        assert!(
+            goes_on(Some(2_200), early, 4_200),
+            "the write has time left"
+        );
+        assert!(!goes_on(Some(2_200), early, 4_201), "it has none");
+        assert!(goes_on(None, None, 2_000), "`k` has time left");
+        assert!(!goes_on(None, None, 2_001), "it has none");
+    }
+
+    /// [`go_on`] with true clocks reads a run where a freeze outlasts the last heal, and copies the trace of no
+    /// other (D-264). The freeze here never ends, so the run ends with the step that takes its time to an end.
+    // D-NNN
+    #[test]
+    fn a_run_without_a_slow_clock_goes_on_for_a_freeze_and_for_nothing_else() {
+        let run = || {
+            let led = [Some((2, FOR_GOOD)); 2];
+            run_frozen(TRUE_CLOCKS, EITHER, led, (Some(0), None, None), 0)
         };
-        assert!(pending(8_000), "it has time left");
-        assert!(!pending(8_001), "never let go");
+        let goes_on = |frozen, stopped| {
+            go_on(
+                &mut Sim::new(SimConfig::new(0)),
+                &TRUE_CLOCKS,
+                frozen,
+                stopped,
+                |_, _| {
+                    assert!(frozen && !stopped, "nobody asks for this trace");
+                    run()
+                },
+                |run| late_thaws(run, ms(0)),
+                |sim, step| {
+                    sim.run_for(step);
+                    true
+                },
+            )
+        };
+        assert_eq!(goes_on(false, false), Duration::ZERO);
+        assert_eq!(goes_on(true, true), Duration::ZERO, "a check stopped it");
+        let steps = FREE_WITHIN.as_nanos().div_ceil(election_max().as_nanos());
+        let steps = u32::try_from(steps).expect("few");
+        assert_eq!(goes_on(true, false), election_max() * steps);
+    }
+
+    /// What says whether a freeze outlasts the last heal reads the trace as it comes. Wherever the last look at it
+    /// was, it says what [`attempts_of`] says of the whole.
+    // D-NNN
+    #[test]
+    fn a_freeze_that_outlasts_the_last_heal_is_known_without_the_trace() {
+        let of = |froze, free: Option<u64>| {
+            let led = [Some((2, FOR_GOOD)); 2];
+            let freeze = (froze, froze, free.map(ms));
+            let run = run_frozen(TRUE_CLOCKS, EITHER, led, freeze, 3_000);
+            // A replica that lags applies the freeze when the range is free again.
+            let again =
+                |record: &&TraceRecord| matches!(record.event, TraceEvent::RangeSubsumed { .. });
+            let again = run.records.iter().find(again).cloned();
+            let again = again.map(|record| TraceRecord {
+                at: ms(2_900),
+                ..record
+            });
+            let records = with(run, again).records;
+            let said: BTreeSet<bool> = (0..=records.len())
+                .map(|looked| {
+                    let mut freezes = Freezes::default();
+                    freezes.extend(&records[..looked]);
+                    freezes.outlast(&records[freezes.read()..], ms(1_000))
+                })
+                .collect();
+            assert_eq!(said.len(), 1, "{said:?}");
+            said.contains(&true)
+        };
+        assert!(!of(None, None), "nothing was frozen");
+        assert!(!of(Some(200), Some(1_000)), "over at the heal");
+        assert!(of(Some(200), Some(1_001)), "over after it");
+        assert!(of(Some(200), None), "never over");
+        assert!(of(Some(1_500), Some(1_600)), "begun after it");
+    }
+
+    /// Each reason for going on has a limit of its own.
+    // D-NNN
+    #[test]
+    fn a_run_that_went_on_for_a_freeze_counts_apart() {
+        let limits = |why: GoesOnFor| [20, 1_000, 10_000].map(|seeds| why.at_most(seeds));
+        assert_eq!(limits(GoesOnFor::ASlowClock), [2, 6, 42]);
+        assert_eq!(limits(GoesOnFor::AFreeze), [1, 4, 31]);
+        let went_on = |runs| (0..runs).map(|seed| (seed, election_max())).collect();
+        few_went_on("a test", 1_000, GoesOnFor::AFreeze, &went_on(4));
+        few_went_on("a test", 1_000, GoesOnFor::ASlowClock, &went_on(5));
+        let over = || few_went_on("a test", 1_000, GoesOnFor::AFreeze, &went_on(5));
+        assert!(std::panic::catch_unwind(over).is_err());
     }
 
     /// Nobody can take a write to a key that stays frozen because the left range lost its majority, so none
     /// is late, by any of the three readings, and the run does not go on for one. With the majority there it
-    /// is. When it is there again the write has its two seconds from then on, and the freeze its share of them.
+    /// is, and the run goes on until the freeze's time is over. When the majority is there again the write still
+    /// has its two seconds from the thaw on.
     // D-NNN
     #[test]
     fn a_write_to_a_key_that_nobody_can_let_go_is_not_late() {
@@ -1421,12 +1582,12 @@ mod tests {
             let run = with(run, more);
             (late_in(&run), run.waits(Report::late_writes))
         };
-        assert_eq!(of(None, None, vec![]), (3, false), "somebody can");
+        assert_eq!(of(None, None, vec![]), (3, true), "somebody can");
         let gone = || lost(100, SINGLE_GROUP);
         assert_eq!(of(None, None, vec![gone()]), (0, false), "nobody can");
         let again = || vec![gone(), back(2_000, SINGLE_GROUP)];
-        assert_eq!(of(Some(3_000), Some(4_000), again()).0, 0, "just in time");
-        assert_eq!(of(Some(3_000), Some(4_001), again()).0, 3, "too late");
+        assert_eq!(of(Some(3_000), Some(5_000), again()).0, 0, "just in time");
+        assert_eq!(of(Some(3_000), Some(5_001), again()).0, 3, "too late");
         // Let go at 200 ms, it has two seconds from then on, for until then nobody could.
         let ended = |ret| of(Some(200), ret, vec![gone()]).0;
         assert_eq!((ended(Some(2_200)), ended(Some(2_201))), (0, 3));
@@ -1434,8 +1595,8 @@ mod tests {
     }
 
     /// The left range's own key is not frozen, and server 3 could win that range, so a write to it has two
-    /// seconds of true time. It also ends the freeze's clock for the range that the two are after the merge,
-    /// from when on a client asked for it: before that only the frozen key could have been written.
+    /// seconds of true time. So has the range that the two are after the merge, from when on a client asked for
+    /// that key: before that only the frozen one could have been written, and nothing counts.
     // D-NNN
     #[test]
     fn a_key_that_is_not_frozen_has_the_time_that_it_had() {
@@ -1458,12 +1619,7 @@ mod tests {
             run.key_range = |_| SINGLE_GROUP;
             late_in(&run)
         };
-        assert_eq!(both(2_900), 0, "725 ms and 101 ms");
-        assert_eq!(both(1_335), 0, "333.75 ms and 1.666 s");
-        assert_eq!(
-            both(1_334),
-            2,
-            "333.5 ms and 1.667 s, by both readings of the range"
-        );
+        assert_eq!(both(1_001), 0, "just in time");
+        assert_eq!(both(1_000), 3, "the key's reading, and both of the range");
     }
 }

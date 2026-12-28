@@ -17,7 +17,7 @@ use ananke_raft::store::{LOST_STATE, STORE_MARKER};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::DRIFT_BOUND_PPM;
-use ananke_sim::raft::slow_clock::few_went_on;
+use ananke_sim::raft::slow_clock::{GoesOnFor, few_went_on};
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
 use ananke_sim::{
     VariantOutcome, assert_decided, lease, released_seeds, seeds, sweep, tally, traced,
@@ -3058,7 +3058,7 @@ fn the_correct_server_passes_every_seed() {
     });
     let coverage = coverage.into_inner().unwrap();
     eprintln!("Correct: {coverage:?}");
-    few_went_on("raft", seeds(), &coverage.went_on);
+    few_went_on("raft", seeds(), GoesOnFor::ASlowClock, &coverage.went_on);
     // Each expected count is a sum of fractions. Preserve both the seed order
     // and the order of the episodes within it, including on parallel runners.
     let mut episodes = ReseedEpisodes::default();

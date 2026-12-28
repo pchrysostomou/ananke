@@ -84,7 +84,7 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::answers::Judge;
 use ananke_sim::collection;
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
-use ananke_sim::raft::slow_clock::few_went_on;
+use ananke_sim::raft::slow_clock::{GoesOnFor, few_went_on};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::resets::Resets;
 use ananke_sim::split::crash::crash_splitting;
@@ -2018,7 +2018,7 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         coverage.first_writes_asked_late.len(),
         coverage.first_writes_asked_late,
     );
-    few_went_on("node", seeds, &coverage.went_on);
+    few_went_on("node", seeds, GoesOnFor::ASlowClock, &coverage.went_on);
     assert!(
         coverage.first_writes_asked_late.len()
             <= usize::try_from(2 + seeds / 2_000).expect("a few"),

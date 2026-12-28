@@ -13147,6 +13147,7 @@ pub fn run_on_engine<S: Into<Storage>>(
     let went_on = slow_clock::go_on(
         &mut sim,
         &schedule.drifts,
+        false,
         watch.stopped.is_some(),
         |sim, records| {
             let mut so_far = Report::so_far(sim, records, last_heal, cluster.key_range());

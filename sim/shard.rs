@@ -1755,6 +1755,9 @@ async fn stale_clients<E: Environment>(
 struct Watch {
     checks: raft::Watch,
     spans: Spans,
+    /// What the run's merges froze, and until when.
+    // D-NNN
+    freezes: merges::Freezes,
 }
 
 impl Watch {
@@ -1766,21 +1769,32 @@ impl Watch {
         Self {
             checks,
             spans: Spans::default(),
+            freezes: merges::Freezes::default(),
         }
     }
 
     /// Folds what the trace holds past the last look, and stops the run at a violation.
     fn look(&mut self, sim: &Sim) {
-        let spans = &mut self.spans;
-        self.checks.look(sim, |records| spans.extend(records));
+        let (spans, freezes) = (&mut self.spans, &mut self.freezes);
+        self.checks.look(sim, |records| {
+            spans.extend(records);
+            freezes.extend(records);
+        });
     }
 }
 
 /// Advances the run by `duration`, as the raft sweep's advance does.
 fn advance(sim: &mut Sim, duration: Duration, watch: &mut Watch) {
-    let Watch { checks, spans } = watch;
+    let Watch {
+        checks,
+        spans,
+        freezes,
+    } = watch;
     raft::advance_with(sim, duration, checks, |checks, sim| {
-        checks.look(sim, |records| spans.extend(records));
+        checks.look(sim, |records| {
+            spans.extend(records);
+            freezes.extend(records);
+        });
     });
 }
 
@@ -2508,11 +2522,17 @@ fn run_watched(
         advance(&mut sim, SLICE, &mut watch);
     }
     // D-268: the two seconds are too short where only a server with a slow clock can win. D-NNN: and so is
-    // the time for a freeze whose range such a server leads.
+    // the time for a freeze whose range such a server leads. A freeze that outlasts the last heal has its own
+    // time under any clock, and the write to its keys has two seconds after that.
     let drawn = !schedule.merges.is_empty();
+    let frozen = drawn && {
+        let rest = sim.trace_from(watch.freezes.read());
+        watch.freezes.outlast(&rest, last_fault_healed)
+    };
     let went_on = raft::slow_clock::go_on(
         &mut sim,
         &schedule.drifts,
+        frozen,
         watch.checks.stopped.is_some(),
         |sim, records| raft::Report::so_far(sim, records, last_heal, first_range_of_key),
         |run| {
