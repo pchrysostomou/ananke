@@ -2402,24 +2402,39 @@ impl<E: Environment> Task<E> {
             return self.answer(range, asker, answer, incarnation()).await;
         }
         if let Some(inbound) = self.receiving.get_mut(&(range, from))
-            && std::mem::take(&mut inbound.split_first)
+            && inbound.split_first
+            && let Some((install, _)) = &inbound.pending
         {
             // The stream waits for a split of this replica's own log. Its sender asks, and so the
             // `raft` task is asked again: what it finds is this chunk's answer.
             // D-262
             //
-            // One that stands still goes by what the sender has open now.
+            // One that stands still goes by what the sender has open now, and the last chunk alone
+            // says that. So a sender that comes with another chunk of the same snapshot is told that
+            // all is here but the last: it has begun its stream anew, or an answer that was late has
+            // taken it back. One that comes with a later snapshot has ended this stream. Its last
+            // chunk will never come, so what it sends now takes the place of what waits.
             // D-276
-            let pending = inbound.pending.as_ref();
-            let of_it = pending.is_some_and(|(install, _)| install.at.echoed() == echoed);
-            if inbound.stands_still
-                && of_it
-                && done
-                && let Ok(open) = open_splits::decode(open)
-            {
-                inbound.open = open;
+            let at = install.at;
+            let of_it = at.echoed() == echoed;
+            if inbound.stands_still && of_it && !done {
+                let (want, at_offset) = wanted(inbound);
+                let answer = snapshot::ack(held_term(), echoed, want, at_offset);
+                return self.answer(range, asker, answer, incarnation()).await;
             }
-            return self.ready(range, from);
+            if inbound.stands_still && (last_index, take) > (at.last_index, at.take) {
+                self.receiving.remove(&(range, from));
+                self.plan.not_begun(range, from);
+            } else {
+                if inbound.stands_still
+                    && of_it
+                    && let Ok(open) = open_splits::decode(open)
+                {
+                    inbound.open = open;
+                }
+                inbound.split_first = false;
+                return self.ready(range, from);
+            }
         }
         if self
             .receiving
@@ -2594,8 +2609,9 @@ impl<E: Environment> Task<E> {
                     self.install_placeholder(range, asker, *install).await;
                     return self.installed_since(began);
                 }
-                self.receiving.entry((range, from)).or_default().pending =
-                    Some((install, asker.sender));
+                let inbound = self.receiving.entry((range, from)).or_default();
+                advance(inbound, &file, offset, total, data.len());
+                inbound.pending = Some((install, asker.sender));
                 self.ready(range, from);
             }
         }
@@ -3805,7 +3821,8 @@ impl<E: Environment> Task<E> {
     /// Only this install brings it on. It goes ahead once the right half has committed an entry of
     /// its own, for then a majority has what the split's entry stands for. The sender learns that
     /// from its own replica of the right half, and the last chunk, which it sends again, no longer
-    /// names the split.
+    /// names the split. A sender that comes with anything but that chunk is brought there, or its
+    /// later snapshot takes the place of this one (`Task::chunk`).
     // D-262, D-276
     async fn split_first(&mut self, range: RangeId, from: ServerId, stands_still: bool) {
         let Some(inbound) = self.receiving.get_mut(&(range, from)) else {

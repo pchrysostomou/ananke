@@ -6,7 +6,9 @@
 //! `raft` task does, and says for how long the split is not applied.
 // D-262
 
-use super::takes::{AT, LEADER_DIR, TAKES, arriving, fill, name, range, small_tables, take};
+use super::takes::{
+    AT, LEADER_DIR, TAKES, arriving, fill, name, range, small_tables, take, take_at,
+};
 use super::*;
 use crate::server::Local;
 
@@ -21,6 +23,8 @@ const OTHER: (RangeId, ServerId) = (RangeId(5), ServerId(4));
 /// How often the split is found not applied, where nobody else asks for the slot: more often than
 /// a stream may be told to start over.
 const LOOKS: usize = STREAM_RESTARTS as usize + 4;
+/// More rounds of chunks and answers than any stream here needs.
+const ROUNDS: usize = 200;
 
 /// What became of a stream.
 #[derive(Debug, Default)]
@@ -55,6 +59,12 @@ enum Case {
     StandsStillListed,
     /// As [`Case::StandsStill`], and between the looks two other chunks come late ([`late`]).
     StandsStillCrossed,
+    /// The same, and the stream's first chunk comes a second time, right before the last one. Its
+    /// answer takes the leader back to the beginning.
+    StandsStillTakenBack,
+    /// The same, and after the first look the leader's stream ends. It begins another one, from the
+    /// checkpoint at this index and of this take.
+    StandsStillAnew((Index, Term), u64),
     /// It is not applied until the slot has passed on, which another range asks for.
     Asked,
     /// It is applied, and the node knows that it is closed: its replica of the right half has
@@ -88,7 +98,7 @@ fn late(look: usize) -> Option<Message> {
         term: 2,
         last_index,
         last_term,
-        take,
+        take: take_mark(take),
         open: Bytes::new(),
         file: Bytes::from_static(b"CURRENT"),
         offset: 8,
@@ -101,10 +111,7 @@ fn late(look: usize) -> Option<Message> {
 /// The leader's stream of P, which names the split, to a node with one slot.
 fn streamed(case: Case) -> Story {
     let asks = case == Case::Asked;
-    let stands_still = matches!(
-        case,
-        Case::StandsStill | Case::StandsStillListed | Case::StandsStillCrossed
-    );
+    let stands_still = !matches!(case, Case::Waits | Case::Asked | Case::Closed);
     on_a_node(move |env| async move {
         let held = [range()];
         let (mut leader, from, core, sent) =
@@ -129,11 +136,21 @@ fn streamed(case: Case) -> Story {
         leader.open(R2, FOLLOWER, AT.0, AT.1).await;
 
         let mut story = Story::default();
-        let mut complete = None;
+        let (mut complete, mut first) = (None, None);
+        let (mut rounds, store) = (0, &from);
         while leader.sending.contains_key(&(R2, FOLLOWER)) {
+            rounds += 1;
+            assert!(rounds <= ROUNDS, "the stream never ends: {story:?}");
             let mut idle = true;
             for chunk in arriving(&env, &sent).await {
                 idle = false;
+                let first = first.get_or_insert_with(|| chunk.clone());
+                if case == Case::StandsStillTakenBack
+                    && complete.is_none()
+                    && matches!(chunk, Message::InstallSnapshot { done: true, .. })
+                {
+                    receiver.chunk(R2, asker(FOLLOWER), first.clone()).await;
+                }
                 receiver.chunk(R2, asker(FOLLOWER), chunk).await;
             }
             while let Some(local) = asked.remove_first(|_| true) {
@@ -147,11 +164,9 @@ fn streamed(case: Case) -> Story {
                 assert!(looks <= 2 * LOOKS, "the stream waits for ever: {story:?}");
                 let (waits, closes) = match case {
                     Case::Waits => (looks <= LOOKS, looks == 1),
-                    Case::StandsStill | Case::StandsStillListed | Case::StandsStillCrossed => {
-                        (named, looks == LOOKS)
-                    }
                     Case::Asked => (story.kept.is_none(), false),
                     Case::Closed => (false, false),
+                    _ => (named, looks == LOOKS),
                 };
                 if closes && case == Case::StandsStillListed {
                     let right = right_at(&env, "/right-there", SPLIT.index + 1).await;
@@ -180,6 +195,16 @@ fn streamed(case: Case) -> Story {
                     && let Some(chunk) = late(looks)
                 {
                     receiver.chunk(R2, asker(FOLLOWER), chunk).await;
+                }
+                if let Case::StandsStillAnew(at, number) = case
+                    && looks == 1
+                {
+                    leader.sending.remove(&(R2, FOLLOWER));
+                    leader.plan.sent(R2, FOLLOWER);
+                    if (at, number) != (AT, TAKES[0]) {
+                        take_at(&env, store, LEADER_DIR, at, number).await;
+                    }
+                    leader.open(R2, FOLLOWER, at.0, at.1).await;
                 }
             }
             if let Some(complete) = complete
@@ -281,6 +306,12 @@ fn a_stream_that_meets_an_open_split_waits_for_it_and_is_installed() {
 /// Only the last chunk of the stream that waits says what is open now. One from its middle names
 /// nothing, and neither does the last one of a take that ends before the split. Where these come
 /// late, the stream waits on.
+///
+/// The leader need not come with that last chunk by itself. A late answer can take it back to the
+/// beginning. It can have ended its stream and opened another one, whose first chunk says what was
+/// open then. In both it hears that all is here but the last chunk, and sends that. And its next
+/// stream can be of a later snapshot. It never comes back to the one that waits, so the later one
+/// takes the place, and waits in turn.
 // D-276
 #[test]
 fn a_replica_that_stands_still_is_installed_once_the_leader_has_the_split_open_no_longer() {
@@ -288,6 +319,10 @@ fn a_replica_that_stands_still_is_installed_once_the_leader_has_the_split_open_n
         Case::StandsStill,
         Case::StandsStillListed,
         Case::StandsStillCrossed,
+        Case::StandsStillTakenBack,
+        Case::StandsStillAnew(AT, TAKES[0]),
+        Case::StandsStillAnew(AT, TAKES[1]),
+        Case::StandsStillAnew((AT.0 + 1, AT.1), TAKES[1]),
     ] {
         let story = streamed(case);
         let mut looks = vec![vec![(28, 2)]; LOOKS];

@@ -1083,8 +1083,10 @@ P's voters are not held for any of this. So a node that had `s` does not lose it
 having R. A replica that stands still at a merge (§6) applies no split behind that. The last
 chunk of a snapshot says what is open as far as the sender's node knows when it sends the
 chunk, and such a replica goes by that. It takes the snapshot, or is deleted (§7, step 5),
-once R has an entry of its own, and gets R by a snapshot too (D-276). While P's leader has
-`s` open, P neither merges nor is frozen for a merge (§6).
+once R has an entry of its own, and gets R by a snapshot too (D-276). A sender that has begun
+its stream anew meanwhile is told to go on with the last chunk, and one that has a later
+snapshot by then has that take the place of the one that waits. While P's leader has `s` open,
+P neither merges nor is frozen for a merge (§6).
 
 **A range comes back no older than it left (D-211).** A node that deletes its replica of R
 keeps a *mark* of R: the generation of the descriptor that told it that it was out, and
