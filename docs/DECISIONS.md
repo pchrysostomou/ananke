@@ -51695,6 +51695,106 @@ last chunk and the answer left out what the node knows to be closed.
 The night's table has rows for the five runs of a stall (52183021427, 52227670710), and all its rows are divided again
 (D-206).
 
+## D-NNN — The sharded sweep draws merges among its other faults (SHARD.md §8, §10, §12; after D-235, D-239, D-261 and D-267 to D-276; decided under the owner's delegation)
+
+**Decided 2026-12-28** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Before.** Merges ran in directed runs alone, each built for one shape. The big sweep had splits, moves, crashes, cuts, damaged disks and
+wrong clocks, and no range of it ever ended.
+
+**What is decided**
+
+1. *An operator asks for a merge on every second seed* (`ONE_IN`, `sim/shard/merges.rs`). It looks for two neighbours with the same voters,
+   asks the left one's leader, asks again under the same number while nobody answers, and hears how it ended. Its last request goes out four
+   seconds before the last heal at the latest (`OVER_WITHIN`). The longest attempt of 1,000 seeds took 2.08 s from its first entry to the end
+   of the freeze; a quarter more and the time that a request waits make 3 s.
+2. *Something goes on beside it on half of those seeds:* a split of one of the two, or a change of voters. A live range gets the change as a
+   move by the operator's driver. A range that merges or is frozen gets the bare `Command::Change`, one voter for another. The driver reads the
+   descriptor first and asks nothing of a range that is not live, but an operator's look and the arrival of its request lie apart, so a request
+   to a frozen range is a real one. Without it no run could show a leader that takes one (`ChangeWhileFrozen`).
+3. *What a merge owes is asked of every such run:* check 12, check 22's clause on a merge, the rule on who may end an attempt, and the run's
+   half of the order of the bounds (point 4).
+4. *A freeze ends 1.25 s after the last heal at the latest* (`FREE_WITHIN`, `over_after_the_heal`). Nobody can write to a frozen range, so a
+   freeze without an end has to be named as that and not only as a late write. The write bound is 2 s, so 750 ms stay for the write. One wait of
+   a leader is a second of its clock, and an election comes to it. That is reasoned: on 1,000 seeds no freeze ended after the last heal at all.
+5. *Which clock counts* (`sim/raft/slow_clock.rs`, after D-268). On a quarter of the seeds one server's clock runs at a quarter to a third of
+   the true rate, and both waits of a merge go by a server's own clock. So the time counts by the clock of the leader that has to act: the left
+   range's while the attempt is open, for nobody else can end it, and the frozen range's from then on, who asks what became of it. Where that
+   clock is not slow it is true time. Where nobody leads, the servers that can win count, as for a write. What was before the attempt counts
+   whole.
+6. *The write to a frozen key counts by the same clock,* and by its own rule again from the thaw on. Nobody can take that write, whoever could
+   win the range. It holds for that key and no other, in all three readings of the write bound: per key, per range from the heal and per range
+   from its first call. A range's first write counts so only while each key that a client has asked for is frozen.
+   *Where the left range has lost its majority* (`Attempted::nobody_ends`, by the reading that says it of the right one) nobody can end an open
+   attempt. While that is so nothing counts, neither for the freeze nor for a write to its keys, and when the majority is there again the time
+   begins anew. Behind the attempt's end only the right range's majority is asked for. In plain words: a range that is frozen for a merge waits
+   for the left range's word, so it stays shut for as long as the left range has lost its majority. That is the price of the design (SHARD.md
+   §6) and no fault of the check.
+7. *The run goes on* while a freeze or such a write has time left by that clock, as D-268 has it for a write. When the time is over it is red.
+8. *Two sentences for the check K3* (D-195), which holds a write to its number. A frozen range refuses at the generation that the write named and
+   still holds the key, so the write goes back to the same server under its number. And a server whose range has ended names the left one, at a
+   higher generation, with the key: then the write takes a new number there.
+9. *A joiner that a bare change brought is explained by that change* (`Asked::changed`), for no move of the driver names it.
+10. *Floors* (`merges_meet`): half of what 1,000 seeds gave at the most.
+
+**Two questions that came up, and their answers**
+- *The left range's leader has a wait of 100 ticks too.* A slow one holds the right range frozen for three to four seconds in a correct run.
+  Answer: point 5, its clock counts until the attempt has ended.
+- *The write bound did not know a leader's clock.* A key whose range a slow leader lets go 3 s after the heal takes its write too late by true
+  time, where a faster server could win the range. Then one bound was red and the other green. Answer: point 6. No moment is without a bound,
+  and the 2 s stay.
+
+**What the runs meet.** 1,000 seeds: 434 ask for a merge and 565 keep the run that they had. 282 are merged, 118 are out of time, 28 refused, 6
+given up. From the first entry to the end of the freeze 153 ms in the median.
+
+| beside an attempt | how often | on seeds |
+|---|---|---|
+| a split that took effect | 32 | 21 |
+| a split or a change that a range refused | 92 | 72 |
+| a move | 22 | 20 |
+| a crash of a leader before the freeze, before the end, before the keys were free | 5, 3, 0 | 4, 3, 0 |
+| a snapshot over a merge | 142 | 134 |
+| a request again under its number | 1,552 | 321 |
+
+A merge costs no time that can be seen: the 435 seeds that asked took 184 s with their merges and 191 s without.
+
+**What holds each rule.** The hand tests of `slow_clock.rs` hold points 4 to 7, for no seed of 1,000 comes to them: a slow leader of the left range
+that gives up after 3 s, a fast one that takes as long, one that never does, a frozen range under a fast leader behind a short attempt, a key
+that takes its write at once behind 3 s of a slow leader, 2.1 s behind it, and under a fast one, each for a merge that is given up and for one
+that is completed. The left range without its majority has four of its own: with the attempt open no finding, and with the majority there one;
+with the attempt ended the right range's clock; the majority there again; and the write to a key that nobody can let go.
+`a_freeze_that_outlasts_the_last_heal_ends_in_time` and
+`a_change_that_no_driver_made_explains_what_its_node_holds` hold points 4 and 9.
+`ChangeWhileFrozen` is caught by check 22 on 23 of 1,000 seeds, and by nothing else. `MetaOverwritesByArrival` is caught by check 16 on 155 of the 435
+seeds that ask for a merge. On seven of these the late record is of a range that a merge had ended: the merged range's record begins before it
+and has a higher generation, and the old one is stored over it. A split cannot bring that about, for it moves no range's start. So the variant
+has a second way to be caught, with a test of its own.
+A range that has merged is moved like any other (`a_range_that_has_merged_is_moved_like_any_other`), in 2.70 s at most. An operator that names no
+generation at which the range gained its keys is refused on each of 20 seeds.
+Each of the runs that ask until the ranges are one (`Pair::merges_at_last`, three tries) got there with its first attempt on 1,000 seeds, in 156 ms
+at most: that network loses nothing.
+
+**Not judged**
+- A freeze or a write that has time left when the run ends. A run goes on for it only if its schedule is uniform and no check stopped it.
+- A freeze that was never let go, where the right range lost the data of a majority of its replicas, or the left one did and the attempt is
+  open. Seed 820 of an older draw was one of the first kind: two of three replicas gone. The sweep prints the seeds of each kind. TODO: how many.
+- After the attempt's end, that the left range's leader repeats its `Unfreeze` by its own clock. The frozen range's leader asks by itself then.
+
+**Would be red in a correct run, and no seed of 1,000 shows it**
+- A key of a frozen range whose left range has its majority again less than two seconds before the end of a run without a slow clock. Such a
+  run does not go on, and the write bound finds the write pending. A freeze is not judged then.
+- A split that is asked for again (D-092) of a range that stays frozen because its left range lost its majority: nobody can take it.
+- A write that a lagging replica refuses for now, and that its client takes to the next voter under the same number. K3 may learn it when a seed
+  shows it.
+
+**Not chosen**
+- `FREE_WITHIN` by true time: it would be red for a correct run on a quarter of the seeds whose slow server leads.
+- A longer write bound for every run with a merge: the 2 s hold for every other key.
+
+**Pins.** Every pinned seed whose test draws no merge keeps its run: those tests go through `Schedule::without_merges`, and no pin runs a schedule
+with one.
+
 ---
 
 _Next entry: D-277. Add one before implementing anything not covered above._

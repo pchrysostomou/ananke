@@ -82,7 +82,8 @@ const BESIDE_AFTER: u64 = 250;
 const EARLY: u64 = 2;
 /// From the last request of an operator to the last heal, at the least: the time in which what that request
 /// begins is over.
-// D-NNN: first value; it is settled on the measured attempts.
+// D-NNN: the longest attempt of seeds 0 to 999 took 2.08 s from its first entry to the end of the freeze. That
+// and a quarter of it, and the time that a request waits, are 3 s.
 pub const OVER_WITHIN: Duration = Duration::from_secs(4);
 
 /// From the last heal to the end of the last freeze, at the most ([`over_after_the_heal`]). It is short of the
@@ -90,7 +91,8 @@ pub const OVER_WITHIN: Duration = Duration::from_secs(4);
 /// range's leader waits a second by its own clock before it gives the merge up, and the frozen range's leader
 /// as long by its own before it asks what became of it. So this is time by the clock of the one that has to
 /// act, and the two seconds count by that one too for as long as the key is frozen.
-// D-NNN: first value; it is settled on the measured attempts.
+// D-NNN: reasoned and not measured: a second of a leader's wait and an election. On seeds 0 to 999 no freeze
+// ended after the last heal.
 pub const FREE_WITHIN: Duration = Duration::from_millis(1250);
 
 /// One drawn merge, as numbers that the operator reads when it fires.
