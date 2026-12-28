@@ -882,6 +882,7 @@ fn seed_5909_which_the_nightly_found_stays_green() {
 #[test]
 fn seed_5909_passes_under_both_bugs_together_which_is_the_finding() {
     type RunOf = fn(u64, Variants) -> raft::Report;
+    type Row = (&'static str, RunOf, u64, Variants, &'static [u64], bool);
     let ignored = Variants::from(Variant::IgnoreIncarnation);
     let shared = Variants::from(Variant::SharedSnapshotDir);
     let both = Variants::of(&[Variant::IgnoreIncarnation, Variant::SharedSnapshotDir]);
@@ -890,7 +891,7 @@ fn seed_5909_passes_under_both_bugs_together_which_is_the_finding() {
     // D-279: the seed before it and as things stand, and the lowest seed with D-042's half under the
     // pair alone as things stand.
     let (before, now): (RunOf, RunOf) = (run_before_d_279, raft::run);
-    let runs: [(&str, RunOf, u64, Variants, &[u64], bool); 9] = [
+    let runs: [Row; 9] = [
         ("before D-279", before, 5909, ignored, &[], false),
         ("before D-279", before, 5909, shared, &[], false),
         ("before D-279", before, 5909, both, &[3], false),
