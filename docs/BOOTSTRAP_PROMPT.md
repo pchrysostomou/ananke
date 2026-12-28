@@ -100,14 +100,23 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-27, Stage D is done, and Stage E has begun.** Replicas move between nodes (tag
-`phase-3-stage-d`; D-258 goes through the stage's exit clause by clause). Of Stage E these
-pieces are in: the checks that a merge of two ranges runs under (D-256); the first half of
-such a merge, in which the right range is frozen and freed again (D-259 to D-261); the rule
-that a new range stands on a majority before anything can take its split away (D-262, #406);
-a rebalancer that spreads the leaders and the replicas over the nodes (D-257, D-265); and a
-trace that can be kept lean, so that a run with a thousand ranges can fit into memory (D-264);
-no such run has been made yet. No range merges yet, and no program starts the rebalancer. #162
+**2026-12-28, Stage D is done, and of Stage E the merge of two ranges is in.** Replicas
+move between nodes (tag `phase-3-stage-d`; D-258 goes through the stage's exit clause by
+clause). Of Stage E these pieces are in:
+
+- Two neighbouring ranges become one when an operator asks for it (D-256, D-259 to D-261,
+  D-267). That holds too where their leaders fail, and where a server sleeps through the
+  merge or loses its store (D-271, D-272, D-276).
+- A new range stands on a majority before anything can take its split away (D-262, #406).
+- A rebalancer spreads the leaders and the replicas over the nodes, and one that takes
+  over begins nothing blind (D-257, D-265, D-269).
+- A snapshot stream goes on under its leader's next office (D-270).
+- A start goes by nothing that a loss of power can still take (D-275).
+- A trace can be kept lean, and the first run of a node with a thousand ranges exists, at
+  rest (D-264, D-273, D-274).
+
+All nodes have to run a build with these before the first merge is asked for (#409).
+Nothing in the tree asks for one by itself, and no program starts the rebalancer. #162
 lists what is to come.
 
 **2026-12-24, Stage D, the promise behind a lease (D-215).** A leader that hands over
