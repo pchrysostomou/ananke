@@ -1376,11 +1376,18 @@ fn a_server_that_is_left_out_while_it_stands_still_is_removed() {
 /// that stands still at the merge. The leader is cut off just then, so nobody has a majority without the
 /// server. It is asked for its vote, gives it to nobody, and does not stand itself. Once the leader is back, a
 /// snapshot ends all this.
+///
+/// On about two seeds of 10,000 the snapshot comes before the server has a vote. It never stands still as a voter
+/// then, so such a run is judged as a right one, and there may be few of them.
 // D-276, D-208
 #[test]
 fn a_voter_that_stands_still_at_a_merge_neither_votes_nor_stands() {
     let runs = sweep(seeds(), |seed| {
         let run = leaderless(seed);
+        if run.joined.first() == Some(&true) {
+            run.run.check().expect("it had the merge when it joined");
+            return None;
+        }
         assert!(
             run.joined.first() == Some(&false),
             "seed {seed}: it is no voter before the merge: {:?}",
@@ -1403,11 +1410,19 @@ fn a_voter_that_stands_still_at_a_merge_neither_votes_nor_stands() {
             "seed {seed}: {fault}"
         );
         run.run.linearizable().expect("no answer was wrong");
-        (run.votes.len(), run.stood.1 - run.stood.0)
+        Some((run.votes.len(), run.stood.1 - run.stood.0))
     });
+    let before = runs.iter().filter(|run| run.is_none()).count();
+    assert!(
+        before <= 1 + runs.len() / 1_000,
+        "{before} of {} servers had the merge before they had a vote",
+        runs.len()
+    );
+    let runs: Vec<(usize, Duration)> = runs.into_iter().flatten().collect();
     let asked = || runs.iter().map(|(asked, _)| asked);
     println!(
-        "a voter that stands still: {} seeds; asked for its vote {:?} to {:?} times; it stood still for {:?}",
+        "a voter that stands still: {} seeds, and {before} on which it had the merge first; asked for its vote \
+         {:?} to {:?} times; it stood still for {:?}",
         runs.len(),
         asked().min(),
         asked().max(),

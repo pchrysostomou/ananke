@@ -174,6 +174,21 @@ fn run(seed: u64, variants: RangeVariants, cuts_the_leader: bool) -> Whole {
         pair.until(from, "the server as a voter", counts);
         pair.until(from, "the stall at the merge", stalls);
         let leader = raft::leader_of_range(&pair.cluster.sim, LEFT);
+        // The change has to outlive the leader, and somebody who stays has to ask the server for its vote: so
+        // another voter of the new configuration has the entry before the cut. One that leaves does not stand.
+        pair.until(from, "the change on a voter that stays", |record| {
+            let TraceEvent::RaftConfig {
+                server: by,
+                range: LEFT,
+                new,
+                ..
+            } = &record.event
+            else {
+                return None;
+            };
+            let stays = *by != leader && *by != server && new.contains(by);
+            (stays && new.contains(&server)).then_some(())
+        });
         pair.cluster.isolate(pair.cluster.node(leader).0);
         let begun = pair.cluster.sim.trace_len();
         pair.run_for(LEADERLESS);
