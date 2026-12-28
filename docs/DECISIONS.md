@@ -51792,6 +51792,11 @@ what moved there moved by D-279 alone.
 | an old descriptor that meta applies after the split's update | 69, 142 | 99, 284 |
 | a stall that older evidence would excuse | 504 | 369 |
 
+No seed of the first thousand shows today that each link of the chain of three is asked for a vote and grants none. The rule
+is held on every seed by `a_right_half_made_after_a_reseed_is_quarantined_and_its_node_neither_leads_nor_takes`
+(`sim/tests/reseed.rs`), for one link and with the leaders of its range crashed one after the other. And the sweeps ask of
+every run whether a server that lost its store votes again (D-212).
+
 What follows was measured with this rule alone, on the tree before D-279 (runs 52188816572, 52192021606, 52192078270,
 52207417103 and 52190534509 without it, 52187490959 and 52187471594 with it).
 - *Check 20 is asked of its own fold.* Where a placeholder grants every vote, a range can have two leaders in one term. On seed
@@ -51928,8 +51933,11 @@ client's, from the question to the answer.
 | offices that a tick ended | 4,693, 4,755, 3,528 | 18,032, 17,952 | 5,384, 5,403 | 5,269, 5,321 |
 | of those with a majority's answers waiting | 1,236, 1,252, 0 | 0, 0 | 0, 0 | 0, 0 |
 
-With both rules the late ticks of one group more than double. The last line counts every answer of the term that waited, also
-of followers whose answers do not count (D-049), so it is an upper bound.
+With both rules the late ticks of one group more than double. 1,602 of the 2,942 came in the 1,214 offices that the second rule
+had kept, and the other 1,340 are as many as before (run 52247577365). The loop of such a leader is behind, which is why the
+answers waited, and it stays behind: it has work for 18 % of the time, another leader's for 7 %, and 8 in 1,000 of its ticks are
+late, against 0.8 of another leader's. The last line of the table counts every answer of the term that waited, also of followers
+whose answers do not count (D-049), so it is an upper bound.
 
 The second rule moves a run only where it takes an answer early. Of 200 seeds of each of 92 families that was so in three:
 the sweep of one group, on 160 seeds, and the two shapes of a late voter on the node (`lease::late_voter`), on 34 and 33. No
@@ -51969,6 +51977,9 @@ asks (`live_installs_are_restated_next`, `sim/tests/node.rs`).
   `reads_that_wait_for_their_turn_do_not_count_against_the_bound`. That the row is empty when an event is taken the loops assert.
 - *The question of point 5 against the tick,* over random states: `a_core_says_before_a_tick_whether_it_ends_the_office`
   (`crates/ananke-raft/tests/paper.rs`).
+- *Every break is red in the words of its rule* (runs 52245614129 and 52245926659), of the last items too: an answer about
+  another range that counts, a message taken early whose bytes or length stay in the inbox, a confirmed read that counts
+  against the bound, and a row that is left when the next event is taken.
 
 **Not covered.**
 - The reads that a core holds unconfirmed when its range is removed are answered by nobody: their registrations go with the
@@ -51994,9 +52005,8 @@ asks (`live_installs_are_restated_next`, `sim/tests/node.rs`).
 - The answer to a chunk of a snapshot goes to the snapshot task, and on the node the progress of a stream waits in the
   node's own queue. Neither is taken early, so a refused follower's answer can still come to nothing at a late tick (D-049).
   Nor is anything for a range that is held behind a persist, so a tick held with it can end the office while answers wait.
-- The search in the inbox goes from its front to the answer that is wanted, or through all of it. It is made only before a
-  tick that would end an office, and anew for each answer taken: at worst the product of the inbox and of the answers of one
-  follower, once in a window. The node's inbox is bounded in bytes.
+- The inbox is searched from its front, only before a tick that would end an office, and anew for each answer taken: at worst
+  the product of the inbox and of the answers of one follower, once in a window. The node's inbox is bounded in bytes.
 
 ---
 
