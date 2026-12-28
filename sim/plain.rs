@@ -1,7 +1,8 @@
 //! The range layer's checks on a merge in a plain form (SHARD.md §8): checks 11 and 12, check 13's
 //! question for a range that has merged, check 18's clause on a merge, both clauses of check 22, and
-//! check 9's on the fence; and of the bound on a stall how long it could have run at most. The folds of `ananke_shard::invariants` learn a run record by record. Here
-//! the whole of it is laid out first, and each check asks its question of that.
+//! check 9's on the fence; and of the bound on a stall how long it could have run at most. The folds
+//! of `ananke_shard::invariants` learn a run record by record. Here the whole of it is laid out
+//! first, and each check asks its question of that.
 //!
 //! They are written from §8's sentences and share no code with the folds, check 7's map included. A
 //! reading names the record at which the run first breaks its check, so it can be held against the
