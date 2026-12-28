@@ -766,8 +766,9 @@ impl Cores {
         }
         let collapse =
             variants.contains(NodeVariant::CollapseHeldTicks) && matches!(input, Input::Tick);
-        // A range with no slot is never held back, so the slot is here. A message for a range the node does not hold takes the
-        // other arm and is counted in `step`, which is the one path that can meet one.
+        // A range with no slot is never held back, so the slot is here. A message for a range the
+        // node does not hold takes the other arm and is counted in `step`, which is the one path
+        // that can meet one.
         let slot = self
             .slots
             .get_mut(&range)
@@ -1426,6 +1427,99 @@ mod tests {
             0,
             "the held tick is behind the appends and has not been reached"
         );
+    }
+
+    /// What follower `of` answers in term 1: it has the log up to `index`.
+    fn has(of: u64, index: Index) -> Input {
+        Input::Message {
+            from: ServerId(of),
+            message: Message::AppendEntriesResponse {
+                term: 1,
+                success: true,
+                prev_index: index - 1,
+                match_index: index,
+                hint: 0,
+                echo: 1,
+                local: 1,
+                incarnation: 1,
+                refused: false,
+                reseeded: false,
+            },
+            now: 0,
+        }
+    }
+
+    /// The step of an answer can ask for a persist itself. The leader of five voters takes voter 5
+    /// out. In the window of check quorum that ends with the next tick it has heard nobody, and two
+    /// answers wait. The first one commits the joint configuration, and the leader appends the
+    /// final one. So the range is held before a majority has answered in that window. The second
+    /// answer is taken before the tick all the same, and held behind that persist with the tick
+    /// behind it: it still counts, and the office goes on. With the first answer alone the held
+    /// tick ends the office.
+    // D-NNN: the answers that wait count before an office ends.
+    #[test]
+    fn an_answer_behind_an_early_one_that_persists_is_held_before_the_tick() {
+        let env = env();
+        for (waiting, goes_on) in [(vec![3, 4], true), (vec![3], false)] {
+            let config = RaftConfig {
+                range: R1.get(),
+                ..RaftConfig::default()
+            };
+            let five: Vec<ServerId> = (1..=5).map(ServerId).collect();
+            let mut cores = Cores::new(NodeVariants::correct());
+            cores.insert(R1, Raft::new(ME, Configuration::of(&five), config, 7));
+            let step = |cores: &mut Cores, input: Input| {
+                cores.messages(&env, [(R1, input, None, 64)]);
+                while cores.persisting(R1) {
+                    cores.resolved(&env, R1);
+                }
+            };
+            let role = |cores: &Cores| cores.core(R1).expect("the range is held").role();
+            for _ in 0..20 {
+                if role(&cores) == Role::Follower {
+                    step(&mut cores, Input::Tick);
+                }
+            }
+            let (term, granted) = (1, true);
+            for message in [
+                Message::PreVoteResponse { term, granted },
+                Message::RequestVoteResponse { term, granted },
+            ] {
+                for from in [2, 3].map(ServerId) {
+                    let (message, now) = (message.clone(), 0);
+                    step(&mut cores, Input::Message { from, message, now });
+                }
+            }
+            assert_eq!(role(&cores), Role::Leader, "it is elected in term 1");
+            // Its first entry is committed, and then the change is asked. Follower 2 has both.
+            step(&mut cores, has(2, 1));
+            step(&mut cores, has(3, 1));
+            step(&mut cores, Input::Change(five[..4].to_vec()));
+            step(&mut cores, has(2, 2));
+            let ends = |cores: &Cores| cores.core(R1).is_some_and(Raft::next_tick_ends_office);
+            for _ in 0..20 {
+                if !ends(&cores) {
+                    step(&mut cores, Input::Tick);
+                }
+            }
+            assert!(ends(&cores), "a window in which nobody answered");
+
+            let mut left: VecDeque<u64> = waiting.into();
+            let taken = left.len();
+            let round = cores.tick_behind(&env, |range, term| {
+                assert_eq!((range, term), (R1, 1));
+                let of = left.pop_front()?;
+                Some((has(of, 2), Receipt::default(), 64))
+            });
+            assert!(left.is_empty(), "every answer that waits is taken");
+            assert_eq!(round.persists.len(), 1, "the final configuration");
+            assert!(cores.persisting(R1));
+            assert_eq!(cores.held_bytes(), 64 * (taken - 1), "what is held");
+            assert_eq!(role(&cores), Role::Leader, "the tick is held too");
+            cores.resolved(&env, R1);
+            assert_eq!(cores.meters().ticks_replayed, 1);
+            assert_eq!(role(&cores) == Role::Leader, goes_on);
+        }
     }
 
     /// Every missed tick is stepped, none collapsed, and they are stepped in the
