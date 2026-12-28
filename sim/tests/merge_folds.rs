@@ -10,9 +10,8 @@
 //! The bound on a stall has no plain form. How long a replica stood still in all is read plainly, and the
 //! fold may not speak before that is longer than the bound.
 //!
-//! No variant lets a leader take a change of voters before the first entry of its own term, which is the
-//! core's rule and not the range layer's. There a record that such a leader would leave is put into a
-//! correct run.
+//! That a leader takes no change of voters before the first entry of its own term is the core's rule and not the
+//! range layer's, so the fault that trips it is the core's too.
 // D-NNN
 
 use std::collections::BTreeMap;
@@ -20,7 +19,8 @@ use std::time::Duration;
 
 use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
-use ananke_raft::core::Variants;
+use ananke_raft::client::Reply;
+use ananke_raft::core::{Variant, Variants};
 use ananke_shard::invariants::{Checker, Fold, STALL_BOUND, folded_for_moves};
 use ananke_shard::merge::Rule;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
@@ -28,6 +28,7 @@ use ananke_shard::variant::NodeVariants;
 use ananke_sim::merge::apart::apart;
 use ananke_sim::merge::behind::behind;
 use ananke_sim::merge::changed::changed;
+use ananke_sim::merge::early::early;
 use ananke_sim::merge::late::late_copy;
 use ananke_sim::merge::stalled::stalled;
 use ananke_sim::merge::unapplied::unapplied;
@@ -371,74 +372,94 @@ fn the_merges_checks_read_alike_on_the_sweep_with_a_change_while_frozen() {
     println!("merge folds: ChangeWhileFrozen, swept: {spoke:?}");
 }
 
-/// `records` with the word that the leader which took office at `office` has just taken a change of voters.
-fn with_a_change_taken_at(records: &[TraceRecord], office: usize) -> Records {
-    let TraceEvent::RaftLeader {
-        server,
-        range,
-        term,
-        ..
-    } = records[office].event
-    else {
-        panic!("no office at {office}");
-    };
-    let applied = records[..office]
-        .iter()
-        .rev()
-        .find_map(|record| match record.event {
-            TraceEvent::RaftApply {
-                server: by,
-                range: of,
-                index,
-                ..
-            } if (by, of) == (server, range) => Some(index),
-            _ => None,
-        });
-    let mut taken = records[office].clone();
-    taken.event = TraceEvent::RaftChangeAccepted {
-        range,
-        voters: vec![1, 2, 4],
-        applied: applied.unwrap_or(0),
-        term,
-    };
-    let mut with = records.to_vec();
-    with.insert(office + 1, taken);
-    with
-}
-
-/// Check 22's clause on a leader's first entry, and its other one at the same record where the range merges.
+/// Check 22's clause on a leader's first entry, on cores that take a change before they have applied one. The range
+/// is a plain one, or it is frozen and its leader has yet to learn it. The other clause is silent in both, since it
+/// goes by what the leader has shown, which is a live range.
 #[test]
 fn check_22_reads_alike_where_a_new_leader_takes_a_change_before_its_first_entry() {
     let seeds = compared();
-    let leads =
-        |record: &TraceRecord| matches!(record.event, TraceEvent::RaftLeader { range: LEFT, .. });
-    let live = agree("a change at a new leader, live", seeds, |seed| {
-        let records = unapplied(seed, RangeVariants::correct(), None).run.records;
-        let office = records.iter().position(leads).expect("somebody leads");
-        Some(with_a_change_taken_at(&records, office))
+    let at_once = Variants::from(Variant::ChangeBeforeFirstApply);
+    for (what, frozen) in [("a plain range", false), ("a range frozen unawares", true)] {
+        let named = agree(
+            &format!("ChangeBeforeFirstApply on {what}"),
+            seeds,
+            |seed| Some(early(seed, at_once, frozen).run.records),
+        );
+        let on = |fold| named.get(&fold).copied().unwrap_or(0) as u64;
+        assert_eq!(
+            [
+                on(Fold::ChangeAfterFirstApply),
+                on(Fold::ChangeWhileMerging)
+            ],
+            [seeds, 0],
+            "{what}"
+        );
+        let refused = sweep(seeds, |seed| refuses_in_time(seed, frozen));
+        let failed: Vec<&String> = refused
+            .iter()
+            .filter_map(|one| one.as_ref().err())
+            .collect();
+        println!(
+            "merge folds: {what}: a correct core was asked in time and refused on {} of {seeds}",
+            refused.iter().flatten().count()
+        );
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+}
+
+/// The same request to a correct core. It refuses, still in the office in which it was asked, with nothing of that
+/// term applied, and with the freeze in its log and not applied where the range has one.
+fn refuses_in_time(seed: u64, frozen: bool) -> Result<(), String> {
+    let shape = early(seed, Variants::default(), frozen);
+    let (run, server) = (&shape.run, shape.next);
+    (run.check()).map_err(|named| format!("seed {seed}: {named}"))?;
+    assert_eq!(shape.freeze.is_some(), frozen);
+    if !matches!(shape.answer, Some(Reply::NotLeader { .. })) {
+        return Err(format!("seed {seed}: it said {:?}", shape.answer));
+    }
+    let node = run.records[..shape.office].iter().rev().find_map(|record| {
+        matches!(record.event, TraceEvent::RaftLeader { range: RIGHT, term, .. } if term == shape.term)
+            .then_some(record.node)
     });
-    let merging = agree("a change at a new leader, merging", seeds, |seed| {
-        let shape = unapplied(seed, RangeVariants::correct(), None);
-        let records = shape.run.records;
-        // The office that begins with the attempt's `Merge` in the log and not applied.
-        let next = |record: &TraceRecord| {
-            matches!(record.event, TraceEvent::RaftLeader { server, range: LEFT, last_index, .. }
-                if server == shape.next && last_index >= shape.merge)
+    // What it knew by then, and whether it led on.
+    for (at, record) in run.records[..shape.said].iter().enumerate() {
+        let fault = match record.event {
+            TraceEvent::RaftApply {
+                server: by,
+                range: RIGHT,
+                index,
+                entry_term,
+                ..
+            } if by == server => {
+                entry_term >= shape.term || shape.freeze.is_some_and(|freeze| index >= freeze)
+            }
+            TraceEvent::RangeSubsumed { range: RIGHT, .. } => Some(record.node) == node,
+            TraceEvent::RaftTerm {
+                server: by,
+                range: RIGHT,
+                ..
+            } => by == server && at >= shape.office,
+            _ => false,
         };
-        let office = records.iter().position(next).expect("the next leader");
-        Some(with_a_change_taken_at(&records, office))
+        if fault {
+            return Err(format!("seed {seed}: asked too late: {:?}", record.event));
+        }
+    }
+    let had_it = |freeze| {
+        run.records[..shape.said].iter().any(|record| {
+            matches!(record.event, TraceEvent::RaftLeader { range: RIGHT, term, last_index, .. }
+                if term == shape.term && last_index >= freeze)
+        })
+    };
+    if shape.freeze.is_some_and(|freeze| !had_it(freeze)) {
+        return Err(format!("seed {seed}: the freeze is not in its log"));
+    }
+    let term = shape.term;
+    let took = run.records.iter().any(|record| {
+        matches!(record.event, TraceEvent::RaftChangeAccepted { range: RIGHT, term: of, .. } if of == term)
     });
-    let on = |spoke: &BTreeMap<Fold, usize>, fold| spoke.get(&fold).copied().unwrap_or(0) as u64;
-    let own = Fold::ChangeAfterFirstApply;
-    assert_eq!(
-        [on(&live, own), on(&merging, own)],
-        [seeds; 2],
-        "the first entry"
-    );
-    let state = Fold::ChangeWhileMerging;
-    assert_eq!(
-        [on(&live, state), on(&merging, state)],
-        [0, seeds],
-        "the state"
-    );
+    if took {
+        return Err(format!("seed {seed}: it took the change"));
+    }
+    Ok(())
 }
