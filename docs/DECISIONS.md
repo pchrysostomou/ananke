@@ -52499,7 +52499,8 @@ every seed, so the test prints its count and asserts that the two forms agree.
 check 22. It cannot. It lifts the range layer's refusal on a range that merges or is frozen. The refusal before a leader
 has applied an entry of its own term stands in the core, for every caller, and nothing lifted it. So no run of any stage
 had tripped the clause. `ChangeBeforeFirstApply` is a variant of the core that lifts this and nothing else. The core was
-so before D-158, which had one directed test of it and no variant.
+so before D-158, which had one directed test of it and no variant. It is not in `RAFT_AS_FOUND`, which is for decisions
+that move schedules: D-158 moved none of the forty hashes that it compared.
 
 In `merge/early.rs` an operator asks a server for a change of voters as soon as it is elected, while nothing of its term
 can commit. In one shape the range is a plain one. In the other it has been frozen, and the new leader has the freeze in
@@ -52549,8 +52550,8 @@ No older test of a merge sees the first of these faults: with it the 62 tests of
 ([52296501894](https://github.com/pchrysostomou/ananke/actions/runs/52296501894),
 [52298776404](https://github.com/pchrysostomou/ananke/actions/runs/52298776404)).
 
-**Rejected.** *Reading the other folds a second time here.* Those of Stages B to D have one reading, but for check 26 and
-the balance check. That is an issue of its own. *A record put into a correct run*, for check 22's clause: it shows that
+**Rejected.** *Reading the other folds a second time here.* Those of Stages B to D have one reading, and so has this stage's
+bound on a frozen range (§8). Check 26 and the balance check have a second one. That is an issue of its own. *A record put into a correct run*, for check 22's clause: it shows that
 the reading works, and not that a run can come to it. *Leaving the fence's fold as it was*, with a sentence in §8 that
 the merge's generation is the one §6 gives: the servers go by the one that the range has, and a check that asks for
 another says nothing about them.

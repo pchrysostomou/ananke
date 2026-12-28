@@ -4116,11 +4116,13 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
   `ChangeBeforeFirstApply`; check 13's question for a range that has merged against
   `JoinWithoutTheMerge`; check 9's on the fence of a merge against `MergeWithoutTheFence`;
   the bound on a stall against `EndedRangeStandsInTheWay`; the balance check against
-  `RebalancerIgnoresLeaders` (D-242); and check 19 as Stage C's question 2 settles. Each of
-  the merge's folds is held against a plain reading of its check over the whole run, which
-  shares no code with it, and both have to break at the same record (D-NNN). Of the folds of
-  Stages B to D, check 26 and the balance check alone have such a reading: the others are
-  compared with themselves over prefixes.
+  `RebalancerIgnoresLeaders` (D-242); and check 19 as Stage C's question 2 settles. Of
+  these, the folds on a merge are each held against a plain reading of their check over
+  the whole run, which shares no code with them, and both have to break at the same
+  record. The bound on a stall is read one way: the reading shows that the fold does not
+  speak too early (D-NNN). Check 26 and the balance check have a second reading of their
+  own. All other folds are compared with themselves over prefixes, and the bound on a
+  frozen range has one reading.
 - Every variant of Stages C and D still caught to its standard, and Phase 2's to Stage B's.
 - The devlog written.
 
