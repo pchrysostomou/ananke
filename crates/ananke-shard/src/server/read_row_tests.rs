@@ -1,7 +1,7 @@
 //! A row of reads at the real host, and a split that is applied while the row goes on (SHARD.md
 //! §3 and §4). What the loop itself does between two reads is in `node/tests/reads.rs`, whose host
 //! is a stand-in.
-// D-267
+// D-NNN
 
 use ananke_env::sim::TraceRecord;
 
@@ -133,7 +133,7 @@ fn row_with_a_split(variants: RangeVariants) -> Vec<(u64, Reply)> {
 /// reads before the split get their value, and each one after it is told that the range does not
 /// have the key any more. The pair: `ReadCheckAtReceiptOnly` is the host that asks only as a
 /// request comes. It answers those reads from the half that the range has given away.
-// D-267: a read is checked again when its turn comes. D-097: the read check.
+// D-NNN: a read is checked again when its turn comes. D-097: the read check.
 #[test]
 fn a_read_whose_turn_comes_after_a_split_is_sent_to_the_other_half() {
     let is_value = |reply: &Reply| matches!(reply, Reply::Outcome(Outcome::Value(Some(_))));

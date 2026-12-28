@@ -1,4 +1,4 @@
-//! When a server's loop steps its ticks (RAFT.md §1 and §3, D-215, D-267).
+//! When a server's loop steps its ticks (RAFT.md §1 and §3, D-215, D-NNN).
 //!
 //! The one-group server ([`crate::node`]) and the node of `ananke-shard` have one loop each,
 //! which steps one thing after another into the cores: a tick, a message, a request, an answer
@@ -42,7 +42,7 @@
 //! inbox. If one append among them waits the round waits as a whole, and with it the answers for
 //! the ranges that the node leads.
 //!
-//! **A read waits for the ticks that are due when its turn comes** (D-267). The loop serves every
+//! **A read waits for the ticks that are due when its turn comes** (D-NNN). The loop serves every
 //! read itself, from its engine, and that takes time. Reads come in rows: one event confirms
 //! several, or one event after another confirms one. If a row went on whatever is due, no range of
 //! the node would get a tick for as long. So the loop serves one read at a time. Before each it
@@ -68,7 +68,7 @@ pub struct Ticker {
     /// What the clock read after the loop had last taken an append.
     append: Instant,
     /// What the clock read when the turn of the read that waits came, if one waits.
-    // D-267: a tick that is due goes before the next read.
+    // D-NNN: a tick that is due goes before the next read.
     read: Option<Instant>,
     /// Whether late ticks go first: not under [`Variant::LateTicksAfterMessages`].
     late_first: bool,
@@ -117,13 +117,13 @@ impl Ticker {
 
     /// A read waits to be served. Its turn comes now, if it has not come before: `now` reads the
     /// clock for it, once however many ticks go first.
-    // D-267: a tick that is due goes before the next read.
+    // D-NNN: a tick that is due goes before the next read.
     pub fn read_waits(&mut self, now: impl FnOnce() -> Instant) {
         self.read.get_or_insert_with(now);
     }
 
     /// The loop serves the read whose turn it was. The next one has a turn of its own.
-    // D-267: a tick that is due goes before the next read.
+    // D-NNN: a tick that is due goes before the next read.
     pub fn read_goes(&mut self) {
         self.read = None;
     }
@@ -265,7 +265,7 @@ mod tests {
     /// Every tick that is due when a read's turn comes goes before that read, the last one too.
     /// The clock is read once for a turn. What falls due while those ticks are stepped goes before
     /// the next read, so the reads go on also if a tick takes longer to step than a tick is long.
-    // D-267
+    // D-NNN
     #[test]
     fn every_tick_that_is_due_goes_before_a_read_and_the_reads_go_on() {
         let mut ticker = Ticker::new(at(0), TICK, Variants::correct());

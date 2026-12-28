@@ -50344,7 +50344,7 @@ The four new tests have their rows in the shard list. Each ran alone at 1,000 se
 - *A write of the log that fails* (#425) leaves a hole in its numbers, and the open after it takes that for damage. It needs a disk that
   refuses a write.
 
-## D-267 — A tick that is due goes before the next read (RAFT.md §3, SHARD.md §4, issue #380; after D-215 and D-028)
+## D-NNN — A tick that is due goes before the next read (RAFT.md §3, SHARD.md §4, issue #380; after D-215 and D-028)
 
 **Decided 2026-12-28** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
@@ -50429,4 +50429,4 @@ With the variant on, 18,400 runs, 200 seeds of each of 92 families, are the base
 
 ---
 
-_Next entry: D-268. Add one before implementing anything not covered above._
+_Next entry: D-267. Add one before implementing anything not covered above._

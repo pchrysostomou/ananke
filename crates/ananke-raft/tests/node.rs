@@ -669,7 +669,7 @@ enum Did {
     Deposed,
 }
 
-/// A row of reads at server 1, which leads three (D-267).
+/// A row of reads at server 1, which leads three (D-NNN).
 struct RowOfReads {
     /// When the core confirmed the first read. Every tick that was due by then is stepped.
     began: Instant,
@@ -803,7 +803,7 @@ impl RowOfReads {
 /// after it fell due, whether one event has confirmed the reads or each came by itself. The pair:
 /// `ReadsBeforeADueTick` is the server as built. It steps no tick within a row that one event has
 /// confirmed. Where each read is an event of its own the lot says which goes first.
-// D-267: a tick that is due goes before the next read.
+// D-NNN: a tick that is due goes before the next read.
 #[test]
 fn a_server_steps_the_ticks_that_are_due_before_each_read_of_a_row() {
     for at_once in [true, false] {
@@ -831,10 +831,10 @@ fn a_server_steps_the_ticks_that_are_due_before_each_read_of_a_row() {
 
 /// A tick between two reads that one event has confirmed ends the office. The followers answer
 /// every heartbeat, but their answers wait behind the row, and this row is longer than two
-/// windows of check quorum: sixty reads of 4 ms each. The reads whose turn comes after that tick are given up: the server
-/// answers them as it does those that its core still holds when an office ends, and serves none.
-/// The server as built steps no tick within the row, so it serves them all.
-// D-267: a read is checked again when its turn comes.
+/// windows of check quorum: sixty reads of 4 ms each. The reads whose turn comes after that tick
+/// are given up: the server answers them as it does those that its core still holds when an office
+/// ends, and serves none. The server as built steps no tick within the row, so it serves them all.
+// D-NNN: a read is checked again when its turn comes.
 #[test]
 fn a_server_gives_up_the_reads_whose_turn_comes_after_its_office_ended() {
     for seed in 0..20 {

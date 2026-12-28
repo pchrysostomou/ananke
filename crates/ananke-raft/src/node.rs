@@ -1082,7 +1082,7 @@ async fn incarnation<E: Environment>(
     // What the loop has taken from its inbox and steps next.
     let mut taken = None;
     let next = loop {
-        // D-267: a tick that is due goes before the next read, and the reads that are confirmed
+        // D-NNN: a tick that is due goes before the next read, and the reads that are confirmed
         // before the next event.
         if !node.confirmed.is_empty() {
             ticker.read_waits(|| env.clock().now());
@@ -2626,7 +2626,7 @@ struct Server<E: Environment> {
     next_read: u64,
     /// The reads that the core has confirmed and that wait for their turn in the loop, in the
     /// order in which it confirmed them. It is empty whenever the loop takes an event.
-    // D-267: a tick that is due goes before the next read.
+    // D-NNN: a tick that is due goes before the next read.
     confirmed: VecDeque<Confirmed>,
     /// A take is with the `apply` task: a stream that finds no usable version
     /// meanwhile waits for it rather than asking for another (D-043).
@@ -2638,7 +2638,7 @@ struct Server<E: Environment> {
 }
 
 /// A read that the core has confirmed ([`Output::ReadReady`]) and that is not served yet.
-// D-267
+// D-NNN
 struct Confirmed {
     id: u64,
     index: Index,
@@ -2681,7 +2681,7 @@ impl<E: Environment> Server<E> {
     /// Serves the read whose turn has come, if this server still leads. A tick that went before it
     /// can have ended the office. The read is answered then as the core answers those that it
     /// still holds when its office ends, confirmed or not: the client asks the next leader.
-    // D-267: a tick that is due goes before the next read.
+    // D-NNN: a tick that is due goes before the next read.
     async fn serve_in_turn(&mut self, core: &Raft, read: Confirmed) -> io::Result<()> {
         if core.role() == Role::Leader {
             return self.serve_read(read).await;
@@ -2820,7 +2820,7 @@ impl<E: Environment> Server<E> {
                 }
                 Output::Apply { through } => self.apply_through(core, through),
                 Output::Rejected { .. } => {}
-                // D-267: a tick that is due goes before the next read.
+                // D-NNN: a tick that is due goes before the next read.
                 Output::ReadReady { id, index, lease } => {
                     let read = Confirmed {
                         id,

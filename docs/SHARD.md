@@ -526,7 +526,7 @@ groups (Q2, Q14):
   stands still for a removal, a merge or an install. If the node does not lead it, or the
   range stands still, the read is given up, as `ReadDropped` gives one up. The host looks up
   the descriptor at that turn too, so a split applied meanwhile answers `RangeMismatch` (§3).
-  All other messages wait for the end of the row, as they always did (D-267).
+  All other messages wait for the end of the row, as they always did (D-NNN).
 
   A message for a core whose persist is outstanding is still taken from the inbox, and
   is held for that core, counted against the node's byte bound (Q14); a tick that

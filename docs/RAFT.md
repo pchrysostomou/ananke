@@ -1089,7 +1089,7 @@ waits in the inbox for the next:
   (§1, D-215). It serves each read that the core has confirmed itself, one at a time, behind the
   other outputs of the event that confirmed it, and before it takes the next event. Before each
   it steps every tick that was due when that read's turn came. It then asks once more whether it
-  leads, and gives the read up if a tick has ended its office (D-267). It stamps a decision time
+  leads, and gives the read up if a tick has ended its office (D-NNN). It stamps a decision time
   before each step of the core and traces the step's events with it once they are durable (§2,
   D-047).
 
@@ -1342,7 +1342,7 @@ no known-buggy variant: its crash test,
 | `TakesWhileItStreams` | §1: a leader takes no snapshot while it streams the last one, nor compacts past it, up to four thresholds (D-250); the variant does both, the core as built before | tests of the cores, `crates/ananke-raft/tests/snapshot.rs`: the entry that a fed server needs next is not in the leader's log. The sweeps see it as time alone: on 3 of 50,000 seeds of the membership scenario the servers that join were fed one snapshot after another until its driver stopped | a server whose install lasts longer than the leader needs for `snapshot_threshold` entries |
 | `WritesDuringAHandOver` | §1: a leader takes no new write while it hands over (D-250); the variant takes them, the core as built before | tests of the cores, `crates/ananke-raft/tests/hand_over.rs`: the leader appends a write after the operator's request. It breaks no safety and no liveness check of the sweeps | a write between the leader's last append to the server that is to take over and that server's vote request |
 | `StreamBeginsAnywhere` | §1: a stream begins with its format record, and its files come in one order (D-254); at the variant's receiver any file begins a stream, and between two files it takes any that it lacks, the server as built before | tests of the snapshot path, `crates/ananke-raft/tests/retaken.rs`: the leader and the receiver answer each other with one place for ever. The liveness check of the raft sweep caught it on one seed of 10,000 | a first chunk of a later file that was sent before the stream was started over, and comes after it |
-| `ReadsBeforeADueTick` | §3: a tick that is due goes before the next read (D-267); the variant's loop serves every read that an event confirms before it steps a tick, as both servers did before | directed runs of both loops: `crates/ananke-raft/tests/node.rs`, `crates/ananke-shard/src/node/tests/reads.rs`. No check of a sweep names it: no answer is wrong, a node's timers are only late | a row of reads that lasts longer than a tick |
+| `ReadsBeforeADueTick` | §3: a tick that is due goes before the next read (D-NNN); the variant's loop serves every read that an event confirms before it steps a tick, as both servers did before | directed runs of both loops: `crates/ananke-raft/tests/node.rs`, `crates/ananke-shard/src/node/tests/reads.rs`. No check of a sweep names it: no answer is wrong, a node's timers are only late | a row of reads that lasts longer than a tick |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

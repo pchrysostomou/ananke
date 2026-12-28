@@ -1,4 +1,4 @@
-//! A row of reads and the ticks that fall due while it goes on (D-267, #380).
+//! A row of reads and the ticks that fall due while it goes on (D-NNN, #380).
 //!
 //! One range with three voters, which this node leads. The two peers are real cores that the
 //! mock host steps as a frame leaves, so that the office, its lease and its check quorum are the
@@ -334,7 +334,7 @@ fn over_three_ticks(at_once: bool) -> Row {
 /// fell due, whether one event confirmed the reads or each came by itself. The reads keep their
 /// order and each is served. The node as built steps no tick within a row that one event
 /// confirmed, and lets the lot say where each read is an event of its own.
-// D-267
+// D-NNN
 #[test]
 fn every_tick_that_is_due_is_stepped_before_the_next_read() {
     for at_once in [true, false] {
@@ -368,7 +368,7 @@ fn every_tick_that_is_due_is_stepped_before_the_next_read() {
 /// A tick between two reads that one event confirmed ends the office, since no peer answers any
 /// more. The reads whose turn comes after it are given up, as those are that the core still
 /// holds, and none of them is served.
-// D-267
+// D-NNN
 #[test]
 fn a_read_whose_turn_comes_after_the_office_ended_is_given_up() {
     let row = Row {
@@ -406,7 +406,7 @@ fn a_read_whose_turn_comes_after_the_office_ended_is_given_up() {
 /// The range is held for its removal in the event that confirmed the reads, behind them. When
 /// their turn comes another task may have taken its keys away, so none is served. The node as
 /// built served them before it came to the hold.
-// D-267
+// D-NNN
 #[test]
 fn a_read_whose_turn_comes_when_its_range_stands_still_is_given_up() {
     let row = Row {

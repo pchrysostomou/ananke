@@ -148,7 +148,7 @@ pub trait Host {
     ) -> Boxed<'_, io::Result<()>>;
 
     /// A read this server will not serve: it stopped leading first, or the range stands still when
-    /// the read's turn comes (D-267).
+    /// the read's turn comes (D-NNN).
     fn read_dropped(&self, range: RangeId, id: u64) -> Boxed<'_, ()>;
 
     /// A proposal or a read refused because this server is not `range`'s leader.
@@ -507,12 +507,12 @@ pub struct Node<E: Environment, H: Host> {
     returns: Returns,
     /// The reads that the cores have confirmed and that wait for their turn in the loop, in the
     /// order in which they were confirmed. It is empty whenever the loop takes an event.
-    // D-267: a tick that is due goes before the next read.
+    // D-NNN: a tick that is due goes before the next read.
     confirmed: VecDeque<Confirmed>,
 }
 
 /// A read that its range's core has confirmed ([`Output::ReadReady`]) and that is not served yet.
-// D-267
+// D-NNN
 #[derive(Clone, Copy, Debug)]
 struct Confirmed {
     range: RangeId,
@@ -593,7 +593,7 @@ impl<E: Environment, H: Host> Node<E, H> {
     ///
     /// The task serves every read itself, one at a time. The reads that an event confirms are
     /// served before the next event is taken, and each waits for the ticks that were due when its
-    /// turn came (D-267).
+    /// turn came (D-NNN).
     ///
     /// # Errors
     ///
@@ -605,7 +605,7 @@ impl<E: Environment, H: Host> Node<E, H> {
         // What the task has taken and steps next.
         let mut taken = None;
         loop {
-            // D-267: a tick that is due goes before the next read, and the reads that are confirmed
+            // D-NNN: a tick that is due goes before the next read, and the reads that are confirmed
             // before the next event.
             if !self.confirmed.is_empty() {
                 ticker.read_waits(|| self.env.clock().now());
@@ -1264,7 +1264,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                 });
             }
             Output::Rejected { leader } => self.host.rejected(range, leader),
-            // D-267: a tick that is due goes before the next read.
+            // D-NNN: a tick that is due goes before the next read.
             Output::ReadReady { id, index, lease } => {
                 let read = Confirmed {
                     range,
@@ -1357,7 +1357,7 @@ impl<E: Environment, H: Host> Node<E, H> {
     /// answered then as the core answers those that it still holds when its office ends,
     /// confirmed or not: the client asks the next leader. What a split has made of the range the
     /// host looks up as it serves the read ([`Host::read_ready`]), for this one as for every other.
-    // D-267: a tick that is due goes before the next read.
+    // D-NNN: a tick that is due goes before the next read.
     async fn serve_in_turn(&mut self, read: Confirmed) -> io::Result<()> {
         let core = self.cores.core(read.range);
         let leads = core.is_some_and(|core| core.role() == Role::Leader);
@@ -1702,7 +1702,7 @@ mod tests {
     use crate::frame::decode;
     use crate::round::Stamps;
 
-    // D-267
+    // D-NNN
     mod reads;
 
     const R1: RangeId = RangeId(1);
@@ -4232,7 +4232,7 @@ mod tests {
                     .await
                     .expect("no act here fails");
                 }
-                // D-267: a read waits for its turn in the loop, behind the step's other outputs.
+                // D-NNN: a read waits for its turn in the loop, behind the step's other outputs.
                 while let Some(read) = node.confirmed.pop_front() {
                     node.serve_read(read).await.expect("no read here fails");
                 }
