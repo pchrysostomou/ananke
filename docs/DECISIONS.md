@@ -52249,13 +52249,16 @@ wrong clocks, and no range of it ever ended.
    nodes, and with this rule no two moves meet on one range there.
 3. *What a merge owes is asked of every such run:* check 12, check 22's clause on a merge, the rule on who may end an attempt, and the run's
    half of the order of the bounds (point 4).
-4. *A freeze ends 2.26 s after the last heal at the latest* (`FREE_WITHIN`, `over_after_the_heal`). Nobody can write to a frozen range, so a
-   freeze without an end has to be named as that and not only as a late write. One wait of a leader is a second of its clock, and it begins with
-   that leader's election. So the worst case is a node that leads both ranges and goes down as the last fault heals. That was measured
-   on 1,000 seeds (52261757033): with each merge given up at its freeze and the last heal moved there, a correct run let the range go 1.80 s after
-   the heal at the latest, by the clock that it needs. Where the attempt goes on and its leader is lost 1 ms behind the freeze it was 1.34 s. The
-   bound is a quarter more than the longest. It was 1.25 s at first, by reasoning alone, and 29 of 124 such freezes
-   passed that (52258164207).
+4. *A freeze ends 2.82 s after the last heal at the latest* (`FREE_WITHIN`, `over_after_the_heal`). Nobody can write to a frozen range, so a
+   freeze without an end has to be named as that and not only as a late write. One wait of a leader is a second of its clock. It begins with
+   that leader's election, or with the first entry of its own term that it applies, where it goes on with an attempt (D-281). It was measured
+   on 1,000 seeds of the tree on which this entry lands, with the last heal moved to the worst moment (52296561539). With each merge given up
+   at its freeze, and the node that leads both ranges down as the last fault heals, a correct run let the range go 2.04 s after the heal at
+   the latest, by the clock that it needs. Where the attempt goes on and its leader is lost 1 ms behind the freeze it was 2.25 s on seed 432,
+   and 1.51 s on the next. On seed 432 two of the three voters of the frozen range hold no replica of it at the heal and are fed first. Its
+   leader steps down twice meanwhile, leads for good 1.24 s after the heal, and waits its second then. The bound is a quarter more than the
+   longest. On the tree before D-278, D-279 and D-281 the two were 1.80 s and 1.34 s (52261757033), and the bound was 2.26 s. It was 1.25 s
+   at first, by reasoning alone, and 29 of 124 such freezes passed that (52258164207).
 5. *Which clock counts* (`sim/raft/slow_clock.rs`, after D-268). On a quarter of the seeds one server's clock runs at a quarter to a third of
    the true rate, and both waits of a merge go by a server's own clock. So the time counts by the clock of the leader that has to act: the left
    range's while the attempt is open, for nobody else can end it, and the frozen range's from then on, who asks what became of it. Where that
@@ -52334,7 +52337,7 @@ at most: that network loses nothing.
 **Not judged**
 - A freeze or a write that has time left when a check stopped the run. The write bound is asked under the uniform policy alone (D-016), and so a
   run goes on for a write only under that one. For a freeze it goes on under every policy: seed 411 under `MergeNotResumed` ends 2.2 s after the
-  heal under another one, 60 ms before the time of its freeze does, and would be let through.
+  heal under another one, 620 ms before the time of its freeze does, and would be let through.
 - A freeze that was never let go, where the right range lost the data of a majority of its replicas, or the left one did and the attempt is
   open. Seed 820 of an older draw was one of the first kind: two of three replicas gone. The sweep prints the seeds of each kind,
   and on 1,000 seeds there is none of either.

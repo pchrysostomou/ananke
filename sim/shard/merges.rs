@@ -92,11 +92,13 @@ pub const OVER_WITHIN: Duration = Duration::from_secs(4);
 /// its own, from its election on, before it asks what became of it. So this is time by the clock of the one that
 /// has to act. The two seconds in which each key has to take a write do not count for a key while it is frozen,
 /// and begin at the thaw.
-// D-280: measured on 1,000 seeds, with each merge given up at its freeze and the node that leads both ranges
-// down as the last fault heals. By the clock that it needs the longest freeze ended 1.80 s after the heal: two
-// elections, the second of the wait and the ask. This is a quarter more. As the sweep draws its merges no freeze
-// of seeds 0 to 999 outlasts the last heal.
-pub const FREE_WITHIN: Duration = Duration::from_millis(2260);
+// D-280: measured on 1,000 seeds, with the last heal moved to the worst moment. With each merge given up at its
+// freeze and the node that leads both ranges down as the last fault heals the longest freeze ended 2.04 s after
+// the heal, by the clock that it needs: elections, the second of the wait and the ask. Where the attempt went on
+// and its leader was lost behind the freeze it was 2.25 s, on a seed where two of the frozen range's three
+// voters held no replica of it at the heal (52296561539). This is a quarter more. As the sweep draws its merges
+// no freeze of seeds 0 to 999 outlasts the last heal.
+pub const FREE_WITHIN: Duration = Duration::from_millis(2820);
 
 /// One drawn merge, as numbers that the operator reads when it fires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

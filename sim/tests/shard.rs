@@ -1940,7 +1940,7 @@ fn a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharde
 // D-280
 #[test]
 fn a_leader_that_leaves_an_attempt_alone_is_caught_by_the_bound_on_a_freeze_on_the_sharded_sweep() {
-    let words = "a freeze ends 2.26s after that at the latest";
+    let words = "a freeze ends 2.82s after that at the latest";
     caught_beside_a_merge(
         RangeVariant::MergeNotResumed,
         "the bound on a freeze",
@@ -1949,7 +1949,7 @@ fn a_leader_that_leaves_an_attempt_alone_is_caught_by_the_bound_on_a_freeze_on_t
 }
 
 /// A freeze has its time under every policy, so a run goes on for one under every policy too. Seed 411 has a policy
-/// that is not the uniform one. Its run would end 60 ms before the time of a freeze that a leader left alone, and
+/// that is not the uniform one. Its run would end 620 ms before the time of a freeze that a leader left alone, and
 /// nobody would ask for that freeze's end.
 ///
 /// The seed runs as it was found, before D-277 and D-278: the operator adds a node without a look at its record,
@@ -1973,7 +1973,7 @@ fn seed_411_a_run_goes_on_for_a_freeze_whatever_its_policy_is() {
     );
     let why = report.check().expect_err("the freeze never ends");
     assert!(
-        why.contains("a freeze ends 2.26s after that at the latest"),
+        why.contains("a freeze ends 2.82s after that at the latest"),
         "{why}"
     );
 }
