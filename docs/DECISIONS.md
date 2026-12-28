@@ -52282,13 +52282,14 @@ wrong clocks, and no range of it ever ended.
    holds its trace twice while it goes on, as every run with a slow clock does. `few_went_on` counts the two reasons apart: for a slow clock
    two and one in 250 seeds as before, for a freeze one and three in 1,000. No freeze of 1,000 seeds outlasts the last heal, and that says with
    95 in 100 that fewer than three in 1,000 do. More would say that the draw's rule in point 1 fails.
-8. *Three sentences for the check K3* (D-195), which holds a write to its number. A frozen range refuses at the generation that the write named and
+8. *Three steps that the check K3 has to know* (D-195), which holds a write to its number. A frozen range refuses at the generation that the write named and
    still holds the key, so the write goes back to the same server under its number. A server whose range has ended names the left one, at a
    higher generation, with the key: then the write takes a new number there. And a replica that has not come to the merge yet has an older
    descriptor than the write names. It holds the key once it has caught up, so its refusal is not final (D-267), and the client takes the write
    to the next voter under the same number, or back to that replica where it is still frozen. K3 took that refusal for one that ends the write.
    No seed of 1,000 had shown it before this tree; on it seed 479 does (52296391816). A node without a replica refused the write, and then server
-   5, whose replica of range 2 stood at generation 4 where the write named 6. The next try there was done.
+   5, whose replica of range 2 stood at generation 4 where the write named 6. The client went on to server 2 and from there to server 5 again,
+   which had caught up and proposed the write.
 9. *A joiner that a bare change brought is explained by that change*, for no move of the driver names it, but not where the range
    refused the change (`Asked::may_have_taken`). The change stands in the run where its operator's clock, which may be a wrong one, showed the
    time at which it went out. It did where the last answer is a refusal or a mismatch that names the range, every

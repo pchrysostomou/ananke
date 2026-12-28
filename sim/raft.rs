@@ -722,7 +722,8 @@ fn lags_behind(descriptors: &[Named], (range, generation, key): (u64, u64, &Byte
 ///   one if every send of the old one went to that server, and sends nothing more otherwise. The third
 ///   is of a replica that lags behind the merge which gave its range the key (`lags_behind`). It ends
 ///   nothing: the write goes on under its number and its range, to the next voter, or back to that
-///   server where the range is still frozen there. Which of the two it has to be is not asked.
+///   server where the range is still frozen there. Which of the two it has to be is not asked. That
+///   server too can have no replica by then, and then the number ends as above.
 ///
 /// A replica's `NotLeader` leaves no record of the client's, and K3 is not asked at it: a
 /// write that follows one after such a refusal breaks nothing here. A get, which moves on
@@ -826,6 +827,7 @@ pub fn writes_keep_their_seq(records: &[TraceRecord]) -> Result<(), String> {
                     }
                     // D-280: it holds the key once it has caught up, and the write goes on.
                     if lags_behind(descriptors, (range, generation, key)) {
+                        under.for_now = true;
                         continue;
                     }
                     if let Some(held) = held.get_mut(&write) {
@@ -22625,11 +22627,19 @@ mod refusers {
     /// The K3 read off the trace where the range of a write that went back has ended (D-259): its server has
     /// no replica any more, and names the range that took it in. The number ends if nobody else had it. It
     /// does not where another server had it, where no replica had refused it before, where the answer names
-    /// no range that holds the key, or an old one, and where a node with no replica had refused it before.
+    /// no range that holds the key, or an old one, and where a node with no replica had refused it before. All
+    /// of this holds as well where the replica lagged when it refused the write (generation 0).
     // D-280
     #[test]
     fn the_trace_ends_a_writes_number_where_the_server_it_went_back_to_took_its_range_in() {
-        let for_now = || refused_by(0, &[(2, 1, true)]);
+        for own in [1, 0] {
+            ends_where_its_range_was_taken_in(own);
+        }
+    }
+
+    /// That for a write that a replica at generation `own` refused for now.
+    fn ends_where_its_range_was_taken_in(own: u64) {
+        let for_now = || refused_by(0, &[(2, own, true)]);
         let ended = || refused_by(0, &[(3, 2, true)]);
         let on = || send(1, 1, 3, 0);
         let went_on = [
@@ -22659,7 +22669,7 @@ mod refusers {
             ("a node with no replica refused it before", unheld_before),
         ] {
             let told = writes_keep_their_seq(&records).expect_err(why);
-            assert!(told.contains("keeps its number"), "{why}: {told}");
+            assert!(told.contains("keeps its number"), "{why}, {own}: {told}");
         }
     }
 
@@ -23324,6 +23334,52 @@ mod refusers {
             },
             ..descriptor(ASKED, &[1, 2, 3])
         }
+    }
+
+    /// A replica that lags and is still frozen refuses a put, which goes back to it. By then its server has
+    /// none and names the range that took it in. Every send of the put went to that server, so the client goes on
+    /// there under a new number.
+    // D-280
+    #[test]
+    fn a_put_goes_on_behind_a_replica_that_lagged_until_its_range_ended() {
+        fn into() -> RangeDescriptor {
+            RangeDescriptor {
+                range: RangeId(3),
+                generation: 3,
+                ..descriptor(ASKED, &[1, 2, 3])
+            }
+        }
+        fn answers(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let behind = RangeDescriptor {
+                generation: 1,
+                ..frozen()
+            };
+            let says = |descriptor: RangeDescriptor| Reply::RangeMismatch {
+                descriptors: vec![descriptor.encode()],
+            };
+            let reply = match (server, nth) {
+                (4, _) => Reply::Outcome(Outcome::Value(Some(into().encode()))),
+                (2, 0) => says(behind),
+                (2, 1) => says(into()),
+                _ => Reply::Outcome(Outcome::Done),
+            };
+            vec![(0, reply)]
+        }
+        let meta = ananke_shard::system::META_RANGE;
+        let mut cache = holding_the_range(None);
+        cache.learn(&RangeDescriptor {
+            range: meta,
+            start: Bytes::new(),
+            end: Bytes::from_static(b"\x01"),
+            ..descriptor(ASKED, &[4])
+        });
+        cache.set_hint(meta, ServerId(4));
+        let (records, counted) = client_from(7, cache, answers, vec![put_first_to(2)]);
+        let sent = sends(&records);
+        assert_eq!(sent[..2], [(0, ASKED, 2), (0, ASKED, 2)]);
+        assert_eq!((sent[2].0, sent[2].1, sent.len()), (1, 3, 3));
+        assert_eq!((counted.completed, counted.abandoned), (1, 0));
+        assert_eq!(writes_keep_their_seq(&records), Ok(()));
     }
 
     /// **A frozen range** (SHARD.md §6): the client waits for [`REFUSED_WAIT`]. Then a put goes back
