@@ -50457,10 +50457,11 @@ D-266's test `a_sync_that_fails_covers_no_record` held the old rule, that the ne
   synced and not cut. It is red without the sync, and with one that writes nothing again (run 52188131610), as the test on a real file is
   (run 52185209978).
 - *Nothing else moved.* The base 5ec5a847 and this change give the same trace, record for record, in all 97 families of 200 seeds, 19,400 runs
-  (runs 52187264335 and 52187896547 of the base, 52188633051).
+  (runs 52187264335 and 52187896547 of the base, 52188633051). The test files of the engine, the log, one group, the re-seed and the
+  node are green at 1,000 seeds with every sweep whole, 199 tests (run 52190361388).
 
 **Not covered**
-- A server whose apply failed goes on leading and applies nothing until its next append (#@APPLY@). That is older than this entry.
+- A server whose apply failed goes on leading and applies nothing until its next append (#432). That is older than this entry.
 - A crash in the middle of a server's first mark leaves a marker that reads as a lost store (#431).
 - The simulator's directories are durable at once, so no run shows the loss of a new directory's name. The test counts syncs.
 - No real disk was made to fail. That a failed sync can leave a page out of the next one is taken from how operating systems behave.
