@@ -775,11 +775,14 @@ impl Run {
     }
 
     /// What the windows of the balance check follow: the instant that is `bound` before the end of
-    /// [`FILLING`], the sixth node's record and the word that a node is to go.
+    /// [`FILLING`], the sixth node's record and the word that a node is to go. A cluster that is filled sooner
+    /// gets its sixth node before that instant. The instant then stands where the second phase begins, for a
+    /// change that came after the record would end the record's window before it opens.
     fn changes(&self, bound: Duration) -> [After; 3] {
         let began = Instant::ZERO + WAIT + FILLING.saturating_sub(bound);
+        let joins = self.phases.get(1).map_or(began, |phase| phase.began);
         [
-            After::Instant(began),
+            After::Instant(began.min(joins)),
             After::Added(ALL),
             After::Removed(self.leaver),
         ]
