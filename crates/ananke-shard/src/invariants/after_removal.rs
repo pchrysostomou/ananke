@@ -7,8 +7,9 @@
 //!
 //! **A replica ends** with
 //! - its `RangeRemoved`, whatever the cause;
-//! - a start of its node that restates the others and not this one. A crash can cut the record of a
-//!   deletion that is durable (D-167);
+//! - a start of its node that neither recovers it nor names it. A crash can cut the record of a
+//!   deletion that is durable (D-167). A start recovers a replica without naming it where that has no
+//!   descriptor yet (D-107): its store was given up, it came back empty, and its leader feeds it;
 //! - the refusal of its node's store, which ends every replica there.
 //!
 //! **One begins** with
@@ -60,6 +61,8 @@ impl Gap {
 pub struct AfterRemoval {
     /// The ranges of which each node has a replica.
     held: Map<u64, Set<u64>>,
+    /// Those that each node has recovered since it last crashed or its store was refused.
+    recovered: Map<u64, Set<u64>>,
     /// By node and range, each time without a replica since the first one went. An apply can be as old as
     /// an earlier one.
     gaps: Map<(u64, u64), Vec<Gap>>,
@@ -78,15 +81,26 @@ impl AfterRemoval {
                 range,
                 taken: false,
                 ..
-            }
-            | TraceEvent::RaftRecovered { range, .. } => {
+            } => {
                 if let Some(node) = node {
                     self.begins(node, *range, record.decided);
                 }
             }
+            TraceEvent::RaftRecovered { range, .. } => {
+                let Some(node) = node else { return };
+                self.recovered.entry(node).or_default().insert(*range);
+                self.begins(node, *range, record.decided);
+            }
+            TraceEvent::NodeCrashed { node } => {
+                self.recovered.remove(&u64::from(node.get()));
+            }
             TraceEvent::RangesRestated { ranges, .. } => {
                 let Some(node) = node else { return };
-                let left_out = self.ranges_of(node, |range| ranges.binary_search(range).is_err());
+                let recovered = self.recovered.get(&node);
+                let left_out = self.ranges_of(node, |range| {
+                    let came = recovered.is_some_and(|recovered| recovered.contains(range));
+                    !came && ranges.binary_search(range).is_err()
+                });
                 for range in left_out {
                     self.ends(node, range, record.at, "a start did not state it");
                 }
@@ -100,6 +114,7 @@ impl AfterRemoval {
                 }
             }
             TraceEvent::RaftRefused { server, .. } => {
+                self.recovered.remove(server);
                 for range in self.ranges_of(*server, |_| true) {
                     self.ends(*server, range, record.at, "the node's store was refused");
                 }

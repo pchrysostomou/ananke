@@ -110,15 +110,40 @@ fn a_node_does_nothing_for_a_range_between_two_replicas_of_it() {
     }
 }
 
+fn crashed(node: u64) -> TraceRecord {
+    let own = NodeId::new(u32::try_from(node).expect("small"));
+    record(node, TraceEvent::NodeCrashed { node: own })
+}
+
+/// A start that recovers a replica and does not name it has it all the same: one without a descriptor. What the
+/// node recovered before it crashed, or before its store was refused, does not count, nor does what another node
+/// recovers, or this one of another range.
+#[test]
+fn a_start_has_what_it_recovers_and_does_not_name() {
+    for did in served() {
+        for before in [crashed(1), refused(1)] {
+            let start = [recovered(1, 5, 0), restated(1, &[6]), did.clone()];
+            let right = [&[made(1, 5), before.clone()], &start[..]].concat();
+            assert_eq!(verdict(&in_order(&right)), Ok(()));
+            for not_this in [recovered(2, 5, 0), recovered(1, 6, 0)] {
+                let wrong = [
+                    made(1, 5),
+                    recovered(1, 5, 7),
+                    before.clone(),
+                    not_this,
+                    restated(1, &[6]),
+                    did.clone(),
+                ];
+                verdict(&in_order(&wrong)).expect_err("this start has none");
+            }
+        }
+    }
+}
+
 /// A placeholder has no state, and a snapshot that is taken makes none. A crash alone ends no replica.
 #[test]
 fn nothing_else_begins_or_ends_a_replica() {
-    let crash = record(
-        1,
-        TraceEvent::NodeCrashed {
-            node: NodeId::new(1),
-        },
-    );
+    let crash = crashed(1);
     let placeholder = record(1, TraceEvent::RangeReplicaCreated { range: 5 });
     for did in served() {
         for not_one in [placeholder.clone(), installed(1, 5, true), crash.clone()] {
@@ -164,7 +189,7 @@ fn both_forms_of_the_clause_agree_on_drawn_lists() {
         let mut records = Vec::new();
         for _ in 0..14 {
             let (node, range) = (1 + draw(2), 5 + draw(2));
-            records.push(match draw(9) {
+            records.push(match draw(10) {
                 0 => made(node, range),
                 1 => installed(node, range, false),
                 2 => recovered(node, range, 7),
@@ -172,6 +197,7 @@ fn both_forms_of_the_clause_agree_on_drawn_lists() {
                 4 => refused(node),
                 5 | 6 => removed(node, range),
                 7 => applied(node, range, 7, b"k", ApplyEffect::Applied),
+                8 => crashed(node),
                 _ => read(node, range, b"k", 7),
             });
         }

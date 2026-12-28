@@ -52489,9 +52489,12 @@ nodes had done it.
 
 **What is decided.** From the end of its replica of a range until it has one again, a node traces no apply and no read
 of that range.
-- A replica **ends** with its `RangeRemoved`, whatever the cause; with a start of its node that names the others and not
-  this one, since a crash can cut the record of a deletion that is durable (D-167); and with the refusal of its node's
-  store, which ends all of them.
+- A replica **ends** with its `RangeRemoved`, whatever the cause; with a start of its node that neither recovers it nor
+  names it, since a crash can cut the record of a deletion that is durable (D-167); and with the refusal of its node's
+  store, which ends all of them. A start recovers a replica and does not name it where that has no descriptor yet
+  (D-107): its store was given up, and its leader feeds it from the log's first entry. The clause took such a replica for
+  one that has gone, on every seed of three runs of a split
+  ([52303254975](https://github.com/pchrysostomou/ananke/actions/runs/52303254975), red by them and by pins of its base).
 - One **begins** with its `RangeCreated`, with an install, with its `RaftRecovered`, and with a start that names it, since a
   crash can cut the record of its creation (D-187). A placeholder is none, and a crash alone ends none.
 - What counts is when the apply or the read was **decided** (D-047). An apply is traced once it is durable, and can

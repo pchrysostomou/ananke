@@ -20,8 +20,16 @@ struct Word {
 fn words(records: &[TraceRecord], node: u64, range: u64) -> Vec<Word> {
     let mut words = Vec::new();
     let mut had = false;
+    // Whether this start of the node has recovered it.
+    let mut recovered = false;
     for (place, record) in records.iter().enumerate() {
         let here = record.node.is_some_and(|own| u64::from(own.get()) == node);
+        recovered = match &record.event {
+            TraceEvent::RaftRecovered { range: of, .. } if here && *of == range => true,
+            TraceEvent::NodeCrashed { node: of } if u64::from(of.get()) == node => false,
+            TraceEvent::RaftRefused { server, .. } if *server == node => false,
+            _ => recovered,
+        };
         let there = match &record.event {
             TraceEvent::RangeCreated { range: of, .. }
             | TraceEvent::RaftRecovered { range: of, .. }
@@ -31,9 +39,10 @@ fn words(records: &[TraceRecord], node: u64, range: u64) -> Vec<Word> {
                 ..
             } if here && *of == range => true,
             TraceEvent::RangeRemoved { range: of, .. } if here && *of == range => false,
-            // A start speaks of the ranges it states, and of the ones that the node had before.
+            // A start speaks of the ranges it states, and of the ones that the node had before and that it did
+            // not recover.
             TraceEvent::RangesRestated { ranges, .. } if here => match ranges.contains(&range) {
-                false if !had => continue,
+                false if !had || recovered => continue,
                 stated => stated,
             },
             TraceEvent::RaftRefused { server, .. } if *server == node && had => false,
