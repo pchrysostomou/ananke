@@ -649,30 +649,43 @@ fn a_walk_over_a_range_is_that_part_of_the_whole_walk() {
     }
 }
 
-/// A wrong bound beside it: a table whose last key is the first that a walk asks for is left out.
-/// The walks of a recovery find it, in their own words, on most seeds.
+/// Two wrong bounds beside it. A walk that leaves out a table whose last key is the first that it
+/// asks for misses that key, and the walks of a recovery say so in their own words. The read of one
+/// key that leaves out the table of level 0 whose last key it is answers with an older write or
+/// with none: the reads beside the writers hear of it, and so does the read of every key after a
+/// recovery.
 // D-NNN
 #[test]
-fn a_walk_that_leaves_out_a_tables_last_key_is_caught() {
-    let caught: Vec<String> = sweep(seeds(), |seed| {
-        let schedule = walked(WalkVariant::LeavesOutLastKey);
-        let report = engine::run_with(seed, schedule, Variant::Correct);
-        report.check().err()
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    let by_a_range = caught
-        .iter()
-        .filter(|why| why.contains("a walk from "))
-        .count();
-    eprintln!(
-        "LeavesOutLastKey: caught on {} of {} seeds, {by_a_range} of them by a walk over a range, first: {}",
-        caught.len(),
-        seeds(),
-        caught.first().map_or("", String::as_str)
-    );
-    assert!(by_a_range > 0, "no walk over a range missed a key");
+fn a_read_that_leaves_out_a_tables_last_key_is_caught() {
+    for (walk_variant, words) in [
+        (WalkVariant::LeavesOutLastKey, ["a walk from "].as_slice()),
+        (
+            WalkVariant::GetLeavesOutLastKey,
+            &["live read of ", ", key "],
+        ),
+    ] {
+        let caught: Vec<String> = sweep(high_rate_share(), |seed| {
+            let report = engine::run_with(seed, walked(walk_variant), Variant::Correct);
+            report.check().err()
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        let by_its_read = caught
+            .iter()
+            .filter(|why| words.iter().any(|words| why.contains(words)))
+            .count();
+        eprintln!(
+            "{walk_variant:?}: caught on {} of {} seeds, {by_its_read} of them by such a read, first: {}",
+            caught.len(),
+            high_rate_share(),
+            caught.first().map_or("", String::as_str)
+        );
+        assert!(
+            by_its_read > 0,
+            "{walk_variant:?}: no such read missed a key"
+        );
+    }
 }
 
 /// The install that keeps its source's sequence numbers beside the same crash test

@@ -199,21 +199,25 @@ pub enum Variant {
     OpenTrustsItsDirectory,
 }
 
-/// Which tables a walk over a range of keys enters: [`Engine::scan`], [`Engine::scan_numbered`],
-/// [`Engine::seek`] and the copy of each span of a [checkpoint](Engine::checkpoint_spans). It is
-/// not one of [`Variant`]'s, so that a run can have one of those as well.
-// D-NNN: a walk reads only the tables that can hold its keys.
+/// Which tables a read enters: a walk over a range of keys, which is [`Engine::scan`],
+/// [`Engine::scan_numbered`], [`Engine::seek`] and the copy of each span of a
+/// [checkpoint](Engine::checkpoint_spans), and at level 0 the read of one key ([`Engine::get`],
+/// [`Engine::get_at`]). It is not one of [`Variant`]'s, so that a run can have one of those as well.
+// D-NNN: a read enters only the tables that can hold its keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WalkVariant {
-    /// Those whose first and last keys leave room for a key of the range.
+    /// Those whose first and last keys leave room for a key that is asked for.
     #[default]
     Correct,
-    /// Every table in service, as before D-NNN. Each of them costs the read of a block, also one
-    /// whose keys all lie outside the range.
+    /// Every table in service, and for one key every table of level 0, as before D-NNN. A walk pays
+    /// the read of a block for each, also for one whose keys all lie outside its range. The read of
+    /// one key pays only where a table's filter errs, about once in a hundred tables.
     EntersEveryTable,
-    /// The bug: a table whose last key is the first that the range asks for is left out, and that
-    /// key is missed or read as an older table has it.
+    /// The bug: a walk leaves out a table whose last key is the first that its range asks for, and
+    /// that key is missed or read as an older table has it.
     LeavesOutLastKey,
+    /// The same bug in the read of one key: a table of level 0 whose last key it is is left out.
+    GetLeavesOutLastKey,
 }
 
 /// How to open an [`Engine`].
@@ -229,7 +233,7 @@ pub struct EngineConfig {
     pub variant: Variant,
     /// Which log to run underneath; `wal::Variant::Correct` outside a sweep.
     pub wal_variant: wal::Variant,
-    /// Which tables a walk enters; [`WalkVariant::Correct`] outside a sweep.
+    /// Which tables a read enters; [`WalkVariant::Correct`] outside a sweep.
     // D-NNN
     pub walk_variant: WalkVariant,
     /// Whether to open when `CURRENT` or the manifest it names cannot be read. Off,
@@ -624,17 +628,26 @@ pub(crate) struct Tables<E: Environment> {
 }
 
 impl<E: Environment> Tables<E> {
-    /// The readers a lookup of `key` consults after the memtables: level 0 newest
-    /// first, then the one table per deeper level whose range holds the key.
+    /// The readers a lookup of `key` consults after the memtables: of level 0 the
+    /// tables whose range holds the key, newest first, then the one such table per
+    /// deeper level.
     ///
     /// Newest at level 0 is by the highest sequence number a table holds, then by
     /// number. For flushed tables the two orders are one, since their sequence
     /// ranges are disjoint and numbered in order; a table an install rewrote keeps
     /// its writes' numbers under a new file number, which only the first order
     /// still places right (D-054).
-    fn readers_for(&self, key: &[u8]) -> Vec<Arc<SstReader<FileOf<E>>>> {
-        let mut l0: Vec<&(SstMeta, Arc<SstReader<FileOf<E>>>)> =
-            self.ssts.iter().filter(|(m, _)| m.level == 0).collect();
+    fn readers_for(&self, key: &[u8], variant: WalkVariant) -> Vec<Arc<SstReader<FileOf<E>>>> {
+        // D-NNN: the filter of a table lets one in about a hundred keys through that the table
+        // does not hold, and each of those costs a block.
+        let meets = |table: &SstMeta| match variant {
+            WalkVariant::Correct | WalkVariant::LeavesOutLastKey => table.contains(key),
+            WalkVariant::EntersEveryTable => true,
+            // The bug: the key is the table's last.
+            WalkVariant::GetLeavesOutLastKey => table.contains(key) && table.last_key[..] != *key,
+        };
+        let l0 = self.ssts.iter().filter(|(m, _)| m.level == 0 && meets(m));
+        let mut l0: Vec<&(SstMeta, Arc<SstReader<FileOf<E>>>)> = l0.collect();
         // PROPOSED(D-054): level 0 is read newest sequence number first.
         l0.sort_by_key(|(m, _)| std::cmp::Reverse((m.max_seq, m.number)));
         let mut readers: Vec<Arc<SstReader<FileOf<E>>>> =
@@ -2146,16 +2159,16 @@ impl<E: Environment> Shared<E> {
     }
 
     /// The newest write of `key` at or below `snapshot`: the active memtable first,
-    /// then the immutable ones newest first, then level 0 newest first, then one
-    /// table per deeper level. Each holds newer writes of a key than the next, so the
-    /// first that has one has the newest.
+    /// then the immutable ones newest first, then those tables of level 0 that can
+    /// hold the key (D-NNN), newest first, then one table per deeper level. Each holds
+    /// newer writes of a key than the next, so the first that has one has the newest.
     async fn read(&self, key: &[u8], snapshot: Seq) -> io::Result<Option<Bytes>> {
         let (active, immutable, readers) = {
             let tables = lock(&self.tables);
             (
                 tables.active.clone(),
                 tables.immutable.clone(),
-                tables.readers_for(key),
+                tables.readers_for(key, self.config.walk_variant),
             )
         };
         if let Some((_, value)) = active.get(key, snapshot) {
@@ -2184,7 +2197,9 @@ impl<E: Environment> Shared<E> {
     fn merge_over(&self, range: &Range<&[u8]>) -> MergeIter<FileOf<E>> {
         let meets = |table: &SstMeta| {
             let behind = match self.config.walk_variant {
-                WalkVariant::Correct => table.last_key[..] < *range.start,
+                WalkVariant::Correct | WalkVariant::GetLeavesOutLastKey => {
+                    table.last_key[..] < *range.start
+                }
                 WalkVariant::EntersEveryTable => return true,
                 // The bug: its last key is the first that is asked for.
                 WalkVariant::LeavesOutLastKey => table.last_key[..] <= *range.start,

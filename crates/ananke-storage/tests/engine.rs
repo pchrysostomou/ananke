@@ -1917,15 +1917,30 @@ const RANGES: [(&str, &str, u64); 6] = [
     ("a", "d", 3),
 ];
 
-/// How many blocks a scan and a seek over each of [`RANGES`] read, with the keys that the scan
-/// found, and how many operations of the disk a checkpoint of the second table's span takes. Each
-/// takes a millisecond on this disk, and nothing else that a walk does takes time.
-fn disk_reads(walk_variant: WalkVariant) -> (Vec<(Vec<Bytes>, u64, u64)>, u64) {
-    let millisecond = Duration::from_millis(1);
+const MILLISECOND: Duration = Duration::from_millis(1);
+
+/// A simulator whose disk takes a millisecond for each operation. Nothing else that a read of the
+/// engine does takes time, so its length is its count of blocks.
+// D-NNN
+fn slow_disk() -> Sim {
     let mut simulation = SimConfig::new(38);
-    simulation.fs.latency_min = millisecond;
-    simulation.fs.latency_max = millisecond;
-    let mut sim = Sim::new(simulation);
+    simulation.fs.latency_min = MILLISECOND;
+    simulation.fs.latency_max = MILLISECOND;
+    Sim::new(simulation)
+}
+
+/// What `work` gives, and the milliseconds that it took.
+async fn timed<T>(env: &SimEnv, work: impl Future<Output = T>) -> (T, u64) {
+    let began = env.clock().now();
+    let done = work.await;
+    let long = env.clock().now().duration_since(began);
+    (done, u64::try_from(long.as_millis()).unwrap())
+}
+
+/// How many blocks a scan and a seek over each of [`RANGES`] read, with the keys that the scan
+/// found, and how many operations of the disk a checkpoint of the second table's span takes.
+fn disk_reads(walk_variant: WalkVariant) -> (Vec<(Vec<Bytes>, u64, u64)>, u64) {
+    let mut sim = slow_disk();
     let node = sim.add_node();
     on_node_for(&mut sim, node, Duration::from_secs(2), move |env| {
         Box::pin(async move {
@@ -1938,31 +1953,24 @@ fn disk_reads(walk_variant: WalkVariant) -> (Vec<(Vec<Bytes>, u64, u64)>, u64) {
                 // The second fills the memtable, which is a table before the next is written.
                 write_one(&db, &format!("{of}0"), 40, false).await;
                 write_one(&db, &format!("{of}9"), 400, false).await;
-                env.clock().sleep(100 * millisecond).await;
+                env.clock().sleep(100 * MILLISECOND).await;
             }
             assert_eq!((db.ssts(), db.immutable_memtables()), (3, 0));
-            let since = |began| {
-                let long = env.clock().now().duration_since(began);
-                u64::try_from(long.as_millis()).unwrap()
-            };
             let snapshot = db.snapshot();
             let mut walked = Vec::new();
             for (from, to, _) in RANGES {
                 let (from, to) = (from.as_bytes(), to.as_bytes());
-                let began = env.clock().now();
-                let found = db.scan(from..to, &snapshot).await.unwrap();
-                let scan = since(began);
-                let began = env.clock().now();
-                let first = db.seek(from..to, 1, &snapshot).await.unwrap();
-                let seek = since(began);
-                assert_eq!(first[..], found[..found.len().min(1)]);
+                let (found, scan) = timed(&env, db.scan(from..to, &snapshot)).await;
+                let (first, seek) = timed(&env, db.seek(from..to, 1, &snapshot)).await;
+                let found = found.unwrap();
+                assert_eq!(first.unwrap()[..], found[..found.len().min(1)]);
                 let keys = found.into_iter().map(|(key, _)| key).collect();
                 walked.push((keys, scan, seek));
             }
-            let began = env.clock().now();
-            let taken = db.checkpoint_span(b"b"..b"c", Path::new("/taken")).await;
+            let copy = db.checkpoint_span(b"b"..b"c", Path::new("/taken"));
+            let (taken, copied) = timed(&env, copy).await;
             assert_eq!(taken.unwrap().tables, 1);
-            (walked, since(began))
+            (walked, copied)
         })
     })
 }
@@ -1985,6 +1993,78 @@ fn a_walk_reads_no_block_of_a_table_outside_its_range() {
     assert_eq!(keys, [2, 1, 0, 2, 0, 6]);
     // The copy of a span leaves out the same two.
     assert_eq!(taken_before - taken_now, 2);
+}
+
+/// How many blocks the reads of single keys read, over three tables of level 0 with twenty keys
+/// each, `a00` to `a19`, `b00` to `b19` and `c00` to `c19`: those of a thousand keys past every
+/// table, of a thousand between the first two keys of the second, and of the sixty.
+// D-NNN
+fn blocks_of_single_reads(walk_variant: WalkVariant) -> Vec<u64> {
+    let mut sim = slow_disk();
+    let node = sim.add_node();
+    on_node_for(&mut sim, node, Duration::from_secs(2), move |env| {
+        Box::pin(async move {
+            let store = EngineConfig {
+                walk_variant,
+                ..config(200)
+            };
+            let (db, _) = Engine::open(env.clone(), store).await.unwrap();
+            let value = Bytes::from(vec![b'x'; 40]);
+            let mut there = Vec::new();
+            for of in ["a", "b", "c"] {
+                let mut table = ananke_storage::WriteBatch::new();
+                for n in 0..20 {
+                    let key = Bytes::from(format!("{of}{n:02}"));
+                    table.put(key.clone(), value.clone());
+                    there.push(key);
+                }
+                db.write(table, false).await.unwrap();
+                env.clock().sleep(100 * MILLISECOND).await;
+            }
+            assert_eq!((db.ssts(), db.immutable_memtables()), (3, 0));
+            let absent = |of| {
+                (0..1000)
+                    .map(|n| Bytes::from(format!("{of}{n:03}")))
+                    .collect()
+            };
+            let mut blocks = Vec::new();
+            for (keys, held) in [
+                (absent("d"), None),
+                (absent("b00"), None),
+                (there, Some(value)),
+            ] {
+                let reads = async {
+                    for key in &keys {
+                        assert_eq!(db.get(key).await.unwrap(), held, "{key:?}");
+                    }
+                };
+                blocks.push(timed(&env, reads).await.1);
+            }
+            blocks
+        })
+    })
+}
+
+/// The read of one key enters only the tables of level 0 whose first and last keys leave room for
+/// it, as it always did at the deeper levels. Before D-NNN it asked every table of level 0. The
+/// filter of a table turns most keys away that the table does not hold, and lets about one in a
+/// hundred through, which costs the read of a block: a store with a hundred such tables paid one
+/// for each key.
+// D-NNN
+#[test]
+fn a_point_read_reads_no_block_of_a_table_outside_whose_keys_its_own_lies() {
+    let now = blocks_of_single_reads(WalkVariant::Correct);
+    let before = blocks_of_single_reads(WalkVariant::EntersEveryTable);
+    // Past every table there is nothing to read, and between two keys of one that table's filter is
+    // still asked. A key that is there costs its own block.
+    assert_eq!((now[0], now[2]), (0, 60), "{now:?}");
+    assert!(
+        (1..before[1]).contains(&now[1]),
+        "{now:?}, before {before:?}"
+    );
+    // Of 3,000 questions the filters let fewer than one in fifty through, and not none.
+    assert!((1..60).contains(&before[0]), "before {before:?}");
+    assert!(before[2] > 60, "before {before:?}");
 }
 
 /// The bounded, ordered seek (D-055, SHARD.md §11 storage 2): the first `limit`

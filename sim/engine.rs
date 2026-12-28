@@ -112,8 +112,8 @@ pub struct Schedule {
     /// compared with that part of the walk over all of them, which enters every table.
     // D-NNN
     pub ranges: bool,
-    /// Which tables the engine's walks enter. [`WalkVariant::Correct`] everywhere but in the tests
-    /// of the walk.
+    /// Which tables the engine's reads enter. [`WalkVariant::Correct`] everywhere but in the tests
+    /// of that and in the runs that were found before D-NNN.
     // D-NNN
     pub walk_variant: WalkVariant,
     /// Which log the engine runs. [`wal::Variant::Correct`] everywhere but the pin
