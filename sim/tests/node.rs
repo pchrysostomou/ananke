@@ -3124,10 +3124,9 @@ fn a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_spli
     // Check 10 behind check 9, read fold by fold (D-106): the misapplied write
     // breaks check 9, and where the right half writes the key at the same generation, or
     // had, check 10 on the same run, which the run's verdict never names. Measured over
-    // seeds 0 to 999 in release: 1 of 20, 3 of 100 and 26 of 1 000, every one on a seed
+    // seeds 0 to 999 in release: none of 20, 2 of 100 and 25 of 1 000, every one on a seed
     // check 9 tripped too — under D-061's 5 %, so asserted from the nightly's share of a
-    // thousand, which sees none about once in 3 × 10^11, beside the catch; printed at
-    // every tier.
+    // thousand, which sees none about once in 10^11, beside the catch; printed at every tier.
     let by_check_10 = alone
         .iter()
         .filter(|o| o.tripped.contains(&Fold::GenerationsRise))

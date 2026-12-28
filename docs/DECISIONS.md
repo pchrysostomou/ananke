@@ -51808,8 +51808,8 @@ What follows was measured with this rule alone, on the tree before D-279 (runs 5
   41 of 10,000 in the night before. No cause was found: on none of the five did the refusing node take a snapshot while it was
   behind (run 52191998183). Chance alone shows none about once in 60. The sweep prints its count, and a thousand seeds of the node
   as found are asked for one. Every seed of a directed run meets it as things stand (`sim/tests/split.rs`).
-- *Two more rates fell by more than a fifth*, of 1,000 seeds: `NoRangeId` from 22 to 17 and `ApplyIgnoresSpan` alone from 40 to
-  30. These are 0.8 and 1.2 standard errors, which is chance.
+- *One more rate fell by more than a fifth*: `NoRangeId` is caught on 17 of 1,000 seeds, where it was 22. That is 0.8 standard
+  errors.
 
 **What holds it.** T is `node/turns/tests.rs`, whose tests drive the real task. Each break is red in its own words.
 - *What waits comes between two takes, in its order*: T `what_waits_comes_between_two_takes`. Breaks: takes in a row, the end of a
@@ -51868,8 +51868,9 @@ took one or the other by lot.
    wait are held behind it and the tick behind them.
 7. A read that is confirmed stays registered until its turn, and does not count against the bound on registered reads
    (`READS_OUTSTANDING`, 38). The bound is there for a registration that nobody takes back (D-076, D-129), and this one is
-   answered before the loop takes another event, which both loops assert. The reads that come during a persist are stepped
-   together behind it. With 39 of them a server would take itself for failed, though it answers each (run 52238365888).
+   answered before the loop takes another event: the loops assert it of their rows, and the host of its registrations. If one
+   that is confirmed is left there, the node fails. The reads that come during a persist are stepped together behind it. With
+   39 of them a server would take itself for failed, though it answers each (run 52238365888).
 8. The loops as they were are `Variant::ReadsBeforeADueTick`, bit 39, and `Variant::WaitingAnswersDoNotCount`, bit 42,
    both in `RAFT_AS_FOUND` (D-195). With both on, and D-278's beside them, 26,000 runs, 200 seeds of each of 130 families,
    are those of the tree before, record for record (run 52253256154).
@@ -51878,11 +51879,11 @@ took one or the other by lot.
 the state that it is served from only grows. No tick takes that back. The value and its applied index are of one version.
 
 **Why it is given up when the office has ended.** To serve it would be safe for the same reason. But a core gives up the
-confirmed reads that it still holds when its office ends (`Raft::drop_reads`), and one rule for both is easier to hold.
-A round's sends, persists and applies leave before its reads are served now. So a read is also given up if a later
-message of the round that confirmed it ends the office. Before, it was served. On 1,000 seeds of each sweep below (run
-52189025549) that happened to none of the 1,485,081 reads whose turn came, 391,630 of them in the sharded sweep. A tick
-of the row ended the office before three reads, all in the sweep of one group.
+confirmed reads that it still holds when its office ends (`Raft::drop_reads`), and one rule for both is easier to hold. A
+round's sends, persists and applies leave before its reads are served now. So a read is also given up if a later message of
+the round that confirmed it ends the office. Before, it was served. On 1,000 seeds of each sweep below (run 52189025549) that
+happened to none of the 1,485,081 reads whose turn came. A tick of the row ended the office before three reads, all with one
+group.
 
 A change that stands behind a confirmed read in the same event finds it still waiting. If a collector asked it, the change
 takes it back, as every collector's question that waits there (D-166), and the collector asks again after ten timeouts.
@@ -51895,11 +51896,11 @@ of an earlier term keeps no office, nor does one of a follower that does not cou
 an earlier term is left where it is. The core takes nothing from it, so it has its turn like any other message. No run of a
 cluster can see the line that says so, for the office ends at the same tick with it and without it.
 
-**What cannot come between two reads.** The removal of their range: `Cores::remove` takes only a range that is held, and
-the hold and the removal come as events, of which the task takes none within a row. The hold itself can come: what a range
-held back during a persist is stepped in one event, and the input that holds the range can stand behind the reads there.
-From then on another task takes the range's keys away, and a read could miss them.
-Every other message waits for the end of a row, and so do the persists that are done, as long as before.
+**What cannot come between two reads.** The removal of their range: `Cores::remove` takes only a range that is held, and the
+hold and the removal come as events, of which the task takes none within a row. The hold itself can come: what a range held
+back during a persist is stepped in one event, and the input that holds the range can stand behind the reads there. From then
+on another task takes the range's keys away, and a read could miss them.
+
 
 **What a long row does to the office.** In the loop as it was, the leader sent no heartbeat while the row went on, and on most
 seeds a follower was elected. With the first rule alone the last tick of the window of check quorum comes, while the answers
@@ -51910,7 +51911,6 @@ kind, default timeouts (run 52231734399). The three figures are the loop as it w
 | the row | one group: offices ended | silence at the median, ms | at most | the node: offices ended | silence at the median, ms | at most |
 |---|---|---|---|---|---|---|
 | 60 reads, one event | 200, 200, 0 | 10, 138, 10 | 114, 278, 10 | 196, 200, 0 | 0, 115, 0 | 0, 200, 0 |
-| 40 reads, one event | 189, 110, 0 | 11, 111, 11 | 189, 278, 11 | 54, 149, 0 | 0, 105, 0 | 0, 185, 0 |
 | 30 reads, one event | 110, 26, 0 | 10, 10, 10 | 186, 278, 10 | 0, 75, 0 | 0, 0, 0 | 0, 185, 0 |
 | 60 reads, each by itself | 195, 68, 0 | 10, 8, 8 | 176, 188, 8 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 |
 
@@ -51924,7 +51924,7 @@ times of a read within 0.8 ms and the offices within 2 % (run 52247577365). A la
 after it was due. The time of a read is its client's, from the question to the answer.
 
 | | one group | node sweep | sharded sweep | membership on the node |
-|---|---|---|---|---|
+  |---|---|---|---|---|
 | late ticks | 1,359, 1,359, 2,942 | 133, 3 | 298, 81 | 88, 0 |
 | the latest, ms | 66.5, 64.9, 41.9 | 42.4, 22.8 | 38.9, 22.8 | 38.6, 7.6 |
 | events of a tick or longer | 73, 13, 20 | 248, 7 | 472, 186 | 7, 0 |
@@ -51944,14 +51944,20 @@ The second rule moves a run only where it takes an answer early (runs 5222854787
 that is so in four (D-278 names the runs): the sweep of one group, on 162 seeds, the two shapes of a late voter on the node
 (`lease::late_voter`), on 34 and 33, and a node cut off in the middle of the balancing (`Shape::Cut`), on 7.
 
+Two known faults are caught on fewer of 1,000 seeds (run 52257052715). In the sweep of one group `CountOlderTermForCommit` is
+caught on 339, where it was 472. The second rule does it: with it alone it is 343, with the first alone 501. A new leader
+commits an entry of an older term by count only if it holds one that it has not committed. There were 3,845 such leaders and
+are 3,032, for fewer offices end. Every run in which such a commit happens is caught, with the rules and without. On the node
+check 10 names `ApplyIgnoresSpan` alone on 25 seeds, where it was 40, and check 9 on 93, where it was 109. The first rule
+does it. Why was not looked for.
+
 A live install's restatement can come later than its switch now. Another task traces the switch, and the `raft` task restates
 the replica when it steps the word of it. Where that task ends a read in between, the two are not at one instant: 1.77 ms
 apart on seed 394 of the node's sweep. Nothing of that replica is traced between them, and that is what the guard of the pins
 asks (`live_installs_are_restated_next`, `sim/tests/node.rs`).
 
 **What holds it.** Each on every seed of 20, but for the last. Every break is red in the words of its rule (runs 52245614129,
-52245926659 and 52254850553), these too: an answer about another range that counts, a message taken early whose bytes or length
-stay, a confirmed read that counts against the bound, a row left at the next event, and the question alone a tick too late.
+52245926659 and 52254850553).
 - *A tick goes before the next read,* one event or several: `every_tick_that_is_due_is_stepped_before_the_next_read`
   (`crates/ananke-shard/src/node/tests/reads.rs`, a host that is a stand-in), and
   `a_server_steps_the_ticks_that_are_due_before_each_read_of_a_row` (`crates/ananke-raft/tests/node.rs`, three servers).
@@ -51972,11 +51978,14 @@ stay, a confirmed read that counts against the bound, a row left at the next eve
   `an_answer_is_to_the_office_of_its_own_term` (`ticker.rs`), which alone sees an answer to an append of an earlier term.
 - *A range that an early answer holds:* `an_answer_behind_an_early_one_that_persists_is_held_before_the_tick`
   (`crates/ananke-shard/src/round.rs`).
-- *It is an answer about that range:* `an_answer_about_one_range_keeps_no_office_of_another` (`crates/ananke-shard/src/node.rs`),
-  a node that leads two ranges in one term. It leaves the length and the bytes of the other messages in the inbox:
-  `a_message_taken_before_its_turn_leaves_the_length_and_the_bytes_of_the_rest` (`crates/ananke-shard/src/inbox.rs`).
+- *It is an answer about that range:* `an_answer_about_one_range_keeps_no_office_of_another`
+  (`crates/ananke-shard/src/node.rs`), a node that leads two ranges in one term. It leaves the length and the bytes of the
+  other messages in the inbox: `a_message_taken_before_its_turn_leaves_the_length_and_the_bytes_of_the_rest`
+  (`crates/ananke-shard/src/inbox.rs`). The rest of a round in hand keeps its order, as the second test above asks.
 - *A confirmed read does not count against the bound,* at the real host, with 60 reads behind one persist:
-  `reads_that_wait_for_their_turn_do_not_count_against_the_bound`. That the row is empty when an event is taken the loops assert.
+  `reads_that_wait_for_their_turn_do_not_count_against_the_bound`. It and seed 1 of the node's sweep see a server that keeps
+  each read registered after its answer (run 52266105946), and `a_confirmed_read_that_outlasts_its_turn_fails_the_node` holds
+  the host to the end of point 7.
 - *The question of point 5 against the tick,* over random states: `a_core_says_before_a_tick_whether_it_ends_the_office`
   (`crates/ananke-raft/tests/paper.rs`).
 
@@ -51985,22 +51994,14 @@ stay, a confirmed read that counts against the bound, a row left at the next eve
   replica, and the client waits until its own time is over. That is older than this entry.
 - One read that is long by itself holds up everything, ticks too. The 186 events of a tick or longer that the sharded sweep
   still has are such reads, all of them, the longest of 25.9 ms (run 52192724423).
-- A leader whose whole process stood still gains little, though #379 was written for it. A leader stood still in 1,000
-  clusters of one group and in 300 of the node (run 52231734399). These are the offices that ended as it went on, of the
-  ranges beside whose leader nobody else had stood: in the loop as it was, with the rule, and with the rule and a yield.
-
-  | it stood still for | one group | as it was, rule, yield | the node | as it was, rule, yield |
-  |---|---|---|---|---|
-  | 100 ms | 765 | 24, 24, 15 | 726 | 34, 34, 12 |
-  | 110 ms | 596 | 84, 84, 76 | 572 | 99, 79, 65 |
-  | 120 ms | 449 | 102, 102, 92 | 455 | 117, 105, 73 |
-  | 150 ms | 131 | 55, 55, 48 | 154 | 89, 67, 49 |
-
-  Of the 265 offices that one group loses with the rule, 244 end by a window that began within the stall, in which no
-  heartbeat left. The other 21 windows began 1.7 ms or less before it. Their answers had come as far as the socket, and the
-  task that carries them to the inbox had not run yet. The yield lets it run: the loop sleeps for a nanosecond before it asks
-  the inbox again. It keeps 34 of the 265, and 86 of the 285 of the node. It is not built, for an office is worth about a
-  tenth of a second of silence, and the yield would move every run in which one ends for want of answers.
+- A leader whose whole process stood still gains little, though #379 was written for it. A leader stood still for 100 to 150
+  ms in 1,000 clusters of one group and in 300 of the node (run 52231734399). Beside the leaders of 1,941 and of 1,907 ranges
+  nobody else had stood. As they went on 265 offices of the first ended, with the rule as without, and of the second 285 with
+  the rule, where it was 339. Of the 265 offices that one group loses, 244 end by a window that began within the stall, in
+  which no heartbeat left. The other 21 windows began 1.7 ms or less before it. Their answers had come as far as the socket,
+  and the task that carries them to the inbox had not run yet. If the loop sleeps for a nanosecond before it asks the inbox
+  again, that task runs, and 34 of the 265 and 86 of the 285 are kept. That is not built, for an office is worth about a
+  tenth of a second of silence, and it would move every run in which one ends for want of answers.
 - The answer to a chunk of a snapshot goes to the snapshot task, and on the node the progress of a stream waits in the
   node's own queue. Neither is taken early, so a refused follower's answer can still come to nothing at a late tick (D-049).
   Nor is anything for a range that is held behind a persist, so a tick held with it can end the office while answers wait.
