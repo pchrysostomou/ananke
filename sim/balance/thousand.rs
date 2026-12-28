@@ -296,6 +296,7 @@ impl View {
                 if let (Some(by), Some(stands)) = (record.node, self.stands.get_mut(range)) {
                     stands.remove(&u64::from(by.get()));
                 }
+                self.moved = record.at;
             }
             TraceEvent::RebalanceMove { range, phase, .. } => {
                 if let Some(by) = record.node {
@@ -354,6 +355,22 @@ impl View {
         })
     }
 
+    /// The first replica on a node that is no voter of its range, in words: a move has left it there. The node
+    /// deletes it once its range has said that it is out. Where no leader comes to say so, the node asks after ten
+    /// election timeouts of silence, and the leader it asks makes sure of its office with a round of heartbeats
+    /// between two ticks.
+    // D-NNN
+    fn left(&self) -> Option<String> {
+        self.ranges.iter().find_map(|(range, known)| {
+            let mut on = self.stands.get(range)?.keys();
+            let node = on.find(|node| !known.voters.contains(node))?;
+            Some(format!(
+                "range {range} is on {:?}, and node {node} still has a replica",
+                known.voters
+            ))
+        })
+    }
+
     /// How many replicas each node holds, those of the system ranges included.
     fn replicas(&self) -> BTreeMap<u64, usize> {
         let mut held: BTreeMap<u64, usize> = (1..=ALL).map(|node| (node, 0)).collect();
@@ -375,8 +392,8 @@ impl View {
         led
     }
 
-    /// Whether the replicas and the leaders are even at `now`, no move is open, no voter is [`Self::behind`] and
-    /// nothing has moved for [`REST`]. The voters of a right half are its parent's, and one of them that was
+    /// Whether the replicas and the leaders are even at `now`, no move is open, no voter is [`Self::behind`], no
+    /// replica is [`Self::left`] and nothing has moved for [`REST`]. The voters of a right half are its parent's, and one of them that was
     /// behind at the split gets the right half with a snapshot, which can take longer than every move.
     fn rests(&self, now: Instant) -> bool {
         self.open.is_empty()
@@ -384,6 +401,7 @@ impl View {
             && even(&self.replicas())
             && even(&self.led())
             && self.behind().is_none()
+            && self.left().is_none()
     }
 }
 
@@ -480,7 +498,7 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                 self.stopped = Some(format!(
                     "{name} was not over within {WITHIN:?} and {MOST_ASKED} requests, and is out of {why} at {:?}: {} \
                      ranges, splits asked for {}, refused {:?}, the last {:?}, asked again {:?}, replicas {replicas:?}, leaders {led:?}, \
-                     open {:?}, last moved {:?}, a voter behind {:?}",
+                     open {:?}, last moved {:?}, a voter behind {:?}, a replica left {:?}",
                     self.now(),
                     self.view.ranges.len(),
                     self.asked,
@@ -489,7 +507,8 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                     again(&self.met),
                     self.view.open,
                     self.view.moved,
-                    self.view.behind()
+                    self.view.behind(),
+                    self.view.left()
                 ));
             }
         }
@@ -1047,6 +1066,9 @@ impl Thousand {
         if let Some(behind) = view.behind() {
             return Err(format!("a voter is behind: {behind}"));
         }
+        if let Some(left) = view.left() {
+            return Err(format!("a replica is left: {left}"));
+        }
         if self.clients.completed == 0 {
             return Err("no client got anything done".to_owned());
         }
@@ -1290,11 +1312,35 @@ mod tests {
         records.push(removes(late, n));
         named(&records);
 
-        // A node that is no voter may have an old one: nobody waits for it.
+        // A node that is no voter is not waited for as one: it has nothing to come to.
         let other = (1..=ALL).find(|node| !voters.contains(node));
         let other = other.expect("ten nodes and three voters");
         let mut records = right;
         records.push(comes_to(other, n, NEWEST - 1, voters));
+        assert_eq!(seen(&records).0, None);
+    }
+
+    /// The replica that a move left on a node that is no voter any more is waited for until the node has deleted it.
+    /// On seed 12 the node asked after it in the first millisecond of the quiet window, and the leader that it asked
+    /// sent its followers a second frame of heartbeats within a tick.
+    // D-NNN
+    #[test]
+    fn a_cluster_with_a_replica_that_a_move_left_is_not_at_rest() {
+        let placed = placed();
+        let (n, voters) = (905, &placed[905]);
+        let other = (1..=ALL).find(|node| !voters.contains(node));
+        let other = other.expect("ten nodes and three voters");
+        let mut records = right(&placed);
+        records.push(comes_to(other, n, NEWEST - 1, voters));
+        assert_eq!(seen(&records), (None, false));
+        let said_of = said(records.clone(), 1).expect_err("a replica is left");
+        let words = format!("a replica is left: range {} is on ", range_of(n));
+        assert!(said_of.starts_with(&words), "{said_of}");
+        assert!(
+            said_of.ends_with(&format!("node {other} still has a replica")),
+            "{said_of}"
+        );
+        records.push(removes(other, n));
         assert_eq!(seen(&records), (None, true));
         assert_eq!(said(records, 1), Ok(()));
     }
