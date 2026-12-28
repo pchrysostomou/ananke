@@ -156,25 +156,31 @@ fn found_after_d195(
 }
 
 /// The cores of a pin's run whose seed was found before D-231, and on all that came before it: what
-/// D-231 changed is off, and nothing else.
-// D-231
+/// D-231 changed is off, and what D-NNN changed later, and nothing else.
+// D-231, D-NNN
 fn before_d231(cores: impl Into<Variants>) -> Variants {
     [
         Variant::ConfirmedReadWaitsForSuccess,
         Variant::JointEntryBesideAnOpenFence,
         Variant::LostStoreEndsTheOpenRound,
+        Variant::ReadsBeforeADueTick,
     ]
     .iter()
     .fold(cores.into(), |set, variant| set.with(*variant))
 }
 
 /// The cores of a pin's run whose seed was found after D-231 and before D-250: what D-250 changed
-/// is off, and nothing else. The range set of such a run is [`ranges_before_d249`]'s.
-// D-252
+/// is off, and what D-NNN changed later, and nothing else. The range set of such a run is
+/// [`ranges_before_d249`]'s.
+// D-252, D-NNN
 fn before_d250(cores: impl Into<Variants>) -> Variants {
-    [Variant::TakesWhileItStreams, Variant::WritesDuringAHandOver]
-        .iter()
-        .fold(cores.into(), |set, variant| set.with(*variant))
+    [
+        Variant::TakesWhileItStreams,
+        Variant::WritesDuringAHandOver,
+        Variant::ReadsBeforeADueTick,
+    ]
+    .iter()
+    .fold(cores.into(), |set, variant| set.with(*variant))
 }
 
 /// The range set of a pin's run whose seed was found after D-231 and before D-249: what D-249, D-251
