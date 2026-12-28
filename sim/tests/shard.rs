@@ -1912,7 +1912,7 @@ fn a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharde
 
 /// §10's `MergeNotResumed`: a leader of the left range that finds an attempt leaves it alone, so the right range
 /// stays frozen. The bound on a freeze finds that, and nothing else does. It takes a leader of the left range that
-/// is lost while its attempt is open, on 11 of seeds 0 to 999. So it is asserted from a thousand seeds on, at the
+/// is lost while its attempt is open, on 10 of seeds 0 to 999. So it is asserted from a thousand seeds on, at the
 /// premerge and the nightly tier (D-061). Below that the test runs the share.
 // D-NNN
 #[test]

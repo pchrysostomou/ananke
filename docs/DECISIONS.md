@@ -51718,8 +51718,9 @@ wrong clocks, and no range of it ever ended.
 4. *A freeze ends 2.26 s after the last heal at the latest* (`FREE_WITHIN`, `over_after_the_heal`). Nobody can write to a frozen range, so a
    freeze without an end has to be named as that and not only as a late write. One wait of a leader is a second of its clock, and it begins with
    that leader's election. So the worst case is a node that leads both ranges and goes down as the last fault heals. That was measured
-   (MEASURED): with each merge given up at its freeze and the last heal moved there, a correct run let the range go 1.80 s after the heal at the
-   latest, by the clock that it needs. The bound is a quarter more. It was 1.25 s at first, by reasoning alone, and 29 of 124 such freezes
+   on 1,000 seeds (52261757033): with each merge given up at its freeze and the last heal moved there, a correct run let the range go 1.80 s after
+   the heal at the latest, by the clock that it needs. Where the attempt goes on and its leader is lost 1 ms behind the freeze it was 1.34 s. The
+   bound is a quarter more than the longest. It was 1.25 s at first, by reasoning alone, and 29 of 124 such freezes
    passed that (52258164207).
 5. *Which clock counts* (`sim/raft/slow_clock.rs`, after D-268). On a quarter of the seeds one server's clock runs at a quarter to a third of
    the true rate, and both waits of a merge go by a server's own clock. So the time counts by the clock of the leader that has to act: the left
@@ -51786,8 +51787,8 @@ merge brought is explained by the move of the range that took it in; each has a 
 On 1,000 seeds 27 changes went to a range that merged or was frozen: 22 were refused, two were taken once the merge was over, and three had a
 request without an answer. No refused one is followed by a node that only it explains. Under a leader that refuses a change and takes it all the
 same 14 of 21 are, and point 9 finds 11 of them; in the other three a message came twice. Check 22 finds all 21.
-`ChangeWhileFrozen` is caught by check 22 on 23 of 1,000 seeds, and by nothing else. `MergeNotResumed` is caught by point 4's bound on 11, and by
-nothing else. `MetaOverwritesByArrival` is caught by check 16 on 155 of the 435
+`ChangeWhileFrozen` is caught by check 22 on 23 of 1,000 seeds, and by nothing else. `MergeNotResumed` is caught by point 4's bound on 10, and by
+nothing else; with 1.25 s it was 11. `MetaOverwritesByArrival` is caught by check 16 on 155 of the 435
 seeds that ask for a merge. On seven of these the late record is of a range that a merge had ended: the merged range's record begins before it
 and has a higher generation, and the old one is stored over it. A split cannot bring that about, for it moves no range's start. So the variant
 has a second way to be caught, with a test of its own.
