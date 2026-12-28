@@ -6782,10 +6782,18 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         first(
             moved_plainly(647, NodeVariants::correct(), RangeVariants::correct()).records(),
             0,
-            &|event| matches!(event, TraceEvent::PlaceholderRefusalReturned { .. })
+            &|event| matches!(
+                event,
+                TraceEvent::PlaceholderRefusalReturned {
+                    server: 2,
+                    leader: 5,
+                    range: 51,
+                    ..
+                }
+            )
         )
         .is_none(),
-        "a placeholder of seed 647 sends a rejection back again: run the pin there (CONTRIBUTING.md)"
+        "node 2's placeholder sends node 5 a rejection of range 51 again: run the pin there (CONTRIBUTING.md)"
     );
     // D-277: seed 880 stood here as things were, before the operator read the record.
     let before = (
