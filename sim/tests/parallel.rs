@@ -14,7 +14,7 @@ use ananke_env::sim::{TraceRecord, catch_sim_panic};
 use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
-use ananke_sim::balance::{self, five};
+use ananke_sim::balance::{self, cluster, five};
 use ananke_sim::cores::schedules;
 use ananke_sim::far_behind::{self, Order};
 use ananke_sim::r#move::collecting::{Leaves, crash_collecting};
@@ -598,6 +598,24 @@ fn a_seed_of_the_rebalancer_inside_the_driver_gives_the_sequential_trace() {
         let run = five::run(seed, afterwards);
         assert!(decided(&run.records), "seed {seed}: no hand-over");
         run.records
+    });
+}
+
+/// The run in which a cluster gets a node and loses one, with faults, in its form with few ranges: the code
+/// of the whole one, and a quarter of its moves. Its trace is whole, since a lean one has no packet to read.
+// SHARD.md §11, env 7; §12, what every stage's exit asks. D-NNN
+#[test]
+fn a_seed_of_a_cluster_that_gets_a_node_inside_the_driver_gives_the_sequential_trace() {
+    same_records_inside_the_driver("a cluster that gets a node and loses one", |seed| {
+        let correct = RangeVariants::correct();
+        let run = cluster::run_of(cluster::FEW, seed, true, correct, Duration::from_secs(2));
+        assert_eq!(run.stopped, None, "seed {seed}");
+        assert!(
+            run.faults
+                .iter()
+                .any(|fault| fault.kind == cluster::Kind::Crash)
+        );
+        run.records.to_vec()
     });
 }
 
