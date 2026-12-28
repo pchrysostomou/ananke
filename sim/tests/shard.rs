@@ -1876,6 +1876,46 @@ fn a_client_that_keeps_its_number_past_a_pending_send_is_caught_by_the_k3_check_
     );
 }
 
+/// §10's `ChangeWhileFrozen` on the sharded sweep: a leader that takes a change of voters while its range merges or
+/// is frozen. The operator beside a merge asks for one, and check 22 names the leader that takes it. Its request
+/// has to meet the attempt, so that is rare: 23 of seeds 0 to 999, on 435 of which somebody asks for a merge. The
+/// catch is asserted from a thousand seeds on, at the premerge and the nightly tier (D-061). Below that the test
+/// runs the share, and asks that no other check finds anything.
+// D-NNN
+#[test]
+fn a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharded_sweep() {
+    let run = if seeds() >= 1000 {
+        share().max(1000)
+    } else {
+        share()
+    };
+    let found = sweep(run, |seed| {
+        let schedule = shard::Schedule::draw(seed);
+        (!schedule.merges.is_empty()).then(|| {
+            let variant = RangeVariants::of(&[RangeVariant::ChangeWhileFrozen]);
+            let (raft, node) = (Variants::default(), NodeVariants::correct());
+            let report = shard::run_with(seed, schedule, raft, node, variant);
+            report.check().err()
+        })
+    });
+    let asked = found.iter().flatten().count();
+    let caught: Vec<&String> = found.iter().flatten().flatten().collect();
+    println!(
+        "shard: ChangeWhileFrozen: check 22 on {} of {asked} seeds that ask for a merge, of {run}, first {:?}",
+        caught.len(),
+        caught.first()
+    );
+    let named = |why: &&String| why.contains("membership change on a merging or frozen range");
+    assert!(
+        caught.iter().all(named),
+        "something else was found: {caught:?}"
+    );
+    assert!(
+        run < 1000 || !caught.is_empty(),
+        "no request met an attempt on {run} seeds, or check 22 is silent"
+    );
+}
+
 /// The write bound's words where no write of any key completed after the heal, and where the first
 /// came later than the bound from the heal.
 // D-113
