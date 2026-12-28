@@ -173,8 +173,8 @@ const GROWN_BOUND: Duration = Duration::from_secs(30);
 const STORE_BOUND: Duration = Duration::from_secs(36);
 
 /// The same where an operator has taken another node out ten moves earlier, so that two nodes are emptied
-/// and three are left. It took 30.5 s at most (seed 201) and 19.5 s in the mean on 1,000 seeds
-/// (52241274911, 52242178314), and the bound is more than a quarter longer than that.
+/// and three are left. It took 28.8 s at most (seed 361) and 19.0 s in the mean on 1,000 seeds
+/// (52256879819), and the bound is more than a third longer than that.
 // D-277
 const BOTH_BOUND: Duration = Duration::from_secs(39);
 

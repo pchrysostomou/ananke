@@ -51804,7 +51804,7 @@ which a node leads range 0, and with it does the rebalancer's work.
 green. Rest after the last thing that was done, in the middle and at most: a drain 12.5 and 18.5 s, and the word comes
 8.0 s after the command in the middle; with a leader that crashes 11.4 and 18.9 s (52183984298); with two more offices 16.4
 and 17.1 s; two lost stores, with 36 ranges, 18.5 and 21.4 s (52187756442); one lost store 18.9 and 28.4 s, with a bound of
-its own of 36 s (52190301989). The check of rule 1 was red on two of these last 1,000 seeds at first, since it called a range
+its own of 36 s (52190301989); a drain with a lost store 19.0 and 28.8 s, with one of 39 s (52256879819). The check of rule 1 was red on two of these last 1,000 seeds at first, since it called a range
 waiting whose change went on. It lets such a range be now, and on those two seeds ten moves for the balance begin beside one.
 
 **What the checks let pass.** The runs hold the word to what the trace shows at that moment: the node holds nothing, and no
