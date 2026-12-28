@@ -450,7 +450,7 @@
 17	shard	0.4	seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it	5
 17	steps	0.2	a_record_costs_the_checks_the_same_after_a_thousand_starts_as_after_none	2
 17	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 18: 14717.2 cpu s
+# shard 18: 14717.9 cpu s
 18	split	3295.4	a_long_right_half_never_comes_back_where_an_acknowledged_chunk_keeps_no_office	1
 18	split	2451.6	a_placeholders_vote_that_is_lost_elects_two_leaders_in_one_term	5
 18	raft	1933.7	a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_is_excused	5
@@ -471,6 +471,7 @@
 18	cores	12.8	a_leader_that_lets_a_confirmed_read_wait_is_caught	2
 18	raft	2.7	the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches	4
 18	shard	1.1	seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too	6
+18	split	0.7	a_range_with_one_copy_does_not_wait_for_the_whole_line_of_a_busy_one	3
 18	node	0.4	a_node_under_the_raft_sweeps_arms_runs_every_range	4
 18	shard	0.4	seed_657_a_leader_refuses_the_reads_it_can_never_confirm	5
 18	steps	0.2	a_record_costs_the_raft_checks_the_same_at_a_thousand_ranges_as_at_ten	2
