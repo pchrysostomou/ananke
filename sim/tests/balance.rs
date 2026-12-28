@@ -689,21 +689,12 @@ fn cluster_share() -> u64 {
     }
 }
 
-/// The most memory that this process has had, where the system says it.
-fn most_memory() -> String {
-    let said = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let most = said.lines().find_map(|line| line.strip_prefix("VmHWM:"));
-    most.map_or("no figure", str::trim).to_owned()
-}
-
 /// The runs of a cluster that gets a node and loses one, with `faults` or without. Each is judged where it
 /// was made, and only the verdict is kept: twenty of these traces would fill a machine.
 fn gets_a_node_and_loses_one(faults: bool, count: u64) {
     let runs = sweep(count, |seed| {
         let correct = RangeVariants::correct();
-        let begun = std::time::Instant::now();
         let run = lean(|| cluster::run(seed, faults, correct, CLUSTER_BOUND + REST));
-        let ran = begun.elapsed();
         println!("{}", run.figures());
         // Each check is asked once: they cost as much as a small run.
         let red = |(name, verdict): (_, Result<(), String>)| Some((name, verdict.err()?));
@@ -712,11 +703,6 @@ fn gets_a_node_and_loses_one(faults: bool, count: u64) {
             let unbalanced = run.balanced(CLUSTER_BOUND).err();
             red.extend(unbalanced.map(|why| ("balance", why)));
         }
-        println!(
-            "T {seed} ran {ran:.1?}, judged in {:.1?}, the process so far {}",
-            begun.elapsed() - ran,
-            most_memory()
-        );
         for (name, why) in &red {
             println!(
                 "R {seed} {name}: {}",
