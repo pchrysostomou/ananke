@@ -144,10 +144,8 @@ impl Pair {
         self.give_up("every attempt was given up")
     }
 
-    /// The merge applies while `away` is cut off, and two clients write [`KEYS`]. Then each other server cuts
-    /// the left range's log behind the merge and the entry after it. So no log leads `away` to the merge,
-    /// whoever leads when it is back. Returns the merge's index.
-    pub(super) fn goes_on_without(&mut self, away: u64) -> u64 {
+    /// The merge applies while a server is cut off, and two clients write [`KEYS`]. Returns the merge's index.
+    pub(super) fn merges_and_is_written(&mut self) -> u64 {
         let merge = self.until(0, "the merge", |record| match record.event {
             TraceEvent::RangeMerged {
                 range: LEFT, index, ..
@@ -165,6 +163,14 @@ impl Pair {
             });
             self.scripted(n, &[read, write]);
         }
+        merge
+    }
+
+    /// The same while `away` is cut off. Then each other server cuts the left range's log behind the merge
+    /// and the entry after it. So no log leads `away` to the merge, whoever leads when it is back. Returns the
+    /// merge's index.
+    pub(super) fn goes_on_without(&mut self, away: u64) -> u64 {
+        let merge = self.merges_and_is_written();
         let servers = 1..=self.cluster.nodes.len() as u64;
         let mut whole: BTreeSet<u64> = servers.filter(|other| *other != away).collect();
         self.until(0, "the cut of every log behind the merge", |record| {

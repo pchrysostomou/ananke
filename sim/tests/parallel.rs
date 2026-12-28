@@ -28,6 +28,7 @@ use ananke_sim::ranges::slots::{self, Fate};
 use ananke_sim::ranges::waits::{self, End};
 use ananke_sim::ranges::{lags, queued, ways};
 use ananke_sim::returning::{self, Claim, Ending, Rules};
+use ananke_sim::scale::{self, Shape};
 use ananke_sim::split::placeholder::{
     Between, SLOW_DISKS, SLOWEST_DISK, run_long, run_lost_and_behind, run_slow_disk,
     run_slow_disk_whole, run_two_candidates,
@@ -247,6 +248,10 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     }
     same_inside_the_driver("membership on the node", |seed| {
         membership::run_on_node(Cluster::Node, seed, cores, node, range).jsonl()
+    });
+    // D-273
+    same_inside_the_driver("many ranges that stand still", |seed| {
+        scale::run(seed, Shape::of(10)).checked.jsonl()
     });
     same_inside_the_driver("quorum on the node", |seed| {
         quorum::node_run(seed, cores, node).jsonl()

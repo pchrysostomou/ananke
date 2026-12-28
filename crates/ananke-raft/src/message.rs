@@ -17,6 +17,12 @@ use moirae_trace::Json;
 
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 
+/// The store incarnation of an answer that a replica gives as if it had no store, although it has
+/// one: a replica that waits for a snapshot of its range ([`Input::Stalled`](crate::Input::Stalled)).
+/// The server puts 0 in its place on the way out, where any other answer gets the store's own.
+// D-276
+pub const NO_STORE: u64 = u64::MAX;
+
 /// A message of the protocol. Every one carries the sender's current term, or for a
 /// pre-vote the term the sender would start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,7 +126,8 @@ pub enum Message {
         /// stamps it on the way out, like `local`.
         ///
         /// It says *which* store answered, and nothing about whether there is one
-        /// to commit with: that is `refused`.
+        /// to commit with: that is `refused`. A replica that has a store and answers as if it
+        /// had none says [`NO_STORE`], and 0 goes out.
         // D-042: store incarnations.
         incarnation: u64,
         /// Whether this is a **refused** server's rejection: the answerer lost its
@@ -173,8 +180,9 @@ pub enum Message {
         /// What the layer above says of the state that the files hold, which this crate does not
         /// read: the range layer names the splits here whose right halves may not be on a
         /// majority yet (SHARD.md §5). It stands with the first byte of each file, for an assembly
-        /// can begin at any of them, and it is empty elsewhere and where there is nothing to say.
-        // D-262
+        /// can begin at any of them, and with the last chunk, as it is when that chunk is sent. It
+        /// is empty elsewhere and where there is nothing to say.
+        // D-262, D-276
         open: Bytes,
         /// The name of the file this chunk belongs to.
         file: Bytes,

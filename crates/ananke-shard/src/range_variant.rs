@@ -83,12 +83,11 @@
 //!   are caught with them (D-269): [`RangeVariant::LeaderNamesNoGeneration`] and
 //!   [`RangeVariant::ChangeOverAtItsCommit`].
 //!
-//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the
-//! thirty-one instruments beside them are more than a `u32` has bits for, and the node's own set,
-//! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
-//! reach no wire frame and no trace event (D-045), so the numbering is free to change;
-//! and a variant past the sixty-fourth bit is an overflow in `RangeVariant::bit`'s
-//! match, which does not compile, so the width cannot be outgrown silently.
+//! The set is a `u128` since D-274, as the node's is. It was a `u64` from D-105 on, and §10's
+//! twenty-eight and the instruments beside them left it four bits, which are kept for pieces
+//! built beside this one. The bits reach no wire frame and no trace event (D-045), so the
+//! numbering is free to change; and a variant past the last bit is an overflow in
+//! `RangeVariant::bit`'s match, which does not compile, so the width cannot be outgrown silently.
 //!
 //! Until D-105 the five sat in [`NodeVariants`](crate::variant::NodeVariants) at bits 49
 //! to 53, and until D-108 the two instruments at bits 48 and 25. Neither move moved a
@@ -116,6 +115,7 @@
 // D-267: `MergeWithoutTheFence`, by which a late copy gets into a range that has merged.
 // D-267: `RefusedEntryKeepsRecord`, by which a write that may go again hears nothing.
 // D-272: `EndedRangeStandsInTheWay`, a node that knows no proof that a range was merged away.
+// D-276: `JoinWithoutTheMerge`, by which a server votes that stands still at a merge.
 
 use std::fmt;
 
@@ -569,6 +569,13 @@ pub enum RangeVariant {
     /// instrument outside §10's count.
     // D-267
     RefusedEntryKeepsRecord,
+    /// A server that a change adds counts as caught up once it has the log, as in a range that never
+    /// merged, and nobody asks whether it has applied the range's last merge (SHARD.md §7, step 2). One that kept a replica from
+    /// before that merge becomes a voter, comes to the merge without the range that was merged, and
+    /// stands still there. It grants no vote and commits nothing until a leader feeds it a snapshot.
+    /// Not a row of §10's table: it is there to show what the rule is for.
+    // D-276
+    JoinWithoutTheMerge,
     /// To a node, no descriptor of another range proves that a range has ended by a merge (SHARD.md
     /// §6, §7, Q27). A replica that such a merge left behind refuses every snapshot over its span, and
     /// no collector lets it go. A server that slept through the merge is never fed again, and one that
@@ -645,6 +652,7 @@ impl RangeVariant {
         RangeVariant::ChangeWhileFrozen,
         RangeVariant::MergeWithoutTheFence,
         RangeVariant::RefusedEntryKeepsRecord,
+        RangeVariant::JoinWithoutTheMerge,
         RangeVariant::EndedRangeStandsInTheWay,
         RangeVariant::LeaderNamesNoGeneration,
         RangeVariant::ChangeOverAtItsCommit,
@@ -652,8 +660,8 @@ impl RangeVariant {
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
     /// purpose, so a new variant does not compile until it has a bit, and a bit past
-    /// the sixty-fourth is an overflow, which does not compile either.
-    const fn bit(self) -> u64 {
+    /// the last one is an overflow, which does not compile either.
+    const fn bit(self) -> u128 {
         match self {
             // D-097: §10's three routing variants.
             RangeVariant::TrustStaleDescriptor => 1,
@@ -754,6 +762,8 @@ impl RangeVariant {
             RangeVariant::MergeNotResumed => 1 << 55,
             RangeVariant::ChangeWhileFrozen => 1 << 56,
             // D-269: the bits between are kept for the pieces that are built beside this one.
+            // D-276
+            RangeVariant::JoinWithoutTheMerge => 1 << 60,
             RangeVariant::EndedRangeStandsInTheWay => 1 << 61,
             RangeVariant::LeaderNamesNoGeneration => 1 << 62,
             RangeVariant::ChangeOverAtItsCommit => 1 << 63,
@@ -823,6 +833,7 @@ impl RangeVariant {
             | RangeVariant::RebalancerIgnoresTheCap
             | RangeVariant::MergeWithoutTheFence
             | RangeVariant::RefusedEntryKeepsRecord
+            | RangeVariant::JoinWithoutTheMerge
             | RangeVariant::EndedRangeStandsInTheWay
             | RangeVariant::LeaderNamesNoGeneration
             | RangeVariant::ChangeOverAtItsCommit => false,
@@ -890,6 +901,7 @@ impl RangeVariant {
             RangeVariant::ChangeWhileFrozen => "ChangeWhileFrozen",
             RangeVariant::MergeWithoutTheFence => "MergeWithoutTheFence",
             RangeVariant::RefusedEntryKeepsRecord => "RefusedEntryKeepsRecord",
+            RangeVariant::JoinWithoutTheMerge => "JoinWithoutTheMerge",
             RangeVariant::EndedRangeStandsInTheWay => "EndedRangeStandsInTheWay",
             RangeVariant::LeaderNamesNoGeneration => "LeaderNamesNoGeneration",
             RangeVariant::ChangeOverAtItsCommit => "ChangeOverAtItsCommit",
@@ -908,7 +920,7 @@ impl fmt::Display for RangeVariant {
 /// so the three read alike where a scenario configures them. The empty set is the
 /// correct range layer (D-045), and a set turns off exactly its members' fixes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RangeVariants(u64);
+pub struct RangeVariants(u128);
 
 impl RangeVariants {
     /// Draw an incarnation at a split, a snapshot creation or a re-seed.
@@ -1019,7 +1031,7 @@ mod tests {
 
     #[test]
     fn every_variant_takes_a_bit_of_its_own_and_says_whether_it_is_one_of_section_10s() {
-        let mut seen = 0u64;
+        let mut seen = 0u128;
         for variant in RangeVariant::BUGS {
             assert_eq!(seen & variant.bit(), 0, "{variant} shares a bit");
             seen |= variant.bit();
@@ -1047,8 +1059,9 @@ mod tests {
         // what a leader tells the rebalancer, none of them §10's.
         // Neither are D-261's one, by which a run carries a merge out by hand, D-267's two, by
         // which a range does without the fence of a merge and a write that was refused for now keeps
-        // its record, and D-272's one, by which no merge ends a range for a node that slept through it.
-        assert_eq!(RangeVariant::BUGS.len(), 60);
+        // its record, D-272's one, by which no merge ends a range for a node that slept through it,
+        // and D-276's one, by which a server joins a range without its last merge.
+        assert_eq!(RangeVariant::BUGS.len(), 61);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -1110,6 +1123,7 @@ mod tests {
                 "OpenSplitsUnnamed",
                 "MergeWithoutTheFence",
                 "RefusedEntryKeepsRecord",
+                "JoinWithoutTheMerge",
                 "EndedRangeStandsInTheWay",
                 "LeaderNamesNoGeneration",
                 "ChangeOverAtItsCommit",

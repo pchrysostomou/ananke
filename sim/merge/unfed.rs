@@ -6,9 +6,10 @@
 //! left one has none of those keys any more, and its snapshot comes in. The new one's never does.
 //!
 //! The server only gets nothing: no value is lost, and nobody reads an old one. The checks of a trace ask what
-//! has happened, and so they name nothing here. What names it is that the right range's end does not come,
-//! which each of those runs waits for.
-// D-272
+//! has happened, and so they name nothing here. The bound on a stall (§8) is for a replica that its log led to
+//! the merge, and the log never brings this one there. What names it is that the right range's end does not
+//! come, which each of those runs waits for.
+// D-272, D-276
 
 use std::collections::BTreeSet;
 use std::time::Duration;

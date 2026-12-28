@@ -23,7 +23,7 @@ use ananke_raft::{Command, Outcome, Raft};
 use ananke_storage::WriteBatch;
 use bytes::{BufMut, Bytes, BytesMut};
 
-use super::{ServerApplier, ServerHost, lock, state_descriptor};
+use super::{Local, ServerApplier, ServerHost, lock, state_descriptor};
 use crate::collection::{Mark, NEVER};
 use crate::descriptor::RangeDescriptor;
 use crate::install::SnapJob;
@@ -36,6 +36,7 @@ use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 
 pub(super) mod coordinate;
+pub(crate) mod joins;
 #[cfg(test)]
 mod start_tests;
 #[cfg(test)]
@@ -346,7 +347,8 @@ pub(super) type LastBeguns<E> = Arc<Mutex<BTreeMap<RangeId, LastBegun<E>>>>;
 // D-267
 pub(super) struct LastBegun<E: Environment> {
     at: Index,
-    /// Whether it is a `Merge` at which the replica stands still.
+    /// Whether the replica stands still there: at a `Merge`, or at an entry that failed with a
+    /// `Merge` behind it.
     stands: bool,
     /// The replica's store: one that comes back after it had left the node has another.
     of: Weak<RaftStore<E>>,
@@ -362,9 +364,9 @@ impl<E: Environment> LastBegun<E> {
     }
 }
 
-/// Whether this replica of `range` stood still at a `Merge` that its store is past now. Only an
+/// Whether this replica of `range` stood still at an entry that its store is past now. Only an
 /// install brings it there.
-// D-267
+// D-267, D-276
 pub(super) fn is_past_where_it_stood<E: Environment>(
     last: &LastBeguns<E>,
     range: RangeId,
@@ -422,10 +424,27 @@ impl<E: Environment> ServerApplier<E> {
         self.note(range, at, store, false);
     }
 
-    /// This replica of `range` stands still at the `Merge` at `at` from here on.
-    // D-267
+    /// This replica of `range` stands still from here on, until an install has the entry at `at`: the
+    /// `Merge`, or one before it that failed.
+    // D-267, D-276
     pub(super) fn stands_still_at(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
         self.note(range, at, store, true);
+    }
+
+    /// This replica of `range` cannot apply the `Merge` at `at` as things are on this node, though
+    /// nothing failed. It stands still, and its core hears of it: from here on the core answers as a
+    /// placeholder does, until a snapshot from the entry or later has made a new one.
+    ///
+    /// One word is enough. The replica has applied everything below the entry, so no snapshot from
+    /// below it is ahead of it, and none makes a core that has not heard of this.
+    // D-276
+    pub(super) fn stalls_at(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
+        self.note(range, at, store, true);
+        self.local.push(Local::Stalled {
+            range,
+            index: at,
+            incarnation: store.incarnation(),
+        });
     }
 
     fn note(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>, stands: bool) {
@@ -686,6 +705,8 @@ fn rules_under(variants: RangeVariants) -> Rules {
         ),
         // The next leader's care for an attempt that it finds.
         (RangeVariant::MergeNotResumed, Rule::Resume),
+        // The wait of a change of voters until each new server has applied the last merge.
+        (RangeVariant::JoinWithoutTheMerge, Rule::JoinsPastMerge),
     ]
     .into_iter()
     .filter(|(variant, _)| variants.contains(*variant))

@@ -774,6 +774,7 @@ pub fn server_config_of(
         // refusal scenario runs `IncarnationPerRangeStream` (`refused_whole`).
         range_variants: range,
         rebalance: None,
+        trace_rounds: false,
     }
 }
 

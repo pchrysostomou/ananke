@@ -1148,7 +1148,9 @@ pub fn may_send(take: u64, merged: Option<u64>, rules: Rules) -> bool {
 
 /// Whether a server that a change adds to a range has come far enough for the joint entry, as far as
 /// merges go (D-208, point 6). `applied` is how far its replica has come, by the log or by a snapshot, and
-/// `merged` is as for [`may_send`]. A replica that is there from before the merge has no R for it: a change
+/// `merged` is the last merge that the leader has applied. Both are indexes of the log, or both are
+/// generations that a merge gave the range: a node asks a server for its descriptor, which has the second.
+/// A replica that is there from before the merge has no R for it: a change
 /// that was given up left it, or the node was a voter once.
 #[must_use]
 pub fn may_join(applied: u64, merged: Option<u64>, rules: Rules) -> bool {

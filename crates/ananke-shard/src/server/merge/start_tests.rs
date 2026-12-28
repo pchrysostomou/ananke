@@ -72,6 +72,7 @@ fn starts_under(
             node: NodeVariants::correct(),
             range_variants,
             rebalance: None,
+            trace_rounds: false,
         };
         run(env, config).await.expect("the node runs");
     });

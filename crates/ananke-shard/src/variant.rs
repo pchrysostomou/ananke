@@ -628,6 +628,11 @@ pub enum NodeVariant {
     /// as the opening does, and a range with one copy seldom gets a second.
     // D-270: a stream outlives the office that opened it.
     StreamOfOneOffice,
+    /// A round sends each message in a frame of its own, so a node sends as many frames as it has
+    /// ranges with something to say, and not one for each peer: the instrument of the check on a
+    /// round's frames (SHARD.md §4, Q12).
+    // D-274
+    FrameForEachMessage,
 }
 
 impl NodeVariant {
@@ -697,6 +702,7 @@ impl NodeVariant {
         NodeVariant::StreamOfNoTake,
         NodeVariant::StuckSlotIsKept,
         NodeVariant::StreamOfOneOffice,
+        NodeVariant::FrameForEachMessage,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -833,7 +839,7 @@ impl NodeVariant {
     ];
 
     /// The bit this variant takes in a [`NodeVariants`].
-    const fn bit(self) -> u64 {
+    const fn bit(self) -> u128 {
         match self {
             NodeVariant::DeferredFlushedEarly => 1,
             NodeVariant::StepWhilePersisting => 1 << 1,
@@ -869,10 +875,9 @@ impl NodeVariant {
             // review's slice was open; before that merge the review's four held 20 to
             // 23. They take 26 to 29 instead, and D-083's ten follow at 30 to 39, so no
             // two variants share a bit. D-081's three for the directed re-seed shape
-            // follow at 40 to 42. Forty-three variants no longer fit a `u32`, which is
-            // why [`NodeVariants`] is a `u64`, as `ananke_raft`'s set was widened for
-            // the same reason; D-090's two at 43 and 44 and D-076's review's two at 45 and 46;
-            // seventeen bits are left.
+            // follow at 40 to 42. D-090's two are at 43 and 44 and D-076's review's two at 45
+            // and 46. The variants up to D-270's fill all 64 bits of a `u64`, so
+            // [`NodeVariants`] is a `u128` since D-274.
             NodeVariant::InstallWrongRangesSpans => 1 << 26,
             NodeVariant::AdmitsAnUnhostedRange => 1 << 27,
             NodeVariant::AssemblyHeldForDepartedSender => 1 << 28,
@@ -952,6 +957,8 @@ impl NodeVariant {
             NodeVariant::StreamOfOneOffice => 1 << 49,
             // D-226: a stream is known by its take as well.
             NodeVariant::StreamOfNoTake => 1 << 62,
+            // D-274: a frame for each message, in place of one for each peer.
+            NodeVariant::FrameForEachMessage => 1 << 64,
         }
     }
 
@@ -1023,6 +1030,7 @@ impl NodeVariant {
             NodeVariant::StreamOfNoTake => "StreamOfNoTake",
             NodeVariant::StuckSlotIsKept => "StuckSlotIsKept",
             NodeVariant::StreamOfOneOffice => "StreamOfOneOffice",
+            NodeVariant::FrameForEachMessage => "FrameForEachMessage",
         }
     }
 }
@@ -1034,11 +1042,12 @@ impl fmt::Display for NodeVariant {
 }
 
 /// A set of [`NodeVariant`]s, shaped like [`ananke_raft::core::Variants`] so the two
-/// read alike where a scenario configures both. The word is 64 bits, as Raft's is: the
-/// node's variants outgrew a `u32` when the snapshot wiring's ten, Q15's six and the
-/// re-seed shape's three met on one tree, and nothing but this module reads the bits.
+/// read alike where a scenario configures both. The word is 128 bits: the node's variants
+/// outgrew a `u32` in Stage B and have filled a `u64` since. Nothing but this module reads the
+/// bits.
+// D-274: a `u128`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NodeVariants(u64);
+pub struct NodeVariants(u128);
 
 impl NodeVariants {
     /// The correct node: no variant.
@@ -1103,7 +1112,7 @@ mod tests {
 
     #[test]
     fn every_variant_takes_a_bit_of_its_own() {
-        let mut seen = 0u64;
+        let mut seen = 0u128;
         for variant in NodeVariant::BUGS {
             assert_eq!(seen & variant.bit(), 0, "{variant} shares a bit");
             seen |= variant.bit();
@@ -1150,7 +1159,8 @@ mod tests {
         // D-226
         // D-230: D-180's second one went with its rule.
         // D-270
-        assert_eq!(NodeVariant::BUGS.len(), 64);
+        // D-274: one is a frame for each message.
+        assert_eq!(NodeVariant::BUGS.len(), 65);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)

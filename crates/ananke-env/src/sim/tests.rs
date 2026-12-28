@@ -1347,6 +1347,295 @@ fn a_crash_ends_a_pause() {
     );
 }
 
+/// What a process that ends at once leaves on node 1: `/kept/f` with eight bytes of which a sync
+/// covered the first four, in a directory that no sync covered.
+// D-275
+fn half_synced(config: SimConfig) -> (Sim, NodeId) {
+    let mut sim = Sim::new(config);
+    let node = sim.add_node();
+    let env = sim.env(node);
+    env.clone().spawn("writer", async move {
+        env.fs().create_dir_all(Path::new("/kept")).await.unwrap();
+        let f = env.fs().open(Path::new(LEFT), open_rw()).await.unwrap();
+        f.write_at(0, Bytes::from_static(b"safe")).await.unwrap();
+        f.sync().await.unwrap();
+        f.write_at(4, Bytes::from_static(b"left")).await.unwrap();
+        let _bound = env.net().bind(addr(1)).await.unwrap();
+        env.clock().sleep(ms(1)).await;
+        f.write_at(8, Bytes::from_static(b"never")).await.unwrap();
+    });
+    sim.run_until(Instant::from_nanos(500_000));
+    (sim, node)
+}
+
+const LEFT: &str = "/kept/f";
+
+/// What the next process on `node` reads at [`LEFT`], and whether the port of the last one is free.
+fn next_process_reads(sim: &mut Sim, node: NodeId) -> (Option<Bytes>, bool) {
+    let seen: Log<(Option<Bytes>, bool)> = log();
+    let (env, log) = (sim.env(node), seen.clone());
+    env.clone().spawn("next", async move {
+        let free = env.net().bind(addr(1)).await.is_ok();
+        let bytes = match env
+            .fs()
+            .open(Path::new(LEFT), OpenOptions::new().read(true))
+            .await
+        {
+            Ok(f) => Some(f.read_at(0, 64).await.unwrap()),
+            Err(_) => None,
+        };
+        log.lock().unwrap().push((bytes, free));
+    });
+    sim.run_for(ms(2));
+    let seen = seen.lock().unwrap().pop();
+    seen.expect("the next process ran")
+}
+
+/// A kill ends the tasks and frees the sockets, and leaves the disk as the process saw it: the
+/// next one reads what no sync covered. Nothing of it is durable yet, and nothing is drawn.
+// D-275
+#[test]
+fn a_kill_leaves_what_was_pending_to_the_next_process() {
+    let (mut sim, node) = half_synced(SimConfig::new(3));
+    let drawn = sim.shared.lock().fs_stream.clone();
+    assert_eq!(sim.unsynced(node, Path::new(LEFT)), 1, "the second write");
+    sim.kill(node);
+    assert_eq!(sim.shared.lock().fs_stream, drawn, "a kill draws nothing");
+    let ended = [
+        TraceEvent::NodeKilled { node },
+        TraceEvent::NodeCrashed { node },
+    ];
+    assert!(events(&sim).ends_with(&ended));
+    sim.restart(node);
+    let read = next_process_reads(&mut sim, node);
+    assert_eq!(read, (Some(Bytes::from_static(b"safeleft")), true));
+    assert_eq!(sim.durable_contents(node, Path::new(LEFT)), None);
+    assert_eq!(
+        sim.unsynced(node, Path::new(LEFT)),
+        1,
+        "and nobody synced it"
+    );
+}
+
+/// A crash after the kill treats what the killed process left as it treats what is pending: the
+/// file keeps its name or not, and with it the synced half or more of the other.
+// D-275
+#[test]
+fn a_crash_after_a_kill_tears_what_the_killed_process_left() {
+    let (mut gone, mut cut, mut whole) = (0, 0, 0);
+    for seed in 0..64 {
+        let (mut sim, node) = half_synced(SimConfig::new(seed));
+        sim.kill(node);
+        sim.crash(node);
+        assert!(!events(&sim).ends_with(&[
+            TraceEvent::NodeKilled { node },
+            TraceEvent::NodeCrashed { node }
+        ]));
+        sim.restart(node);
+        match next_process_reads(&mut sim, node).0 {
+            None => gone += 1,
+            Some(bytes) => {
+                assert!(
+                    bytes.len() >= 4 && b"safeleft".starts_with(&bytes),
+                    "{bytes:?}"
+                );
+                if bytes.len() == 8 {
+                    whole += 1
+                } else {
+                    cut += 1
+                }
+            }
+        }
+    }
+    assert!(gone > 0 && cut > 0 && whole > 0, "{gone} {cut} {whole}");
+}
+
+/// Whoever asks for what an earlier process left has it on the disk, the file by its path and
+/// the directory by its own. A path that is not there is an error, as for any sync.
+// D-275
+#[test]
+fn what_a_killed_process_left_is_durable_once_somebody_asked_for_it() {
+    for seed in 0..64 {
+        let (mut sim, node) = half_synced(SimConfig::new(seed));
+        sim.kill(node);
+        sim.restart(node);
+        let env = sim.env(node);
+        env.clone().spawn("next", async move {
+            let fs = env.fs();
+            fs.sync_left_behind(Path::new("/kept")).await.unwrap();
+            fs.sync_left_behind(Path::new(LEFT)).await.unwrap();
+            let missing = fs.sync_left_behind(Path::new("/kept/g")).await;
+            assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        });
+        sim.run_for(ms(2));
+        sim.crash(node);
+        let kept = sim.durable_contents(node, Path::new(LEFT));
+        assert_eq!(kept.as_deref(), Some(b"safeleft".as_slice()), "seed {seed}");
+        assert_eq!(sim.unsynced(node, Path::new(LEFT)), 0);
+    }
+}
+
+/// Where nothing is pending, as after every crash, the call is over at once and draws nothing,
+/// also on a disk whose operations take time and lose syncs. Where something is, it is a sync
+/// like any other: it takes its time, and such a disk can lose it.
+// D-275
+#[test]
+fn a_sync_of_what_nobody_left_takes_no_time_and_draws_nothing() {
+    let mut config = SimConfig::new(5);
+    config.fs.p_durable = 0.5;
+    let (mut sim, node) = half_synced(config.clone());
+    sim.set_disk_delay(node, ms(1), ms(3));
+    let ask = |sim: &mut Sim, long: Duration| {
+        let (env, took) = (sim.env(node), log());
+        let log = took.clone();
+        env.clone().spawn("next", async move {
+            let began = env.clock().now();
+            for path in ["/kept", LEFT] {
+                env.fs().sync_left_behind(Path::new(path)).await.unwrap();
+            }
+            log.lock().unwrap().push(env.clock().now() - began);
+        });
+        let drawn = sim.shared.lock().fs_stream.clone();
+        sim.run_for(long);
+        let took = took.lock().unwrap()[0];
+        (took, sim.shared.lock().fs_stream == drawn)
+    };
+    sim.kill(node);
+    let (took, silent) = ask(&mut sim, ms(10));
+    assert!(
+        took >= ms(2) && !silent,
+        "two syncs of one to three milliseconds: {took:?}"
+    );
+    while sim.durable_contents(node, Path::new(LEFT)).as_deref() != Some(b"safeleft".as_slice()) {
+        sim.kill(node);
+        ask(&mut sim, ms(10));
+    }
+    sim.crash(node);
+    assert_eq!(ask(&mut sim, ms(10)), (Duration::ZERO, true));
+    // Nor where the running process has something pending itself, and the disk still holds the
+    // name and the contents of before. This looks before that process writes again.
+    let (mut sim, node) = half_synced(config);
+    sim.set_disk_delay(node, ms(1), ms(3));
+    let before = sim.durable_contents(node, Path::new(LEFT));
+    let short = Duration::from_micros(400);
+    assert_eq!(ask(&mut sim, short), (Duration::ZERO, true));
+    assert_eq!(sim.durable_contents(node, Path::new(LEFT)), before);
+}
+
+/// The disk refuses one operation of the kind that it was told, on a path that is meant, and does
+/// the next one. A write leaves as much in the file as it was told to, and a sync that is refused
+/// gives up the rest: that is read, no later sync covers it, and a loss of power takes it. Where a
+/// killed process left it, `sync_left_behind` puts it on the disk.
+// D-275
+#[test]
+fn a_disk_refuses_one_operation_and_leaves_what_it_was_told() {
+    const FILE: &str = "/dir/file";
+    let refused_file: fn(&Path) -> bool = |path| path == Path::new(FILE);
+    let started = |refused: Refused, means: fn(&Path) -> bool| {
+        let mut sim = Sim::new(SimConfig::new(11));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("writer", async move {
+            let fs = env.fs();
+            fs.create_dir_all(Path::new("/dir")).await.unwrap();
+            fs.refuse_next(refused, means);
+            let created = OpenOptions::new().read(true).write(true).create_new(true);
+            let other = fs.open(Path::new("/dir/other"), created).await.unwrap();
+            other
+                .write_at(0, Bytes::from_static(b"other"))
+                .await
+                .unwrap();
+            other.sync().await.unwrap();
+            fs.sync_dir(Path::new("/")).await.unwrap();
+            assert!(fs.refusal_is_due(), "no path of these is meant");
+
+            let says = |done: std::io::Result<()>| {
+                let error = done.expect_err("the disk refuses it").to_string();
+                assert!(error.starts_with("the disk refused the "), "{error}");
+            };
+            if refused == Refused::Create {
+                says(fs.open(Path::new(FILE), created).await.map(drop));
+                assert_eq!(fs.read_dir(Path::new("/dir")).await.unwrap().len(), 1);
+            }
+            let file = fs.open(Path::new(FILE), created).await.unwrap();
+            let first = file.write_at(0, Bytes::from_static(b"aa")).await;
+            if let Refused::Write { .. } = refused {
+                says(first);
+            }
+            file.write_at(2, Bytes::from_static(b"bb")).await.unwrap();
+            let sync = file.sync().await;
+            if let Refused::Sync { .. } = refused {
+                says(sync);
+                assert_eq!(&file.read_at(0, 9).await.unwrap()[..], b"aabb");
+            }
+            file.write_at(4, Bytes::from_static(b"cc")).await.unwrap();
+            file.sync().await.unwrap();
+            if refused == Refused::SyncDir {
+                says(fs.sync_dir(Path::new("/dir")).await);
+            }
+            assert!(!fs.refusal_is_due());
+            if refused != Refused::SyncDir {
+                fs.sync_dir(Path::new("/dir")).await.unwrap();
+            }
+        });
+        sim.run_for(ms(1));
+        (sim, node)
+    };
+    let on_disk = |refused| {
+        let (sim, node) = started(refused, refused_file);
+        sim.durable_contents(node, Path::new(FILE))
+    };
+    let whole = Some(b"aabbcc".to_vec());
+    assert_eq!(on_disk(Refused::Create), whole);
+    assert_eq!(
+        on_disk(Refused::Write { kept: 0 }),
+        Some(b"\0\0bbcc".to_vec())
+    );
+    assert_eq!(
+        on_disk(Refused::Write { kept: 1 }),
+        Some(b"a\0bbcc".to_vec())
+    );
+    assert_eq!(on_disk(Refused::Write { kept: 9 }), whole);
+    assert_eq!(
+        on_disk(Refused::Sync { kept: 0 }),
+        Some(b"\0\0\0\0cc".to_vec())
+    );
+    assert_eq!(
+        on_disk(Refused::Sync { kept: 1 }),
+        Some(b"aa\0\0cc".to_vec())
+    );
+    assert_eq!(on_disk(Refused::Sync { kept: 2 }), whole);
+    let (sim, node) = started(Refused::SyncDir, |path| path == Path::new("/dir"));
+    assert!(sim.durable_names(node, Path::new("/dir")).is_empty());
+
+    // After a sync that was refused: what the next process reads, and what is on the disk once it
+    // has made that durable.
+    for (power, read) in [(true, &b"\0\0\0\0cc"[..]), (false, b"aabbcc")] {
+        let (mut sim, node) = started(Refused::Sync { kept: 0 }, refused_file);
+        if power {
+            sim.crash(node);
+        } else {
+            sim.kill(node);
+        }
+        let (env, held) = (sim.env(node), log());
+        let log = held.clone();
+        env.clone().spawn("next", async move {
+            let fs = env.fs();
+            fs.sync_left_behind(Path::new(FILE)).await.unwrap();
+            let reads = OpenOptions::new().read(true);
+            let file = fs.open(Path::new(FILE), reads).await.unwrap();
+            let read = file.read_at(0, 9).await.unwrap();
+            log.lock().unwrap().push(read);
+        });
+        sim.run_for(ms(1));
+        assert_eq!(&held.lock().unwrap()[0][..], read);
+        assert_eq!(
+            sim.durable_contents(node, Path::new(FILE)).as_deref(),
+            Some(read)
+        );
+    }
+}
+
 /// A sender with a frame every millisecond for `long`, and a receiver. `got` holds what came,
 /// and when. A frame takes 1 ms and the 8 ns in which its byte is written.
 // D-215

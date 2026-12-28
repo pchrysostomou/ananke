@@ -5,6 +5,10 @@
 //! Every replica of L that takes R in traces a [`TraceEvent::RangeMerged`]. The fold asks five things
 //! of each ([`Precondition`]).
 //!
+//! A replica of L whose node lacks R stands still before the entry, and says so with a
+//! [`TraceEvent::RangeMergeStalled`]. The fold asks whether it was right to: a node that has R frozen by this
+//! attempt, and has applied it as far as the freeze, may not stand still.
+//!
 //! It asks them of the trace and not of the entry. The entry carries what the coordinator believed, and a
 //! coordinator that is wrong writes an entry that agrees with itself.
 //!
@@ -37,6 +41,9 @@ pub enum Precondition {
     /// The node's own replica of R had applied its log as far as the freeze. If it had not, this
     /// replica of L lacks what R had committed before it.
     RightApplied,
+    /// A replica of L that stands still at the entry has a reason: its node's own R is not there, is not
+    /// frozen by this attempt, or has not applied its log as far as the freeze.
+    StandsStillForCause,
 }
 
 /// One merge as one node traced it.
@@ -60,6 +67,9 @@ pub struct Applies {
     highest: Map<u64, u64>,
     /// How far each node's replica of each range has applied its log, as its last record has it.
     applied: Map<(u64, u64), u64>,
+    /// The freeze that each node's own replica of a range is under, as that node has said: into which
+    /// range, for which attempt and at which index.
+    under: Map<(u64, u64), (u64, u64, u64)>,
     /// The ranges that a merge has taken, each with its generation there.
     taken: Map<u64, u64>,
     /// The merges whose spans or voters the trace does not have yet.
@@ -89,6 +99,9 @@ impl Applies {
             } => {
                 let freeze = (*into, *begun, *generation);
                 self.freezes.entry((*range, *index)).or_insert(freeze);
+                if let Some(node) = node {
+                    self.under.insert((node, *range), (*into, *begun, *index));
+                }
             }
             TraceEvent::RangeDescriptor {
                 range,
@@ -99,6 +112,13 @@ impl Applies {
             } => {
                 if let Some(node) = node {
                     self.applied.insert((node, *range), *applied);
+                    self.under.remove(&(node, *range));
+                    if let RangeState::Subsumed {
+                        into, begun, index, ..
+                    } = state
+                    {
+                        self.under.insert((node, *range), (*into, *begun, *index));
+                    }
                 }
                 // A crash can cut the freeze's own record on every node. The next start states it.
                 if let RangeState::Subsumed {
@@ -119,7 +139,32 @@ impl Applies {
             } => {
                 if let Some(node) = node {
                     self.applied.insert((node, *range), *floor_index);
+                    self.under.remove(&(node, *range));
                 }
+            }
+            TraceEvent::RangeRemoved { range, .. } => {
+                if let Some(node) = node {
+                    self.under.remove(&(node, *range));
+                }
+                return;
+            }
+            // A node that lost its store has none of the replicas that it had, and its start says so.
+            TraceEvent::RangesRestated { ranges, .. } => {
+                self.under
+                    .retain(|(of, range), _| Some(*of) != node || ranges.contains(range));
+                return;
+            }
+            TraceEvent::RangeMergeStalled {
+                range,
+                right,
+                index,
+            } => {
+                self.stands_still(
+                    node.unwrap_or_default(),
+                    (*range, *right, *index),
+                    descriptors,
+                );
+                return;
             }
             TraceEvent::RaftRecovered {
                 server,
@@ -182,6 +227,31 @@ impl Applies {
                 merged.right, merged.frozen_at
             );
             self.fail(Precondition::Frozen, merged, &what);
+        }
+    }
+
+    /// Whether the node had R as the entry of L at `index` asks for it. The attempt is the one that L was in
+    /// just below that entry. Nothing is said where the trace does not have it.
+    fn stands_still(
+        &mut self,
+        node: u64,
+        (left, right, index): (u64, u64, u64),
+        descriptors: &Descriptors,
+    ) {
+        let before = descriptors.at(left, index.saturating_sub(1));
+        let Some(RangeState::Merging { begun, .. }) = before.map(|held| &held.state) else {
+            return;
+        };
+        let Some((into, attempt, frozen_at)) = self.under.get(&(node, right)).copied() else {
+            return;
+        };
+        let applied = (self.applied.get(&(node, right)).copied()).unwrap_or_default();
+        if (into, attempt) == (left, *begun) && applied >= frozen_at {
+            let what = format!(
+                "node {node}: range {left} stands still before index {index} for want of range {right}, whose \
+                 replica on that node was frozen at {frozen_at} by this very attempt and had applied {applied}"
+            );
+            self.broken(Precondition::StandsStillForCause, what);
         }
     }
 
@@ -330,7 +400,7 @@ impl Applies {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::{ApplyEffect, Instant, NodeId, RangeCause, RecoveredAs};
+    use ananke_env::{ApplyEffect, Instant, NodeId, RangeCause, RangeRemovedCause, RecoveredAs};
     use ananke_raft::apply::user_key;
     use bytes::Bytes;
 
@@ -561,6 +631,60 @@ mod tests {
             if let Err(fault) = verdict {
                 assert!(fault.starts_with(Fold::MergeApplies.words()), "{fault}");
             }
+        }
+    }
+
+    /// The replica of L on node 1 stands still before the entry. It may where R is not on that node as the
+    /// entry asks for it, and it may not where R is.
+    // D-276
+    #[test]
+    fn a_replica_stands_still_at_a_merge_only_for_want_of_the_right_range() {
+        let before_the_merge = |wrong| {
+            let taken =
+                |record: &TraceRecord| matches!(record.event, TraceEvent::RangeMerged { .. });
+            let records = run(wrong);
+            let at = records.iter().position(taken).expect("node 1 takes R in");
+            records[..at].to_vec()
+        };
+        let says = |mut records: Vec<TraceRecord>| {
+            let stalled = TraceEvent::RangeMergeStalled {
+                range: L,
+                right: R,
+                index: MERGED_AT,
+            };
+            records.push(record(1, stalled));
+            let folds = fold(&records);
+            folds
+                .applies()
+                .verdict_of(Precondition::StandsStillForCause)
+        };
+        let fault = says(before_the_merge(Wrong::Nothing)).expect_err("R is there");
+        assert!(fault.contains("stands still before index 7 for want of range 3"));
+        for reason in [
+            Wrong::NoFreeze,
+            Wrong::OtherAttempt,
+            Wrong::OtherInto,
+            Wrong::TracedBehind,
+        ] {
+            says(before_the_merge(reason)).expect("R is not there as the entry asks");
+        }
+        // R left the node, or the node lost its store and says at its start what it has.
+        let removed = TraceEvent::RangeRemoved {
+            range: R,
+            generation: 1,
+            incarnation: 1,
+            cause: RangeRemovedCause::Replaced,
+            kept: None,
+        };
+        let starts = TraceEvent::RangesRestated {
+            ranges: vec![L],
+            departed: Vec::new(),
+            run: 2,
+        };
+        for gone in [removed, starts] {
+            let mut records = before_the_merge(Wrong::Nothing);
+            records.push(record(1, gone));
+            says(records).expect("the node has no R");
         }
     }
 

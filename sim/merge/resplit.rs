@@ -39,7 +39,7 @@ pub enum Hears {
 }
 
 /// Where the merged range is split: at the right range's first key, and below it.
-const AT: [&str; 2] = ["k2", "k1"];
+pub(super) const AT: [&str; 2] = ["k2", "k1"];
 
 /// What a run left.
 pub struct Resplit {
@@ -184,7 +184,7 @@ impl Pair {
 
     /// The operator asks [`LEFT`]'s leader for a split at `key`, again until it has applied, which it does
     /// only once the merge has. Returns the new range.
-    fn splits_at(&mut self, key: &str) -> u64 {
+    pub(super) fn splits_at(&mut self, key: &str) -> u64 {
         let from = self.cluster.sim.trace_len();
         let limit = self.cluster.sim.now() + STUCK;
         while self.cluster.sim.now() < limit {
