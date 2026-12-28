@@ -52461,17 +52461,16 @@ fed by thirty-seven records, are held against a checker that begins at the first
 | 11 | `MergeApplies` | `MergeDivergentReplicas` | `merge/apart.rs` | 1,000 of 1,000 |
 | 11 | `MergeApplies` | `MergeBeforeRightApplied` | `merge/behind.rs` | 1,000 of 1,000 |
 | 12, how a freeze ends | `FreezeEnds` | `UnfreezeBeforeAbortCommitted` | `merge/unheard.rs` | 1,000 of 1,000 |
-| 12, what a leader proposes | `AttemptEnds` | both rules that hold a new leader back, lifted | `merge/unapplied.rs` | 100 of 100 |
+| 12, what a leader proposes | `AttemptEnds` | both rules that hold a new leader back, lifted | `merge/unapplied.rs` | 1,000 of 1,000 |
 | 13, a range that has merged | `JoinsBehindTheMerge` | `JoinWithoutTheMerge` | `merge/whole.rs`, `leaderless` | 1,000 of 1,000 |
-| 18, a merge | `SplitLineage` | `MergeTakesLeftGeneration` | `merge/apart.rs` | 100 of 100 |
+| 18, a merge | `SplitLineage` | `MergeTakesLeftGeneration` | `merge/apart.rs` | 1,000 of 1,000 |
 | 22, merging or frozen | `ChangeWhileMerging` | `ChangeWhileFrozen` | `merge/changed.rs`, L and R | 1,000 of 1,000 each |
-| 22, a leader's first entry | `ChangeAfterFirstApply` | `ChangeBeforeFirstApply`, of the core | `merge/early.rs`, two shapes | 100 of 100 each |
-| 9, the fence | `FenceOfAMerge` | `MergeWithoutTheFence` | `merge/late.rs` | 100 of 100 |
+| 22, a leader's first entry | `ChangeAfterFirstApply` | `ChangeBeforeFirstApply`, of the core | `merge/early.rs`, two shapes | 1,000 of 1,000 each |
+| 9, the fence | `FenceOfAMerge` | `MergeWithoutTheFence` | `merge/late.rs` | 1,000 of 1,000 |
 | the bound on a stall | `StallBound` | `EndedRangeStandsInTheWay` | `merge/whole.rs`, `never_fed` | 1,000 of 1,000, read one way |
 
-The runs are [52272289530](https://github.com/pchrysostomou/ananke/actions/runs/52272289530) and, for the four rows
-whose fault, fold or reading was changed after it, [52284263631](https://github.com/pchrysostomou/ananke/actions/runs/52284263631).
-The tests compare a hundred seeds at most, and for the thousand this cap was lifted in the trial.
+The run is [52296176333](https://github.com/pchrysostomou/ananke/actions/runs/52296176333). The tests compare a
+hundred seeds at most, and for the thousand this cap was lifted in the trial.
 
 Check 12's second clause needs two faults at once. A new leader takes an attempt up only once it has applied an entry of
 its own term, and proposes an end of one only then too (D-261, rule 8). `AttemptTakenUpAtOnce` lifts the first rule, and
@@ -52479,8 +52478,7 @@ the second is lifted beside it. Either rule alone keeps the clause.
 
 On correct runs both forms are silent: on eight directed ones (voters apart, a right replica behind, an abort that is not
 heard, a change of L and of R, a late copy, a replica that stands still, and one that does so below a split) and on the
-sharded sweep with the merges that it draws, 1,000 seeds each in the first of these runs. The fence's fold was changed
-after it, and the directed ones were asked again in the second. The sweep under `ChangeWhileFrozen` trips check 22 on 22
+sharded sweep with the merges that it draws, 1,000 seeds each. The sweep under `ChangeWhileFrozen` trips check 22 on 22
 of 1,000 seeds and on 3 of the first 100. That is too rare for a floor, and the two directed runs hold the clause on
 every seed, so the test prints its count and asserts that the two forms agree.
 
@@ -52507,7 +52505,9 @@ In `merge/early.rs` an operator asks a server for a change of voters as soon as 
 can commit. In one shape the range is a plain one. In the other it has been frozen, and the new leader has the freeze in
 its log and has not applied it. It holds the range for a live one, so the range layer lets the change pass, and the
 core's rule is all that is left. The clause names the change in both shapes, and check 22's other clause in neither. The
-correct core is asked at the same moment and refuses on every seed.
+correct core is asked at the same moment and refuses on every seed. Its records are what they were before the variant
+came: on eight seeds each of the sharded sweep, of the changes of voters on one group and on the node, and of a merge
+with a change, the two trees give the same trace (same run).
 
 **The bound on a stall** was held by hand-written traces and by breaks of the node (D-276), and no variant of a run
 tripped it. One does: where nothing proves to a node that a range has ended, the old right replica of a server that
@@ -52523,8 +52523,9 @@ the voters were in contact it does not ask. In this run nothing keeps them apart
 a range with two voters on purpose, to have a change of voters in a window of the merge or to take a node off the range.
 The check is right to name that. So a run says which range its operator shrinks, and the verdict asks that check 15 names
 this change, from three voters to two, and nothing where that range's configurations are left out. Every other run keeps
-three voters throughout. All 58 tests of the two files are green at 1,000 seeds
-([52272289530](https://github.com/pchrysostomou/ananke/actions/runs/52272289530)).
+three voters throughout. All 45 tests of `split.rs` are green at 1,000 seeds
+([52272289530](https://github.com/pchrysostomou/ananke/actions/runs/52272289530)), and all 13 of `merge.rs` in the run
+above.
 
 **Determinism.** `a_seed_of_a_directed_merge_inside_the_driver_gives_the_sequential_trace` runs one of each way in which
 the runs of a merge start their cluster or draw. Those that others lean on: `apart` for `across`, `behind`, `moved`,
@@ -52542,6 +52543,11 @@ of `sim/merge.rs`, which starts with no faults.
 | a merge's cluster draws from how many runs came before | the determinism test |
 | the fence goes by the rule's generation alone, as it did | its host test, where a merged range stands too low |
 | the fence goes by the shown generation alone | its host test, where the merge's own record is missing |
+
+No older test of a merge sees the first of these faults: with it the 62 tests of `merge.rs`, `merge_shapes.rs` and
+`merge_coordinated.rs` and all 1,051 host tests of `ananke-shard` are green
+([52296501894](https://github.com/pchrysostomou/ananke/actions/runs/52296501894),
+[52298776404](https://github.com/pchrysostomou/ananke/actions/runs/52298776404)).
 
 **Rejected.** *Reading the other folds a second time here.* Those of Stages B to D have one reading, but for check 26 and
 the balance check. That is an issue of its own. *A record put into a correct run*, for check 22's clause: it shows that
