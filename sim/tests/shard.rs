@@ -575,7 +575,7 @@ fn few_moves_are_let_go(system: &str, seeds: usize, let_go: &[u64]) {
 /// red. Seeds 0 to 999 gave 282 completed merges, 72 seeds on which a range refused a split or a change, 134 with
 /// a snapshot over a merge, 321 with a request again under its number, 21 with a split during an attempt and 20
 /// with a move beside one. Each floor is half of that at the most. A leader's crash during an attempt came on
-/// twelve seeds, too few for a floor.
+/// seven seeds, too few for a floor.
 // D-NNN
 fn merges_meet(seen: &[Seen], seeds: u64) {
     let attempts = seen.iter().flat_map(|s| &s.attempts);
