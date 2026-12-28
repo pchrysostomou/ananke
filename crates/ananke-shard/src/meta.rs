@@ -288,6 +288,12 @@ impl<E: Environment> Kept<E> {
         same.then_some(self.records)
     }
 
+    /// The entry that the records are of, and they.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> (Index, BTreeMap<Bytes, MetaRecord>) {
+        (self.at, self.records.clone())
+    }
+
     /// Entry `index` was applied and changed no record: the records are of that index now, if they
     /// were of the one before.
     pub fn passes(&mut self, index: Index) {

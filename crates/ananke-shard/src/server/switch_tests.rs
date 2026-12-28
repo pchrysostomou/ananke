@@ -21,6 +21,7 @@ use super::collection_tests::{
 use super::*;
 use crate::install::tests::{FOLLOWER, completed, finished_with};
 
+mod kept;
 mod parked;
 
 /// How far apart the points lie that a job is given at.
@@ -43,6 +44,9 @@ const TERM: Term = 1;
 
 /// The node before D-220.
 const INSIDE: NodeVariants = NodeVariants::correct().with(NodeVariant::JobsRunInsideTheSwitch);
+
+/// The node and its range layer as they are.
+const CORRECT: (NodeVariants, RangeVariants) = (NodeVariants::correct(), RangeVariants::correct());
 
 /// The job that the replaced core left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,14 +199,14 @@ fn met(
     log: fn(Index) -> Command,
     left: Left,
     after: Duration,
-    variants: NodeVariants,
+    (variants, ranges): (NodeVariants, RangeVariants),
 ) -> Met {
     let mut sim = Sim::new(slow_disk());
     let node = sim.add_node();
     let (leaders, live) = {
         let range = range.clone();
         ran(&mut sim, node, move |env| async move {
-            meeting(&env, range, log, left, after, variants).await
+            meeting(&env, range, log, left, after, (variants, ranges)).await
         })
     };
     let trace = sim.trace();
@@ -236,7 +240,7 @@ async fn meeting(
     log: fn(Index) -> Command,
     left: Left,
     after: Duration,
-    variants: NodeVariants,
+    (variants, ranges): (NodeVariants, RangeVariants),
 ) -> (State, State) {
     let id = range.id;
     let entries = move |from: Index, through: Index| -> Vec<Entry> {
@@ -262,7 +266,9 @@ async fn meeting(
     let (mut host, mut applier) = replica(env, 1, &range, entries(1, through), &local).await;
     host.node = variants;
     applier.node_variants = variants;
+    applier.range_variants = ranges;
     applier.run(job(1, HELD)).await;
+    let applier = Arc::new(applier);
     while local.remove_first(|_| true).is_some() {}
     let config = RaftConfig {
         range: id.get(),
@@ -321,9 +327,9 @@ async fn meeting(
     let store = lock(&host.stores)[&id].clone();
     let idle = Arc::new(Mutex::new(false));
     env.clone().spawn("apply", {
-        let (given, idle) = (given.clone(), idle.clone());
+        let (given, idle, applier) = (given.clone(), idle.clone(), applier.clone());
         async move {
-            apply(&given, &applier, variants, RangeVariants::correct()).await;
+            apply(&given, &*applier, variants, ranges).await;
             *lock(&idle) = true;
         }
     });
@@ -378,7 +384,18 @@ async fn meeting(
     });
     let mut node = running(env, host, core);
     node.raft(&inbox, &local).await.expect("the raft task ends");
+    if judged(variants, ranges) {
+        // D-NNN: wherever the install came, the records in memory are those of the last entry.
+        let kept = kept::index_of_the_kept(&applier, &store).await;
+        let reads = ranges.contains(RangeVariant::MetaReadAtEachApply);
+        assert_eq!(kept, (id == META_RANGE && !reads).then_some(LAST));
+    }
     (leaders, state_of(&store, &range).await)
+}
+
+/// Whether each run on this node has to end as the leader stands.
+fn judged(variants: NodeVariants, ranges: RangeVariants) -> bool {
+    variants.is_correct() && !ranges.contains(RangeVariant::MetaRecordsOutliveInstall)
 }
 
 /// Server 2's append to server 1, as the `net` task hands it over.
@@ -495,9 +512,9 @@ fn everywhere(
     range: &Range,
     log: fn(Index) -> Command,
     left: Left,
-    variants: NodeVariants,
+    (variants, ranges): (NodeVariants, RangeVariants),
 ) -> Seen {
-    let alone = met(range, log, left, LATE, NodeVariants::correct());
+    let alone = met(range, log, left, LATE, CORRECT);
     assert_eq!(alone.end, End::AsTheLeader, "{left:?} after the install");
     assert!(
         !alone.hold.is_zero() && alone.hold < LATE,
@@ -507,8 +524,8 @@ fn everywhere(
     let mut seen = Seen::default();
     let points = (0..).map(|point| STEP * point);
     for after in points.take_while(|after| *after <= alone.hold + STEP * 4) {
-        let met = met(range, log, left, after, variants);
-        if variants.is_correct() {
+        let met = met(range, log, left, after, (variants, ranges));
+        if judged(variants, ranges) {
             let run = format!("{left:?} given {after:?} after the hold: {:?}", met.applied);
             assert_eq!(met.end, End::AsTheLeader, "{run}");
             assert!(
@@ -528,7 +545,7 @@ fn everywhere(
         seen.waited.1 += usize::from(met.waited.1 > 0);
     }
     println!(
-        "{left:?} of range {}, {variants}, an install of {:?}: {seen:?}",
+        "{left:?} of range {}, {variants}, {ranges}, an install of {:?}: {seen:?}",
         range.id.get(),
         alone.hold
     );
@@ -540,12 +557,23 @@ fn everywhere(
 /// switch that waits for the job. Under `JobsRunInsideTheSwitch` the runs end in each of `harms`,
 /// and in nothing else but the leader's state.
 fn pair(range: &Range, log: fn(Index) -> Command, left: Left, harms: &[End]) {
-    let correct = everywhere(range, log, left, NodeVariants::correct());
+    pair_of(RangeVariants::correct(), range, log, left, harms);
+}
+
+/// [`pair`] on nodes whose range layer is `ranges`.
+fn pair_of(
+    ranges: RangeVariants,
+    range: &Range,
+    log: fn(Index) -> Command,
+    left: Left,
+    harms: &[End],
+) {
+    let correct = everywhere(range, log, left, (NodeVariants::correct(), ranges));
     assert!(
         correct.waited.0 > 0 && correct.waited.1 > 0,
         "{left:?}: the points reach both waits: {correct:?}"
     );
-    let inside = everywhere(range, log, left, INSIDE);
+    let inside = everywhere(range, log, left, (INSIDE, ranges));
     let ends: Vec<End> = inside.ends.keys().copied().collect();
     let expected: Vec<End> = [End::AsTheLeader].iter().chain(harms).copied().collect();
     assert_eq!(ends, expected, "{left:?} under the variant: {inside:?}");
@@ -618,36 +646,62 @@ fn a_refill_that_meets_an_install_of_range_0_does_not_take_the_id_counter_back()
     );
 }
 
+/// The record that a `MetaUpdate` tells of `range` from `start` to `end`, live on the three nodes.
+fn told(range: u64, start: &[u8], end: &[u8], generation: u64) -> Bytes {
+    let descriptor = RangeDescriptor {
+        range: RangeId(range),
+        start: user_key(start),
+        end: user_key(end),
+        generation,
+        voters: servers(&[1, 2, 3]),
+        state: RangeState::Live,
+        since: 0,
+    };
+    descriptor.encode()
+}
+
 /// An update of the meta range that meets its install. Under the variant a range's record goes
-/// back to a generation before the snapshot's (route 1 of #225).
+/// back to a generation before the snapshot's (route 1 of #225). An apply that reads the records
+/// before it writes, as each did before D-NNN, also fails where the install comes between the two.
 #[test]
 fn a_meta_update_that_meets_an_install_of_range_1_does_not_take_a_record_back() {
     // One range's descriptor to the snapshot, and another's past it.
-    let update = |index| {
-        let (range, start, end) = if index > SNAPSHOT {
-            (RangeId(6), b"k5", b"k9")
+    let update = |index| Command::MetaUpdate {
+        descriptors: vec![if index > SNAPSHOT {
+            told(6, b"k5", b"k9", index)
         } else {
-            (RangeId(5), b"k0", b"k5")
-        };
-        let descriptor = RangeDescriptor {
-            range,
-            start: user_key(start),
-            end: user_key(end),
-            generation: index,
-            voters: servers(&[1, 2, 3]),
-            state: RangeState::Live,
-            since: 0,
-        };
-        Command::MetaUpdate {
-            descriptors: vec![descriptor.encode()],
-        }
+            told(5, b"k0", b"k5", index)
+        }],
     };
-    pair(
-        &Range::meta(),
-        update,
-        Left::Through(9),
-        &[End::Otherwise, End::Failed],
-    );
+    let (meta, left) = (Range::meta(), Left::Through(9));
+    pair(&meta, update, left, &[End::Otherwise]);
+    let before = RangeVariants::of(&[RangeVariant::MetaReadAtEachApply]);
+    pair_of(before, &meta, update, left, &[End::Otherwise, End::Failed]);
+}
+
+/// An update of the meta range that comes after an install, which brought the split of the range
+/// that the update tells of. The records that the `apply` task kept from before the install name
+/// that range with both halves. A node that goes on with them cuts the old record at the split,
+/// and writes the rest of it over the right half's.
+// D-NNN
+#[test]
+fn a_meta_update_after_an_install_of_range_1_is_computed_from_the_installed_records() {
+    // Range 5 is split by the first entry that the node had not applied when its core was held.
+    let update = |index| Command::MetaUpdate {
+        descriptors: match index {
+            ..=HELD => vec![told(5, b"k0", b"k9", index)],
+            _ if index == HELD + 1 => {
+                vec![told(5, b"k0", b"k5", index), told(6, b"k5", b"k9", index)]
+            }
+            _ => vec![told(5, b"k0", b"k5", index)],
+        },
+    };
+    let (meta, left) = (Range::meta(), Left::Through(9));
+    everywhere(&meta, update, left, CORRECT);
+    let outlive = RangeVariants::of(&[RangeVariant::MetaRecordsOutliveInstall]);
+    let seen = everywhere(&meta, update, left, (NodeVariants::correct(), outlive));
+    let ends: Vec<End> = seen.ends.keys().copied().collect();
+    assert_eq!(ends, [End::AsTheLeader, End::Otherwise], "{seen:?}");
 }
 
 /// A take, and a follower's compaction record, that meet an install of their range. On the
@@ -670,7 +724,7 @@ fn a_take_or_a_record_that_meets_an_install_is_of_what_was_installed() {
 fn a_record_behind_an_entry_past_the_snapshot_takes_the_watermark_along() {
     for through in [SNAPSHOT, 12] {
         let left = Left::RecordBehind(through);
-        let seen = everywhere(&user_range(), user_log, left, NodeVariants::correct());
+        let seen = everywhere(&user_range(), user_log, left, CORRECT);
         assert!(seen.waited.0 > 0 && seen.waited.1 > 0, "{seen:?}");
     }
 }

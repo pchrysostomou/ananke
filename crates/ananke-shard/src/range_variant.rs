@@ -1126,8 +1126,9 @@ mod tests {
         // which a range does without the fence of a merge and a write that was refused for now keeps
         // its record, D-272's one, by which no merge ends a range for a node that slept through it,
         // D-276's one, by which a server joins a range without its last merge, D-278's one for takes
-        // in a row, and D-281's one, by which a leader takes up a merge that it may have to give up.
-        assert_eq!(RangeVariant::BUGS.len(), 65);
+        // in a row, D-281's one, by which a leader takes up a merge that it may have to give up, and
+        // D-NNN's two for the records of `meta` that the apply task keeps.
+        assert_eq!(RangeVariant::BUGS.len(), 67);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
