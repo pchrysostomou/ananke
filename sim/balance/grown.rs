@@ -1018,7 +1018,8 @@ impl Grown {
     /// are even already, and after that one goes back. A leader that says that no change is under way
     /// says at which generation its descriptor is, so its rebalancer has the voters in force (D-269).
     /// A range that comes back to a node from a third one is not named. Nor is a pair of moves between
-    /// which an operator took a node out or a node lost its store: the balance goes by other nodes then.
+    /// which an operator took a node out, a node lost its store or one came
+    /// [back after a long time](Self::back_after_long): the balance goes by other nodes then.
     ///
     /// # Errors
     ///
@@ -1026,7 +1027,8 @@ impl Grown {
     pub fn went_back(&self) -> Result<(), String> {
         let moves = self.moves();
         let gone = self.gone.iter().map(|gone| gone.at);
-        let turned: Vec<Instant> = gone.chain(self.lost.iter().map(|lost| lost.at)).collect();
+        let lost = self.lost.iter().map(|lost| lost.at);
+        let turned: Vec<Instant> = gone.chain(lost).chain(self.back_after_long()).collect();
         for (index, back) in moves.iter().enumerate() {
             // What a node was given goes anywhere once an operator takes the node out.
             let leaves = |gone: Gone| gone.node == back.from && back.began >= gone.at;
@@ -1048,6 +1050,22 @@ impl Grown {
             }
         }
         Ok(())
+    }
+
+    /// When the node came back that its shape had kept away for [`LONG`]. Without a word from it the
+    /// rebalancer had left it alone and evened out the others (D-257). It has all that it had, more than
+    /// any other by then, and the balance goes by it again. Its replicas leave one by one, since the leaders
+    /// that send them are full, and meanwhile the others are evened out among themselves.
+    // D-NNN
+    fn back_after_long(&self) -> Option<Instant> {
+        let long = away(self.seed, self.shape) == LONG;
+        let struck = self.struck.filter(|_| long)?;
+        let is_back = |record: &&TraceRecord| {
+            record.at > struck.at
+                && matches!(&record.event, TraceEvent::NodeRestarted { node }
+                    if u64::from(node.get()) == struck.node)
+        };
+        self.records.iter().find(is_back).map(|record| record.at)
     }
 
     /// Whether each move began with the voters that its range's leader had at that moment.
@@ -2267,6 +2285,54 @@ mod tests {
                 assert!(named, "{what}, {side}: {said}");
             }
         }
+    }
+
+    /// Node 3 crashes at 1 s, and with [`LONG`] it is back when the others have been evened out without it. So a
+    /// replica that went from node 2 to node 5 before that may go back after it. One that goes there and
+    /// back on one side of that moment is named, also across the crash. And a node that was away for a
+    /// short time changes nothing.
+    // D-NNN
+    #[test]
+    fn a_replica_may_go_back_once_a_node_is_back_that_was_long_away() {
+        let ms = |n: u64| Instant::ZERO + Duration::from_millis(n);
+        let run = |shape: Shape, went: u64, came: u64| {
+            let node = NodeId::new(3);
+            let at = ms(1_000) + away(0, shape);
+            let returns = TraceRecord {
+                at,
+                decided: at,
+                node: Some(node),
+                event: TraceEvent::NodeRestarted { node },
+            };
+            let moves = [moved(3, (2, 5), ms(went)), moved(3, (5, 2), ms(came))];
+            let mut records = moves.concat();
+            records.push(returns);
+            records.sort_by_key(|record| record.at);
+            let struck = Struck {
+                node: 3,
+                range: 3,
+                to: 5,
+                at: ms(1_000),
+            };
+            Grown {
+                shape,
+                struck: Some(struck),
+                gone: None,
+                ..drained(ms(1_000), records)
+            }
+            .went_back()
+        };
+        for shape in [Shape::Crash, Shape::CrashAndStill] {
+            for (went, came) in [(900, 11_000), (900, 14_000), (5_000, 14_000)] {
+                assert_eq!(run(shape, went, came), Ok(()), "{shape:?}, {went}, {came}");
+            }
+            for (went, came) in [(900, 10_999), (5_000, 9_000), (11_000, 12_000)] {
+                let said = run(shape, went, came).expect_err("on one side of the return");
+                assert!(said.starts_with("a replica goes back"), "{said}");
+            }
+        }
+        let said = run(Shape::Back, 900, 14_000).expect_err("away for half a second at most");
+        assert!(said.starts_with("a replica goes back"), "{said}");
     }
 
     /// Node 2 loses its store after 100 ms and has two ranges then. Range 3 never left it, so the node

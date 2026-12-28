@@ -2365,9 +2365,10 @@ of them up and able to vote, and with `d` where `d` may lead them. A replica in
 quarantine, on a refused store or removed by its node is not able to vote. Nor is a voter
 that holds no replica yet, with a placeholder or without one, and this bound alone asks
 that of a voter (#220, D-239). An operator that begins a move of a range has said how its
-last one there ended (D-234). Where a crash took the operator, nobody says so: such a move is
-over once the last configuration of its change is committed on a server that has it, and a later
-office of that node is asked nothing about it (D-NNN). A replica that stands still at a merge
+last one there ended (D-234). Where a crash took a rebalancer in office, nobody says so: such a
+move is over once the last configuration of its change is committed on a server that has it, or
+once the change has come to nothing, and a later office of that node is asked nothing about it
+(D-NNN). A replica that stands still at a merge
 (§6) is brought to the merge by an install within 4 s, unless its node crashes or deletes it.
 That is the ten maximum election timeouts in which a range has a leader again, and as many for
 the snapshot, which is what one install may hold a core. A server that its range has left out

@@ -52516,6 +52516,15 @@ practically never.
 - *The reader of answers cost more than the run.* `sim/answers.rs` kept what waits for check 13 in one list for the
   whole cluster, and with moves always open the list only grew: 49 of 51 s of the checks of one seed. It now stands by
   node and range. The old reader is the tests' second reading (3,643 runs, the same answers at the same records).
+- *A check took a right move for a replica that goes back.* On one of a thousand seeds of `CrashAndStill`, 543, range 3 goes
+  from node 2 to node 5 just before node 3 crashes, and back 13 s later
+  ([52297908730](https://github.com/pchrysostomou/ananke/actions/runs/52297908730)). Node 3 had been away for 10 s, and the
+  others had been evened out without it. It came back with all its replicas: it had 40 at that moment and the others 34 to
+  36. The leaders that could have sent one from it to node 2 were full. So the policy took the next pair, 5 and 2, and the
+  lowest range on 5 was one that had come from 2. The move began with the voters in force. `Grown::went_back` now names no
+  pair of moves between which a node came back after 10 s, as it names none across a drain or a lost store (D-277). On
+  either side of that moment it asks what it asked. The policy could have spared this move: node 5 had just its share, and
+  was given another replica half a second later.
 
 **The two broken rebalancers**, without faults. `RebalancerIgnoresLeaders` gives the new nodes their replicas and no
 lead, so its first phase never comes to rest. `RebalancerIgnoresDrains` leaves the node that is to go its replicas, so

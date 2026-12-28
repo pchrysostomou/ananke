@@ -218,6 +218,12 @@ fn takes_office(node: u64) -> TraceRecord {
     at(node, TraceEvent::RebalancerOffice { term, began })
 }
 
+/// `node` takes office a second time, in a later term.
+fn takes_office_again(node: u64) -> TraceRecord {
+    let (term, began) = (20 + node, true);
+    at(node, TraceEvent::RebalancerOffice { term, began })
+}
+
 /// `records`, at a time when an office of this file is so old that it may have waited in vain for a range's
 /// leader.
 fn later<const N: usize>(mut records: [TraceRecord; N]) -> [TraceRecord; N] {
@@ -332,6 +338,15 @@ fn an_office_alone_counts_what_it_finds_among_its_own() {
     );
     let over = cap(&[config(5, true), config(5, false)], &begins);
     assert_eq!(over.verdict(), Ok(()), "the first one's change is over");
+    // The node that crashed is in office again, long after it was first. That office is young.
+    let mut again = Cap::new(1);
+    again.push(&takes_office(1));
+    again.extend(&has_moved(1, FIRST));
+    again.push(&crash(1));
+    again.extend(&later([takes_office_again(1)]));
+    again.extend(&later(has_moved(1, SECOND)));
+    let said = again.verdict().expect_err("node 1 finds its own change");
+    assert!(said.contains("node 1, alone in office since"), "{said}");
 }
 
 /// A request that no leader has taken is over with an office that ends aloud. After a crash it can
@@ -374,4 +389,8 @@ fn an_office_has_no_more_moves_to_one_node_than_it_may() {
         &has_moved(2, SECOND),
     ]);
     assert_eq!((on_top.verdict(), on_top.most_to_one()), (Ok(()), (1, 2)));
+    // An earlier office is another one, also where it was the same node's.
+    let same_node = cap(&[&office, &first, &[crash(1), takes_office_again(1)], &second]);
+    let most = same_node.most_to_one();
+    assert_eq!((same_node.verdict(), most), (Ok(()), (1, 2)));
 }
