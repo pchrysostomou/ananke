@@ -51766,8 +51766,10 @@ takes in a row (run 52243678199). Node 4 has one `snapshot` task and installs on
 the chunks of the other streams wait meanwhile. So it has the twelfth replica after 2.3 to 2.8 s, or 2.4 to 3.0 s, and the operator
 waits 2 s for a move (`PATIENCE`). The changes end by themselves, and node 4 holds all twelve. This is ananke#428, which stays open.
 
-**What was compared.** With `TakesInARow` a run is the one of the tree before this entry, record for record: 18,600 runs, 200
-seeds of each of 93 kinds (runs 52185783974 and 52185801020). The variant is outside §10's count and belongs to `RANGES_AS_FOUND`.
+**What was compared.** With `TakesInARow`, and with D-279's two switches, a run is the one of the tree before both entries, record
+for record: 26,000 runs, 200 seeds of each of 130 families (run 52253256154). This rule alone moves 27 of the families that were
+run on both sides (runs 52247614103, 52250648031, 52250685515 and 52250723816), none with one group, no lease and no merge. The
+variant is outside §10's count and belongs to `RANGES_AS_FOUND`.
 
 **What moved beside it.** The jobs of a node with many ranges come in another order now, so the runs of pinned seeds part from
 their old ones, and the tick that goes before a read (D-279) does the same. With both rules `node.rs` and `shard.rs` were run
@@ -51794,19 +51796,18 @@ what moved there moved by D-279 alone.
 
 No seed of the first thousand shows today that each link of the chain of three is asked for a vote and grants none. The rule
 is held on every seed by `a_right_half_made_after_a_reseed_is_quarantined_and_its_node_neither_leads_nor_takes`
-(`sim/tests/reseed.rs`), for one link and with the leaders of its range crashed one after the other. And the sweeps ask of
-every run whether a server that lost its store votes again (D-212).
+(`sim/tests/reseed.rs`), for one link and with the leaders of its range crashed one after the other.
 
 What follows was measured with this rule alone, on the tree before D-279 (runs 52188816572, 52192021606, 52192078270,
 52207417103 and 52190534509 without it, 52187490959 and 52187471594 with it).
 - *Check 20 is asked of its own fold.* Where a placeholder grants every vote, a range can have two leaders in one term. On seed
   512 check 20 and election safety both trip, and the second names the run, for it is asked first. The test wants check 20's fold
-  on every caught seed, and takes no other verdict beside it than election safety.
+  on every caught seed, and takes no other verdict beside it than election safety. With both rules check 20 names each of
+  the 919 caught seeds (run 52252197768).
 - *No placeholder's install is refused for overlap* on the first thousand seeds of the node's sweep. It was 5 of 1,000 before, and
   41 of 10,000 in the night before. No cause was found: on none of the five did the refusing node take a snapshot while it was
   behind (run 52191998183). Chance alone shows none about once in 60. The sweep prints its count, and a thousand seeds of the node
   as found are asked for one. Every seed of a directed run meets it as things stand (`sim/tests/split.rs`).
-- *A refused split's retry without effect* came on 2 of 1,000 seeds and comes on none. Its sweep runs on the node as found.
 - *Two more rates fell by more than a fifth*, of 1,000 seeds: `NoRangeId` from 22 to 17 and `ApplyIgnoresSpan` alone from 40 to
   30. These are 0.8 and 1.2 standard errors, which is chance.
 
@@ -51870,8 +51871,8 @@ took one or the other by lot.
    answered before the loop takes another event, which both loops assert. The reads that come during a persist are stepped
    together behind it. With 39 of them a server would take itself for failed, though it answers each (run 52238365888).
 8. The loops as they were are `Variant::ReadsBeforeADueTick`, bit 39, and `Variant::WaitingAnswersDoNotCount`, bit 42,
-   both in `RAFT_AS_FOUND` (D-195). With both on, 18,400 runs, 200 seeds of each of 92 families, are the base's record for
-   record (runs 52184391995, 52228547871 and 52231271128).
+   both in `RAFT_AS_FOUND` (D-195). With both on, and D-278's beside them, 26,000 runs, 200 seeds of each of 130 families,
+   are those of the tree before, record for record (run 52253256154).
 
 **Why a read may be served behind a tick.** Its index was confirmed after the read had come, by the lease or by a round, and
 the state that it is served from only grows. No tick takes that back. The value and its applied index are of one version.
@@ -51917,10 +51918,10 @@ With one group the silence is the longest time in which another client, which as
 the node, whose host is a stand-in there, it is the time from the end of the row until there is a leader. No event of a
 sweep was as long as these rows, 69.0 ms at most before (the table below), so no sweep has such a row.
 
-**What it changes on the runs.** 1,000 seeds of each sweep, before (run 52188200120) and after the first rule (52188217347).
-The third figure of one group is with both rules (52233932921). On the node the second rule took no answer early in the first
-200 seeds of these sweeps. A late tick is one that was stepped a tick or more after it was due. The time of a read is its
-client's, from the question to the answer.
+**What it changes on the runs.** 1,000 seeds of each sweep, before (run 52188200120) and after the first rule (52188217347). The third figure of one group is with
+both rules (52233932921). On the node both rules, with D-278, leave 6, 76 and 0 late ticks, the times of a read within 0.8 ms and
+the offices within 2 % (run 52247577365). A late tick is one that was stepped a tick or more after it was due. The time of a read
+is its client's, from the question to the answer.
 
 | | one group | node sweep | sharded sweep | membership on the node |
 |---|---|---|---|---|
@@ -51939,9 +51940,9 @@ answers waited, and it stays behind: it has work for 18 % of the time, another l
 late, against 0.8 of another leader's. The last line of the table counts every answer of the term that waited, also of followers
 whose answers do not count (D-049), so it is an upper bound.
 
-The second rule moves a run only where it takes an answer early. Of 200 seeds of each of 92 families that was so in three:
-the sweep of one group, on 160 seeds, and the two shapes of a late voter on the node (`lease::late_voter`), on 34 and 33. No
-run in which nothing was taken early moved (runs 52228547871 and 52231271128).
+The second rule moves a run only where it takes an answer early (runs 52228547871 and 52231271128). Of 200 seeds of each family
+that is so in four (D-278 names the runs): the sweep of one group, on 162 seeds, the two shapes of a late voter on the node
+(`lease::late_voter`), on 34 and 33, and a node cut off in the middle of the balancing (`Shape::Cut`), on 7.
 
 A live install's restatement can come later than its switch now. Another task traces the switch, and the `raft` task restates
 the replica when it steps the word of it. Where that task ends a read in between, the two are not at one instant: 1.77 ms

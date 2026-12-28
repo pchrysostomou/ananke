@@ -4407,10 +4407,10 @@ fn the_range_layers_folds_agree_one_by_one_and_check_20_trips_under_uninitialise
 /// as a catch at every tier (D-061: far above 5 %), and check 20 trips on every caught seed.
 ///
 /// **The verdict beside it may be election safety** (D-278). The raft checks are asked before the range
-/// layer's, so where both trip a run is named by theirs. On seed 512 node 3 grants range 22's pre-vote
-/// and vote of term 2 out of its placeholder, which check 20 sees, and later the range has two leaders in
-/// that term. It is the only one of the 929 caught seeds of the first thousand that another check names. No
-/// third verdict is taken for a catch.
+/// layer's, so where both trip a run is named by theirs. With D-278 alone that was so on seed 512: node 3
+/// grants range 22's pre-vote and vote of term 2 out of its placeholder, which check 20 sees, and later the
+/// range has two leaders in that term. With D-279 beside it 919 of the first thousand are caught, and check
+/// 20 names each. No third verdict is taken for a catch.
 // D-109
 // D-278: asked of the fold itself, with election safety beside it.
 #[test]
