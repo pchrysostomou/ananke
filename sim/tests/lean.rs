@@ -70,6 +70,8 @@ fn seeds_that_run_lean(draw: fn(u64) -> raft::Schedule) -> Vec<u64> {
 
 /// The correct system, on a seed of each sweep, and on the move whose staying voter crashes. There
 /// check 13 is given answers, and it counts the same ones where it reads them in a summary (D-237).
+/// Seed 8 is the lowest of the move with such answers.
+// D-NNN: seed 0 before it.
 #[test]
 fn a_run_of_each_sweep_is_the_same_with_a_lean_trace() {
     let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
@@ -85,7 +87,7 @@ fn a_run_of_each_sweep_is_the_same_with_a_lean_trace() {
         both_ways("membership", || membership::run(0, correct())),
     ];
     assert_eq!(verdicts, [const { Ok(None) }; 4]);
-    let judged = both_ways("move", || r#move::crash_stayer(0, range)).expect("a right run");
+    let judged = both_ways("move", || r#move::crash_stayer(8, range)).expect("a right run");
     let judged = judged.expect("the move is asked check 13");
     assert!(judged.answers > 0, "no answer to count: {judged}");
 }

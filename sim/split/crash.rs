@@ -990,13 +990,14 @@ mod tests {
         assert!(run.window().is_ok_and(|window| window.again));
     }
 
-    /// On seed 0 node 4's placeholder of the right half votes between node 4's commit of the split
+    /// On seed 1 node 4's placeholder of the right half votes between node 4's commit of the split
     /// and its apply. That sync is passed over for the promise that node 4 says at its instant:
     /// one of another node, or at another instant, tells nothing.
     // D-251
+    // D-NNN: on seed 0 before it.
     #[test]
     fn a_votes_sync_before_the_apply_is_not_the_one_that_node_4_crashes_at() {
-        let run = correct();
+        let run = crash_splitting(1, RangeVariants::correct());
         let crash = places(&run).end;
         let split = run.window().expect("the run is of its shape").split;
         let committed = run.records.iter().position(|record| {

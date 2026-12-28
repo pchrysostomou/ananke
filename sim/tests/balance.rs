@@ -554,12 +554,13 @@ struct Pin<'a> {
     moment: Moment<'a>,
     broken: RangeVariant,
     says: &'static str,
+    /// What the node of the seed's time had: nothing, or the store before D-NNN.
+    of_its_time: RangeVariants,
 }
 
-/// Three runs in which meta is behind a range's leader in the very round in which a rebalancer begins
+/// Runs in which meta is behind a range's leader in the very round in which a rebalancer begins
 /// a move. The leader's word is what it goes by, and every check of the shape holds. A share of a tier
-/// can miss these moments, so the seeds are fixed. Each comes to its moment in 1, 3 and 15 rounds of its
-/// 308 to 385. Where the leader's word is spoiled, each fails for what it is pinned for:
+/// can miss these moments, so the seeds are fixed. Where the leader's word is spoiled, each fails for what it is pinned for:
 ///
 /// - on seed 4 of the crash it moves a range whose change is over, and meta has the voters from before
 ///   that change. If no leader names a generation, it goes by those and asks for a move from a node
@@ -570,6 +571,11 @@ struct Pin<'a> {
 /// - on seed 0 with nothing in the way one replica more is where the leader says and not where meta
 ///   does. If no leader names a generation, two even nodes look uneven, and a replica goes there and
 ///   later back, as on 21 of 283 seeds (52280202849).
+///
+/// D-NNN has a node that holds meta apply it sooner. The three run on the store before it. The first two
+/// stand on seeds 5 and 8 as things stand, on 43 and 14 of 300 seeds. The third is on none of 300 (52307193946):
+/// with nothing in the way meta is not behind for long enough any more.
+// D-NNN
 #[test]
 fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
     let itself = |round: &Round| {
@@ -581,13 +587,31 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
         let other = ahead.any(|(range, how)| *how == what && !round.began.contains(range));
         other && !round.began.is_empty()
     };
+    let before = RangeVariants::of(&[RangeVariant::MetaReadAtEachApply]);
     let pins = [
+        Pin {
+            shape: grown::Shape::Crash,
+            seed: 5,
+            moment: &itself,
+            broken: RangeVariant::LeaderNamesNoGeneration,
+            says: "a move of range 2 began",
+            of_its_time: RangeVariants::correct(),
+        },
+        Pin {
+            shape: grown::Shape::Crash,
+            seed: 8,
+            moment: &|round| beside(round, Ahead::Unapplied),
+            broken: RangeVariant::ChangeOverAtItsCommit,
+            says: "a move of range 6 began",
+            of_its_time: RangeVariants::correct(),
+        },
         Pin {
             shape: grown::Shape::Crash,
             seed: 4,
             moment: &itself,
             broken: RangeVariant::LeaderNamesNoGeneration,
             says: "a move of range 2 began",
+            of_its_time: before,
         },
         Pin {
             shape: grown::Shape::Crash,
@@ -595,6 +619,7 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
             moment: &|round| beside(round, Ahead::Unapplied),
             broken: RangeVariant::ChangeOverAtItsCommit,
             says: "a move of range 2 began",
+            of_its_time: before,
         },
         Pin {
             shape: grown::Shape::Calm,
@@ -602,18 +627,20 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
             moment: &|round| beside(round, Ahead::Generation),
             broken: RangeVariant::LeaderNamesNoGeneration,
             says: "a replica goes back",
+            of_its_time: before,
         },
     ];
-    let of = |pin: u64| &pins[usize::try_from(pin).expect("three pins")];
+    let of = |pin: u64| &pins[usize::try_from(pin).expect("five pins")];
     let spoiled = sweep(pins.len() as u64, |pin| {
         let Pin {
             shape,
             seed,
             broken,
             says,
+            of_its_time,
             ..
         } = of(pin);
-        let variants = RangeVariants::of(&[*broken]);
+        let variants = of_its_time.with(*broken);
         let said = grown::run(*seed, *shape, variants, GROWN_BOUND + REST).check(GROWN_BOUND);
         println!("L {shape:?} {seed} with {broken}: {said:?}");
         let named = said.as_ref().is_err_and(|said| said.contains(*says));
@@ -627,9 +654,10 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
             shape,
             seed,
             moment: comes_to_it,
+            of_its_time,
             ..
         } = of(pin);
-        let report = grown::run(*seed, *shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let report = grown::run(*seed, *shape, *of_its_time, GROWN_BOUND + REST);
         let rounds = report.rounds();
         let there: Vec<_> = rounds.iter().filter(|round| comes_to_it(round)).collect();
         let held = report.check(GROWN_BOUND);
