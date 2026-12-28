@@ -50443,8 +50443,8 @@ D-266's test `a_sync_that_fails_covers_no_record` held the old rule, that the ne
   two tests that catch an open without the sync of the segment and one without the directory's. Three servers of one group: without the rule
   writes are gone on 14 of 16 seeds, with it on none (run 52181566528). The marker, without the sync of its content or of its name (run
   52176383065). The marks beside the engine of a node of many ranges: `a_mark_that_a_start_goes_by_is_on_the_disk`, killed after each step,
-  red without the sync (run @MARKS@). A new directory, without the sync of the one that holds it (runs 52181210617, 52184293144), and with
-  an error of that sync passed over (run @DIRS@).
+  red without the sync (run 52228337226). A new directory, without the sync of the one that holds it (runs 52181210617, 52184293144), and with
+  an error of that sync passed over (run 52229021342).
 - *A first open cut short.* `a_first_open_that_is_cut_short_begins_again`, with a crash and a kill at each step on 16 seeds; nine directories,
   one for each clause; and a server at each step before its mark. Five breaks: the old rule, and a table, a segment, a later manifest or a
   first one that holds something passed over (runs 52181805481, 52182101729).
