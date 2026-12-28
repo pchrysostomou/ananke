@@ -6,6 +6,13 @@
 //! At eight prefixes the plain form reads the prefix alone, and a checker that was fed the records
 //! thirty-seven at a time is held against one that folds the prefix from its first record, every fold of
 //! the range layer (D-046, D-106).
+//!
+//! The bound on a stall has no plain form. How long a replica stood still in all is read plainly, and the
+//! fold may not speak before that is longer than the bound.
+//!
+//! No variant lets a leader take a change of voters before the first entry of its own term, which is the
+//! core's rule and not the range layer's. There a record that such a leader would leave is put into a
+//! correct run.
 // D-NNN
 
 use std::collections::BTreeMap;
@@ -14,17 +21,18 @@ use std::time::Duration;
 use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
 use ananke_raft::core::Variants;
-use ananke_shard::invariants::{Checker, Fold, folded_for_moves};
+use ananke_shard::invariants::{Checker, Fold, STALL_BOUND, folded_for_moves};
 use ananke_shard::merge::Rule;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::NodeVariants;
-use ananke_sim::merge::apart::{apart, moved_after_the_merge};
+use ananke_sim::merge::apart::apart;
 use ananke_sim::merge::behind::behind;
 use ananke_sim::merge::changed::changed;
 use ananke_sim::merge::late::late_copy;
 use ananke_sim::merge::stalled::stalled;
 use ananke_sim::merge::unapplied::unapplied;
 use ananke_sim::merge::unheard::unheard;
+use ananke_sim::merge::whole::{leaderless, never_fed};
 use ananke_sim::merge::{LEFT, RIGHT};
 use ananke_sim::plain::{self, Broken, READ};
 use ananke_sim::{seeds, shard, sweep};
@@ -32,9 +40,6 @@ use ananke_sim::{seeds, shard, sweep};
 /// As `sim/tests/node.rs` has them for the other folds.
 const PREFIXES: usize = 8;
 const CHUNK: usize = 37;
-
-/// §8's bound on a stall.
-const STALL_BOUND: Duration = Duration::from_secs(4);
 
 /// How many seeds a comparison runs: the hundred of the others (D-046), the gate's twenty at the gate.
 fn compared() -> u64 {
@@ -44,13 +49,18 @@ fn compared() -> u64 {
 /// Where a run first breaks each check, and in which words the fold says so.
 type Tripped = BTreeMap<Fold, Broken>;
 
-/// Where each fold of [`READ`] first speaks, fed one record after another, and at the run's end.
+/// The folds that are asked: those of [`READ`], and the bound on a stall.
+fn asked() -> impl Iterator<Item = Fold> {
+    READ.into_iter().chain([Fold::StallBound])
+}
+
+/// Where each fold of [`asked`] first speaks, fed one record after another, and at the run's end.
 fn folds_speak(records: &[TraceRecord]) -> Tripped {
     let mut checker = Checker::for_moves();
     let mut tripped = Tripped::new();
     for (at, record) in records.iter().enumerate() {
         checker.push(record);
-        for fold in READ {
+        for fold in asked() {
             if !tripped.contains_key(&fold)
                 && let Err(what) = checker.verdict_of(fold)
             {
@@ -58,7 +68,7 @@ fn folds_speak(records: &[TraceRecord]) -> Tripped {
             }
         }
     }
-    for fold in READ {
+    for fold in asked() {
         if !tripped.contains_key(&fold)
             && let Err(what) = checker.ended_of(fold)
         {
@@ -81,12 +91,13 @@ fn compare(seed: u64, records: &[TraceRecord]) -> Result<Tripped, String> {
             apart.push(format!("{fold}: the fold {spoken:?}, and plainly {read:?}"));
         }
     }
-    let stood = plain::longest_stand(records);
-    let stall = folded_for_moves(records).verdict_of(Fold::StallBound);
-    if stall.is_err() && stood <= STALL_BOUND {
-        apart.push(format!(
-            "no replica stood still for more than {stood:?}, and the fold says {stall:?}"
-        ));
+    if let Some(late) = tripped.get(&Fold::StallBound) {
+        let stood = plain::longest_stand(&records[..records.len().min(late.at + 1)]);
+        if stood <= STALL_BOUND {
+            apart.push(format!(
+                "no replica stood still for more than {stood:?}, and the fold says {late:?}"
+            ));
+        }
     }
     let mut fed = Checker::for_moves();
     let mut done = 0;
@@ -228,40 +239,52 @@ fn check_12_reads_alike_where_a_leader_ends_an_attempt_too_early() {
     assert_eq!(on as u64, seeds, "check 12's second clause on every seed");
 }
 
-/// Check 13's question for a range that has merged. No variant takes a voter in below the merge, so what
-/// the new voter did to get there is taken out of a correct run.
+/// Check 13's question for a range that has merged, on a leader that counts a new voter that has not come to
+/// the merge.
 #[test]
 fn check_13_reads_alike_where_a_new_voter_has_not_come_to_the_merge() {
     let seeds = compared();
-    let spoke = agree("a new voter below the merge", seeds, |seed| {
-        let mut records = moved_after_the_merge(seed).records;
-        let merged = |record: &TraceRecord| matches!(record.event, TraceEvent::RangeMerged { .. });
-        let merge = records.iter().position(merged).expect("the ranges merge");
-        let taken_in = records[merge..]
-            .iter()
-            .find_map(|record| match &record.event {
-                TraceEvent::RaftConfig {
-                    range: LEFT,
-                    old,
-                    new,
-                    joint: true,
-                    ..
-                } => new.iter().copied().find(|voter| !old.contains(voter)),
-                _ => None,
-            });
-        let voter = taken_in.expect("the merged range takes a voter in");
-        records.retain(|record| {
-            let came = match record.event {
-                TraceEvent::RaftApply { server, range, .. }
-                | TraceEvent::RaftSnapshot { server, range, .. } => (server, range),
-                _ => return true,
-            };
-            came != (voter, LEFT)
-        });
-        Some(records)
+    let spoke = agree("JoinWithoutTheMerge", seeds, |seed| {
+        Some(leaderless(seed).run.records)
     });
     let on = spoke.get(&Fold::JoinsBehindTheMerge).copied().unwrap_or(0);
     assert_eq!(on as u64, seeds, "check 13 on every seed");
+}
+
+/// The bound on a stall, on a server that no snapshot can bring past the merge. Nothing keeps the leader from it,
+/// so the fold has to speak as soon as the bound is over, and not before.
+#[test]
+fn the_bound_on_a_stall_is_named_where_no_snapshot_can_end_it() {
+    let seeds = compared();
+    let late = sweep(seeds, |seed| {
+        let (run, stood) = never_fed(seed);
+        let tripped = compare(seed, &run.records)?;
+        let Some(said) = tripped.get(&Fold::StallBound) else {
+            return Err(format!("seed {seed}: the bound names nothing: {tripped:?}"));
+        };
+        let when = run
+            .records
+            .get(said.at)
+            .map_or(Duration::MAX, |record| record.at.duration_since(stood));
+        let others: Vec<Fold> = (tripped.keys().copied())
+            .filter(|fold| *fold != Fold::StallBound)
+            .collect();
+        Ok((when, others, said.what.clone()))
+    });
+    let failed: Vec<&String> = late.iter().filter_map(|one| one.as_ref().err()).collect();
+    println!(
+        "merge folds: EndedRangeStandsInTheWay: the bound on a stall on {} of {seeds}; {:?}",
+        late.iter().flatten().count(),
+        failed.iter().take(3).collect::<Vec<_>>()
+    );
+    let first = late.iter().flatten().next();
+    let times = late.iter().flatten().map(|(when, ..)| *when);
+    println!(
+        "merge folds: the bound names the server between {:?} and {:?} after it stood still; first: {first:?}",
+        times.clone().min(),
+        times.max()
+    );
+    assert!(failed.is_empty(), "{failed:?}");
 }
 
 /// Check 18's clause on a merge, on one that leaves the merged range below the right one.
@@ -345,4 +368,76 @@ fn the_merges_checks_read_alike_on_the_sweep_with_a_change_while_frozen() {
         Some(run.checked.records.to_vec())
     });
     println!("merge folds: ChangeWhileFrozen, swept: {spoke:?}");
+}
+
+/// `records` with the word that the leader which took office at `office` has just taken a change of voters.
+fn with_a_change_taken_at(records: &[TraceRecord], office: usize) -> Records {
+    let TraceEvent::RaftLeader {
+        server,
+        range,
+        term,
+        ..
+    } = records[office].event
+    else {
+        panic!("no office at {office}");
+    };
+    let applied = records[..office]
+        .iter()
+        .rev()
+        .find_map(|record| match record.event {
+            TraceEvent::RaftApply {
+                server: by,
+                range: of,
+                index,
+                ..
+            } if (by, of) == (server, range) => Some(index),
+            _ => None,
+        });
+    let mut taken = records[office].clone();
+    taken.event = TraceEvent::RaftChangeAccepted {
+        range,
+        voters: vec![1, 2, 4],
+        applied: applied.unwrap_or(0),
+        term,
+    };
+    let mut with = records.to_vec();
+    with.insert(office + 1, taken);
+    with
+}
+
+/// Check 22's clause on a leader's first entry, and its other one at the same record where the range merges.
+#[test]
+fn check_22_reads_alike_where_a_new_leader_takes_a_change_before_its_first_entry() {
+    let seeds = compared();
+    let leads =
+        |record: &TraceRecord| matches!(record.event, TraceEvent::RaftLeader { range: LEFT, .. });
+    let live = agree("a change at a new leader, live", seeds, |seed| {
+        let records = unapplied(seed, RangeVariants::correct(), None).run.records;
+        let office = records.iter().position(leads).expect("somebody leads");
+        Some(with_a_change_taken_at(&records, office))
+    });
+    let merging = agree("a change at a new leader, merging", seeds, |seed| {
+        let shape = unapplied(seed, RangeVariants::correct(), None);
+        let records = shape.run.records;
+        // The office that begins with the attempt's `Merge` in the log and not applied.
+        let next = |record: &TraceRecord| {
+            matches!(record.event, TraceEvent::RaftLeader { server, range: LEFT, last_index, .. }
+                if server == shape.next && last_index >= shape.merge)
+        };
+        let office = records.iter().position(next).expect("the next leader");
+        Some(with_a_change_taken_at(&records, office))
+    });
+    let on = |spoke: &BTreeMap<Fold, usize>, fold| spoke.get(&fold).copied().unwrap_or(0) as u64;
+    let own = Fold::ChangeAfterFirstApply;
+    assert_eq!(
+        [on(&live, own), on(&merging, own)],
+        [seeds; 2],
+        "the first entry"
+    );
+    let state = Fold::ChangeWhileMerging;
+    assert_eq!(
+        [on(&live, state), on(&merging, state)],
+        [0, seeds],
+        "the state"
+    );
 }
