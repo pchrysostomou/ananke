@@ -1162,7 +1162,7 @@ impl Grown {
         }
         let in_flight = self.changes().in_flight(at);
         let mut comes = taken.iter().filter(|(_, voters)| voters.contains(&node));
-        if let Some((range, voters)) = comes.find(|(range, _)| in_flight.contains_key(range)) {
+        if let Some((range, voters)) = comes.find(|(range, _)| in_flight.contains_key(*range)) {
             return Err(format!(
                 "{gone:?} is called empty at {at:?} and {range} is on its way to {voters:?}"
             ));
