@@ -51983,9 +51983,9 @@ asks (`live_installs_are_restated_next`, `sim/tests/node.rs`).
   other messages in the inbox: `a_message_taken_before_its_turn_leaves_the_length_and_the_bytes_of_the_rest`
   (`crates/ananke-shard/src/inbox.rs`). The rest of a round in hand keeps its order, as the second test above asks.
 - *A confirmed read does not count against the bound,* at the real host, with 60 reads behind one persist:
-  `reads_that_wait_for_their_turn_do_not_count_against_the_bound`. It and seed 1 of the node's sweep see a server that keeps
-  each read registered after its answer (run 52266105946), and `a_confirmed_read_that_outlasts_its_turn_fails_the_node` holds
-  the host to the end of point 7.
+  `reads_that_wait_for_their_turn_do_not_count_against_the_bound`. It sees a server that keeps each read registered after its
+  answer, as does each of 20 seeds of the node's sweep (run 52266105946), and
+  `a_confirmed_read_that_outlasts_its_turn_fails_the_node` holds the host to the end of point 7.
 - *The question of point 5 against the tick,* over random states: `a_core_says_before_a_tick_whether_it_ends_the_office`
   (`crates/ananke-raft/tests/paper.rs`).
 
