@@ -159,7 +159,7 @@ pub struct Fault {
 }
 
 /// One run.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Run {
     /// Its seed.
     pub seed: u64,
@@ -169,6 +169,10 @@ pub struct Run {
     pub uniform: bool,
     /// The node whose clock is slow, and by how many millionths.
     pub slow: Option<(u64, i64)>,
+    /// The node that joined.
+    pub joined: u64,
+    /// How long after [`WAIT`] the cluster is even for the first time.
+    pub filled: Duration,
     /// The node that an operator took out.
     pub leaver: u64,
     /// Its phases, up to the one in which it was stopped.
@@ -319,10 +323,34 @@ fn counted(nodes: &BTreeSet<u64>, named: impl Iterator<Item = u64>) -> BTreeMap<
     counted
 }
 
+/// What the size of a run sets: the node that joins, how long a phase may last, and when a trace is too long.
+#[derive(Clone, Copy)]
+pub(super) struct Size {
+    /// The node that joins.
+    pub(super) newcomer: u64,
+    /// For how long after a phase began its faults may go on.
+    pub(super) struck: Duration,
+    /// How long a phase may last.
+    pub(super) within: Duration,
+    /// How long it may last after its last fault.
+    pub(super) calm: Duration,
+    /// Why the run is stopped, once its trace is too long.
+    pub(super) over: fn(&Sim) -> Option<String>,
+}
+
+/// That of the runs that this file makes.
+const SIX: Size = Size {
+    newcomer: ALL,
+    struck: STRUCK,
+    within: WITHIN,
+    calm: CALM,
+    over: |sim| crate::lean::over_the_cap(sim, RECORDS),
+};
+
 /// A run while it goes on.
-struct Life {
+pub(super) struct Life {
     driver: Driver,
-    ranges: u64,
+    size: Size,
     clients: Vec<NodeId>,
     /// Where the faults are drawn from, in a run that has them.
     rng: Option<Pcg32>,
@@ -335,6 +363,82 @@ struct Life {
 }
 
 impl Life {
+    /// The rest of a run that has come to `cluster` with the servers `nodes`, and that `stopped` has ended if it
+    /// says why. With `rng` its phases have faults.
+    pub(super) fn after(
+        cluster: Cluster,
+        size: Size,
+        nodes: BTreeSet<u64>,
+        clients: Vec<NodeId>,
+        rng: Option<Pcg32>,
+        stopped: Option<String>,
+    ) -> Self {
+        Self {
+            driver: Driver::new(cluster),
+            size,
+            clients,
+            rng,
+            view: View::new(),
+            phases: Vec::new(),
+            faults: Vec::new(),
+            nodes,
+            stopped,
+        }
+    }
+
+    /// The simulation, for whoever watches the run.
+    pub(super) const fn sim(&self) -> &Sim {
+        &self.driver.cluster.sim
+    }
+
+    /// The newcomer starts and is registered, and the cluster evens itself out over it too.
+    pub(super) fn joins(&mut self, afterwards: Duration) {
+        if self.stopped.is_some() {
+            return;
+        }
+        let newcomer = self.size.newcomer;
+        let (at, config) = self.driver.cluster.node(newcomer);
+        start(&self.driver.cluster.sim, at, config);
+        self.nodes.insert(newcomer);
+        let (began, address) = (self.now(), server_addr(newcomer));
+        self.command(&add(newcomer, address), &address.to_string());
+        let all = self.nodes.clone();
+        self.phase(began, &all, Some(newcomer));
+        self.stay_calm(afterwards);
+    }
+
+    /// An operator takes `leaver` out. Once it is called empty and the others are even, it is stopped for good.
+    pub(super) fn leaves(&mut self, leaver: u64, afterwards: Duration) {
+        if self.stopped.is_some() {
+            return;
+        }
+        let (began, address) = (self.now(), server_addr(leaver));
+        self.command(&remove(leaver, address), &format!("draining {address} 2"));
+        let stay = self.nodes.iter().copied().filter(|node| *node != leaver);
+        let stay: BTreeSet<u64> = stay.collect();
+        self.phase(began, &stay, Some(leaver));
+        if self.stopped.is_none() {
+            let (at, _) = self.driver.cluster.node(leaver);
+            self.driver.cluster.sim.crash(at);
+            self.nodes.remove(&leaver);
+            self.stay_calm(afterwards);
+        }
+    }
+
+    /// The run is over: `run` with what this has of it.
+    pub(super) fn over(self, run: Run) -> Run {
+        let counted = self.driver.cluster.sim.whole_trace_len();
+        let (_, records) = self.driver.cluster.sim.finish();
+        Run {
+            phases: self.phases,
+            faults: self.faults,
+            records,
+            counted,
+            stopped: self.stopped,
+            ..run
+        }
+    }
+
     fn now(&self) -> Instant {
         self.driver.now()
     }
@@ -353,7 +457,7 @@ impl Life {
                 lead(&mut driver.leaders, record);
                 self.view.take(record);
             }
-            self.stopped = crate::lean::over_the_cap(&driver.cluster.sim, RECORDS);
+            self.stopped = (self.size.over)(&driver.cluster.sim);
         }
     }
 
@@ -395,6 +499,7 @@ impl Life {
     /// waits for rest.
     fn phase(&mut self, began: Instant, goal: &BTreeSet<u64>, about: Option<u64>) {
         let index = self.phases.len();
+        let (within, calm) = (self.size.within, self.size.calm);
         self.go(began.max(self.now()).duration_since(self.now()));
         let mut phase = Phase {
             began,
@@ -404,7 +509,7 @@ impl Life {
             rested: None,
         };
         // A fault that begins later than this could last longer than the phase may have any.
-        let latest = began + STRUCK.saturating_sub(LONGEST + SLICE);
+        let latest = began + self.size.struck.saturating_sub(LONGEST + SLICE);
         while self.stopped.is_none() && phase.rested.is_none() {
             if self.view.placed(goal) {
                 phase.placed.get_or_insert(self.now());
@@ -430,8 +535,8 @@ impl Life {
                 let said = left.is_none_or(|node| self.view.drained.contains(&node));
                 phase.rested = (said && self.rests(goal)).then(|| self.now());
             }
-            let since_the_last = phase.calm > began && self.now() > phase.calm + CALM;
-            let late = self.now() > began + WITHIN || since_the_last;
+            let since_the_last = phase.calm > began && self.now() > phase.calm + calm;
+            let late = self.now() > began + within || since_the_last;
             if late && self.stopped.is_none() && phase.rested.is_none() {
                 let led = counted(
                     goal,
@@ -439,7 +544,7 @@ impl Life {
                 );
                 let voters = self.view.voters.values().flat_map(|(_, voters)| voters);
                 self.stopped = Some(format!(
-                    "no rest in phase {index} within {WITHIN:?}, or within {CALM:?} of its last fault: {phase:?}, \
+                    "no rest in phase {index} within {within:?}, or within {calm:?} of its last fault: {phase:?}, \
                      replicas {:?}, leaders {led:?}, open {:?}, last moved {:?}, called empty {:?}",
                     counted(goal, voters.copied()),
                     self.view.open,
@@ -470,8 +575,10 @@ impl Life {
             0 => (Kind::Cut, any, ms(rng, 150, longest)),
             // The leader of a range, as in `sim/ranges.rs`: a node is struck as often as it leads.
             1 => {
-                let range = FIRST_RANGE + rng.below(self.ranges);
-                (Kind::Cut, self.driver.leader(range), ms(rng, 150, longest))
+                let led = self.driver.leaders.range(FIRST_RANGE..);
+                let led: Vec<u64> = led.map(|(_, (leader, _))| *leader).collect();
+                let at = usize::try_from(rng.below(led.len() as u64)).expect("small");
+                (Kind::Cut, led[at], ms(rng, 150, longest))
             }
             _ => {
                 let node = match rng.below(3) {
@@ -579,17 +686,9 @@ pub fn run_of(
         operator,
         seq: 0,
     };
-    let mut life = Life {
-        driver: Driver::new(cluster),
-        ranges,
-        clients,
-        rng: faults.then(|| moirae_sched::stream(seed, "balance-faults")),
-        view: View::new(),
-        phases: Vec::new(),
-        faults: Vec::new(),
-        nodes: (1..=AT_FIRST).collect(),
-        stopped: None,
-    };
+    let rng = faults.then(|| moirae_sched::stream(seed, "balance-faults"));
+    let at_first = (1..=AT_FIRST).collect();
+    let mut life = Life::after(cluster, SIX, at_first, clients, rng, None);
     // Every range elects.
     life.go(Duration::from_secs(1));
     let stats: Vec<Arc<Mutex<ClientStats>>> = life.clients.iter().map(|_| Arc::default()).collect();
@@ -614,58 +713,26 @@ pub fn run_of(
     let first: BTreeSet<u64> = (1..=AT_FIRST).collect();
     life.phase(Instant::ZERO + WAIT, &first, None);
 
-    if life.stopped.is_none() {
-        let (at, config) = life.driver.cluster.node(ALL);
-        start(&life.driver.cluster.sim, at, config);
-        life.nodes.insert(ALL);
-        let (began, address) = (life.now(), server_addr(ALL));
-        life.command(&add(ALL, address), &address.to_string());
-        let six = life.nodes.clone();
-        life.phase(began, &six, Some(ALL));
-        life.stay_calm(afterwards);
-    }
-
+    life.joins(afterwards);
     let leaver = leaver(seed);
-    if life.stopped.is_none() {
-        let (began, address) = (life.now(), server_addr(leaver));
-        life.command(&remove(leaver, address), &format!("draining {address} 2"));
-        let stay: BTreeSet<u64> = (1..=ALL).filter(|node| *node != leaver).collect();
-        life.phase(began, &stay, Some(leaver));
-    }
-    if life.stopped.is_none() {
-        // It was called empty. The operator stops it for good.
-        let (at, _) = life.driver.cluster.node(leaver);
-        life.driver.cluster.sim.crash(at);
-        life.nodes.remove(&leaver);
-        life.stay_calm(afterwards);
-    }
+    life.leaves(leaver, afterwards);
 
     let mut total = ClientStats::default();
     for one in &stats {
         total.add(&one.lock().expect("the clients' figures"));
     }
-    let Life {
-        driver,
-        phases,
-        faults,
-        stopped,
-        ..
-    } = life;
-    let counted = driver.cluster.sim.whole_trace_len();
-    let (_, records) = driver.cluster.sim.finish();
-    Run {
+    let run = Run {
         seed,
         ranges,
         uniform,
         slow,
+        joined: ALL,
+        filled: FILLING,
         leaver,
-        phases,
-        faults,
         clients: total,
-        records,
-        counted,
-        stopped,
-    }
+        ..Run::default()
+    };
+    life.over(run)
 }
 
 impl Run {
@@ -719,7 +786,7 @@ impl Run {
             ("the rebalancer's node as one empties", struck(2, office)),
             (
                 "the node that has joined",
-                struck(1, &|fault| fault.node == ALL),
+                struck(1, &|fault| fault.node == self.joined),
             ),
             (
                 "the node that is to go",
@@ -784,11 +851,11 @@ impl Run {
     /// gets its sixth node before that instant. The instant then stands where the second phase begins, for a
     /// change that came after the record would end the record's window before it opens.
     fn changes(&self, bound: Duration) -> [After; 3] {
-        let began = Instant::ZERO + WAIT + FILLING.saturating_sub(bound);
+        let began = Instant::ZERO + WAIT + self.filled.saturating_sub(bound);
         let joins = self.phases.get(1).map_or(began, |phase| phase.began);
         [
             After::Instant(began.min(joins)),
-            After::Added(ALL),
+            After::Added(self.joined),
             After::Removed(self.leaver),
         ]
     }

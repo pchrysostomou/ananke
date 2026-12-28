@@ -48,7 +48,7 @@ use bytes::Bytes;
 use moirae_sched::Policy;
 
 use super::changes::asked_for;
-use super::{EVERY, capped, even, lead};
+use super::{EVERY, capped, cluster, even, lead};
 use crate::lean::{Caps, MOST_BYTES, over_the_caps};
 use crate::r#move::raft_checks;
 use crate::raft::{self, ClientKeys, ClientStats, TICK, admin_addr, server_addr};
@@ -620,6 +620,102 @@ pub struct Thousand {
     pub stopped: Option<String>,
 }
 
+/// What the trace of a run may take that goes on after the quiet window ([`run_changed`]). Not measured yet: the
+/// bytes are what a machine with 16 GB carries of one run at a time.
+pub const CAPS_OF_A_CHANGE: Caps = Caps {
+    records: 100_000_000,
+    bytes: 4 * MOST_BYTES,
+};
+/// For how long after a phase of such a run began its faults may go on, how long the phase may last, and how
+/// long after its last fault. None of them is measured yet.
+const CHANGE: cluster::Size = cluster::Size {
+    newcomer: ALL + 1,
+    struck: Duration::from_secs(120),
+    within: Duration::from_secs(400),
+    calm: Duration::from_secs(280),
+    over: |sim| over_the_caps(sim, CAPS_OF_A_CHANGE),
+};
+
+/// A run that goes on after the quiet window: node 11 joins, and then a node that is no bootstrap node goes.
+#[derive(Debug)]
+pub struct Changed {
+    /// The parts up to the quiet window, in order.
+    pub parts: Vec<Part>,
+    /// The quiet window, from the first instant to the last.
+    pub quiet: (Instant, Instant),
+    /// The rest of it, with the trace of the whole.
+    pub run: cluster::Run,
+}
+
+/// The run of `seed` to the end of its quiet window as in [`run`]. Then the clients come back under new numbers,
+/// node 11 joins, and node 4, 5, .. or 11 is taken out, by the seed. The run goes on for `afterwards` after each
+/// of the two. With `faults` the network loses and delays messages from the clients' return on, and each of the two
+/// phases has its crashes and cuts ([`cluster`]).
+pub fn run_changed(
+    seed: u64,
+    quiet: Duration,
+    faults: bool,
+    afterwards: Duration,
+    watch: impl FnMut(&'static str, &Sim),
+) -> Changed {
+    let (ranges, node) = (RangeVariants::correct(), NodeVariants::correct());
+    let grown = grow(seed, quiet, ranges, node, CAPS, true, watch);
+    let (mut watch, mut cluster) = (grown.life.watch, grown.life.cluster);
+    if faults {
+        let mut net = simulation(seed, quiet).net;
+        (net.p_drop, net.p_duplicate) = (0.05, 0.05);
+        net.delay_min = Duration::from_millis(1);
+        net.delay_max = Duration::from_millis(10);
+        cluster.sim.set_net(net);
+    }
+    let mut stats = grown.stats;
+    for (n, at) in (CLIENTS + 1..).zip(&grown.hosts) {
+        cluster.sim.restart(*at);
+        stats.push(client(&cluster.sim, n, *at, ALL + 1));
+    }
+    let rng = faults.then(|| moirae_sched::stream(seed, "balance-faults"));
+    let nodes = (1..=ALL).collect();
+    let mut life =
+        cluster::Life::after(cluster, CHANGE, nodes, grown.hosts, rng, grown.life.stopped);
+    life.joins(afterwards);
+    watch("node 11 joins", life.sim());
+    let leaver = NODES + 1 + seed % (ALL + 1 - NODES);
+    life.leaves(leaver, afterwards);
+    watch("a node goes", life.sim());
+    let run = life.over(cluster::Run {
+        seed,
+        ranges: PIECES,
+        uniform: grown.uniform,
+        joined: ALL + 1,
+        filled: grown.quiet.1.duration_since(Instant::ZERO + WAIT),
+        leaver,
+        clients: added(&stats),
+        ..cluster::Run::default()
+    });
+    Changed {
+        parts: grown.life.parts,
+        quiet: grown.quiet,
+        run,
+    }
+}
+
+impl Changed {
+    /// Each check of [`cluster::Run::verdicts`] by its name, that no split is left which no voter has applied,
+    /// and the rule on the frames of a tick in the quiet window, before anything changed.
+    #[must_use]
+    pub fn verdicts(&self) -> Vec<(&'static str, Result<(), String>)> {
+        let mut verdicts = self.run.verdicts();
+        let folded = invariants::folded_for_moves(&self.run.records);
+        verdicts.push(("no split is left", folded.at_rest()));
+        if self.run.uniform && self.run.stopped.is_none() {
+            let mut frames = frames_in(&self.run.records, self.quiet);
+            frames.retain(|frame| !frame.is_asked_at_rest());
+            verdicts.push(("frames", one_frame_a_tick(&frames, TICK)));
+        }
+        verdicts
+    }
+}
+
 /// The run of `seed` with nothing broken in the nodes, and a quiet window of `quiet`.
 #[must_use]
 pub fn run(seed: u64, quiet: Duration) -> Thousand {
@@ -637,8 +733,81 @@ pub fn run_watched(
     caps: Caps,
     watch: impl FnMut(&'static str, &Sim),
 ) -> Thousand {
-    let configs = (1..=ALL).map(|id| config(id, variants, node));
-    let mut cluster = Cluster::with_sim(simulation(seed, quiet), configs, start);
+    let grown = grow(seed, quiet, variants, node, caps, false, watch);
+    let clients = added(&grown.stats);
+    let Life {
+        cluster,
+        parts,
+        refused,
+        longest_half,
+        stopped,
+        ..
+    } = grown.life;
+    let (_, records) = cluster.sim.finish();
+    Thousand {
+        seed,
+        uniform: grown.uniform,
+        parts,
+        quiet: grown.quiet,
+        refused,
+        longest_half,
+        clients,
+        records,
+        stopped,
+    }
+}
+
+/// A run at the end of its quiet window.
+struct Grown<W> {
+    life: Life<W>,
+    /// The nodes that the clients ran on. They have stopped.
+    hosts: Vec<NodeId>,
+    stats: Vec<Arc<Mutex<ClientStats>>>,
+    uniform: bool,
+    quiet: (Instant, Instant),
+}
+
+/// What all of `stats` have together.
+fn added(stats: &[Arc<Mutex<ClientStats>>]) -> ClientStats {
+    let mut clients = ClientStats::default();
+    for one in stats {
+        clients.add(&one.lock().expect("the clients' figures"));
+    }
+    clients
+}
+
+/// Client `n` begins on the node `at`, and knows `servers` servers.
+fn client(sim: &Sim, n: u64, at: NodeId, servers: u64) -> Arc<Mutex<ClientStats>> {
+    let (env, stats) = (sim.env(at), Arc::default());
+    let keys = ClientKeys {
+        count: KEYS,
+        name: client_key,
+        fallback: first_range_of,
+    };
+    let (inner, correct, own) = (env.clone(), RangeVariants::correct(), Arc::clone(&stats));
+    env.spawn("client", async move {
+        let (node, cache) = (raft::Cluster::Node, Cache::new());
+        raft::client_over(node, inner, n, servers, own, correct, keys, cache).await;
+    });
+    stats
+}
+
+/// The run up to the end of its quiet window. With `another` there is an eleventh node, which has not started.
+fn grow<W: FnMut(&'static str, &Sim)>(
+    seed: u64,
+    quiet: Duration,
+    variants: RangeVariants,
+    node: NodeVariants,
+    caps: Caps,
+    another: bool,
+    watch: W,
+) -> Grown<W> {
+    let configs = (1..=ALL + u64::from(another)).map(|id| config(id, variants, node));
+    let mut cluster = Cluster::with_sim(simulation(seed, quiet), configs, |sim, at, config| {
+        if u64::from(at.get()) <= ALL {
+            start(sim, at, config);
+        }
+    });
     let asks_from = cluster.sim.add_node();
     let hosts: Vec<NodeId> = (0..CLIENTS).map(|_| cluster.sim.add_node()).collect();
     let uniform = cluster.sim.policy() == Policy::Uniform;
@@ -659,27 +828,16 @@ pub fn run_watched(
     life.register_the_others();
     life.spread("ten ranges spread");
 
-    let stats: Vec<Arc<Mutex<ClientStats>>> = hosts.iter().map(|_| Arc::default()).collect();
-    for ((n, at), stats) in (1..).zip(&hosts).zip(&stats) {
-        let (env, stats) = (life.cluster.sim.env(*at), Arc::clone(stats));
-        let keys = ClientKeys {
-            count: KEYS,
-            name: client_key,
-            fallback: first_range_of,
-        };
-        let (inner, correct) = (env.clone(), RangeVariants::correct());
-        env.spawn("client", async move {
-            let (node, cache) = (raft::Cluster::Node, Cache::new());
-            raft::client_over(node, inner, n, ALL, stats, correct, keys, cache).await;
-        });
-    }
+    let clients = (1..).zip(&hosts);
+    let stats = clients.map(|(n, at)| client(&life.cluster.sim, n, *at, ALL));
+    let stats = stats.collect();
     life.split_down_to("each of ten split into ten", PIECES / AT_FIRST / STEP);
     life.spread("a hundred spread");
     life.split_down_to("each of a hundred split into ten", 1);
     life.spread("a thousand spread");
 
-    for at in hosts {
-        life.cluster.sim.crash(at);
+    for at in &hosts {
+        life.cluster.sim.crash(*at);
     }
     let drained = life.now() + DRAIN;
     life.part("drain", |life| life.now() >= drained);
@@ -687,29 +845,12 @@ pub fn run_watched(
     life.part("quiet", |life| life.now() >= from + quiet);
     let ended = life.now();
 
-    let mut clients = ClientStats::default();
-    for one in &stats {
-        clients.add(&one.lock().expect("the clients' figures"));
-    }
-    let Life {
-        cluster,
-        parts,
-        refused,
-        longest_half,
-        stopped,
-        ..
-    } = life;
-    let (_, records) = cluster.sim.finish();
-    Thousand {
-        seed,
+    Grown {
+        life,
+        hosts,
+        stats,
         uniform,
-        parts,
         quiet: (from, ended),
-        refused,
-        longest_half,
-        clients,
-        records,
-        stopped,
     }
 }
 
