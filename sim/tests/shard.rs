@@ -1934,6 +1934,73 @@ fn a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharde
     );
 }
 
+/// Whether the meta apply that `why` tells of, a finding of check 16 on `records`, names a range that a merge had
+/// ended before it.
+// D-NNN
+fn names_an_ended_range(records: &[TraceRecord], why: &str) -> bool {
+    let named = why.split_once(" for range ").and_then(|(_, rest)| {
+        let (range, rest) = rest.split_once(" at generation ")?;
+        let (generation, _) = rest.split_once(", where meta")?;
+        Some((range.parse::<u64>().ok()?, generation.parse::<u64>().ok()?))
+    });
+    let mut ended: BTreeSet<u64> = BTreeSet::new();
+    records.iter().any(|record| match &record.event {
+        TraceEvent::RangeMerged { right, .. } => {
+            ended.insert(*right);
+            false
+        }
+        TraceEvent::MetaApplied { descriptors, .. } => named.is_some_and(|named| {
+            let late = descriptors
+                .iter()
+                .any(|it| (it.range, it.generation) == named);
+            late && ended.contains(&named.0)
+        }),
+        _ => false,
+    })
+}
+
+/// The second way to §10's `MetaOverwritesByArrival`: a record of a range comes to meta after the merge that ended
+/// the range, and is stored over what the merge left there. The first is a record that a split has overtaken
+/// (`sim/tests/node.rs`). This one is rare: check 16 finds the variant on 155 of seeds 0 to 999, of the 435 on
+/// which somebody asks for a merge, and on seven of them the late record is of a range that had ended. So it is
+/// asserted from a thousand seeds on, at the premerge and the nightly tier (D-061). Below that the test runs the
+/// share.
+// D-NNN
+#[test]
+fn an_old_record_of_a_range_that_a_merge_ended_is_caught_by_check_16_on_the_sharded_sweep() {
+    let run = if seeds() >= 1000 {
+        share().max(1000)
+    } else {
+        share()
+    };
+    let found = sweep(run, |seed| {
+        let schedule = shard::Schedule::draw(seed);
+        (!schedule.merges.is_empty()).then(|| {
+            let variant = RangeVariants::of(&[RangeVariant::MetaOverwritesByArrival]);
+            let (raft, node) = (Variants::default(), NodeVariants::correct());
+            let report = shard::run_with(seed, schedule, raft, node, variant);
+            let why = report.check().err()?;
+            let ended = names_an_ended_range(&report.checked.records, &why);
+            Some((seed, ended, why))
+        })
+    });
+    let asked = found.iter().flatten().count();
+    let caught = || found.iter().flatten().flatten();
+    let of_check_16 = |why: &str| why.contains("meta never goes back");
+    let late = caught().filter(|(_, ended, why)| *ended && of_check_16(why));
+    let late: Vec<u64> = late.map(|(seed, ..)| *seed).collect();
+    println!(
+        "shard: MetaOverwritesByArrival: caught on {} of {asked} seeds that ask for a merge, of {run}, and with \
+         the record of a range that a merge had ended on {}: {late:?}",
+        caught().count(),
+        late.len(),
+    );
+    assert!(
+        run < 1000 || !late.is_empty(),
+        "no record of a range came after the merge that ended it on {run} seeds, or check 16 is silent"
+    );
+}
+
 /// The write bound's words where no write of any key completed after the heal, and where the first
 /// came later than the bound from the heal.
 // D-113
