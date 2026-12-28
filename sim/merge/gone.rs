@@ -1,8 +1,8 @@
 //! **An operator whose range is merged away** (SHARD.md §7; ananke#411). Four nodes, with the two ranges on the
 //! first three. An operator asks for a move of the right range's replica from node 3 to node 4, and is cut off
-//! before he hears more of it. No change of the range's voters is open after that, so the left range takes the
-//! right one in for another operator. Then the first one is back. Nobody leads his range any more, and nobody holds
-//! a replica of it.
+//! before he hears more of it. Once no change of the range's voters is open, the left range takes the right one in
+//! for another operator. Then the first one is back. Nobody leads his range any more, and nobody holds a replica
+//! of it.
 // D-NNN
 
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 use ananke_env::{Instant, NodeId, RebalancePhase, TraceEvent};
 use ananke_raft::apply::{Command, Outcome, SplitRefusal};
 use ananke_raft::client::Reply;
+use ananke_shard::client::RangedRequest;
 use ananke_shard::movement::PATIENCE;
 use ananke_shard::range_variant::RangeVariants;
 use bytes::Bytes;
@@ -24,7 +25,7 @@ use crate::split::watch;
 /// What becomes of the request for the move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {
-    /// The network loses it.
+    /// The network loses it: the operator is cut off while it is on its way.
     Lost,
     /// The range's leader takes it while node 4 is cut off, and gives the change up in the end (D-245). Until
     /// then the merge is refused.
@@ -57,16 +58,11 @@ pub fn gone(seed: u64, variants: RangeVariants, ask: Ask) -> Gone {
     let ended = fixture::ask_for_move(&mut pair.cluster, initial, HOME, AWAY);
     pair.finely(
         from,
-        "the right range's leader hears of the move",
+        &format!("{ask:?}: the request for the move"),
         |record| {
-            let heard = match ask {
-                // The answer is on its way to the operator, who sends the request for the move after it.
-                Ask::Lost => {
-                    matches!(
-                        record.event,
-                        TraceEvent::RangeDescriptorRead { range: RIGHT, .. }
-                    )
-                }
+            let asked = match ask {
+                // A cut loses what is under way.
+                Ask::Lost => record.node == Some(first) && asks_for_a_move(&record.event),
                 Ask::GivenUp => {
                     matches!(
                         record.event,
@@ -74,7 +70,7 @@ pub fn gone(seed: u64, variants: RangeVariants, ask: Ask) -> Gone {
                     )
                 }
             };
-            heard.then_some(())
+            asked.then_some(())
         },
     );
     pair.cluster.sim.partition(&[first], &servers);
@@ -94,7 +90,7 @@ pub fn gone(seed: u64, variants: RangeVariants, ask: Ask) -> Gone {
     let said = match *ended.lock().unwrap() {
         Some(MoveResult::Finished(phase)) => Some(phase),
         None => None,
-        Some(other) => pair.give_up(&format!("the move did not begin: {other:?}")),
+        Some(other) => pair.give_up(&format!("{ask:?}: the move did not begin: {other:?}")),
     };
     pair.run_for(Duration::from_millis(500));
     Gone {
@@ -104,6 +100,15 @@ pub fn gone(seed: u64, variants: RangeVariants, ask: Ask) -> Gone {
         back,
         key,
     }
+}
+
+/// Whether `event` is a request for a move, as he who asks sends it.
+fn asks_for_a_move(event: &TraceEvent) -> bool {
+    let TraceEvent::MessageSent { payload, .. } = event else {
+        return false;
+    };
+    let sent = RangedRequest::decode(payload.bytes().clone());
+    sent.is_ok_and(|sent| matches!(sent.request.command, Command::MoveReplica { .. }))
 }
 
 impl Pair {
