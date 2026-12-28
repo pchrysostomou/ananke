@@ -221,10 +221,56 @@ pub struct Asked {
     pub range: u64,
     /// The answer: `done`, a refusal's name, or why there is none.
     pub answer: &'static str,
-    /// The change that was sent to a range that merged or was frozen: when it went out first, and the node
-    /// that it brings. It is no move of the moves' driver, so no `RebalanceMove` names it. A range that is
-    /// done with its merge when the change comes takes it ([`moves::placements_with`]).
-    pub changed: Option<(Instant, u64)>,
+    /// The change that was sent to a range that merged or was frozen.
+    pub changed: Option<Changed>,
+}
+
+/// A change of voters that went to a range that merged or was frozen.
+///
+/// It is no move of the moves' driver, so no `RebalanceMove` names it. A range that is done with its merge
+/// when the change comes takes it, and then the change explains what its node holds
+/// ([`moves::placements_with`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    /// When it went out first.
+    pub sent: Instant,
+    /// The node that it brings.
+    pub to: u64,
+    /// The socket that it went out from. From `sent` on, nothing else does.
+    pub from: SocketAddr,
+    /// What each of its requests heard, in their order, and `None` for one that had no answer in time.
+    pub heard: Vec<Option<Reply>>,
+}
+
+impl Asked {
+    /// The change that this range may have taken: when it went out first, the range, and the node that it
+    /// brings.
+    ///
+    /// There is none where the range said no: the last answer is a refusal or a mismatch that names the
+    /// range, and every request before it was answered too. A server that answers so has taken nothing
+    /// (SHARD.md §6), and one that takes the change all the same is wrong. A request without an answer may
+    /// have been taken. So may one where the network brought a message of the two twice: the second copy of
+    /// a request can come when the range is free again, and that of an answer can pass for the next one's.
+    // D-NNN
+    pub(crate) fn may_have_taken(&self, records: &[TraceRecord]) -> Option<(Instant, u64, u64)> {
+        let changed = self.changed.as_ref()?;
+        let names = |one: &Bytes| {
+            RangeDescriptor::decode(one.clone()).is_ok_and(|one| one.range.get() == self.range)
+        };
+        let refused = match changed.heard.last() {
+            Some(Some(Reply::Outcome(Outcome::Refused(_)))) => true,
+            Some(Some(Reply::RangeMismatch { descriptors })) => descriptors.iter().any(names),
+            _ => false,
+        };
+        let twice = |record: &TraceRecord| {
+            record.at >= changed.sent
+                && matches!(&record.event, TraceEvent::MessageDelivered { from, to, dup: true, .. }
+                    if [from, to].contains(&&changed.from))
+        };
+        let answered = changed.heard.iter().all(Option::is_some);
+        let took_nothing = refused && answered && !records.iter().any(twice);
+        (!took_nothing).then_some((changed.sent, self.range, changed.to))
+    }
 }
 
 /// What an answer to a request for a merge says.
@@ -716,9 +762,10 @@ async fn sent_beside<E: Environment>(
     of: &RangeDescriptor,
     target: ServerId,
     (variants, until): (RangeVariants, Instant),
-    changed: &mut Option<(Instant, u64)>,
+    changed: &mut Option<Changed>,
 ) -> io::Result<&'static str> {
-    let sock = env.net().bind(admin_addr(MERGE_BESIDE + i)).await?;
+    let from = admin_addr(MERGE_BESIDE + i);
+    let sock = env.net().bind(from).await?;
     let mut line = Line {
         process: BESIDER | (i + 1),
         seq: 0,
@@ -735,7 +782,12 @@ async fn sent_beside<E: Environment>(
             if own.state == RangeState::Live {
                 return moved(env, i, &own, (out, to), (variants, until)).await;
             }
-            *changed = Some((env.clock().now(), to.0));
+            *changed = Some(Changed {
+                sent: env.clock().now(),
+                to: to.0,
+                from,
+                heard: Vec::new(),
+            });
             let after = |voter: &ServerId| if *voter == out { to.0 } else { voter.0 };
             Command::Change {
                 voters: own.voters.iter().map(after).collect(),
@@ -760,10 +812,13 @@ async fn sent_beside<E: Environment>(
     };
     line.seq += 1;
     for _ in 0..BESIDE_TRIES {
-        match line
+        let answer = line
             .ask(env, &sock, of, command.clone(), SPLIT_WAIT)
-            .await?
-        {
+            .await?;
+        if let Some(changed) = changed {
+            changed.heard.push(answer.clone());
+        }
+        match answer {
             Some(Reply::Outcome(Outcome::Refused(reason))) => return Ok(reason.name()),
             Some(Reply::Outcome(_)) => return Ok("done"),
             Some(Reply::NotLeader { leader }) => {

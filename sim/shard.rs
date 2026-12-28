@@ -4563,10 +4563,11 @@ impl Report {
     // D-239: what the two nodes that join may hold.
     pub fn shape(&self) -> Result<(), String> {
         let seed = self.seed;
-        // D-NNN: a change that was sent beside a merge is no move, and brings a node all the same.
+        // D-NNN: a change that was sent beside a merge is no move, and brings a node all the same, unless
+        // the range refused it.
         let beside = self.driver.beside_merges.iter();
         let changes: Vec<(Instant, u64, u64)> = beside
-            .filter_map(|asked| asked.changed.map(|(sent, to)| (sent, asked.range, to)))
+            .filter_map(|asked| asked.may_have_taken(self.records()))
             .collect();
         moves::placements_with(self.records(), &changes)
             .map_err(|why| format!("seed {seed}: {why}"))?;

@@ -1079,6 +1079,119 @@ mod tests {
         assert_eq!(placements_with(&both, &[(sent(12), 2, 4)]), Ok(()));
     }
 
+    /// A change that its range refused explains nothing, so a node that comes all the same is found. It
+    /// explains what the node holds wherever the range may have taken it.
+    // D-NNN
+    #[test]
+    fn a_change_that_its_range_refused_explains_no_joiner() {
+        let sent = Instant::ZERO + Duration::from_millis(20);
+        let own = |range: u64| RangeDescriptor {
+            range: RangeId(range),
+            start: user_key(&key(0)),
+            end: user_key(&key(16)),
+            generation: 2,
+            voters: [1, 2, 3].map(ServerId).to_vec(),
+            state: RangeState::Live,
+            since: 0,
+        };
+        let names = |ranges: &[u64]| {
+            let descriptors = ranges.iter().map(|range| own(*range).encode()).collect();
+            Some(Reply::RangeMismatch { descriptors })
+        };
+        let refusal = || Some(Reply::Outcome(Outcome::Refused(SplitRefusal::NotLive)));
+        let nobody = || Some(Reply::NotLeader { leader: None });
+        let done = || Some(Reply::Outcome(Outcome::Done));
+        // Node 4 comes to range 2 at 30 ms, and no move brings it.
+        let mut report = crate::shard::run(0);
+        let mut records: Vec<TraceRecord> = (1..=BOOTSTRAP)
+            .flat_map(|node| {
+                [ROOT_RANGE, META_RANGE, FIRST_RANGE].map(|range| {
+                    let mut one = created(0, node, &[1, 2, 3]);
+                    let TraceEvent::RangeCreated { range: of, .. } = &mut one.event else {
+                        unreachable!("made so")
+                    };
+                    *of = range;
+                    one
+                })
+            })
+            .collect();
+        records.push(record(10, 1, TraceEvent::NodeAdded { node: 4 }));
+        records.push(placeholder(30, 4, 2));
+        let mut shape = |heard: &[Option<Reply>], extra: Option<TraceRecord>| {
+            report.driver.beside_merges = vec![merges::Asked {
+                drawn: merges::Beside {
+                    right: true,
+                    after: Duration::ZERO,
+                    what: merges::What::Change(0),
+                },
+                range: 2,
+                answer: "",
+                changed: Some(merges::Changed {
+                    sent,
+                    to: 4,
+                    from: admin_addr(80),
+                    heard: heard.to_vec(),
+                }),
+            }];
+            let mut all = records.clone();
+            all.extend(extra);
+            report.checked.records = all.into();
+            report.shape()
+        };
+        // It said no, and every request before that was answered.
+        for heard in [
+            vec![refusal()],
+            vec![names(&[2])],
+            vec![names(&[7, 2])],
+            vec![nobody(), names(&[]), nobody(), names(&[2])],
+        ] {
+            let why = shape(&heard, None).expect_err("the range refused it");
+            assert!(why.contains("made a placeholder of range 2"), "{why}");
+        }
+        // It took the change, or it may have.
+        for heard in [
+            vec![done()],
+            vec![None, names(&[2])],
+            vec![nobody(), None, refusal()],
+            vec![nobody(), None],
+            vec![nobody()],
+            // Servers that hold none of the range speak for themselves alone.
+            vec![names(&[])],
+            vec![names(&[7])],
+            // The socket failed.
+            vec![],
+        ] {
+            assert_eq!(shape(&heard, None), Ok(()), "{heard:?}");
+        }
+        // The network brought one message of the two twice.
+        let twice = |ms: u64, from: SocketAddr, to: SocketAddr, dup: bool| {
+            let (id, len) = (MessageId::new(77), 9);
+            Some(record(
+                ms,
+                1,
+                TraceEvent::MessageDelivered {
+                    id,
+                    from,
+                    to,
+                    len,
+                    dup,
+                },
+            ))
+        };
+        let (asker, server) = (admin_addr(80), server_addr(1));
+        for (from, to) in [(asker, server), (server, asker)] {
+            assert_eq!(shape(&[names(&[2])], twice(29, from, to, true)), Ok(()));
+            // A first copy, one from before the change, and one between two others say nothing of it.
+            for other in [
+                twice(29, from, to, false),
+                twice(19, from, to, true),
+                twice(29, server_addr(2), server, true),
+            ] {
+                shape(&[names(&[2])], other).expect_err("the range refused it");
+            }
+        }
+    }
+
     /// Without the move, or beside it, a joiner holds nothing: not a placeholder, not a vote.
     #[test]
     fn a_joiner_that_no_move_reached_holds_nothing() {
