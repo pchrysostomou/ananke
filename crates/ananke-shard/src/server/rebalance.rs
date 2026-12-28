@@ -26,8 +26,11 @@
 //! counts for nothing.
 //!
 //! **A node that is to go.** The policy has every replica moved off it. The task says once in its
-//! office that the node is empty ([`Memory::emptied`]), and an operator can stop it then. Range 0's
-//! register keeps the node as one that is to go.
+//! office that the node is empty ([`Memory::emptied`]), and an operator can stop it then. A change of
+//! voters that began before the operator's command can still bring the node a replica, and the leader
+//! that took it can be silent. So the word waits until a leader of every range has answered since the
+//! task saw the command, or [`MOVE_BOUND`] has passed since then. Range 0's register keeps the node as
+//! one that is to go.
 //!
 //! What the task remembers ends with the office.
 //!
@@ -36,8 +39,8 @@
 //! task looks, and asks for no move and no hand-over, until it has had the word of a leader of every
 //! range once, or [`MOVE_BOUND`] has passed since the office began. A range that is still unheard
 //! then has no leader that this node knows, and the policy asks for nothing there. What it finds in
-//! flight counts as a move of its own does ([`moves`]). It calls no node empty before that either:
-//! a replica that it does not know of may be on its way there.
+//! flight counts as a move of its own does ([`moves`]). It calls no node empty before that either: no
+//! office sees a command before it begins, so this wait is a part of the one for the word.
 // D-257
 // D-265: the moves.
 // PROPOSED(D-NNN): what a new office waits for, and the word that a node is empty.
@@ -141,30 +144,70 @@ struct HandOver {
     left_alone: Option<u32>,
 }
 
+/// Of which ranges a leader has answered since some moment.
+// PROPOSED(D-NNN)
+#[derive(Debug)]
+struct Heard {
+    since: Instant,
+    of: BTreeSet<RangeId>,
+}
+
+impl Heard {
+    const fn new(since: Instant) -> Self {
+        Self {
+            since,
+            of: BTreeSet::new(),
+        }
+    }
+
+    /// Takes in the answers of a round. Whether a leader of every range in `view` has answered by now,
+    /// or as much time has passed as a move that began before `since` may take.
+    fn all(
+        &mut self,
+        view: &View,
+        answers: &BTreeMap<ServerId, NodeSummary>,
+        now: Instant,
+    ) -> bool {
+        let led = view.ranges.keys().copied();
+        self.of
+            .extend(led.filter(|range| led_by(answers, *range).is_some()));
+        now >= self.since + MOVE_BOUND || view.ranges.keys().all(|id| self.of.contains(id))
+    }
+}
+
+/// What an office knows of a node that is to go.
+// PROPOSED(D-NNN)
+#[derive(Debug)]
+struct Leaving {
+    /// Who has answered since the first round in which this office saw that the node is to go. The
+    /// answers of that round count, since a round reads the register before it asks.
+    heard: Heard,
+    /// Whether this office has said that the node is empty, and nothing came to it since.
+    said: bool,
+}
+
 /// What the task remembers for as long as its office lasts.
 #[derive(Debug)]
 struct Memory {
     term: Term,
-    /// When the office began.
-    began: Instant,
-    /// The ranges of which a leader has answered since.
+    /// Who has answered since the office began.
     // PROPOSED(D-NNN)
-    heard: BTreeSet<RangeId>,
+    heard: Heard,
     hand_overs: BTreeMap<RangeId, HandOver>,
     moves: Moves,
-    /// The nodes that are to go and of which this office has said that they are empty.
-    drained: BTreeSet<ServerId>,
+    /// The nodes that are to go. One that was taken back is forgotten.
+    // PROPOSED(D-NNN)
+    leaving: BTreeMap<ServerId, Leaving>,
 }
 
 impl Memory {
     fn new(term: Term, began: Instant) -> Self {
         Self {
             term,
-            began,
-            heard: BTreeSet::new(),
+            heard: Heard::new(began),
             hand_overs: BTreeMap::new(),
             moves: Moves::default(),
-            drained: BTreeSet::new(),
+            leaving: BTreeMap::new(),
         }
     }
 
@@ -177,10 +220,7 @@ impl Memory {
         answers: &BTreeMap<ServerId, NodeSummary>,
         now: Instant,
     ) -> bool {
-        let led = view.ranges.keys().copied();
-        self.heard
-            .extend(led.filter(|range| led_by(answers, *range).is_some()));
-        now >= self.began + MOVE_BOUND || view.ranges.keys().all(|id| self.heard.contains(id))
+        self.heard.all(view, answers, now)
     }
 
     /// Puts what the task knows of hand-overs into `view`, and forgets the ones whose leader has
@@ -241,19 +281,44 @@ impl Memory {
         self.hand_overs.insert(range, hand_over);
     }
 
-    /// The nodes that are to go and are empty now, and of which this office has not said so yet.
+    /// The nodes that are to go and are empty now, and of which this office has not said so yet. Every
+    /// round asks, since the wait for a node counts from the first round that saw it to go.
     ///
     /// A node is empty if no range names it as a voter and it has just said that it holds nothing: no
     /// replica that votes, and none that was removed and is not deleted yet. A silent node is not
-    /// called empty. The word waits as well while a change of voters is under way that can bring the
-    /// node a replica. That is one that began before the operator's command, or one that this task
-    /// did not ask for, since it does not know then where the replica goes.
+    /// called empty. The word waits as well
+    ///
+    /// - while a change of voters is under way that can bring the node a replica. That is one that began
+    ///   before the operator's command, or one that this task did not ask for, since it does not know
+    ///   then where the replica goes.
+    /// - until a leader of every range has answered since this office saw that the node is to go, or
+    ///   [`MOVE_BOUND`] has passed since then. A leader that took such a change can be silent, and the
+    ///   last that it said can be from before it. An office that is new waits for the same, because it
+    ///   sees no command before it begins.
+    /// - while any node has a replica of a range that meta does not have. That can be the right half of a
+    ///   split, which can name the node, and the node can be so far behind that it has none of it yet.
+    ///   This ends: the range gets its record, or it was merged and its replicas are deleted.
     // PROPOSED(D-NNN)
-    fn emptied(&mut self, view: &View, answers: &BTreeMap<ServerId, NodeSummary>) -> Vec<ServerId> {
-        let is_to_go = |node: &ServerId| view.nodes.get(node).is_some_and(|known| known.draining);
-        self.drained.retain(is_to_go);
+    fn emptied(
+        &mut self,
+        view: &View,
+        answers: &BTreeMap<ServerId, NodeSummary>,
+        now: Instant,
+    ) -> Vec<ServerId> {
+        let to_go = |node: &ServerId| view.nodes.get(node).is_some_and(|known| known.draining);
+        self.leaving.retain(|node, _| to_go(node));
+        let mut held = answers.values().flat_map(|answer| &answer.replicas);
+        let unknown = held.any(|replica| !view.ranges.contains_key(&replica.range));
         let mut emptied = Vec::new();
-        for (node, answer) in answers.iter().filter(|(node, _)| is_to_go(node)) {
+        for node in view.nodes.keys().filter(|node| to_go(node)) {
+            let leaving = self.leaving.entry(*node).or_insert_with(|| Leaving {
+                heard: Heard::new(now),
+                said: false,
+            });
+            let heard = leaving.heard.all(view, answers, now);
+            let Some(answer) = answers.get(node) else {
+                continue;
+            };
             let named = view
                 .ranges
                 .values()
@@ -264,8 +329,9 @@ impl Memory {
                 _ => false,
             });
             if named || !answer.replicas.is_empty() {
-                self.drained.remove(node);
-            } else if !coming && self.drained.insert(*node) {
+                leaving.said = false;
+            } else if heard && !unknown && !coming && !leaving.said {
+                leaving.said = true;
                 emptied.push(*node);
             }
         }
@@ -500,11 +566,8 @@ impl<E: Environment> Rebalancer<E> {
         let due = memory
             .moves
             .settle(&mut view, &answers, (&described, &behind), now, never);
-        // What an earlier office began may still bring the node a replica.
-        if sees {
-            for node in memory.emptied(&view, &answers) {
-                self.env.trace(TraceEvent::NodeDrained { node: node.0 });
-            }
+        for node in memory.emptied(&view, &answers, now) {
+            self.env.trace(TraceEvent::NodeDrained { node: node.0 });
         }
         for next in due {
             self.carry_on(term, &tables.nodes, next).await?;
@@ -781,6 +844,8 @@ mod tests {
     use crate::summary::ReplicaSummary;
     use crate::system::MetaRecord;
 
+    mod rounds;
+
     const RANGE: RangeId = RangeId(2);
     const LIMIT: Duration = Duration::from_millis(300);
 
@@ -860,7 +925,7 @@ mod tests {
             if let Some(answer) = answer {
                 answers.insert(to, answer);
             }
-            memory.emptied(&view, &answers)
+            memory.emptied(&view, &answers, at(0))
         };
         let nothing = || Some(holding(&[]));
         let others = [1, 2, 3];
@@ -963,7 +1028,7 @@ mod tests {
             let record = NodeRecord {
                 address: answers_at(node),
                 draining: node == 4,
-                changes: 1,
+                changes: 1 + u64::from(node == 4),
             };
             writes.put(system::node_key(ServerId(node)), record.encode());
         }
@@ -1024,7 +1089,7 @@ mod tests {
                 let store = Arc::new(a_root(&world).await);
                 let (mut task, _office) = in_term_3(world.clone()).await;
                 lock(&task.stores).insert(ROOT_RANGE, store);
-                let began = task.memory.as_ref().expect("an office").began;
+                let began = task.memory.as_ref().expect("an office").heard.since;
                 for node in 1..=5 {
                     let mut holds = holding(if node < 4 {
                         &[RANGE, RangeId(3), RangeId(4)]
