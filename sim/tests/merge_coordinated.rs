@@ -1421,8 +1421,8 @@ fn a_voter_that_stands_still_at_a_merge_neither_votes_nor_stands() {
 ///
 /// **That server took the lead right after the abort,** so it has the abort in its log and most often has not
 /// applied it yet. It takes the attempt up only once it has applied an entry of its own term, and by then it knows
-/// that the attempt is over. So nobody asks for the right range's freeze any more once the abort has taken effect
-/// anywhere.
+/// that the attempt is over. Nobody else leads beside the one that gave it up, since until then only two servers are
+/// connected. So nobody asks for the right range's freeze any more once the abort has taken effect anywhere.
 // D-267, D-NNN
 #[test]
 fn a_right_replica_that_is_behind_ends_the_attempt() {

@@ -51719,7 +51719,7 @@ nobody.
 
 No write is lost by it. A leader ends an attempt only once it has applied an entry of its own term (D-261, rule 8), and
 a `Merge` of an attempt that is over does nothing where it applies. So no check named it. It was seen as clients that
-got no answer: in the runs of `sim/merge/behind.rs` ten of them read a key of R, one a second, and on 215 of 1,000 seeds
+got no answer: in the runs of `sim/merge/behind.rs` clients read a key of R, one a second, and on 215 of 1,000 seeds
 the first had none ([52237240267](https://github.com/pchrysostomou/ananke/actions/runs/52237240267) shows the cause on
 60 seeds).
 
@@ -51732,8 +51732,12 @@ began the attempt itself has applied such an entry: its own `MergeBegin`.
 D-261's rule 8 stays, though a leader now has no attempt in hand for which it could matter. It is what keeps the data
 safe, and it stands where the entry is proposed.
 
-**What is left.** The network can bring an earlier `Subsume` late or twice, and such a copy freezes R again as before
-(SHARD.md §6, Q24). R's leader ends that.
+**What is left.** An earlier `Subsume` that comes late or twice freezes R again as before (SHARD.md §6, Q24). So does a
+leader of L that stood still, has been replaced and has not heard so: it asks once more in its old term. With such a
+leader paused until the next one had given the attempt up, one asked after the abort on 251 of 1,000 seeds, and R was
+frozen again on 84, for 1.02 s (the case `rvfz-still` of
+[52242564613](https://github.com/pchrysostomou/ananke/actions/runs/52242564613); that run is red for a first form of a
+test, see below). R's leader ends both.
 
 **What shows it.** `a_right_replica_that_is_behind_ends_the_attempt` moves the lead of L right after the abort. After
 the abort has taken effect anywhere, nobody sends a request for that attempt's freeze: none on 1,000 seeds, and on none
@@ -51746,9 +51750,12 @@ on 988 of 1,000 seeds, and on 798 under the variant
 
 **Two older tests had to say which leader they are of.** In shape (e) of SHARD.md §10 a new leader has the `Merge` in
 its log and has not applied it, which shows what rule 8 is for. A leader as it ships has no attempt in hand there, so
-with rule 8 taken away nothing happened any more, and both tests were red on every seed (the same run). The runs without
-rule 8, and those beside them, are of `AttemptTakenUpAtOnce` now. The first of the two tests has a third run for each
-seed, of the nodes as they ship. They propose nothing either, and the merge wins. @SHAPE-E@
+with rule 8 taken away nothing happened any more, and both tests were red on every seed
+([52240305276](https://github.com/pchrysostomou/ananke/actions/runs/52240305276)). The runs without rule 8, and those
+beside them, are of `AttemptTakenUpAtOnce` now: rule 8 is shown on that variant. The first of the two tests has a third
+run for each seed, of the nodes as they ship. They propose nothing either, and the merge wins. That run is judged by
+itself. A first form asked for the same schedule as the variant's, and one seed of 1,000 had another, since a leader
+that has no attempt in hand asks nobody (the red case of 52242564613). @SHAPE-E@
 
 **What it costs.** The tests of an attempt were run at 1,000 seeds before and after
 ([52238772953](https://github.com/pchrysostomou/ananke/actions/runs/52238772953),

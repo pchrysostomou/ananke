@@ -412,7 +412,7 @@ fn waits_for_the_merge(seed: u64, shape: &Unapplied, (began, over): (Instant, In
 /// the rule on proposals and one with it. The first says when the wait is over, since the two are one until then.
 /// There node 1 appends an abort above the `Merge` on every seed, and the check of the proposals names it. The
 /// checks at apply hold alone: the merge wins in both, and nothing else has anything to say. The third run is of the
-/// nodes as they ship.
+/// nodes as they ship. It has the situation too, and there nothing is proposed either.
 #[test]
 fn a_new_leader_proposes_nothing_above_a_merge_that_it_has_not_applied() {
     let at_once = RangeVariants::of(&[RangeVariant::AttemptTakenUpAtOnce]);
@@ -434,11 +434,17 @@ fn a_new_leader_proposes_nothing_above_a_merge_that_it_has_not_applied() {
         run.linearizable().expect("the clients see nothing");
         let named = run.proposals().verdict();
 
-        for variants in [at_once, RangeVariants::correct()] {
-            let shape = unapplied(seed, variants, None);
-            shape.run.check().expect("the run is right");
-            waits_for_the_merge(seed, &shape, (began, over));
-        }
+        let shape = unapplied(seed, at_once, None);
+        shape.run.check().expect("the run is right");
+        waits_for_the_merge(seed, &shape, (began, over));
+
+        // As it ships node 1 has no attempt in hand and asks nobody. So this is another run from its office on, and it
+        // is judged by itself.
+        let ships = unapplied(seed, RangeVariants::correct(), None);
+        ships.run.check().expect("the run is right");
+        leads_below_the_merge(seed, &ships);
+        assert_eq!(proposed_by_one(&ships), [], "seed {seed}: as it ships");
+        the_merge_wins(seed, &ships.run);
         named.expect_err("the rule on proposals on every seed")
     });
     println!(
