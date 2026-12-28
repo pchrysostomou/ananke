@@ -51740,12 +51740,15 @@ which a node leads range 0, and with it does the rebalancer's work.
    one too many: where three nodes stay, each of them ends with the range. This holds the balance back for no longer than
    that replica waits, since a node that could take the one could take the other. So no lead goes to a node that is to go
    for the balance either. Only a leader that has to go itself may hand over there, where nobody else is awake.
-4. *`NodeDrained` says that the node is empty.* No descriptor in meta names it, the node itself says that it holds nothing, and since the node is to go a leader of every range has answered, or the bound on a move has passed,
-   and none has named a change of voters that can bring it a replica. While a node holds a range that meta does not
-   have, the word waits: that can be the right half of a split, which can vote on the node. The word is said once in an
-   office, and again if the node was taken back and is to go again, or if a replica came to it after the word and has
-   left it. A new office sees no command before it begins, so it waits as long with the word as with its moves. A node
-   that is silent is never called empty.
+4. *`NodeDrained` says that the node is empty.* No descriptor in meta names it, and the node itself says that it holds
+   nothing. Since the node is to go a leader of every range has answered, or the bound on a move has passed, and none
+   named a change of voters that can bring it a replica when it last answered. That is the leader's own word, also where
+   the rebalancer asked for another move of the range, since the leader can have taken an operator's before it. While a
+   node holds a range that meta does not have, the word waits: that can be the right half of a split, which can vote on
+   the node. The word is said once in an office. It is said again if the node was taken back and is to go again, which the
+   count of rule 6 shows also between two rounds, or if a replica came to it after the word and has left it. A new office
+   sees no command before it begins, so it waits as long with the word as with its moves. A node that is silent is never
+   called empty.
 5. *A leader of range 0 that can confirm no read still tells a node an address*, where a node's own `meta` task asks and
    the leader has applied a record. Range 0 never changes the address of an id and never gives it to another node, so the
    address is right however old it is. Refused as before: that there is no record, the lookup of a key, and an operator's
@@ -51782,7 +51785,8 @@ which a node leads range 0, and with it does the rebalancer's work.
 | 3 | `a_range_that_has_a_replica_to_give_away_is_not_taken_for_the_balance`, `the_balance_beside_a_drain_moves_no_replica_twice`, and the shape with a drain and a lost store | the balance takes such a range; it leaves one alone only for a node that is to go; only for a lost store | 52269686771, 52270418475 |
 | 3 | `a_move_for_the_balance_has_no_node_that_is_to_go_lead` | a leader that has to go itself may not hand over there | 52183597798 |
 | 4 | `a_node_that_is_to_go_is_called_empty_once_and_only_when_it_is` | any of the reasons to stay quiet is left out: it is not to go, it is silent, meta names it, it holds one, a move or a change may bring one; it is said twice; it is not said again | 52158726284, 52179995302, 52184489976, 52184761576, 52185168126 |
-| 4 | `the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command` | the answers since the office began count; none is waited for; the wait has no bound; it is not begun anew for a node that was taken back | 52236152648, 52251000629, 52252837957 |
+| 4 | `the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command` | the answers since the office began count; none is waited for; the wait has no bound; it is not begun anew for a node that was taken back; nor for one whose two commands fell between two rounds | 52236152648, 52251000629, 52252837957, @WORD2@ |
+| 4 | `the_word_goes_by_the_change_that_a_leader_names_beside_a_move_that_the_task_asked_for` | the view alone is asked; a change with no end named does not count; what a leader named is forgotten while it is silent; it is kept for a range that was merged | @WORD2@ |
 | 4 | `the_word_waits_while_a_node_has_a_range_that_meta_does_not_have` | the leaving node's own answer alone is asked | 52236152648 |
 | 2 | `two_found_moves_that_hang_hold_up_no_replica_that_has_to_go`, `a_change_that_the_task_did_not_ask_for_is_given_up_after_the_patience` | a found change is never given up; only where nobody leads the range; also once it is over; one with other ends has the time of the one before it | 52251000629, 52252837957, @WORD@ |
 | 6 | `a_record_carries_its_count_and_one_from_before_it_has_the_least_that_it_can_have` | an old record of a node that is to go is read as changed once | @WORD@ |
@@ -51847,11 +51851,11 @@ where the rejection is dropped: node 4 passed its bound of 38 reads at 12.33 s, 
   tried, and there the old rule emptied the node too (52165871843). Two that hang at one leader still hold up the ranges
   that it leads.
 - A change that a leader calls under way for good holds the word back for good.
-- The word can be false where a leader takes a change after it answered. That is so for a request of an operator that the
-  network holds, and for one that is sent by a rebalancer that does not know yet that its office has ended. Its register
-  can be from before the `RemoveNode`, and a range's leader does not ask the register whether a node is to go. It is so
-  too where the leader that answered was followed by another one and does not know it yet. Check quorum ends the last two
-  within two minimum election timeouts. None of these is in any run.
+- The word can be false where a leader takes a change after it answered. That is so for a request that the network
+  holds, an operator's or this office's own, and for one that is sent by a rebalancer that does not know yet that its
+  office has ended. Its register can be from before the `RemoveNode`, and a range's leader does not ask the register
+  whether a node is to go. It is so too where the leader that answered was followed by another one and does not know
+  it yet. Check quorum ends the last two within two minimum election timeouts. None of these is in any run.
 - Nothing takes the word back when a replica comes to the node after it. The trace shows that by a second word alone, once
   the replica has left. An operator who reads the first one has no sign of it.
 - A node of a build before this one cannot read an `AddNode` or a `RemoveNode` that carries a count. It skips the entry

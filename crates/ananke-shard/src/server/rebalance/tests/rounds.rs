@@ -80,14 +80,16 @@ fn whole_round(
     memory.settle(&mut view, answers, now, LIMIT);
     let known = (&described, &behind);
     let _ = memory.moves.settle(&mut view, answers, known, now, false);
-    let emptied = memory.emptied(&view, answers, now);
+    let emptied = memory.emptied(nodes, &view, answers, now);
     (view, emptied)
 }
 
-/// The leader of range 2 has answered long before an operator takes node 4 out. Then its node is silent,
-/// and it may have taken a change that brings node 4 a replica. So the word that node 4 is empty waits
-/// until the leader has answered again and has no such change, or until a move that began before the
-/// command cannot go on any more. A node that is taken back and is to go again is waited for anew.
+/// The leader of range 2 has answered long before an operator takes node 4 out. Then its node is
+/// silent, and it may have taken a change that brings node 4 a replica. So the word that node 4 is
+/// empty waits until the leader has answered again and has no such change, or until a move that
+/// began before the command cannot go on any more. A node that is taken back and is to go again is
+/// waited for anew, also where both commands fall between two rounds, so that only the count of its
+/// record has changed.
 // D-277
 #[test]
 fn the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command() {
@@ -106,6 +108,8 @@ fn the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command()
     let (silent, quiet) = (round_with(None), round_with(Some(None)));
     let coming = round_with(Some(Some((3, 4))));
     let (stays, goes) = (register(5, &[]), register(5, &[4]));
+    let mut again = goes.clone();
+    again.get_mut(&ServerId(4)).expect("node 4").changes += 2;
     let mut memory = Memory::new(3, at(0));
     for (now, nodes, answers, word, why) in [
         (0, &stays, &quiet, false, "nobody is to go"),
@@ -135,6 +139,20 @@ fn the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command()
             true,
             "the leader has answered since the new one",
         ),
+        (
+            60_800,
+            &again,
+            &silent,
+            false,
+            "it was taken back and is to go again since the last round",
+        ),
+        (
+            60_900,
+            &again,
+            &quiet,
+            true,
+            "the leader has answered since",
+        ),
     ] {
         let (_, said) = whole_round(&mut memory, (nodes, &ranges), answers, now);
         assert_eq!(!said.is_empty(), word, "at {now} ms: {why}");
@@ -145,6 +163,66 @@ fn the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command()
     for (since, word) in [(0, vec![]), (bound - 1, vec![]), (bound, vec![ServerId(4)])] {
         let (_, said) = whole_round(&mut memory, (&goes, &ranges), &silent, 60_000 + since);
         assert_eq!(said, word, "a leader is gone, {since} ms after the command");
+    }
+}
+
+/// The leader of range 2 has taken an operator's move from node 3 to node 4, and then this task
+/// asks it for one from 3 to 5. Node 4 is to go by now. The view has the task's own move, so the
+/// word that node 4 is empty goes by what the leader named when it last answered: a change to node
+/// 4, or one of which it names no end. It waits while the leader is silent after that, but not for
+/// a range that was merged into another one meanwhile.
+// D-277
+#[test]
+fn the_word_goes_by_the_change_that_a_leader_names_beside_a_move_that_the_task_asked_for() {
+    let ranges = [range(2, 5, [1, 2, 3])];
+    let nodes = register(5, &[4]);
+    let own = Pending::Move {
+        from: ServerId(3),
+        to: ServerId(5),
+    };
+    let names_no_end = ReplicaSummary {
+        changing: true,
+        ..says(2, 5, true, None)
+    };
+    for other in [says(2, 5, true, Some((3, 4))), names_no_end] {
+        let mut memory = Memory::new(3, at(0));
+        let (from, to) = (ServerId(3), ServerId(5));
+        memory.moves.ask(&ranges[0], from, to, at(0));
+        for (now, leader, word, why) in [
+            (100, Some(&other), false, "its leader is in another change"),
+            (200, None, false, "that change may go on"),
+            (
+                300,
+                Some(&says(2, 5, true, Some((3, 5)))),
+                true,
+                "its leader is in the task's own",
+            ),
+        ] {
+            let follows = || vec![says(2, 5, false, None)];
+            let others = [(2, follows()), (3, follows()), (4, vec![]), (5, vec![])];
+            let mut heard = said(others, None);
+            heard.extend(leader.map(|leader| {
+                let (reseeded, replicas) = (false, vec![*leader]);
+                (ServerId(1), NodeSummary { reseeded, replicas })
+            }));
+            let (view, said) = whole_round(&mut memory, (&nodes, &ranges), &heard, now);
+            assert_eq!(view.ranges[&RangeId(2)].pending, Some(own), "at {now} ms");
+            assert_eq!(!said.is_empty(), word, "at {now} ms: {why}");
+        }
+    }
+    let merged = [range(3, 9, [1, 2, 3])];
+    let mut memory = Memory::new(3, at(0));
+    for (now, ranges, leader, word) in [
+        (100, &ranges, says(2, 5, true, Some((3, 4))), false),
+        (200, &merged, says(3, 9, true, None), true),
+    ] {
+        let heard = said([(1, vec![leader]), (4, vec![])], None);
+        let (_, said) = whole_round(&mut memory, (&nodes, ranges), &heard, now);
+        assert_eq!(
+            !said.is_empty(),
+            word,
+            "at {now} ms, range 2 merged: {word}"
+        );
     }
 }
 

@@ -179,9 +179,15 @@ impl Heard {
 // D-277
 #[derive(Debug)]
 struct Leaving {
+    /// The count of the node's record. It is another one where the node was taken back and is to go
+    /// again, also if no round saw it in between.
+    changes: u64,
     /// Who has answered since the first round in which this office saw that the node is to go. The
     /// answers of that round count, since a round reads the register before it asks.
     heard: Heard,
+    /// The ranges whose leader named, when it last answered, a change of voters that can bring the
+    /// node a replica.
+    coming: BTreeSet<RangeId>,
     /// Whether this office has said that the node is empty, and nothing came to it since.
     said: bool,
 }
@@ -195,7 +201,7 @@ struct Memory {
     heard: Heard,
     hand_overs: BTreeMap<RangeId, HandOver>,
     moves: Moves,
-    /// The nodes that are to go. One that was taken back is forgotten.
+    /// The nodes that are to go. One that was taken back is forgotten, also if it is to go again.
     // D-277
     leaving: BTreeMap<ServerId, Leaving>,
 }
@@ -288,9 +294,11 @@ impl Memory {
     /// replica that votes, and none that was removed and is not deleted yet. A silent node is not
     /// called empty. The word waits as well
     ///
-    /// - while a change of voters is under way that can bring the node a replica. That is one that began
-    ///   before the operator's command, or one that this task did not ask for, since it does not know
-    ///   then where the replica goes.
+    /// - while a change of voters is under way that can bring the node a replica. That is one that
+    ///   began before the operator's command, or one that this task did not ask for, since it does not
+    ///   know then where the replica goes. What a leader named when it last answered counts by itself.
+    ///   The view has a move that this task asked for in the place of it, and the leader can have taken
+    ///   another one of that range before.
     /// - until a leader of every range has answered since this office saw that the node is to go, or
     ///   [`MOVE_BOUND`] has passed since then. A leader that took such a change can be silent, and the
     ///   last that it said can be from before it. An office that is new waits for the same, because it
@@ -301,38 +309,57 @@ impl Memory {
     // D-277
     fn emptied(
         &mut self,
+        nodes: &BTreeMap<ServerId, NodeRecord>,
         view: &View,
         answers: &BTreeMap<ServerId, NodeSummary>,
         now: Instant,
     ) -> Vec<ServerId> {
-        let to_go = |node: &ServerId| view.nodes.get(node).is_some_and(|known| known.draining);
-        self.leaving.retain(|node, _| to_go(node));
+        let to_go = nodes.iter().filter(|(_, record)| record.draining);
+        let to_go: BTreeMap<_, _> = to_go
+            .map(|(node, record)| (*node, record.changes))
+            .collect();
+        self.leaving
+            .retain(|node, leaving| to_go.get(node) == Some(&leaving.changes));
         let mut held = answers.values().flat_map(|answer| &answer.replicas);
         let unknown = held.any(|replica| !view.ranges.contains_key(&replica.range));
         let mut emptied = Vec::new();
-        for node in view.nodes.keys().filter(|node| to_go(node)) {
-            let leaving = self.leaving.entry(*node).or_insert_with(|| Leaving {
+        for (node, changes) in to_go {
+            let leaving = self.leaving.entry(node).or_insert_with(|| Leaving {
+                changes,
                 heard: Heard::new(now),
+                coming: BTreeSet::new(),
                 said: false,
             });
             let heard = leaving.heard.all(view, answers, now);
-            let Some(answer) = answers.get(node) else {
+            for id in view.ranges.keys() {
+                let Some((_, said)) = led_by(answers, *id) else {
+                    continue;
+                };
+                if said.changing && said.swaps.is_none_or(|(_, to)| to == node) {
+                    leaving.coming.insert(*id);
+                } else {
+                    leaving.coming.remove(id);
+                }
+            }
+            // A range that was merged into another one has no leader any more that could say so.
+            leaving.coming.retain(|id| view.ranges.contains_key(id));
+            let Some(answer) = answers.get(&node) else {
                 continue;
             };
             let named = view
                 .ranges
                 .values()
-                .any(|range| range.voters.contains(node));
+                .any(|range| range.voters.contains(&node));
             let coming = view.ranges.iter().any(|(id, range)| match range.pending {
-                Some(Pending::Move { to, .. }) => to == *node,
-                Some(Pending::Change) => self.moves.goes_to(*id).is_none_or(|to| to == *node),
+                Some(Pending::Move { to, .. }) => to == node,
+                Some(Pending::Change) => self.moves.goes_to(*id).is_none_or(|to| to == node),
                 _ => false,
             });
             if named || !answer.replicas.is_empty() {
                 leaving.said = false;
-            } else if heard && !unknown && !coming && !leaving.said {
+            } else if heard && !unknown && !coming && leaving.coming.is_empty() && !leaving.said {
                 leaving.said = true;
-                emptied.push(*node);
+                emptied.push(node);
             }
         }
         emptied
@@ -558,7 +585,7 @@ impl<E: Environment> Rebalancer<E> {
         let due = memory
             .moves
             .settle(&mut view, &answers, (&described, &behind), now, never);
-        for node in memory.emptied(&view, &answers, now) {
+        for node in memory.emptied(&tables.nodes, &view, &answers, now) {
             self.env.trace(TraceEvent::NodeDrained { node: node.0 });
         }
         for next in due {
@@ -912,12 +939,15 @@ mod tests {
             let range = view.ranges.get_mut(&RANGE).expect("the range");
             range.voters = voters.into_iter().map(ServerId).collect();
             range.pending = pending;
-            let known = view.nodes.entry(to).or_default();
-            known.draining = draining;
             if let Some(answer) = answer {
                 answers.insert(to, answer);
             }
-            memory.emptied(&view, &answers, at(0))
+            let record = NodeRecord {
+                address: answers_at(to.0),
+                draining,
+                changes: 2,
+            };
+            memory.emptied(&BTreeMap::from([(to, record)]), &view, &answers, at(0))
         };
         let nothing = || Some(holding(&[]));
         let others = [1, 2, 3];
