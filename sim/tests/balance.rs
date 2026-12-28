@@ -4,9 +4,10 @@
 //! leaders spread out to those (Q30).
 // D-257
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ananke_env::RebalancePhase;
+use ananke_env::{Instant, RebalancePhase, TraceEvent};
 use ananke_shard::movement::PATIENCE;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::balance::rounds::{Ahead, Round};
@@ -531,10 +532,44 @@ fn ignored(
     verdict(&runs).expect("the check names the policy that ignores it");
 }
 
-/// It crashes and stays away. Nobody says how its moves end.
+/// After the strike: when the node that was struck started again, when the last of the changes was over that
+/// were in flight as it went, and when another node's rebalancer had its office.
+fn after_the_strike(report: &grown::Grown) -> [Option<Instant>; 3] {
+    let struck = report.struck.expect("the office is struck");
+    let later = || report.records.iter().filter(|record| record.at > struck.at);
+    let back = later().find_map(|record| match record.event {
+        TraceEvent::NodeRestarted { node } if u64::from(node.get()) == struck.node => {
+            Some(record.at)
+        }
+        _ => None,
+    });
+    let next = later().find(|record| {
+        let other = record
+            .node
+            .is_some_and(|node| u64::from(node.get()) != struck.node);
+        other
+            && matches!(
+                record.event,
+                TraceEvent::RebalancerOffice { began: true, .. }
+            )
+    });
+    let over = report.changes().in_flight(struck.at);
+    let over = over
+        .into_values()
+        .try_fold(Instant::ZERO, |last, over| Some(last.max(over?)));
+    [back, over, next.map(|record| record.at)]
+}
+
+/// It crashes and stays away. Nobody says how its moves end. The node has no part in what comes next: it is
+/// not back before the changes that it left are over and another rebalancer is at work (D-NNN).
 #[test]
 fn a_rebalancer_that_crashes_leaves_no_change_without_an_end() {
-    another_takes_over(grown::Shape::Crash, |_| true);
+    another_takes_over(grown::Shape::Crash, |report| {
+        let [back, Some(over), Some(next)] = after_the_strike(report) else {
+            return false;
+        };
+        back.is_none_or(|back| back > over.max(next))
+    });
 }
 
 /// The same, and its changes outlast the takeover, since the nodes that get the replicas stand still. The
@@ -546,10 +581,25 @@ fn a_rebalancer_counts_the_changes_that_it_finds() {
 }
 
 /// It crashes and is back within half a second. It knows nothing of its moves then, and may lead range
-/// 0 again.
+/// 0 again. On some of the runs it is back before the changes that it left are over, so that the next
+/// rebalancer has its answers while it counts them (D-NNN).
 #[test]
 fn a_rebalancer_that_is_soon_back_leaves_no_change_without_an_end() {
-    another_takes_over(grown::Shape::Back, |_| true);
+    let amid = AtomicUsize::new(0);
+    another_takes_over(grown::Shape::Back, |report| {
+        let [back, over, _] = after_the_strike(report);
+        let struck = report.struck.expect("the office is struck").at;
+        if back.zip(over).is_some_and(|(back, over)| back < over) {
+            amid.fetch_add(1, Ordering::Relaxed);
+        }
+        back.is_some_and(|back| back <= struck + Duration::from_millis(500))
+    });
+    let amid = amid.into_inner();
+    println!("O Back: {amid} runs have the node back before the changes that it left are over");
+    assert!(
+        amid > 0,
+        "no run has the node back amid the changes that it left"
+    );
 }
 
 /// Whether a round is one that a pinned run is there for.
