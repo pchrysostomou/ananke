@@ -1577,6 +1577,7 @@ mod tests {
             let holds = |ranges: &[u64]| TraceEvent::RangesRestated {
                 ranges: ranges.to_vec(),
                 run: 0,
+                departed: Vec::new(),
             };
             let comes = TraceEvent::RaftChangeAccepted {
                 range: 3,
