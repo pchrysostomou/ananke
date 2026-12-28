@@ -1,0 +1,731 @@
+//! A thousand ranges on ten nodes, made by splits and spread by the rebalancers, at rest: what the large
+//! runs begin with (SPEC.md §4, SHARD.md §12's second exit criterion of Stage E; Q9, Q12, Q18, Q30).
+//!
+//! Nodes 1 to 3 hold ten user ranges and the two system ranges. Nodes 4 to 10 are registered at the start
+//! and hold nothing. From then on the cluster grows in place ([`Part`]):
+//!
+//! 1. the rebalancers spread the 36 replicas, 3 or 4 for each node;
+//! 2. the driver has each of the ten ranges split into ten, and the rebalancers even out what that left;
+//! 3. it has each of the hundred split into ten, and they even that out too. Now each node holds 300 or 301
+//!    replicas and leads 100 or 101 ranges;
+//! 4. the clients stop, and the *quiet window* follows, in which nothing happens but heartbeats.
+//!
+//! In two steps and not in one, because a rebalancer counts the replicas of ranges 0 and 1 as it counts the
+//! others, and may not move them. Nodes 1 to 3 have two of those each, so of the ten user ranges they get
+//! one or two replicas and the other nodes three or four. Were each range split into a hundred at once, some
+//! nodes would hold a hundred and others four hundred, and 450 replicas would have to move.
+//!
+//! A part is over when the cluster rests: the replicas and the leaders are even, no move is open, and
+//! nothing has moved for [`REST`]. The splits are asked of the ranges' leaders, [`AT_ONCE`] at a time and
+//! never two of one range. A split that is refused or not answered is asked again.
+//!
+//! As in [`crate::scale`], the network has one constant delay and loses nothing, and the clocks run at one
+//! rate: only so does the rule on the frames of a tick hold as it is written. No node comes or goes and none
+//! fails; that is for the runs that stand on this one.
+//!
+//! **The trace is lean** (D-264): a whole one of such a run would not fit into the memory of the machines
+//! that run it. A reader that needs a frame's bytes refuses it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ananke_env::sim::{Sim, SimConfig, Trace, TraceRecord};
+use ananke_env::{Environment, Instant, Network, NodeId, RebalancePhase, Socket, TraceEvent};
+use ananke_raft::apply::{Command, Outcome};
+use ananke_raft::client::{Reply, Request};
+use ananke_raft::core::Variants;
+use ananke_raft::invariants::{no_vote_after_a_loss, settled_once};
+use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
+use ananke_shard::invariants;
+use ananke_shard::range::RangeId;
+use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::server::{Range, RebalanceConfig, ServerConfig};
+use ananke_shard::variant::NodeVariants;
+use ananke_storage::EngineConfig;
+use bytes::Bytes;
+use moirae_sched::Policy;
+
+use super::changes::asked_for;
+use super::{EVERY, capped, even, lead};
+use crate::r#move::raft_checks;
+use crate::raft::{self, ClientKeys, ClientStats, TICK, admin_addr, server_addr};
+use crate::ranges::fixture::{Cluster, add, start};
+use crate::ranges::{
+    DIR, FIRST_RANGE, INBOX_BYTES, NODES, ROOT_RANGE, SNAPSHOT_THRESHOLD, server_config_of,
+};
+use crate::scale::{frames_in, one_frame_a_tick};
+use crate::traced;
+
+/// The nodes of the cluster.
+pub const ALL: u64 = 10;
+/// The user ranges that nodes 1 to 3 hold at the start.
+pub const AT_FIRST: u64 = 10;
+/// The user ranges at the end, each of one *piece*. The keys are cut into as many pieces as there are to
+/// be ranges, and a split falls between two pieces.
+pub const PIECES: u64 = 1_000;
+/// Into how many ranges each step splits a range.
+pub const STEP: u64 = 10;
+/// Replicas of a range.
+pub const FACTOR: usize = 3;
+/// The clients that write and read from the first split to the last rest.
+pub const CLIENTS: u64 = 3;
+/// The keys they draw from, spread over all ranges.
+pub const KEYS: u64 = 100;
+/// How long after a node's start its rebalancer begins.
+pub const WAIT: Duration = Duration::from_secs(3);
+/// For how long nothing may have moved before the cluster is taken to rest.
+pub const REST: Duration = Duration::from_millis(1_500);
+/// How long one part may take before the run is given up.
+pub const WITHIN: Duration = Duration::from_secs(240);
+/// How many splits the driver has under way at once.
+pub const AT_ONCE: usize = 10;
+/// How long the nodes are left alone before the quiet window, for what the clients left.
+pub const DRAIN: Duration = Duration::from_millis(500);
+/// The moves that the rebalancers may have in flight at once, which is their default (Q30).
+const MOVES: usize = 4;
+
+/// How often the driver reads the trace.
+const SLICE: Duration = Duration::from_millis(10);
+/// How long the driver waits for the answer to a split before it asks again.
+const PATIENCE: Duration = Duration::from_millis(500);
+/// The number that the driver's splits go under as a client.
+const DRIVER: u64 = 82;
+/// What each replica may add to a node's inbox in a tick ([`crate::scale`]): a heartbeat and an answer,
+/// 135 bytes, from each of two others.
+const INBOX_BYTES_A_REPLICA: usize = 270;
+
+/// The first key of piece `n`.
+fn key(n: u64) -> Bytes {
+    Bytes::from(format!("k{n:04}"))
+}
+
+/// The piece that begins with `key`, which is one of [`key`]'s.
+fn piece(key: &Bytes) -> u64 {
+    let digits = key
+        .get(1..)
+        .and_then(|digits| std::str::from_utf8(digits).ok());
+    let n = digits.and_then(|digits| digits.parse().ok());
+    n.expect("a range of this run begins and ends with one of `key`'s")
+}
+
+/// The key that the clients draw as `i`: the middle one of ten pieces.
+fn client_key(i: u64) -> Bytes {
+    key(PIECES / KEYS * i + PIECES / KEYS / 2)
+}
+
+/// The range that a client sends `key` to when it can not ask where the key is: the one that held it first.
+fn first_range_of(key: &Bytes) -> u64 {
+    FIRST_RANGE + piece(key) / (PIECES / AT_FIRST)
+}
+
+fn user_ranges() -> Vec<Range> {
+    let wide = PIECES / AT_FIRST;
+    (0..AT_FIRST)
+        .map(|n| Range {
+            id: RangeId(FIRST_RANGE + n),
+            start: key(n * wide),
+            end: key((n + 1) * wide),
+        })
+        .collect()
+}
+
+fn simulation(seed: u64, quiet: Duration) -> SimConfig {
+    let mut config = SimConfig::new(seed);
+    config.lean = crate::lean::chosen();
+    config.net.p_drop = 0.0;
+    config.net.p_duplicate = 0.0;
+    config.net.delay_min = Duration::from_millis(2);
+    config.net.delay_max = config.net.delay_min;
+    config.fs.p_durable = 1.0;
+    config.fs.p_bitrot = 0.0;
+    config.fs.latency_min = Duration::from_micros(100);
+    config.fs.latency_max = Duration::from_millis(2);
+    config.clock.max_skew = Duration::ZERO;
+    config.clock.max_drift_ppm = 0;
+    // The ranges of a node, and the time that the parts take together.
+    config.run_length_hint = SimConfig::run_length_hint_with(
+        u32::try_from(ALL + CLIENTS).expect("small"),
+        PIECES * FACTOR as u64 / ALL,
+        Duration::from_secs(60) + quiet,
+    );
+    config
+}
+
+/// Node `id`'s configuration, with room in its inbox and its engine for its share of a thousand ranges.
+fn config(id: u64, variants: RangeVariants, node: NodeVariants) -> ServerConfig {
+    let raft = Variants::correct();
+    let mut config = server_config_of(id, raft, node, variants, user_ranges(), SNAPSHOT_THRESHOLD);
+    let share = usize::try_from(PIECES * FACTOR as u64 / ALL).expect("small");
+    config.inbox_bytes = INBOX_BYTES + share * INBOX_BYTES_A_REPLICA;
+    config.engine = EngineConfig::new(PathBuf::from(DIR));
+    config.trace_rounds = true;
+    config.rebalance = Some(RebalanceConfig {
+        every: EVERY,
+        wait: WAIT,
+        moves: MOVES,
+    });
+    config
+}
+
+/// A stretch of the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    /// What it was for.
+    pub name: &'static str,
+    /// Its first instant.
+    pub began: Instant,
+    /// Its last instant.
+    pub ended: Instant,
+    /// The splits that were done in it.
+    pub splits: usize,
+    /// The splits that were asked for in it, again for each refusal and each silence.
+    pub asked: usize,
+}
+
+/// What the driver has read off the trace about a range, by its newest descriptor.
+struct Known {
+    generation: u64,
+    /// The pieces that it holds, from the first to the one after the last.
+    pieces: (u64, u64),
+    voters: BTreeSet<u64>,
+}
+
+/// What the driver has read off the trace.
+struct View {
+    ranges: BTreeMap<u64, Known>,
+    /// Each range's leader of the highest term, and the term.
+    leaders: BTreeMap<u64, (u64, u64)>,
+    /// The moves that a rebalancer has begun and not ended, by its node and the range.
+    open: BTreeSet<(u64, u64)>,
+    /// When something last moved: a replica, a leader or the bounds of a range.
+    moved: Instant,
+}
+
+impl View {
+    const fn new() -> Self {
+        Self {
+            ranges: BTreeMap::new(),
+            leaders: BTreeMap::new(),
+            open: BTreeSet::new(),
+            moved: Instant::ZERO,
+        }
+    }
+
+    fn take(&mut self, record: &TraceRecord) {
+        lead(&mut self.leaders, record);
+        match &record.event {
+            TraceEvent::RangeCreated {
+                range,
+                generation,
+                voters,
+                start,
+                end,
+                ..
+            }
+            | TraceEvent::RangeDescriptor {
+                range,
+                generation,
+                voters,
+                start,
+                end,
+                ..
+            } => {
+                let held = self.ranges.get(range).map(|known| known.generation);
+                if *range >= FIRST_RANGE && held.is_none_or(|held| held < *generation) {
+                    let known = Known {
+                        generation: *generation,
+                        pieces: (piece(start), piece(end)),
+                        voters: voters.iter().copied().collect(),
+                    };
+                    self.ranges.insert(*range, known);
+                    self.moved = record.at;
+                }
+            }
+            TraceEvent::RebalanceMove { range, phase, .. } => {
+                if let Some(by) = record.node {
+                    let of = (u64::from(by.get()), *range);
+                    if *phase == RebalancePhase::Began {
+                        self.open.insert(of);
+                    } else {
+                        self.open.remove(&of);
+                    }
+                }
+                self.moved = record.at;
+            }
+            TraceEvent::LeaderTransferDecided { .. }
+            | TraceEvent::RaftLeader { .. }
+            | TraceEvent::RaftChangeAccepted { .. } => self.moved = record.at,
+            _ => {}
+        }
+    }
+
+    /// How many replicas each node holds, those of the system ranges included.
+    fn replicas(&self) -> BTreeMap<u64, usize> {
+        let mut held: BTreeMap<u64, usize> = (1..=ALL).map(|node| (node, 0)).collect();
+        for node in 1..=NODES {
+            held.insert(node, usize::try_from(FIRST_RANGE).expect("small"));
+        }
+        for voter in self.ranges.values().flat_map(|known| &known.voters) {
+            *held.entry(*voter).or_default() += 1;
+        }
+        held
+    }
+
+    /// How many ranges each node leads.
+    fn led(&self) -> BTreeMap<u64, usize> {
+        let mut led: BTreeMap<u64, usize> = (1..=ALL).map(|node| (node, 0)).collect();
+        for (leader, _) in self.leaders.values() {
+            *led.entry(*leader).or_default() += 1;
+        }
+        led
+    }
+
+    /// Whether the replicas and the leaders are even at `now`, no move is open and nothing has moved for
+    /// [`REST`].
+    fn rests(&self, now: Instant) -> bool {
+        self.open.is_empty()
+            && now >= self.moved + REST
+            && even(&self.replicas())
+            && even(&self.led())
+    }
+}
+
+/// A split that the driver has asked for.
+struct Asked {
+    /// The generation of the range when it was.
+    generation: u64,
+    since: Instant,
+    answer: Arc<Mutex<Option<Reply>>>,
+}
+
+/// A run while it goes on.
+struct Life<W> {
+    cluster: Cluster,
+    /// The node from which the driver asks for splits, and the number of the last one.
+    asks_from: NodeId,
+    asked: u64,
+    read: usize,
+    view: View,
+    parts: Vec<Part>,
+    /// How often each refusal came, and how often no answer did.
+    refused: BTreeMap<&'static str, usize>,
+    stopped: Option<String>,
+    watch: W,
+}
+
+impl<W: FnMut(&'static str, &Sim)> Life<W> {
+    fn now(&self) -> Instant {
+        self.cluster.sim.now()
+    }
+
+    /// Lets the run go on for one slice, and reads what its trace has got.
+    fn go(&mut self) {
+        self.cluster.sim.run_for(SLICE);
+        let new = self.cluster.sim.trace_from(self.read);
+        self.read += new.len();
+        for record in &new {
+            self.view.take(record);
+        }
+    }
+
+    /// Lets the run go on until `over`, in a part called `name`, unless that takes too long.
+    fn part(&mut self, name: &'static str, mut over: impl FnMut(&mut Self) -> bool) {
+        if self.stopped.is_some() {
+            return;
+        }
+        let (began, splits, asked) = (self.now(), self.view.ranges.len(), self.asked);
+        while !over(self) {
+            self.go();
+            if self.now() > began + WITHIN {
+                let (replicas, led) = (self.view.replicas(), self.view.led());
+                self.stopped = Some(format!(
+                    "{name} was not over within {WITHIN:?}: {} ranges, replicas {replicas:?}, leaders \
+                     {led:?}, open {:?}, last moved {:?}",
+                    self.view.ranges.len(),
+                    self.view.open,
+                    self.view.moved
+                ));
+                break;
+            }
+        }
+        self.parts.push(Part {
+            name,
+            began,
+            ended: self.now(),
+            splits: self.view.ranges.len().saturating_sub(splits),
+            asked: usize::try_from(self.asked - asked).expect("small"),
+        });
+        (self.watch)(name, &self.cluster.sim);
+    }
+
+    /// The rebalancers even the cluster out.
+    fn spread(&mut self, name: &'static str) {
+        self.part(name, |life| life.view.rests(life.now()));
+    }
+
+    /// Has every user range split until none holds more than `most` pieces.
+    fn split_down_to(&mut self, name: &'static str, most: u64) {
+        let mut under_way: BTreeMap<u64, Asked> = BTreeMap::new();
+        self.part(name, |life| {
+            let now = life.now();
+            under_way.retain(|range, asked| {
+                if life.view.ranges[range].generation > asked.generation {
+                    return false;
+                }
+                let refusal = match asked.answer.lock().expect("a split's answer").as_ref() {
+                    Some(Reply::Outcome(Outcome::Refused(reason))) => reason.name(),
+                    // The word that it was done can come before the trace is read.
+                    Some(Reply::Outcome(_)) if now < asked.since + PATIENCE => return true,
+                    Some(_) => "sent on",
+                    None if now < asked.since + PATIENCE => return true,
+                    None => "no answer",
+                };
+                *life.refused.entry(refusal).or_default() += 1;
+                false
+            });
+            let ranges = life.view.ranges.iter();
+            let wide: Vec<(u64, u64, u64)> = ranges
+                .filter(|(_, known)| known.pieces.1 - known.pieces.0 > most)
+                .map(|(range, known)| {
+                    let (first, last) = known.pieces;
+                    let at = first + (last - first) / most / 2 * most;
+                    (*range, known.generation, at)
+                })
+                .collect();
+            for (range, generation, at) in &wide {
+                if under_way.len() >= AT_ONCE {
+                    break;
+                }
+                let leader = life.view.leaders.get(range).map(|(leader, _)| *leader);
+                if let (Some(leader), false) = (leader, under_way.contains_key(range)) {
+                    let answer = life.ask_for_split(*range, *generation, *at, leader);
+                    let asked = Asked {
+                        generation: *generation,
+                        since: now,
+                        answer,
+                    };
+                    under_way.insert(*range, asked);
+                }
+            }
+            wide.is_empty()
+        });
+    }
+
+    /// Asks `leader` to split `range`, of generation `generation`, before piece `at`.
+    fn ask_for_split(
+        &mut self,
+        range: u64,
+        generation: u64,
+        at: u64,
+        leader: u64,
+    ) -> Arc<Mutex<Option<Reply>>> {
+        self.asked += 1;
+        let seq = self.asked;
+        let env = self.cluster.sim.env(self.asks_from);
+        let answer = Arc::new(Mutex::new(None));
+        let said = Arc::clone(&answer);
+        let request = RangedRequest {
+            range: RangeId(range),
+            generation,
+            request: Request {
+                client: DRIVER,
+                seq,
+                command: Command::Split {
+                    key: key(at),
+                    right: 0,
+                },
+            },
+        };
+        env.clone().spawn("splitter", async move {
+            let Ok(socket) = env.net().bind(admin_addr(seq)).await else {
+                return;
+            };
+            if socket
+                .send(server_addr(leader), request.encode())
+                .await
+                .is_err()
+            {
+                return;
+            }
+            while let Ok((_, bytes)) = socket.recv().await {
+                let Ok(answer) = RangedResponse::decode(bytes) else {
+                    continue;
+                };
+                if answer.response.seq == seq {
+                    *said.lock().expect("a split's answer") = Some(answer.response.reply);
+                    return;
+                }
+            }
+        });
+        answer
+    }
+
+    /// Registers nodes 4 to 10, which hold nothing, all of them at once.
+    fn register_the_others(&mut self) {
+        let root = raft::leader_of_range(&self.cluster.sim, ROOT_RANGE);
+        let asked: Vec<_> = (NODES + 1..=ALL)
+            .map(|node| {
+                let address = server_addr(node);
+                let command = add(node, address);
+                let (_, answer) = self.cluster.send_at(ROOT_RANGE, command, server_addr(root));
+                (node, address, answer)
+            })
+            .collect();
+        self.part("registration", |life| {
+            let taken = asked.iter().all(|(node, address, answer)| {
+                let wanted = Outcome::Value(Some(Bytes::from(address.to_string())));
+                let answer = answer.lock().expect("the operator's answer");
+                let taken = answer.as_ref() == Some(&Reply::Outcome(wanted));
+                let seed = life.cluster.sim.seed();
+                assert!(
+                    taken || answer.is_none(),
+                    "seed {seed}: node {node}: {answer:?}"
+                );
+                taken
+            });
+            taken && life.now() >= Instant::ZERO + WAIT
+        });
+    }
+}
+
+/// What a run of `seed` left behind.
+#[derive(Debug)]
+pub struct Thousand {
+    /// Its seed.
+    pub seed: u64,
+    /// Whether its tasks were scheduled uniformly, as the rule on the frames of a tick asks.
+    pub uniform: bool,
+    /// Its parts, in order.
+    pub parts: Vec<Part>,
+    /// The quiet window, from the first instant to the last.
+    pub quiet: (Instant, Instant),
+    /// How often each refusal of a split came, and how often no answer did.
+    pub refused: BTreeMap<&'static str, usize>,
+    /// What the clients did.
+    pub clients: ClientStats,
+    /// Its trace.
+    pub records: Trace,
+    /// Why the driver gave it up, if it did.
+    pub stopped: Option<String>,
+}
+
+/// The run of `seed` with nothing broken in the nodes, and a quiet window of `quiet`.
+#[must_use]
+pub fn run(seed: u64, quiet: Duration) -> Thousand {
+    let (ranges, node) = (RangeVariants::correct(), NodeVariants::correct());
+    run_watched(seed, quiet, ranges, node, |_, _| {})
+}
+
+/// The run of `seed`. `watch` is called with the name of each part and the simulation as the part ends. The
+/// run does not depend on it. It is there for whoever holds a clock against it.
+pub fn run_watched(
+    seed: u64,
+    quiet: Duration,
+    variants: RangeVariants,
+    node: NodeVariants,
+    watch: impl FnMut(&'static str, &Sim),
+) -> Thousand {
+    let configs = (1..=ALL).map(|id| config(id, variants, node));
+    let mut cluster = Cluster::with_sim(simulation(seed, quiet), configs, start);
+    let asks_from = cluster.sim.add_node();
+    let hosts: Vec<NodeId> = (0..CLIENTS).map(|_| cluster.sim.add_node()).collect();
+    let uniform = cluster.sim.policy() == Policy::Uniform;
+    let mut life = Life {
+        cluster,
+        asks_from,
+        asked: 0,
+        read: 0,
+        view: View::new(),
+        parts: Vec::new(),
+        refused: BTreeMap::new(),
+        stopped: None,
+        watch,
+    };
+    life.register_the_others();
+    life.spread("ten ranges spread");
+
+    let stats: Vec<Arc<Mutex<ClientStats>>> = hosts.iter().map(|_| Arc::default()).collect();
+    for ((n, at), stats) in (1..).zip(&hosts).zip(&stats) {
+        let (env, stats) = (life.cluster.sim.env(*at), Arc::clone(stats));
+        let keys = ClientKeys {
+            count: KEYS,
+            name: client_key,
+            fallback: first_range_of,
+        };
+        let (inner, correct) = (env.clone(), RangeVariants::correct());
+        env.spawn("client", async move {
+            let (node, cache) = (raft::Cluster::Node, Cache::new());
+            raft::client_over(node, inner, n, ALL, stats, correct, keys, cache).await;
+        });
+    }
+    life.split_down_to("each of ten split into ten", PIECES / AT_FIRST / STEP);
+    life.spread("a hundred spread");
+    life.split_down_to("each of a hundred split into ten", 1);
+    life.spread("a thousand spread");
+
+    for at in hosts {
+        life.cluster.sim.crash(at);
+    }
+    let drained = life.now() + DRAIN;
+    life.part("drain", |life| life.now() >= drained);
+    let from = life.now();
+    life.part("quiet", |life| life.now() >= from + quiet);
+    let ended = life.now();
+
+    let mut clients = ClientStats::default();
+    for one in &stats {
+        clients.add(&one.lock().expect("the clients' figures"));
+    }
+    let Life {
+        cluster,
+        parts,
+        refused,
+        stopped,
+        ..
+    } = life;
+    let (_, records) = cluster.sim.finish();
+    Thousand {
+        seed,
+        uniform,
+        parts,
+        quiet: (from, ended),
+        refused,
+        clients,
+        records,
+        stopped,
+    }
+}
+
+/// One of [`Thousand::CHECKS`]: its name and what it asks.
+pub type Check = (&'static str, fn(&Thousand) -> Result<(), String>);
+
+impl Thousand {
+    /// What is asked of every run, each check by its name: that the driver did not give the run up; the
+    /// checks of the range layer, Raft's, that no replica settles twice and none votes after it lost its
+    /// store; that each key is linearizable; the cap on moves; that each change of voters was asked for;
+    /// and that the cluster has come to its rest and keeps it.
+    pub const CHECKS: [Check; 9] = [
+        ("driver", |run| run.stopped.clone().map_or(Ok(()), Err)),
+        ("ranges", |run| {
+            invariants::all_for_moves(&run.records).map_err(|why| why.to_string())
+        }),
+        ("raft", |run| {
+            let checked = raft_checks(&run.records);
+            checked.verdict().map_err(|why| why.to_string())
+        }),
+        ("settled once", |run| {
+            settled_once(traced(&run.records)).map_err(|why| why.to_string())
+        }),
+        ("no vote after a loss", |run| {
+            no_vote_after_a_loss(traced(&run.records)).map_err(|why| why.to_string())
+        }),
+        ("linearizable", |run| {
+            let history = crate::lin::History::from_trace(&run.records);
+            crate::lin::check(&history).map_err(|why| why.to_string())
+        }),
+        ("cap", |run| capped(&run.records, MOVES)),
+        ("asked for", |run| asked_for(&run.records)),
+        ("at rest", Self::at_rest),
+    ];
+
+    /// The first of [`CHECKS`](Self::CHECKS) that fails.
+    ///
+    /// # Errors
+    ///
+    /// That one, with the seed.
+    pub fn check(&self) -> Result<(), String> {
+        for (name, check) in Self::CHECKS {
+            check(self).map_err(|why| format!("seed {}: {name}: {why}", self.seed))?;
+        }
+        Ok(())
+    }
+
+    /// Whether the run ends as it should: a thousand user ranges of one piece each, every range on three
+    /// voters and led by one of them, the replicas and the leaders even, some work of the clients done, and
+    /// in the quiet window nothing but heartbeats: no new leader, no hand-over, no move and no message
+    /// dropped at a full inbox, and, on a uniform schedule, the rule on the frames of a tick.
+    fn at_rest(&self) -> Result<(), String> {
+        let mut view = View::new();
+        for record in self.records.iter() {
+            view.take(record);
+        }
+        let mut pieces: Vec<(u64, u64)> = view.ranges.values().map(|known| known.pieces).collect();
+        pieces.sort_unstable();
+        if !pieces.iter().copied().eq((0..PIECES).map(|n| (n, n + 1))) {
+            return Err(format!("{} ranges, not {PIECES} of a piece", pieces.len()));
+        }
+        let wrong = view.ranges.iter().find(|(range, known)| {
+            let leader = view.leaders.get(range).map(|(leader, _)| *leader);
+            known.voters.len() != FACTOR
+                || leader.is_none_or(|leader| !known.voters.contains(&leader))
+        });
+        if let Some((range, known)) = wrong {
+            let leader = view.leaders.get(range);
+            return Err(format!(
+                "range {range} on {:?}, led by {leader:?}",
+                known.voters
+            ));
+        }
+        let (replicas, led) = (view.replicas(), view.led());
+        if !even(&replicas) || !even(&led) {
+            return Err(format!("not even: replicas {replicas:?}, leaders {led:?}"));
+        }
+        if self.clients.completed == 0 {
+            return Err("no client got anything done".to_owned());
+        }
+        let (from, to) = self.quiet;
+        let moving = self.records.iter().find(|record| {
+            record.at > from
+                && record.at <= to
+                && matches!(
+                    record.event,
+                    TraceEvent::RaftLeader { .. }
+                        | TraceEvent::LeaderTransferDecided { .. }
+                        | TraceEvent::RebalanceMove { .. }
+                        | TraceEvent::RaftInboxDropped { .. }
+                )
+        });
+        if let Some(moving) = moving {
+            return Err(format!("not quiet: {moving:?}"));
+        }
+        if self.uniform {
+            one_frame_a_tick(&frames_in(&self.records, self.quiet), TICK)?;
+        }
+        Ok(())
+    }
+
+    /// The run's figures in one line, for a measurement.
+    #[must_use]
+    pub fn figures(&self) -> String {
+        let ms = |at: Instant| at.as_nanos() / 1_000_000;
+        let parts = self.parts.iter().map(|part| {
+            format!(
+                "{} {}-{} ({} splits, {} asked)",
+                part.name,
+                ms(part.began),
+                ms(part.ended),
+                part.splits,
+                part.asked
+            )
+        });
+        let parts: Vec<String> = parts.collect();
+        let moves = |phase| {
+            let ended = |record: &&TraceRecord| matches!(record.event, TraceEvent::RebalanceMove { phase: of, .. } if of == phase);
+            self.records.iter().filter(ended).count()
+        };
+        format!(
+            "K {} uniform {} records {} moves {}/{}/{} refused {:?} client ops {} | {}",
+            self.seed,
+            self.uniform,
+            self.records.len(),
+            moves(RebalancePhase::Began),
+            moves(RebalancePhase::Done),
+            moves(RebalancePhase::Abandoned),
+            self.refused,
+            self.clients.completed,
+            parts.join(", "),
+        )
+    }
+}

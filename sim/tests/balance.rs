@@ -11,7 +11,7 @@ use ananke_env::{Instant, RebalancePhase, TraceEvent};
 use ananke_shard::movement::PATIENCE;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::balance::rounds::{Ahead, Round};
-use ananke_sim::balance::{Report, Shape, cluster, five, grown, run};
+use ananke_sim::balance::{Report, Shape, cluster, five, grown, run, thousand};
 use ananke_sim::lean::lean;
 use ananke_sim::{seeds, sweep, verdict};
 
@@ -918,4 +918,19 @@ fn a_rebalancer_that_ignores_leaders_or_drains_leaves_the_cluster_uneven() {
         });
         verdict(&runs).expect("the driver and the balance check name the broken rebalancer");
     }
+}
+
+/// How long the thousand ranges are watched once they are at rest.
+const QUIET: Duration = Duration::from_secs(10);
+
+/// Ten ranges on three nodes become a thousand on ten, by splits and by the rebalancers' moves, and come to
+/// rest there. Each run is judged where it was made, and only its verdict is kept.
+#[test]
+fn a_thousand_ranges_made_by_splits_come_to_rest_on_ten_nodes() {
+    let runs = sweep(seeds().min(1), |seed| {
+        let run = lean(|| thousand::run(seed, QUIET));
+        println!("{}", run.figures());
+        run.check()
+    });
+    verdict(&runs).expect("a thousand ranges come to rest");
 }

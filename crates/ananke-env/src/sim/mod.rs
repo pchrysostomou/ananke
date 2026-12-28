@@ -888,6 +888,15 @@ impl Sim {
         st.trace.len() + st.polls_left_out
     }
 
+    /// The bytes of memory that the trace takes so far: its records, and what it keeps of each
+    /// message ([`Payload::kept`]). The few short lists and keys that other events hold beside
+    /// their record are not counted.
+    #[must_use]
+    pub fn trace_bytes(&self) -> usize {
+        let st = self.shared.lock();
+        st.trace.len() * size_of::<TraceRecord>() + st.payloads_kept
+    }
+
     /// A copy of the records from `from` on, and nothing before them: what a
     /// driver watching the run for an event needs, without copying the whole
     /// trace at every look. A `from` past the end gives nothing.

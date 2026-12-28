@@ -106,6 +106,8 @@ pub(super) struct State {
     /// The polls that a lean trace leaves out ([`SimConfig::lean`]).
     // D-264
     pub(super) polls_left_out: usize,
+    /// The bytes that the trace keeps of its messages, beside the records themselves.
+    pub(super) payloads_kept: usize,
 }
 
 impl State {
@@ -134,6 +136,7 @@ impl State {
             fs: BTreeMap::new(),
             trace: Vec::new(),
             polls_left_out: 0,
+            payloads_kept: 0,
         }
     }
 
@@ -162,6 +165,9 @@ impl State {
                 if received.instant() > decided),
             "a message received after the step that took it: {event:?} decided at {decided:?}"
         );
+        if let TraceEvent::MessageSent { payload, .. } = &event {
+            self.payloads_kept += payload.kept();
+        }
         self.trace.push(TraceRecord {
             at: self.now,
             decided: decided.min(self.now),
