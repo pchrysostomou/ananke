@@ -1866,8 +1866,8 @@ mod tests {
     #[test]
     fn a_replica_may_go_back_once_the_balance_goes_by_other_nodes() {
         let ms = |n: u64| Instant::ZERO + Duration::from_millis(n);
-        let taken_out = |records| drained(ms(3_000), records);
-        let lost = |records| Grown {
+        let taken_out = |records: Vec<TraceRecord>| drained(ms(3_000), records);
+        let lost = |records: Vec<TraceRecord>| Grown {
             shape: Shape::Store,
             gone: None,
             lost: vec![Lost {
@@ -1878,11 +1878,14 @@ mod tests {
         };
         let there = |at: u64| moved(3, (2, 5), ms(at));
         let back = |at: u64| moved(3, (5, 2), ms(at));
-        let turns: [(&str, &dyn Fn(Vec<TraceRecord>) -> Grown); 2] = [
-            ("a node is taken out", &taken_out),
-            ("a store is lost", &lost),
-        ];
-        for (what, run) in turns {
+        for (what, loses) in [("a node is taken out", false), ("a store is lost", true)] {
+            let run = |records| {
+                if loses {
+                    lost(records)
+                } else {
+                    taken_out(records)
+                }
+            };
             for back_at in [3_000, 5_000] {
                 let across = run([there(2_999), back(back_at)].concat());
                 assert_eq!(across.went_back(), Ok(()), "{what}, back at {back_at} ms");
