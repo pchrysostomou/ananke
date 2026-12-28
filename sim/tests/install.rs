@@ -106,18 +106,30 @@ const SEEDS: u64 = 32;
 /// The first clause is the one that matters most: a scenario built to exercise a path
 /// is worth nothing if a seed quietly fails to reach it, and `Report::reached` fails
 /// the seed rather than letting the rest of the check pass against a silence.
+///
+/// On one seed in four an install asks for a round of merges as soon as level 0 is over its own limit,
+/// so the installs of a late node meet the rounds that the installs before them asked for. A floor
+/// says that some seed has such a round.
+// D-NNN: the rounds.
 #[test]
 fn the_correct_node_installs_on_every_seed() {
     // D-216: how often the checks that can have nothing to judge had something.
-    let judged = std::sync::Mutex::new(Judged::default());
+    let judged = std::sync::Mutex::new((Judged::default(), 0));
     let results = sweep(SEEDS, |seed| {
         let report = correct(seed);
         let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
+        let with_rounds = install::rounds_after_installs(&report.records) > 0;
+        let mut t = tally(&judged);
+        t.0 += had;
+        t.1 += u64::from(with_rounds);
+        drop(t);
         report.check()
     });
-    println!("install: {}", judged.into_inner().unwrap());
+    let (judged, with_rounds) = judged.into_inner().unwrap();
+    println!("install: {judged}");
+    println!("install: an install asked for a round on {with_rounds} of {SEEDS} seeds");
     verdict(&results).expect("the correct node passes every seed");
+    assert!(with_rounds > 0, "no install asked for a round on any seed");
 }
 
 /// The pair (CONTRIBUTING.md). Each mutation is run alone, on the seeds of this tier,
@@ -272,16 +284,21 @@ fn a_joiner_reseeded_gets_its_replicas_back_quarantined_and_grants_nothing() {
         ananke_sim::seeds()
     );
     // D-216: how often the checks that can have nothing to judge had something.
-    let judged = std::sync::Mutex::new(Judged::default());
+    let judged = std::sync::Mutex::new((Judged::default(), 0));
     let outcomes = sweep(seeds, |seed| {
         let report = install::run_joiner_reseed(seed);
         let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
+        let with_rounds = install::rounds_after_installs(&report.records) > 0;
+        let mut t = tally(&judged);
+        t.0 += had;
+        t.1 += u64::from(with_rounds);
+        drop(t);
         (judge(seed, &report), report.answered_after_refusal())
     });
+    let (judged, with_rounds) = judged.into_inner().unwrap();
+    println!("install: the joiner's re-seed: {judged}");
     println!(
-        "install: the joiner's re-seed: {}",
-        judged.into_inner().unwrap()
+        "install: the joiner's re-seed: an install asked for a round on {with_rounds} of {seeds} seeds"
     );
     let asked: Vec<usize> = outcomes.iter().map(|(_, asked)| *asked).collect();
     println!(
