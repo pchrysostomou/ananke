@@ -187,14 +187,16 @@ fn the_word_waits_while_a_node_has_a_range_that_meta_does_not_have() {
 /// Two replicas are on their way to node 7, the emptiest, in ranges 2 and 3. Nodes 4 and 5, which lead
 /// those, are gone from the next round on, or call the changes under way for good. Node 3 is to go, or
 /// lost its store. Its replicas wait for node 7 as long as such a move may take, and go to node 6 then.
-/// It makes no difference whether this office asked for the two moves or found them.
+/// Nodes 4 and 5 hold more than node 6, so nothing goes to them where they are up. It makes no
+/// difference whether this office asked for the two moves or found them.
 // PROPOSED(D-NNN)
 #[test]
 fn two_found_moves_that_hang_hold_up_no_replica_that_has_to_go() {
     let patience = u64::try_from(PATIENCE.as_millis()).expect("small");
     let mut ranges = vec![range(2, 5, [1, 4, 5]), range(3, 5, [2, 4, 5])];
-    ranges.extend((4..12).map(|id| match id {
+    ranges.extend((4..14).map(|id| match id {
         5..8 => range(id, 5, [1, 2, 6]),
+        12.. => range(id, 5, [1, 4, 5]),
         _ => range(id, 5, [1, 2, 3]),
     }));
     let all = |ids: &[u64], leads| -> Vec<_> {
@@ -203,15 +205,18 @@ fn two_found_moves_that_hang_hold_up_no_replica_that_has_to_go() {
     };
     for (lost, gone) in [(true, true), (true, false), (false, true), (false, false)] {
         let heard = |up: bool| {
-            let one = [all(&[2], false), all(&[4, 5, 6, 7, 8, 9, 10, 11], true)].concat();
+            let leads = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+            let one = [all(&[2], false), all(&leads, true)].concat();
             let two = all(&[3, 4, 5, 6, 7, 8, 9, 10, 11], false);
             let three = all(&[4, 8, 9, 10, 11], false);
             let six = all(&[5, 6, 7], false);
             let others = [(1, one), (2, two), (3, three), (6, six), (7, vec![])];
             let mut heard = said(others, lost.then_some(3));
             if up {
+                let more = all(&[12, 13], false);
                 let four = vec![says(2, 5, true, Some((1, 7))), says(3, 5, false, None)];
                 let five = vec![says(2, 5, false, None), says(3, 5, true, Some((2, 7)))];
+                let (four, five) = ([four, more.clone()].concat(), [five, more].concat());
                 heard.extend(said([(4, four), (5, five)], None));
             }
             heard
