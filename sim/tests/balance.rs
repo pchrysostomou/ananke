@@ -172,10 +172,17 @@ const GROWN_BOUND: Duration = Duration::from_secs(30);
 // D-277
 const STORE_BOUND: Duration = Duration::from_secs(36);
 
+/// The same where an operator has taken another node out ten moves earlier, so that two nodes are emptied
+/// and three are left. It took 30.5 s at most (seed 201) and 19.5 s in the mean on 1,000 seeds
+/// (52241274911, 52242178314), and the bound is more than a quarter longer than that.
+// D-277
+const BOTH_BOUND: Duration = Duration::from_secs(39);
+
 /// The bound on the rest of `shape`, which says how long its runs go on too.
 const fn bound(shape: grown::Shape) -> Duration {
     match shape {
-        grown::Shape::Store | grown::Shape::DrainAndStore => STORE_BOUND,
+        grown::Shape::Store => STORE_BOUND,
+        grown::Shape::DrainAndStore => BOTH_BOUND,
         _ => GROWN_BOUND,
     }
 }
