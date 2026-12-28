@@ -196,37 +196,6 @@ mod tests {
         stepped
     }
 
-    /// D-279: an answer to an append of an earlier term says nothing to this office, so it keeps its
-    /// place in the inbox. So does an answer of another term.
-    #[test]
-    fn only_an_answer_to_this_office_is_taken_before_its_turn() {
-        let answer = |term, success, hint| Message::AppendEntriesResponse {
-            term,
-            success,
-            prev_index: 7,
-            match_index: 7,
-            hint,
-            echo: 1,
-            local: 1,
-            incarnation: 1,
-            refused: false,
-            reseeded: false,
-        };
-        assert!(Ticker::answers(&answer(5, true, 1), 5), "a success");
-        assert!(
-            Ticker::answers(&answer(5, false, 3), 5),
-            "a log that does not fit"
-        );
-        assert!(
-            !Ticker::answers(&answer(5, false, 0), 5),
-            "to an append of an earlier term"
-        );
-        assert!(
-            !Ticker::answers(&answer(4, true, 1), 5),
-            "of an earlier term"
-        );
-    }
-
     /// An append does not wait in a loop that owes no tick or one. In a loop that owes more, all
     /// but the last of them go first, and every tick keeps the time at which it fell due.
     #[test]
@@ -270,7 +239,8 @@ mod tests {
     }
 
     /// What goes before a tick that would end an office is an answer to that office, whether the
-    /// follower took the append or not. The core says itself which of them count.
+    /// follower took the append or not. The core says itself which of them count. An answer to an
+    /// append of an earlier term says nothing to this office, so it keeps its place in the inbox.
     #[test]
     fn an_answer_is_to_the_office_of_its_own_term() {
         let answer = |term, success, hint| Message::AppendEntriesResponse {
@@ -286,6 +256,7 @@ mod tests {
             reseeded: false,
         };
         assert!(Ticker::answers(&answer(5, true, 0), 5));
+        assert!(Ticker::answers(&answer(5, true, 1), 5));
         assert!(Ticker::answers(&answer(5, false, 1), 5));
         assert!(
             !Ticker::answers(&answer(4, true, 0), 5),

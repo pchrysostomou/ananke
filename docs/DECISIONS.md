@@ -51948,7 +51948,9 @@ the replica when it steps the word of it. Where that task ends a read in between
 apart on seed 394 of the node's sweep. Nothing of that replica is traced between them, and that is what the guard of the pins
 asks (`live_installs_are_restated_next`, `sim/tests/node.rs`).
 
-**What holds it.** Each on every seed of 20, but for the last.
+**What holds it.** Each on every seed of 20, but for the last. Every break is red in the words of its rule (runs 52245614129,
+52245926659 and 52254850553), these too: an answer about another range that counts, a message taken early whose bytes or length
+stay, a confirmed read that counts against the bound, a row left at the next event, and the question alone a tick too late.
 - *A tick goes before the next read,* one event or several: `every_tick_that_is_due_is_stepped_before_the_next_read`
   (`crates/ananke-shard/src/node/tests/reads.rs`, a host that is a stand-in), and
   `a_server_steps_the_ticks_that_are_due_before_each_read_of_a_row` (`crates/ananke-raft/tests/node.rs`, three servers).
@@ -51966,8 +51968,7 @@ asks (`live_installs_are_restated_next`, `sim/tests/node.rs`).
 - *A long row of reads ends no office:* `a_leader_keeps_its_office_through_a_long_row_of_reads` and
   `a_long_row_of_reads_does_not_end_the_office`.
 - *Nothing else goes early:* `an_append_beside_the_answers_that_wait_still_waits_for_its_ticks`, and
-  `only_an_answer_to_this_office_is_taken_before_its_turn` (`crates/ananke-raft/src/ticker.rs`), which alone sees an answer to
-  an append of an earlier term.
+  `an_answer_is_to_the_office_of_its_own_term` (`ticker.rs`), which alone sees an answer to an append of an earlier term.
 - *A range that an early answer holds:* `an_answer_behind_an_early_one_that_persists_is_held_before_the_tick`
   (`crates/ananke-shard/src/round.rs`).
 - *It is an answer about that range:* `an_answer_about_one_range_keeps_no_office_of_another` (`crates/ananke-shard/src/node.rs`),
@@ -51977,9 +51978,6 @@ asks (`live_installs_are_restated_next`, `sim/tests/node.rs`).
   `reads_that_wait_for_their_turn_do_not_count_against_the_bound`. That the row is empty when an event is taken the loops assert.
 - *The question of point 5 against the tick,* over random states: `a_core_says_before_a_tick_whether_it_ends_the_office`
   (`crates/ananke-raft/tests/paper.rs`).
-- *Every break is red in the words of its rule* (runs 52245614129 and 52245926659), of the last items too: an answer about
-  another range that counts, a message taken early whose bytes or length stay in the inbox, a confirmed read that counts
-  against the bound, and a row that is left when the next event is taken.
 
 **Not covered.**
 - The reads that a core holds unconfirmed when its range is removed are answered by nobody: their registrations go with the
