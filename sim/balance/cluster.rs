@@ -1,0 +1,785 @@
+//! A cluster that gets a node and loses one (SHARD.md §7, §10 and §12; Q9, Q30, Q31): clients read and
+//! write all the time and faults come one after another, and the cluster stays correct and ends
+//! balanced. It is the second exit criterion of Stage E in small.
+//!
+//! Nodes 1 to 3 hold 118 user ranges and the two system ranges. Nodes 4 and 5 are registered and hold
+//! nothing. The run has three phases ([`Phase`]):
+//!
+//! 1. the rebalancers spread the 360 replicas over the five nodes, 72 for each;
+//! 2. a sixth node is started and registered, and each of the six is to have 60;
+//! 3. a node that is no bootstrap node ([`leaver`]) is told to go. It is emptied, and then it is
+//!    stopped for good. Each of the five that stay has 72 again.
+//!
+//! A phase is over when the cluster rests: the replicas and the leaders are even, no move is open, and
+//! nothing has moved for [`QUIET`]. So it takes as long as it takes, and [`WITHIN`] at most.
+//!
+//! **The faults** are those of [`crate::ranges`]. Messages are lost, doubled and late. A node is cut off
+//! from everybody or crashes, one at a time, and each cut heals and each crash has a restart. A crash
+//! strikes the node that leads range 0, the node that the phase is about, or any node, in equal parts.
+//! They come until the replicas of the phase are in place for the first time. On a quarter of the seeds one node's
+//! clock is slow. The faults and the clocks are drawn from streams of their own.
+//!
+//! **What does not run here.** The timer check, as Q39 says. No client asks for a split or a merge.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ananke_env::sim::{Sim, SimConfig, Trace, TraceRecord};
+use ananke_env::{Instant, NodeId, RebalancePhase, TraceEvent};
+use ananke_raft::apply::{Command, Outcome};
+use ananke_raft::client::Reply;
+use ananke_raft::core::Variants;
+use ananke_shard::client::Cache;
+use ananke_shard::invariants::balance::{After, Balance};
+use ananke_shard::range::RangeId;
+use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::server::{Range, RebalanceConfig, ServerConfig};
+use ananke_shard::variant::NodeVariants;
+use bytes::Bytes;
+use moirae_sched::{Pcg32, Policy};
+
+use super::changes::{Changes, asked_for};
+use super::grown::{AT_ONCE, Moved, moves_of};
+use super::{Driver, EVERY, capped, even, lead};
+use crate::r#move::checked;
+use crate::raft::{self, ClientKeys, ClientStats, server_addr};
+use crate::ranges::fixture::{Cluster, add, remove, start};
+use crate::ranges::{FIRST_RANGE, NODES, ROOT_RANGE, SNAPSHOT_THRESHOLD, server_config_of};
+
+/// How many user ranges there are. With the two system ranges they have 72 replicas for each of five
+/// nodes and 60 for each of six.
+pub const USER_RANGES: u64 = 118;
+/// How many nodes there are at first.
+pub const AT_FIRST: u64 = super::five::ALL;
+/// How many there are once the sixth has joined.
+pub const ALL: u64 = AT_FIRST + 1;
+/// How many clients read and write.
+pub const CLIENTS: u64 = 3;
+/// How many voters each range has whenever nothing moves.
+pub const FACTOR: usize = 3;
+/// How long after a node's start its rebalancer begins. Nodes 4 and 5 are registered by then.
+pub const WAIT: Duration = Duration::from_secs(3);
+/// How long nothing has moved when the driver calls it rest: fifteen rounds of the rebalancer.
+pub const QUIET: Duration = Duration::from_millis(1_500);
+/// How long a phase may take at the most. A run in which one takes longer is stopped, and says so.
+pub const WITHIN: Duration = Duration::from_secs(240);
+/// How many records a run may have, the polls of a lean one among them (D-264).
+pub const RECORDS: usize = 24_000_000;
+/// How often the driver looks at the trace.
+const SLICE: Duration = Duration::from_millis(20);
+
+/// The node that an operator takes out in the run of `seed`: 4, 5, or the one that has just joined.
+#[must_use]
+pub const fn leaver(seed: u64) -> u64 {
+    NODES + 1 + seed % (ALL - NODES)
+}
+
+/// A phase of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Phase {
+    /// When it began: with the rebalancers, with the sixth node's record in the register, or with the
+    /// operator's word that a node is to go.
+    pub began: Instant,
+    /// When its last fault had ended, or when it began if it had none.
+    pub calm: Instant,
+    /// When every replica was where it is to be, for the first time.
+    pub placed: Option<Instant>,
+    /// When the driver found the cluster at rest.
+    pub rested: Option<Instant>,
+}
+
+/// What a fault does to a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// It crashes and starts again on what its disk holds.
+    Crash,
+    /// It is cut off from every other node, the clients and the operator among them.
+    Cut,
+}
+
+/// A fault that struck the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault {
+    /// In which phase, from 0 on.
+    pub phase: usize,
+    /// What it did.
+    pub kind: Kind,
+    /// To which node.
+    pub node: u64,
+    /// Whether that node led range 0 then, so that its rebalancer was the one at work.
+    pub office: bool,
+    /// How many moves were open then.
+    pub open: usize,
+    /// From when.
+    pub from: Instant,
+    /// Until when.
+    pub until: Instant,
+}
+
+/// One run.
+#[derive(Clone, Debug)]
+pub struct Run {
+    /// Its seed.
+    pub seed: u64,
+    /// Whether the simulator scheduled it uniformly. Only then a check about time is asked (D-242).
+    pub uniform: bool,
+    /// The node whose clock is slow, and by how many millionths.
+    pub slow: Option<(u64, i64)>,
+    /// The node that an operator took out.
+    pub leaver: u64,
+    /// Its phases, up to the one in which it was stopped.
+    pub phases: Vec<Phase>,
+    /// Its faults, in order.
+    pub faults: Vec<Fault>,
+    /// What its clients did.
+    pub clients: ClientStats,
+    /// Its trace.
+    pub records: Trace,
+    /// Why the driver stopped it, if it did.
+    pub stopped: Option<String>,
+}
+
+/// The user ranges, each of one key: `k000` to `k001` and so on.
+fn user_ranges() -> Vec<Range> {
+    let ranges = (0..USER_RANGES).map(|n| Range {
+        id: RangeId(FIRST_RANGE + n),
+        start: key(n),
+        end: key(n + 1),
+    });
+    ranges.collect()
+}
+
+/// The key that the clients draw as `n`, which is the first of a range.
+fn key(n: u64) -> Bytes {
+    Bytes::from(format!("k{n:03}"))
+}
+
+/// The range that a client sends `key` to when it can not ask where the key is.
+fn range_of_key(key: &Bytes) -> u64 {
+    let digits = key
+        .get(1..)
+        .and_then(|digits| std::str::from_utf8(digits).ok());
+    let n = digits.and_then(|digits| digits.parse::<u64>().ok());
+    FIRST_RANGE + n.expect("a client's key is one of `key`'s")
+}
+
+/// Node `id`'s configuration. All six have it from the first, and the sixth starts later.
+fn config(id: u64, variants: RangeVariants) -> ServerConfig {
+    let (raft, node) = (Variants::correct(), NodeVariants::correct());
+    let mut config = server_config_of(id, raft, node, variants, user_ranges(), SNAPSHOT_THRESHOLD);
+    config.rebalance = Some(RebalanceConfig {
+        every: EVERY,
+        wait: WAIT,
+        ..RebalanceConfig::default()
+    });
+    config
+}
+
+/// A time from `least` to `most` milliseconds.
+fn ms(rng: &mut Pcg32, least: u64, most: u64) -> Duration {
+    Duration::from_millis(least + rng.below(most - least + 1))
+}
+
+/// What the driver has read off the trace, for its question whether the cluster rests.
+struct View {
+    /// The voters of each range, by the latest descriptor that some replica had, and its generation.
+    voters: BTreeMap<u64, (u64, BTreeSet<u64>)>,
+    /// The moves that a rebalancer has begun and not ended, by its node and the range.
+    open: BTreeSet<(u64, u64)>,
+    /// The nodes that were called empty.
+    drained: BTreeSet<u64>,
+    /// When something last moved.
+    moved: Instant,
+}
+
+impl View {
+    const fn new() -> Self {
+        Self {
+            voters: BTreeMap::new(),
+            open: BTreeSet::new(),
+            drained: BTreeSet::new(),
+            moved: Instant::ZERO,
+        }
+    }
+
+    fn take(&mut self, record: &TraceRecord) {
+        match &record.event {
+            TraceEvent::RangeCreated {
+                range,
+                generation,
+                voters,
+                ..
+            }
+            | TraceEvent::RangeDescriptor {
+                range,
+                generation,
+                voters,
+                ..
+            } => {
+                let held = self.voters.get(range);
+                if held.is_none_or(|(held, _)| held < generation) {
+                    let voters = voters.iter().copied().collect();
+                    self.voters.insert(*range, (*generation, voters));
+                    self.moved = record.at;
+                }
+            }
+            TraceEvent::RebalanceMove { range, phase, .. } => {
+                if let Some(by) = record.node {
+                    let of = (u64::from(by.get()), *range);
+                    if *phase == RebalancePhase::Began {
+                        self.open.insert(of);
+                    } else {
+                        self.open.remove(&of);
+                    }
+                }
+                self.moved = record.at;
+            }
+            // Nobody says how the moves of a rebalancer end whose node crashed.
+            TraceEvent::NodeCrashed { node } => {
+                let node = u64::from(node.get());
+                self.open.retain(|(by, _)| *by != node);
+            }
+            TraceEvent::NodeDrained { node } => {
+                self.drained.insert(*node);
+            }
+            TraceEvent::LeaderTransferDecided { .. }
+            | TraceEvent::RaftLeader { .. }
+            | TraceEvent::RaftChangeAccepted { .. } => self.moved = record.at,
+            _ => {}
+        }
+    }
+
+    /// Whether the replicas are even on `nodes`, and no range names another node.
+    fn placed(&self, nodes: &BTreeSet<u64>) -> bool {
+        let voters = self.voters.values().flat_map(|(_, voters)| voters.iter());
+        let held = counted(nodes, voters.copied());
+        held.len() == nodes.len() && even(&held)
+    }
+}
+
+/// How often each of `nodes` is among `named`, and each other node that is.
+fn counted(nodes: &BTreeSet<u64>, named: impl Iterator<Item = u64>) -> BTreeMap<u64, usize> {
+    let mut counted: BTreeMap<u64, usize> = nodes.iter().map(|node| (*node, 0)).collect();
+    for node in named {
+        *counted.entry(node).or_default() += 1;
+    }
+    counted
+}
+
+/// A run while it goes on.
+struct Life {
+    driver: Driver,
+    clients: Vec<NodeId>,
+    /// Where the faults are drawn from, in a run that has them.
+    rng: Option<Pcg32>,
+    view: View,
+    phases: Vec<Phase>,
+    faults: Vec<Fault>,
+    /// The nodes that run, or will again once the fault that strikes is over.
+    nodes: BTreeSet<u64>,
+    stopped: Option<String>,
+}
+
+impl Life {
+    fn now(&self) -> Instant {
+        self.driver.now()
+    }
+
+    /// Lets the run go on for `duration`, and reads what its trace has got. A run that was stopped
+    /// stands still.
+    fn go(&mut self, duration: Duration) {
+        let end = self.now() + duration;
+        while self.stopped.is_none() && self.now() < end {
+            let slice = end.duration_since(self.now()).min(SLICE);
+            let driver = &mut self.driver;
+            driver.cluster.sim.run_for(slice);
+            let new = driver.cluster.sim.trace_from(driver.read);
+            driver.read += new.len();
+            for record in &new {
+                lead(&mut driver.leaders, record);
+                self.view.take(record);
+            }
+            self.stopped = crate::lean::over_the_cap(&driver.cluster.sim, RECORDS);
+        }
+    }
+
+    /// Has range 0 take `command`, and waits until it answers `wanted`. A message can be lost and a
+    /// leader can be away, so the operator asks again. The command names the record that it replaces, so
+    /// it takes effect once, and a second one is answered with the record as it is.
+    fn command(&mut self, command: &Command, wanted: &str) {
+        let wanted = Reply::Outcome(Outcome::Value(Some(Bytes::from(wanted.to_owned()))));
+        let mut said = None;
+        for _ in 0..100 {
+            let leader = self.driver.leaders.get(&ROOT_RANGE);
+            let at = server_addr(leader.map_or(1, |(leader, _)| *leader));
+            let cluster = &mut self.driver.cluster;
+            let (_, answer) = cluster.send_at(ROOT_RANGE, command.clone(), at);
+            self.go(Duration::from_millis(300));
+            let answer = answer.lock().expect("the operator's answer").take();
+            if answer.as_ref() == Some(&wanted) || self.stopped.is_some() {
+                return;
+            }
+            said = answer.or(said);
+        }
+        self.stopped = Some(format!("range 0 did not take {command:?}: {said:?}"));
+    }
+
+    /// Whether the replicas and the leaders are even on `nodes`, no move is open, and nothing has moved
+    /// for [`QUIET`].
+    fn rests(&self, nodes: &BTreeSet<u64>) -> bool {
+        let leaders = self.driver.leaders.values().map(|(leader, _)| *leader);
+        let led = counted(nodes, leaders);
+        self.view.open.is_empty()
+            && self.now() >= self.view.moved + QUIET
+            && self.view.placed(nodes)
+            && led.len() == nodes.len()
+            && even(&led)
+    }
+
+    /// A phase that began at `began`, in which the replicas are to come to `goal`, and that is about
+    /// node `about` if it is about one. It has its faults, and then the driver waits for rest.
+    fn phase(&mut self, began: Instant, goal: &BTreeSet<u64>, about: Option<u64>) {
+        let index = self.phases.len();
+        self.go(began.max(self.now()).duration_since(self.now()));
+        let mut phase = Phase {
+            began,
+            calm: began,
+            placed: None,
+            rested: None,
+        };
+        while self.stopped.is_none() && phase.rested.is_none() {
+            if self.view.placed(goal) {
+                phase.placed.get_or_insert(self.now());
+            }
+            let gap = self.rng.as_mut().filter(|_| phase.placed.is_none());
+            if let Some(gap) = gap.map(|rng| ms(rng, 500, 2_500)) {
+                let end = self.now() + gap;
+                while self.stopped.is_none() && self.now() < end && !self.view.placed(goal) {
+                    self.go(SLICE);
+                }
+                if self.now() >= end {
+                    self.strike(index, about);
+                    phase.calm = self.now();
+                }
+            } else {
+                self.go(SLICE);
+                let left = about.filter(|node| !goal.contains(node));
+                let said = left.is_none_or(|node| self.view.drained.contains(&node));
+                phase.rested = (said && self.rests(goal)).then(|| self.now());
+            }
+            if self.now() > began + WITHIN && self.stopped.is_none() && phase.rested.is_none() {
+                let led = counted(
+                    goal,
+                    self.driver.leaders.values().map(|(leader, _)| *leader),
+                );
+                let voters = self.view.voters.values().flat_map(|(_, voters)| voters);
+                self.stopped = Some(format!(
+                    "no rest in phase {index} within {WITHIN:?}: placed {:?}, replicas {:?}, leaders \
+                     {led:?}, open {:?}, last moved {:?}, called empty {:?}",
+                    phase.placed,
+                    counted(goal, voters.copied()),
+                    self.view.open,
+                    self.view.moved,
+                    self.view.drained
+                ));
+            }
+        }
+        self.phases.push(phase);
+    }
+
+    /// The next fault. It is over when this returns.
+    fn strike(&mut self, phase: usize, about: Option<u64>) {
+        let nodes: Vec<u64> = self.nodes.iter().copied().collect();
+        let root = self.driver.leader(ROOT_RANGE);
+        let rng = self.rng.as_mut().expect("a run with faults");
+        let any = nodes[usize::try_from(rng.below(nodes.len() as u64)).expect("small")];
+        let (kind, node, lasts) = match rng.below(4) {
+            0 => (Kind::Cut, any, ms(rng, 150, 600)),
+            // The leader of a range, as in `sim/ranges.rs`: a node is struck as often as it leads.
+            1 => {
+                let range = FIRST_RANGE + rng.below(USER_RANGES);
+                (Kind::Cut, self.driver.leader(range), ms(rng, 150, 600))
+            }
+            _ => {
+                let node = match rng.below(3) {
+                    0 => root,
+                    1 => about.unwrap_or(any),
+                    _ => any,
+                };
+                (Kind::Crash, node, ms(rng, 100, 400))
+            }
+        };
+        let (from, open) = (self.now(), self.view.open.len());
+        let (at, config) = self.driver.cluster.node(node);
+        if kind == Kind::Crash {
+            self.driver.cluster.sim.crash(at);
+        } else {
+            let nodes = self.driver.cluster.nodes.iter().map(|(node, _)| *node);
+            let others = nodes.chain(self.clients.iter().copied());
+            let others = others.chain([self.driver.cluster.operator]);
+            let others: Vec<NodeId> = others.filter(|other| *other != at).collect();
+            self.driver.cluster.sim.partition(&[at], &others);
+        }
+        self.go(lasts);
+        if kind == Kind::Crash {
+            self.driver.cluster.sim.restart(at);
+            start(&self.driver.cluster.sim, at, config);
+        } else {
+            self.driver.cluster.sim.heal();
+        }
+        self.faults.push(Fault {
+            phase,
+            kind,
+            node,
+            office: node == root,
+            open,
+            from,
+            until: self.now(),
+        });
+    }
+}
+
+/// The run of `seed`, with `faults` or without. It goes on until `afterwards` has passed since the last
+/// fault and the last change of the nodes, and for [`QUIET`] after its last phase at least.
+///
+/// # Panics
+///
+/// If a node stops on an error.
+#[must_use]
+pub fn run(seed: u64, faults: bool, variants: RangeVariants, afterwards: Duration) -> Run {
+    let mut simulation = SimConfig::new(seed);
+    simulation.lean = crate::lean::chosen();
+    simulation.fs.latency_min = Duration::from_micros(100);
+    simulation.fs.latency_max = Duration::from_millis(2);
+    if faults {
+        simulation.net.p_drop = 0.05;
+        simulation.net.p_duplicate = 0.05;
+        simulation.net.delay_min = Duration::from_millis(1);
+        simulation.net.delay_max = Duration::from_millis(10);
+    }
+    simulation.run_length_hint = SimConfig::run_length_hint_for(
+        u32::try_from(ALL + CLIENTS).expect("small"),
+        Duration::from_secs(120),
+    );
+    let mut clocks = moirae_sched::stream(seed, "balance-clocks");
+    let slow = (faults && seed % 4 == 3).then(|| {
+        let by = i64::try_from(2_000 + clocks.below(98_001)).expect("small");
+        (1 + clocks.below(ALL), by)
+    });
+    let mut sim = Sim::with_panic_decoder(simulation, &ananke_shard::frame::studio);
+    let nodes = (1..=ALL).map(|id| {
+        let drift = slow
+            .filter(|(node, _)| *node == id)
+            .map_or(0, |(_, by)| -by);
+        (sim.add_node_with_clock(0, drift), config(id, variants))
+    });
+    let nodes: Vec<(NodeId, ServerConfig)> = nodes.collect();
+    for (at, config) in nodes.iter().take(usize::try_from(AT_FIRST).expect("small")) {
+        start(&sim, *at, config.clone());
+    }
+    let operator = sim.add_node();
+    let clients: Vec<NodeId> = (0..CLIENTS).map(|_| sim.add_node()).collect();
+    let uniform = sim.policy() == Policy::Uniform;
+    let cluster = Cluster {
+        sim,
+        nodes,
+        operator,
+        seq: 0,
+    };
+    let mut life = Life {
+        driver: Driver::new(cluster),
+        clients,
+        rng: faults.then(|| moirae_sched::stream(seed, "balance-faults")),
+        view: View::new(),
+        phases: Vec::new(),
+        faults: Vec::new(),
+        nodes: (1..=AT_FIRST).collect(),
+        stopped: None,
+    };
+    // Every range elects.
+    life.go(Duration::from_secs(1));
+    let stats: Vec<Arc<Mutex<ClientStats>>> = life.clients.iter().map(|_| Arc::default()).collect();
+    for ((n, at), stats) in (1..).zip(&life.clients).zip(&stats) {
+        let (env, stats) = (life.driver.cluster.sim.env(*at), Arc::clone(stats));
+        let keys = ClientKeys {
+            count: USER_RANGES,
+            name: key,
+            fallback: range_of_key,
+        };
+        let (inner, correct) = (env.clone(), RangeVariants::correct());
+        env.spawn("client", async move {
+            let (node, cache) = (raft::Cluster::Node, Cache::new());
+            raft::client_over(node, inner, n, ALL, stats, correct, keys, cache).await;
+        });
+    }
+    for node in NODES + 1..=AT_FIRST {
+        let address = server_addr(node);
+        life.command(&add(node, address), &address.to_string());
+    }
+
+    let first: BTreeSet<u64> = (1..=AT_FIRST).collect();
+    life.phase(Instant::ZERO + WAIT, &first, None);
+
+    if life.stopped.is_none() {
+        let (at, config) = life.driver.cluster.node(ALL);
+        start(&life.driver.cluster.sim, at, config);
+        life.nodes.insert(ALL);
+        let (began, address) = (life.now(), server_addr(ALL));
+        life.command(&add(ALL, address), &address.to_string());
+        let six = life.nodes.clone();
+        life.phase(began, &six, Some(ALL));
+    }
+
+    let leaver = leaver(seed);
+    if life.stopped.is_none() {
+        let (began, address) = (life.now(), server_addr(leaver));
+        life.command(&remove(leaver, address), &format!("draining {address} 2"));
+        let stay: BTreeSet<u64> = (1..=ALL).filter(|node| *node != leaver).collect();
+        life.phase(began, &stay, Some(leaver));
+    }
+    if life.stopped.is_none() {
+        // It was called empty. The operator stops it for good.
+        let (at, _) = life.driver.cluster.node(leaver);
+        life.driver.cluster.sim.crash(at);
+        life.nodes.remove(&leaver);
+        let calm = life.phases.last().map_or(life.now(), |phase| phase.calm);
+        let end = (life.now() + QUIET).max(calm + afterwards);
+        life.go(end.duration_since(life.now()));
+    }
+
+    let mut total = ClientStats::default();
+    for one in &stats {
+        total.add(&one.lock().expect("the clients' figures"));
+    }
+    let Life {
+        driver,
+        phases,
+        faults,
+        stopped,
+        ..
+    } = life;
+    let (_, records) = driver.cluster.sim.finish();
+    Run {
+        seed,
+        uniform,
+        slow,
+        leaver,
+        phases,
+        faults,
+        clients: total,
+        records,
+        stopped,
+    }
+}
+
+impl Run {
+    /// The moves that the rebalancers began, in order, each with its end.
+    #[must_use]
+    pub fn moves(&self) -> Vec<Moved> {
+        moves_of(&self.records)
+    }
+
+    /// How long after the last fault of the run, or after the operator's word if that was later, the last
+    /// replica moved, the last hand-over was decided and the last leader was elected.
+    #[must_use]
+    pub fn settled_in(&self) -> Duration {
+        let calm = self.phases.last().map_or(Instant::ZERO, |phase| phase.calm);
+        let moves = |event: &TraceEvent| {
+            matches!(
+                event,
+                TraceEvent::RebalanceMove { .. }
+                    | TraceEvent::LeaderTransferDecided { .. }
+                    | TraceEvent::RaftLeader { .. }
+            )
+        };
+        let last = self.records.iter().rfind(|record| moves(&record.event));
+        last.map_or(Duration::ZERO, |last| last.at.max(calm) - calm)
+    }
+
+    /// The most moves to one node that one rebalancer had under way at once. The policy lets a node take
+    /// part in two at a time (Q31).
+    #[must_use]
+    pub fn most_to_one(&self) -> usize {
+        let mut open: BTreeMap<u64, BTreeMap<u64, u64>> = BTreeMap::new();
+        let mut most = 0;
+        for record in self.records.iter() {
+            let by = record.node.map(|node| u64::from(node.get()));
+            match &record.event {
+                TraceEvent::RebalanceMove {
+                    range, to, phase, ..
+                } => {
+                    let open = open.entry(by.expect("a rebalancer's node")).or_default();
+                    if *phase == RebalancePhase::Began {
+                        open.insert(*range, *to);
+                        most = most.max(open.values().filter(|other| *other == to).count());
+                    } else {
+                        open.remove(range);
+                    }
+                }
+                TraceEvent::RebalancerOffice { .. } => {
+                    open.remove(&by.expect("a rebalancer's node"));
+                }
+                TraceEvent::NodeCrashed { node } => {
+                    open.remove(&u64::from(node.get()));
+                }
+                _ => {}
+            }
+        }
+        most
+    }
+
+    /// Whether no move and no change of voters is left open at the end, but for a move whose rebalancer
+    /// crashed: nobody says how that one ended, and its change has an end all the same.
+    fn nothing_hangs(&self) -> Result<(), String> {
+        let crashed: BTreeMap<u64, Instant> = (self.faults.iter())
+            .filter(|fault| fault.kind == Kind::Crash)
+            .map(|fault| (fault.node, fault.from))
+            .collect();
+        let silenced = |moved: &Moved| crashed.get(&moved.by).is_some_and(|at| moved.began <= *at);
+        let mut moves = self.moves().into_iter();
+        if let Some(open) = moves.find(|moved| moved.ended.is_none() && !silenced(moved)) {
+            return Err(format!("a move has no end: {open:?}"));
+        }
+        Changes::of(&self.records).verdict()
+    }
+
+    /// The cluster at the end: every range has [`FACTOR`] voters and is led by one of them, none names the
+    /// node that went, and range 0 has that node's record as one that is to go.
+    fn ends_whole(&self) -> Result<(), String> {
+        let (mut view, mut leaders) = (View::new(), BTreeMap::new());
+        let mut removed = BTreeSet::new();
+        for record in self.records.iter() {
+            view.take(record);
+            lead(&mut leaders, record);
+            if let TraceEvent::NodeRemoved { node } = record.event {
+                removed.insert(node);
+            }
+        }
+        let (gone, ranges) = (self.leaver, USER_RANGES + FIRST_RANGE);
+        if removed != BTreeSet::from([gone]) || !view.drained.contains(&gone) {
+            return Err(format!(
+                "node {gone} was to go: {removed:?} were taken out and {:?} called empty",
+                view.drained
+            ));
+        }
+        if view.voters.len() as u64 != ranges {
+            return Err(format!("{} ranges, not {ranges}", view.voters.len()));
+        }
+        let wrong = view.voters.iter().find(|(range, (_, voters))| {
+            let leader = leaders.get(range).map(|(leader, _)| *leader);
+            voters.len() != FACTOR
+                || voters.contains(&gone)
+                || leader.is_none_or(|leader| !voters.contains(&leader))
+        });
+        wrong.map_or(Ok(()), |(range, (_, voters))| {
+            let leader = leaders.get(range);
+            Err(format!(
+                "range {range} ends on {voters:?}, led by {leader:?}"
+            ))
+        })
+    }
+
+    /// The balance check of SHARD.md §8, `bound` after the last fault and the last change of the nodes.
+    /// Its window has to be open at the end.
+    ///
+    /// # Errors
+    ///
+    /// What is out of balance, or that there was no window.
+    pub fn balanced(&self, bound: Duration) -> Result<(), String> {
+        let began = After::Instant(Instant::ZERO + WAIT);
+        let changes = [began, After::Added(ALL), After::Removed(self.leaver)];
+        let mut balance = Balance::new(1..=NODES, bound, changes);
+        balance.extend(self.records.iter());
+        let judged = balance.verdict();
+        let window = balance.windows().last();
+        let last = window.is_some_and(|window| window.after == After::Removed(self.leaver));
+        judged
+            .and_then(|()| {
+                let none = || format!("no window at the end: {window:?}");
+                last.then_some(()).ok_or_else(none)
+            })
+            .map_err(|what| format!("seed {}: {what}", self.seed))
+    }
+
+    /// Every check that is asked on every seed, by its name, with its verdict: that the driver did not stop
+    /// the run; every check of the range layer and of Raft with the re-add window; that each key is
+    /// linearizable; the cap on moves; that each change of voters was asked for; that nothing hangs;
+    /// and the cluster as it is at the end.
+    #[must_use]
+    pub fn verdicts(&self) -> Vec<(&'static str, Result<(), String>)> {
+        let stopped = self.stopped.clone().map_or(Ok(()), Err);
+        let history = crate::lin::History::from_trace(&self.records);
+        let linearizable = crate::lin::check(&history).map_err(|why| why.to_string());
+        vec![
+            ("driver", stopped),
+            ("checks", checked(self.seed, &self.records).map(|_| ())),
+            ("linearizable", linearizable),
+            ("cap", capped(&self.records, AT_ONCE)),
+            ("asked for", asked_for(&self.records)),
+            ("hangs", self.nothing_hangs()),
+            ("end", self.ends_whole()),
+        ]
+    }
+
+    /// The first of [`verdicts`](Self::verdicts) that fails.
+    ///
+    /// # Errors
+    ///
+    /// That one, with the seed.
+    pub fn check(&self) -> Result<(), String> {
+        let mut verdicts = self.verdicts().into_iter();
+        let failed = verdicts.find_map(|(name, verdict)| Some((name, verdict.err()?)));
+        failed.map_or(Ok(()), |(name, why)| {
+            Err(format!("seed {}: {name}: {why}", self.seed))
+        })
+    }
+
+    /// The run's figures in one line, for a measurement.
+    #[must_use]
+    pub fn figures(&self) -> String {
+        let ms = |at: Instant| at.as_nanos() / 1_000_000;
+        let moves = self.moves();
+        let phases = self.phases.iter().enumerate().map(|(index, phase)| {
+            let next = self.phases.get(index + 1).map(|next| next.began);
+            let within = |at: Instant| at >= phase.began && next.is_none_or(|next| at < next);
+            let begun: Vec<&Moved> = moves.iter().filter(|moved| within(moved.began)).collect();
+            let ended = |how| {
+                let how = |moved: &&&Moved| moved.ended.is_some_and(|(_, ended)| ended == how);
+                begun.iter().filter(how).count()
+            };
+            let handed = self.records.iter().filter(|record| {
+                within(record.at) && matches!(record.event, TraceEvent::LeaderTransferDecided { .. })
+            });
+            let faults = self.faults.iter().filter(|fault| fault.phase == index);
+            let (crashes, cuts): (Vec<_>, Vec<_>) =
+                faults.partition(|fault| fault.kind == Kind::Crash);
+            format!(
+                "[began {} placed {:?} rested {:?} moves {} done {} given up {} handed {} crashes {} cuts {}]",
+                ms(phase.began),
+                phase.placed.map(|at| ms(at) - ms(phase.began)),
+                phase.rested.map(|at| ms(at) - ms(phase.began)),
+                begun.len(),
+                ended(RebalancePhase::Done),
+                ended(RebalancePhase::Abandoned),
+                handed.count(),
+                crashes.len(),
+                cuts.len(),
+            )
+        });
+        let phases: Vec<String> = phases.collect();
+        format!(
+            "X {} uniform {} slow {:?} leaver {} records {} end {} settled {} to one {} client ops {} {}",
+            self.seed,
+            self.uniform,
+            self.slow,
+            self.leaver,
+            self.records.len(),
+            self.records.last().map_or(0, |last| ms(last.at)),
+            self.settled_in().as_millis(),
+            self.most_to_one(),
+            self.clients.completed,
+            phases.join(" "),
+        )
+    }
+}

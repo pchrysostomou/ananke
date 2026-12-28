@@ -649,7 +649,7 @@ fn strike(driver: &mut Driver, shape: Shape) -> Struck {
 }
 
 /// The moves that the rebalancers of `records` began, in order, each with its end.
-fn moves_of(records: &[TraceRecord]) -> Vec<Moved> {
+pub(super) fn moves_of(records: &[TraceRecord]) -> Vec<Moved> {
     let mut moves: Vec<Moved> = Vec::new();
     for record in records {
         let (

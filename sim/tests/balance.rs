@@ -10,7 +10,8 @@ use ananke_env::RebalancePhase;
 use ananke_shard::movement::PATIENCE;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::balance::rounds::{Ahead, Round};
-use ananke_sim::balance::{Report, Shape, five, grown, run};
+use ananke_sim::balance::{Report, Shape, cluster, five, grown, run};
+use ananke_sim::lean::lean;
 use ananke_sim::{seeds, sweep, verdict};
 
 /// How long after the rebalancers began, or after the last fault, the leaders are even. Measured on
@@ -663,4 +664,52 @@ fn a_rebalancer_that_counts_nothing_in_flight_is_caught() {
         named.then_some(()).ok_or_else(why)
     });
     verdict(&runs).expect("the check of the cap names the policy that ignores it");
+}
+
+/// How long after the last fault or change of its nodes the cluster that gets a node and loses one is
+/// balanced. Not measured yet.
+const CLUSTER_BOUND: Duration = Duration::from_secs(30);
+
+/// How many seeds a run with 118 ranges has: 2 at the gate, 5 in CI, 100 before a merge and 1,000 in the
+/// night. One costs as much as dozens of the other runs here (D-040).
+fn cluster_share() -> u64 {
+    match seeds() {
+        few @ 0..=49 => few.div_ceil(10),
+        some @ 50..=999 => some.div_ceil(20),
+        many => many / 10,
+    }
+}
+
+/// The runs of a cluster that gets a node and loses one, with `faults` or without. Each is judged where it
+/// was made, and only the verdict is kept: twenty of these traces would fill a machine.
+fn gets_a_node_and_loses_one(faults: bool, count: u64) {
+    let runs = sweep(count, |seed| {
+        let correct = RangeVariants::correct();
+        let run = lean(|| cluster::run(seed, faults, correct, CLUSTER_BOUND + REST));
+        println!("{}", run.figures());
+        for (name, verdict) in run.verdicts() {
+            if let Err(why) = verdict {
+                let why: String = why.chars().take(900).collect();
+                println!("R {seed} {name}: {why}");
+            }
+        }
+        run.check()?;
+        if run.uniform {
+            run.balanced(CLUSTER_BOUND)?;
+        }
+        Ok::<_, String>(())
+    });
+    verdict(&runs).expect("a cluster gets a node, loses one, and is balanced");
+}
+
+/// With nothing in its way.
+#[test]
+fn a_cluster_gets_a_node_and_loses_one() {
+    gets_a_node_and_loses_one(false, seeds().min(1));
+}
+
+/// With faults from the first move to the last.
+#[test]
+fn a_cluster_gets_a_node_and_loses_one_under_faults() {
+    gets_a_node_and_loses_one(true, cluster_share());
 }

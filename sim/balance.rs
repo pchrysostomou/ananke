@@ -23,6 +23,7 @@
 // D-257
 
 pub mod changes;
+pub mod cluster;
 pub mod five;
 pub mod grown;
 pub mod office;
