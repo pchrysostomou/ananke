@@ -50293,7 +50293,7 @@ rows are divided again (D-206).
   before its last merge.
 - The runs are directed: each cuts and heals at its own moment. The sweep with merges (M11) draws them.
 
-## D-NNN — A replica that cannot apply a merge stands still, answers as a placeholder does and is brought on within 4 s, and a server joins a merged range only behind its last merge (RAFT.md §1, SHARD.md §5 to §8, §10; Stage E, M8b; after D-208, D-223, D-234, D-256, D-260 and the entry of the merge)
+## D-NNN — A replica that cannot apply a merge stands still, answers as a placeholder does and is brought on within 4 s, or deleted where its range has left it out, and a server joins a merged range only behind its last merge (RAFT.md §1, SHARD.md §5 to §8, §10; Stage E, M8b; after D-208, D-223, D-234, D-256, D-260 and the entry of the merge)
 
 **Decided 2026-12-27** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
@@ -50324,24 +50324,24 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
    the follower's log goes (D-042), finds nothing that it could send on from, and takes a snapshot, though its own log
    may reach back to index 1. With the store's own number in the refusal it keeps the old place, each heartbeat is
    refused, and no snapshot is ever taken. A leader begins no snapshot from before its range's last merge, so the one
-   that comes ends the stall.
+   that comes ends the stall. Rule 9 says when it has to wait.
 5. **A server that joins a merged range counts as caught up only behind the last merge that the leader has applied.**
    The joint entry waits for the host's word on that, as it does for an address (D-223). The host asks the new server
    for the descriptor of its replica (`ProbeReplica`), which names the generation that the last merge gave the range. An
    answer counts for the change that asked, and for no other term or server. The rule is `merge::may_join`, which the
    entry before left without a caller. A range that never merged asks nothing and waits for nothing. A server that
    answers and never gets there keeps the change open, as one that never catches up does (D-245 is not touched).
-6. **A stall has a bound of 4 s,** `STALL_BOUND`: ten maximum election timeouts in which the range has a leader again,
-   and ten for the snapshot, which is what a node may hold a core for one install (D-237). It runs from the first
-   `RangeMergeStalled` since the node's start to the install that brings the replica to `m`, to its removal, or to a
-   crash. It was chosen before a stall was measured, and the longest took 912 ms of it (below). Only a leader can end a
-   stall. So the time does not run while the server or a majority of the voters is down, or a link among them is cut,
-   and it begins anew when such a fault comes or goes. A voter that is cut off both ways from the server and from every
-   other voter that can vote leads nobody. It counts as gone, and the rest have to be a majority of all the voters. One
-   that is cut off from some of them alone may be the leader that the others follow, so the time stands still. As for a
-   move (D-234) this is read off the simulator's records and never off a node's word. That voters stand still themselves
-   excuses nobody. The timer check, which asks no election of a replica that stands still (D-256), asks this bound as
-   well. Until now it excused a stall for ever.
+6. **The stall of a server that is fed has a bound of 4 s,** `STALL_BOUND`: ten maximum election timeouts in which the
+   range has a leader again, and ten for the snapshot, which is what a node may hold a core for one install (D-237). It
+   runs from the first `RangeMergeStalled` since the node's start to the install that brings the replica to `m`, to its
+   removal, or to a crash. It was chosen before a stall was measured, and the longest took 912 ms of it (below). Only a
+   leader can end a stall. So the time does not run while the server or a majority of the voters is down, or a link
+   among them is cut, and it begins anew when such a fault comes or goes. A voter that is cut off both ways from the
+   server and from every other voter that can vote leads nobody. It counts as gone, and the rest have to be a majority
+   of all the voters. One that is cut off from some of them alone may be the leader that the others follow, so the time
+   stands still. As for a move (D-234) this is read off the simulator's records and never off a node's word. That
+   voters stand still themselves excuses nobody. The timer check, which asks no election of a replica that stands still
+   (D-256), asks this bound as well. Until now it excused a stall for ever.
 7. **Two checks learn of it.** Check 13: before the joint entry of a merged range the new voter has applied its last
    merge, or has installed a snapshot from there or later. Check 11: a node that has the R which the entry asks for may
    not say that it stands still.
@@ -50364,6 +50364,18 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
    voters have it: the split is named no longer, and the snapshot is let in. The node gets the right half by a snapshot
    too. To pass the split over at once is not safe: check 26 names it. A replica that does not stand still goes by the
    names of the first chunk, applies the split and has both halves, as D-262 has it.
+10. **A replica that stands still and that its range has left out is deleted.** A leader takes a server in, the server
+   comes to `m` and stands still, and the leader crashes. By rule 5 no joint entry was in the log, so the change ends
+   with that leader's office. Nobody has to ask for it again, and then no snapshot comes. The server's node asks about
+   the replica as about any other (D-166). But it deleted none that knew of a committed entry which it had not applied,
+   and such a replica knows of `m` for good. Now one that stands still does not wait for what it never applies. A split
+   that the answer names is waited for all the same, as in rule 9, and each answer says anew what is open.
+   This takes longer than a snapshot, and has a bound of its own, `LEFT_OUT_BOUND`, 22 s: ten timeouts for a leader, and
+   ten questions, one after each ten timeouts. A server is left out where the descriptor does not name it and no change
+   that is open takes it in. The time begins anew when that changes. That a change is open is the one thing here that is
+   read off a leader's word. A false word can ask the shorter bound of a server that is no voter, and changes nothing for
+   a voter. Before the second bound was chosen the deletion was measured: 2.09 s after the crash in the median of 1,000
+   runs and 8.08 s at the longest, which is the fourth question (run 52226776348).
 
 **What holds each rule.** Each break takes one rule out, and its test is red for the words that name the rule.
 
@@ -50384,6 +50396,11 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
 | 8 | `a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it`, `what_stood_behind_a_stall_applies_once_after_the_snapshot`, `an_install_past_a_stall_takes_back_what_waits_for_the_core_of_r` | the stall ends with the store; no marker; a marker that ends nothing; one for every install; the parked jobs stay; a gap is never told | 52179803853 |
 | 8, an entry that failed | `an_install_between_an_entry_that_failed_and_a_merge_lets_the_range_go_on` | the replica stands still at `m` and not at the entry that failed | 52188956629 |
 | 8, whole nodes | `a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes`: when the run ends, the server has applied all that any node had when the last cut ended | the stall ends with the store: "apply of 39 after 34" on seed 614; no marker: "the snapshot at 51 ended the stall, and the server has 51 of the 62 entries", so on 20 of 20 seeds; the two tasks have a table of the last entry begun each | 52179402140; 52179803853; 52188956629 |
+| 9 | `a_replica_that_stands_still_is_installed_once_the_leader_has_the_split_open_no_longer`, `a_replica_that_stands_still_below_a_split_waits_until_the_stream_names_it_no_longer`, `a_stream_that_meets_an_open_split_waits_for_it_and_is_installed` | the last chunk has the first names; the receiver does not go by it; every replica goes by it; the task is not told; the split is passed over | 52190924627 |
+| 9, whole nodes | `a_split_behind_the_merge_keeps_no_snapshot_from_a_server_that_stands_still` | the last chunk has the first names, and the bound on a stall names the server; the split is passed over: "a right half keeps its majority", on seeds 163, 242, 264 and more of 1,000 | 52224999742 |
+| 10 | `a_replica_that_stands_still_is_deleted_once_no_answer_names_a_split_that_it_holds` | it waits for what it knows to be committed; the split is passed over | 52226776348 |
+| 10, the bound | `a_server_that_its_range_has_left_out_goes_within_a_bound_of_its_own`, `a_change_that_is_open_has_the_server_fed` | one bound for all; no change counts; each end of a change unread; another server's or an earlier leader's word ends one; the time is not begun anew | 52226776348 |
+| 10, whole nodes | `a_server_that_is_left_out_while_it_stands_still_is_removed` | it waits: "its node has not removed it", on 20 of 20 seeds; one bound for all | 52226776348 |
 
 **How long a stall lasts,** in ms, over 1,000 seeds of every run in which one comes about (run 52180308837,
 `merge_coordinated` whole, green with the bound; in `merge` nobody stands still, 52166737429):
@@ -50393,16 +50410,20 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
 | whole logs, with rule 5 | 469 / 292 | 469 / 292 | 1,000 installs |
 | whole logs, `JoinWithoutTheMerge`, the leader away for 1 s | 1,913 / 1,422 | 912 / 421 | 1,000 installs |
 | no right range, five voters, one of them cut off | 639 / 306 | 639 / 300 | 999 installs, 500 crashes |
+| the same, and the merged range splits while the server is down | 1,439 / 724 | not taken apart | 1,000 installs; on 84 seeds the snapshot had to wait for the split, 7 times at most (52224999742) |
+| left out while it stands still, from the crash of its leader | 8,077 / 2,088 | the same, of the 22 s | 1,000 removals (52226776348) |
 
-**The runs of whole nodes.** In `sim/merge/stalled.rs` a server loses its store after `f` and before `m` and is fed an L
-from below `m`. It needs five voters: the merge has to be held back until that snapshot is there, and with three every
-cut that does so also takes the lead from a leader that the run needs (four of the first 20 seeds). With five, one is
-cut off before the freeze, and the coordinator waits for that one alone. The right range's leader is kept from the
-server until it has carried the merge out itself, since it could send it the right range. Then its links are whole, the
-one voter is cut off again, and the bound runs. In `sim/merge/whole.rs` a server left L before the merge and joins again
-while the leader's log is whole. With rule 5 it is a voter only behind `m`. Under `JoinWithoutTheMerge`, an instrument
-beside §10's table, it is a voter that stands still, and check 13 names it. The leader is cut off just then, so it is
-asked for its vote on every seed.
+**The runs of whole nodes.** In `sim/merge/stalled.rs` a server loses its store after `f` and before `m` and is fed an
+L from below `m`. It needs five voters: the merge has to be held back until that snapshot is there, and with three
+every cut that does so also takes the lead from a leader that the run needs (four of the first 20 seeds). With five,
+one is cut off before the freeze, and the coordinator waits for that one alone. The right range's leader is kept from
+the server until it has carried the merge out itself, since it could send it the right range. Then its links are whole,
+the one voter is cut off again, and the bound runs. The same run with a split has the merged range split while the
+server is down, so that the server gets the merge and the split with one append. In `sim/merge/whole.rs` a server left
+L before the merge and joins again while the leader's log is whole. With rule 5 it is a voter only behind `m`. Under
+`JoinWithoutTheMerge`, an instrument beside §10's table, it is a voter that stands still, and check 13 names it. The
+leader is cut off just then, so it is asked for its vote on every seed. In `left_out` beside it the leader crashes
+there, before any joint entry, and nobody asks for the change again.
 
 **The texts.** SHARD.md §6 says now too that a replica which stands still does not stand for election, what a leader
 does, why it takes a snapshot, that nothing is written down, and that the wait has a bound; §7, step 2, how the leader
@@ -50427,10 +50448,19 @@ the core.
   before it lost its store can count after the loss. The new store is fed by a snapshot that is not from before the last
   merge. What is left is a stream that was open before the merge, and a range takes no change of voters while it merges
   (`a_range_that_merges_or_is_frozen_takes_no_split_and_no_change`; check 22).
-- The bound reads a range's voters from its descriptors, so it knows nothing of a change that is under way. A run that
-  ends within the bound is not judged. A server that loses one link after the other has its time begun anew each time.
-- A replica that stands still and that the range has left out gets no snapshot. Its removal ends the stall, and no run
-  here has that.
+- A run that ends within the bound is not judged, and few runs are as long as the second one. A server that loses one
+  link after the other has its time begun anew each time.
+- Two voters of five that are cut off from the three others, and not from each other, lead nobody, and the time stands
+  still all the same. While that lasts, a server that is never fed is not named.
+- Of three voters one is down and one stands still. The one that is left needs a vote that it does not get, so the range
+  has no leader, and nobody can feed the replica. A leader that stands still hands over in vain then, since it grants its
+  successor no vote either. It ends when the third voter comes back, or when the node that stands still starts again: it
+  votes until a leader tells it that `m` is committed.
+- Where the right half of a split behind `m` can commit nothing without this node, the split stays open. Then neither
+  the snapshot comes in nor the deletion goes ahead, and the bound names the server.
+- The joint entry of rule 5 waits for the last merge that the leader has *applied*. A new leader can have `m` in its log
+  and not applied yet. If the new server answers before that, the joint entry can go in, and the server is a voter that
+  stands still until it is fed. Found by reading, and seen in no run.
 - No sweep that draws its faults merges ranges yet (M11).
 
 **Every other run is as it was.** 98 families of runs, 200 seeds each, are equal to the base's (8920bb4f), record for
