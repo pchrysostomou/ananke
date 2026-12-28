@@ -429,7 +429,6 @@ pub enum Freer {
     Driver,
 }
 
-/// The `MergeAbort` that gives the attempt `begun` up.
 /// The generation at which `range` last gained keys, or zero if it never did: the trace has no such number,
 /// and a merge alone moves a range's end to the right.
 // D-NNN
@@ -455,6 +454,7 @@ fn gained_at(records: &[TraceRecord], range: u64) -> u64 {
         .unwrap_or(0)
 }
 
+/// The `MergeAbort` that gives the attempt `begun` up.
 fn aborts(begun: u64) -> Command {
     Command::MergeAbort {
         right: RIGHT,

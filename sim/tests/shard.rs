@@ -54,6 +54,7 @@ struct Seen {
     /// Each attempt at a merge that the trace has, and when the last fault healed.
     // D-NNN
     attempts: Vec<merges::Attempted>,
+    met: merges::Met,
     healed: Instant,
     /// What the run's moves came to, and what their operators saw.
     // D-239
@@ -539,6 +540,11 @@ fn seen_of(seed: u64) -> Seen {
         excused: checked.ranges_excused(),
         seed,
         attempts: merges::attempts_of(&checked.records),
+        met: merges::Met::of(
+            &checked.records,
+            &merges::attempts_of(&checked.records),
+            &report.driver,
+        ),
         healed: report.last_fault_healed,
         verdict,
     }
@@ -626,6 +632,24 @@ fn print_merges(seen: &[Seen]) {
         }
     }
     spans.sort_unstable();
+    let met = |count: fn(&merges::Met) -> usize| {
+        let counts = seen.iter().map(|s| count(&s.met)).filter(|n| *n > 0);
+        let (seeds, all) = counts.fold((0, 0), |(seeds, all), n| (seeds + 1, all + n));
+        format!("{all} on {seeds} seeds")
+    };
+    println!(
+        "shard: merges met: splits that took effect {}, splits and changes refused {}, moves {}, a leader's \
+         crash before the freeze {}, before the end {}, before the keys were free {}, snapshots over a merge \
+         {}, requests again under their number {}",
+        met(|met| met.splits),
+        met(|met| met.refused),
+        met(|met| met.moves),
+        met(|met| met.crashes[0]),
+        met(|met| met.crashes[1]),
+        met(|met| met.crashes[2]),
+        met(|met| met.snapshots),
+        met(|met| met.repeated),
+    );
     println!(
         "shard: merges: {drew} of {} seeds asked for one: {ends:?}; {merged} attempts merged, {given_up} were \
          given up, {open} have no end, {late} were not over at the last heal; from the first entry to the end \

@@ -695,3 +695,112 @@ pub fn attempts_of(records: &[TraceRecord]) -> Vec<Attempted> {
     }
     attempts
 }
+
+/// How often a run's merges met what the directed runs are built for, read off its trace and off what the
+/// askers heard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Met {
+    /// Splits of either range that took effect while an attempt at them was open, from the request on.
+    pub splits: usize,
+    /// Splits and changes that a range refused because it was not `Live`.
+    pub refused: usize,
+    /// Moves of a replica of either range that began within a second before an attempt or during it.
+    pub moves: usize,
+    /// Crashes of the server that led the left range or the right one: before anything was frozen, before
+    /// the end was in the left one's log, and before the right one's keys were free again.
+    pub crashes: [usize; 3],
+    /// Replicas that got a merge by a snapshot and not by its entry.
+    pub snapshots: usize,
+    /// Requests that went out once more under their number.
+    pub repeated: usize,
+}
+
+impl Met {
+    /// What the run met whose trace is `records`, with `attempts` as its attempts and `driver` as what its
+    /// askers heard.
+    #[must_use]
+    pub fn of(records: &[TraceRecord], attempts: &[Attempted], driver: &DriverStats) -> Self {
+        let beside = driver.beside_merges.iter();
+        let not_live = SplitRefusal::NotLive.name();
+        let refused = beside.filter(|asked| asked.answer == not_live).count() as u64
+            + driver.refused.get(not_live).copied().unwrap_or(0);
+        let mut met = Self {
+            refused: usize::try_from(refused).expect("small"),
+            repeated: driver.merges.iter().map(|fate| fate.repeated).sum::<u64>() as usize,
+            ..Self::default()
+        };
+        for one in attempts {
+            met.follow(records, one);
+        }
+        met
+    }
+
+    /// Adds what one attempt met.
+    fn follow(&mut self, records: &[TraceRecord], one: &Attempted) {
+        let (left, right, begun) = one.name;
+        let either = |range: u64| range == left || range == right;
+        let before = |at: Instant, by: Duration| at + by >= one.at;
+        let free = one.free.or(one.ended.map(|(at, _)| at));
+        let within = |at: Instant| free.is_none_or(|free| at <= free);
+        let mut led: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut merged: BTreeSet<u64> = BTreeSet::new();
+        let mut ends_at = u64::MAX;
+        for TraceRecord { at, event, .. } in records {
+            let at = *at;
+            match event {
+                TraceEvent::RaftLeader { server, range, .. } if either(*range) => {
+                    led.insert(*range, *server);
+                }
+                TraceEvent::RangeSplit { range, .. } if either(*range) => {
+                    self.splits += usize::from(at >= one.at && within(at));
+                }
+                TraceEvent::RebalanceMove {
+                    range,
+                    phase: ananke_env::RebalancePhase::Began,
+                    ..
+                } if either(*range) => {
+                    self.moves += usize::from(before(at, Duration::from_secs(1)) && within(at));
+                }
+                TraceEvent::NodeCrashed { node } if at >= one.at && within(at) => {
+                    let leads = led.values().any(|&server| server == u64::from(node.get()));
+                    let step = match (one.frozen, one.ended) {
+                        (Some(frozen), _) if at < frozen => 0,
+                        (None, _) => 0,
+                        (_, Some((ended, _))) if at >= ended => 2,
+                        _ => 1,
+                    };
+                    self.crashes[step] += usize::from(leads);
+                }
+                TraceEvent::RangeMerged {
+                    range,
+                    begun: of,
+                    index,
+                    ..
+                } if (*range, *of) == (left, begun) => {
+                    ends_at = ends_at.min(*index);
+                }
+                _ => {}
+            }
+        }
+        for record in records {
+            let node = record.node.map_or(0, |node| u64::from(node.get()));
+            match &record.event {
+                TraceEvent::RangeMerged {
+                    range, begun: of, ..
+                } if (*range, *of) == (left, begun) => {
+                    merged.insert(node);
+                }
+                TraceEvent::RaftSnapshot {
+                    server,
+                    range,
+                    last_index,
+                    taken: false,
+                    ..
+                } if *range == left && *last_index >= ends_at && merged.insert(*server) => {
+                    self.snapshots += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+}
