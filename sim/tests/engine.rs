@@ -81,15 +81,50 @@ fn the_correct_engine_passes_every_seed() {
     coverage.assert_complete();
 }
 
-/// `schedule` on the engine that the pinned seeds were found on, whose walks enter every table. A
-/// walk that reads less takes less time, so without this a pin is another run and does not come to
-/// the situation that it is kept for.
+/// `schedule` on the engine that the pinned seeds were found on, whose walks enter every table and
+/// whose installs ask for no round. A walk that reads less takes less time, so without this a pin is
+/// another run and does not come to the situation that it is kept for.
 // D-NNN
 fn as_found(schedule: engine::Schedule) -> engine::Schedule {
     engine::Schedule {
         walk_variant: WalkVariant::EntersEveryTable,
+        l0_after_installs: None,
         ..schedule
     }
+}
+
+/// `schedule` for the run of `seed`: on one seed in four an install asks for a round as soon as level 0
+/// is over its own limit. So a crash comes on such a round, too, for which the number that a store has
+/// by default is too large in a run as short as these.
+// D-NNN
+fn with_rounds_after_installs(seed: u64, schedule: engine::Schedule) -> engine::Schedule {
+    if seed % 4 != 3 {
+        return schedule;
+    }
+    engine::Schedule {
+        l0_after_installs: Some(schedule.l0_trigger),
+        ..schedule
+    }
+}
+
+/// The rounds over level 0 that an install asked for: nothing but an install had put tables there
+/// since the round or the flush before. And how many of them a crash or the end of the run cut off is
+/// not said here, for a round is in the trace once it has written its manifest.
+// D-NNN
+fn rounds_after_installs(report: &engine::Report) -> u64 {
+    let (mut rounds, mut by_install) = (0, false);
+    for record in &report.records {
+        match record.event {
+            TraceEvent::SpanInstalled { .. } => by_install = true,
+            TraceEvent::MemtableFlushed { .. } => by_install = false,
+            TraceEvent::CompactionWritten { level: 0, .. } => {
+                rounds += u64::from(by_install);
+                by_install = false;
+            }
+            _ => {}
+        }
+    }
+    rounds
 }
 
 /// The first nightly sweep failed here: a live read of k46 returned a value two
@@ -330,6 +365,7 @@ fn the_correct_engine_passes_every_seed_with_deep_levels() {
 // PROPOSED(D-068): over several spans, with a repair.
 #[test]
 fn the_live_install_crash_test_passes_every_seed() {
+    let with_rounds = Mutex::new(0u64);
     let totals = Mutex::new((
         [engine::InstallOutcomes::default(); 2],
         0u64,
@@ -339,7 +375,11 @@ fn the_live_install_crash_test_passes_every_seed() {
         0u64,
     ));
     let verdicts = sweep(seeds(), |seed| {
-        let report = engine::run_with(seed, engine::Schedule::install(), Variant::Correct);
+        let schedule = with_rounds_after_installs(seed, engine::Schedule::install());
+        let report = engine::run_with(seed, schedule, Variant::Correct);
+        if seed % 4 == 3 && rounds_after_installs(&report) > 0 {
+            *tally(&with_rounds) += 1;
+        }
         {
             let mut t = tally(&totals);
             add_outcomes(&mut t.0, report.install_outcomes);
@@ -356,6 +396,9 @@ fn the_live_install_crash_test_passes_every_seed() {
     });
     let ([outcomes, seeds_with], started, completed, reads_over, verified, unjudged) =
         totals.into_inner().unwrap();
+    let with_rounds = with_rounds.into_inner().unwrap();
+    eprintln!("an install asked for a round on {with_rounds} seeds");
+    assert!(with_rounds > 0, "no round came after an install");
     eprintln!(
         "live install, Correct: {started} installs asked for, {completed} resolved, {reads_over} live reads over an install, {verified} span checkpoints verified, {unjudged} reads left unjudged while an install ran; after the crashes: {outcomes:?}; seeds with one or more of each: {seeds_with:?}"
     );
@@ -478,9 +521,14 @@ fn an_install_in_two_switches_is_caught() {
 // PROPOSED(D-055): the range delete's crash test.
 #[test]
 fn the_range_delete_crash_test_passes_every_seed() {
+    let with_rounds = Mutex::new(0u64);
     let totals = Mutex::new(([engine::InstallOutcomes::default(); 2], 0u64, 0u64, 0u64));
     let verdicts = sweep(seeds(), |seed| {
-        let report = engine::run_with(seed, engine::Schedule::range_delete(), Variant::Correct);
+        let schedule = with_rounds_after_installs(seed, engine::Schedule::range_delete());
+        let report = engine::run_with(seed, schedule, Variant::Correct);
+        if seed % 4 == 3 && rounds_after_installs(&report) > 0 {
+            *tally(&with_rounds) += 1;
+        }
         {
             let mut t = tally(&totals);
             add_outcomes(&mut t.0, report.install_outcomes);
@@ -494,6 +542,9 @@ fn the_range_delete_crash_test_passes_every_seed() {
         })
     });
     let ([outcomes, seeds_with], started, completed, unjudged) = totals.into_inner().unwrap();
+    let with_rounds = with_rounds.into_inner().unwrap();
+    eprintln!("a range delete asked for a round on {with_rounds} seeds");
+    assert!(with_rounds > 0, "no round came after a range delete");
     eprintln!(
         "range delete, Correct: {started} deletes asked for, {completed} resolved, {unjudged} reads left unjudged while a delete ran; after the crashes: {outcomes:?}; seeds with one or more of each: {seeds_with:?}"
     );
@@ -649,6 +700,9 @@ fn a_walk_over_a_range_is_that_part_of_the_whole_walk() {
     }
 }
 
+/// The table writer's assertion (`SstWriter::add`), which a kept number trips, and a walk out of order.
+const ORDER: &str = "SSTable writes must be added in internal-key order";
+
 /// Three wrong bounds beside it. A walk that leaves out a table whose last key is the first that it
 /// asks for misses that key, and one that enters a table at its last key gives what the table holds
 /// before that too late: the walks of a recovery say so in their own words. The read of one
@@ -667,8 +721,15 @@ fn a_read_with_a_wrong_bound_of_a_table_is_caught() {
         ),
     ] {
         let caught: Vec<String> = sweep(high_rate_share(), |seed| {
-            let report = engine::run_with(seed, walked(walk_variant), Variant::Correct);
-            report.check().err()
+            let run = || engine::run_with(seed, walked(walk_variant), Variant::Correct);
+            match std::panic::catch_unwind(|| run().check().err()) {
+                Ok(violation) => violation,
+                // A copy of a span writes what its walk gives, and the writer refuses it out of order.
+                Err(payload) if payload.downcast_ref::<&str>() == Some(&ORDER) => {
+                    Some(ORDER.into())
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
         })
         .into_iter()
         .flatten()
@@ -683,10 +744,7 @@ fn a_read_with_a_wrong_bound_of_a_table_is_caught() {
             high_rate_share(),
             caught.first().map_or("", String::as_str)
         );
-        assert!(
-            by_its_read > 0,
-            "{walk_variant:?}: no such read was wrong"
-        );
+        assert!(by_its_read > 0, "{walk_variant:?}: no such read was wrong");
     }
 }
 
@@ -714,8 +772,6 @@ fn a_read_with_a_wrong_bound_of_a_table_is_caught() {
 // PROPOSED(D-054): the installed sequence numbers are the install's.
 #[test]
 fn an_install_that_keeps_its_sources_numbers_is_caught() {
-    /// The table writer's assertion a kept number trips (`SstWriter::add`).
-    const ORDER: &str = "SSTable writes must be added in internal-key order";
     enum Catch {
         Oracle(String),
         Order,

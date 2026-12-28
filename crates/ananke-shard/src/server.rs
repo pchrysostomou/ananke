@@ -5904,12 +5904,15 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         allow_head_gap: false,
         refuse_log_damage: true,
         quiesce_on_loss: !variants.contains(Variant::RefusalNotDurable),
-        // D-NNN: the runs of before had both, and one name brings both back.
+        // D-NNN: the runs of before had all three, and one name brings all three back.
         walk_variant: if range_variants.contains(RangeVariant::MetaReadAtEachApply) {
             WalkVariant::EntersEveryTable
         } else {
             engine.walk_variant
         },
+        l0_after_installs: engine
+            .l0_after_installs
+            .filter(|_| !range_variants.contains(RangeVariant::MetaReadAtEachApply)),
         ..engine
     };
     let sock = Arc::new(env.net().bind(listen).await?);

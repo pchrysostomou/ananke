@@ -261,13 +261,22 @@ pub struct EngineConfig {
     pub refuse_log_damage: bool,
     /// Level 0 is compacted once it holds this many tables.
     pub l0_trigger: usize,
+    /// Level 0 is compacted after an install too, once it holds this many tables. An install flushes
+    /// the memtables itself and puts its own tables into level 0, and only a flush of the flusher's
+    /// own asks for a round by [`l0_trigger`](Self::l0_trigger), so a store that takes one install
+    /// after another would keep every table. It is the larger number, since a round merges all of
+    /// level 0 with what it overlaps below, and the next install waits for it. `None` asks for no
+    /// round after an install, as before D-NNN.
+    // D-NNN
+    pub l0_after_installs: Option<usize>,
     /// Level 1 is compacted once it holds more than this many bytes; each deeper
     /// level, ten times more (SPEC §2.5).
     pub level_base_bytes: u64,
     /// A compaction seals an output table once it reaches this size.
     pub sst_bytes: u64,
     /// Whether the flusher runs compaction rounds after each flush until no level is
-    /// over its limit. Off, [`Engine::compact_once`] is the only trigger, for tests.
+    /// over its limit, and after an install as [`l0_after_installs`](Self::l0_after_installs)
+    /// says. Off, [`Engine::compact_once`] is the only trigger, for tests.
     pub background_compaction: bool,
     /// Whether an open whose recovery lost writes in the middle of the state
     /// ([`EngineRecovery::lost_writes`]) starts quiesced: no flusher, so no
@@ -302,6 +311,7 @@ impl EngineConfig {
             allow_head_gap: false,
             refuse_log_damage: false,
             l0_trigger: 4,
+            l0_after_installs: Some(16),
             level_base_bytes: 256 << 20,
             sst_bytes: 64 << 20,
             background_compaction: true,
@@ -674,6 +684,9 @@ impl<E: Environment> Tables<E> {
 struct Flusher {
     waker: Option<Waker>,
     closed: bool,
+    /// An install has put its tables in service, and the flusher has not looked at level 0 since.
+    // D-NNN
+    looks: bool,
 }
 
 pub(crate) struct Shared<E: Environment> {
@@ -1289,6 +1302,7 @@ impl<E: Environment> Engine<E> {
             flusher: Mutex::new(Flusher {
                 waker: None,
                 closed: false,
+                looks: false,
             }),
             quiesced: AtomicBool::new(false),
             turnstile: Turnstile::default(),
@@ -2311,6 +2325,15 @@ impl<E: Environment> Shared<E> {
         }
     }
 
+    /// Whether level 0 holds as many tables as ask for a round after an install.
+    // D-NNN
+    fn installs_left_many(&self) -> bool {
+        let tables = lock(&self.tables);
+        let at_level_0 = tables.ssts.iter().filter(|(table, _)| table.level == 0);
+        let many = self.config.l0_after_installs;
+        many.is_some_and(|many| at_level_0.count() >= many)
+    }
+
     /// Releases `memtable` from the immutable queue, if it is still its head.
     fn release(&self, memtable: &Arc<Memtable>) {
         let mut tables = lock(&self.tables);
@@ -2846,6 +2869,10 @@ impl<E: Environment> Shared<E> {
         if let Some(event) = at_the_switch {
             self.env.trace(event);
         }
+        // The flusher looks at level 0. The install's hold wakes it as its task ends, and the
+        // install does not wait for the rounds.
+        // D-NNN
+        lock(&self.flusher).looks = true;
         let top = repair_seq.unwrap_or(seq);
         let manifest = lock(&self.tables).manifest.number;
         // PROPOSED(D-054): the switch is durable, so the install is in force and
@@ -3276,26 +3303,38 @@ impl<E: Environment> Future for Write<E> {
     }
 }
 
-/// Resolves with the oldest immutable memtable, or with nothing once the engine is
-/// closed and none are left.
-struct NextImmutable<'a, E: Environment>(&'a Shared<E>);
+/// What the flusher does next.
+enum Work {
+    /// It flushes this memtable, the oldest immutable one.
+    Flush(Arc<Memtable>),
+    /// It looks at level 0, into which an install has put tables.
+    // D-NNN
+    Look,
+}
 
-impl<E: Environment> Future for NextImmutable<'_, E> {
-    type Output = Option<Arc<Memtable>>;
+/// Resolves with the flusher's next work, a memtable before a look, or with nothing once the
+/// engine is closed and no memtable is left.
+struct NextWork<'a, E: Environment>(&'a Shared<E>);
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Arc<Memtable>>> {
+impl<E: Environment> Future for NextWork<'_, E> {
+    type Output = Option<Work>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Work>> {
         if let Some(memtable) = lock(&self.0.tables).immutable.front().cloned() {
             // PROPOSED(D-054): a memtable past an install in progress waits for its
             // switch, so no table holding a write newer than the install is written
             // before the installed tables are.
             let held = lock(&self.0.install).is_some_and(|seq| memtable.min_seq() > seq);
             if !held {
-                return Poll::Ready(Some(memtable));
+                return Poll::Ready(Some(Work::Flush(memtable)));
             }
         }
         let mut flusher = lock(&self.0.flusher);
         if flusher.closed {
             return Poll::Ready(None);
+        }
+        if std::mem::take(&mut flusher.looks) {
+            return Poll::Ready(Some(Work::Look));
         }
         flusher.waker = Some(cx.waker().clone());
         Poll::Pending
@@ -3308,8 +3347,13 @@ impl<E: Environment> Future for NextImmutable<'_, E> {
 /// compaction in the background. Each step holds the turnstile. On an I/O error it
 /// reports `FlusherFailed` and stops; reads keep working from the memtables it left,
 /// and the log grows.
+///
+/// An install flushes memtables and puts tables into level 0 without this task. So it looks at
+/// level 0 after each, and makes the same rounds where the level holds
+/// [`l0_after_installs`](EngineConfig::l0_after_installs) tables.
+// D-NNN: the look.
 async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
-    while let Some(memtable) = NextImmutable(&shared).await {
+    while let Some(work) = NextWork(&shared).await {
         // D-044: a quiesced engine does no work. The flush that
         // follows a recovery which lost state is the one that launders the
         // loss away — a manifest without the dropped table, and the log
@@ -3318,24 +3362,32 @@ async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
         if shared.quiesced.load(Ordering::SeqCst) {
             return;
         }
-        let flushed = async {
-            {
-                let _turn = shared.turnstile.acquire().await;
-                // PROPOSED(D-054): an install flushes the memtables at or below its
-                // number itself, under the turnstile; one this task was handed
-                // before that is gone from the queue's head by the time it gets in.
-                let still_head = lock(&shared.tables)
-                    .immutable
-                    .front()
-                    .is_some_and(|front| Arc::ptr_eq(front, &memtable));
-                if !still_head {
-                    return Ok(());
+        let done = async {
+            let flushed = match &work {
+                Work::Flush(memtable) => {
+                    let _turn = shared.turnstile.acquire().await;
+                    // PROPOSED(D-054): an install flushes the memtables at or below its
+                    // number itself, under the turnstile; one this task was handed
+                    // before that is gone from the queue's head by the time it gets in.
+                    let still_head = lock(&shared.tables)
+                        .immutable
+                        .front()
+                        .is_some_and(|front| Arc::ptr_eq(front, memtable));
+                    if still_head {
+                        shared.flush(memtable).await?;
+                    }
+                    still_head
                 }
-                shared.flush(&memtable).await?;
-            }
-            if shared.config.background_compaction {
+                Work::Look => false,
+            };
+            // D-NNN: where an install made the flush, the rule for the time after installs holds.
+            if shared.config.background_compaction && (flushed || shared.installs_left_many()) {
                 loop {
                     let _turn = shared.turnstile.acquire().await;
+                    // D-044: an install that this task waited for has quiesced the engine.
+                    if shared.quiesced.load(Ordering::SeqCst) {
+                        break;
+                    }
                     if shared.compact().await?.is_none() {
                         break;
                     }
@@ -3343,7 +3395,7 @@ async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
             }
             Ok::<(), io::Error>(())
         };
-        if let Err(error) = flushed.await {
+        if let Err(error) = done.await {
             shared.env.trace(TraceEvent::FlusherFailed {
                 error: error.to_string(),
             });

@@ -673,7 +673,7 @@ fn spawn_server(
         Cluster::OneGroup => {
             env.spawn("raft", async move {
                 let mut config = node_config(id, variants);
-                config.engine.walk_variant = crate::walks_of(range);
+                crate::store_of(range, &mut config.engine);
                 let _ = run_server(inner, config).await;
             });
         }

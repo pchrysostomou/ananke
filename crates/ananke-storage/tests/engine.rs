@@ -30,6 +30,7 @@ fn config(memtable_bytes: u64) -> EngineConfig {
         allow_head_gap: false,
         allow_manifest_fallback: false,
         l0_trigger: 4,
+        l0_after_installs: Some(16),
         level_base_bytes: 8192,
         sst_bytes: 2048,
         background_compaction: false,
@@ -3604,4 +3605,77 @@ fn only_what_a_first_open_leaves_begins_again_without_a_current() {
             assert!(kept, "{what}: a refusal takes nothing away");
         }
     }
+}
+
+/// What level 0 of a store has under one install after another, with too few writes between them to fill
+/// a memtable: the most tables there as an install resolves, which is when it has the most, those there
+/// some seconds after the last, and the rounds that the engine made.
+// D-NNN
+fn level_0_under_installs(l0_after_installs: Option<usize>) -> (usize, usize, usize) {
+    let mut sim = Sim::new(SimConfig::new(7));
+    let node = sim.add_node();
+    let out: Out<(usize, usize)> = Arc::default();
+    let (env, done) = (sim.env(node), out.clone());
+    env.clone().spawn("test", async move {
+        let config = EngineConfig {
+            background_compaction: true,
+            l0_after_installs,
+            ..config(16 * 1024)
+        };
+        let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+        let level_0 = || db.levels()[0].len();
+        let mut most = 0;
+        for i in 0..120 {
+            for n in 0..4 {
+                db.put(b(&format!("a{n}")), Bytes::from(vec![b'x'; 200]))
+                    .await
+                    .unwrap();
+            }
+            let mut repair = engine::WriteBatch::new();
+            for n in 0..10 {
+                repair.put(b(&format!("r{i:03}/{n}")), Bytes::from(vec![b'y'; 100]));
+            }
+            let span = b(&format!("r{i:03}/"))..b(&format!("r{i:03}0"));
+            db.install_spans(vec![span], engine::SpanSource::empty(), repair)
+                .await
+                .unwrap();
+            most = most.max(level_0());
+        }
+        env.clock().sleep(Duration::from_secs(5)).await;
+        for i in 0..120 {
+            let own = db.get(&b(&format!("r{i:03}/9"))).await.unwrap();
+            assert_eq!(own, Some(Bytes::from(vec![b'y'; 100])), "install {i}");
+        }
+        *done.lock().unwrap() = Some((most, level_0()));
+    });
+    sim.run_for(Duration::from_secs(120));
+    let (most, last) = take(&out);
+    let rounds = sim
+        .trace()
+        .iter()
+        .filter(|record| matches!(record.event, TraceEvent::CompactionWritten { .. }))
+        .count();
+    (most, last, rounds)
+}
+
+/// A store that is filled by installs merges its level 0, though its flusher flushes nothing: each
+/// install puts two tables there, the memtable that it flushed and its own. The level is never longer
+/// than the number that asks for a round and what one install adds. Without the number it keeps them all.
+// D-NNN
+#[test]
+fn level_0_is_merged_after_installs_too() {
+    for asks in [8, 16] {
+        let (most, last, rounds) = level_0_under_installs(Some(asks));
+        println!("a round at {asks}: at most {most} tables, {last} in the end, {rounds} rounds");
+        assert!(
+            most <= asks + 2,
+            "{most} tables at level 0, {asks} ask for a round"
+        );
+        assert!(
+            last < asks,
+            "{last} tables are left and nothing asked for a round"
+        );
+        assert!((10..=60).contains(&rounds), "{rounds} rounds");
+    }
+    assert_eq!(level_0_under_installs(None), (240, 240, 0));
 }

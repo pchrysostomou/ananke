@@ -28,7 +28,7 @@ use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::{self, Checker, Traced};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_storage::engine::WalkVariant;
+use ananke_storage::engine::{EngineConfig, WalkVariant};
 use bytes::Bytes;
 
 pub mod answers;
@@ -290,16 +290,14 @@ pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     RangeVariant::MetaReadAtEachApply,
 ];
 
-/// Which tables the reads of a server's engine enter in a run with `range`. A node asks the set
-/// itself. A server of one group has no range layer, so its launch asks here, for the runs that were
-/// found on the walks of before D-NNN.
+/// Gives `engine` what the runs with `range` have of the store. A node asks the set itself. A server
+/// of one group has no range layer, so its launch asks here, for the runs that were found on the
+/// store of before D-NNN: its walks entered every table, and no install asked for a round.
 // D-NNN
-#[must_use]
-pub fn walks_of(range: RangeVariants) -> WalkVariant {
+pub fn store_of(range: RangeVariants, engine: &mut EngineConfig) {
     if range.contains(RangeVariant::MetaReadAtEachApply) {
-        WalkVariant::EntersEveryTable
-    } else {
-        WalkVariant::Correct
+        engine.walk_variant = WalkVariant::EntersEveryTable;
+        engine.l0_after_installs = None;
     }
 }
 

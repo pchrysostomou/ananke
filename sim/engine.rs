@@ -79,6 +79,9 @@ pub struct Schedule {
     pub io_latency: (Duration, Duration),
     /// Level 0 is compacted at this many tables.
     pub l0_trigger: usize,
+    /// Level 0 is compacted after an install at this many tables. `None`: never.
+    // D-NNN
+    pub l0_after_installs: Option<usize>,
     /// Level 1's size limit; each deeper level's is ten times the one before.
     pub level_base_bytes: u64,
     /// Compaction outputs are sealed at this size.
@@ -138,6 +141,7 @@ impl Default for Schedule {
             segment_bytes: 1024,
             io_latency: (Duration::from_micros(20), Duration::from_micros(200)),
             l0_trigger: 4,
+            l0_after_installs: EngineConfig::new(PathBuf::new()).l0_after_installs,
             // Small enough that level 1 overflows into level 2 with a few kilobytes
             // of live data, so rounds below level 0 happen in every run.
             level_base_bytes: 1024,
@@ -2187,6 +2191,7 @@ fn swept(schedule: &Schedule, variant: Variant) -> EngineConfig {
         allow_head_gap: true,
         allow_manifest_fallback: schedule.allow_manifest_fallback,
         l0_trigger: schedule.l0_trigger,
+        l0_after_installs: schedule.l0_after_installs,
         level_base_bytes: schedule.level_base_bytes,
         sst_bytes: schedule.sst_bytes,
         background_compaction: true,
@@ -2413,6 +2418,7 @@ fn check_checkpoint(
         allow_head_gap: false,
         allow_manifest_fallback: false,
         l0_trigger: schedule.l0_trigger,
+        l0_after_installs: schedule.l0_after_installs,
         level_base_bytes: schedule.level_base_bytes,
         sst_bytes: schedule.sst_bytes,
         background_compaction: false,
