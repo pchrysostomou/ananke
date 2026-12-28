@@ -25,8 +25,8 @@ use crate::ranges::{NODES, fixture};
 pub const KEYS: [&str; 2] = ["k0-across", "k2-across"];
 /// Their value.
 pub const VALUE: &str = "behind the merge";
-/// The first of the clients that write them, and the first of those that read them. Each key has ten, a
-/// step of ten apart, and an address has room for 255.
+/// The first of the clients that write them, and the first of those that read them. Each key has up
+/// to forty, two apart, and an address has room for 255.
 const WRITER: u64 = 8;
 const READER: u64 = 108;
 /// A leader takes a snapshot, and cuts its log there, once it has outgrown the last one by so many entries.
@@ -154,7 +154,7 @@ impl Pair {
         });
         // The writer knows the ranges as they were before the merge. A write that a server without the right
         // range refuses is given up (SHARD.md §3), and a read goes on to the range that has the key. So the
-        // writer reads first.
+        // writer reads first. Its write goes to the server that has answered, mostly the leader.
         for (n, one) in (WRITER..).zip(KEYS) {
             let read = Scripted::op(ClientOp::Get { key: key(one) });
             let write = Scripted::op(ClientOp::Put {

@@ -23,6 +23,8 @@ const OTHER: (RangeId, ServerId) = (RangeId(5), ServerId(4));
 /// How often the split is found not applied, where nobody else asks for the slot: more often than
 /// a stream may be told to start over.
 const LOOKS: usize = STREAM_RESTARTS as usize + 4;
+/// The leader's next office. Its first one is of term 0 here.
+const NEXT_OFFICE: Term = 5;
 /// More rounds of chunks and answers than any stream here needs.
 const ROUNDS: usize = 200;
 
@@ -62,9 +64,11 @@ enum Case {
     /// The same, and the stream's first chunk comes a second time, right before the last one. Its
     /// answer takes the leader back to the beginning.
     StandsStillTakenBack,
+    /// As [`Case::StandsStill`], and each last chunk that asks again comes twice at once.
+    StandsStillTwice,
     /// The same, and after the first look the leader's stream ends. It begins another one, from the
-    /// checkpoint at this index and of this take.
-    StandsStillAnew((Index, Term), u64),
+    /// checkpoint at this index and of this take, in an office of its own or in this one.
+    StandsStillAnew((Index, Term), u64, Option<Term>),
     /// It is not applied until the slot has passed on, which another range asks for.
     Asked,
     /// It is applied, and the node knows that it is closed: its replica of the right half has
@@ -95,7 +99,7 @@ fn late(look: usize) -> Option<Message> {
         _ => return None,
     };
     Some(Message::InstallSnapshot {
-        term: 2,
+        term: 0,
         last_index,
         last_term,
         take: take_mark(take),
@@ -151,6 +155,9 @@ fn streamed(case: Case) -> Story {
                 {
                     receiver.chunk(R2, asker(FOLLOWER), first.clone()).await;
                 }
+                if case == Case::StandsStillTwice && complete.is_some() {
+                    receiver.chunk(R2, asker(FOLLOWER), chunk.clone()).await;
+                }
                 receiver.chunk(R2, asker(FOLLOWER), chunk).await;
             }
             while let Some(local) = asked.remove_first(|_| true) {
@@ -182,7 +189,9 @@ fn streamed(case: Case) -> Story {
                         stands_still,
                     }
                 } else {
-                    let (repair, held) = (Box::new(r2_repair()), env.decision());
+                    let mut repair = Box::new(r2_repair());
+                    repair.term = repair.term.max(to.term());
+                    let held = env.decision();
                     SnapJob::Finish {
                         range,
                         from,
@@ -196,13 +205,29 @@ fn streamed(case: Case) -> Story {
                 {
                     receiver.chunk(R2, asker(FOLLOWER), chunk).await;
                 }
-                if let Case::StandsStillAnew(at, number) = case
+                if let Case::StandsStillAnew(at, number, office) = case
                     && looks == 1
                 {
                     leader.sending.remove(&(R2, FOLLOWER));
                     leader.plan.sent(R2, FOLLOWER);
                     if (at, number) != (AT, TAKES[0]) {
                         take_at(&env, store, LEADER_DIR, at, number).await;
+                    }
+                    if let Some(term) = office {
+                        let offices = Offices::default();
+                        offices.set(R2, office);
+                        leader.offices = Some(offices);
+                        // The replica has heard of that office from the leader's heartbeats.
+                        let heard_of = ananke_raft::core::Persist {
+                            term,
+                            vote: None,
+                            truncate_from: None,
+                            append: Vec::new(),
+                            config: None,
+                            compact_to: None,
+                            settled: false,
+                        };
+                        to.persist(&heard_of).await.expect("a persist");
                     }
                     leader.open(R2, FOLLOWER, at.0, at.1).await;
                 }
@@ -311,7 +336,10 @@ fn a_stream_that_meets_an_open_split_waits_for_it_and_is_installed() {
 /// beginning. It can have ended its stream and opened another one, whose first chunk says what was
 /// open then. In both it hears that all is here but the last chunk, and sends that. And its next
 /// stream can be of a later snapshot. It never comes back to the one that waits, so the later one
-/// takes the place, and waits in turn.
+/// takes the place, and waits in turn. Later is what was sent later: a leader that lost its store
+/// and leads again counts its takes from the beginning, and its checkpoint can end sooner.
+///
+/// A last chunk that comes twice has the replica's log looked at once.
 // D-276
 #[test]
 fn a_replica_that_stands_still_is_installed_once_the_leader_has_the_split_open_no_longer() {
@@ -320,16 +348,26 @@ fn a_replica_that_stands_still_is_installed_once_the_leader_has_the_split_open_n
         Case::StandsStillListed,
         Case::StandsStillCrossed,
         Case::StandsStillTakenBack,
-        Case::StandsStillAnew(AT, TAKES[0]),
-        Case::StandsStillAnew(AT, TAKES[1]),
-        Case::StandsStillAnew((AT.0 + 1, AT.1), TAKES[1]),
+        Case::StandsStillTwice,
+        Case::StandsStillAnew(AT, TAKES[0], None),
+        Case::StandsStillAnew(AT, TAKES[1], None),
+        Case::StandsStillAnew((AT.0 + 1, AT.1), TAKES[1], None),
+        Case::StandsStillAnew(AT, TAKES[0], Some(NEXT_OFFICE)),
+        Case::StandsStillAnew(AT, 1, Some(NEXT_OFFICE)),
+        Case::StandsStillAnew((AT.0 - 1, AT.1), 1, Some(NEXT_OFFICE)),
     ] {
-        let story = streamed(case);
+        let mut story = streamed(case);
         let mut looks = vec![vec![(28, 2)]; LOOKS];
         looks.push(vec![]);
         assert_eq!(story.looks, looks, "{story:?}");
         let mut told = vec![SnapshotStatus::Waiting; LOOKS];
         told.push(SnapshotStatus::Installed);
+        if case == Case::StandsStillTwice {
+            // Each second one is told to wait as well, and that is all.
+            assert!(story.told.len() > told.len(), "{story:?}");
+            story.told.dedup();
+            told.dedup();
+        }
         assert_eq!(story.told, told, "{story:?}");
         assert_eq!((story.failed, story.kept), (0, None), "{story:?}");
         assert!(story.whole, "{story:?}");
