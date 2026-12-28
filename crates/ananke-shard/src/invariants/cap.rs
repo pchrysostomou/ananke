@@ -7,6 +7,12 @@
 //! are over. While they go on beside a second office, or while two offices last at once, the cluster
 //! may have what two offices may. Otherwise it may have what one may.
 //!
+//! And an office that lasts *alone* is asked at each move that it begins, as long as it is younger than
+//! [`MOVE_BOUND`]: with that move no more may be under way in all than one office may have. It begins
+//! nothing before the leader of every range has told it what is under way, or that bound has passed. So
+//! until then it knows what an earlier office left behind, and counts it among its own. An older one can
+//! have a range whose leader it never heard.
+//!
 //! A move counts from its `Began` until its change is out of the range's way. That is, whichever
 //! comes first:
 //!
@@ -22,8 +28,9 @@
 //!
 //! **What it does not see.** A move that no office asked for, an operator's, is not counted. A
 //! request that a leader takes after the rebalancer gave the move up, because it was long on its
-//! way, counts for nobody. One office alone may have eight under way while a change of an earlier
-//! one goes on, though a right one counts that change among its own four (rule 2 of D-269).
+//! way, counts for nobody. One office alone that is older than [`MOVE_BOUND`] may have eight under way
+//! while a change of an earlier one goes on, though a right one counts that change among its own four
+//! (rule 2 of D-269), if it has heard of it.
 //!
 //! **What it names though nothing is wrong.** A leader says that no change is in flight and then
 //! takes a request that was long on its way, and the rebalancer, whose patience ends in that round,
@@ -35,6 +42,8 @@
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, RebalancePhase, TraceEvent};
 use ananke_raft::steps::{Map, Set};
+
+use super::MOVE_BOUND;
 
 /// Where the change of a move is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +105,8 @@ pub struct Cap {
     at_once: usize,
     /// Each node in office, with its term.
     offices: Map<u64, u64>,
+    /// When each node last took office.
+    since: Map<u64, Instant>,
     moves: Vec<Move>,
     /// Whether the latest configuration that a server traced for a range is joint.
     joint: Map<(u64, u64), bool>,
@@ -112,6 +123,7 @@ impl Cap {
         Self {
             at_once,
             offices: Map::new(),
+            since: Map::new(),
             moves: Vec::new(),
             joint: Map::new(),
             most: 0,
@@ -129,6 +141,7 @@ impl Cap {
                     self.leaves_office(node, false);
                     if *began {
                         self.offices.insert(node, *term);
+                        self.since.insert(node, record.at);
                     }
                 }
             }
@@ -147,6 +160,9 @@ impl Cap {
                     self.said(node, (*range, *from, *to), *phase);
                     self.count(record.at, node);
                     self.count_all(record.at);
+                    if *phase == RebalancePhase::Began {
+                        self.count_alone(record.at, node);
+                    }
                 }
             }
             TraceEvent::RaftChangeAccepted {
@@ -355,6 +371,26 @@ impl Cap {
             open.left_behind = crashed;
         }
         self.drop_the_ended();
+    }
+
+    /// Asks the office of `node`, which has just begun a move, for what one office may have in all, if it
+    /// lasts alone and is young enough to have heard of all that goes on.
+    // D-NNN
+    fn count_alone(&mut self, at: Instant, node: u64) {
+        let since = self.since.get(&node).copied();
+        let Some(since) = since.filter(|since| at.duration_since(*since) < MOVE_BOUND) else {
+            return;
+        };
+        let under_way = self.moves.iter().filter(|open| open.counts());
+        let ranges: Set<u64> = under_way.map(|open| open.range).collect();
+        if self.offices.len() == 1 && ranges.len() > self.at_once && self.broken.is_none() {
+            self.broken = Some(format!(
+                "at {at:?} the rebalancer on node {node}, alone in office since {since:?}, begins a move \
+                 with which {} are under way, and {} are allowed: ranges {ranges:?}",
+                ranges.len(),
+                self.at_once,
+            ));
+        }
     }
 
     /// Counts what the cluster has under way. A range has one change at a time.
