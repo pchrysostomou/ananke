@@ -1061,8 +1061,10 @@ impl Grown {
     /// Whether the rebalancer of node `by` has to have read at `at` that the node is to go. Its own
     /// node's replica of range 0 has applied the command by then, and it is one minimum election timeout
     /// later, or a second round has asked since: the first one that asks may have read before. On one of
-    /// 1,000 seeds that replica was 147 ms behind the first (seed 881, 52179346992). One that says nothing
-    /// of the command counts as if it had applied it within the bound on a move.
+    /// 1,000 seeds that replica was 147 ms behind the first (seed 881, 52179346992). It leads range 0, so
+    /// it is behind by no more than two minimum election timeouts, from the beginning of its office where
+    /// that came after the command. A replica that has applied the command later than that, or says
+    /// nothing of it, counts as if it had applied it then.
     // PROPOSED(D-NNN)
     fn knew(&self, by: u64, at: Instant) -> bool {
         let Some(gone) = self.gone else {
@@ -1073,12 +1075,16 @@ impl Grown {
             let on = record.node.map(|node| u64::from(node.get()));
             record.at >= gone.at && on == Some(by) && record.event == command
         });
-        let latest = gone.at + MOVE_BOUND;
+        let ticks = u32::try_from(RaftConfig::default().election_ticks.0).expect("small");
+        let mut offices = self.offices().into_iter().rev();
+        let office = offices.find(|office| office.node == by && office.began <= at);
+        let bound = gone.at + MOVE_BOUND;
+        let latest = office.map(|office| office.began.max(gone.at) + TICK * ticks * 2);
+        let latest = latest.map_or(bound, |latest| latest.min(bound));
         let applied = applied.map_or(latest, |record| record.at.min(latest));
         if applied > at {
             return false;
         }
-        let ticks = u32::try_from(RaftConfig::default().election_ticks.0).expect("small");
         let asked = |round: &Round| round.by == by && (applied..=at).contains(&round.at);
         at > applied + TICK * ticks || self.rounds().iter().filter(|round| asked(round)).count() > 1
     }
@@ -1090,8 +1096,10 @@ impl Grown {
     ///   register before the command can no longer go on. A rebalancer reads its own node's replica,
     ///   which can apply the command later than the first one.
     /// - The word comes once from each office at most, and the last one says it.
-    /// - No range names the node at the first word, and it holds no replica: what was removed is
-    ///   deleted too.
+    /// - No range names the node at the first word, and it holds no replica at that moment: what was
+    ///   removed is deleted too.
+    /// - No change of voters that brings the node a replica is in flight at the first word, however it
+    ///   ends.
     /// - It is given nothing after that.
     ///
     /// # Errors
@@ -1146,15 +1154,28 @@ impl Grown {
                 "{gone:?} is called empty and votes on {range}: {voters:?}"
             ));
         }
-        // A placeholder is no replica: a node that was away can still ask here for a vote.
+        let mut taken = BTreeMap::new();
+        for record in self.records.iter().filter(|record| record.at <= at) {
+            if let TraceEvent::RaftChangeAccepted { range, voters, .. } = &record.event {
+                taken.insert(*range, voters);
+            }
+        }
+        let in_flight = self.changes().in_flight(at);
+        let mut comes = taken.iter().filter(|(_, voters)| voters.contains(&node));
+        if let Some((range, voters)) = comes.find(|(range, _)| in_flight.contains_key(range)) {
+            return Err(format!(
+                "{gone:?} is called empty at {at:?} and {range} is on its way to {voters:?}"
+            ));
+        }
+        // A placeholder is no replica: a node that was away can still ask here for a vote. What the node
+        // holds at the word is what it held before it, whichever record of its own comes next.
         let mut holds = BTreeSet::new();
-        let there = self.records.iter();
-        let there = there.filter(|record| {
+        let mut called = false;
+        for record in &self.records {
             let on = record.node.map(|on| u64::from(on.get()));
-            on == Some(node)
-        });
-        for record in there {
+            called |= matches!(record.event, TraceEvent::NodeDrained { .. });
             match &record.event {
+                _ if on != Some(node) => {}
                 TraceEvent::RangeCreated { range, .. } => {
                     holds.insert(*range);
                 }
@@ -1166,7 +1187,7 @@ impl Grown {
                 }
                 _ => {}
             }
-            if record.at >= at && !holds.is_empty() {
+            if called && !holds.is_empty() {
                 return Err(format!(
                     "{gone:?} is called empty at {at:?} and holds {holds:?}"
                 ));
@@ -1200,6 +1221,8 @@ impl Grown {
     ///   nothing to do for it first. Two rounds after the change was over, done or not, it waits again
     ///   if it still has such a replica. A change that the leader gave up is over, and one that is
     ///   never over fails [`Changes::verdict`].
+    /// - The range that moves is one of them as it was before the move. So a healthy replica of a range
+    ///   that has a quarantined one does not go first either, also where no other range has one.
     /// - No user range names such a node at the end.
     ///
     /// It gives how long after the return the last such replica was off.
@@ -1282,15 +1305,14 @@ impl Grown {
                 TraceEvent::RebalanceMove {
                     range, from, phase, ..
                 } => {
-                    touched.insert(*range, record.at);
                     if *phase != RebalancePhase::Began {
+                        touched.insert(*range, record.at);
                         open.remove(range);
                         if *phase == RebalancePhase::Done && is_lost(from) {
                             last = last.max(record.at);
                         }
                         continue;
                     }
-                    open.insert(*range);
                     let has = if is_lost(from) {
                         quarantined(&held[range].1)
                     } else {
@@ -1310,6 +1332,8 @@ impl Grown {
                             record.at
                         ));
                     }
+                    touched.insert(*range, record.at);
+                    open.insert(*range);
                 }
                 _ => {}
             }
@@ -1510,6 +1534,101 @@ mod tests {
         for (ms, knew) in [(4_100, false), (4_101, true)] {
             assert_eq!(unsaid.knew(1, after(ms)), knew, "{ms} ms, not a word");
         }
+        // Nobody who has the office is as far behind as that, whether it began before the command or
+        // after it, and whether its replica applies the command far too late or never.
+        for (began, own, latest) in [
+            (2_000, 3_000, 200),
+            (4_000, 3_000, 1_200),
+            (6_900, 9_000, 4_000),
+        ] {
+            let began = Instant::ZERO + Duration::from_millis(began);
+            let office = on(
+                1,
+                began,
+                TraceEvent::RebalancerOffice {
+                    term: 1,
+                    began: true,
+                },
+            );
+            let mut records = vec![applied(2, 0), office, applied(1, own)];
+            records.sort_by_key(|record| record.at);
+            let behind = drained(command, records);
+            for (ms, knew) in [(latest + 100, false), (latest + 101, true)] {
+                assert_eq!(behind.knew(1, after(ms)), knew, "{ms} ms, too far behind");
+            }
+        }
+    }
+
+    /// Node 4 has a replica of range 3 until `removed`, is to go from 1 s on, and is called empty at 5 s.
+    /// The word is false where the replica is still there then, also where its removal is the next that
+    /// the node says. It is false as well where a leader has taken a change that brings the node a replica
+    /// and that is not over, also where the leader gives it up later.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_node_is_not_empty_while_it_holds_a_replica_or_a_change_can_bring_one() {
+        let after = |ms: u64| Instant::ZERO + Duration::from_millis(ms);
+        let says = |removed: u64, over: u64| {
+            let on = |ms: u64, node: u8, event: TraceEvent| TraceRecord {
+                at: after(ms),
+                decided: after(ms),
+                node: Some(NodeId::new(node.into())),
+                event,
+            };
+            let holds = |ranges: &[u64]| TraceEvent::RangesRestated {
+                ranges: ranges.to_vec(),
+                run: 0,
+            };
+            let comes = TraceEvent::RaftChangeAccepted {
+                range: 3,
+                voters: vec![1, 2, 4],
+                applied: 9,
+                term: 1,
+            };
+            let given_up = TraceEvent::RaftChangeGivenUp {
+                range: 3,
+                voters: vec![1, 2, 4],
+                silent: 4,
+                term: 1,
+            };
+            let office = TraceEvent::RebalancerOffice {
+                term: 1,
+                began: true,
+            };
+            let mut records = vec![
+                on(100, 1, office),
+                on(200, 4, holds(&[3])),
+                on(removed, 4, holds(&[])),
+                on(4_000, 2, comes),
+                on(over, 2, given_up),
+                on(5_000, 1, TraceEvent::NodeDrained { node: 4 }),
+            ];
+            records.sort_by_key(|record| record.at);
+            drained(after(1_000), records).emptied()
+        };
+        assert_eq!(says(3_000, 4_900), Ok(Some(after(5_000))));
+        for (removed, over, why) in [
+            (5_100, 4_900, "and holds {3}"),
+            (3_000, 5_100, "and 3 is on its way to [1, 2, 4]"),
+        ] {
+            let said = says(removed, over).expect_err(why);
+            assert!(said.ends_with(why), "{why}: {said}");
+        }
+    }
+
+    /// Range 3 is the only one with a quarantined replica, and it is its healthy one that moves.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_healthy_replica_does_not_go_before_the_quarantined_one_of_its_range() {
+        let healthy = TraceEvent::RebalanceMove {
+            range: 3,
+            from: 1,
+            to: 5,
+            phase: RebalancePhase::Began,
+        };
+        let said = with_a_lost_store(&[(3_000, healthy)], 2_700);
+        let said = said.expect_err("range 3 waits");
+        let named = said.starts_with("range 3 goes from node 1") && said.contains("range 3 waits");
+        assert!(named, "{said}");
     }
 
     /// What the check of the lost stores says of a run in which node 2 lost its store. Range 3 has a
