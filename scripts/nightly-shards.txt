@@ -34,8 +34,9 @@
 #
 # How a row was weighed belongs in the decision that adds the row. The notes that stood here before
 # D-206 were about weights and shards that are gone: git show e6c0737:scripts/nightly-shards.txt
-# shard 1: 10955.9 cpu s
+# shard 1: 13958.7 cpu s
 1	node	7818.6	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
+1	balance	3002.8	what_was_on_a_lost_store_is_replaced_before_anything_is_evened_out	1
 1	split	897.4	a_client_sent_to_a_node_with_no_replica_completes_elsewhere_once_and_never_goes_back	3
 1	node	646.1	the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node	6
 1	merge	512.2	a_change_of_ls_voters_is_refused_from_the_proposal_of_the_merge_on	3
@@ -54,8 +55,9 @@
 1	raft	0.3	seed_21_a_refused_followers_zero_opens_no_window	5
 1	raft	0.2	seed_5909_which_the_nightly_found_stays_green	1
 1	node	0.1	seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_the_entry	5
-# shard 2: 10955.9 cpu s
+# shard 2: 13515.9 cpu s
 2	ranges	5941.5	a_range_that_comes_back_removes_no_key_of_its_right_half	4
+2	balance	2560.0	a_new_office_calls_no_node_empty_while_a_move_to_it_may_be_under_way	2
 2	silent	1282.7	a_range_whose_new_server_is_down_moves_elsewhere_and_splits	1
 2	node	1025.2	a_leader_that_shares_one_snapshot_directory_is_caught_on_the_node	6
 2	merge_coordinated	745.9	a_late_copy_of_the_subsume_freezes_the_right_range_until_its_leader_asks	5
@@ -74,8 +76,9 @@
 2	reseed	0.4	seed_0_a_crash_inside_the_write_that_ends_a_reseed_refuses_the_node_by_its_marker	3
 2	raft	0.2	seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark	1
 2	node	0.1	the_first_violation_print_cuts_a_verdict_on_a_character_boundary	6
-# shard 3: 10955.9 cpu s
+# shard 3: 13375.4 cpu s
 3	node	5791.0	a_leader_that_trusts_the_clock_is_caught_on_the_node	1
+3	balance	2419.5	a_node_that_is_to_go_is_emptied_although_a_leader_crashes	6
 3	lease	1316.9	a_leader_that_counts_an_answer_to_an_earlier_office_is_caught_on_the_node	6
 3	ranges	1027.2	every_seed_passes_on_the_correct_node	5
 3	merge_coordinated	757.5	a_late_copy_of_the_begin_begins_an_attempt_that_ends	5
@@ -96,8 +99,9 @@
 3	shard	0.4	seed_1032_a_retry_another_split_left_outside_its_range_is_answered_truly	6
 3	raft	0.2	seed_7381_which_the_first_nightly_found_stays_green	6
 3	node	0.1	the_nodes_arms_aim_at_every_range_and_not_at_one	4
-# shard 4: 10955.9 cpu s
+# shard 4: 13016.8 cpu s
 4	shard	5735.7	every_seed_passes_on_the_correct_sharded_sweep	1
+4	balance	2060.9	a_node_that_is_to_go_is_emptied	3
 4	node	1336.7	a_learner_that_replays_a_split_deletes_the_right_half_and_makes_none	3
 4	merge	1049.3	a_node_that_crashes_as_a_range_is_frozen_comes_back_with_what_it_wrote	4
 4	ranges	787.3	a_range_that_comes_back_by_its_log_harms_its_right_half	5
@@ -118,9 +122,10 @@
 4	shard	0.4	seed_1248_a_retry_answered_done_is_read_on_the_askers_clock	6
 4	raft	0.2	the_membership_scenario_has_byte_identical_traces_for_one_seed	3
 4	ranges	0.1	a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it	2
-# shard 5: 10955.9 cpu s
+# shard 5: 12073.2 cpu s
 5	node	5683.6	a_server_that_installs_without_current_last_is_caught_on_the_node	3
 5	merge_coordinated	1345.6	the_leader_of_a_frozen_range_asks_the_left_range_where_its_node_has_no_record	3
+5	ranges	1117.3	a_range_on_two_lost_stores_gets_a_voter_that_its_leader_has_to_look_up	5
 5	split	1083.9	a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_write_takes_effect_once	2
 5	split	813.5	a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write	4
 5	balance	543.5	the_work_goes_on_when_range_0s_leader_crashes	1
@@ -140,9 +145,10 @@
 5	shard	0.4	seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken	5
 5	ranges	0.2	a_core_that_asks_for_a_snapshot_action_fails_the_run	6
 5	ranges	0.1	a_node_holds_four_ranges_from_its_configuration_and_every_one_of_them_runs	2
-# shard 6: 10955.9 cpu s
+# shard 6: 12027.3 cpu s
 6	node	5674.1	a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node	1
 6	split	1377.9	a_right_half_outlives_a_deletion_and_the_store_of_the_node_that_split_first	4
+6	balance	1071.4	a_range_with_two_replicas_on_lost_stores_goes_before_one_with_one	1
 6	merge	1061.5	a_node_that_crashes_as_a_merge_is_given_up_comes_back_with_what_it_wrote	5
 6	ranges	798.9	a_lost_voters_leader_is_told_that_it_can_confirm_no_read	3
 6	node	565.1	a_server_whose_adoption_is_as_built_is_not_re_asserted_on_the_node_yet	6
@@ -162,12 +168,13 @@
 6	raft	0.3	seed_385_which_a_local_ten_thousand_seed_run_found_stays_green	3
 6	ranges	0.2	a_seed_replays_to_the_same_trace	2
 6	ranges	0.1	a_ranges_replicas_are_created_with_one_descriptor_and_created_once	2
-# shard 7: 10955.9 cpu s
+# shard 7: 11594.8 cpu s
 7	engine	4128.2	an_install_in_two_switches_is_caught	1
 7	ranges	1871.4	a_node_that_leaves_a_refused_reads_registration_behind_is_caught	5
 7	node	1273.6	a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told	3
 7	raft	1019.7	a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_is_caught	3
 7	lease	713.6	a_server_that_stood_still_and_counts_old_ticks_is_caught_on_the_node	2
+7	balance	638.9	a_rebalancer_that_ignores_drains_is_caught	5
 7	balance	523.6	a_hand_over_that_comes_to_nothing_holds_up_nobody	3
 7	lease	399.5	a_group_whose_first_append_comes_late_commits_on_the_node	4
 7	split	315.7	a_lookup_a_node_with_no_replica_of_the_system_range_refuses_goes_on_to_the_next_server	3
@@ -202,12 +209,13 @@
 8	node	33.2	the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed	5
 8	raft	10.0	the_incremental_checker_agrees_with_the_fold_over_the_whole_trace	3
 8	node	6.5	a_server_that_sends_before_it_persists_is_caught_on_the_node	4
-# shard 9: 10955.9 cpu s
+# shard 9: 11578.6 cpu s
 9	ranges	3691.0	a_range_that_comes_back_leaves_no_key_outside_every_range	5
 9	raft	1906.2	a_server_whose_adoption_is_as_built_is_caught	6
 9	ranges	1398.5	an_install_keeps_the_keys_whose_deletes_wait_on_its_node	1
 9	merge	1094.8	a_node_that_crashes_as_a_range_is_freed_comes_back_with_what_it_wrote	3
 9	left_out	824.8	a_change_whose_leader_is_gone_is_finished_by_the_voter_that_leaves	6
+9	balance	622.7	a_rebalancer_that_ignores_quarantine_is_caught	2
 9	node	561.4	a_server_whose_refusal_is_not_durable_is_not_re_asserted_on_the_node_yet	4
 9	ranges	458.0	a_node_that_starts_again_on_a_new_store_votes_in_no_range_it_lost	5
 9	split	313.6	a_late_copy_where_the_apply_ignores_span_takes_effect_again	3
