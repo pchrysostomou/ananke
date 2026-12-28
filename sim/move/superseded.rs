@@ -247,7 +247,7 @@ impl CutOffLeader {
             .find(|record| {
                 matches!(&record.event, TraceEvent::MessageSent { from, payload, .. }
                 if *from == server_addr(OUTGOING)
-                    && CollectionRead::decode(payload.clone()).is_ok_and(|read| {
+                    && CollectionRead::decode(payload.bytes().clone()).is_ok_and(|read| {
                         matches!(read.request.command, Command::Lookup { key }
                             if Some(&key) == start.as_ref())
                     }))

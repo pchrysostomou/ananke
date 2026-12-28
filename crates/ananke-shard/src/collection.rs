@@ -27,11 +27,12 @@ use std::time::Duration;
 use ananke_env::{CollectionRefusal, Environment, File, FileSystem, Instant, OpenOptions, Socket};
 use ananke_raft::apply::{Command, Outcome, user_key_of};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::{Raft, Role, ServerId, Term};
+use ananke_raft::{Index, Raft, Role, ServerId, Term};
 use bytes::Bytes;
 
 use crate::client::{CollectionRead, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use crate::open_splits;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::round::Cores;
@@ -178,6 +179,10 @@ pub struct RemovalProof {
     /// ([`TraceEvent::RangeCollectionAnswered`](ananke_env::TraceEvent)).
     // D-211
     pub(crate) seq: u64,
+    /// The index and the term of each entry of the range that the answer named as an open split's
+    /// (SHARD.md §5). One that the replica holds and has not applied goes before the deletion.
+    // D-262
+    pub(crate) open: Vec<(Index, Term)>,
 }
 
 /// On what the `snapshot` task deletes a replica, whose core is held.
@@ -312,8 +317,8 @@ pub(crate) fn refusal(core: &Raft, read: &CollectionRead) -> Option<CollectionRe
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mark {
     /// The generation of the answer that told the node it was out. No state of the range from
-    /// below it is taken again. `u64::MAX` stands for *never*: the range has ended. A generation
-    /// grows by one at a time and does not come there.
+    /// below it is taken again. At [`NEVER`] none is: the range has ended. A generation grows by one
+    /// at a time and does not come there.
     pub(crate) excluded_at: u64,
     /// The last term that the replica stood in.
     pub(crate) term: Term,
@@ -321,7 +326,18 @@ pub(crate) struct Mark {
     pub(crate) vote: Option<ServerId>,
 }
 
+/// The generation of a mark that refuses every state: the range has ended, as one that a merge took
+/// in, and no node makes a replica of it again (SHARD.md §6).
+// D-260: one way to take a replica off a node.
+pub(crate) const NEVER: u64 = u64::MAX;
+
 impl Mark {
+    /// Whether the range has ended for good.
+    // D-260: one way to take a replica off a node.
+    pub(crate) fn never(self) -> bool {
+        self.excluded_at == NEVER
+    }
+
     /// What two marks of one range say together: the later removal, and the later term with the
     /// vote given in it. In one term a vote counts over none. Neither number goes down.
     // D-211
@@ -355,6 +371,14 @@ impl Marks {
     /// The mark of `range`, where this node has collected a replica of it.
     pub(crate) fn of(&self, range: RangeId) -> Option<Mark> {
         lock(&self.0).get(&range).copied()
+    }
+
+    /// Whether `range` has ended for good on this node, as one that a merge took in. No message of
+    /// it is answered and no chunk of it is staged. Where the merge has not applied yet its leader
+    /// goes on, and still writes to this node.
+    // D-260: one way to take a replica off a node.
+    pub(crate) fn ended(&self, range: RangeId) -> bool {
+        self.of(range).is_some_and(Mark::never)
     }
 
     /// Every marked range with the generation of its mark, in order of the ranges: what a start
@@ -582,15 +606,19 @@ pub(crate) fn read_mark(base: &Path, name: &OsStr) -> io::Result<Option<(RangeId
 impl Candidate {
     /// The proof that the range dropped this replica, where `answer`, the descriptor its
     /// leader confirmed, is one: it is of the replica's range, its voters leave the node out,
-    /// and it is of a later generation than the descriptor the replica applied, or that very
-    /// descriptor, span, state and voters.
+    /// and it is of a later generation than the descriptor the replica applied, or it has that
+    /// descriptor's generation, span and voters.
     ///
-    /// A later generation meets a replica that missed its removal. An equal descriptor meets
-    /// one that has nothing left to hear, and no later generation need ever come: a replica
+    /// A later generation meets a replica that missed its removal. The same one meets a
+    /// replica that has nothing left to hear, and no later generation need ever come: one
     /// that applied its own removal, as the leader that drove it does, or a learner whose
     /// change was abandoned after its install. An answer of an earlier generation is behind
     /// what the replica applied and proves nothing, and neither does one of the same
-    /// generation that differs in anything.
+    /// generation with another span or other voters.
+    ///
+    /// The state does not count. Within one generation only the entries of a merge move it, and
+    /// they change no voter. A node that applied its removal while the range was frozen holds
+    /// the replica as frozen, and hears of no thaw.
     ///
     /// Without the leader's refusal ([`refusal`]) neither would do. A learner being added
     /// holds a descriptor that leaves it out from its install until `C_new` applies, and the
@@ -598,15 +626,23 @@ impl Candidate {
     ///
     /// `seq` is the number of the question that `answer` came for.
     // D-166
+    // D-259: the state does not count.
     fn exclusion(&self, answer: &RangeDescriptor, seq: u64) -> Option<RemovalProof> {
         let own = &self.descriptor;
+        let same = (
+            answer.generation,
+            &answer.start,
+            &answer.end,
+            &answer.voters,
+        ) == (own.generation, &own.start, &own.end, &own.voters);
         (answer.range == own.range
             && !answer.voters.contains(&self.node)
-            && (answer.generation > own.generation || answer == own))
+            && (answer.generation > own.generation || same))
             .then(|| RemovalProof {
                 candidate: self.clone(),
                 excluded_at: answer.generation,
                 seq,
+                open: Vec::new(),
             })
     }
 }
@@ -728,6 +764,8 @@ impl Queries {
         let Reply::Outcome(Outcome::Value(Some(bytes))) = answered.response.reply else {
             return None;
         };
+        // D-262
+        let (bytes, open) = open_splits::answered(bytes).ok()?;
         let descriptor = RangeDescriptor::decode(bytes).ok()?;
         if descriptor.range != query.candidate.descriptor.range {
             return None;
@@ -738,7 +776,7 @@ impl Queries {
             return query
                 .candidate
                 .exclusion(&descriptor, seq)
-                .map(Observed::Proof);
+                .map(|proof| Observed::Proof(RemovalProof { open, ..proof }));
         }
         if !descriptor.contains(&query.candidate.descriptor.start) {
             return None;
@@ -1374,7 +1412,7 @@ mod tests {
     /// descriptor and no other of its generation. An earlier generation, another range's
     /// descriptor and one that names the node prove nothing to either.
     #[test]
-    fn a_later_exclusion_or_the_replicas_own_descriptor_in_full_proves_its_removal() {
+    fn a_later_exclusion_or_the_replicas_own_descriptor_in_any_state_proves_its_removal() {
         let missed = candidate();
         let at = |generation: u64, voters: [u64; 3]| RangeDescriptor {
             generation,
@@ -1390,6 +1428,7 @@ mod tests {
                 candidate: of.clone(),
                 excluded_at,
                 seq: 18,
+                open: Vec::new(),
             })
         };
 
@@ -1425,32 +1464,44 @@ mod tests {
                         ..at(4, [1, 2, 4])
                     },
                 ),
-                (
-                    "one generation, another state",
-                    RangeDescriptor {
-                        state: RangeState::Subsumed {
-                            into: 1,
-                            into_start: user_key(b""),
-                            begun: 9,
-                            index: 12,
-                        },
-                        ..at(4, [1, 2, 4])
-                    },
-                ),
             ] {
                 assert_eq!(replica.exclusion(&answer, 18), None, "{what}");
             }
         }
-        assert_eq!(
-            applied.exclusion(&applied.descriptor, 18),
-            proof(&applied, 4),
-            "its own descriptor in full"
-        );
-        assert_eq!(
-            missed.exclusion(&applied.descriptor, 18),
-            None,
-            "the generation it holds, without the node it still names"
-        );
+        let frozen = Candidate {
+            descriptor: RangeDescriptor {
+                state: RangeState::Subsumed {
+                    into: 1,
+                    into_start: user_key(b""),
+                    begun: 9,
+                    index: 12,
+                },
+                ..applied.descriptor.clone()
+            },
+            ..applied.clone()
+        };
+        for (what, replica, answer) in [
+            ("its own descriptor", &applied, &applied),
+            (
+                "it left the frozen range, which is live now",
+                &frozen,
+                &applied,
+            ),
+            ("the range is frozen now", &applied, &frozen),
+        ] {
+            assert_eq!(
+                replica.exclusion(&answer.descriptor, 18),
+                proof(replica, 4),
+                "{what}"
+            );
+        }
+        for answer in [&applied, &frozen] {
+            assert_eq!(
+                missed.exclusion(&answer.descriptor, 18),
+                None,
+                "the generation it holds, without the node it still names"
+            );
+        }
     }
 
     #[test]

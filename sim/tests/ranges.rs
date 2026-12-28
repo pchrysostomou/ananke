@@ -338,16 +338,16 @@ fn no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server() {
         if let TraceEvent::MessageSent { payload, .. } = &record.event {
             // A client's packet is neither: it carries its range in the envelope
             // this slice added, and is told from a frame by its first byte.
-            if ananke_shard::is_ranged(payload) {
+            if ananke_shard::is_ranged(payload.bytes()) {
                 continue;
             }
             payloads += 1;
             assert!(
-                ananke_raft::message::Frame::decode(payload.clone()).is_err(),
+                ananke_raft::message::Frame::decode(payload.bytes().clone()).is_err(),
                 "a batch frame parses as a one-group frame: {payload:?}"
             );
             assert!(
-                ananke_shard::decode(payload).is_ok(),
+                ananke_shard::decode(payload.bytes()).is_ok(),
                 "a frame this node sent is not a batch frame: {payload:?}"
             );
         }
@@ -375,8 +375,10 @@ fn no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server() {
         let put = records
             .iter_mut()
             .find_map(|record| match &mut record.event {
-                TraceEvent::MessageSent { payload: sent, .. } if !ananke_shard::is_ranged(sent) => {
-                    *sent = payload.clone();
+                TraceEvent::MessageSent { payload: sent, .. }
+                    if !ananke_shard::is_ranged(sent.bytes()) =>
+                {
+                    *sent = payload.clone().into();
                     Some(())
                 }
                 _ => None,
@@ -392,7 +394,7 @@ fn no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server() {
                 variants,
                 policy,
                 header: header.clone(),
-                records,
+                records: records.into(),
                 last_heal,
                 ended,
                 isolations: isolations.clone(),
@@ -481,7 +483,7 @@ fn a_ranges_replicas_are_created_with_one_descriptor_and_created_once() {
             variants,
             policy,
             header: header.clone(),
-            records,
+            records: records.into(),
             last_heal,
             ended,
             isolations: isolations.clone(),
@@ -1844,6 +1846,7 @@ fn before_d_214() -> RangeVariants {
     RangeVariants::of(&[
         RangeVariant::SplitIgnoresHeldRightHalf,
         RangeVariant::PlaceholderNeverVotes,
+        RangeVariant::OpenSplitsUnnamed,
     ])
 }
 

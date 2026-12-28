@@ -579,7 +579,7 @@ pub(super) fn told_by_a_snapshot_alone(
                 to: target,
                 payload,
                 ..
-            } if *target == server_addr(to) && brings_a_configuration(payload, range) => {
+            } if *target == server_addr(to) && brings_a_configuration(payload.bytes(), range) => {
                 carrying.insert(*id);
             }
             TraceEvent::MessageDelivered { id, .. } if at >= from && carrying.contains(id) => {
@@ -596,11 +596,13 @@ pub(super) fn told_by_a_snapshot_alone(
 /// Whether an append of `range` in `payload` has an entry with a configuration.
 // D-223
 fn brings_a_configuration(payload: &Bytes, range: u64) -> bool {
-    messages_of(payload).iter().any(|(of, message)| {
-        *of == range
-            && matches!(message, Message::AppendEntries { entries, .. }
+    messages_of(&payload.clone().into())
+        .iter()
+        .any(|(of, message)| {
+            *of == range
+                && matches!(message, Message::AppendEntries { entries, .. }
                 if entries.iter().any(|entry| matches!(entry.payload, Payload::Config(_))))
-    })
+        })
 }
 
 /// Whether `record` is node `id`'s.
@@ -1035,11 +1037,11 @@ impl Cut {
                 }
                 TraceEvent::MessageSent {
                     id, to, payload, ..
-                } if *to == holder && names_the_leader(payload) => {
+                } if *to == holder && names_the_leader(payload.bytes()) => {
                     addresses.insert(*id);
                 }
                 TraceEvent::MessageSent { from, payload, .. }
-                    if *from == holder && asks_for(payload, LEADER) =>
+                    if *from == holder && asks_for(payload.bytes(), LEADER) =>
                 {
                     traffic.lookups += inside;
                 }
@@ -2033,7 +2035,7 @@ impl ThreeStreams {
         let records = &self.records[self.from..];
         if records.iter().any(|record| {
             matches!(&record.event, TraceEvent::MessageSent { to, payload, .. }
-                if *to == server_addr(HOLDER) && names_the_leader(payload))
+                if *to == server_addr(HOLDER) && names_the_leader(payload.bytes()))
         }) {
             return Err(format!("seed {seed}: range 0 told node 5 where node 4 is"));
         }

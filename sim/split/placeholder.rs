@@ -88,6 +88,9 @@ pub struct Stood {
     pub stays: u64,
     /// R's leader before, which crashed: its store was lost, or it stands second.
     pub crashed: u64,
+    /// Whether the driver took the store of the one that crashed. Every other store is the run's
+    /// to keep: nothing is wrong with any disk here but what a crash tears.
+    pub taken: bool,
     /// The right half's id.
     pub right: u64,
     /// The place among the records of the crash.
@@ -103,13 +106,59 @@ fn on(record: &TraceRecord, node: u64) -> bool {
 }
 
 impl Stood {
-    /// Every check of the run, to its end.
+    /// Every check of the run, to its end, and that no server gave a store up that the driver left
+    /// alone. A server that comes back without its ranges makes these runs show nothing.
     ///
     /// # Errors
     ///
     /// The first violation, with the seed.
+    // D-266: a crash alone never costs a store.
     pub fn check(&self) -> Result<(), String> {
-        checked(self.seed, &self.records)
+        checked(self.seed, &self.records)?;
+        for record in &self.records {
+            if let TraceEvent::RaftRefused { server, reason } = &record.event
+                && !(self.taken && *server == self.crashed)
+            {
+                let seed = self.seed;
+                return Err(format!(
+                    "seed {seed}: a crash cost server {server} its store: {reason}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The moment that the first night of ananke#422 found, on the node that crashed. The last
+    /// record of a memtable had no sync yet when its table was written. The flush synced the log
+    /// through it before the manifest named it, and the crash came before another sync. The
+    /// number of that record, or `None` where the crash met another moment. A correct server
+    /// writes without a sync only where it ends the record of an open split
+    /// (`open_splits::close`), so it is the end of a split.
+    // D-266: the log is synced through what a manifest names as flushed.
+    #[must_use]
+    pub fn flushed_the_end_of_a_split(&self) -> Option<u64> {
+        let before = self.records[..self.from].iter();
+        let before = before.filter(|record| on(record, self.crashed));
+        let before: Vec<_> = before.map(|record| &record.event).collect();
+        // Through which record the log is synced after the first `count` events.
+        let synced = |count: usize| {
+            let mut last = before[..count].iter().rev();
+            last.find_map(|event| match event {
+                TraceEvent::WalSynced { up_to, .. } => Some(*up_to),
+                _ => None,
+            })
+        };
+        let named = |event: &TraceEvent| match event {
+            TraceEvent::ManifestWritten { flushed_seq, .. } => Some(*flushed_seq),
+            _ => None,
+        };
+        let end = before.iter().rev().find_map(|event| named(event))?;
+        let manifest = before.iter().position(|event| named(event) == Some(end))?;
+        let table = before[..manifest].iter().rposition(
+            |event| matches!(event, TraceEvent::SstWritten { max_seq, .. } if *max_seq == end),
+        )?;
+        let own = synced(table) < Some(end) && synced(manifest) == Some(end);
+        (own && synced(before.len()) == Some(end)).then_some(end)
     }
 
     /// That `x`'s P passed the split by a snapshot, and that `x` had nothing of R but what a
@@ -234,7 +283,7 @@ impl Stood {
                 TraceEvent::MessageSent {
                     id, to, payload, ..
                 } if *to == client_addr(1) => {
-                    if let Ok(answer) = RangedResponse::decode(payload.clone())
+                    if let Ok(answer) = RangedResponse::decode(payload.bytes().clone())
                         && matches!(answer.response.reply, Reply::Outcome(_))
                         && proposed.contains(&answer.response.seq)
                     {
@@ -329,16 +378,23 @@ fn lost_and_behind(seed: u64, variants: RangeVariants, of: Shape) -> Stood {
         let _ = ananke_shard::server::run(env, config).await;
     });
     sim.run_for(AFTER_THE_LOSS);
-    stood(&sim, report, (lost, right, from), x)
+    stood(&sim, report, (lost, right, from), x, true)
 }
 
-fn stood(sim: &Sim, report: Report, (crashed, right, from): (u64, u64, usize), x: u64) -> Stood {
+fn stood(
+    sim: &Sim,
+    report: Report,
+    (crashed, right, from): (u64, u64, usize),
+    x: u64,
+    taken: bool,
+) -> Stood {
     let stays = (1..NODES).find(|id| *id != x && *id != crashed);
     Stood {
         seed: report.seed,
         x,
         stays: stays.expect("three nodes had P"),
         crashed,
+        taken,
         right,
         from,
         records: sim.trace(),
@@ -427,5 +483,5 @@ pub fn run_two_candidates(seed: u64, variants: RangeVariants, between: Between) 
     sim.heal();
     sim.run_for(SETTLE);
     debug_assert_ne!(right, PARENT);
-    stood(&sim, report, (second, right, from), x)
+    stood(&sim, report, (second, right, from), x, false)
 }

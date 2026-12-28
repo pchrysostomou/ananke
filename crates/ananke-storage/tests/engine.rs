@@ -17,6 +17,9 @@ use ananke_storage::sst::{BLOCK_BYTES, SstWriter};
 use ananke_storage::{Engine, EngineConfig, EngineRecovery, Rejected, Value, wal};
 use bytes::Bytes;
 
+mod failing;
+use failing::FailingEnv;
+
 fn config(memtable_bytes: u64) -> EngineConfig {
     EngineConfig {
         dir: "/db".into(),
@@ -1044,6 +1047,145 @@ fn an_unsynced_write_is_durable_once_a_later_sync_or_the_close_covers_it() {
             assert_eq!(db.get(b"c").await.unwrap(), Some(b("3")));
         })
     });
+}
+
+/// Writes `bytes` bytes under `key`, and asks for a sync or for none.
+async fn write_one<E: Environment>(db: &Engine<E>, key: &str, bytes: usize, sync: bool) {
+    let mut batch = ananke_storage::WriteBatch::new();
+    batch.put(b(key), Bytes::from(vec![b'x'; bytes]));
+    db.write(batch, sync).await.unwrap();
+}
+
+/// A manifest names a write as flushed only once the log has synced it, also where the write
+/// asked for no sync: a crash would tear its record, and the next open would take that for
+/// damage. Where each write had its sync, a flush adds none.
+#[test]
+fn a_flush_syncs_the_log_through_its_memtable_before_its_manifest() {
+    let run = |variant: Variant, sync: bool| {
+        let mut sim = Sim::new(SimConfig::new(36));
+        let node = sim.add_node();
+        // Kept to the end of the run, for its close syncs too.
+        let _db = on_node(&mut sim, node, move |env| {
+            Box::pin(async move {
+                let mut c = config(200);
+                c.variant = variant;
+                let (db, _) = Engine::open(env.clone(), c).await.unwrap();
+                // Every few of them fill a memtable.
+                for i in 0..12 {
+                    write_one(&db, &format!("k{i}"), 40, sync).await;
+                }
+                env.clock().sleep(Duration::from_millis(1)).await;
+                db
+            })
+        });
+        // The syncs, and of each manifest that names a write what the log had synced by then.
+        let (mut syncs, mut synced, mut manifests) = (0, 0, Vec::new());
+        for record in sim.trace() {
+            match record.event {
+                TraceEvent::WalSynced { up_to, .. } => (syncs, synced) = (syncs + 1, up_to),
+                TraceEvent::ManifestWritten { flushed_seq, .. } if flushed_seq > 0 => {
+                    manifests.push((flushed_seq, synced));
+                }
+                _ => {}
+            }
+        }
+        assert!(manifests.len() > 2, "{manifests:?}");
+        (syncs, manifests)
+    };
+    let (syncs, manifests) = run(Variant::Correct, true);
+    assert_eq!(syncs, 12, "each write's own, and none for a flush");
+    assert!(manifests.iter().all(|(flushed, synced)| flushed <= synced));
+    let (syncs, manifests) = run(Variant::Correct, false);
+    assert!(syncs <= manifests.len(), "one for a flush, or fewer");
+    assert!(manifests.iter().all(|(flushed, synced)| flushed <= synced));
+    let (syncs, manifests) = run(Variant::FlushAheadOfTheLog, false);
+    assert_eq!(syncs, 0);
+    assert!(manifests.iter().all(|(flushed, synced)| flushed > synced));
+}
+
+/// A deletion and an install of spans raise the manifest's number to records of their own, which
+/// hold no write. No flush asks for these, so each is appended with a sync and waited for. Here
+/// every write had its sync already, and nothing else would bring one.
+#[test]
+fn a_deletion_and_an_install_of_a_span_sync_their_records_before_their_manifest() {
+    use ananke_storage::{SpanSource, WriteBatch};
+    let mut sim = Sim::new(SimConfig::new(38));
+    let node = sim.add_node();
+    // Kept to the end of the run, for its close syncs too.
+    let _db = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(1 << 20)).await.unwrap();
+            for key in ["a", "b", "c", "d"] {
+                write_one(&db, key, 40, true).await;
+            }
+            let deleted = db.delete_range(b("a")..b("b")).await.unwrap();
+            assert_eq!(deleted.seq, 5);
+            // An install that carries a repair takes two records.
+            let mut repair = WriteBatch::new();
+            repair.put(b("c"), b("repaired"));
+            let installed = db.install_spans(vec![b("b")..b("d")], SpanSource::empty(), repair);
+            assert_eq!(
+                (installed.seq(), installed.repair_seq()),
+                (Some(6), Some(7))
+            );
+            installed.await.unwrap();
+            db
+        })
+    });
+    // Of each manifest that names a record, what the log had synced by then.
+    let (mut synced, mut manifests) = (0, Vec::new());
+    for record in sim.trace() {
+        match record.event {
+            TraceEvent::WalSynced { up_to, .. } => synced = up_to,
+            TraceEvent::ManifestWritten { flushed_seq, .. } if flushed_seq > 0 => {
+                manifests.push((flushed_seq, synced));
+            }
+            _ => {}
+        }
+    }
+    for own in [5, 7] {
+        assert!(
+            manifests.iter().any(|(flushed, _)| *flushed == own),
+            "{manifests:?}"
+        );
+    }
+    let synced_first = |(flushed, synced): &(u64, u64)| flushed <= synced;
+    assert!(manifests.iter().all(synced_first), "{manifests:?}");
+}
+
+/// A sync of the log that fails is the end of the flush, as a manifest is that cannot be written:
+/// the flusher stops, no manifest names the table, and the memtables serve on.
+#[test]
+fn a_flush_whose_sync_of_the_log_fails_writes_no_manifest() {
+    let mut sim = Sim::new(SimConfig::new(37));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let env = FailingEnv::new(env);
+            let (db, _) = Engine::open(env.clone(), config(200)).await.unwrap();
+            env.fail_syncs(1);
+            // The second fills the memtable, and nothing is written after it.
+            for (key, bytes) in [("a", 40), ("b", 400)] {
+                write_one(&db, key, bytes, false).await;
+            }
+            env.clock().sleep(Duration::from_millis(1)).await;
+            for (key, bytes) in [("a", 40), ("b", 400)] {
+                let read = db.get(key.as_bytes()).await.unwrap();
+                assert_eq!(read, Some(Bytes::from(vec![b'x'; bytes])));
+            }
+            assert_eq!(db.manifest().flushed_seq, 0);
+        })
+    });
+    let (mut errors, mut manifests) = (Vec::new(), 0);
+    for record in sim.trace() {
+        match record.event {
+            TraceEvent::FlusherFailed { error } => errors.push(error),
+            TraceEvent::ManifestWritten { .. } => manifests += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(errors, ["the disk failed the sync"]);
+    assert_eq!(manifests, 1, "the empty store's own");
 }
 
 /// A checkpoint is a store of its own at the version it was taken: a fresh open on

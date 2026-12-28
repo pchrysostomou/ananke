@@ -198,7 +198,7 @@ impl SocketInner {
             id,
             from: self.local,
             to,
-            payload: msg.clone(),
+            payload: msg.clone().into(),
         });
         if let Some(dropped) = queue.push(id, msg) {
             emit(TraceEvent::MessageDropped {

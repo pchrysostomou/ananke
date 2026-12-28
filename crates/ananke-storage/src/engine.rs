@@ -11,11 +11,17 @@
 //! immutable and a fresh one takes its place.
 //!
 //! A flusher task takes immutable memtables oldest first. For each it writes an
-//! SSTable and syncs it, writes the next manifest listing the table and syncs it,
+//! SSTable and syncs it, sees that the log is synced through the memtable's last record,
+//! writes the next manifest listing the table and syncs it,
 //! points `CURRENT` at that manifest by rename and syncs the directory, and only then
 //! releases the memtable and deletes the log segments whose records the tables now
 //! hold. A crash anywhere before the switch leaves the old manifest in force and the
 //! new files as orphans, which recovery removes; the log still has the records.
+//! The log's sync is for a write that asked for none (D-024): the manifest says that the
+//! tables hold its record, and a crash could still tear it in the log. A torn record that
+//! the tables hold is what a damaged disk leaves, and `refuse_log_damage` refuses the store
+//! for it. So a crash alone never leaves one (D-266). A later write with a sync has mostly
+//! covered the record by then, and the flush asks for nothing.
 //! Reads consult the active memtable, the immutable ones newest first, then the
 //! tables newest first, and take the newest write of the key at or below the
 //! snapshot they read at (D-023). A [`Snapshot`] pins the versions it can see against
@@ -75,8 +81,10 @@
 //! the repair in with a switch after its own; [`Variant::RepairBeforeSwitch`], whose
 //! install puts the repair in with a switch before its own;
 //! [`Variant::CheckpointVersionPerSpan`], whose checkpoint of several spans copies
-//! each at its own version; and [`Variant::OpenIgnoresEntry`], which takes any intact
-//! table for the one the manifest lists. The last one is caught by the crate's own tests
+//! each at its own version; [`Variant::OpenIgnoresEntry`], which takes any intact
+//! table for the one the manifest lists; and [`Variant::FlushAheadOfTheLog`], whose flush
+//! writes its manifest without a look at what the log has synced. The one before the last is
+//! caught by the crate's own tests
 //! and by no storage sweep: no run of those was seen to put one table in another's place.
 //! A broken server's snapshot stream does, and the tests of such servers run it beside them.
 
@@ -178,6 +186,12 @@ pub enum Variant {
     /// service, and the keys that the entry promises are gone without a word.
     // D-233: a table is compared with its entry in the manifest.
     OpenIgnoresEntry,
+    /// A flush writes its manifest without a look at what the log has synced. The manifest
+    /// then names a record as flushed that a crash can still tear in the log, and an open
+    /// with [`refuse_log_damage`](EngineConfig::refuse_log_damage) refuses the whole store
+    /// for it, though nothing was lost.
+    // D-266: the log is synced through what a manifest names as flushed.
+    FlushAheadOfTheLog,
 }
 
 /// How to open an [`Engine`].
@@ -2192,14 +2206,18 @@ impl<E: Environment> Shared<E> {
         Ok((reader, len))
     }
 
-    /// Flushes `memtable`, the head of the immutable queue: table, manifest,
-    /// switch, release, then the log segments the table made redundant. Call it
+    /// Flushes `memtable`, the head of the immutable queue: table, the log's sync,
+    /// manifest, switch, release, then the log segments the table made redundant. Call it
     /// with the turnstile held.
     async fn flush(&self, memtable: &Arc<Memtable>) -> io::Result<()> {
         let (meta, reader) = self.write_sst(memtable).await?;
         let mut next = self.manifest_edit(&[], vec![meta.clone()]);
         next.flushed_seq = meta.max_seq;
         let max_seq = meta.max_seq;
+        // Asked as late as can be: by now a later write has often had its sync.
+        if self.config.variant != Variant::FlushAheadOfTheLog {
+            self.wal.sync_through(max_seq).await?;
+        }
         if self.config.variant == Variant::ReleaseBeforeManifest {
             // The bug: the table is taken for durable once written. It serves
             // reads, the memtable goes, the log segments go, and only then is
@@ -3141,8 +3159,8 @@ impl<E: Environment> Future for NextImmutable<'_, E> {
     }
 }
 
-/// The one task that flushes immutable memtables, oldest first: table, manifest,
-/// switch, release, then the log segments the table made redundant; after each
+/// The one task that flushes immutable memtables, oldest first: table, the log's sync,
+/// manifest, switch, release, then the log segments the table made redundant; after each
 /// flush, compaction rounds until no level is over its limit, when the engine runs
 /// compaction in the background. Each step holds the turnstile. On an I/O error it
 /// reports `FlusherFailed` and stops; reads keep working from the memtables it left,

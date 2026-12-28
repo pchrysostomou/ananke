@@ -80,6 +80,14 @@ pub fn staging_name(range: RangeId, from: ServerId) -> String {
     format!("staging-{range}-s{}", from.0)
 }
 
+/// Whether `name` is of a directory that a stream of `range` stages into, whoever sends it. The
+/// name that a range has for all its senders under `StagingKeyedByRange` counts as well.
+// D-260: one way to take a replica off a node.
+pub(crate) fn stages(name: &str, range: RangeId) -> bool {
+    let sent = name.strip_prefix(&format!("staging-{range}"));
+    sent.is_some_and(|sent| sent.is_empty() || sent.starts_with("-s"))
+}
+
 /// The name of a version directory: `snap-r<range>-<index>-<take>`.
 ///
 /// Today's is `snap-<index>-<take>` (snapshot.rs:119-121), which on a node collides
@@ -526,6 +534,9 @@ struct Assembly {
     /// node [`finish`](Snapshots::finish)es it. A last chunk whose answer was lost is
     /// resent (RAFT.md:200-202), and the resend must not install a second time.
     complete: Option<Identity>,
+    /// Whether that install waits for the range's replica here to apply a split of its own log.
+    // D-262
+    split_first: bool,
     /// The snapshot that `furthest` is about. It outlives a start-over, as `furthest` does, so
     /// that a stream which begins again and again does not seem to get on.
     // D-238: a slot whose stream stands still goes to one that asks.
@@ -1087,6 +1098,17 @@ impl Snapshots {
         }
     }
 
+    /// Whether the complete stream of (range, `from`) waits for the range's replica here to apply a
+    /// split of its own log. For as long as it does its slot is like any other whose stream gets no
+    /// further.
+    // D-262
+    pub(crate) fn split_first(&mut self, range: RangeId, from: ServerId, waits: bool) {
+        let key = self.key(range, from);
+        if let Some(assembly) = self.receiving.get_mut(&key) {
+            assembly.split_first = waits;
+        }
+    }
+
     /// Notes that the assembly of (range, `from`) holds `held` bytes of its snapshot at `now`,
     /// once its chunk is written.
     ///
@@ -1271,8 +1293,9 @@ impl Snapshots {
     /// It tells nothing of whether chunks come: a stream can be heard all the time and stand
     /// still ([`holds`](Self::holds)). Two kinds of slot are kept however long ago their stream
     /// got further. A stream that is complete has nothing more to send, and its install waits
-    /// for the range or is being made. And a chunk that waits in the node's own queue may be a
-    /// step on, which the node was too busy to take.
+    /// for the range or is being made. Where it waits for a split instead, nobody can say for how
+    /// long, and its slot is not kept (D-262). And a chunk that waits in the node's own queue may
+    /// be a step on, which the node was too busy to take.
     // D-238: a slot whose stream stands still goes to one that asks.
     fn stands_still(&self, when: &Moment<'_>) -> Option<(RangeId, ServerId)> {
         if self.variants.contains(NodeVariant::StuckSlotIsKept) {
@@ -1280,7 +1303,7 @@ impl Snapshots {
         }
         self.receiving
             .iter()
-            .filter(|(_, assembly)| assembly.complete.is_none())
+            .filter(|(_, assembly)| assembly.complete.is_none() || assembly.split_first)
             .filter_map(|(key, assembly)| Some((assembly.further_at?, *key)))
             .filter(|&(since, (range, from))| {
                 when.now.duration_since(since) > when.patience && !(when.waits)(range, from)
@@ -1399,6 +1422,8 @@ mod tests {
         assert_eq!(version_name(R1, 9, 2), "snap-r1-9-2");
         assert_eq!(parse_version("snap-r1-9-2"), Some((R1, 9, 2)));
         assert_eq!(staging_name(R2, S3), "staging-r2-s3");
+        assert!(stages(&staging_name(R2, S3), R2) && stages("staging-r2", R2));
+        assert!(!stages("staging-r21-s3", R2) && !stages("staging-r1-s2", R2));
         // The one-group layout belongs to no range, so no range's sweep proposes it.
         assert_eq!(parse_version("snap-9-2"), None);
         assert_eq!(parse_version("snap-9"), None);
@@ -2531,6 +2556,24 @@ mod tests {
         }
         assert_eq!(asks(&mut task, 3, &after(512)), (false, None));
         assert_eq!(asks(&mut task, 3, &after(513)), (true, Some(RangeId(2))));
+    }
+
+    /// A complete stream that waits for a split of its range keeps its slot no longer than another
+    /// whose stream gets no further. While its install waits for the range alone, it keeps it.
+    // D-262
+    #[test]
+    fn a_stream_that_waits_for_a_split_keeps_its_slot_no_longer_than_another() {
+        let mut task = both_slots_taken(NodeVariants::correct());
+        for range in [1, 2] {
+            let landing = task.on_chunk(RangeId(range), S1, AT, 16, true, &after(20));
+            assert!(matches!(landing, Landing::Complete(_)), "{landing:?}");
+        }
+        task.split_first(RangeId(2), S1, true);
+        assert_eq!(asks(&mut task, 3, &after(510)), (false, None));
+        task.split_first(RangeId(2), S1, false);
+        assert_eq!(asks(&mut task, 3, &after(3_600_000)), (false, None));
+        task.split_first(RangeId(2), S1, true);
+        assert_eq!(asks(&mut task, 3, &after(511)), (true, Some(RangeId(2))));
     }
 
     /// A chunk that waits in the node's own queue keeps the slot of its stream, and no other.

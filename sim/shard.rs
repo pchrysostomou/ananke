@@ -769,6 +769,7 @@ pub fn server_config(
         snapshot_cap: SNAPSHOT_CAP,
         id_block: ID_BLOCK,
         refill_at: REFILL_AT,
+        merge_wait: None,
         node,
         range_variants,
         rebalance: None,
@@ -1177,7 +1178,11 @@ fn asks_again(reason: SplitRefusal, opened: bool) -> bool {
     match reason {
         SplitRefusal::NoRangeId => true,
         SplitRefusal::ConfigurationChanging => opened,
-        SplitRefusal::KeyOutsideSpan | SplitRefusal::NotLive | SplitRefusal::SystemRange => false,
+        SplitRefusal::KeyOutsideSpan
+        | SplitRefusal::NotLive
+        | SplitRefusal::SystemRange
+        | SplitRefusal::NoMergeWait
+        | SplitRefusal::SplitOpen => false,
     }
 }
 
@@ -2422,7 +2427,7 @@ fn run_watched(
         advance(&mut sim, SLICE, &mut watch);
     }
     let ended = sim.now();
-    let records = sim.trace();
+    let (header, records) = sim.finish();
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for s in &stats {
@@ -2431,8 +2436,8 @@ fn run_watched(
     let mut checked = raft::Report::over_a_run(raft::Run {
         seed,
         variants,
-        policy: sim.policy(),
-        header: sim.run_header(),
+        policy: header.policy(),
+        header,
         records,
         last_heal,
         ended,
@@ -4594,6 +4599,9 @@ impl Report {
         }
         self.losses_are_named()?;
         self.checked.no_vote_after_a_loss()?;
+        // D-266
+        crate::manifests_behind_the_log(&self.checked.records)
+            .map_err(|violation| format!("seed {}: {violation}", self.seed))?;
         self.new_voters()
     }
 }
@@ -4945,7 +4953,7 @@ mod tests {
                         id,
                         from: server_addr(1),
                         to: server_addr(2),
-                        payload: answer,
+                        payload: answer.into(),
                     },
                 ),
                 record(
@@ -5160,7 +5168,7 @@ mod tests {
         assert_eq!(report.meta_converges_over(from_the_window), Ok(()));
 
         // Named at the bound itself, measured from the heal: in time.
-        report.checked.records = right_named_at(HEAL + 2000);
+        report.checked.records = right_named_at(HEAL + 2000).into();
         assert_eq!(
             lag_of(&report.meta_lags(), 19),
             Some(meta_convergence_bound())
@@ -5169,7 +5177,7 @@ mod tests {
 
         // A millisecond past the bound: late. With the case above, this holds the threshold to
         // the millisecond: a tolerance of 1 ms or more added to the comparison fails here.
-        report.checked.records = right_named_at(HEAL + 2001);
+        report.checked.records = right_named_at(HEAL + 2001).into();
         let over = report
             .meta_converges()
             .expect_err("meta named range 19 a millisecond past the bound");
@@ -5190,7 +5198,7 @@ mod tests {
             ]);
             records
         };
-        report.checked.records = stated_at(HEAL + 1500, HEAL + 3200);
+        report.checked.records = stated_at(HEAL + 1500, HEAL + 3200).into();
         assert_eq!(
             lag_of(&report.meta_lags(), 20),
             Some(Duration::from_millis(1700)),
@@ -5201,7 +5209,7 @@ mod tests {
         // Named a millisecond past the bound from its statement: late. The bound asks 20 though
         // it was first stated after the heal, so an asked set that left such a descriptor out
         // fails here, where the case above passes either way.
-        report.checked.records = stated_at(HEAL + 1500, HEAL + 3501);
+        report.checked.records = stated_at(HEAL + 1500, HEAL + 3501).into();
         let late = report
             .meta_converges()
             .expect_err("meta named range 20 a millisecond past the bound from its statement");
@@ -5213,7 +5221,7 @@ mod tests {
         // Stated 3.1 s past the heal, after the window opens, and named a millisecond past the
         // bound from there: late too. An asked set cut off between the two statements, as at the
         // heal plus the bound or at the window's start, keeps 20 above and fails here.
-        report.checked.records = stated_at(HEAL + DRAIN + 100, HEAL + DRAIN + 2101);
+        report.checked.records = stated_at(HEAL + DRAIN + 100, HEAL + DRAIN + 2101).into();
         let late = report
             .meta_converges()
             .expect_err("meta named range 20 a millisecond past the bound, stated in the window");
@@ -6358,7 +6366,7 @@ mod tests {
         let mut report = run(0);
         report.last_fault_healed = at(HEAL);
         report.checked.last_heal = at(HEAL + later);
-        report.checked.records = records;
+        report.checked.records = records.into();
         report
     }
 

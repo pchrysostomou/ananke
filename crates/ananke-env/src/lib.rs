@@ -27,6 +27,7 @@ mod collections;
 mod env;
 mod fs;
 mod future;
+mod lean;
 mod net;
 mod node;
 mod rng;
@@ -43,6 +44,7 @@ pub use collections::{DetHashMap, DetHashSet, DetState, det_hash_map, det_hash_s
 pub use env::Environment;
 pub use fs::{File, FileSystem, OpenOptions};
 pub use future::{Either, Race, race};
+pub use lean::{Payload, REFUSED, Said, Summary};
 pub use net::{MAX_FRAME_LEN, Network, Socket};
 pub use node::NodeId;
 pub use real::RealEnv;
@@ -51,6 +53,6 @@ pub use task::{TaskHandle, TaskId};
 pub use time::{Instant, WallTime, WallTimeOutOfRange};
 pub use trace::{
     ApplyEffect, ClientOp, ClientResult, CollectionRefusal, Decision, DirEntryOp, DropReason,
-    MessageId, MetaDescriptor, MismatchAt, RangeCause, RangeRemovedCause, RangeState,
+    MergeEnd, MessageId, MetaDescriptor, MismatchAt, RangeCause, RangeRemovedCause, RangeState,
     RebalancePhase, RecoveredAs, RemovalKept, StartOver, TraceEvent, WalStop, WalStopReason,
 };

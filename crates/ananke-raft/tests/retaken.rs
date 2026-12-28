@@ -249,6 +249,7 @@ impl Receiver {
             last_index,
             last_term,
             take,
+            open: _,
             file,
             offset,
             total,
