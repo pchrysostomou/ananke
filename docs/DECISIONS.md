@@ -51824,6 +51824,12 @@ the operator's client asks for no record first (52223760039, 52223774693, 522248
 4 and stands on 14 now. With this piece's runs seed 4 no longer comes to the moment that the pin needs. The mechanism is
 the same: 31 of the crash seeds 0 to 299 fail with the pin's words (52172311713).
 
+**Two pins of the sharded sweep** run with the operator of their time, who adds a node without a look at its record and
+names no count (`Schedule::registers_uncounted`): seed 612, and seed 7745 with 647 and 880 beside it. Of 1,000 seeds no
+other fails as 612 does, and none has the situation of 880 as things stand (52247098189). Rule 5 changes how 7745 ends
+where the rejection is dropped: node 4 passed its bound of 38 reads at 12.33 s, and now range 0's leader tells node 1 at
+10.06 s where node 4 is. Node 4 is told 22 ms later, and holds 6 reads at most (52248644826).
+
 **Not covered.**
 
 - With the stores of two of the three first nodes lost, no client can look up a range any more, and no operator's move
