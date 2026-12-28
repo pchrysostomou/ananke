@@ -1169,6 +1169,11 @@ mod tests {
         u64::try_from(FREE_WITHIN.as_millis()).expect("small")
     }
 
+    /// The end of a run in which the time of a freeze is over by every server's clock, in milliseconds.
+    fn long_over() -> u64 {
+        5 * within()
+    }
+
     const TRUE_CLOCKS: [i64; 3] = [0; 3];
     /// Either of servers 2 and 3 can win.
     const EITHER: [u64; 2] = [5, 5];
@@ -1184,7 +1189,7 @@ mod tests {
         let late = limit + Duration::from_nanos(1);
         let of = |froze, free| {
             let led = [Some((2, FOR_GOOD)); 2];
-            run_frozen(TRUE_CLOCKS, EITHER, led, (froze, froze, free), 3_400)
+            run_frozen(TRUE_CLOCKS, EITHER, led, (froze, froze, free), long_over())
         };
         let judged = |froze, free| verdict(&of(froze, free), 1_000);
         assert_eq!(judged(Some(200), Some(ms(999))), (true, false), "over");
@@ -1219,9 +1224,13 @@ mod tests {
         };
         let (fast, slow) = (within(), 4 * within());
         for free in [3_000, slow] {
-            assert_eq!(judged(2, Some(free), 10_000), (true, false), "{free}");
+            assert_eq!(judged(2, Some(free), long_over()), (true, false), "{free}");
         }
-        assert_eq!(judged(2, Some(slow + 1), 10_000), (false, false), "late");
+        assert_eq!(
+            judged(2, Some(slow + 1), long_over()),
+            (false, false),
+            "late"
+        );
         assert_eq!(judged(2, None, 3_000), (true, true), "it has time left");
         assert_eq!(judged(2, None, slow), (true, true), "just");
         assert_eq!(judged(2, None, slow + 1), (false, false), "never let go");
@@ -1237,7 +1246,7 @@ mod tests {
     fn a_frozen_range_that_nobody_leads_has_the_time_of_the_servers_that_can_win_it() {
         let judged = |logs, led, free| {
             let freeze = (Some(0), Some(0), Some(ms(free)));
-            verdict(&run_frozen(SLOW, logs, [None, led], freeze, 10_000), 0).0
+            verdict(&run_frozen(SLOW, logs, [None, led], freeze, long_over()), 0).0
         };
         let (fast, slow) = (within(), 4 * within() - 270);
         assert!(judged(ONLY_SERVER_2, None, slow), "just in time");
@@ -1274,7 +1283,7 @@ mod tests {
             verdict(&run_frozen(SLOW, ONLY_SERVER_2, led, freeze, ended), 0)
         };
         let (fast, slow) = (within(), 4 * within());
-        let given_up = |leader, at| judged(leader, Some(at), Some(at), 10_000);
+        let given_up = |leader, at| judged(leader, Some(at), Some(at), long_over());
         assert_eq!(given_up(Some(2), 3_000), (true, false), "a slow leader");
         assert_eq!(given_up(Some(2), slow), (true, false), "just in time");
         assert_eq!(given_up(Some(2), slow + 1), (false, false), "too late");
@@ -1287,14 +1296,14 @@ mod tests {
         assert_eq!(open(2, slow + 1), (false, false), "it never ends it");
         assert_eq!(open(3, fast + 1), (false, false), "nor does a fast one");
         // A quarter of the first 200 ms, and all of what follows.
-        let after = |free| judged(Some(2), Some(200), free, 10_000);
+        let after = |free| judged(Some(2), Some(200), free, long_over());
         assert_eq!(after(Some(fast + 150)), (true, false), "just in time");
         assert_eq!(after(Some(fast + 151)), (false, false), "too late");
         assert_eq!(after(None), (false, false), "never let go");
         let later = |free| {
             let led = [Some((2, FOR_GOOD)); 2];
             let freeze = (Some(1_000), Some(1_000), Some(ms(free)));
-            verdict(&run_frozen(SLOW, EITHER, led, freeze, 10_000), 0)
+            verdict(&run_frozen(SLOW, EITHER, led, freeze, long_over()), 0)
         };
         assert_eq!(later(slow - 3_000), (true, false), "just in time");
         assert_eq!(later(slow - 2_999), (false, false), "too late");
@@ -1333,7 +1342,7 @@ mod tests {
         for drifts in [TRUE_CLOCKS, SLOW] {
             let open = |lost: Option<TraceRecord>| {
                 let led = [Some((2, FOR_GOOD)), Some((3, FOR_GOOD))];
-                let run = run_frozen(drifts, EITHER, led, (Some(0), None, None), 10_000);
+                let run = run_frozen(drifts, EITHER, led, (Some(0), None, None), long_over());
                 let run = with(run, lost);
                 let left_out: Vec<Lost> = left_out(&run).into_iter().map(|(_, why)| why).collect();
                 (verdict(&run, 0), left_out)
@@ -1354,7 +1363,7 @@ mod tests {
         let judged = |leader, free: Option<u64>| {
             let led = [Some((3, FOR_GOOD)), Some((leader, FOR_GOOD))];
             let freeze = (Some(0), Some(200), free.map(ms));
-            let run = run_frozen(SLOW, EITHER, led, freeze, 10_000);
+            let run = run_frozen(SLOW, EITHER, led, freeze, long_over());
             verdict(&with(run, [lost(100, SINGLE_GROUP)]), 0)
         };
         let (fast, slow) = (200 + within(), 200 + 4 * within());
@@ -1381,12 +1390,20 @@ mod tests {
         for (drifts, times) in [(TRUE_CLOCKS, 1), (SLOW, 4)] {
             let last = 3_000 + times * within();
             let of = |free, ended| judged(drifts, 100, free, ended);
-            assert_eq!(of(Some(last), 13_000), (true, false), "just in time");
-            assert_eq!(of(Some(last + 1), 13_000), (false, false), "too late");
+            assert_eq!(
+                of(Some(last), 3_000 + long_over()),
+                (true, false),
+                "just in time"
+            );
+            assert_eq!(
+                of(Some(last + 1), 3_000 + long_over()),
+                (false, false),
+                "too late"
+            );
             assert_eq!(of(None, last), (true, true), "it has time left");
             assert_eq!(of(None, last + 1), (false, false), "it never ends");
         }
-        let before = |gone| judged(TRUE_CLOCKS, gone, Some(3_100), 13_000);
+        let before = |gone| judged(TRUE_CLOCKS, gone, Some(3_100), 3_000 + long_over());
         assert_eq!(before(within()), (true, false), "just in time");
         assert_eq!(before(within() + 1), (false, false), "late before the loss");
     }
@@ -1464,7 +1481,12 @@ mod tests {
             (true, 3, false),
             "the write is late"
         );
-        assert_eq!(of(2_300, 2_301, early), (false, 0, false), "the freeze is");
+        let late = within() + 40;
+        assert_eq!(
+            of(late, late + 1, early),
+            (false, 0, false),
+            "the freeze is"
+        );
         assert_eq!(of(2_200, 4_100, Some(2_100)), (true, 3, false), "so is `k`");
         assert_eq!(of(2_200, 4_100, None), (true, 3, false), "`k` never comes");
     }
