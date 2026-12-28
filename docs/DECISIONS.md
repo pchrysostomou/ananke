@@ -51766,10 +51766,11 @@ takes in a row (run 52243678199). Node 4 has one `snapshot` task and installs on
 the chunks of the other streams wait meanwhile. So it has the twelfth replica after 2.3 to 2.8 s, or 2.4 to 3.0 s, and the operator
 waits 2 s for a move (`PATIENCE`). The changes end by themselves, and node 4 holds all twelve. This is ananke#428, which stays open.
 
-**What was compared.** With `TakesInARow`, and with D-279's two switches, a run is the one of the tree before both entries, record
-for record: 26,000 runs, 200 seeds of each of 130 families (run 52253256154). This rule alone moves 27 of the families that were
-run on both sides (runs 52247614103, 52250648031, 52250685515 and 52250723816), none with one group, no lease and no merge. The
-variant is outside §10's count and belongs to `RANGES_AS_FOUND`.
+**What was compared.** With `TakesInARow`, and with D-279's two switches, a run is the one of the tree before both entries,
+record for record: 38,200 runs, 200 seeds of each of 191 families, all 35 shapes of a collection among them (runs
+52247614103, 52250648031, 52250685515, 52250723816 and 52262915344, and 52253256154 of that tree). This rule alone moves 69
+of the families, none with one group, no lease and no merge. The two entries together move 130, in 13,729 runs. The variant
+is outside §10's count and belongs to `RANGES_AS_FOUND`.
 
 **What moved beside it.** The jobs of a node with many ranges come in another order now, so the runs of pinned seeds part from
 their old ones, and the tick that goes before a read (D-279) does the same. With both rules `node.rs` and `shard.rs` were run
@@ -51808,8 +51809,8 @@ What follows was measured with this rule alone, on the tree before D-279 (runs 5
   41 of 10,000 in the night before. No cause was found: on none of the five did the refusing node take a snapshot while it was
   behind (run 52191998183). Chance alone shows none about once in 60. The sweep prints its count, and a thousand seeds of the node
   as found are asked for one. Every seed of a directed run meets it as things stand (`sim/tests/split.rs`).
-- *One more rate fell by more than a fifth*: `NoRangeId` is caught on 17 of 1,000 seeds, where it was 22. That is 0.8 standard
-  errors.
+- *One more rate fell by more than a fifth*: `NoRangeId` is caught on 17 of 1,000 seeds, where it was 22. That is 0.8
+  standard errors.
 
 **What holds it.** T is `node/turns/tests.rs`, whose tests drive the real task. Each break is red in its own words.
 - *What waits comes between two takes, in its order*: T `what_waits_comes_between_two_takes`. Breaks: takes in a row, the end of a
@@ -51827,8 +51828,8 @@ What follows was measured with this rule alone, on the tree before D-279 (runs 5
 - *Both bounds*: `sim/tests/takes.rs`. With the break that takes in a row, the rule's test names the node's time without an apply,
   the wait of the client and the takes in a row, on 20 of 20 seeds (run 52186993647).
 
-*Cost.* The rule's test weighs 3,784 CPU seconds in a night and its pair 388 (run 52187592884). The heaviest shard of a night goes
-from 10,807 to 14,538, about 61 minutes on four cores.
+*Cost.* The rule's test weighs 4,073 CPU seconds in a night and its pair 416 (run 52267198481). The heaviest shard of a night
+has 14,269, 59 minutes on four cores, where it had 13,806.
 
 ---
 
@@ -51871,9 +51872,9 @@ took one or the other by lot.
    answered before the loop takes another event: the loops assert it of their rows, and the host of its registrations. If one
    that is confirmed is left there, the node fails. The reads that come during a persist are stepped together behind it. With
    39 of them a server would take itself for failed, though it answers each (run 52238365888).
-8. The loops as they were are `Variant::ReadsBeforeADueTick`, bit 39, and `Variant::WaitingAnswersDoNotCount`, bit 42,
-   both in `RAFT_AS_FOUND` (D-195). With both on, and D-278's beside them, 26,000 runs, 200 seeds of each of 130 families,
-   are those of the tree before, record for record (run 52253256154).
+8. The loops as they were are `Variant::ReadsBeforeADueTick`, bit 39, and `Variant::WaitingAnswersDoNotCount`, bit 42, both
+   in `RAFT_AS_FOUND` (D-195). With both on, and D-278's beside them, 38,200 runs, 200 seeds of each of 191 families, are
+   those of the tree before, record for record (D-278 names the runs).
 
 **Why a read may be served behind a tick.** Its index was confirmed after the read had come, by the lease or by a round, and
 the state that it is served from only grows. No tick takes that back. The value and its applied index are of one version.
@@ -51940,8 +51941,8 @@ answers waited, and it stays behind: it has work for 18 % of the time, another l
 late, against 0.8 of another leader's. The last line of the table counts every answer of the term that waited, also of followers
 whose answers do not count (D-049), so it is an upper bound.
 
-The second rule moves a run only where it takes an answer early (runs 52228547871 and 52231271128). Of 200 seeds of each family
-that is so in four (D-278 names the runs): the sweep of one group, on 162 seeds, the two shapes of a late voter on the node
+The second rule moves a run only where it takes an answer early (runs 52228547871 and 52231271128). Of 200 seeds of each of
+the 191 families that is so in four: the sweep of one group, on 162 seeds, the two shapes of a late voter on the node
 (`lease::late_voter`), on 34 and 33, and a node cut off in the middle of the balancing (`Shape::Cut`), on 7.
 
 Two known faults are caught on fewer of 1,000 seeds (run 52257052715). In the sweep of one group `CountOlderTermForCommit` is
@@ -51949,7 +51950,7 @@ caught on 339, where it was 472. The second rule does it: with it alone it is 34
 commits an entry of an older term by count only if it holds one that it has not committed. There were 3,845 such leaders and
 are 3,032, for fewer offices end. Every run in which such a commit happens is caught, with the rules and without. On the node
 check 10 names `ApplyIgnoresSpan` alone on 25 seeds, where it was 40, and check 9 on 93, where it was 109. The first rule
-does it. Why was not looked for.
+does it, for the second moves no run of that sweep. Why was not looked for.
 
 A live install's restatement can come later than its switch now. Another task traces the switch, and the `raft` task restates
 the replica when it steps the word of it. Where that task ends a read in between, the two are not at one instant: 1.77 ms

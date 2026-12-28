@@ -78,7 +78,7 @@
 2	scale	0.3	a_run_that_did_not_stand_still_is_seen	4
 2	returning	0.2	a_server_that_holds_the_entry_revives_nothing	4
 2	ranges	0.1	a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_again	2
-# shard 3: 13979.8 cpu s
+# shard 3: 14007.6 cpu s
 3	node	5791.0	a_leader_that_trusts_the_clock_is_caught_on_the_node	1
 3	merge_coordinated	1853.1	a_server_that_was_moved_out_before_the_merge_hears_that_the_right_range_has_ended	1
 3	ranges	1398.5	an_install_keeps_the_keys_whose_deletes_wait_on_its_node	1
@@ -86,7 +86,7 @@
 3	merge_coordinated	959.1	a_range_that_merges_to_its_right_is_not_taken_in_from_its_left	4
 3	node	681.0	a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario	3
 3	node	608.0	a_reseeded_root_replica_that_votes_is_caught_on_the_sharded_quorum_scenario	5
-3	takes	387.9	a_node_that_takes_its_snapshots_in_a_row_holds_up_every_range	2
+3	takes	415.7	a_node_that_takes_its_snapshots_in_a_row_holds_up_every_range	2
 3	shard	378.0	an_operator_that_never_says_an_end_is_caught_on_the_sharded_sweep	6
 3	lease	209.2	a_leader_that_counts_an_answer_to_an_earlier_office_is_caught	4
 3	merge_coordinated	202.8	a_split_behind_the_merge_keeps_no_snapshot_from_a_server_that_stands_still	2
@@ -288,8 +288,8 @@
 11	node	0.3	a_node_changes_two_of_its_ranges_at_once	4
 11	lean	0.2	a_reader_that_needs_the_bytes_refuses_a_lean_trace	3
 11	steps	0.2	a_record_costs_the_raft_checks_the_same_at_a_thousand_ranges_as_at_ten	2
-# shard 12: 13979.0 cpu s
-12	takes	3783.8	a_node_applies_what_waits_between_two_takes_of_snapshots	6
+# shard 12: 14268.6 cpu s
+12	takes	4073.4	a_node_applies_what_waits_between_two_takes_of_snapshots	6
 12	silent	2276.2	a_server_that_is_slow_is_never_given_up	2
 12	split	1755.4	a_whole_range_serves_with_a_slow_disk_on_one_node	5
 12	silent	1282.7	a_range_whose_new_server_is_down_moves_elsewhere_and_splits	1
