@@ -571,6 +571,60 @@ fn few_moves_are_let_go(system: &str, seeds: usize, let_go: &[u64]) {
     );
 }
 
+/// Floors under what the drawn merges meet: a change of the schedule, or of the server, that keeps them from it is
+/// red. Seeds 0 to 999 gave 282 completed merges, 72 seeds on which a range refused a split or a change, 134 with
+/// a snapshot over a merge, 321 with a request again under its number, 21 with a split during an attempt and 20
+/// with a move beside one. Each floor is half of that at the most. A leader's crash during an attempt came on
+/// twelve seeds, too few for a floor.
+// D-NNN
+fn merges_meet(seen: &[Seen], seeds: u64) {
+    let attempts = seen.iter().flat_map(|s| &s.attempts);
+    let merged = attempts
+        .filter(|one| matches!(one.ended, Some((_, true))))
+        .count();
+    assert!(
+        seeds < 20 || merged > 0,
+        "no drawn merge was completed on {seeds} seeds"
+    );
+    let on = |met: fn(&merges::Met) -> usize| seen.iter().filter(|s| met(&s.met) > 0).count();
+    let per_thousand = [
+        ("completed merges", merged, 140),
+        (
+            "seeds with a split or a change refused",
+            on(|met| met.refused),
+            24,
+        ),
+        (
+            "seeds with a snapshot over a merge",
+            on(|met| met.snapshots),
+            45,
+        ),
+        (
+            "seeds with a request again under its number",
+            on(|met| met.repeated),
+            107,
+        ),
+        (
+            "seeds with a split during an attempt",
+            on(|met| met.splits),
+            4,
+        ),
+        (
+            "seeds with a move beside an attempt",
+            on(|met| met.moves),
+            4,
+        ),
+    ];
+    let thousands = usize::try_from(seeds / 1000).expect("small");
+    for (what, met, floor) in per_thousand {
+        let floor = floor * thousands;
+        assert!(
+            met >= floor,
+            "{what}: {met} over {seeds} seeds, and {floor} is the floor"
+        );
+    }
+}
+
 /// Prints of each seed that draws a merge what was drawn and how it ended, on the operator's word and in
 /// the trace, and then how many came to what.
 // D-NNN
@@ -1035,6 +1089,7 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     let went_on = went_on.map(|s| (s.seed, s.went_on)).collect();
     few_went_on("shard", seeds(), &went_on);
     print_merges(&seen);
+    merges_meet(&seen, seeds());
     print_moves(&seen);
     print_reached(&seen);
     let count = seen.len();
