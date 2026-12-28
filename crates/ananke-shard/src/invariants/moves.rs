@@ -4,9 +4,10 @@
 //!
 //! A rebalancer whose node crashes says nothing more, and the next one ends nothing in its name. So
 //! from the crash on the move is judged by its *change* of voters, and by the same bound: its last
-//! configuration comes, or its leader gives it up, or it goes with a leader and nothing of it is in a
-//! log. [`Cap`] says when. A move that no leader has taken is over with the crash, and one that a
-//! leader takes later counts from then on.
+//! configuration is committed, or its leader gives it up, or it goes with a leader and nothing of it is
+//! in a log. [`Cap`] says when. That one server has the last configuration in its log is not enough: it
+//! can crash, and the next leader has to end the change. A move that no leader has taken is over with the
+//! crash, and one that a leader takes later counts from then on.
 //!
 //! The operator learns how a move stands from the range's leader alone. So its time does not run
 //! while it could reach none. Whether it could is read off the simulator's records of crashes,

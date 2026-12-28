@@ -30,6 +30,11 @@
 //! A change that was lost with its leader may be asked for again. The next leader that takes it
 //! makes the move count again.
 //!
+//! The bound on a move ([`MOVE_BOUND`]) asks for more, where a crash left the move behind. A server that has
+//! the last configuration in its log can lose it: the leader writes it and crashes, and the next one has the
+//! joint entry alone and has to write it anew. So for the bound a change is in flight until its last
+//! configuration is committed. That is a mark beside the moves, and nothing that is counted goes by it.
+//!
 //! **What it does not see.** The policy lets a node take part in two moves, as the one that receives the
 //! replica or as the leader that sends it. The leader's part is not asked for here: a leader can change
 //! while its range moves. A move that no office asked for, an operator's, is not counted. A
@@ -44,6 +49,7 @@
 //! the next move.
 // D-265
 // D-269: what the cluster has under way, and what an office leaves behind.
+// D-NNN: the commit of a change's last configuration, for the bound on a move.
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, RebalancePhase, TraceEvent};
@@ -105,6 +111,15 @@ impl Move {
     }
 }
 
+/// A move whose last configuration is in a log, and not known to be committed.
+// D-NNN
+#[derive(Clone, Debug)]
+struct Written {
+    open: Move,
+    /// The servers whose latest configuration of the range is this one, with the index of its entry.
+    on: Map<u64, u64>,
+}
+
 /// The fold. See the module's text.
 #[derive(Clone, Debug)]
 pub struct Cap {
@@ -116,6 +131,10 @@ pub struct Cap {
     /// When each node last took office.
     since: Map<u64, Instant>,
     moves: Vec<Move>,
+    /// The moves that count no more, since a server has their last configuration in its log, until that is
+    /// committed or their rebalancer has said how they ended.
+    // D-NNN
+    written: Vec<Written>,
     /// Whether the latest configuration that a server traced for a range is joint.
     joint: Map<(u64, u64), bool>,
     most: usize,
@@ -138,6 +157,7 @@ impl Cap {
             offices: Map::new(),
             since: Map::new(),
             moves: Vec::new(),
+            written: Vec::new(),
             joint: Map::new(),
             most: 0,
             most_in_all: 0,
@@ -226,12 +246,18 @@ impl Cap {
             TraceEvent::RaftConfig {
                 server,
                 range,
+                index,
                 old,
                 new,
                 joint,
                 ..
             } => {
                 self.joint.insert((*range, *server), *joint);
+                self.holds(
+                    *server,
+                    *range,
+                    (!joint).then_some((*index, old.as_slice())),
+                );
                 if *joint {
                     for open in self.of(*range).filter(|open| open.leads_to(new)) {
                         if let Change::Taken { joint, .. } = &mut open.change {
@@ -240,10 +266,23 @@ impl Cap {
                     }
                 } else {
                     // The last configuration: nothing counts for the move any more.
-                    self.moves
-                        .retain(|open| open.range != *range || !open.leads_to(old));
+                    let last = |open: &Move| open.range == *range && open.leads_to(old);
+                    let these = self.moves.iter().filter(|open| last(open));
+                    self.written.extend(these.map(|open| Written {
+                        open: *open,
+                        on: std::iter::once((*server, *index)).collect(),
+                    }));
+                    self.moves.retain(|open| !last(open));
                 }
             }
+            TraceEvent::RaftCommit {
+                server,
+                range,
+                index,
+                ..
+            } => self.written.retain(|one| {
+                one.open.range != *range || one.on.get(server).is_none_or(|last| last > index)
+            }),
             TraceEvent::RaftTerm {
                 server,
                 range,
@@ -310,12 +349,15 @@ impl Cap {
     }
 
     /// Whether a change is under way of the move `moved`, a range and two nodes, that the crash of
-    /// `node` left behind. `None` if it is over.
+    /// `node` left behind. `None` if it is over: it came to nothing, or its last configuration is
+    /// committed.
     pub(super) fn left_behind(&self, node: u64, moved: (u64, u64, u64)) -> Option<bool> {
-        let of_it = |open: &&Move| {
+        let of_it = |open: &Move| {
             open.left_behind && open.of.0 == node && (open.range, open.from, open.to) == moved
         };
-        self.moves.iter().rev().find(of_it).map(Move::counts)
+        let written = || self.written.iter().any(|one| of_it(&one.open));
+        let open = self.moves.iter().rev().find(|open| of_it(open));
+        open.map(Move::counts).or_else(|| written().then_some(true))
     }
 
     /// Whether no office had more than it may, and the cluster no more than it may.
@@ -325,6 +367,22 @@ impl Cap {
     /// The first record after which one had, with its moves.
     pub fn verdict(&self) -> Result<(), String> {
         self.broken.clone().map_or(Ok(()), Err)
+    }
+
+    /// The latest configuration of `server` for `range` is the one that the entry at an index left with these
+    /// voters, or a joint one if that is `None`.
+    // D-NNN
+    fn holds(&mut self, server: u64, range: u64, last: Option<(u64, &[u64])>) {
+        for one in self
+            .written
+            .iter_mut()
+            .filter(|one| one.open.range == range)
+        {
+            match last.filter(|(_, voters)| one.open.leads_to(voters)) {
+                Some((index, _)) => one.on.insert(server, index),
+                None => one.on.remove(&server),
+            };
+        }
     }
 
     fn of(&mut self, range: u64) -> impl Iterator<Item = &mut Move> {
@@ -359,6 +417,9 @@ impl Cap {
                 open.ended = true;
             }
         }
+        self.written.retain(|Written { open, .. }| {
+            (open.of, open.range, open.from, open.to) != ((node, term), range, from, to)
+        });
         self.drop_the_ended();
     }
 
@@ -407,10 +468,13 @@ impl Cap {
             return;
         };
         let of_it = |open: &&mut Move| open.of == (node, term) && !open.ended;
-        for open in self.moves.iter_mut().filter(of_it) {
+        let written = self.written.iter_mut().map(|one| &mut one.open);
+        for open in self.moves.iter_mut().chain(written).filter(of_it) {
             open.ended = true;
             open.left_behind = crashed;
         }
+        self.written
+            .retain(|Written { open, .. }| !open.ended || open.left_behind);
         self.drop_the_ended();
     }
 
