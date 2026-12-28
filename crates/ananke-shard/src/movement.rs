@@ -16,6 +16,7 @@ use bytes::Bytes;
 
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use crate::merge::merged_away;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::NodeRecord;
@@ -64,6 +65,9 @@ pub struct MoveAttempt {
     /// it lives, since a split takes the right end away.
     // D-245: an operator that hears no leader reads the descriptor again.
     key: Bytes,
+    /// The range as the operator had it when he asked, to compare with what meta has since.
+    // D-NNN
+    own: Box<RangeDescriptor>,
     from: ServerId,
     to: ServerId,
     voters: Vec<ServerId>,
@@ -94,6 +98,26 @@ impl MoveAttempt {
             phase,
         });
     }
+
+    /// What `found`, which meta has for the range's first key, says of the range. `None` if it says
+    /// nothing: meta is behind, and has the range that this one was split off, or a range beside it.
+    // D-NNN
+    fn located(&self, found: RangeDescriptor) -> Option<Located> {
+        if found.range == self.range {
+            return Some(Located::At(found));
+        }
+        merged_away(&self.own, &found).then_some(Located::Ended)
+    }
+}
+
+/// Where meta has the range of a move whose operator hears no leader.
+// D-NNN
+#[derive(Debug, PartialEq, Eq)]
+enum Located {
+    /// On the voters of this descriptor.
+    At(RangeDescriptor),
+    /// Nowhere: another range has its keys, since the range was merged away.
+    Ended,
 }
 
 /// A serial operator connection. The root voters locate registered peers.
@@ -321,13 +345,10 @@ impl<E: Environment> MoveDriver<E> {
         Ok((observed.range == range).then_some((sender, observed)))
     }
 
-    /// The descriptor of the attempt's range as meta has it now. From here on the attempt asks the
-    /// voters that it names too, beside those that it asked before. `None` if meta did not answer.
+    /// Where meta has the attempt's range now. From here on the attempt asks the voters that meta
+    /// names too, beside those that it asked before. `None` if meta did not answer, or is behind.
     // D-245: an operator that hears no leader reads the descriptor again.
-    async fn located_again(
-        &mut self,
-        attempt: &mut MoveAttempt,
-    ) -> io::Result<Option<RangeDescriptor>> {
+    async fn located_again(&mut self, attempt: &mut MoveAttempt) -> io::Result<Option<Located>> {
         // Meta is a system range, so its voters are the root's.
         let meta = self.roots.values().copied().collect();
         let key = attempt.key.clone();
@@ -337,16 +358,15 @@ impl<E: Environment> MoveDriver<E> {
         let Some((_, Some(value))) = found else {
             return Ok(None);
         };
-        let now = RangeDescriptor::decode(value)?;
-        if now.range != attempt.range {
-            return Ok(None);
-        }
-        for id in &now.voters {
-            if let Some(addr) = self.address(*id).await? {
-                attempt.endpoints.insert(addr);
+        let located = attempt.located(RangeDescriptor::decode(value)?);
+        if let Some(Located::At(now)) = &located {
+            for id in &now.voters {
+                if let Some(addr) = self.address(*id).await? {
+                    attempt.endpoints.insert(addr);
+                }
             }
         }
-        Ok(Some(now))
+        Ok(located)
     }
 
     /// Check the descriptor supplied by meta against the range leader and the
@@ -439,6 +459,7 @@ impl<E: Environment> MoveDriver<E> {
             range,
             generation,
             key,
+            own: Box::new(initial.clone()),
             from,
             to,
             voters,
@@ -463,6 +484,10 @@ impl<E: Environment> MoveDriver<E> {
     /// the move, with other voters than the move was for, takes no such request any more; one that
     /// it took before can still complete.
     ///
+    /// A range that was merged into its left neighbour has no leader any more, and meta names another range
+    /// for its keys. Then the move is over too. It can have completed before the merge, and nobody is left
+    /// who could say so.
+    ///
     /// # Errors
     ///
     /// A socket error, malformed descriptor, or exhausted request sequence.
@@ -476,16 +501,20 @@ impl<E: Environment> MoveDriver<E> {
             .await?;
         let mut left_behind = false;
         // D-245: an operator that hears no leader reads the descriptor again.
-        if heard.is_none()
-            && self.env.clock().now() >= attempt.deadline
-            && let Some(now) = self.located_again(attempt).await?
-        {
-            left_behind = now.generation > generation
-                && now.voters != attempt.voters
-                && !attempt.awaiting_add;
-            heard = self
-                .descriptor(&attempt.endpoints, range, generation)
-                .await?;
+        if heard.is_none() && self.env.clock().now() >= attempt.deadline {
+            match self.located_again(attempt).await? {
+                Some(Located::At(now)) => {
+                    left_behind = now.generation > generation
+                        && now.voters != attempt.voters
+                        && !attempt.awaiting_add;
+                    heard = self
+                        .descriptor(&attempt.endpoints, range, generation)
+                        .await?;
+                }
+                // D-NNN: a range that was merged away.
+                Some(Located::Ended) => left_behind = true,
+                None => {}
+            }
         }
         if let Some((leader, observed)) = heard {
             if observed.generation > attempt.generation && observed.voters == attempt.voters {
@@ -521,5 +550,92 @@ impl<E: Environment> MoveDriver<E> {
             attempt.record(&self.env, RebalancePhase::Abandoned);
         }
         Ok(attempt.phase)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ananke_env::RangeState;
+
+    /// A live descriptor of `range` from `start` to `end`.
+    fn own(range: u64, (start, end): (&str, &str), generation: u64) -> RangeDescriptor {
+        RangeDescriptor {
+            range: RangeId(range),
+            start: user_key(start.as_bytes()),
+            end: user_key(end.as_bytes()),
+            generation,
+            voters: vec![ServerId(1), ServerId(2), ServerId(3)],
+            state: RangeState::Live,
+            since: 0,
+        }
+    }
+
+    /// Range 8 was split off range 7 at `m`, and an operator asked for a move of it at generation 5.
+    fn waits() -> MoveAttempt {
+        MoveAttempt {
+            range: RangeId(8),
+            generation: 5,
+            key: Bytes::from_static(b"m"),
+            own: Box::new(own(8, ("m", "z"), 5)),
+            from: ServerId(3),
+            to: ServerId(4),
+            voters: vec![ServerId(1), ServerId(2), ServerId(4)],
+            awaiting_add: false,
+            endpoints: BTreeSet::new(),
+            leader: "10.0.0.1:1".parse().expect("an address"),
+            deadline: Instant::ZERO,
+            phase: RebalancePhase::Began,
+        }
+    }
+
+    /// The left neighbour took the range in, or a range that had taken it in already. Then the merged range
+    /// was split again, at the old boundary or below it.
+    #[test]
+    fn a_range_whose_first_key_another_one_has_since_is_gone() {
+        for later in [
+            own(7, ("a", "z"), 6),
+            own(3, ("a", "z"), 7),
+            own(9, ("m", "z"), 7),
+            own(9, ("k", "z"), 7),
+        ] {
+            let said = waits().located(later.clone());
+            assert_eq!(said, Some(Located::Ended), "{later:?}");
+        }
+    }
+
+    /// The range itself, whatever became of it: as the operator knows it, moved, the left half of a split,
+    /// merged with its right half again, and as it was before he asked. What each says of the move is
+    /// `poll`'s to decide.
+    #[test]
+    fn a_descriptor_that_names_the_range_says_where_it_is() {
+        for at in [
+            own(8, ("m", "z"), 5),
+            own(8, ("m", "z"), 6),
+            own(8, ("m", "t"), 6),
+            own(8, ("m", "z"), 7),
+            own(8, ("m", "z"), 4),
+        ] {
+            assert_eq!(waits().located(at.clone()), Some(Located::At(at)));
+        }
+    }
+
+    /// Meta is behind and has the range that this one was split off. A range that shares the move's
+    /// generation cannot have the key, so it proves nothing either.
+    #[test]
+    fn an_older_descriptor_of_the_neighbour_says_nothing() {
+        for generation in [1, 4, 5] {
+            let said = waits().located(own(7, ("a", "z"), generation));
+            assert_eq!(said, None, "generation {generation}");
+        }
+    }
+
+    /// The right half of a split of the range is another range above the move's generation, and so is its left
+    /// neighbour after a move of its own. Neither has the first key.
+    #[test]
+    fn a_descriptor_without_the_first_key_says_nothing() {
+        for beside in [own(9, ("t", "z"), 6), own(7, ("a", "m"), 9)] {
+            assert_eq!(waits().located(beside.clone()), None, "{beside:?}");
+        }
     }
 }

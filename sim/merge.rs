@@ -53,6 +53,7 @@ pub mod coordinated;
 pub mod crash;
 pub mod fed;
 pub mod found;
+pub mod gone;
 pub mod insists;
 pub mod late;
 pub mod moved;
