@@ -15,6 +15,11 @@
 //! it begins is over by then. The bound on the write stays as it is, and no time is taken out of it. A seed
 //! whose faults leave no room for that draws no merge ([`Schedule::merges_end_before_the_heal`]).
 //!
+//! That is the draw's half. The run has a half of its own: what is frozen when the last fault heals, or
+//! freezes after that, is free again or merged [`FREE_WITHIN`] of that heal ([`over_after_the_heal`]).
+//! Nobody can write to a range that stays frozen. The write bound cannot say so, for it reads the clients'
+//! history, and a write that no leader proposed is not in it (ananke#197).
+//!
 //! **What the operator does.** It has no word from the trace, as the moves' operator has none. It reads the
 //! ranges from the meta range until there are two, and takes the first pair from the drawn one on whose
 //! voters agree: other pairs are refused. It asks the left one's leader for the merge. A request that nobody
@@ -76,6 +81,11 @@ const EARLY: u64 = 2;
 /// begins is over.
 // D-NNN: first value; it is settled on the measured attempts.
 pub const OVER_WITHIN: Duration = Duration::from_secs(4);
+
+/// From the last heal to the end of the last freeze, at the most ([`over_after_the_heal`]). It is short of the
+/// two seconds in which each key has to take a write, so that a key which was frozen still takes one.
+// D-NNN: first value; it is settled on the measured attempts.
+pub const FREE_WITHIN: Duration = Duration::from_millis(1250);
 
 /// One drawn merge, as numbers that the operator reads when it fires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +213,10 @@ pub struct Asked {
     pub range: u64,
     /// The answer: `done`, a refusal's name, or why there is none.
     pub answer: &'static str,
+    /// The change that was sent to a range that merged or was frozen: when it went out first, and the node
+    /// that it brings. It is no move of the moves' driver, so no `RebalanceMove` names it. A range that is
+    /// done with its merge when the change comes takes it ([`moves::placements_with`]).
+    pub changed: Option<(Instant, u64)>,
 }
 
 /// What an answer to a request for a merge says.
@@ -619,13 +633,15 @@ async fn ask_beside<E: Environment>(
     stats: Driver,
 ) {
     env.clock().sleep(drawn.after).await;
-    let sent = sent_beside(&env, i, drawn, &of, target, (variants, until));
+    let mut changed = None;
+    let sent = sent_beside(&env, i, drawn, &of, target, (variants, until), &mut changed);
     let answer = sent.await.unwrap_or("failed");
     let mut stats = lock(&stats);
     stats.beside_merges.push(Asked {
         drawn,
         range: of.range.get(),
         answer,
+        changed,
     });
     stats.operating -= 1;
 }
@@ -692,6 +708,7 @@ async fn sent_beside<E: Environment>(
     of: &RangeDescriptor,
     target: ServerId,
     (variants, until): (RangeVariants, Instant),
+    changed: &mut Option<(Instant, u64)>,
 ) -> io::Result<&'static str> {
     let sock = env.net().bind(admin_addr(MERGE_BESIDE + i)).await?;
     let mut line = Line {
@@ -710,6 +727,7 @@ async fn sent_beside<E: Environment>(
             if own.state == RangeState::Live {
                 return moved(env, i, &own, (out, to), (variants, until)).await;
             }
+            *changed = Some((env.clock().now(), to.0));
             let after = |voter: &ServerId| if *voter == out { to.0 } else { voter.0 };
             Command::Change {
                 voters: own.voters.iter().map(after).collect(),
@@ -770,6 +788,40 @@ pub struct Attempted {
     pub free: Option<Instant>,
     /// When a client first heard after that how its write to a key of the right range ended.
     pub written: Option<Instant>,
+}
+
+/// Whether each of `attempts` whose right range was frozen when the last fault healed, at `healed`, or froze
+/// after that, had let it go [`FREE_WITHIN`] of it: the run's half of the order of the bounds.
+///
+/// `live` are the ranges that had a majority up ([`raft::Report::ranges_with_a_majority_up`]). Where the
+/// servers lost the data of a majority of the right range, nobody can lead it or let it go, and the write
+/// bound leaves it out as well. One that was let go had a leader, and is judged.
+///
+/// # Errors
+///
+/// The first attempt that had not, with its times.
+// D-NNN
+pub fn over_after_the_heal(
+    attempts: &[Attempted],
+    healed: Instant,
+    live: &BTreeSet<u64>,
+) -> Result<(), String> {
+    let late = |one: &&Attempted| {
+        let ends = (one.free).map_or(live.contains(&one.name.1), |free| {
+            free > healed + FREE_WITHIN
+        });
+        one.frozen.is_some() && ends
+    };
+    let Some(one) = attempts.iter().find(late) else {
+        return Ok(());
+    };
+    let (left, right, begun) = one.name;
+    Err(format!(
+        "the merge of range {right} into range {left} that began at index {begun} froze range {right} at \
+         {:?} and let it go at {:?}, where the last fault healed at {healed:?} and a freeze ends \
+         {FREE_WITHIN:?} after that at the latest",
+        one.frozen, one.free
+    ))
 }
 
 /// Every attempt at a merge in `records`, in the order in which they began.

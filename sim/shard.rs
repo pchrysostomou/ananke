@@ -4554,7 +4554,13 @@ impl Report {
     // D-239: what the two nodes that join may hold.
     pub fn shape(&self) -> Result<(), String> {
         let seed = self.seed;
-        moves::placements(self.records()).map_err(|why| format!("seed {seed}: {why}"))?;
+        // D-NNN: a change that was sent beside a merge is no move, and brings a node all the same.
+        let beside = self.driver.beside_merges.iter();
+        let changes: Vec<(Instant, u64, u64)> = beside
+            .filter_map(|asked| asked.changed.map(|(sent, to)| (sent, asked.range, to)))
+            .collect();
+        moves::placements_with(self.records(), &changes)
+            .map_err(|why| format!("seed {seed}: {why}"))?;
         let bootstrapped: BTreeSet<(u64, u64)> = self
             .records()
             .iter()
@@ -4676,7 +4682,8 @@ impl Report {
     }
 
     /// What the directed runs hold a merge to (`sim/merge.rs`), over this run's trace: check 12 and check
-    /// 22's clause on a merge, on each replica that took one, and the rule on who may end an attempt.
+    /// 22's clause on a merge, on each replica that took one, and the rule on who may end an attempt. And the
+    /// run's half of the order of the bounds ([`merges::over_after_the_heal`]).
     // D-NNN
     fn merges_hold(&self) -> Result<(), String> {
         if self.schedule.merges.is_empty() {
@@ -4688,7 +4695,15 @@ impl Report {
             .verdict()
             .and_then(|()| taken.change_verdict())
             .and_then(|()| proposals(records).verdict())
-            .map_err(|violation| format!("seed {}: {violation}", self.seed))
+            .map_err(|violation| format!("seed {}: {violation}", self.seed))?;
+        // A run that a check stopped did not come to its last heal.
+        if self.checked.stopped.is_some() {
+            return Ok(());
+        }
+        let live = self.checked.ranges_with_a_majority_up();
+        let attempts = merges::attempts_of(records);
+        merges::over_after_the_heal(&attempts, self.last_fault_healed, &live)
+            .map_err(|why| format!("seed {}: {why}", self.seed))
     }
 
     /// [`Self::check`], and what its last check had to judge ([`Self::new_voters`]).
@@ -6919,6 +6934,43 @@ mod tests {
             merges > 1000 && beside > 400,
             "{merges} merges, {beside} with a request beside"
         );
+    }
+
+    /// The run's half of the order of the bounds. A range that is frozen when the last fault heals, or that
+    /// freezes after that, is let go in time. One that was let go before the heal is no matter here, and
+    /// neither is an attempt that froze nothing.
+    // D-NNN
+    #[test]
+    fn a_freeze_that_outlasts_the_last_heal_ends_in_time() {
+        let at = |millis| Instant::ZERO + Duration::from_millis(millis);
+        let healed = at(5_000);
+        let limit = healed + merges::FREE_WITHIN;
+        let late = limit + Duration::from_nanos(1);
+        let live = BTreeSet::from([2, 3]);
+        let judged_among =
+            |live: &BTreeSet<u64>, frozen: Option<Instant>, free: Option<Instant>| {
+                let one = merges::Attempted {
+                    name: (2, 3, 7),
+                    at: at(100),
+                    frozen,
+                    ended: free.map(|at| (at, false)),
+                    free,
+                    written: None,
+                };
+                merges::over_after_the_heal(&[one], healed, live).is_ok()
+            };
+        let judged = |frozen, free| judged_among(&live, frozen, free);
+        assert!(judged(Some(at(200)), Some(at(4_999))), "over by the heal");
+        assert!(judged(None, None), "nothing was frozen");
+        for frozen in [at(4_900), at(5_300)] {
+            assert!(judged(Some(frozen), Some(limit)), "just in time");
+            assert!(!judged(Some(frozen), Some(late)), "just too late");
+            assert!(!judged(Some(frozen), None), "never let go");
+            // Range 3 has lost a majority of its replicas. If somebody let it go after all, it had one.
+            let left = BTreeSet::from([2]);
+            assert!(judged_among(&left, Some(frozen), None), "nobody could");
+            assert!(!judged_among(&left, Some(frozen), Some(late)), "late");
+        }
     }
 
     /// A shape is a schedule the sweep can take: a drawn schedule keeps every draw of the plain

@@ -735,11 +735,28 @@ struct First {
 /// a placeholder there that is older than the move.
 // D-239
 pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
+    placements_with(records, &[])
+}
+
+/// [`placements`], where an operator sent `changes` to the ranges themselves: when each went out first, the
+/// range, and the node that it brings. No driver of moves had a part in them, so the trace has no
+/// [`TraceEvent::RebalanceMove`] of one. It explains what the node holds as a move that began then does.
+///
+/// # Errors
+///
+/// As [`placements`].
+// D-NNN
+pub fn placements_with(
+    records: &[TraceRecord],
+    changes: &[(Instant, u64, u64)],
+) -> Result<(), String> {
     let mut first: BTreeMap<u64, First> = BTreeMap::new();
     let mut registered: BTreeSet<u64> = BTreeSet::new();
     // Where in the trace the first move that explains it began.
     let mut placed: BTreeMap<(u64, u64), usize> = BTreeMap::new();
-    let mut moved: Vec<(usize, u64, u64)> = Vec::new();
+    let mut moved: Vec<(usize, u64, u64)> = (changes.iter())
+        .map(|&(sent, range, to)| (records.partition_point(|one| one.at < sent), range, to))
+        .collect();
     for (at, record) in records.iter().enumerate() {
         match &record.event {
             TraceEvent::NodeAdded { node } => {
@@ -790,6 +807,7 @@ pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
             _ => {}
         }
     }
+    moved.sort_unstable();
     for (at, range, to) in moved {
         if RangeId(range).is_system() {
             return Err(format!(
@@ -1039,6 +1057,26 @@ mod tests {
         records.push(stated(300, 2, 9, (12, 16), &[1, 2, 4]));
         records.push(placeholder(310, 4, 9));
         assert_eq!(placements(&records), Ok(()));
+    }
+
+    /// A change that an operator sent to the range itself explains what the node holds, as a move does, from
+    /// the instant on at which it was sent, and for its own range and node alone.
+    // D-NNN
+    #[test]
+    fn a_change_that_no_driver_made_explains_what_its_node_holds() {
+        let mut none = moved();
+        none.remove(2);
+        let sent = |ms: u64| Instant::ZERO + Duration::from_millis(ms);
+        assert!(placements(&none).is_err());
+        assert_eq!(placements_with(&none, &[(sent(20), 2, 4)]), Ok(()));
+        for other in [(sent(20), 2, 5), (sent(20), 7, 4), (sent(5_000), 2, 4)] {
+            assert!(placements_with(&none, &[other]).is_err(), "{other:?}");
+        }
+        // Beside a move that began later, the change counts from when it was sent.
+        let mut both = moved();
+        both.insert(2, placeholder(15, 4, 2));
+        assert!(placements(&both).is_err());
+        assert_eq!(placements_with(&both, &[(sent(12), 2, 4)]), Ok(()));
     }
 
     /// Without the move, or beside it, a joiner holds nothing: not a placeholder, not a vote.
