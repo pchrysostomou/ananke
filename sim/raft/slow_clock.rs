@@ -29,6 +29,9 @@
 //! where that is slow, though a faster server could win. Where nobody leads that range, it counts as for a
 //! write. Before the attempt began nobody waited for anything, and true time counts.
 //!
+//! A left range that lost the data of a majority of its replicas has no leader, and then nobody can end an
+//! open attempt. While that is so nothing counts, and the time begins anew when it has its majority again.
+//!
 //! Nobody can take a write to a frozen key, whoever could win its range. So while the freeze lasts, the
 //! time for that write counts by the same clock as the end of the freeze, and from then on as for any
 //! other. A write that any of several keys could have brought counts so only while each key that a client
@@ -171,6 +174,12 @@ impl Moment {
         moment
     }
 
+    /// Whether `range` has a majority up, as [`Report::ranges_with_a_majority_up`] reads it.
+    // D-NNN
+    fn has_a_majority(&self, range: u64) -> bool {
+        (self.with_unheld.get(&range)).is_some_and(|electorate| electorate.live)
+    }
+
     /// Takes in `records`, which say nothing of who can vote. A leader is the last to be elected, until
     /// it steps down or its node crashes.
     fn follow(&mut self, records: &[TraceRecord], ranges: &BTreeSet<u64>) {
@@ -282,8 +291,13 @@ impl Report {
     /// Whether the time from `from` to `to` is within the write bound for `write`
     /// ([`Owed::Write`]).
     pub(super) fn in_time(&self, write: &Owed, from: Instant, to: Instant) -> bool {
-        let bound = election_max() * LIVENESS_TIMEOUTS;
-        to.duration_since(from) <= bound || self.counted(write, from, to) <= bound
+        self.within(election_max() * LIVENESS_TIMEOUTS, write, from, to)
+    }
+
+    /// Whether the time from `from` to `to` that counts for what is `owed` is at most `bound`. It is never
+    /// more than the true time.
+    fn within(&self, bound: Duration, owed: &Owed, from: Instant, to: Instant) -> bool {
+        to.duration_since(from) <= bound || self.counted(owed, from, to) <= bound
     }
 
     /// Whether at `to` there was time left for what is `owed`, which counts from the last heal.
@@ -292,7 +306,7 @@ impl Report {
             Owed::Write { .. } => (self.last_heal, election_max() * LIVENESS_TIMEOUTS),
             Owed::Thaw { healed, within, .. } => (*healed, *within),
         };
-        self.counted(owed, from, to) <= bound
+        self.within(bound, owed, from, to)
     }
 
     /// Whether the time in which `late` had to come was over when the run ended. A run that a check
@@ -327,45 +341,62 @@ impl Report {
         Owed::Write { of, keys }
     }
 
-    /// Whom what is `owed` waits for at `at`. `freezes` are the attempts that froze a range.
+    /// Whom what is `owed` waits for at `at`, the time of `moment`. `None` where it waits for the end of a
+    /// freeze that nobody can end: the attempt is open, and the left range has no majority. `freezes` are the
+    /// attempts that froze a range.
     // D-NNN
     fn awaited(
         &self,
         owed: &Owed,
         splits: &[(u64, u64, Bytes, Instant)],
         freezes: &[Attempted],
+        moment: &Moment,
         at: Instant,
-    ) -> Awaited {
-        let mut awaited = Awaited {
-            leaders_of: BTreeSet::new(),
-            writable: false,
+    ) -> Option<Awaited> {
+        let mut leaders_of = BTreeSet::new();
+        let (mut writable, mut shut) = (false, false);
+        let mut wait_for = |one: &Attempted| {
+            let range = one.waits_for(at);
+            if range == one.name.0 && !moment.has_a_majority(range) {
+                shut = true;
+            } else {
+                leaders_of.insert(range);
+            }
         };
         match owed {
-            Owed::Thaw { one, .. } => {
-                (awaited.leaders_of).extend((one.at <= at).then(|| one.waits_for(at)));
-            }
+            Owed::Thaw { one, .. } if at < one.at => {}
+            Owed::Thaw { one, .. } => wait_for(one),
             Owed::Write { keys, .. } => {
                 for (key, _) in keys.iter().filter(|(_, asked)| **asked <= at) {
                     let range = self.serving_at(splits, key, at);
-                    let freeze = freezes.iter().find(|one| one.freezes(range, at));
-                    awaited.writable |= freeze.is_none();
-                    (awaited.leaders_of).extend(freeze.map(|one| one.waits_for(at)));
+                    match freezes.iter().find(|one| one.freezes(range, at)) {
+                        Some(one) => {
+                            leaders_of.insert(one.waits_for(at));
+                        }
+                        None => writable = true,
+                    }
                 }
-                // Where nobody has asked for a write yet, a range that could take one counts.
-                awaited.writable |= awaited.leaders_of.is_empty();
             }
         }
-        awaited
+        let waits_for_no_leader = leaders_of.is_empty();
+        if shut && waits_for_no_leader && !writable {
+            return None;
+        }
+        // Where nobody has asked for a write yet, a range that could take one counts.
+        writable |= waits_for_no_leader;
+        Some(Awaited {
+            leaders_of,
+            writable,
+        })
     }
 
     /// The time from `from` to `to` by the clock that what is `owed` needs: at each moment the fastest
     /// among the servers that count for it just then ([`Moment::servers_for_a_write`],
-    /// [`Moment::servers_for_a_thaw`]), and true time where that one is not slow or there is none.
+    /// [`Moment::servers_for_a_thaw`]), and true time where that one is not slow or there is none. Where
+    /// nobody can do what is owed ([`Report::awaited`]) nothing counts, and what follows counts anew. So it
+    /// is the longest stretch without such a moment.
     fn counted(&self, owed: &Owed, from: Instant, to: Instant) -> Duration {
         let clocks = &self.schedule.drifts;
-        if !clocks.iter().copied().any(is_slow) {
-            return to.duration_since(from);
-        }
         let clock = |server: u64| {
             let place = usize::try_from(server - 1).expect("small");
             clocks.get(place).copied().unwrap_or(0)
@@ -381,6 +412,9 @@ impl Report {
             }
             Owed::Thaw { one, .. } => (BTreeSet::new(), vec![one.clone()]),
         };
+        if freezes.is_empty() && !clocks.iter().copied().any(is_slow) {
+            return to.duration_since(from);
+        }
         let named = freezes.iter().flat_map(|one| [one.name.0, one.name.1]);
         let line = |range: u64| (range, line_of(&splits, range));
         let lines: BTreeMap<u64, Vec<u64>> = of.iter().copied().chain(named).map(line).collect();
@@ -397,13 +431,13 @@ impl Report {
         }
         let start = self.records.partition_point(|record| record.at <= from);
         let mut moment = Moment::after(&self.records[..start], &read);
-        // How many parts per million of true time count.
-        let rate = |moment: &Moment, at: Instant| {
+        // How many parts per million of true time count, where somebody can do what is owed.
+        let rate = |moment: &Moment, at: Instant| -> Option<u128> {
             let slowness = |servers: BTreeSet<u64>| {
                 let fastest = servers.into_iter().map(clock).max();
                 fastest.filter(|ppm| is_slow(*ppm)).unwrap_or(0)
             };
-            let awaited = self.awaited(owed, &splits, &freezes, at);
+            let awaited = self.awaited(owed, &splits, &freezes, moment, at)?;
             let writers = of
                 .iter()
                 .flat_map(|range| moment.servers_for_a_write(&lines[range]));
@@ -411,9 +445,13 @@ impl Report {
             let leaders = awaited.leaders_of.iter();
             let thaws = leaders.map(|range| slowness(moment.servers_for_a_thaw(&lines[range])));
             let slow = thaws.chain(write).max().unwrap_or(0);
-            u128::try_from(1_000_000 + slow).expect("a clock goes forward")
+            Some(u128::try_from(1_000_000 + slow).expect("a clock goes forward"))
         };
-        let mut counted = 0;
+        let (mut counted, mut longest) = (0, 0);
+        let mut count = |rate: Option<u128>, time: Duration| {
+            counted = rate.map_or(0, |rate| counted + time.as_nanos() * rate);
+            longest = longest.max(counted);
+        };
         let mut at = from;
         let mut now = rate(&moment, from);
         for (i, record) in self.records.iter().enumerate().skip(start) {
@@ -429,12 +467,12 @@ impl Report {
             } else if !turns.contains(&record.at) {
                 continue;
             }
-            counted += record.at.duration_since(at).as_nanos() * now;
+            count(now, record.at.duration_since(at));
             at = record.at;
             now = rate(&moment, at);
         }
-        counted += to.duration_since(at).as_nanos() * now;
-        Duration::from_nanos(u64::try_from(counted / 1_000_000).expect("a run is short"))
+        count(now, to.duration_since(at));
+        Duration::from_nanos(u64::try_from(longest / 1_000_000).expect("a run is short"))
     }
 
     /// How long after the last heal the first write to `key` completed, if one did.
@@ -532,7 +570,7 @@ mod tests {
     use ananke_raft::node::SINGLE_GROUP;
 
     use crate::lin::Op;
-    use crate::shard::merges::{FREE_WITHIN, late_thaws, over_after_the_heal};
+    use crate::shard::merges::{FREE_WITHIN, Lost, late_thaws, left_out, over_after_the_heal};
 
     fn ms(n: u64) -> Instant {
         Instant::from_nanos(n * 1_000_000)
@@ -1210,6 +1248,95 @@ mod tests {
         };
         assert_eq!(later(2_000), (true, false), "just in time");
         assert_eq!(later(2_001), (false, false), "too late");
+    }
+
+    /// Server 3's replica of `range` is refused at `at`. Server 1's was before, so then `range` has lost the
+    /// data of a majority.
+    fn lost(at: u64, range: u64) -> TraceRecord {
+        record(
+            ms(at),
+            3,
+            TraceEvent::RaftReplicaRefused { server: 3, range },
+        )
+    }
+
+    /// Server 3 has its replica of `range` again from `at` on.
+    fn back(at: u64, range: u64) -> TraceRecord {
+        let event = TraceEvent::RaftRecovered {
+            server: 3,
+            range,
+            term: 1,
+            applied: 5,
+            last_index: 5,
+            incarnation: 1,
+            state: RecoveredAs::Neither,
+        };
+        record(ms(at), 3, event)
+    }
+
+    /// Nobody can end an open attempt whose left range has lost the data of a majority. So the freeze is no
+    /// finding for as long as that is so, and the run does not go on for it. With the majority there the same
+    /// trace is a finding.
+    // D-NNN
+    #[test]
+    fn a_freeze_whose_left_range_lost_its_majority_is_not_late_while_the_attempt_is_open() {
+        for drifts in [TRUE_CLOCKS, SLOW] {
+            let open = |lost: Option<TraceRecord>| {
+                let led = [Some((2, FOR_GOOD)), Some((3, FOR_GOOD))];
+                let run = run_frozen(drifts, EITHER, led, (Some(0), None, None), 5_200);
+                let run = with(run, lost);
+                let left_out: Vec<Lost> = left_out(&run).into_iter().map(|(_, why)| why).collect();
+                (verdict(&run, 0), left_out)
+            };
+            assert_eq!(open(None), ((false, false), vec![]), "somebody can end it");
+            let left = open(Some(lost(100, SINGLE_GROUP)));
+            assert_eq!(left, ((true, false), vec![Lost::Left]), "nobody can");
+            let right = open(Some(lost(100, RIGHT)));
+            assert_eq!(right, ((true, false), vec![Lost::Right]), "as before");
+        }
+    }
+
+    /// Behind the attempt's end the left range is not needed any more: the frozen range's leader has the time
+    /// of its own clock, from the end on.
+    // D-NNN
+    #[test]
+    fn a_freeze_whose_attempt_has_ended_is_late_whatever_the_left_range_lost() {
+        let judged = |leader, free: Option<u64>| {
+            let led = [Some((3, FOR_GOOD)), Some((leader, FOR_GOOD))];
+            let freeze = (Some(0), Some(200), free.map(ms));
+            let run = run_frozen(SLOW, EITHER, led, freeze, 5_300);
+            verdict(&with(run, [lost(100, SINGLE_GROUP)]), 0)
+        };
+        assert_eq!(judged(3, Some(1_450)), (true, false), "just in time");
+        assert_eq!(judged(3, Some(1_451)), (false, false), "too late");
+        assert_eq!(judged(3, None), (false, false), "never let go");
+        assert_eq!(judged(2, Some(5_200)), (true, false), "a slow leader");
+        assert_eq!(judged(2, Some(5_201)), (false, false), "too late");
+        assert_eq!(judged(2, None), (false, false), "never let go");
+    }
+
+    /// When the left range has its majority again the time begins anew, by the clock of its leader. What was
+    /// late before it lost it stays late.
+    // D-NNN
+    #[test]
+    fn a_freeze_has_its_time_from_when_the_left_range_has_its_majority_again() {
+        let judged = |drifts, gone, free: Option<u64>, ended| {
+            let led = [Some((2, FOR_GOOD)), Some((3, FOR_GOOD))];
+            let freeze = (Some(0), free, free.map(ms));
+            let run = run_frozen(drifts, EITHER, led, freeze, ended);
+            let again = [lost(gone, SINGLE_GROUP), back(2_000, SINGLE_GROUP)];
+            verdict(&with(run, again), 0)
+        };
+        for (drifts, last) in [(TRUE_CLOCKS, 3_250), (SLOW, 7_000)] {
+            let of = |free, ended| judged(drifts, 100, free, ended);
+            assert_eq!(of(Some(last), 8_000), (true, false), "just in time");
+            assert_eq!(of(Some(last + 1), 8_000), (false, false), "too late");
+            assert_eq!(of(None, last), (true, true), "it has time left");
+            assert_eq!(of(None, last + 1), (false, false), "it never ends");
+        }
+        let before = |gone| judged(TRUE_CLOCKS, gone, Some(2_100), 8_000);
+        assert_eq!(before(1_250), (true, false), "just in time");
+        assert_eq!(before(1_251), (false, false), "late before the loss");
     }
 
     /// The run of a freeze that `leader` of the left range ends after 3 s, as the last fault heals at its

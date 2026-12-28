@@ -56,6 +56,9 @@ struct Seen {
     attempts: Vec<merges::Attempted>,
     met: merges::Met,
     healed: Instant,
+    /// The freezes without an end of which the bound on their end asks nothing, and why.
+    // D-NNN
+    left_out: Vec<((u64, u64, u64), merges::Lost)>,
     /// What the run's moves came to, and what their operators saw.
     // D-239
     moves: shard::moves::Figures,
@@ -540,6 +543,7 @@ fn seen_of(seed: u64) -> Seen {
         excused: checked.ranges_excused(),
         seed,
         attempts: merges::attempts_of(&checked.records),
+        left_out: merges::left_out(checked),
         met: merges::Met::of(
             &checked.records,
             &merges::attempts_of(&checked.records),
@@ -682,9 +686,12 @@ fn print_merges(seen: &[Seen]) {
                 } else {
                     ""
                 };
+                let why = s.left_out.iter().find(|(name, _)| *name == one.name);
                 println!(
-                    "shard: attempt: seed {}: {:?} NEVER LET GO{red}",
-                    s.seed, one.name
+                    "shard: attempt: seed {}: {:?} NEVER LET GO{red}, lost: {:?}",
+                    s.seed,
+                    one.name,
+                    why.map(|(_, lost)| lost)
                 );
             }
             spans.extend(since(over));
@@ -730,6 +737,17 @@ fn print_merges(seen: &[Seen]) {
         met(|met| met.crashes[2]),
         met(|met| met.snapshots),
         met(|met| met.repeated),
+    );
+    let left_out = |why: merges::Lost| -> Vec<u64> {
+        let named = |s: &&Seen| s.left_out.iter().any(|(_, lost)| *lost == why);
+        seen.iter().filter(named).map(|s| s.seed).collect()
+    };
+    println!(
+        "shard: merges: freezes without an end that nobody could end, and that no bound asks for: with a \
+         majority of the right range lost on the seeds {:?}, and with one of the left range lost while the \
+         attempt was open on the seeds {:?}",
+        left_out(merges::Lost::Right),
+        left_out(merges::Lost::Left),
     );
     println!(
         "shard: merges and the last heal: {} freezes ended after it, the last {:?} after it (time, seed); a \

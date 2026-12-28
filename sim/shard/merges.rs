@@ -810,6 +810,32 @@ impl Attempted {
         let open = self.ended.is_none_or(|(ended, _)| at < ended);
         if open { left } else { right }
     }
+
+    /// Why nobody can end its freeze in the state that a run ended in, where the ranges `live` have a
+    /// majority ([`raft::Report::ranges_with_a_majority_up`]). `None` where somebody can, and where nothing is
+    /// frozen for it.
+    // D-NNN
+    pub(crate) fn nobody_ends(&self, live: &BTreeSet<u64>) -> Option<Lost> {
+        let (left, right, _) = self.name;
+        let shut = self.frozen.is_some() && self.free.is_none();
+        if shut && !live.contains(&right) {
+            Some(Lost::Right)
+        } else if shut && self.ended.is_none() && !live.contains(&left) {
+            Some(Lost::Left)
+        } else {
+            None
+        }
+    }
+}
+
+/// Which range of a merge lost the data of a majority of its replicas, so that its freeze has no end.
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lost {
+    /// The right one. Nobody can lead it or let it go.
+    Right,
+    /// The left one and not the right one, while the attempt is open. Its leader alone could end that.
+    Left,
 }
 
 /// The freezes of `run` that were not over [`FREE_WITHIN`] of `healed`, when the last fault healed, by the
@@ -817,7 +843,9 @@ impl Attempted {
 /// run goes on for it, and is judged when its time is over ([`over_after_the_heal`]).
 ///
 /// Where the servers lost the data of a majority of the right range, nobody can lead it or let it go, and
-/// the write bound leaves it out as well. One that was let go had a leader, and is judged.
+/// the write bound leaves it out as well. So it is with the left range for as long as the attempt is open
+/// ([`Attempted::nobody_ends`]). A freeze that was let go had its leaders, and is judged. Time in which the
+/// left range had no majority and the attempt was open does not count, and what follows it counts anew.
 // D-NNN
 pub(crate) fn late_thaws(run: &raft::Report, healed: Instant) -> Vec<Late> {
     let within = FREE_WITHIN;
@@ -825,6 +853,7 @@ pub(crate) fn late_thaws(run: &raft::Report, healed: Instant) -> Vec<Late> {
     let late = |one: Attempted| {
         one.frozen?;
         let (left, right, begun) = one.name;
+        let never = one.nobody_ends(&live).is_none();
         let why = format!(
             "the merge of range {right} into range {left} that began at index {begun} froze range {right} \
              at {:?}, ended at {:?} and let it go at {:?}, where the last fault healed at {healed:?} and a \
@@ -832,7 +861,7 @@ pub(crate) fn late_thaws(run: &raft::Report, healed: Instant) -> Vec<Late> {
              until the merge has ended and then by that of range {right}",
             one.frozen, one.ended, one.free
         );
-        let (free, never) = (one.free, live.contains(&right));
+        let free = one.free;
         let owed = Owed::Thaw {
             one,
             healed,
@@ -858,6 +887,17 @@ pub(crate) fn late_thaws(run: &raft::Report, healed: Instant) -> Vec<Late> {
 pub fn over_after_the_heal(run: &raft::Report, healed: Instant) -> Result<(), String> {
     let late = late_thaws(run, healed).into_iter();
     first_of(late.filter(|late| run.time_is_over(late)).collect())
+}
+
+/// The freezes that had no end when `run` was over and of which [`over_after_the_heal`] asks nothing, each by
+/// its attempt's name and with the reason.
+// D-NNN
+#[must_use]
+pub fn left_out(run: &raft::Report) -> Vec<((u64, u64, u64), Lost)> {
+    let live = run.ranges_with_a_majority_up();
+    let why = |one: Attempted| Some((one.name, one.nobody_ends(&live)?));
+    let attempts = attempts_of(&run.records).into_iter();
+    attempts.filter_map(why).collect()
 }
 
 /// Every attempt at a merge in `records`, in the order in which they began.
