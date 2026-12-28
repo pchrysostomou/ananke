@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::sim::{Sim, SimConfig, Trace, TraceRecord};
-use ananke_env::{Instant, NodeId, RebalancePhase, TraceEvent};
+use ananke_env::{Environment, Instant, NodeId, RebalancePhase, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::core::Variants;
@@ -752,7 +752,7 @@ impl Run {
                 within(record.at) && matches!(record.event, TraceEvent::LeaderTransferDecided { .. })
             });
             let faults = self.faults.iter().filter(|fault| fault.phase == index);
-            let (crashes, cuts): (Vec<_>, Vec<_>) =
+            let (crashes, cuts): (Vec<&Fault>, Vec<&Fault>) =
                 faults.partition(|fault| fault.kind == Kind::Crash);
             format!(
                 "[began {} placed {:?} rested {:?} moves {} done {} given up {} handed {} crashes {} cuts {}]",
