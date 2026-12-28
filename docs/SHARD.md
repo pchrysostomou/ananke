@@ -536,7 +536,10 @@ groups (Q2, Q14):
   awaited a persist ([node.rs:1032–1044][single-group-ticker]). The task itself is late if
   its process did not run for a while. Then a round waits for the ticks that were due when the
   task took it, all but the last, if an append in it is of its core's own term or of a later
-  one (RAFT.md §1, D-215). Sends leave through a per-peer outbox, one frame
+  one (RAFT.md §1, D-215). Before a tick that would end the office of a range which the node
+  leads, for want of answers, the task steps the answers to that office which wait: those in
+  the round in hand first, and then those in the inbox (D-NNN). A range that is held keeps its
+  order, and nothing is taken for it. Sends leave through a per-peer outbox, one frame
   per peer per flush, cut under `MAX_FRAME_LEN`. Figure 2's discipline (RAFT.md §1)
   holds per group: no output of a core is executed before a persist that precedes it
   in that core's outputs is durable, and no step of a core runs on state its own disk
