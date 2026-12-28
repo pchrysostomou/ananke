@@ -555,6 +555,17 @@ groups (Q2, Q14):
   `RaftCommit` in the trace before it is durable, which D-026 keeps from happening even
   under `SendBeforePersist`, "so the trace says what is durable" (DECISIONS.md:832-834).
 
+  A `ReadReady` does not serve its read there and then. The read joins a row, and the task
+  serves the row once the event's other outputs are out and before it takes the next event,
+  one read at a time and in the order in which the cores confirmed them. Before each read it
+  steps every tick that was due when that read's turn came, so a row of reads holds up no
+  heartbeat and no election timeout of the node's ranges, however long it is. When its turn
+  comes the task asks once more whether the node leads the read's range and whether the range
+  stands still for a removal, a merge or an install. If the node does not lead it, or the
+  range stands still, the read is given up, as `ReadDropped` gives one up. The host looks up
+  the descriptor at that turn too, so a split applied meanwhile answers `RangeMismatch` (§3).
+  All other messages wait for the end of the row, as they always did (D-279).
+
   A message for a core whose persist is outstanding is still taken from the inbox, and
   is held for that core, counted against the node's byte bound (Q14); a tick that
   falls due meanwhile is held as one tick. Once the persist resolves, the held messages
@@ -563,7 +574,10 @@ groups (Q2, Q14):
   awaited a persist ([node.rs:1032–1044][single-group-ticker]). The task itself is late if
   its process did not run for a while. Then a round waits for the ticks that were due when the
   task took it, all but the last, if an append in it is of its core's own term or of a later
-  one (RAFT.md §1, D-215). Sends leave through a per-peer outbox, one frame
+  one (RAFT.md §1, D-215). Before a tick that would end the office of a range which the node
+  leads, for want of answers, the task steps the answers to that office which wait: those in
+  the round in hand first, and then those in the inbox (D-279). A range that is held keeps its
+  order, and nothing is taken for it. Sends leave through a per-peer outbox, one frame
   per peer per flush, cut under `MAX_FRAME_LEN`. Figure 2's discipline (RAFT.md §1)
   holds per group: no output of a core is executed before a persist that precedes it
   in that core's outputs is durable, and no step of a core runs on state its own disk
@@ -574,7 +588,13 @@ groups (Q2, Q14):
   are grouped into one synced batch inside that task, never more tasks (Q14). Under
   D-036 a take is a job between two applies and "applies wait behind the take"
   (RAFT.md:177-181), so one range's take stalls every range's applies on the node. So does a
-  job that waits for an install of its range (§5, D-220). One
+  job that waits for an install of its range (§5, D-220). Takes do not stall it in a row: after a
+  take the task does every other job that waits then, of any range, before it begins the next one.
+  A job may so be done before a take of its own range that was asked for sooner, and the take is of
+  a newer index. Two orders stay behind the takes of their own range: the deletion of a replica, and
+  the word that a replica stands still for the install that ends it. What comes while those jobs are
+  done waits behind the next take. So no take waits for ever, and no other job waits for more than one
+  take, but for those two orders (D-278). One
   `snapshot` task whose streams are keyed by range and follower, with per-node caps on
   the streams received and assembled, one assembly per (range, sender), and no per-node
   cap on streams sent that would stop a leader feeding all of a range's designated
@@ -2800,6 +2820,10 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   node asks at its first refusal, deletes the old one on the answer and has the new one
   within 1 s, or within 2 s where the first answer is lost. Where the new range needs the
   node for its majority, that is 1.3 s and 2.5 s (D-255).
+- `sim/takes.rs`, directed, every seed, on four nodes: one of the three that start leads twelve
+  ranges, each with a client that writes all the time, and all twelve get a voter on node 4 at
+  once. No node crashes and no link fails. That node is without an apply for at most 120 ms, and no
+  client waits longer than 200 ms (§4, Q14; D-278).
 - `sim/balance.rs`: a thousand ranges made by driver splits (Q18) on ten nodes, an
   eleventh added and a non-bootstrap node removed, under Phase 2's network faults with
   every crash restarted, at most four moves across the cluster and one per range at
@@ -4308,14 +4332,17 @@ seeds. Reason: core seeds drawn from the node's protocol stream would let a spli
 every later range's election timeouts, against D-017's purpose (DECISIONS.md:336-341).
 
 **Q14. Tasks, inbox and streams on a node.** _Load-bearing._ One apply task per node,
-applying every range's entries, snapshot takes and structural batches one at a time. If
+applying every range's entries, snapshot takes and structural batches one at a time. After
+a take it does every other job that waits, of any range, before the next take (D-278). If
 too slow: several ranges' ready applies grouped into one synced batch inside that task,
 never more tasks. Tunable: one inbox per node bounded in bytes with constant- or
 log-time admission; per-node caps on streams received and assembled (one assembly per
 (range, sender)); no per-node cap on streams sent that would stop a leader feeding all
 of a range's designated followers at once. Reason: one range's take then stalls every
 range's applies on the node, since applies wait behind a take (D-036,
-RAFT.md:177-181), a cost this answer accepts; an inbox whose
+RAFT.md:177-181), a cost this answer accepts for one take and not for several in a row, as
+a node is asked for them when many ranges that it leads get a new voter at once (D-278).
+How long the take of a large range may stall the node is open. An inbox whose
 capacity grows with ranges needs admission that does not scan the queue (§11, raft
 item 11), and D-043 streams to every designated follower at once.
 

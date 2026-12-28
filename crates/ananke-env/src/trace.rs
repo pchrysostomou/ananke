@@ -835,7 +835,8 @@ pub enum TraceEvent {
     /// handful of records a run, and the number `READS_OUTSTANDING` is checked
     /// against, so a tier reads its worst instead of learning it from the failure
     /// string of the first seed over the bound (PROPOSED D-076; the node's bound was
-    /// sized at a thousand seeds and main's nightly found nine against eight).
+    /// sized at a thousand seeds and main's nightly found nine against eight). A read
+    /// that is confirmed and waits for its turn in the loop does not count (D-279).
     // PROPOSED(D-086): a replica's registered reads' high-water mark is traced.
     RaftReadsOutstanding {
         /// The server.

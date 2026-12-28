@@ -106,7 +106,9 @@ use crate::variant::{NodeVariant, NodeVariants};
 
 mod merge;
 mod parked;
+mod reads;
 pub(crate) use parked::Owed;
+use reads::Reads;
 
 /// One range as configuration fixes it at bootstrap (SHARD.md §2): a user range,
 /// whose bounds are user keys, or one of the two system ranges, whose bounds are
@@ -545,8 +547,8 @@ pub(crate) struct Replica {
     /// the start, since a node that starts leads nothing.
     // D-261
     given_up: Vec<AbortRecord>,
-    /// Reads waiting on the core, by the id handed to it.
-    reads: BTreeMap<u64, WaitingRead>,
+    /// The reads handed to the core and not answered yet, by the id that each was given.
+    reads: Reads,
     next_read: u64,
     /// The most reads this replica has held registered at once, so a rise is traced
     /// (`RaftReadsOutstanding`) and a tier reads its worst rather than the bound's
@@ -582,7 +584,7 @@ impl Replica {
             proposed: Proposed::new(),
             begin: None,
             given_up: Vec::new(),
-            reads: BTreeMap::new(),
+            reads: Reads::default(),
             next_read: 0,
             reads_high_water: 0,
             in_flight: None,
@@ -590,12 +592,13 @@ impl Replica {
         }
     }
 
-    /// The registered reads this replica holds now and, when that is more than it
-    /// has ever held, the new high-water mark to trace: read at both moments the
-    /// bound is checked, so the trace carries the number the bound is held to.
+    /// The registered reads this replica holds now that its core has not confirmed and,
+    /// when that is more than it has ever held, the new high-water mark to trace: read at
+    /// both moments the bound is checked, so the trace carries the number the bound is held to.
     // PROPOSED(D-086): a replica's registered reads' high-water mark is traced.
     fn reads_held(&mut self) -> (usize, Option<usize>) {
-        let held = self.reads.len();
+        // D-279: a read that is confirmed waits for its turn in the loop alone.
+        let held = self.reads.unconfirmed();
         if held > self.reads_high_water {
             self.reads_high_water = held;
             (held, Some(held))
@@ -633,9 +636,10 @@ impl Replica {
     /// of one later finds nothing to answer.
     // D-166
     fn take_collection_reads(&mut self) -> Vec<(ServerId, WaitingRead)> {
-        self.reads
-            .extract_if(.., |_, waiting| waiting.asker.is_some())
-            .filter_map(|(_, waiting)| Some((waiting.asker?, waiting)))
+        let taken = self.reads.take(|waiting| waiting.asker.is_some());
+        let taken = taken.into_iter();
+        taken
+            .filter_map(|waiting| Some((waiting.asker?, waiting)))
             .collect()
     }
 
@@ -670,7 +674,7 @@ impl Replica {
             | InFlight::Change { from, client, seq } => Some((from, client, seq)),
             InFlight::Read { id } => {
                 if !leave_the_read
-                    && let Some(WaitingRead { from, request, .. }) = self.reads.remove(&id)
+                    && let Some(WaitingRead { from, request, .. }) = self.reads.remove(id)
                     && matches!(
                         request.command,
                         Command::DescribeRange | Command::MergeStatus { .. }
@@ -762,10 +766,17 @@ impl LeftRecords {
 /// same meaning, and has the core refuse those reads and drop the ones it holds, so what
 /// stands here is again what clients have in flight. The high-water mark is traced
 /// (`TraceEvent::RaftReadsOutstanding`) so a tier reads its worst.
+///
+/// A read that is confirmed stays registered until its turn, and does not count against the
+/// bound (D-279). Any number of them can wait, since one event can step all that came during a
+/// persist. But the loop answers each before it takes another event. It asserts so of its row
+/// ([`Node::raft`]), and the host of its registrations ([`Host::row_of_reads_ended`]). So none of
+/// them is a registration that nobody takes back.
 // PROPOSED(D-076): a replica's outstanding read registrations are bounded, and the
 // node fails when they are not.
 // PROPOSED(D-086): re-measured with the stream arms on the node, by D-076's rule.
 // D-129: the bound stays; the leader refuses what it could never answer.
+// D-279: a confirmed read that waits for its turn does not count.
 const READS_OUTSTANDING: usize = 38;
 
 /// What the host hands the node's `meta` task: a descriptor to tell the meta range
@@ -1133,6 +1144,10 @@ pub struct ServerHost<E: Environment> {
     /// The range layer's, for the receipt and serving checks.
     // D-105
     range_variants: RangeVariants,
+    /// The ranges that a read has been confirmed of since the loop last took an event
+    /// ([`Host::row_of_reads_ended`]).
+    // D-279
+    confirmed_in: Mutex<BTreeSet<RangeId>>,
     gaps: Mutex<Gaps>,
     /// Every hosted replica's descriptor as the store holds it (SHARD.md §1, §3):
     /// what the receipt check reads and what a `RangeMismatch` carries. Loaded from
@@ -1446,8 +1461,8 @@ impl<E: Environment> ServerHost<E> {
         self.answer_later(range, to, request.client, request.seq, reply);
     }
 
-    /// Fails the node when a replica holds more registered reads than its clients
-    /// can have in flight with it ([`READS_OUTSTANDING`]).
+    /// Fails the node when a replica holds more registered reads, not counting those that
+    /// are confirmed, than its clients can have in flight with it ([`READS_OUTSTANDING`]).
     ///
     /// Every scenario that runs this node runs this, on every seed: a registration
     /// nothing will ever take back is a leak whatever answers it was waiting for,
@@ -1527,7 +1542,7 @@ impl<E: Environment> ServerHost<E> {
             })
             .map(|waiting| (waiting.from, waiting.client, waiting.seq))
             .collect();
-        let reads = std::mem::take(&mut replica.reads).into_values();
+        let reads = replica.reads.take(|_| true).into_iter();
         let reads = reads.map(|read| (read.from, read.request.client, read.request.seq));
         for (to, client, seq) in writes.into_iter().chain(reads) {
             self.env.trace(TraceEvent::RangeUnheldAnswered {
@@ -1679,7 +1694,7 @@ impl<E: Environment> ServerHost<E> {
     async fn answer_read(&self, range: RangeId, id: u64, reply: Reply) {
         let waiting = self
             .replica(range)
-            .and_then(|replica| lock(&replica).reads.remove(&id));
+            .and_then(|replica| lock(&replica).reads.remove(id));
         if let Some(WaitingRead { from, request, .. }) = waiting {
             self.answer(range, from, request.client, request.seq, reply)
                 .await;
@@ -2819,7 +2834,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 // taken back rather than left behind (D-076).
                 let question = self.first_looks(range, &request.command, core);
                 let id = state.register_read(from, request, asker);
-                if let Some(read) = state.reads.get_mut(&id) {
+                if let Some(read) = state.reads.get_mut(id) {
                     read.question = question;
                 }
                 // Where the map is at its largest, so where a registration left
@@ -3371,6 +3386,28 @@ impl<E: Environment> Host for ServerHost<E> {
         })
     }
 
+    fn read_confirmed(&self, range: RangeId, id: u64) {
+        if let Some(replica) = self.replica(range) {
+            lock(&replica).reads.confirm(id);
+            lock(&self.confirmed_in).insert(range);
+        }
+    }
+
+    fn row_of_reads_ended(&self) {
+        let ranges = std::mem::take(&mut *lock(&self.confirmed_in));
+        for range in ranges {
+            let replica = self.replica(range);
+            let left = replica.map_or(0, |replica| lock(&replica).reads.confirmed());
+            if left > 0 {
+                self.failed(format!(
+                    "range {} holds {left} registered reads that are confirmed and have had their \
+                     turn: nothing takes them back any more",
+                    range.get()
+                ));
+            }
+        }
+    }
+
     fn read_ready(
         &self,
         range: RangeId,
@@ -3553,7 +3590,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 let descriptors = descriptors_for(&lock(&self.descriptors), Some(&own), &encoded);
                 let waiting = self
                     .replica(range)
-                    .and_then(|replica| lock(&replica).reads.remove(&id));
+                    .and_then(|replica| lock(&replica).reads.remove(id));
                 if let Some(WaitingRead { from, request, .. }) = waiting {
                     self.env.trace(TraceEvent::RangeMismatchSent {
                         range: range.get(),
@@ -4635,7 +4672,8 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 // applies, which is what makes the record exact and what makes D-036's
                 // consequence hold: one range's take stalls every range's applies on
                 // the node, because there is one `apply` task and it takes one job at
-                // a time (Q14).
+                // a time (Q14). What waits then comes before the next take (`node::apply`,
+                // D-278).
                 // PROPOSED(D-083): the take and the record are the `apply` task's.
                 (Some(store), ApplyWork::Take) => return self.take(range, &store, true).await,
                 (Some(store), ApplyWork::Record) => return self.take(range, &store, false).await,
@@ -6471,6 +6509,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         variants,
         node: node_variants,
         range_variants,
+        confirmed_in: Mutex::default(),
         gaps: Mutex::new(Gaps::default()),
         descriptors: descriptors.clone(),
         led: Mutex::new(BTreeMap::new()),
@@ -6588,7 +6627,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         };
         let jobs = jobs.clone();
         async move {
-            apply(&jobs, &applier, node_variants).await;
+            apply(&jobs, &applier, node_variants, range_variants).await;
         }
     });
 
@@ -7411,6 +7450,9 @@ mod fence_tests;
 
 #[cfg(test)]
 mod promise_tests;
+
+#[cfg(test)]
+mod read_row_tests;
 
 #[cfg(test)]
 mod split_first_tests;
@@ -8290,6 +8332,7 @@ mod tests {
             variants: Variants::default(),
             node: variants,
             range_variants: RangeVariants::correct(),
+            confirmed_in: Mutex::default(),
             gaps: Mutex::new(Gaps::default()),
             descriptors: Arc::new(Mutex::new([(R2, descriptor)].into())),
             led: Mutex::new(BTreeMap::new()),
@@ -10340,7 +10383,7 @@ mod tests {
             "the read is still waiting on the core"
         );
         // `answer_read` takes it when the answer comes.
-        assert!(replica.reads.remove(&id).is_some());
+        assert!(replica.reads.remove(id).is_some());
         assert!(replica.reads.is_empty());
     }
 
@@ -10432,6 +10475,7 @@ mod tests {
             variants: Variants::default(),
             node: NodeVariants::correct(),
             range_variants: RangeVariants::correct(),
+            confirmed_in: Mutex::default(),
             gaps: Mutex::new(Gaps::default()),
             descriptors: Arc::new(Mutex::new([(R, right.clone())].into())),
             led: Mutex::new(BTreeMap::new()),
@@ -10662,6 +10706,7 @@ mod tests {
             variants: Variants::default(),
             node: NodeVariants::correct(),
             range_variants: RangeVariants::correct(),
+            confirmed_in: Mutex::default(),
             gaps: Mutex::new(Gaps::default()),
             descriptors: Arc::new(Mutex::new([(R2, descriptor)].into())),
             led: Mutex::new(BTreeMap::new()),

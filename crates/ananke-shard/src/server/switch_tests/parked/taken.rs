@@ -360,7 +360,8 @@ fn after_with(
                 .spawn("snapshot", async move { task.run().await });
         }
         env.clone().spawn("apply", async move {
-            apply(&jobs, &applier, NodeVariants::correct()).await;
+            let (node, ranges) = (NodeVariants::correct(), RangeVariants::correct());
+            apply(&jobs, &applier, node, ranges).await;
         });
         env.clone().spawn("the end", {
             let env = env.clone();

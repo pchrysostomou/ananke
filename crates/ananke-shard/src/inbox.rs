@@ -112,9 +112,9 @@ pub fn is_heartbeat(message: &Message) -> bool {
 /// Every read of a queued entry goes through this module and is counted, and the queue
 /// itself is private to it. The surface is deliberately too small to scan with: no
 /// iterator, no indexing, no `front`, no `get`, no borrow of a queued message. The
-/// only ways to reach one are [`Slots::pop_front`] and
-/// [`Slots::take_noisiest_heartbeat`], and both count what they touch, so
-/// [`Inbox::probes`] is a measurement of an operation's work over the queue and not an
+/// only ways to reach one are [`Slots::pop_front`],
+/// [`Slots::take_noisiest_heartbeat`] and [`Slots::remove_first`], and all count what they
+/// touch, so [`Inbox::probes`] is a measurement of an operation's work over the queue and not an
 /// estimate of it: the figure Q14's "constant or logarithmic time" is asserted on, in
 /// entries examined rather than in nanoseconds, so it is the same on any machine and
 /// under any load.
@@ -232,6 +232,24 @@ mod slots {
             self.live -= 1;
             self.unindex(seq, slot.heartbeat);
             Some(slot.item)
+        }
+
+        /// The oldest message that is no heartbeat and that `wanted` names, removed. This one
+        /// is a scan, of every entry in front of it or of the whole queue if there is none: no
+        /// admission and no drain asks for it ([`Inbox::remove_first`](super::Inbox::remove_first)).
+        // D-279: the answers that wait count before an office ends.
+        pub(super) fn remove_first(&mut self, wanted: impl Fn(&T) -> bool) -> Option<T> {
+            for slot in &mut self.items {
+                self.probes += 1;
+                if slot
+                    .as_ref()
+                    .is_some_and(|slot| slot.heartbeat.is_none() && wanted(&slot.item))
+                {
+                    self.live -= 1;
+                    return slot.take().map(|slot| slot.item);
+                }
+            }
+            None
         }
 
         /// Takes a heartbeat out of the index. Touches the index only, never a queued
@@ -608,6 +626,18 @@ impl Inbox {
     pub fn take(&self) -> Option<Received> {
         let mut inner = self.lock();
         let message = inner.items.pop_front()?;
+        inner.bytes -= message.bytes;
+        Some(message)
+    }
+
+    /// The oldest queued message that `wanted` names, taken before its turn. A heartbeat is never
+    /// one of them. The queue is searched for it from the front, so the `raft` task asks only
+    /// where a tick would end the office of a range that it leads, and only for the answers to that
+    /// office ([`ananke_raft::ticker`]).
+    // D-279: the answers that wait count before an office ends.
+    pub fn remove_first(&self, wanted: impl Fn(&Received) -> bool) -> Option<Received> {
+        let mut inner = self.lock();
+        let message = inner.items.remove_first(wanted)?;
         inner.bytes -= message.bytes;
         Some(message)
     }
@@ -1134,6 +1164,40 @@ mod tests {
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox.heartbeats(), 0);
         assert_eq!(inbox.queued_bytes(), 4000);
+    }
+
+    /// A message that is taken before its turn takes its length and its bytes along. It is the
+    /// oldest one that is wanted, and never a heartbeat.
+    // D-279: the answers that wait count before an office ends.
+    #[test]
+    fn a_message_taken_before_its_turn_leaves_the_length_and_the_bytes_of_the_rest() {
+        let inbox = Inbox::new(1 << 20);
+        let queued = [
+            message(1, 1, 100),
+            beat(2, 2, 50),
+            message(2, 1, 200),
+            message(2, 2, 300),
+            message(1, 2, 400),
+        ];
+        for one in &queued {
+            assert!(inbox.admit(one.clone()).is_admitted());
+        }
+        let left = || (inbox.len(), inbox.queued_bytes());
+        let of_the_second = |one: &Received| one.range == RangeId(2);
+        assert_eq!(left(), (5, 1050));
+        assert_eq!(inbox.remove_first(of_the_second).as_ref(), Some(&queued[2]));
+        assert_eq!(left(), (4, 850));
+        assert_eq!(inbox.remove_first(of_the_second).as_ref(), Some(&queued[3]));
+        assert_eq!(left(), (3, 550));
+        assert_eq!(
+            inbox.remove_first(of_the_second),
+            None,
+            "a heartbeat is left"
+        );
+        assert_eq!(left(), (3, 550));
+        let rest = [0, 1, 4].map(|at: usize| queued[at].clone());
+        assert_eq!(drain(&inbox), rest);
+        assert_eq!(left(), (0, 0));
     }
 
     /// A closed inbox admits nothing: nothing will drain it, so `Admitted` would be a

@@ -407,7 +407,13 @@ async fn both_come(
         let (env, jobs) = (env.clone(), jobs.clone());
         async move {
             if other != Other::InstallOfLBeforeAJob {
-                return apply(&jobs, &applier, NodeVariants::correct()).await;
+                return apply(
+                    &jobs,
+                    &applier,
+                    NodeVariants::correct(),
+                    RangeVariants::correct(),
+                )
+                .await;
             }
             while let Some(next) = jobs.pop().await {
                 if next == job(L, LAST_OF_L - 1, LAST_OF_L) {
@@ -654,7 +660,13 @@ fn did(merging: bool, has_r: bool, jobs: fn() -> Vec<Vec<Command>>) -> Did {
         }
         let queue = host.jobs.clone();
         env.clone().spawn("apply", async move {
-            apply(&queue, &applier, NodeVariants::correct()).await;
+            apply(
+                &queue,
+                &applier,
+                NodeVariants::correct(),
+                RangeVariants::correct(),
+            )
+            .await;
         });
         env.clone().spawn("the end", {
             let (env, local) = (env.clone(), local.clone());

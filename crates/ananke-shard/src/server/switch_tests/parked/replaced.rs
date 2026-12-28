@@ -382,7 +382,8 @@ fn fed_beside(
         });
         let (jobs, local_end) = (host.jobs.clone(), local.clone());
         env.clone().spawn("apply", async move {
-            apply(&jobs, &applier, NodeVariants::correct()).await;
+            let (node, ranges) = (NodeVariants::correct(), RangeVariants::correct());
+            apply(&jobs, &applier, node, ranges).await;
         });
         env.clone().spawn("the end", {
             let env = env.clone();

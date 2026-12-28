@@ -323,7 +323,7 @@ async fn meeting(
     env.clone().spawn("apply", {
         let (given, idle) = (given.clone(), idle.clone());
         async move {
-            apply(&given, &applier, variants).await;
+            apply(&given, &applier, variants, RangeVariants::correct()).await;
             *lock(&idle) = true;
         }
     });
@@ -742,7 +742,7 @@ fn collecting(
         env.clone().spawn("apply", {
             let (given, idle) = (given.clone(), idle.clone());
             async move {
-                apply(&given, &applier, variants).await;
+                apply(&given, &applier, variants, RangeVariants::correct()).await;
                 *lock(&idle) = true;
             }
         });
