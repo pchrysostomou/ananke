@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, NodeId, RangeCause, RecoveredAs, StartOver, TraceEvent};
-use ananke_raft::apply::{Command, SplitRefusal};
+use ananke_raft::apply::{Command, Outcome, SplitRefusal};
+use ananke_raft::client::Reply;
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
@@ -6587,8 +6588,10 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
 /// confirms none after that and refuses the ones that come.
 ///
 /// With `PlaceholderRefusalDropped` node 4 is told nothing. Check 25 names the first rejection that
-/// is dropped, at the instant at which the correct node sends it back. In a run that is read to its
-/// end node 4 goes on registering reads, and stops with one more than its bound allows. Seed 833 had
+/// is dropped, at the instant at which the correct node sends it back. In a run that was read to its
+/// end node 4 went on registering reads, and stopped with one more than its bound allows. Since D-277
+/// the leader of range 0 tells node 1 where node 4 is, though it can confirm no read itself, and node 4
+/// is told then. Seed 833 had
 /// both on the tree on which D-180 was found, and the schedule moved.
 ///
 /// Of seeds 0 to 9999 this was the only one with all of it. The bound alone is `lost_voter`'s, in
@@ -6600,8 +6603,9 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
 /// as with the three decisions taken out, and the lower of them, seed 647, stands beside it on the node
 /// as it stands: node 2, a leader on node 5, range 51 (D-252).
 ///
-/// **D-277 moves both seeds**, since the operator reads a node's record now before it adds the node. So
-/// the runs as they were found have the operator of then ([`before_count`]).
+/// **D-277 moves these seeds**, since the operator reads a node's record now before it adds the node. So
+/// the runs as they were found have the operator of then ([`before_count`]), seed 880's too. As things
+/// stand none of the first thousand has the situation.
 // D-180: what it asserts, point by point.
 // D-239: the seed, and that check 25 comes before the bound (D-223, D-230).
 // D-277: the operator of the runs as found.
@@ -6724,20 +6728,32 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
     let whole = shard::run_to_the_end_with(SEED, before_count(SEED), cores, node, ranges);
     let whole = whole.records();
     let dropped_at = first(whole, 0, &unrouted).expect("the same run");
-    let failed = first(whole, dropped_at, &|event| {
-        matches!(event, TraceEvent::RaftServerFailed { server: LEADER, reason, .. }
-            if reason.contains("range 28 holds 39 registered reads, over the 38"))
+    // D-277: node 1 asks range 0 where node 4 is. Range 0's leader can confirm no read, and tells it all
+    // the same. So node 4 is told late, and before D-277 it was never told and passed its bound.
+    let address = raft::server_addr(LEADER).to_string();
+    let named = first(whole, dropped_at, &|event| {
+        let TraceEvent::MessageSent { to, payload, .. } = event else {
+            return false;
+        };
+        *to == raft::server_addr(HOLDER)
+            && RangedResponse::decode(payload.bytes().clone()).is_ok_and(|answer| {
+                answer.range.get() == 0
+                    && matches!(&answer.response.reply, Reply::Outcome(Outcome::Value(Some(of)))
+                        if *of == address)
+            })
     })
-    .expect("node 4 stayed within its bound with nobody to tell it");
+    .expect("range 0's leader did not tell node 1 where node 4 is");
+    let late = first(whole, dropped_at, &tells).expect("node 4 was not told in the end");
     assert!(
-        first(&whole[..failed], dropped_at, &tells).is_none(),
-        "node 4 was told all the same"
+        named < late,
+        "node 4 was told before node 1 knew where it is"
     );
+    assert!(most(whole) <= 38, "{}", most(whole));
     println!(
         "shard: seed 7745: {dropped} reads dropped, {refused} refused, {held} held at most; with \
-         the rejection dropped {} held at most, the bound passed at {:?}",
+         the rejection dropped {} held at most, and node 4 told {:?} after the first one",
         most(whole),
-        whole[failed].at
+        whole[late].at.duration_since(whole[dropped_at].at)
     );
     // D-252: the situation, absent from the correct node's run as it stands.
     let now = moved_plainly(SEED, NodeVariants::correct(), RangeVariants::correct());
@@ -6757,7 +6773,7 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         first(now.records(), 0, &returned).is_none(),
         "node 1's placeholder sends node 4 a rejection of range 28 again: run the pin there (CONTRIBUTING.md)"
     );
-    // D-262: seed 647 as it was found, and the one seed of the first thousand as things stand.
+    // D-262: seed 647 as it was found, and the one seed of the first thousand after it.
     // D-270: on the node of its time.
     let node = before_offices();
     let of_its_time = (before_count(647), node, before_names().1);
@@ -6771,12 +6787,13 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         .is_none(),
         "a placeholder of seed 647 sends a rejection back again: run the pin there (CONTRIBUTING.md)"
     );
-    let stands = (
-        shard::Schedule::moving_plainly(880),
+    // D-277: seed 880 stood here as things were, before the operator read the record.
+    let before = (
+        before_count(880),
         NodeVariants::correct(),
         RangeVariants::correct(),
     );
-    a_rejection_sent_back_ends_the_reads_that_wait(880, stands, (3, 4, 2));
+    a_rejection_sent_back_ends_the_reads_that_wait(880, before, (3, 4, 2));
 }
 
 /// A run with these sets, on the schedule whose only move is the plain one.
