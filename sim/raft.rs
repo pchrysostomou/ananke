@@ -7558,8 +7558,8 @@ impl Report {
                 // reopened and the node's other three ranges go on running, so
                 // D-063's arm — written for a run-loop incarnation that ends at the
                 // completion and begins again at its restatement — does not apply and
-                // does not fire (its `restates` predicate sees the restatement this
-                // switch traces at the same instant). What the node does instead is
+                // does not fire: this arm stands before it, for a busy `raft` task restates the
+                // replica later than the switch (D-279). What the node does instead is
                 // **hold the one range**, from the repair's capture to the switch:
                 // "the range's core must take no input and no tick from the capture
                 // to the switch" (D-066), which `CoreWork::Hold` implements
@@ -7577,8 +7577,9 @@ impl Report {
                 // is never wider than the hold — the decision is at or after the hold
                 // is taken — and it closes at the restatement below. Read by
                 // durability time (D-047) the record sits at the switch and the
-                // restatement follows it at the same instant, so the exemption is
-                // empty there: the narrower reading, which can hide nothing.
+                // restatement follows it at the same instant, or where the work ends that the
+                // `raft` task is in (D-279). The replica takes no tick before it, so the
+                // exemption hides nothing.
                 //
                 // Seeds 272 and 516, which PROPOSED D-089's per-range aim reached and
                 // nothing before it did: server 2's replica of range 4, fed a

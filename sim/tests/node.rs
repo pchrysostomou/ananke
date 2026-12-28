@@ -5621,10 +5621,10 @@ fn gets_its_right_half_through_its_placeholder(
 /// refuses range 22's after it. One more of the first thousand has the first order, seed 413, and none
 /// the second.
 ///
-/// **D-278 moved those two, and no seed stands in their place.** A node does what waits between two takes
-/// of snapshots, and on none of the first thousand seeds is an install refused for overlap now. So seeds
-/// 58 and 865 run as they were found, and neither refuses one as things stand, which is asserted. On the
-/// node as it stands every seed of a directed run meets the refusal
+/// **D-270 moved those two, and D-278 and D-279 moved seed 345**, which had the first order after D-270. The
+/// three run as they were found. A node does what waits between two takes of snapshots, so a split's apply
+/// waits less and an install seldom comes before it. Seed 200 has the first order as things stand, the only
+/// one of the first thousand. No seed has the second there: every seed of a directed run meets it
 /// (`every_seed_of_the_overlap_shape_passes_on_the_correct_node`, `sim/tests/split.rs`).
 // D-116
 // PROPOSED(D-127): re-pinned from seed 219, whose schedule D-127 moved.
@@ -5636,7 +5636,7 @@ fn gets_its_right_half_through_its_placeholder(
 // D-231: seeds 1889 and 3 in their place.
 // D-252: seeds 955 and 229 in theirs, since D-249, D-250 and D-251.
 // D-262: the two run as found, and seeds 58 and 865 beside them.
-// D-278: these two run as found as well.
+// D-278, D-279: seed 345 as found, and seed 200.
 #[test]
 fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second() {
     let (seed, node, index, right) = (522u64, 1u32, 50u64, 14u64);
@@ -7697,6 +7697,10 @@ fn a_server_that_installs_without_current_last_is_caught_on_the_node() {
 /// **D-270 moved seed 12 back onto the shape.** Seeds 720 and 695 run as they were found. As things
 /// stand node 1 crashes on seed 12 at 12.799 s with range 30's switch to index 58 durable and untraced.
 ///
+/// **D-278 and D-279 moved seed 12 off the shape again**, which runs as it was found; the variant is not
+/// caught on it as things stand, which is asserted. Seed 509 stands beside it, the lower of two in the first
+/// thousand, with 828: node 2 crashes at 21.043 s with range 22's switch to index 208 durable and untraced.
+///
 /// Seed 233 under the variant is no catch of it: a crash tears node 1's log, and the node is
 /// refused whole ([`a_torn_log_refuses_node_1_whole`]).
 // PROPOSED(D-118): the restatement restates each record's `taken`.
@@ -7704,7 +7708,7 @@ fn a_server_that_installs_without_current_last_is_caught_on_the_node() {
 // D-231: and on the node as it stands.
 // D-252: there on seed 720, and seed 233 beside it.
 // D-262: there on seeds 695 and 720.
-// D-278: those two as found, and there on seed 91.
+// D-278, D-279: seed 12 as found, and there on seed 509.
 #[test]
 fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it()
 {
@@ -8806,12 +8810,11 @@ fn seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes() {
 /// for the second, of 20, range 3 split at `k3` with its left half wedged on `k2`. Seed 4 has neither
 /// shape there: it leaves keys of two ranges so that no split cut, and the liveness clause reports it.
 ///
-/// **D-278 moved seed 61**, which runs as it was found. As things stand the variant leaves no key with
-/// only pending writes on it, nor on seed 76 any more, which is asserted. Seed 133 stands for the second
-/// shape, the lowest of 12 in the first thousand: range 4 split at `k5` with its left half wedged on `k4`.
-/// Seed 232 keeps the first, which 24 seeds have now, 73 the lowest. Seeds 4 and 17 leave keys pending so
-/// on ranges that no split cut, and have neither shape. On seed 4 the liveness clause reports another key.
-/// On seed 17 the range of the key that it reports still committed 0.56 s before the end.
+/// **D-278 and D-279 moved seeds 232 and 61**, which run as they were found. The lowest of the first
+/// thousand with each shape is pinned beside them: seed 136 for the first, of 22, range 3's `k2`; and seed
+/// 48 for the second, of 8, range 2 split at `k1` with its left half wedged on `k0`. Of the seeds that had a
+/// shape before, 17 leaves `k5` alone pending so, on a range that no split cut, 61 leaves keys of more than
+/// one range, and the others, 76 and 4 among them, leave none.
 // PROPOSED(D-102): the exemption keeps the wedges the true end alone would excuse.
 // D-109: the split range's shape moved from seed 8 to seed 76.
 // PROPOSED(D-127): re-pinned from seeds 12 and 76, whose schedules D-127 moved.
@@ -8820,7 +8823,7 @@ fn seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes() {
 // D-231: seeds 32 and 4 in their place.
 // D-252: seeds 17 and 77 in theirs, since D-249, D-250 and D-251.
 // D-262: those two as found, and seeds 232 and 61.
-// D-278: seed 61 as found, and seed 133.
+// D-278, D-279: those two as found, and seeds 136 and 48.
 #[test]
 fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse() {
     let as_found = |seed| {
@@ -8829,7 +8832,7 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
     };
     // Each shape as it was found, and on the node as it stands.
     // D-262: seeds 17 and 77 as found.
-    // D-278, D-279: seeds 61, 232 and 133 as found, and seeds 136 and 48 on the node as it stands.
+    // D-278, D-279: seeds 61 and 232 as found, and seeds 136 and 48 on the node as it stands.
     let shared = Variant::SharedSnapshotDir;
     let twelve = [
         as_found(204),
@@ -8841,7 +8844,6 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
         as_found(8),
         buggy_before_names(77, shared),
         buggy_before_takes(61, shared),
-        buggy_before_takes(133, shared),
         buggy(48, shared),
     ];
     for (report, keys, range) in [
@@ -8852,8 +8854,7 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
         (&seventy_six[0], &["k2"][..], 3),
         (&seventy_six[1], &["k0"][..], 2),
         (&seventy_six[2], &["k2"][..], 3),
-        (&seventy_six[3], &["k4"][..], 4),
-        (&seventy_six[4], &["k0"][..], 2),
+        (&seventy_six[3], &["k0"][..], 2),
     ] {
         is_a_wedge_the_true_end_alone_would_excuse(report, keys, range);
     }
@@ -8863,7 +8864,7 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
         the_read_bound_reports_the_wedge_of_a_whole_range(report, range);
     }
     // The second: the split, and the sibling that the starting map would have counted.
-    let splits = [(3u64, "k3"), (2, "k1"), (3, "k3"), (4, "k5"), (2, "k1")];
+    let splits = [(3u64, "k3"), (2, "k1"), (3, "k3"), (2, "k1")];
     for (report, (range, at)) in seventy_six.iter().zip(splits) {
         a_live_sibling_would_have_excused_the_wedge(report, range, at);
     }
@@ -8879,40 +8880,16 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
         "seed 4 reports another wedge than k0's, so its shape may be back: re-audit the pin \
          (CONTRIBUTING.md): {reported}"
     );
-    // D-262, D-278: before D-278 it leaves k1 so, on range 2, which no split cut. The liveness clause
-    // reports k0, which has a write from before the end's bound, so the true end would not excuse it.
+    // D-262: with the names it leaves keys of ranges 2 and 5 so, which no split cut. The liveness clause
+    // reports k0's wedge, and not the read bound, so it is not the first shape either.
+    // D-278, D-279: that is before both. As things stand it leaves none, which is asserted below.
     let four = buggy_before_takes(4, shared);
-    assert_eq!(keys_with_only_a_tail(&four), ["k1"], "seed 4");
-    assert_eq!(splits_of(&four, 2), Vec::<String>::new(), "seed 4");
-    let reported = four.liveness().expect_err("the variant wedges seed 4");
-    assert!(
-        reported.contains("no client write to k0 completed"),
-        "seed 4 reports another wedge than k0's, so its shape may be back: re-audit the pin \
-         (CONTRIBUTING.md): {reported}"
-    );
-    // D-278: and before it seed 17 leaves k3 and k6 so, on ranges 3 and 5, which no split cut. The liveness clause
-    // reports k3, and range 3 committed 0.56 s before the end, which is no wedge for longer than the bound.
-    // Range 5 last committed 13 s before the end, but its k6 is not what is reported.
-    let seventeen = buggy_before_takes(17, shared);
-    assert_eq!(keys_with_only_a_tail(&seventeen), ["k3", "k6"], "seed 17");
-    for range in [3, 5] {
-        assert_eq!(
-            splits_of(&seventeen, range),
-            Vec::<String>::new(),
-            "seed 17"
-        );
+    assert_eq!(keys_with_only_a_tail(&four), ["k0", "k1", "k7"], "seed 4");
+    for range in [2, 5] {
+        assert_eq!(splits_of(&four, range), Vec::<String>::new(), "seed 4");
     }
-    let reported = seventeen
-        .liveness()
-        .expect_err("the variant wedges seed 17");
-    let last = last_commit_of(&seventeen, 3).expect("range 3 committed once");
-    let quiet = seventeen.ended.duration_since(last);
-    assert!(
-        reported.contains("no client write to k3 completed")
-            && quiet <= raft::election_max() * raft::LIVENESS_TIMEOUTS,
-        "seed 17 may have the first shape again, so re-audit the pin (CONTRIBUTING.md): {reported}; \
-         range 3 last committed {quiet:?} before the end"
-    );
+    let reported = four.check().expect_err("the variant wedges seed 4");
+    assert_eq!(mechanism(&reported), "liveness", "seed 4: {reported}");
     // D-278, D-279: as things stand seed 17 leaves k5 alone so, on range 4, which no split cut. The
     // liveness clause reports k4 of the same range. Seed 61 leaves three, and has no shape either.
     let seventeen = buggy(17, shared);
@@ -9117,23 +9094,19 @@ fn a_split_leaves_a_wedged_half_beside_its_live_sibling(
 /// either. The test asks for the shape and names no range, so a move to another range asks for no
 /// new number.
 ///
-/// **D-278 moved it off again.** The seed runs as it was found. As things stand no split leaves a half
-/// wedged beside its live sibling there, which is asserted. Seed 25 stands beside it, the lowest of 28 in
-/// the first thousand: range 5, whose right half is range 46.
+/// **D-278 and D-279 moved it off again.** The seed runs as it was found. As things stand no split leaves a
+/// half wedged beside its live sibling there, which is asserted. Seed 48 stands beside it, the lowest of 30
+/// in the first thousand: range 2, whose right half is range 30.
 // PROPOSED(D-121): the per-range readings key a write by the range serving its key.
 // D-195: run as found, until D-221.
 // D-221: on the node as it stands.
-// D-278: run as found, and seed 25 on the node as it stands.
+// D-278, D-279: run as found, and seed 48 on the node as it stands.
 #[test]
 fn seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_its_live_sibling() {
     let shared = Variant::SharedSnapshotDir;
     reads_the_wedged_half_as_wedged_beside_its_live_sibling(
         &buggy_before_takes(137, shared),
         &correct_before_takes(137),
-    );
-    reads_the_wedged_half_as_wedged_beside_its_live_sibling(
-        &buggy_before_takes(25, shared),
-        &correct_before_takes(25),
     );
     // D-278, D-279: the lowest seed on the node as it stands.
     reads_the_wedged_half_as_wedged_beside_its_live_sibling(&buggy(48, shared), &correct(48));
@@ -9748,17 +9721,18 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
 /// it and 51 ms after its first write in the history. So it is inside the bound of both, and it
 /// needs no read to show that it was live.
 ///
-/// **D-278 moved seed 309**, which runs as it was found. No half answers past the bound of the heal there
-/// as things stand, which is asserted. Seed 105 stands for a half with one write lost first, range 38, the
-/// lowest of three in the first thousand; the others are 237 and 620. Seed 216 has the shape without a
-/// lost write still, and so have 9 and 936.
+/// **D-270 moved seeds 216 and 309, and D-278 and D-279 moved seed 229**, which stood for a half without a
+/// lost write after D-270. The three run as they were found, and no half answers past the bound of the heal
+/// there as things stand, which is asserted. Seed 280 stands for a half without a lost write, the lowest of
+/// three in the first thousand; the others are 409 and 776. Seed 477 is the only one with one write lost
+/// first that needs no read to show that it was live. Both are range 2.
 // PROPOSED(D-121): a half's recovery is read from its first post-heal write.
 // D-221: seed 32 as found, and one seed on the node as it stands.
 // D-226: that one is seed 612, which was seed 468.
 // D-231: that one is seed 44, which was seed 612.
 // D-252: that one is seed 316, which was seed 44, since D-249, D-250 and D-251.
 // D-262: seeds 216 and 309, which were seeds 316 and 468. Those two run as found.
-// D-278: seeds 216 and 105. Seed 309 runs as found.
+// D-278, D-279: seeds 280 and 477, which were seeds 229 and 309.
 #[test]
 fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is() {
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
@@ -9998,6 +9972,11 @@ fn is_a_half_past_the_bound_of_the_heal(
 /// seed 504 leaves `k3` alone, and seed 9 leaves `k1` and `k5` with range 2 still cut by a split. All
 /// three are asserted. Seed 613 stands beside them, on `k1` and a range that no split cut: the lowest of
 /// three in the first thousand. The others are 912 and 948.
+///
+/// **D-278 and D-279 moved the seeds again.** What is said of 504 and 9 holds on the runs before them. As
+/// things stand seed 145 leaves `k7` alone so, seed 9 `k5`, and seeds 121 and 504 none, which is asserted.
+/// Seed 369 stands beside them, on `k1` and a range that no split cut: the lowest of five in the first
+/// thousand. The others are 613, 778, 878 and 948.
 // PROPOSED(D-127): re-pinned from seed 613, whose schedule D-127 moved.
 // PROPOSED(D-102): the exemption asks for the range shown live after the call.
 // D-109: re-pinned on the key the stall moved to.
@@ -10005,6 +9984,7 @@ fn is_a_half_past_the_bound_of_the_heal(
 // D-252: that one is seed 504, which was seed 9.
 // D-262: seed 504 as found, and seed 121.
 // D-270: seed 121 as found, and seed 613.
+// D-278, D-279: seed 369.
 #[test]
 fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_excuse() {
     let variant = NodeVariants::correct().with(NodeVariant::ApplyWaitsForEveryRange);
@@ -11285,7 +11265,11 @@ fn seed_368_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
         "seed {seed}: the check without the fourth arm flags a stretch the arm does \
          not answer for, and the replay under every arm did not"
     );
-    let (switches, _) = live_installs_at_one_instant(seed, &report);
+    let (switches, _, late) = live_installs_are_restated_next(seed, &report);
+    assert_eq!(
+        late, 0,
+        "seed {seed}: every install is restated at the instant of its switch"
+    );
     println!(
         "seed {seed}: no stretch held by a live install (PROPOSED D-099 moved the schedule \
          off D-098's hold); {switches} live installs on the run, every one traced at one \
@@ -11320,12 +11304,19 @@ fn fills_a_placeholder(before: &[TraceRecord], server: u64, range: u64) -> bool 
     }) == Some(true)
 }
 
-/// The guard both absence pins keep (D-099, D-100): every live install on
-/// the run traces the state read back, the snapshot and the restatement at one
-/// instant, which is what D-091's fourth arm reads a switch by; how many there were. Beside them, the
-/// server and the range of each install that filled a placeholder, which this does not ask.
-fn live_installs_at_one_instant(seed: u64, report: &raft::Report) -> (usize, Vec<(u64, u64)>) {
-    let mut switches = 0usize;
+/// The guard that the absence pins keep (D-099, D-100): every live install on the run traces the state
+/// read back and the snapshot at one instant, which is what D-091's fourth arm reads a switch by, and
+/// nothing of the replica stands between them and its restatement but the configuration that comes with
+/// it. The `raft` task restates the replica once it has ended what it is in. If it is idle, that is the
+/// same instant. If it is not, the restatement stands at the instant at which that work ended: on seed 394,
+/// 1.77 ms after the switch, for a read of another range (D-279). Returned are how many installs there
+/// were, the server and the range of each that filled a placeholder, which this does not ask, and how many
+/// were restated later than they switched.
+fn live_installs_are_restated_next(
+    seed: u64,
+    report: &raft::Report,
+) -> (usize, Vec<(u64, u64)>, usize) {
+    let (mut switches, mut late) = (0usize, 0usize);
     let mut filled = Vec::new();
     for (index, record) in report.records.iter().enumerate() {
         let TraceEvent::RaftSnapshot {
@@ -11374,30 +11365,51 @@ fn live_installs_at_one_instant(seed: u64, report: &raft::Report) -> (usize, Vec
             before.event,
             before.at
         );
-        assert!(
-            report.records[index + 1..]
-                .iter()
-                .take_while(|after| after.at == record.at)
-                .any(|after| matches!(
-                    &after.event,
-                    TraceEvent::RaftRecovered { server: s, range: g, .. }
-                        if (s, g) == (server, range)
-                )),
-            "seed {seed}: the switch of range {range} on server {server} at {:?} is not \
-             followed by its restatement at the same instant",
-            record.at
-        );
+        // D-279: the first record of the replica after the switch, and before it the last of another range
+        // that is not of the apply task: what the `raft` task was in.
+        let on = |after: &&TraceRecord| after.node.map(|at| u64::from(at.get())) == Some(*server);
+        let mut busy = None;
+        let next = report.records[index + 1..].iter().filter(on).find(|after| {
+            match (raft::range_of(&after.event), &after.event) {
+                (Some(of), TraceEvent::RaftConfig { .. }) if of == *range => false,
+                (Some(of), _) if of == *range => true,
+                (_, TraceEvent::RaftApply { .. }) | (None, _) => false,
+                (Some(_), _) => {
+                    busy = Some(after.at);
+                    false
+                }
+            }
+        });
+        let restated = next.filter(|after| matches!(after.event, TraceEvent::RaftRecovered { .. }));
+        let restated = restated.unwrap_or_else(|| {
+            panic!(
+                "seed {seed}: the switch of range {range} on server {server} at {:?} is not followed by \
+                 its restatement before anything else of the replica: {next:?}",
+                record.at
+            )
+        });
+        if restated.at != record.at {
+            late += 1;
+            assert_eq!(
+                busy,
+                Some(restated.at),
+                "seed {seed}: the switch of range {range} on server {server} at {:?} is restated at {:?}, \
+                 and no work on another range ended there",
+                record.at,
+                restated.at
+            );
+        }
     }
     assert!(
         switches > 0,
         "seed {seed}: no live install switched on the run, so the guard asserts nothing"
     );
     println!(
-        "seed {seed}: {switches} live installs at one instant each, and {} that filled a placeholder: \
-         {filled:?}",
+        "seed {seed}: {switches} live installs, {late} restated later than they switched, and {} that filled \
+         a placeholder: {filled:?}",
         filled.len()
     );
-    (switches, filled)
+    (switches, filled, late)
 }
 
 /// **Seed 493 was the hold D-091's pin waited for**, named by the correct node's sweep
@@ -11439,7 +11451,11 @@ fn seed_493_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
         "seed {seed}: the check without the fourth arm flags a stretch the arm does \
          not answer for, and the replay under every arm did not"
     );
-    let (switches, _) = live_installs_at_one_instant(seed, &report);
+    let (switches, _, late) = live_installs_are_restated_next(seed, &report);
+    assert_eq!(
+        late, 0,
+        "seed {seed}: every install is restated at the instant of its switch"
+    );
     println!(
         "seed {seed}: no stretch held by a live install (PROPOSED D-100 moved the schedule \
          off D-099's hold); {switches} live installs on the run, every one traced at one \
@@ -11484,7 +11500,11 @@ fn seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
         "seed {seed}: the check without the fourth arm flags a stretch the arm does \
          not answer for, and the replay under every arm did not"
     );
-    let (switches, _) = live_installs_at_one_instant(seed, &report);
+    let (switches, _, late) = live_installs_are_restated_next(seed, &report);
+    assert_eq!(
+        late, 0,
+        "seed {seed}: every install is restated at the instant of its switch"
+    );
     println!(
         "seed {seed}: no stretch held by a live install (PROPOSED D-127 moved the schedule \
          off its hold); {switches} live installs on the run, every one traced at one instant"
@@ -11540,6 +11560,10 @@ fn seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
 /// things stand. Seed 16 stands there, server 1's replica of range 1. One more of the first thousand
 /// has one hold, seed 357. On seed 604 no install fills that placeholder any more, so the guard asks
 /// every install of the moved seeds, and the one is asserted on the node of its time.
+///
+/// **D-278 and D-279 moved seed 16 off the hold.** It runs as it was found, and no stretch is held there as
+/// things stand. Seed 95 stands there, server 3's replica of range 30: the only one of the first thousand
+/// with one hold. Seed 1320 has one again, server 3's replica of range 3.
 // D-100: the hold reached, on the seed the sweep's counter named.
 // PROPOSED(D-127): moved from seed 633, whose schedule D-127 moved off the hold.
 // D-221: seed 89 as found, and one seed on the node as it stands.
@@ -11573,12 +11597,14 @@ fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
             "seed {seed}"
         );
         // D-270: the guard asks every install of these seeds.
-        let (_, filled) = live_installs_at_one_instant(seed, &now);
+        let (_, filled, late) = live_installs_are_restated_next(seed, &now);
         assert!(filled.is_empty(), "seed {seed}: {filled:?}");
+        // D-279: on seed 394 alone the `raft` task is in a read of another range at one switch.
+        assert_eq!(late, usize::from(seed == 394), "seed {seed}");
     }
     // D-262: the one install that it does not ask fills server 2's placeholder of range 46.
-    let (_, filled) = live_installs_at_one_instant(604, &correct_with_names(604));
-    assert_eq!(filled, [(2, 46)], "seed 604");
+    let (_, filled, late) = live_installs_are_restated_next(604, &correct_with_names(604));
+    assert_eq!((&filled[..], late), (&[(2, 46)][..], 0), "seed 604");
 }
 
 /// The mechanism of seed 89's pin: one stretch held by a live install, which the fourth arm answers
