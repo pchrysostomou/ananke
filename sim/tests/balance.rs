@@ -573,8 +573,8 @@ struct Pin<'a> {
 ///   later back, as on 21 of 283 seeds (52280202849).
 ///
 /// D-NNN has a node that holds meta apply it sooner. The three run on the store before it. The first two
-/// stand on seeds 5 and 8 as things stand, on 43 and 14 of 300 seeds. The third is on none of 300 (52307193946):
-/// with nothing in the way meta is not behind for long enough any more.
+/// stand on seeds 5 and 8 as things stand, on 43 and 14 of 300 seeds (52307193946). The third is on none of
+/// 1,000 (52338253421): with nothing in the way meta is not behind for long enough any more.
 // D-NNN
 #[test]
 fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
