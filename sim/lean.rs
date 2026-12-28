@@ -357,7 +357,7 @@ mod tests {
     use std::time::Duration;
 
     use ananke_env::sim::SimConfig;
-    use ananke_env::{Clock, Environment, Instant, MessageId};
+    use ananke_env::{Clock, Environment, Instant, MessageId, Network, Socket};
     use ananke_raft::types::ServerId;
     use ananke_shard::frame::{VERSION, VERSION_FOR_ONE};
 
