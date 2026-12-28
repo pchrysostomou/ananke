@@ -675,9 +675,9 @@ fn a_rebalancer_that_counts_nothing_in_flight_is_caught() {
 }
 
 /// How long after the last fault, or after a node was added or taken out, the cluster that gets a node and
-/// loses one is balanced. The longest of these two phases took 23.6 s on four seeds without faults, and this is
-/// a quarter more. The first phase has more to move and a bound of its own ([`cluster::FILLING`]).
-const CLUSTER_BOUND: Duration = Duration::from_secs(30);
+/// loses one is balanced. The longest of these two phases took 24.6 s on twenty seeds without faults, and this
+/// is a quarter more. The first phase has more to move and a bound of its own ([`cluster::FILLING`]).
+const CLUSTER_BOUND: Duration = Duration::from_secs(31);
 
 /// How many seeds a run with 118 ranges has: 2 at the gate, 5 in CI, 100 before a merge and 1,000 in the
 /// night. One costs as much as dozens of the other runs here (D-040).

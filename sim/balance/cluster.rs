@@ -69,9 +69,9 @@ pub const WAIT: Duration = Duration::from_secs(3);
 /// How long nothing has moved when the driver calls it rest: fifteen rounds of the rebalancer.
 pub const QUIET: Duration = Duration::from_millis(1_500);
 /// How long after their begin the rebalancers may take to fill nodes 4 and 5. The balance check has one
-/// bound for all changes, and more replicas move here than in the other two phases together. On four seeds
-/// without faults it took 42.9 s at the most, and this is a quarter more.
-pub const FILLING: Duration = Duration::from_secs(55);
+/// bound for all changes, and more replicas move here than in the other two phases together. On twenty
+/// seeds without faults it took 45.8 s at the most, and this is more than a quarter above that.
+pub const FILLING: Duration = Duration::from_secs(60);
 /// How long a phase may take at the most. A run in which one takes longer is stopped, and says so.
 pub const WITHIN: Duration = Duration::from_secs(240);
 /// How many records a run may have, the polls of a lean one among them (D-264).
