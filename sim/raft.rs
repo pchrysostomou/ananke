@@ -15021,6 +15021,7 @@ mod tests {
                 last_index: 7,
                 last_term: 1,
                 take: 1,
+                open: bytes::Bytes::new(),
                 file: bytes::Bytes::from_static(b"snapshot"),
                 offset: 0,
                 total: 2,
