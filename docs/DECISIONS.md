@@ -52435,4 +52435,142 @@ times what it did, for three runs a seed in the place of two. All rows are divid
 
 ---
 
+## D-NNN — A walk reads only the tables that can hold its keys, a node keeps the table of ranges in memory for its applies, and level 0 is merged after installs too (SPEC.md §2, SHARD.md §1 and §7; Stage E; after D-021, D-220, D-233; ananke#438 and ananke#441)
+
+**Decided 2026-12-28** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Before.** All ranges of a node lie in one store, and three things in it cost more with each range.
+- A walk over a range of keys (`Engine::seek`, `scan`, the copy of a span) read a block of *every* table, whatever keys
+  the table held, and there is no cache of blocks.
+- A node that applied an update of the table of ranges (range 1, "meta") read the whole table for it.
+- An install flushes the memtables itself and puts its own tables into level 0. Rounds of merges came only after a flush
+  of the flusher's own, so a store that is filled by installs was never merged: 120 installs left 240 tables there.
+
+Ten nodes whose hundred ranges split into a thousand came to 200 to 280 ranges in 90 s. The three nodes that hold meta
+spent 40 to 48 of 50 s in the reads of its applies, the grants of range ids waited behind these, and so every node refused
+to split. A node that was being filled took up to 26 s to start again
+([52266247538](https://github.com/pchrysostomou/ananke/actions/runs/52266247538)).
+
+**What is decided.**
+1. *A read enters only the tables that can hold its keys.* A table's first and last key are in the manifest. A walk
+   leaves out each table that lies outside its range, and enters the others only when it comes to the table's first key,
+   which the index of its blocks holds in memory. So a walk for one key over tables that lie behind one another reads
+   one block. The read of a single key leaves out the tables of level 0 in the same way. That saves little: a table's
+   filter lies in memory and was asked before, so only about one table in a hundred was read for nothing.
+2. *A node keeps the records of meta from its first apply on.* Its apply task alone writes them. It computes an update
+   from the records that the update overlaps, writes, and only then changes what it keeps. What it keeps names the store
+   and the applied index that it is of, and is read anew where either is another: after an install, for a replica that
+   was removed and came again, for a store that was made anew, after a write that failed, and at a start.
+3. *Level 0 is merged after an install too*, once it holds `EngineConfig::l0_after_installs` tables. The install wakes
+   the flusher and does not wait. After a flush of its own the flusher goes by `l0_trigger`, as before. The number asks
+   for a round and is no bound: a round takes the level that is furthest over its limit, so level 0 grows past the number
+   while a deeper one is further over. A round that waited for an install looks once more whether the engine still works,
+   for that install can have failed at its manifest.
+
+**Sixteen tables.** A round reads all of level 0 and all that it overlaps below, and the next install waits for it. The
+time in which 900 splits make a thousand ranges of a hundred, on the same two seeds
+([52270455796](https://github.com/pchrysostomou/ananke/actions/runs/52270455796)):
+
+| a round after installs at | seed 0 | seed 1 | rounds of all nodes, seed 0 | the open of a range's store: half, most |
+|---|---|---|---|---|
+| never (as before) | 77.2 s | 60.5 s | 3 | 52 ms, 163 ms |
+| 32 | 24.1 s | 25.3 s | 30 | 9 ms, 23 ms |
+| **16** | 17.0 s | not ended | 63 | 5 ms, 15 ms |
+| 4 | 28.9 s | 19.6 s | 247 | 3 ms, 8 ms |
+
+Sixteen is no slower than four on these seeds and rewrites a quarter as often. On seed 1 it did 899 of the 900 splits: a
+move raised a range's generation while its split was asked for, and the run's driver took that for the split and waited
+for its right half. The split had been refused, as it has to be while a move of its range is open
+([52275006945](https://github.com/pchrysostomou/ananke/actions/runs/52275006945)); the driver asks again now. The longest start of a node that is being filled is
+4.7 s on seed 112, 6.7 s without the rounds and 26.1 s before this entry. On seed 41 it is 7.6 s, and 4.9 s without the rounds
+([52274750556](https://github.com/pchrysostomou/ananke/actions/runs/52274750556)).
+
+**What a read no longer hears of.** A walk that entered every table heard of damage in one that could hold none of its
+keys. It does not now, and neither does a walk that ends before it comes to a table. The open still reads and compares
+every table whole (D-233), and a merge reads its inputs whole.
+
+**What still reads widely.** The open of a range's store walks over the span of its log, and wide tables of level 0
+overlap that span. That is why the opens grow with level 0.
+
+**What shows it.**
+- The walks, on a disk where each block takes a millisecond: `a_walk_reads_no_block_of_a_table_outside_its_range` and
+  `a_point_read_reads_no_block_of_a_table_outside_whose_keys_its_own_lies` count the blocks.
+  `a_walk_over_a_range_is_that_part_of_the_whole_walk` walks over 240 ranges after every recovery of the engine's sweep:
+  1.74 million walks on 1,000 seeds agree with the walk over all keys, value for value and number for number
+  ([52363486026](https://github.com/pchrysostomou/ananke/actions/runs/52363486026)).
+- What a node keeps of meta: `what_is_kept_of_the_meta_range_is_what_its_store_holds`, with entries of every kind, a
+  write that fails and a second store, and the runs of an install that meets a job of the apply, at every point.
+- The rounds: `level_0_is_merged_after_installs_too` has at most N + 2 tables at N = 8 and 16, and 240 without the
+  number. One seed in four of the engine's and of the install's sweeps has a number as small as `l0_trigger`, since the
+  runs are too short for sixteen. An install asked for a round on 226 of 1,000 seeds of the engine's sweep and a range
+  delete on 149 ([52351155521](https://github.com/pchrysostomou/ananke/actions/runs/52351155521), whose two red jobs are told
+  below). In the shard's install sweep it was 8 of 32 seeds, and 50 of 200 of its re-seeds
+  ([52340156311](https://github.com/pchrysostomou/ananke/actions/runs/52340156311)). Three jobs of that run are red. In one
+  the test of level 0 still had a disk that takes no time, so that two tasks met at one instant. The engine's was cut off
+  by the check that did not end, below. The node's 87 tests, each with its whole thousand seeds, did not fit into an hour.
+
+| fault | what it is | caught on |
+|---|---|---|
+| `WalkVariant::LeavesOutLastKey` | a walk leaves out a table whose last key is its first | 965 of 1,000 seeds, 661 of them by the words of such a walk ([52363486026](https://github.com/pchrysostomou/ananke/actions/runs/52363486026)) |
+| `WalkVariant::EntersAtLastKey` | a walk enters a table at its last key | 970 of 1,000 (the same run): on 593 the copy of a span comes out of order and the table writer refuses it, on 5 such a walk is named, on the rest an earlier check is red |
+| `WalkVariant::GetLeavesOutLastKey` | the same wrong bound for the read of one key | 971 of 1,000 (the same run), 692 of them by the words of such a read |
+| `MetaRecordsOutliveInstall` | an install does not end what the node keeps of meta | the directed run `a_meta_update_after_an_install_of_range_1_is_computed_from_the_installed_records`; and the sweeps that meet such an install: 34 of 1,000 seeds of the shard's schedule, on 444 of which one is met, 5 of 1,000 of the node's (733), and both of the split's 1,000 on which one is met. Each by state machine safety, "index 29 of group 1 was applied to effect none on one server and took on server 3". The correct run passes all of them ([52310150839](https://github.com/pchrysostomou/ananke/actions/runs/52310150839)) |
+
+`WalkVariant::EntersEveryTable` and `RangeVariant::MetaReadAtEachApply` are the node as it was and no faults. The second
+stands for all three parts, and is in every set of variants "as found". With it the runs are those of before, record for
+record: the whole trace of 37,000 runs of 185 families, 200 seeds each, is the same as on the tree below this entry
+([52337041124](https://github.com/pchrysostomou/ananke/actions/runs/52337041124),
+[52337075862](https://github.com/pchrysostomou/ananke/actions/runs/52337075862)).
+
+**Seeds that moved.** 22 tests pin a seed that this entry moved. Each runs its seed as it was found, on the store before
+this entry, and beside it stands the lowest of the first thousand with the same mechanism
+([52307193946](https://github.com/pchrysostomou/ananke/actions/runs/52307193946)):
+
+| what is pinned | as found | as things stand |
+|---|---|---|
+| the wedge that the true end alone would excuse, on a whole range and beside a live half (node) | 136, 48 | 136 and 17, 4 and 232 |
+| a wedged half beside its live sibling | 48 | 4, of 27 |
+| a stall that older evidence would excuse | 369 | 793, of 2 |
+| a live install's hold | 95, 1320 | 1320; none of the first thousand |
+| a resend that check 16 sees (`MetaOverwritesByArrival`) | 99, 284 | 73 and 120, of 5 |
+| a refusal beside a split, before it and after it | 200 | none, and 245 |
+| a switch without its repair (`SnapshotWithoutCurrentLast`) | 509 | 308, of 3 with the aimed crash |
+| a half past the bound of the heal | 280, 477 | 164, 149 |
+| a loss forgotten as built (`RefusalNotDurable`) | 76, table 35 | 76, table 42 |
+| a log that never compacts | 480 | 421, of 32 |
+| a client that ignores a mismatch: no write, a late one | 152, 288 | 265, 760 |
+| an empty block on a new run | 2805 | 874, of 8 that reach it |
+| a restart that restates a quarantine | 329 | 392, of 5 |
+| a chain of splits that carries a quarantine down | 129 | 768, alone |
+| a rejection sent back | 842 | 14, of 2 |
+| the rebalancer by the leader's word: a change over, one under way, a replica back | 4, 5, 0 | 5, 8, none of 1,000 ([52338253421](https://github.com/pchrysostomou/ananke/actions/runs/52338253421)) |
+| a crash behind the flush of a split's end | 2635, 3497 | none of 1,000 |
+| the marker of a re-seed, torn | 0 at 45 ms | 0 at 41 ms |
+| a lean run of the move with answers | 0 | 8 |
+| a vote's sync before the split's apply | 0 | 1 |
+
+**A check that was wrong.** On seed 843 of the seeks' sweep a right engine was red. A crash took the directory's entry of
+manifest 9, which nothing had named yet. The engine used the number again, and the next crash caught it in that write. The
+check took the write of the first file for that of the second, and found no fault that explains a manifest it cannot read. A
+write counts for the file that is there now, and what the last crash took still excuses nothing. A list by hand has nine
+orders, and seed 843 is green ([52357492624](https://github.com/pchrysostomou/ananke/actions/runs/52357492624)). The check was
+so before this entry, which only moved a run onto it.
+
+**A check that did not end.** Under `EntersAtLastKey` a seek can answer with keys that lie before the one it was asked from.
+After a recovery the harness walks over all keys by seeks of three, each from behind the last key of the one before. On
+seed 150 that walk came by the same keys for ever and filled the machine's memory. It ends now where a seek goes back, and
+says so.
+
+**Not taken.**
+- *A cache of blocks* hides the reads and does not save them; it has a budget and a rule of its own.
+- *A seek for each record*, or *several updates in one apply* (ananke#427): the reads for one update stay as they are.
+- *Smaller tables and a smaller level 1, in proportion to small ranges:* 17.1 and 17.9 s, no faster
+  ([52271194963](https://github.com/pchrysostomou/ananke/actions/runs/52271194963)). The large run keeps the sizes that
+  the store has by default.
+- *An install that looks into an overlapping table for its span before it reads the table whole:* 25.5 and 22.1 s, no
+  faster, though half of its installs took 116 ms in place of 190. ananke#442 keeps it.
+
+---
+
 _Next entry: D-282. Add one before implementing anything not covered above._
