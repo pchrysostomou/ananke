@@ -140,6 +140,18 @@ D-026's rule against resending a write (DECISIONS.md:851-854) has nothing to pro
 here. A lookup of key `k` reads the first record whose end key is above `k`, a bounded
 seek the engine lacks (§11).
 
+A replica computes a `MetaUpdate` from the records that the update overlaps. A node keeps the
+records of the meta range in memory from its first apply on, so that an apply costs what it
+changes and not what the range holds. Its `apply` task alone writes them. What it keeps names
+the store and the applied index that it is of, and is read anew where one of the two is another:
+after an install, for a replica that was removed and came again, after a write that failed, and
+at a start (D-NNN).
+
+All ranges of a node lie in one engine. A walk over the keys of one range enters only the tables
+that can hold one of them, by the first and the last key that the manifest has of each table. An
+install puts its tables into level 0, beside those of every other range, so it asks for a round of
+merges once that level holds `EngineConfig::l0_after_installs` tables (D-NNN).
+
 The leader of a range sends `MetaUpdate` after it applies a change of its descriptor —
 both halves at a split, the merged range at a merge, the new voters after a `C_new` —
 and the node that sent it resends until the meta range's leader acknowledges it, whether
@@ -2908,6 +2920,13 @@ goes before one of those.
 first tick, before it knows whether the attempt is over (§6). R is then frozen for an attempt that
 has ended by an abort. No check of a trace names it, since no write is lost. The runs of
 `sim/merge/behind.rs` count the requests that go out after the abort.
+
+`MetaRecordsOutliveInstall` (D-NNN) is one for the records of the meta range that a node keeps (§1).
+The `apply` task goes on with them although an install has replaced the state that they were of, so
+the replica answers the next `MetaUpdate` from older records than the others do. A directed run of
+`crates/ananke-shard/src/server/switch_tests.rs` names it. `MetaReadAtEachApply` is no fault: the
+task reads the records for each update and the walks of the engine enter every table, as before
+D-NNN.
 
 Two more spoil what a leader tells the rebalancer of its range (D-269), and three pinned runs of
 `sim/balance.rs` fail with them. `LeaderNamesNoGeneration`: no answer says at which generation a
