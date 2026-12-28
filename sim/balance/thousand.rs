@@ -227,7 +227,7 @@ struct View {
     stands: BTreeMap<u64, BTreeMap<u64, u64>>,
     /// The moves that a rebalancer has begun and not ended, by its node and the range.
     open: BTreeSet<(u64, u64)>,
-    /// When something last moved: a replica, a leader or the bounds of a range.
+    /// When something last moved: a replica, a snapshot of one, a leader or the bounds of a range.
     moved: Instant,
 }
 
@@ -278,6 +278,9 @@ impl View {
                     let stands = self.stands.entry(*range).or_default();
                     stands.insert(u64::from(by.get()), *generation);
                 }
+                if matches!(record.event, TraceEvent::RangeCreated { .. }) {
+                    self.moved = record.at;
+                }
                 let held = self.ranges.get(range).map(|known| known.generation);
                 if *range >= FIRST_RANGE && held.is_none_or(|held| held < *generation) {
                     let known = Known {
@@ -305,7 +308,17 @@ impl View {
                 }
                 self.moved = record.at;
             }
-            TraceEvent::LeaderTransferDecided { .. }
+            // A replica that a late split makes stands at the range's newest descriptor from its first
+            // instant, and its leader may still have to bring it up by a snapshot. A stream that goes
+            // says so when it opens, when its receiver has it wait or begin anew, and when nobody answers
+            // a chunk in time.
+            // D-NNN
+            TraceEvent::RaftSnapshotStreams { .. }
+            | TraceEvent::RaftSnapshotResumed { .. }
+            | TraceEvent::RaftSnapshotStartOver { .. }
+            | TraceEvent::RaftSnapshotHeld { .. }
+            | TraceEvent::RaftSnapshot { taken: false, .. }
+            | TraceEvent::LeaderTransferDecided { .. }
             | TraceEvent::RaftLeader { .. }
             | TraceEvent::RaftChangeAccepted { .. } => self.moved = record.at,
             _ => {}
@@ -427,7 +440,7 @@ struct Life<W> {
     last_refused: Option<(u64, u64, u64, &'static str)>,
     /// What each split was refused for, by its piece, and how often. It was asked for again each time.
     met: BTreeMap<u64, BTreeMap<&'static str, usize>>,
-    /// The longest time from the request for a split until its right half had come.
+    /// The longest time from the request for a split until its right half had come, or until the step was over.
     longest_half: Duration,
     stopped: Option<String>,
     caps: Caps,
@@ -518,8 +531,9 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                     None => Some("no answer"),
                 };
                 let Some(refusal) = refusal else {
+                    // Counted at each look: the step can end before the last halves have come.
+                    life.longest_half = life.longest_half.max(now.duration_since(asked.since));
                     let Some(lacks) = life.view.lacks(asked.at) else {
-                        life.longest_half = life.longest_half.max(now.duration_since(asked.since));
                         return false;
                     };
                     if now > *asked.done.get_or_insert(now) + HALF {
@@ -669,7 +683,7 @@ pub struct Thousand {
     pub refused: Refusals,
     /// The splits that were asked for again, by the reason.
     pub again: Again,
-    /// The longest time from the request for a split until its right half had come.
+    /// The longest time from the request for a split until its right half had come, or until the step was over.
     pub longest_half: Duration,
     /// What the clients did.
     pub clients: ClientStats,
@@ -704,7 +718,7 @@ pub struct Changed {
     pub parts: Vec<Part>,
     /// The quiet window, from the first instant to the last.
     pub quiet: (Instant, Instant),
-    /// The longest time from the request for a split until its right half had come.
+    /// The longest time from the request for a split until its right half had come, or until the step was over.
     pub longest_half: Duration,
     /// The rest of it, with the trace of the whole.
     pub run: cluster::Run,
@@ -765,8 +779,8 @@ pub fn run_changed(
 
 impl Changed {
     /// Each check of [`cluster::Run::verdicts`] by its name, that no split is left which no voter has applied,
-    /// that each phase had its last fault in time, and the rule on the frames of a tick in the quiet window,
-    /// before anything changed.
+    /// that each phase had its last fault in time, that nothing moved in the quiet window, before anything
+    /// changed, and there the rule on the frames of a tick.
     #[must_use]
     pub fn verdicts(&self) -> Vec<(&'static str, Result<(), String>)> {
         let mut verdicts = self.run.verdicts();
@@ -776,6 +790,7 @@ impl Changed {
         let late = phases.find(|phase| phase.calm > phase.began + CHANGE.struck);
         let late = late.map(|phase| format!("a phase had faults for too long: {phase:?}"));
         verdicts.push(("faults", late.map_or(Ok(()), Err)));
+        verdicts.push(("quiet", nothing_moves(&self.run.records, self.quiet)));
         if self.run.uniform && self.run.stopped.is_none() {
             let mut frames = frames_in(&self.run.records, self.quiet);
             frames.retain(|frame| !frame.is_asked_at_rest());
@@ -926,6 +941,27 @@ fn grow<W: FnMut(&'static str, &Sim)>(
     }
 }
 
+/// What the quiet window `(from, to)` asks on every schedule: that it has no new leader, no hand-over, no move,
+/// no replica that is made or gets a snapshot, and no message dropped at a full inbox. A run that goes on after
+/// it changes something at its last instant.
+fn nothing_moves(records: &[TraceRecord], (from, to): (Instant, Instant)) -> Result<(), String> {
+    let mut within = records
+        .iter()
+        .filter(|record| record.at > from && record.at < to);
+    let moving = within.find(|record| {
+        matches!(
+            record.event,
+            TraceEvent::RaftLeader { .. }
+                | TraceEvent::LeaderTransferDecided { .. }
+                | TraceEvent::RebalanceMove { .. }
+                | TraceEvent::RangeCreated { .. }
+                | TraceEvent::RaftSnapshot { taken: false, .. }
+                | TraceEvent::RaftInboxDropped { .. }
+        )
+    });
+    moving.map_or(Ok(()), |moving| Err(format!("not quiet: {moving:?}")))
+}
+
 /// One of [`Thousand::CHECKS`]: its name and what it asks.
 pub type Check = (&'static str, fn(&Thousand) -> Result<(), String>);
 
@@ -980,8 +1016,8 @@ impl Thousand {
 
     /// Whether the run ends as it should: a thousand user ranges of one piece each, every range on three
     /// voters and led by one of them, the replicas and the leaders even, some work of the clients done, and
-    /// in the quiet window nothing but heartbeats: no new leader, no hand-over, no move and no message
-    /// dropped at a full inbox, and, on a uniform schedule, the rule on the frames of a tick.
+    /// in the quiet window nothing but heartbeats: [`nothing_moves`], and, on a uniform schedule, the rule on
+    /// the frames of a tick.
     fn at_rest(&self) -> Result<(), String> {
         let mut view = View::new();
         for record in self.records.iter() {
@@ -1014,21 +1050,7 @@ impl Thousand {
         if self.clients.completed == 0 {
             return Err("no client got anything done".to_owned());
         }
-        let (from, to) = self.quiet;
-        let moving = self.records.iter().find(|record| {
-            record.at > from
-                && record.at <= to
-                && matches!(
-                    record.event,
-                    TraceEvent::RaftLeader { .. }
-                        | TraceEvent::LeaderTransferDecided { .. }
-                        | TraceEvent::RebalanceMove { .. }
-                        | TraceEvent::RaftInboxDropped { .. }
-                )
-        });
-        if let Some(moving) = moving {
-            return Err(format!("not quiet: {moving:?}"));
-        }
+        nothing_moves(&self.records, self.quiet)?;
         if self.uniform {
             // D-NNN: what the nodes' tasks go on asking each other is no frame of a range.
             let mut frames = frames_in(&self.records, self.quiet);
@@ -1084,7 +1106,7 @@ impl Thousand {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::{RangeCause, RangeRemovedCause, RangeState};
+    use ananke_env::{RangeCause, RangeRemovedCause, RangeState, StartOver};
     use ananke_raft::apply::user_key;
 
     use super::*;
@@ -1275,6 +1297,94 @@ mod tests {
         records.push(comes_to(other, n, NEWEST - 1, voters));
         assert_eq!(seen(&records), (None, true));
         assert_eq!(said(records, 1), Ok(()));
+    }
+
+    /// A stream of a snapshot that goes puts the rest off, and so does a replica that is made late: it stands at its
+    /// range's newest descriptor at once, and its leader may still have to bring it up. On seed 5 the window began
+    /// 503 ms after such a replica was made, and 3 ms before the install. In the window each of the two is red.
+    // D-NNN
+    #[test]
+    fn a_cluster_with_a_snapshot_under_way_is_not_at_rest() {
+        let placed = placed();
+        let (n, voters) = (905, &placed[905]);
+        let (leader, late, right) = (voters[0], voters[2], right(&placed));
+        let range = range_of(n);
+        let installed = |taken| TraceEvent::RaftSnapshot {
+            server: late,
+            range,
+            last_index: 9,
+            last_term: 1,
+            taken,
+        };
+        let moving = [
+            by(
+                leader,
+                TraceEvent::RaftSnapshotStreams {
+                    server: leader,
+                    range,
+                    to: late,
+                    streams: 1,
+                },
+            ),
+            by(
+                leader,
+                TraceEvent::RaftSnapshotResumed {
+                    server: leader,
+                    range,
+                    to: late,
+                    offset: 0,
+                },
+            ),
+            by(
+                late,
+                TraceEvent::RaftSnapshotStartOver {
+                    server: late,
+                    range,
+                    from: leader,
+                    reason: StartOver::Cap,
+                },
+            ),
+            by(
+                late,
+                TraceEvent::RaftSnapshotHeld {
+                    server: late,
+                    range,
+                },
+            ),
+            by(late, installed(false)),
+            makes(late, n, voters),
+        ];
+        // The first instants at which the driver may call it at rest: without `record`, and with it.
+        let rests = |record: &TraceRecord| {
+            let mut view = View::new();
+            for record in &right {
+                view.take(record);
+            }
+            let before = view.rests(MADE + REST);
+            let mut record = record.clone();
+            record.at = MADE + SLICE;
+            view.take(&record);
+            assert_eq!(view.behind(), None);
+            let after = [Duration::ZERO, SLICE].map(|more| view.rests(MADE + REST + more));
+            (before, after)
+        };
+        for record in &moving {
+            assert_eq!(rests(record), (true, [false, true]), "{record:?}");
+        }
+        // The leader of a range that the clients write takes a snapshot of it for itself.
+        let taken = by(late, installed(true));
+        assert_eq!(rests(&taken), (true, [true, true]));
+
+        let ends = |record: &TraceRecord| {
+            let mut record = record.clone();
+            record.at = MADE + SLICE;
+            said([right.clone(), vec![record]].concat(), 1)
+        };
+        for record in &moving[4..] {
+            let said = ends(record).expect_err("the window is not quiet");
+            assert!(said.starts_with("not quiet: "), "{said}");
+        }
+        assert_eq!(ends(&taken), Ok(()));
     }
 
     /// The other clauses of "at rest", each asked of the right run in which one thing was changed.
