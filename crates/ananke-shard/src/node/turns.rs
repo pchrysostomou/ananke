@@ -38,7 +38,7 @@
 //!   whose replica it ends is through (D-272). The install then takes the hold of that range until
 //!   its switch is over, and a take of the range would wait for it with this whole task. The core of
 //!   that range is held too. The entries that it named stand before this job and come before it.
-// D-NNN: a node does what waits between two takes.
+// D-278: a node does what waits between two takes.
 
 use std::collections::VecDeque;
 

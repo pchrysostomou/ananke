@@ -3000,7 +3000,7 @@ mod tests {
     /// clients and the cores are those from before as well. So is what a leader's stream of a snapshot
     /// does when its office ends (D-270).
     // D-222: a write that no server heard is no evidence. D-223, D-230: the run as it was found.
-    // D-249, D-250, D-270, D-NNN: the run as it was found, as before.
+    // D-249, D-250, D-270, D-278: the run as it was found, as before.
     #[test]
     fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
         const RANGE: u64 = 2;

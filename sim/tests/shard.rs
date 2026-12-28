@@ -1695,7 +1695,7 @@ const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client wri
 // D-231: they were seeds 868 and 925.
 // D-252: they were seeds 264 and 309.
 // D-262: they were seeds 12 and 137.
-// D-NNN: the first was seed 397.
+// D-278: the first was seed 397.
 const UNWRITTEN_PINNED: u64 = 928;
 const LATE_PINNED: u64 = 248;
 
@@ -1749,7 +1749,7 @@ fn write_bound_under_a_client_that_ignores_a_mismatch(
 /// trip the bound as they were found, which is asserted, and not as things stand. 6 of the first
 /// thousand do so there, 3 with no write and 3 late, and the lowest of each is pinned.
 ///
-/// **D-NNN moved seed 397**, which had no write. It runs as it was found, and seed 928 is the lowest
+/// **D-278 moved seed 397**, which had no write. It runs as it was found, and seed 928 is the lowest
 /// with no write as things stand.
 ///
 /// All ten pins run the schedule without moves, as they were found, and so did the counts above.
@@ -1783,7 +1783,7 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
         );
         println!("shard: ClientIgnoresMismatch on seed {seed}: {why:?}");
     }
-    // D-262, D-270, D-NNN: the pins before these, as they were found.
+    // D-262, D-270, D-278: the pins before these, as they were found.
     for (seed, words, node, sets) in [
         (12, NO_WRITE_COMPLETED, before_offices(), before_names()),
         (137, LATER_THAN_THE_BOUND, before_offices(), before_names()),
@@ -2633,12 +2633,12 @@ fn as_first_written(retried: &shard::Retried) -> shard::SplitFate {
 /// later change leaves none, find a seed that carries it by CONTRIBUTING.md's pin rule. Do not
 /// lower the assertion.
 ///
-/// **D-NNN left none, so the sweep runs on the node as those two were found** (`TakesInARow`): what
+/// **D-278 left none, so the sweep runs on the node as those two were found** (`TakesInARow`): what
 /// it asks is that the check sees the variant, and for that it needs an asker that still asks at the
 /// last heal. Over the thousand the variant fires on 22 seeds there, the check asks of 2, and both are
 /// caught. As things stand it fires on 16 of the same thousand, and the check asks of none.
 // PROPOSED(D-137): the retry takes effect, not only gets an answer.
-// D-NNN: over the node as it was found.
+// D-278: over the node as it was found.
 #[test]
 fn a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect() {
     let run = if seeds() >= 1000 {
@@ -3125,9 +3125,9 @@ fn as_it_stands() -> Sets {
 }
 
 /// The sets of a pin's run whose seed was found before D-249, and on all that came before it: what
-/// D-249, D-250, D-251, D-262 and D-NNN changed is off, and nothing else. Each of the five moves such
+/// D-249, D-250, D-251, D-262 and D-278 changed is off, and nothing else. Each of the five moves such
 /// a run by itself, so a seed that was found before them needs all seven variants.
-// D-252, D-262, D-NNN
+// D-252, D-262, D-278
 fn before_d249() -> Sets {
     let cores = [
         // D-250
@@ -3142,7 +3142,7 @@ fn before_d249() -> Sets {
         RangeVariant::PlaceholderNeverVotes,
         // D-262
         RangeVariant::OpenSplitsUnnamed,
-        // D-NNN
+        // D-278
         RangeVariant::TakesInARow,
     ];
     (
@@ -3168,17 +3168,17 @@ fn before_d231() -> Sets {
     (cores, range)
 }
 
-/// The sets of a pin's run whose seed was found after D-252 and before D-262: what D-262 and D-NNN
+/// The sets of a pin's run whose seed was found after D-252 and before D-262: what D-262 and D-278
 /// changed is off, and nothing else.
-// D-262, D-NNN
+// D-262, D-278
 fn before_names() -> Sets {
     let range = [RangeVariant::OpenSplitsUnnamed, RangeVariant::TakesInARow];
     (Variants::default(), RangeVariants::of(&range))
 }
 
-/// The sets of a pin's run whose seed was found after D-262 and before D-NNN: what D-NNN changed is
+/// The sets of a pin's run whose seed was found after D-262 and before D-278: what D-278 changed is
 /// off, and nothing else.
-// D-NNN
+// D-278
 fn before_takes() -> Sets {
     let range = RangeVariants::of(&[RangeVariant::TakesInARow]);
     (Variants::default(), range)
@@ -3564,8 +3564,8 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
 /// so. That is asserted for this seed (D-252).
 ///
 /// **D-262 moves all three.** The three run as they were found, with everything above asserted there.
-/// Before D-NNN 643 and 986 refuse no store and leave no leader so. 128 has two stores refused again,
-/// and a leader refuses reads that no round can confirm. **With D-NNN** 128 refuses no store, and a
+/// Before D-278 643 and 986 refuse no store and leave no leader so. 128 has two stores refused again,
+/// and a leader refuses reads that no round can confirm. **With D-278** 128 refuses no store, and a
 /// leader still refuses such reads. 643 and 986 refuse one store each, and leave no leader so. That is not this pin's mechanism in full, for
 /// a server that keeps such reads (`UnconfirmableReadKept`) passes there. Seed 657's pin holds that, on
 /// seed 137 as things stand.
@@ -6954,7 +6954,7 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
     };
     let committed = |event: &TraceEvent| matches!(event, TraceEvent::RaftCommit { range: NEW, .. });
 
-    // D-262, D-270, D-NNN: both runs as they were found, on the node of their time.
+    // D-262, D-270, D-278: both runs as they were found, on the node of their time.
     let waits = RangeVariant::ReplicaInTheWayWaits;
     let found = on(before_offices(), before_names().1.with(waits));
     let why = found.check().unwrap_err();

@@ -79,7 +79,7 @@ impl<T> Queue<T> {
     /// The item at the place that `choose` names, with that place, once there is one; `None` once
     /// the queue is closed and empty. `choose` sees what waits, the oldest first, and is asked only
     /// while something does. A place that holds nothing takes the oldest.
-    // D-NNN: the `apply` task does what waits between two takes.
+    // D-278: the `apply` task does what waits between two takes.
     pub fn pop_at<F>(&self, choose: F) -> PopAt<'_, T, F>
     where
         F: FnMut(&VecDeque<T>) -> usize,
@@ -207,7 +207,7 @@ mod tests {
     /// The item that is chosen comes out with its place, and the others keep their order. The
     /// choice is asked of what waits then, and never of an empty queue. A consumer that waits is
     /// woken by the next push, and a closed queue is emptied before it ends.
-    // D-NNN
+    // D-278
     #[test]
     fn a_chosen_item_comes_out_with_its_place_and_the_others_keep_their_order() {
         let queue: Queue<u32> = Queue::new();
@@ -232,7 +232,7 @@ mod tests {
     }
 
     /// A consumer that waits in [`Queue::pop_at`] is woken by a push, as one in [`Queue::pop`] is.
-    // D-NNN
+    // D-278
     #[test]
     fn a_push_wakes_a_consumer_that_chooses() {
         struct Woken(std::sync::atomic::AtomicBool);

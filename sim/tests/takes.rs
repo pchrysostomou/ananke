@@ -1,6 +1,6 @@
 //! A node that is asked for snapshots of many ranges at once does what waits between two of them
 //! (`sim/takes.rs`; SHARD.md §4, Q14).
-// D-NNN
+// D-278
 
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::takes::{RANGES, Report, STILL, WAIT, run};
@@ -23,7 +23,7 @@ fn taken(name: &str, seed: u64, variants: RangeVariants) -> Result<Report, Strin
 
 /// The full node applies something between every two of its takes. So it is never without an apply
 /// for longer than [`STILL`], and no client waits longer than [`WAIT`]. On every seed.
-// D-NNN
+// D-278
 #[test]
 fn a_node_applies_what_waits_between_two_takes_of_snapshots() {
     let runs = sweep(seeds(), |seed| {
@@ -49,7 +49,7 @@ fn a_node_applies_what_waits_between_two_takes_of_snapshots() {
 /// between them, and a client waits longer than [`WAIT`]. The node is without an apply for longer
 /// than [`STILL`] on 966 of 1 000 seeds, 19 of the first 20. Three quarters are asked for, from
 /// twenty seeds on (D-061).
-// D-NNN
+// D-278
 #[test]
 fn a_node_that_takes_its_snapshots_in_a_row_holds_up_every_range() {
     let variants = RangeVariants::of(&[RangeVariant::TakesInARow]);

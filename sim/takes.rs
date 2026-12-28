@@ -14,7 +14,7 @@
 //! The takes are over about a second after the asking. Node 4 installs the twelve snapshots one
 //! after the other, which takes it longer than the operator's patience of two seconds. So two to
 //! five of the moves are given up, and their changes end by themselves (ananke#428).
-// D-NNN: a node does what waits between two takes.
+// D-278: a node does what waits between two takes.
 
 use std::io;
 use std::pin::pin;
@@ -61,11 +61,11 @@ const CLIENTS: u64 = 200;
 
 /// How long the full node may apply nothing while the moves go on. The longest of 1 000 seeds is
 /// 92 ms. With its takes in a row it is from 85 to 537 ms.
-// D-NNN
+// D-278
 pub const STILL: Duration = Duration::from_millis(120);
 /// How long a client may wait for the outcome of a write while the moves go on. The longest of
 /// 1 000 seeds is 137 ms. With takes in a row it is from 510 to 624 ms.
-// D-NNN
+// D-278
 pub const WAIT: Duration = Duration::from_millis(200);
 
 /// One write of a client: when it was first sent, and when its outcome came.
@@ -335,7 +335,7 @@ impl Report {
     }
 
     /// Which of the two bounds the run is beyond, in words: [`STILL`] and [`WAIT`].
-    // D-NNN
+    // D-278
     #[must_use]
     pub fn beyond(&self) -> Vec<String> {
         let (still, wait) = (self.longest_without_an_apply(), self.longest_wait());

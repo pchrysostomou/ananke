@@ -83,7 +83,7 @@
 //!   are caught with them (D-269): [`RangeVariant::LeaderNamesNoGeneration`] and
 //!   [`RangeVariant::ChangeOverAtItsCommit`].
 //!   [`RangeVariant::TakesInARow`] has a node take its snapshots one straight after the other
-//!   (D-NNN).
+//!   (D-278).
 //!
 //! The set is a `u128` since D-274, as the node's is. It was a `u64` from D-105 on, and §10's
 //! twenty-eight and the instruments beside them left it four bits, which are kept for pieces
@@ -593,10 +593,10 @@ pub enum RangeVariant {
     // D-269
     ChangeOverAtItsCommit,
     /// The `apply` task does its jobs in the order in which they came, the takes of snapshots too, as
-    /// before D-NNN: a node that is asked for snapshots of many ranges at once takes them one
+    /// before D-278: a node that is asked for snapshots of many ranges at once takes them one
     /// straight after the other, and applies nothing for any range until the last has ended. An
     /// instrument outside §10's count, for the runs that were found on it.
-    // D-NNN: a node does what waits between two takes.
+    // D-278: a node does what waits between two takes.
     TakesInARow,
 }
 
@@ -770,7 +770,7 @@ impl RangeVariant {
             RangeVariant::UnfreezeBeforeAbortCommitted => 1 << 54,
             RangeVariant::MergeNotResumed => 1 << 55,
             RangeVariant::ChangeWhileFrozen => 1 << 56,
-            // D-NNN
+            // D-278
             RangeVariant::TakesInARow => 1 << 57,
             // D-269: the bits between are kept for the pieces that are built beside this one.
             // D-276
@@ -1073,7 +1073,7 @@ mod tests {
         // Neither are D-261's one, by which a run carries a merge out by hand, D-267's two, by
         // which a range does without the fence of a merge and a write that was refused for now keeps
         // its record, D-272's one, by which no merge ends a range for a node that slept through it,
-        // D-276's one, by which a server joins a range without its last merge, and D-NNN's one for
+        // D-276's one, by which a server joins a range without its last merge, and D-278's one for
         // takes in a row.
         assert_eq!(RangeVariant::BUGS.len(), 62);
         for variant in RangeVariant::BUGS {
@@ -1099,7 +1099,7 @@ mod tests {
         // four for a placeholder's vote, D-255's one for a replica in the way of a new one,
         // D-261's for a merge by hand, which breaks no rule, D-267's two for a merge without the
         // fence and for the record of a refused write, D-269's two for what a leader tells the
-        // rebalancer, D-272's for a range that was merged away, and D-NNN's for takes in a row.
+        // rebalancer, D-272's for a range that was merged away, and D-278's for takes in a row.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())

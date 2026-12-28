@@ -569,7 +569,7 @@ groups (Q2, Q14):
   A job may so be done before a take of its own range that was asked for sooner, and the take is of
   a newer index. The deletion of a replica alone stays behind the takes of its own range. What comes
   while those jobs are done waits behind the next take. So no take waits for ever, and no job waits
-  for more than one take (D-NNN). One
+  for more than one take (D-278). One
   `snapshot` task whose streams are keyed by range and follower, with per-node caps on
   the streams received and assembled, one assembly per (range, sender), and no per-node
   cap on streams sent that would stop a leader feeding all of a range's designated
@@ -1088,8 +1088,10 @@ P's voters are not held for any of this. So a node that had `s` does not lose it
 having R. A replica that stands still at a merge (§6) applies no split behind that. The last
 chunk of a snapshot says what is open as far as the sender's node knows when it sends the
 chunk, and such a replica goes by that. It takes the snapshot, or is deleted (§7, step 5),
-once R has an entry of its own, and gets R by a snapshot too (D-276). While P's leader has
-`s` open, P neither merges nor is frozen for a merge (§6).
+once R has an entry of its own, and gets R by a snapshot too (D-276). A sender that has begun
+its stream anew meanwhile is told to go on with the last chunk, and one that has a later
+snapshot by then has that take the place of the one that waits. While P's leader has `s` open,
+P neither merges nor is frozen for a merge (§6).
 
 **A range comes back no older than it left (D-211).** A node that deletes its replica of R
 keeps a *mark* of R: the generation of the descriptor that told it that it was out, and
@@ -2777,7 +2779,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 - `sim/takes.rs`, directed, every seed, on four nodes: one of the three that start leads twelve
   ranges, each with a client that writes all the time, and all twelve get a voter on node 4 at
   once. No node crashes and no link fails. That node is without an apply for at most 120 ms, and no
-  client waits longer than 200 ms (§4, Q14; D-NNN).
+  client waits longer than 200 ms (§4, Q14; D-278).
 - `sim/balance.rs`: a thousand ranges made by driver splits (Q18) on ten nodes, an
   eleventh added and a non-bootstrap node removed, under Phase 2's network faults with
   every crash restarted, at most four moves across the cluster and one per range at
@@ -4277,7 +4279,7 @@ every later range's election timeouts, against D-017's purpose (DECISIONS.md:336
 
 **Q14. Tasks, inbox and streams on a node.** _Load-bearing._ One apply task per node,
 applying every range's entries, snapshot takes and structural batches one at a time. After
-a take it does every other job that waits, of any range, before the next take (D-NNN). If
+a take it does every other job that waits, of any range, before the next take (D-278). If
 too slow: several ranges' ready applies grouped into one synced batch inside that task,
 never more tasks. Tunable: one inbox per node bounded in bytes with constant- or
 log-time admission; per-node caps on streams received and assembled (one assembly per
@@ -4285,7 +4287,7 @@ log-time admission; per-node caps on streams received and assembled (one assembl
 of a range's designated followers at once. Reason: one range's take then stalls every
 range's applies on the node, since applies wait behind a take (D-036,
 RAFT.md:177-181), a cost this answer accepts for one take and not for several in a row, as
-a node is asked for them when many ranges that it leads get a new voter at once (D-NNN).
+a node is asked for them when many ranges that it leads get a new voter at once (D-278).
 How long the take of a large range may stall the node is open. An inbox whose
 capacity grows with ranges needs admission that does not scan the queue (§11, raft
 item 11), and D-043 streams to every designated follower at once.

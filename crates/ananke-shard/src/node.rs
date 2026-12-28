@@ -1497,7 +1497,7 @@ fn now_nanos<E: Environment>(env: &E) -> u64 {
 /// applies are grouped into one synced batch *inside* this task, never into more
 /// tasks. The grouping is built only if the measured apply lag asks for it
 /// (SHARD.md §12), so this is the ungrouped task.
-// D-NNN: a node does what waits between two takes.
+// D-278: a node does what waits between two takes.
 pub async fn apply<A: Applier>(
     jobs: &Queue<ApplyJob>,
     applier: &A,

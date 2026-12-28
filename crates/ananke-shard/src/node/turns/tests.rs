@@ -5,7 +5,7 @@
 //! record, `c3` its collection, `a3<4` the question for the core of range 4 before range 3's merge,
 //! and `m3<4` that merge. `p3` is the marker behind an install that brought range 3 past a merge, and
 //! `h4>3` the word that range 4 is through, for the install of range 3 that ends its replica.
-// D-NNN: a node does what waits between two takes.
+// D-278: a node does what waits between two takes.
 
 use std::collections::BTreeMap;
 use std::pin::pin;
