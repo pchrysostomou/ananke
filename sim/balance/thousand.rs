@@ -49,7 +49,7 @@ use moirae_sched::Policy;
 
 use super::changes::asked_for;
 use super::{EVERY, capped, cluster, even, lead};
-use crate::lean::{Caps, MOST_BYTES, over_the_caps};
+use crate::lean::{Caps, over_the_caps};
 use crate::r#move::raft_checks;
 use crate::raft::{self, ClientKeys, ClientStats, TICK, admin_addr, server_addr};
 use crate::ranges::fixture::{Cluster, add, start};
@@ -78,25 +78,26 @@ pub const KEYS: u64 = 100;
 pub const WAIT: Duration = Duration::from_secs(3);
 /// For how long nothing may have moved before the cluster is taken to rest.
 pub const REST: Duration = Duration::from_millis(1_500);
-/// How long one part may take before the run is given up.
-pub const WITHIN: Duration = Duration::from_secs(240);
+/// How long one part may take before the run is given up: a quarter more than the longest of the seeds 0 to
+/// 59, 45.1 s.
+pub const WITHIN: Duration = Duration::from_secs(57);
 /// How many splits the driver has under way at once. A split is under way until the right half has a leader
 /// and a replica on each of its voters.
 pub const AT_ONCE: usize = 10;
 /// How long the right half of a split may take once the driver knows that the split was done. A run in which
-/// one takes longer ends there, in words. On ten seeds the slowest had come 16.3 s after its split was asked
-/// for, and this is a quarter more.
-pub const HALF: Duration = Duration::from_secs(21);
+/// one takes longer ends there, in words. On the seeds 0 to 59 the slowest had come, or was still waited for,
+/// 33.1 s after its split was asked for, and this is a quarter more.
+pub const HALF: Duration = Duration::from_secs(42);
 /// How long the nodes are left alone before the quiet window, for what the clients left.
 pub const DRAIN: Duration = Duration::from_millis(500);
 /// The moves that the rebalancers may have in flight at once, which is their default (Q30).
 const MOVES: usize = 4;
 
-/// What a run may take: a quarter more than the largest of ten right runs with ten quiet seconds, which had
-/// 6.7 million records, polls counted, and 1.03 GB.
+/// What a run may take: a quarter more than the largest of the seeds that a tier runs, with ten quiet seconds:
+/// 6.9 million records, polls counted, and 1.061 GB.
 pub const CAPS: Caps = Caps {
-    records: 8_400_000,
-    bytes: 1_300_000_000,
+    records: 8_700_000,
+    bytes: 1_330_000_000,
 };
 
 /// How often the driver reads the trace.
@@ -712,21 +713,23 @@ pub struct Thousand {
     pub stopped: Option<String>,
 }
 
-/// What the trace of a run may take that goes on after the quiet window ([`run_changed`]). The records are a
-/// quarter more than the largest of two right runs with faults had, 43.6 million, polls counted. Its trace had
-/// 6.8 GB. The bytes are what a machine with 16 GB carries of one run at a time.
+/// What the trace of a run may take that goes on after the quiet window ([`run_changed`]): in records a
+/// quarter more than the largest of the seeds that a tier runs, 49.61 million, polls counted. That one had
+/// 7.732 GB, and a quarter more would let the process pass 12 GB, which needs a quarter more than its
+/// trace. So the cap on bytes is a little lower. A machine with 16 GB carries one run at a time.
 pub const CAPS_OF_A_CHANGE: Caps = Caps {
-    records: 54_500_000,
-    bytes: 4 * MOST_BYTES,
+    records: 62_100_000,
+    bytes: 9_600_000_000,
 };
 /// For how long after a phase of such a run began its faults may go on, how long the phase may last, and how
-/// long after its last fault. Each is a quarter more than the longest of two seeds: without faults a phase was
-/// at rest after 73.8 s, and with faults for two minutes after 170.7 s and 52.9 s after the last one.
+/// long after its last fault. The first is the shape of the run, 93 s, which no phase without
+/// faults needs: the longest took 74.7 s. The two others are a quarter more than the longest of the seeds that
+/// a tier runs: with faults a phase was at rest after 157 s, and 65.5 s after the last one.
 const CHANGE: cluster::Size = cluster::Size {
     newcomer: ALL + 1,
     struck: Duration::from_secs(93),
-    within: Duration::from_secs(214),
-    calm: Duration::from_secs(67),
+    within: Duration::from_secs(197),
+    calm: Duration::from_secs(82),
     over: |sim| over_the_caps(sim, CAPS_OF_A_CHANGE),
 };
 

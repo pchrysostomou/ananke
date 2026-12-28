@@ -26,14 +26,14 @@ fn alone() -> MutexGuard<'static, ()> {
 const QUIET: Duration = Duration::from_secs(10);
 
 /// How many seeds with faults a thousand ranges have: none at the gate, one in CI, two before a merge, and in the
-/// night as many as two hours of one machine hold. One takes eight minutes and 9 GB (D-040). A run without faults
-/// has one seed wherever there is one with faults.
+/// night as many as fit into 100 minutes of one machine by the slowest of them, 461 s. One takes up to
+/// 9.52 GB (D-040). A run without faults has one seed wherever there is one with faults.
 fn thousand_share() -> u64 {
     match seeds() {
         0..=49 => 0,
         50..=999 => 1,
         1_000..=9_999 => 2,
-        _ => 14,
+        _ => 13,
     }
 }
 
@@ -51,9 +51,9 @@ fn a_thousand_ranges_made_by_splits_come_to_rest_on_ten_nodes() {
 }
 
 /// How long after the last fault, or after a node was added or taken out, the replicas of a thousand ranges are
-/// even. On two seeds without faults the longest of these phases had them in place after 72.1 s, and this is a
-/// quarter more.
-const CHANGED_BOUND: Duration = Duration::from_secs(91);
+/// even. On the seeds that a tier runs the longest of these phases, one without faults, had them in place after
+/// 73.1 s, and this is a quarter more.
+const CHANGED_BOUND: Duration = Duration::from_secs(92);
 
 /// A thousand ranges on ten nodes get an eleventh node and lose one that is no bootstrap node (SHARD.md §12),
 /// with `faults` or without. Each run is judged where it was made. A trace with faults takes more than half of a
