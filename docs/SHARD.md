@@ -2811,7 +2811,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   nothing in the way, or while a leader, a destination or the rebalancer's node goes away.
   In D-277's an operator takes one of those two out again, with nothing in the way, while a
   leader crashes, or while the rebalancer changes its node, or one first node loses its store,
-  or two do.
+  or two do, or one does while the other node is taken out.
   Each keeps a whole trace. A lean one (D-264) keeps a summary in the place of each payload,
   so the timer check can be asked of it.
 

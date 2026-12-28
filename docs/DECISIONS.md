@@ -51788,6 +51788,8 @@ which a node leads range 0, and with it does the rebalancer's work.
 | check of 4 | `a_rebalancer_knows_of_a_drain_from_the_second_round_after_its_own_replica` | the first replica of range 0 counts for every node; a third round may still go by what was read before; no time ends it; a replica that says nothing is never asked; one whose node has the office may be behind for 4 s | 52180601756, 52181097390, @CHECK@ |
 | check of 4 | `a_node_is_not_empty_while_it_holds_a_replica_or_a_change_can_bring_one` | the word is judged by what the node holds after its next record; a change that is given up later is not named | @CHECK@ |
 | check of 1 | `a_healthy_replica_does_not_go_before_the_quarantined_one_of_its_range` | the range that moves does not count | @CHECK@ |
+| check of 1 | `a_lost_store_is_refused_with_what_never_left_it_and_fed_with_what_came_back` | the node is asked to be refused with a range that had left it and came back; nothing asks whether such a range is fed; nor whether it is refused with one that never left | @BOTH@ |
+| check of the balance | `a_replica_may_go_back_once_the_balance_goes_by_other_nodes`, `only_what_leaves_a_node_that_is_to_go_may_go_back` | a pair of moves across the command or the loss is named; one before it, or one after it, is not; what came late to a node that is to go may not leave it for where it was | @BOTH@ |
 | 7 | `the_root_retains_a_draining_nodes_address_across_restart` | the look is gone | 52179442335 |
 | D-269, 3 | `a_move_is_refused_while_the_descriptor_is_behind_the_voters` | the leader does not compare them | 52173371962 |
 
@@ -51801,8 +51803,12 @@ waiting whose change went on. It lets such a range be now, and on those two seed
 **What the checks let pass.** The runs hold the word to what the trace shows at that moment: the node holds nothing, and no
 change of voters that brings it a replica is in flight, however that change ends. They hold a rebalancer to know of the
 command once its own replica of range 0 can no longer be behind: two minimum election timeouts after the command, or after
-its office began. A move of a healthy replica is named where the range that moves has a quarantined one itself. What stays
-open: a rebalancer that goes by an older register within those two timeouts is let pass.
+its office began. One that goes by the register of the round before is let pass: 0 of 80 seeds were red with it, 6 with one of
+two rounds before, and 30 with one of four (52229686245). A move of a healthy replica is named where the range that moves has
+a quarantined one itself, but not where that range is the last one that waits. A word passes if the node's next record is that its last
+replica was removed. A replica may go back to where it was if the command or the loss of a store lies between the two moves, for the
+balance goes by other nodes then. A node that lost its store is asked to be refused with the ranges that never left it: one that had left
+it and came back is named by nothing there, and it is quarantined like the others (seed 0 of the run with both: ranges 3, 4 and 5).
 
 **The rows of the night.** The eight new runs were weighed as the head of `scripts/nightly-shards.txt` asks, each beside the
 sharded sweep on one machine (52225499014). The heaviest shard would have had 13,958.7 CPU seconds with them, so all 497
@@ -51840,6 +51846,7 @@ the same: 31 of the crash seeds 0 to 299 fail with the pin's words (52172311713)
   cannot read a record that has a count. All voters of range 0 have to run this build before an operator's command is
   sent.
 - `RemoveNode` of a first node is refused, as Q9 has it. The answer gives no reason.
+- One shape alone has a node that loses its store after it was given replicas. In no run does the node that is to go crash.
 
 **SHARD.md**, old and new:
 
@@ -51849,7 +51856,7 @@ the same: 31 of the crash seeds 0 to 299 fail with the pin's words (52172311713)
 | §7, lost stores | quarantined replicas go before any balancing move | also: no move that is less urgent begins while one waits for a full node |
 | §7, a full node | a replica that has to leave waits while the emptiest node is full | but passes over one that is full with given-up moves alone |
 | §7, add and remove; Q8 | a removed node is drained before it stops | the rebalancer says when it is empty, what it waits for before that, and of what it never says so |
-| §8, §10 | | `NodeDrained`; `RebalancerIgnoresDrains` and `RebalancerIgnoresQuarantine`; the five new shapes |
+| §8, §10 | | `NodeDrained`; `RebalancerIgnoresDrains` and `RebalancerIgnoresQuarantine`; the six new shapes |
 
 ---
 
