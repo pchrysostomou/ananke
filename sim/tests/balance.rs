@@ -703,6 +703,8 @@ fn gets_a_node_and_loses_one(faults: bool, count: u64) {
             let unbalanced = run.balanced(CLUSTER_BOUND).err();
             red.extend(unbalanced.map(|why| ("balance", why)));
         }
+        let differ = run.read_twice(CLUSTER_BOUND).err();
+        red.extend(differ.map(|why| ("balance read twice", why)));
         for (name, why) in &red {
             println!(
                 "R {seed} {name}: {}",
@@ -771,6 +773,11 @@ fn a_rebalancer_that_ignores_leaders_or_drains_leaves_the_cluster_uneven() {
                 );
             }
             let by = |check| red.iter().any(|(name, _)| *name == check);
+            // The exit's equivalence test (SHARD.md §12): the fold and its second reading name the same
+            // windows and the same first state out of balance on a run that the check is red on.
+            if let Err(why) = run.read_twice(CLUSTER_BOUND) {
+                return Err(format!("seed {seed}, {variant:?}: {why}"));
+            }
             let caught = by("driver") && (by("balance") || !run.uniform);
             let missed = || format!("seed {seed}: {variant:?} is named by {red:?}");
             caught.then_some(()).ok_or_else(missed)

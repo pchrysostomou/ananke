@@ -53,6 +53,9 @@ use crate::ranges::{FIRST_RANGE, NODES, ROOT_RANGE, SNAPSHOT_THRESHOLD, server_c
 /// How many user ranges there are. With the two system ranges they have 72 replicas for each of five
 /// nodes and 60 for each of six.
 pub const USER_RANGES: u64 = 118;
+/// How many a run has that is there for its code and not for its size: 18 replicas for each of five nodes,
+/// and 15 for each of six.
+pub const FEW: u64 = 28;
 /// How many nodes there are at first.
 pub const AT_FIRST: u64 = super::five::ALL;
 /// How many there are once the sixth has joined.
@@ -132,6 +135,8 @@ pub struct Fault {
 pub struct Run {
     /// Its seed.
     pub seed: u64,
+    /// How many user ranges it has: [`USER_RANGES`], or [`FEW`].
+    pub ranges: u64,
     /// Whether the simulator scheduled it uniformly. Only then a check about time is asked (D-242).
     pub uniform: bool,
     /// The node whose clock is slow, and by how many millionths.
@@ -153,8 +158,8 @@ pub struct Run {
 }
 
 /// The user ranges, each of one key: `k000` to `k001` and so on.
-fn user_ranges() -> Vec<Range> {
-    let ranges = (0..USER_RANGES).map(|n| Range {
+fn user_ranges(count: u64) -> Vec<Range> {
+    let ranges = (0..count).map(|n| Range {
         id: RangeId(FIRST_RANGE + n),
         start: key(n),
         end: key(n + 1),
@@ -177,9 +182,16 @@ fn range_of_key(key: &Bytes) -> u64 {
 }
 
 /// Node `id`'s configuration. All six have it from the first, and the sixth starts later.
-fn config(id: u64, variants: RangeVariants) -> ServerConfig {
+fn config(id: u64, ranges: u64, variants: RangeVariants) -> ServerConfig {
     let (raft, node) = (Variants::correct(), NodeVariants::correct());
-    let mut config = server_config_of(id, raft, node, variants, user_ranges(), SNAPSHOT_THRESHOLD);
+    let mut config = server_config_of(
+        id,
+        raft,
+        node,
+        variants,
+        user_ranges(ranges),
+        SNAPSHOT_THRESHOLD,
+    );
     config.rebalance = Some(RebalanceConfig {
         every: EVERY,
         wait: WAIT,
@@ -282,6 +294,7 @@ fn counted(nodes: &BTreeSet<u64>, named: impl Iterator<Item = u64>) -> BTreeMap<
 /// A run while it goes on.
 struct Life {
     driver: Driver,
+    ranges: u64,
     clients: Vec<NodeId>,
     /// Where the faults are drawn from, in a run that has them.
     rng: Option<Pcg32>,
@@ -418,7 +431,7 @@ impl Life {
             0 => (Kind::Cut, any, ms(rng, 150, 600)),
             // The leader of a range, as in `sim/ranges.rs`: a node is struck as often as it leads.
             1 => {
-                let range = FIRST_RANGE + rng.below(USER_RANGES);
+                let range = FIRST_RANGE + rng.below(self.ranges);
                 (Kind::Cut, self.driver.leader(range), ms(rng, 150, 600))
             }
             _ => {
@@ -469,6 +482,22 @@ impl Life {
 /// If a node stops on an error.
 #[must_use]
 pub fn run(seed: u64, faults: bool, variants: RangeVariants, afterwards: Duration) -> Run {
+    run_of(USER_RANGES, seed, faults, variants, afterwards)
+}
+
+/// [`run`] with another number of user ranges.
+///
+/// # Panics
+///
+/// If a node stops on an error.
+#[must_use]
+pub fn run_of(
+    ranges: u64,
+    seed: u64,
+    faults: bool,
+    variants: RangeVariants,
+    afterwards: Duration,
+) -> Run {
     let mut simulation = SimConfig::new(seed);
     simulation.lean = crate::lean::chosen();
     simulation.fs.latency_min = Duration::from_micros(100);
@@ -493,7 +522,10 @@ pub fn run(seed: u64, faults: bool, variants: RangeVariants, afterwards: Duratio
         let drift = slow
             .filter(|(node, _)| *node == id)
             .map_or(0, |(_, by)| -by);
-        (sim.add_node_with_clock(0, drift), config(id, variants))
+        (
+            sim.add_node_with_clock(0, drift),
+            config(id, ranges, variants),
+        )
     });
     let nodes: Vec<(NodeId, ServerConfig)> = nodes.collect();
     for (at, config) in nodes.iter().take(usize::try_from(AT_FIRST).expect("small")) {
@@ -510,6 +542,7 @@ pub fn run(seed: u64, faults: bool, variants: RangeVariants, afterwards: Duratio
     };
     let mut life = Life {
         driver: Driver::new(cluster),
+        ranges,
         clients,
         rng: faults.then(|| moirae_sched::stream(seed, "balance-faults")),
         view: View::new(),
@@ -524,7 +557,7 @@ pub fn run(seed: u64, faults: bool, variants: RangeVariants, afterwards: Duratio
     for ((n, at), stats) in (1..).zip(&life.clients).zip(&stats) {
         let (env, stats) = (life.driver.cluster.sim.env(*at), Arc::clone(stats));
         let keys = ClientKeys {
-            count: USER_RANGES,
+            count: ranges,
             name: key,
             fallback: range_of_key,
         };
@@ -583,6 +616,7 @@ pub fn run(seed: u64, faults: bool, variants: RangeVariants, afterwards: Duratio
     let (_, records) = driver.cluster.sim.finish();
     Run {
         seed,
+        ranges,
         uniform,
         slow,
         leaver,
@@ -682,7 +716,7 @@ impl Run {
                 removed.insert(node);
             }
         }
-        let (gone, ranges) = (self.leaver, USER_RANGES + FIRST_RANGE);
+        let (gone, ranges) = (self.leaver, self.ranges + FIRST_RANGE);
         if removed != BTreeSet::from([gone]) || !view.drained.contains(&gone) {
             return Err(format!(
                 "node {gone} was to go: {removed:?} were taken out and {:?} called empty",
@@ -706,6 +740,34 @@ impl Run {
         })
     }
 
+    /// What the windows of the balance check follow: the instant that is `bound` before the end of
+    /// [`FILLING`], the sixth node's record and the word that a node is to go.
+    fn changes(&self, bound: Duration) -> [After; 3] {
+        let began = Instant::ZERO + WAIT + FILLING.saturating_sub(bound);
+        [
+            After::Instant(began),
+            After::Added(ALL),
+            After::Removed(self.leaver),
+        ]
+    }
+
+    fn balance(&self, bound: Duration) -> Balance {
+        let mut balance = Balance::new(1..=NODES, bound, self.changes(bound));
+        balance.extend(self.records.iter());
+        balance
+    }
+
+    /// Whether the balance check says of this run what a second reading of the whole trace says of it
+    /// ([`super::reread`]).
+    ///
+    /// # Errors
+    ///
+    /// What the two say, if it is not the same.
+    pub fn read_twice(&self, bound: Duration) -> Result<(), String> {
+        let asked = (NODES, bound, &self.changes(bound)[..]);
+        super::reread::agrees(&self.balance(bound), asked, &self.records)
+    }
+
     /// The balance check of SHARD.md §8, `bound` after the last fault and the last change of the nodes, and
     /// [`FILLING`] after the rebalancers began. Two windows have to open: the one after the sixth node was
     /// added, and the one after a node was taken out, which has to be open at the end.
@@ -714,10 +776,8 @@ impl Run {
     ///
     /// What is out of balance, or which window did not open.
     pub fn balanced(&self, bound: Duration) -> Result<(), String> {
-        let began = After::Instant(Instant::ZERO + WAIT + FILLING.saturating_sub(bound));
-        let (added, removed) = (After::Added(ALL), After::Removed(self.leaver));
-        let mut balance = Balance::new(1..=NODES, bound, [began, added, removed]);
-        balance.extend(self.records.iter());
+        let [_, added, removed] = self.changes(bound);
+        let balance = self.balance(bound);
         let windows = balance.windows();
         let both = windows.iter().any(|window| window.after == added)
             && windows.last().is_some_and(|window| window.after == removed);
