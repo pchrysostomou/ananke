@@ -12,10 +12,16 @@ use ananke_env::{RebalancePhase, TraceEvent};
 use ananke_raft::apply::Command;
 use ananke_shard::client::RangedRequest;
 
-/// Whether each move began with the voters that the range's leader had at that moment.
+use super::five::ALL;
+
+/// Whether each move of a rebalancer began with the voters that the range's leader had at that moment.
 ///
 /// The leader's voters are those of the latest configuration in its log. Where that one is joint, a
 /// change is under way, and no move should begin.
+///
+/// The moves of an operator, whose node comes after the cluster's, are not asked about. Its driver
+/// reads the descriptor from the range's leader right before, and records the move once the request has
+/// left.
 ///
 /// # Errors
 ///
@@ -63,7 +69,7 @@ pub(super) fn planned(records: &[TraceRecord]) -> Result<(), String> {
                 range,
                 phase: RebalancePhase::Began,
                 ..
-            } => {
+            } if node <= ALL => {
                 begun.insert((node, *range));
             }
             TraceEvent::NodeCrashed { .. } => begun.retain(|(by, _)| *by != node),
