@@ -31,6 +31,10 @@ pub const VALUE: &str = "below the freeze";
 /// The client that writes it, and the one that reads it.
 const WRITER: u64 = 8;
 const READER: u64 = 9;
+/// How many clients carry one script out at most, one after the other. A write goes out once, a client waits
+/// 60 ms for it, and the network loses one message of twenty. So about one client of four has no answer, though
+/// it asks the leader. Ten were too few for a night: in 2 of 9,000 runs a writer needed eight.
+const TRIES: usize = 40;
 
 /// What a run left.
 pub struct Behind {
@@ -183,9 +187,9 @@ impl Pair {
     /// A client on a node of its own carries out `script`, and the run goes on until the last operation of
     /// it has returned. A client gives an operation up that has no answer in time, and its script is over
     /// then. So another one carries the same out after a second: the first is `n`, and each next one has a
-    /// number ten higher. Returns whose answer came.
+    /// number two higher, [`TRIES`] in all. Returns whose answer came.
     pub(super) fn scripted(&mut self, n: u64, script: &[Scripted]) -> u64 {
-        for client in (n..).step_by(10).take(10) {
+        for client in (n..).step_by(2).take(TRIES) {
             let at = self.cluster.sim.add_node();
             let from = self.cluster.sim.trace_len();
             let cache = Cache::seeded(&raft::node_descriptors());
