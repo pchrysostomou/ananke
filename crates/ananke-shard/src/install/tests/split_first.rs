@@ -53,6 +53,8 @@ enum Case {
     /// The same, and the leader's list has the split to the end. After [`LOOKS`] looks the leader's
     /// own replica of the right half is past the split.
     StandsStillListed,
+    /// As [`Case::StandsStill`], and between the looks two other chunks come late ([`late`]).
+    StandsStillCrossed,
     /// It is not applied until the slot has passed on, which another range asks for.
     Asked,
     /// It is applied, and the node knows that it is closed: its replica of the right half has
@@ -73,9 +75,36 @@ async fn right_at<E: Environment>(env: &E, dir: &str, applied: Index) -> Arc<Raf
     Arc::new(store)
 }
 
+/// A chunk that names no split and comes late, while the stream of P waits. After the first look it
+/// is the last one of an earlier take, which ends right before the split. After the second it is
+/// one from the middle of the stream that waits.
+fn late(look: usize) -> Option<Message> {
+    let ((last_index, last_term), take, done) = match look {
+        1 => ((SPLIT.index - 1, SPLIT.term), TAKES[0] - 1, true),
+        2 => (AT, TAKES[0], false),
+        _ => return None,
+    };
+    Some(Message::InstallSnapshot {
+        term: 2,
+        last_index,
+        last_term,
+        take,
+        open: Bytes::new(),
+        file: Bytes::from_static(b"CURRENT"),
+        offset: 8,
+        total: 16,
+        done,
+        data: Bytes::from_static(b"late"),
+    })
+}
+
 /// The leader's stream of P, which names the split, to a node with one slot.
 fn streamed(case: Case) -> Story {
     let asks = case == Case::Asked;
+    let stands_still = matches!(
+        case,
+        Case::StandsStill | Case::StandsStillListed | Case::StandsStillCrossed
+    );
     on_a_node(move |env| async move {
         let held = [range()];
         let (mut leader, from, core, sent) =
@@ -118,7 +147,9 @@ fn streamed(case: Case) -> Story {
                 assert!(looks <= 2 * LOOKS, "the stream waits for ever: {story:?}");
                 let (waits, closes) = match case {
                     Case::Waits => (looks <= LOOKS, looks == 1),
-                    Case::StandsStill | Case::StandsStillListed => (named, looks == LOOKS),
+                    Case::StandsStill | Case::StandsStillListed | Case::StandsStillCrossed => {
+                        (named, looks == LOOKS)
+                    }
                     Case::Asked => (story.kept.is_none(), false),
                     Case::Closed => (false, false),
                 };
@@ -133,7 +164,7 @@ fn streamed(case: Case) -> Story {
                     SnapJob::SplitFirst {
                         range,
                         from,
-                        stands_still: matches!(case, Case::StandsStill | Case::StandsStillListed),
+                        stands_still,
                     }
                 } else {
                     let (repair, held) = (Box::new(r2_repair()), env.decision());
@@ -145,6 +176,11 @@ fn streamed(case: Case) -> Story {
                     }
                 };
                 receiver.job(job).await;
+                if case == Case::StandsStillCrossed
+                    && let Some(chunk) = late(looks)
+                {
+                    receiver.chunk(R2, asker(FOLLOWER), chunk).await;
+                }
             }
             if let Some(complete) = complete
                 && asks
@@ -232,19 +268,27 @@ fn a_stream_that_meets_an_open_split_waits_for_it_and_is_installed() {
     assert_eq!(story.restarted, [SPLIT], "{story:?}");
 }
 
-/// The replica stands still at a merge and applies nothing behind it, so it never applies the split.
-/// It waits all the same, for its log may be the second copy that the right half has. Then the
-/// leader has the split open no longer, since the right half has an entry of its own. The last
+/// The replica stands still at a merge and applies nothing behind it, so it never applies the
+/// split. It waits all the same, for its log may be the second copy that the right half has. Then
+/// the leader has the split open no longer, since the right half has an entry of its own. The last
 /// chunk, which the leader sends again, says so, and the same stream is installed. Nothing is on
 /// record here then.
 ///
 /// What closes a split at the leader can leave the leader's list as it is, until the right half has
 /// another entry, and a quiet one has none. So the last chunk goes by what the leader's node has of
 /// the right half as well.
+///
+/// Only the last chunk of the stream that waits says what is open now. One from its middle names
+/// nothing, and neither does the last one of a take that ends before the split. Where these come
+/// late, the stream waits on.
 // D-276
 #[test]
 fn a_replica_that_stands_still_is_installed_once_the_leader_has_the_split_open_no_longer() {
-    for case in [Case::StandsStill, Case::StandsStillListed] {
+    for case in [
+        Case::StandsStill,
+        Case::StandsStillListed,
+        Case::StandsStillCrossed,
+    ] {
         let story = streamed(case);
         let mut looks = vec![vec![(28, 2)]; LOOKS];
         looks.push(vec![]);
