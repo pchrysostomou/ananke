@@ -50390,20 +50390,25 @@ the rebalancer move such replicas, when may the operator stop the node, and what
 which a node leads range 0, and with it does the rebalancer's work.
 
 1. *Lost stores first, then nodes that are to go, then the balance.* A range with two quarantined replicas goes before one
-   with one. Nothing less urgent begins while a quarantined replica waits, except where no node can take its range or its
-   leader has gone silent, since those could hold everything back for good. The five rounds in which a range is left alone,
+   with one. No move that is less urgent begins while a quarantined replica waits, except where no node can take its
+   range or its leader has gone silent, since those could hold everything back for good. The leaders are evened out
+   whatever waits, and a range whose leader is being asked to hand over holds no move back either. The five rounds in which a range is left alone,
    after a move or a hand-over there came to nothing, are such a wait too, since they have an end. A move that hangs, which
    was given up and whose change may go on, holds nothing back, for the range has what it needs: its slot and its place.
    Nor does a replica that leaves a node which is to go: there §7 claims an order and no more.
-2. *A replica that has to go waits for a full node, and not for one that is full with given-up moves alone.*
+2. *A replica that has to go waits for a full node, and not for one that is full with given-up moves alone.* A change
+   that the task found, of the office before it or of an operator, counts as given up too once it has taken as long as
+   the task waits for a move of its own, 2 s, also where a leader still calls it under way. Nothing is said of that.
 3. *A move for the balance gives the lead to no node that is to go.* The leader of a range hands over before its own
    replica is moved. Where nobody else is awake than a voter on a node that is to go, such a move does not begin, and the
    next range is taken: that voter would have to hand the lead on again. Only a leader that has to go itself may hand over
    there.
-4. *`NodeDrained` says that the node is empty.* No descriptor in meta names it, the node itself says that it holds
-   nothing, no move goes to it, and no change of voters is under way that can bring it a replica. It is said once in an
-   office, and again if the node was taken back and is to go again. A new office waits with the word as it does with its
-   moves. A node that is silent is never called empty.
+4. *`NodeDrained` says that the node is empty.* No descriptor in meta names it, the node itself says that it holds nothing, and since the node is to go a leader of every range has answered, or the bound on a move has passed,
+   and none has named a change of voters that can bring it a replica. While a node holds a range that meta does not
+   have, the word waits: that can be the right half of a split, which can vote on the node. The word is said once in an
+   office, and again if the node was taken back and is to go again, or if a replica came to it after the word and has
+   left it. A new office sees no command before it begins, so it waits as long with the word as with its moves. A node
+   that is silent is never called empty.
 5. *A leader of range 0 that can confirm no read still tells a node an address*, where a node's own `meta` task asks and
    the leader has applied a record. Range 0 never changes the address of an id and never gives it to another node, so the
    address is right however old it is. Refused as before: that there is no record, the lookup of a key, and an operator's
@@ -50411,7 +50416,8 @@ which a node leads range 0, and with it does the rebalancer's work.
 6. *A command names the record that it was made for.* The register counts the changes of each node's record. `AddNode`
    and `RemoveNode` carry the count that they replace, 0 for a node that is not in the register, and are refused where it
    is another one. A command whose effect is there already answers as before, so a repeat is no error. The bytes of a
-   command or a record without a count stay as they were and mean "not said" and 1.
+   command or a record without a count stay as they were. They mean "not said", and that the record was changed once,
+   or twice where the node is to go.
 7. *An operator's move to a node that is to go is refused* when it begins. A `RemoveNode` that takes effect after that
    look is not seen: the node gets the replica, and a rebalancer moves it off again and says anew that the node is empty.
 
@@ -50438,12 +50444,18 @@ which a node leads range 0, and with it does the rebalancer's work.
 | check of 1 | `a_range_does_not_wait_while_a_change_of_it_is_in_flight`, `a_range_waits_again_two_rounds_after_a_change_of_it_was_over`, `a_range_waits_whose_move_was_given_up_and_never_became_a_change` | a change in flight counts as waiting; one that was seen once excuses the range for good; its end does not count; a move that was given up excuses the range | 52189844054, 52191031139 |
 | 3 | `a_move_for_the_balance_has_no_node_that_is_to_go_lead` | the lead goes there for the balance; a leader that has to go itself may not hand over there | 52183597798 |
 | 4 | `a_node_that_is_to_go_is_called_empty_once_and_only_when_it_is` | any of the reasons to stay quiet is left out: it is not to go, it is silent, meta names it, it holds one, a move or a change may bring one; it is said twice; it is not said again | 52158726284, 52179995302, 52184489976, 52184761576, 52185168126 |
-| 4 | `a_new_office_waits_with_its_moves_and_its_word_for_the_leader_that_is_silent` | the task begins moves at once; it says the word at once | 52173371962, 52173900933 |
+| 4 | `the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command` | the answers since the office began count; none is waited for; the wait has no bound; it is not begun anew for a node that was taken back | @WORD@ |
+| 4 | `the_word_waits_while_a_node_has_a_range_that_meta_does_not_have` | the leaving node's own answer alone is asked | @WORD@ |
+| 2 | `two_found_moves_that_hang_hold_up_no_replica_that_has_to_go`, `a_change_that_the_task_did_not_ask_for_is_given_up_after_the_patience` | a found change is never given up; only where nobody leads the range; also once it is over; one with other ends has the time of the one before it | @WORD@ |
+| 6 | `a_record_carries_its_count_and_one_from_before_it_has_the_least_that_it_can_have` | an old record of a node that is to go is read as changed once | @WORD@ |
+| 4 | `a_new_office_waits_with_its_moves_and_its_word_for_the_leader_that_is_silent` | the task begins moves at once; it says the word at once | 52173371962, @WORD@ |
 | 5 | `a_range_on_two_lost_stores_gets_a_voter_that_its_leader_has_to_look_up` | the rule is off; "no record" is told; an operator is told; the lookup of a key is; the mark is; a follower tells | 52167515382 |
 | 6 | `a_late_copy_of_a_registration_undoes_no_newer_one` | the count is not compared, for either command; it does not go up | 52167943955, 52185588053 |
 | 6 | `a_registration_without_a_count_...` | a command without a count is taken where the record changed; it is refused where it did not; only older counts are refused | 52167943955, 52185168126, 52185588053 |
 | 6 | `the_root_retains_a_draining_nodes_address_across_restart`, `the_operator_adds_a_node_again_...` | a repeat is refused; the operator's command does not read the record first | 52186220266 |
-| check of 4 | `a_rebalancer_knows_of_a_drain_from_the_second_round_after_its_own_replica` | the first replica of range 0 counts for every node; a third round may still go by what was read before; no time ends it; a replica that says nothing is never asked | 52180601756, 52181097390 |
+| check of 4 | `a_rebalancer_knows_of_a_drain_from_the_second_round_after_its_own_replica` | the first replica of range 0 counts for every node; a third round may still go by what was read before; no time ends it; a replica that says nothing is never asked; one whose node has the office may be behind for 4 s | 52180601756, 52181097390, @CHECK@ |
+| check of 4 | `a_node_is_not_empty_while_it_holds_a_replica_or_a_change_can_bring_one` | the word is judged by what the node holds after its next record; a change that is given up later is not named | @CHECK@ |
+| check of 1 | `a_healthy_replica_does_not_go_before_the_quarantined_one_of_its_range` | the range that moves does not count | @CHECK@ |
 | 7 | `the_root_retains_a_draining_nodes_address_across_restart` | the look is gone | 52179442335 |
 | the entry before, 3 | `a_move_is_refused_while_the_descriptor_is_behind_the_voters` | the leader does not compare them | 52173371962 |
 
@@ -50453,6 +50465,16 @@ green. Rest after the last thing that was done, in the middle and at most: a dra
 and 17.1 s; two lost stores, with 36 ranges, 18.5 and 21.4 s (52187756442); one lost store 18.9 and 28.4 s, with a bound of
 its own of 36 s (52190301989). The check of rule 1 was red on two of these last 1,000 seeds at first, since it called a range
 waiting whose change went on. It lets such a range be now, and on those two seeds ten moves for the balance begin beside one.
+
+**What the checks let pass.** The runs hold the word to what the trace shows at that moment: the node holds nothing, and no
+change of voters that brings it a replica is in flight, however that change ends. They hold a rebalancer to know of the
+command once its own replica of range 0 can no longer be behind: two minimum election timeouts after the command, or after
+its office began. A move of a healthy replica is named where the range that moves has a quarantined one itself. What stays
+open: a rebalancer that goes by an older register within those two timeouts is let pass.
+
+**The rows of the night.** The eight new runs were weighed as the head of `scripts/nightly-shards.txt` asks, each beside the
+sharded sweep on one machine (52225499014). The heaviest shard would have had 13,958.7 CPU seconds with them, so all 497
+rows were divided again by the rule there: every shard has between 11,518.1 and 11,518.8.
 
 **Beside the tree before**, with nobody draining and no lost store, 200 seeds of each of 105 families: 90 have the same trace.
 The other 15 register a node. With the count left out of `AddNode` 14 of them have it too, and the sharded sweep has it once
@@ -50473,8 +50495,18 @@ the same: 31 of the crash seeds 0 to 299 fail with the pin's words (52172311713)
 - Rule 2 has its unit test alone. On a cluster two hanging moves to one node came on 3 of 20 seeds in the run that was
   tried, and there the old rule emptied the node too (52165871843). Two that hang at one leader still hold up the ranges
   that it leads.
-- A change that a leader calls under way for good holds the word back for good. A request for a move that the network
-  holds until after the word is not in any run.
+- A change that a leader calls under way for good holds the word back for good.
+- The word can be false where a leader takes a change after it answered. That is so for a request of an operator that the
+  network holds, and for one that is sent by a rebalancer that does not know yet that its office has ended. Its register
+  can be from before the `RemoveNode`, and a range's leader does not ask the register whether a node is to go. It is so
+  too where the leader that answered was followed by another one and does not know it yet. Check quorum ends the last two
+  within two minimum election timeouts. None of these is in any run.
+- Nothing takes the word back when a replica comes to the node after it. The trace shows that by a second word alone, once
+  the replica has left. An operator who reads the first one has no sign of it.
+- A node of a build before this one cannot read an `AddNode` or a `RemoveNode` that carries a count. It skips the entry
+  ([ananke#409](https://github.com/pchrysostomou/ananke/issues/409)), so its register stays behind the others', and it
+  cannot read a record that has a count. All voters of range 0 have to run this build before an operator's command is
+  sent.
 - `RemoveNode` of a first node is refused, as Q9 has it. The answer gives no reason.
 
 **SHARD.md**, old and new:
@@ -50482,9 +50514,9 @@ the same: 31 of the crash seeds 0 to 299 fail with the pin's words (52172311713)
 | Where | Old | New |
 |---|---|---|
 | §4 | nothing on the register's records | the count of a record, what a command names, and what a leader of range 0 tells that can confirm no read |
-| §7, lost stores | quarantined replicas go before any balancing move | also: nothing less urgent begins while one waits for a full node |
+| §7, lost stores | quarantined replicas go before any balancing move | also: no move that is less urgent begins while one waits for a full node |
 | §7, a full node | a replica that has to leave waits while the emptiest node is full | but passes over one that is full with given-up moves alone |
-| §7, add and remove; Q8 | a removed node is drained before it stops | the rebalancer says when it is empty, and of what it never says so |
+| §7, add and remove; Q8 | a removed node is drained before it stops | the rebalancer says when it is empty, what it waits for before that, and of what it never says so |
 | §8, §10 | | `NodeDrained`; `RebalancerIgnoresDrains` and `RebalancerIgnoresQuarantine`; the five new shapes |
 
 ---

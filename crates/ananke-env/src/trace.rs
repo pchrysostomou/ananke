@@ -1756,8 +1756,10 @@ pub enum TraceEvent {
         node: u64,
     },
     /// A rebalancer saw that a node which is to go is empty: no range names it any more, it says
-    /// itself that it holds nothing, and nothing is on its way to it (SHARD.md §7, Q8). An operator
-    /// can stop the node then. It is said once in an office of the rebalancer.
+    /// itself that it holds nothing, and no leader has named a change that can bring it a replica since
+    /// the node is to go (SHARD.md §7, Q8). An operator can stop the node then. It is said once in an
+    /// office, and again if the node was taken back and is to go again, or if a replica came to it after
+    /// the word and has left it.
     // PROPOSED(D-NNN)
     NodeDrained {
         /// The node that is to go.

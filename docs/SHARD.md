@@ -1460,8 +1460,9 @@ every free move slot, in this order:
 
 - A quarantined replica is moved off its node (Q33): first for the ranges with two of
   them, then for those with one.
-  While one waits for a node that is full, nothing less urgent begins, also where a slot is
-  free: it would take the room that the replica waits for (D-NNN). The five rounds in which its
+  While one waits for a node that is full, no move that is less urgent begins, also where a slot is
+  free: it would take the room that the replica waits for (D-NNN). The leaders are evened out all the
+  same, and a range whose leader is being asked to hand over holds no move back. The five rounds in which its
   range is left alone after a move or a hand-over that came to nothing are such a wait too. A move
   that was given up and is not known to have ended holds nothing back: its range has its slot and
   its place already, and nobody knows when it ends.
@@ -1653,8 +1654,9 @@ silently, and is issue #44 (Q33).
 removed by `RemoveNode`, operator writes to range 0 carrying the node's id and address
 (Q8) and the count of the record that they replace (§4); a removed node is drained by moves before it stops. The rebalancer says once in its office
 that the node is empty (`NodeDrained`, D-NNN): no descriptor in meta names it, it answers that it
-holds nothing, so what was removed there is deleted too, and no change of voters is under way that
-can bring it a replica. Then the operator can stop it. Its record in range 0 stays as it is. A
+holds nothing, so what was removed there is deleted too, and since the node is to go a leader of every
+range has answered, or the bound on a move has passed, and none has named a change of voters that can
+bring it a replica. While a node holds a range that meta does not have, the word waits. Then the operator can stop it. Its record in range 0 stays as it is. A
 node that crashes and stays down is not detected in Phase 3: the rebalancer counts it and its
 replicas until an operator removes it (Q8). Its replicas are then moved off although it is silent,
 and it is never called empty, since it says nothing. A bootstrap node is never removed: range 0
@@ -1731,7 +1733,7 @@ New events:
 | `MetaApplied` | a replica of the meta range applied a `MetaUpdate`, and at bootstrap for range 1's initial record (index 0) | `index`, and per descriptor `range`, `start`, `end`, `generation`, `voters` and the sub-intervals it won |
 | `RebalanceMove` | the rebalancer began a move, saw it done, or gave it up | `range`, `from`, `to`, `phase` |
 | `NodeAdded`, `NodeRemoved` | a replica of range 0 applied an operator's `AddNode` or `RemoveNode` | `node` |
-| `NodeDrained` | the rebalancer saw that a node which is to go is empty: no range names it, it holds nothing, and nothing is on its way to it (§7, Q8; D-NNN). Once in an office, and again if the node was taken back and is to go again | `node` |
+| `NodeDrained` | the rebalancer saw that a node which is to go is empty: no range names it, it holds nothing, and no leader has named a change that can bring it a replica since the node is to go (§7, Q8; D-NNN). It is said once in an office, and again if the node was taken back and is to go again, or if a replica came to it after the word and has left it | `node` |
 | `RangeIdsLeased` | a replica of range 0 applied a refill of a node's block of range ids (§5, Q17) | `node`, `run`, the nonce the refill carried, `first`, `last`, the block's first and last id, and `index` |
 | `ClientSend` | a client sent an operation's request | `client`, `seq`, `range`, `generation`, `to`, and `invoked`, the `seq` of the operation's `ClientInvoke`, which differs from `seq` on a resend after a replica's `RangeMismatch`, and on a get's resend after any (Q10, §9; D-195) |
 | `ClientMismatch` | a client received `RangeMismatch` | `client`, `seq`, `descriptors` as (range, generation, start, end) |
