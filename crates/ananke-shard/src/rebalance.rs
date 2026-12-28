@@ -1131,6 +1131,9 @@ mod tests {
         assert_eq!(begun(&drains), [moves(8, N2, N5)]);
         node(&mut view, N3).reseeded = true;
         assert_eq!(begun(&view), []);
+        let mut one_hangs = view.clone();
+        one_hangs.given_up = [RangeId(2)].into();
+        assert_eq!(begun(&one_hangs), [], "node 4 has room when range 3's ends");
         let mut nowhere = view.clone();
         change(&mut nowhere, 7, |range| {
             range.leftovers = BTreeSet::from([N4, N5])
@@ -1359,6 +1362,12 @@ mod tests {
                 .iter()
                 .all(|action| !matches!(action, Action::Move { to: N4, .. }))
         );
+        // The replicas beside the one on a silent node are evened out all the same. Such a node can
+        // be gone for good before an operator takes it out.
+        let mut view = led(5, 6, |_| N1);
+        node(&mut view, N3).silent = true;
+        let to_empty = |action: &Action| matches!(action, Action::Move { to: N4 | N5, .. });
+        assert!(next(&view).iter().any(to_empty));
     }
 
     #[test]

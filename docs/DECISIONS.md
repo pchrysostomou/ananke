@@ -51776,15 +51776,16 @@ which a node leads range 0, and with it does the rebalancer's work.
 | Rule | Test | Red when | Run |
 |---|---|---|---|
 | 1 | `quarantined_replicas_go_first_then_drains_and_then_the_balance` | drains go before lost stores; the balance goes before drains | 52179995302 |
-| 1 | `while_a_quarantined_replica_waits_nothing_less_urgent_begins` | something less urgent begins; a leader that hangs, or a range that no node can take, holds the rest back | 52159680482, 52179995302, 52181097390 |
+| 1 | `while_a_quarantined_replica_waits_nothing_less_urgent_begins` | something less urgent begins; a leader that hangs, or a range that no node can take, holds the rest back; one move that was given up anywhere lets it begin | 52159680482, 52179995302, 52181097390, @WORD3@ |
 | 1 | `no_replica_goes_where_the_range_is_or_where_it_cannot_stay`, `a_leader_hands_over_before_its_own_replica_goes` | one goes to a node that is to go; to one that lost its store; the replica of a leader is moved | 52179442335 |
 | 2 | `two_moves_that_hang_hold_up_no_replica_that_has_to_go` | every full node is waited for; one with a move that goes on is passed over | 52138990577, 52164872724 |
 | 1 | `the_balance_waits_while_a_quarantined_replica_is_left_alone` | the policy does not hear that a range is left alone after a move; or after a hand-over | 52183597798 |
 | 1 | `the_balance_goes_on_while_the_move_of_a_quarantined_replica_hangs`, `the_balance_goes_on_while_any_other_range_is_left_alone` | a move that was given up and has not ended holds the rest back; a range that is left alone and has no quarantined replica does | 52184068949 |
 | check of 1 | `a_range_does_not_wait_while_a_change_of_it_is_in_flight`, `a_range_waits_again_two_rounds_after_a_change_of_it_was_over`, `a_range_waits_whose_move_was_given_up_and_never_became_a_change` | a change in flight counts as waiting; one that was seen once excuses the range for good; its end does not count; a move that was given up excuses the range | 52189844054, 52191031139 |
 | 3 | `a_range_that_has_a_replica_to_give_away_is_not_taken_for_the_balance`, `the_balance_beside_a_drain_moves_no_replica_twice`, and the shape with a drain and a lost store | the balance takes such a range; it leaves one alone only for a node that is to go; only for a lost store | 52269686771, 52270418475 |
+| 3 | `a_silent_node_is_given_nothing_and_only_a_drain_takes_from_it` | the balance leaves a range alone for a silent node too | @WORD3@ |
 | 3 | `a_move_for_the_balance_has_no_node_that_is_to_go_lead` | a leader that has to go itself may not hand over there | 52183597798 |
-| 4 | `a_node_that_is_to_go_is_called_empty_once_and_only_when_it_is` | any of the reasons to stay quiet is left out: it is not to go, it is silent, meta names it, it holds one, a move or a change may bring one; it is said twice; it is not said again | 52158726284, 52179995302, 52184489976, 52184761576, 52185168126 |
+| 4 | `a_node_that_is_to_go_is_called_empty_once_and_only_when_it_is` | any of the reasons to stay quiet is left out: it is not to go, it is silent, meta names it, it holds one, a move or a change may bring one; it is said twice; it is not said again; nor where all that came was left out by its range before | 52158726284, 52179995302, 52184489976, 52184761576, 52185168126, @WORD3@ |
 | 4 | `the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command` | the answers since the office began count; none is waited for; the wait has no bound; it is not begun anew for a node that was taken back; nor for one whose two commands fell between two rounds | 52236152648, 52251000629, 52252837957, @WORD2@ |
 | 4 | `the_word_goes_by_the_change_that_a_leader_names_beside_a_move_that_the_task_asked_for` | the view alone is asked; a change with no end named does not count; what a leader named is forgotten while it is silent; it is kept for a range that was merged | @WORD2@ |
 | 4 | `the_word_waits_while_a_node_has_a_range_that_meta_does_not_have` | the leaving node's own answer alone is asked | 52236152648 |
@@ -51850,7 +51851,8 @@ where the rejection is dropped: node 4 passed its bound of 38 reads at 12.33 s, 
 - Rule 2 has its unit test alone. On a cluster two hanging moves to one node came on 3 of 20 seeds in the run that was
   tried, and there the old rule emptied the node too (52165871843). Two that hang at one leader still hold up the ranges
   that it leads.
-- A change that a leader calls under way for good holds the word back for good.
+- A change that a leader calls under way for good holds the word back for good, and so does one that a leader named last
+  where the range has no leader any more.
 - The word can be false where a leader takes a change after it answered. That is so for a request that the network
   holds, an operator's or this office's own, and for one that is sent by a rebalancer that does not know yet that its
   office has ended. Its register can be from before the `RemoveNode`, and a range's leader does not ask the register

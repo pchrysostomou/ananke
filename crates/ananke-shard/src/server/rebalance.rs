@@ -295,10 +295,10 @@ impl Memory {
     /// called empty. The word waits as well
     ///
     /// - while a change of voters is under way that can bring the node a replica. That is one that
-    ///   began before the operator's command, or one that this task did not ask for, since it does not
-    ///   know then where the replica goes. What a leader named when it last answered counts by itself.
-    ///   The view has a move that this task asked for in the place of it, and the leader can have taken
-    ///   another one of that range before.
+    ///   began before the operator's command, or one that this task did not ask for, since it does
+    ///   not know then where the replica goes. What a leader named when it last answered counts by
+    ///   itself. The view has a move that this task asked for in the place of it, and the leader
+    ///   can have taken another one of that range before.
     /// - until a leader of every range has answered since this office saw that the node is to go, or
     ///   [`MOVE_BOUND`] has passed since then. A leader that took such a change can be silent, and the
     ///   last that it said can be from before it. An office that is new waits for the same, because it
@@ -1001,6 +1001,11 @@ mod tests {
         assert_eq!(round(&mut memory, others, None, nothing(), true), []);
         // A move that the network had held back brought it a replica after all.
         assert_eq!(round(&mut memory, [1, 2, 4], None, nothing(), true), []);
+        assert_eq!(round(&mut memory, others, None, nothing(), true), [to]);
+        // It brought one of a range that has left the node out again by now, and that is deleted
+        // then.
+        let left_out = Some(holding(&[RANGE]));
+        assert_eq!(round(&mut memory, others, None, left_out, true), []);
         assert_eq!(round(&mut memory, others, None, nothing(), true), [to]);
         assert_eq!(round(&mut memory, others, None, nothing(), false), []);
         assert_eq!(round(&mut memory, others, None, nothing(), true), [to]);
