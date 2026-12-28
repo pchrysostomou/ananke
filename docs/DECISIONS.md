@@ -52015,14 +52015,17 @@ what moved there moved by D-279 alone.
 | a quarantine that a split made, restated at a restart | 313 | 329 |
 | a quarantine that goes down a chain of three splits | 262 | 129, without the votes |
 | a rejection sent back that tells a leader so | 880 | 842 |
-| a range that a split and an install both make | 345 | 200 |
+| a range that a split and an install both make | 345 | 31, in the other order |
 | a crash between the switch of one range and its trace | 12 | 509 |
-| a wedge that the run's true end alone would excuse | 232, 61 | 136, 48 |
+| a wedge that the run's true end alone would excuse | 232, 61 | 80, 4 |
 | a wedged half beside its live sibling | 137 | 48 |
-| a half that answers past the bound of the heal | 229 | 280, 477 |
-| a gap of the timers held by a live install | 16 | 95, 1320 |
+| a half that answers past the bound of the heal | 229 | 280, 780 |
+| a gap of the timers held by a live install | 16 | none |
 | an old descriptor that meta applies after the split's update | 69, 142 | 99, 284 |
 | a stall that older evidence would excuse | 504 | 369 |
+
+The limit of four came after that and moved four of them once more. The table has them as they are with it, by a thousand seeds
+again (run 52350866408). No seed of these has the gap of the timers.
 
 Five pins stand where this entry, D-277 with its new way to add a node and D-280 with its merges had met. They were searched
 for on that tree (runs 52280202849 and 52283930203):
