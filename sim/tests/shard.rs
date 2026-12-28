@@ -39,8 +39,8 @@ use ananke_sim::shard::reached::{Phase, Reached};
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
-    VariantOutcome, assert_decided, lease, lin, node_as_found, raft_as_found, ranges_as_found,
-    seeds, sweep, variant_violation, verdict, write_trace,
+    VariantOutcome, assert_decided, before_due_ticks, lease, lin, node_as_found, raft_as_found,
+    ranges_as_found, seeds, sweep, variant_violation, verdict, write_trace,
 };
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
@@ -1783,7 +1783,7 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
         );
         println!("shard: ClientIgnoresMismatch on seed {seed}: {why:?}");
     }
-    // D-262, D-270, D-278: the pins before these, as they were found.
+    // D-262, D-270, D-278, D-279: the pins before these, as they were found.
     for (seed, words, node, sets) in [
         (12, NO_WRITE_COMPLETED, before_offices(), before_names()),
         (137, LATER_THAN_THE_BOUND, before_offices(), before_names()),
@@ -1798,7 +1798,7 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
         let found = shard::run_to_the_end_with(
             seed,
             shard::Schedule::without_moves(seed),
-            Variants::default(),
+            sets.0,
             node,
             ignores,
         );
@@ -3171,20 +3171,21 @@ fn before_d231() -> Sets {
     (cores, range)
 }
 
-/// The sets of a pin's run whose seed was found after D-252 and before D-262: what D-262 and D-278
-/// changed is off, and nothing else.
-// D-262, D-278
+/// The sets of a pin's run whose seed was found after D-252 and before D-262: what D-262, D-278 and
+/// D-279 changed is off, and nothing else.
+// D-262, D-278, D-279
 fn before_names() -> Sets {
     let range = [RangeVariant::OpenSplitsUnnamed, RangeVariant::TakesInARow];
-    (Variants::default(), RangeVariants::of(&range))
+    let cores = before_due_ticks(Variants::default());
+    (cores, RangeVariants::of(&range))
 }
 
-/// The sets of a pin's run whose seed was found after D-262 and before D-278: what D-278 changed is
-/// off, and nothing else.
-// D-278
+/// The sets of a pin's run whose seed was found after D-262 and before D-278 and D-279, which came
+/// together: what the two changed is off, and nothing else.
+// D-278, D-279
 fn before_takes() -> Sets {
     let range = RangeVariants::of(&[RangeVariant::TakesInARow]);
-    (Variants::default(), range)
+    (before_due_ticks(Variants::default()), range)
 }
 
 /// [`pinned`] with these sets.
@@ -3616,11 +3617,12 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
             !leaves_a_read_no_round_can_confirm(&report),
             "seed {seed} reaches a read no round can confirm again: pin it on its mechanism"
         );
+        let (cores, ranges) = before_names();
         pinned_of(
             seed,
-            Variant::UnconfirmableReadKept,
+            cores.with(Variant::UnconfirmableReadKept),
             NodeVariants::correct(),
-            before_names().1,
+            ranges,
         )
         .check()
         .unwrap_or_else(|why| panic!("seed {seed} has a read to keep again: {why}"));
@@ -6791,7 +6793,7 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
     // D-262: seed 647 as it was found, and the one seed of the first thousand as things stand.
     // D-270: on the node of its time.
     let node = before_offices();
-    a_rejection_sent_back_ends_the_reads_that_wait(647, node, before_names().1, (2, 5, 51));
+    a_rejection_sent_back_ends_the_reads_that_wait(647, node, before_names(), (2, 5, 51));
     assert!(
         first(
             moved_plainly(647, NodeVariants::correct(), RangeVariants::correct()).records(),
@@ -6801,8 +6803,8 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         .is_none(),
         "a placeholder of seed 647 sends a rejection back again: run the pin there (CONTRIBUTING.md)"
     );
-    let (node, ranges) = (NodeVariants::correct(), RangeVariants::correct());
-    a_rejection_sent_back_ends_the_reads_that_wait(880, node, ranges, (3, 4, 2));
+    let node = NodeVariants::correct();
+    a_rejection_sent_back_ends_the_reads_that_wait(880, node, as_it_stands(), (3, 4, 2));
 }
 
 /// A run with these sets, on the schedule whose only move is the plain one.
@@ -6817,17 +6819,18 @@ fn moved_plainly(seed: u64, node: NodeVariants, range: RangeVariants) -> shard::
     )
 }
 
-/// The first half of seed 7745's pin on another seed, with this range set: `holder`'s placeholder sends a rejection
+/// The first half of seed 7745's pin on another seed, with these sets: `holder`'s placeholder sends a rejection
 /// back to `leader`, which drops the reads of `range` that wait, confirms none after that and refuses
 /// the ones that come. Where the node drops the rejection, check 25 names it.
 // D-180, D-252
 fn a_rejection_sent_back_ends_the_reads_that_wait(
     seed: u64,
     node: NodeVariants,
-    ranges: RangeVariants,
+    (cores, ranges): Sets,
     (holder, leader, range): (u64, u64, u64),
 ) {
-    let report = moved_plainly(seed, node, ranges);
+    let schedule = shard::Schedule::moving_plainly(seed);
+    let report = shard::run_with(seed, schedule, cores, node, ranges);
     report.check().unwrap();
     let records = report.records();
     let returned = records
@@ -6912,16 +6915,16 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
     const NEW: u64 = 27;
     /// Range 36's first key, where its node asks the meta range about it.
     const OLD_KEY: &[u8] = b"k02";
-    let on = |node, range| {
+    let on = |cores, node, range| {
         shard::run_with(
             SEED,
             shard::Schedule::moving_plainly(SEED),
-            Variants::default(),
+            cores,
             node,
             range,
         )
     };
-    let ran = |range| on(NodeVariants::correct(), range);
+    let ran = |range| on(Variants::default(), NodeVariants::correct(), range);
     let refused = |event: &TraceEvent| {
         matches!(event, TraceEvent::RaftSnapshotStartOver { server: NODE, range: NEW, reason, .. }
             if *reason == StartOver::Overlaps)
@@ -6957,9 +6960,10 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
     };
     let committed = |event: &TraceEvent| matches!(event, TraceEvent::RaftCommit { range: NEW, .. });
 
-    // D-262, D-270, D-278: both runs as they were found, on the node of their time.
+    // D-262, D-270, D-278, D-279: both runs as they were found, on the node of their time.
     let waits = RangeVariant::ReplicaInTheWayWaits;
-    let found = on(before_offices(), before_names().1.with(waits));
+    let (cores, ranges) = before_names();
+    let found = on(cores, before_offices(), ranges.with(waits));
     let why = found.check().unwrap_err();
     assert!(
         why.contains("no client write to k07 completed after the last heal"),
@@ -7017,7 +7021,7 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
     });
     ran(RangeVariants::correct()).check().unwrap();
 
-    let now = on(before_offices(), before_names().1);
+    let now = on(cores, before_offices(), ranges);
     now.check().unwrap();
     let records = now.records();
     let after = |from: usize, what: &str, is: &dyn Fn(&TraceRecord) -> bool| {

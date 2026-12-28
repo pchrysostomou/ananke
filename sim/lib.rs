@@ -213,6 +213,15 @@ pub fn raft_as_found(variants: impl Into<Variants>) -> Variants {
         .fold(variants.into(), |set, variant| set.with(*variant))
 }
 
+/// The cores of a pin's run whose seed was found before D-279: what D-279 changed is off, and nothing
+/// else. The test files' sets of a later time than [`raft_as_found`]'s take their cores from here.
+// D-279
+#[must_use]
+pub fn before_due_ticks(cores: impl Into<Variants>) -> Variants {
+    let cores = cores.into().with(Variant::ReadsBeforeADueTick);
+    cores.with(Variant::WaitingAnswersDoNotCount)
+}
+
 /// The node's variants that keep it as it was before the decisions that moved the sweeps'
 /// schedules, for the pins whose seeds were found before them ([`node_as_found`]). A decision
 /// that moves schedules, and whose old behaviour is a variant of the node, adds that variant

@@ -90,8 +90,8 @@ use ananke_sim::resets::Resets;
 use ananke_sim::split::crash::crash_splitting;
 use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
-    VariantOutcome, assert_decided, lease, node_as_found, raft_as_found, ranges_as_found, seeds,
-    sweep, tally, variant_violation, verdict, violations, write_trace,
+    VariantOutcome, assert_decided, before_due_ticks, lease, node_as_found, raft_as_found,
+    ranges_as_found, seeds, sweep, tally, variant_violation, verdict, violations, write_trace,
 };
 use ananke_storage::engine::Variant as EngineVariant;
 use ananke_storage::wal;
@@ -219,8 +219,8 @@ fn found_before_d249(
 }
 
 /// The range set of a pin's run whose seed was found after D-252 and before D-262: what D-262 and
-/// D-278 changed is off, and nothing else.
-// D-262, D-278
+/// D-278 changed is off, and nothing else. The cores of such a run are [`before_due_ticks`]'s.
+// D-262, D-278, D-279
 fn ranges_before_names(range: RangeVariants) -> RangeVariants {
     [RangeVariant::OpenSplitsUnnamed, RangeVariant::TakesInARow]
         .iter()
@@ -228,40 +228,36 @@ fn ranges_before_names(range: RangeVariants) -> RangeVariants {
 }
 
 /// [`buggy`] as a seed of it was found before D-262 ([`ranges_before_names`]).
-// D-262
+// D-262, D-279
 fn buggy_before_names(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     raft::run_on_the_node(
         seed,
-        variants,
+        before_due_ticks(variants),
         NodeVariants::correct(),
         ranges_before_names(RangeVariants::correct()),
     )
 }
 
 /// The range set of a pin's run whose seed was found after D-262 and before D-278: what D-278 changed
-/// is off, and nothing else.
-// D-278
+/// is off, and nothing else. The cores of such a run are [`before_due_ticks`]'s, for D-279 came with
+/// D-278.
+// D-278, D-279
 fn ranges_before_takes(range: RangeVariants) -> RangeVariants {
     range.with(RangeVariant::TakesInARow)
 }
 
-/// [`correct`] as a seed of it was found before D-278 ([`ranges_before_takes`]).
-// D-278
+/// [`correct`] as a seed of it was found before D-278 and D-279 ([`ranges_before_takes`]).
+// D-278, D-279
 fn correct_before_takes(seed: u64) -> raft::Report {
-    raft::run_on_the_node(
-        seed,
-        Variants::default(),
-        NodeVariants::correct(),
-        ranges_before_takes(RangeVariants::correct()),
-    )
+    buggy_before_takes(seed, Variants::default())
 }
 
-/// [`buggy`] as a seed of it was found before D-278 ([`ranges_before_takes`]).
-// D-278
+/// [`buggy`] as a seed of it was found before D-278 and D-279 ([`ranges_before_takes`]).
+// D-278, D-279
 fn buggy_before_takes(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     raft::run_on_the_node(
         seed,
-        variants,
+        before_due_ticks(variants),
         NodeVariants::correct(),
         ranges_before_takes(RangeVariants::correct()),
     )
@@ -269,8 +265,9 @@ fn buggy_before_takes(seed: u64, variants: impl Into<Variants>) -> raft::Report 
 
 /// The node on which a pin's seed was found, where a later rule for the stream of a snapshot took the
 /// situation away: a stream ends there with the office of its leader. All else is as it stands, and the
-/// callers give the range set of that time beside it, which has D-278's variant.
-// D-270
+/// callers give the range set of that time beside it, which has D-278's variant, and the cores of that
+/// time ([`before_due_ticks`]).
+// D-270, D-279
 fn before_offices() -> NodeVariants {
     NodeVariants::of(&[NodeVariant::StreamOfOneOffice])
 }
@@ -285,22 +282,22 @@ fn correct_before_offices(seed: u64) -> raft::Report {
 
 /// [`correct`] as a seed of it was found after D-262: on that node ([`before_offices`]), which names
 /// the open splits, and takes its snapshots in a row.
-// D-270, D-278
+// D-270, D-278, D-279
 fn correct_with_names(seed: u64) -> raft::Report {
     raft::run_on_the_node(
         seed,
-        Variants::default(),
+        before_due_ticks(Variants::default()),
         before_offices(),
         ranges_before_takes(RangeVariants::correct()),
     )
 }
 
 /// [`buggy_before_names`] on that node ([`before_offices`]).
-// D-270
+// D-270, D-279
 fn buggy_before_offices(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     raft::run_on_the_node(
         seed,
-        variants,
+        before_due_ticks(variants),
         before_offices(),
         ranges_before_names(RangeVariants::correct()),
     )
@@ -4248,10 +4245,10 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
     // D-215 each brought range 4's split back, and no first generation was applied after it (D-221).
     // D-231 takes that split away again, and D-262 brings it back, and the first generation with it: it
     // is applied at 65 after the split's update. So the seed is one of the pins below.
-    // D-270, D-278: on the node of its time.
+    // D-270, D-278, D-279: on the node of its time.
     let old = raft::run_on_the_node(
         20,
-        Variants::default(),
+        before_due_ticks(Variants::default()),
         before_offices(),
         ranges_before_takes(RangeVariants::of(&[RangeVariant::MetaOverwritesByArrival])),
     )
@@ -4317,12 +4314,12 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
                     }
                     When::BeforeNames => {
                         let ranges = ranges_before_names(RangeVariants::of(&taken));
-                        let cores = Variants::default();
+                        let cores = before_due_ticks(Variants::default());
                         raft::run_on_the_node(seed, cores, before_offices(), ranges).records
                     }
                     When::BeforeOffices => {
                         let ranges = ranges_before_takes(RangeVariants::of(&taken));
-                        let cores = Variants::default();
+                        let cores = before_due_ticks(Variants::default());
                         raft::run_on_the_node(seed, cores, before_offices(), ranges).records
                     }
                     When::Now => node_records(seed, &taken),
@@ -7725,7 +7722,7 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
     let of_its_time = |seed| {
         raft::run_on_the_node(
             seed,
-            Variant::SnapshotWithoutCurrentLast,
+            before_due_ticks(Variant::SnapshotWithoutCurrentLast),
             before_offices(),
             ranges_before_takes(RangeVariants::correct()),
         )
@@ -7801,10 +7798,10 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
 // D-266: under the log's old rule.
 fn a_torn_log_refuses_node_1_whole() {
     let over = |log: fn(u64) -> wal::Variant, node: NodeVariants| {
-        let cores = Variants::from(Variant::SnapshotWithoutCurrentLast);
+        let cores = before_due_ticks(Variant::SnapshotWithoutCurrentLast);
         let ranges = ranges_before_names(RangeVariants::correct());
         let schedule = raft::Schedule::draw_on_the_node(233);
-        // D-270: on the node of its time.
+        // D-270, D-279: on the node of its time.
         let node = node.with(NodeVariant::StreamOfOneOffice);
         raft::run_on_engine(log, Cluster::Node, 233, schedule, cores, node, ranges)
     };
@@ -9943,13 +9940,14 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
         node_as_found(variant),
         ranges_as_found(ranges),
     );
-    // D-262, D-270: seed 504 as it was found, on the node of its time.
+    // D-262, D-270, D-279: seed 504 as it was found, on the node of its time.
     let before = ranges_before_names(ranges);
     let of_its_time = variant.with(NodeVariant::StreamOfOneOffice);
-    is_a_stall_of_k1_that_older_evidence_would_excuse(504, cores, of_its_time, before);
+    let found_cores = before_due_ticks(cores);
+    is_a_stall_of_k1_that_older_evidence_would_excuse(504, found_cores, of_its_time, before);
     is_a_stall_of_k1_that_older_evidence_would_excuse(
         121,
-        cores,
+        found_cores,
         of_its_time,
         ranges_before_takes(ranges),
     );
@@ -9958,10 +9956,20 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
     // D-252: seed 9 leaves k1 so still, but D-249 has a split cut its range.
     // D-262, D-270: and k5 beside it with the names. Both on the node of their time, and the second as
     // things stand too.
-    for (node, ranges, keys) in [
-        (of_its_time, ranges_before_names(ranges), &["k1"][..]),
-        (of_its_time, ranges_before_takes(ranges), &["k1", "k5"]),
-        (variant, ranges, &["k1", "k5"]),
+    for (cores, node, ranges, keys) in [
+        (
+            found_cores,
+            of_its_time,
+            ranges_before_names(ranges),
+            &["k1"][..],
+        ),
+        (
+            found_cores,
+            of_its_time,
+            ranges_before_takes(ranges),
+            &["k1", "k5"],
+        ),
+        (cores, variant, ranges, &["k1", "k5"]),
     ] {
         let nine = raft::run_on_the_node(9, cores, node, ranges);
         assert_eq!(excused_by_older_evidence(&nine), keys, "seed 9");
