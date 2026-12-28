@@ -1,5 +1,5 @@
 //! The clause on what a node does once its replica has gone (`invariants/after_removal.rs`), on lists
-//! written by hand and on drawn ones. Each verdict is compared with the sentence read on the whole list.
+//! written by hand and on drawn ones. Each verdict is compared with that of the plain form.
 // D-NNN
 
 use ananke_env::RangeRemovedCause;
@@ -24,58 +24,11 @@ fn decided(record: &TraceRecord, nanos: u64) -> TraceRecord {
     }
 }
 
-/// The sentence: the first record that says that a node applied an entry or served a read of a range of which it
-/// had no replica when that was decided. It had none if the last word on that before was an end.
-fn plain(records: &[TraceRecord]) -> Option<usize> {
-    let without = |at: usize| {
-        let record = &records[at];
-        let (TraceEvent::RaftApply { server, range, .. }
-        | TraceEvent::RaftRead { server, range, .. }) = &record.event
-        else {
-            return false;
-        };
-        let (mut had, mut has) = (false, true);
-        for before in &records[..at] {
-            let here = before.node == record.node;
-            let begins = match &before.event {
-                TraceEvent::RangeCreated { range: of, .. }
-                | TraceEvent::RaftSnapshot {
-                    range: of,
-                    taken: false,
-                    ..
-                }
-                | TraceEvent::RaftRecovered { range: of, .. } => here && of == range,
-                TraceEvent::RangesRestated { ranges, .. } => here && ranges.contains(range),
-                _ => false,
-            };
-            let ends = match &before.event {
-                TraceEvent::RangeRemoved { range: of, .. } => here && of == range,
-                TraceEvent::RangesRestated { ranges, .. } => here && had && !ranges.contains(range),
-                TraceEvent::RaftRefused { server: of, .. } => had && of == server,
-                _ => false,
-            };
-            had |= begins;
-            let earlier = before.at < record.decided
-                || (before.at == record.decided && record.at == record.decided);
-            if begins && before.decided <= record.decided {
-                has = true;
-            } else if ends && earlier {
-                has = false;
-            }
-        }
-        !has
-    };
-    (0..records.len()).find(|&at| without(at))
-}
-
-/// The clause's verdict on `records`, which is the sentence's.
+/// The clause's verdict on `records`. Its plain form names the same record.
 fn verdict(records: &[TraceRecord]) -> Result<(), String> {
     let mut fold = AfterRemoval::default();
-    let caught = (0..records.len()).find(|&at| {
-        fold.push(&records[at]);
-        fold.verdict().is_err()
-    });
-    assert_eq!(caught, plain(records), "{records:#?}");
+    let wrong = fold.first_wrong(records);
+    assert_eq!(wrong, served_plainly(records), "{records:#?}");
     fold.verdict()
 }
 
@@ -196,9 +149,9 @@ fn an_apply_counts_by_the_moment_at_which_it_was_decided() {
     }
 }
 
-/// Lists that are drawn: the fold says of each what the sentence says, and both answers are frequent.
+/// Lists that are drawn: the fold says of each what the plain form says, and both answers are frequent.
 #[test]
-fn the_clause_agrees_with_the_sentence_on_drawn_lists() {
+fn both_forms_of_the_clause_agree_on_drawn_lists() {
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
     let mut draw = |below: u64| {
         state ^= state << 13;

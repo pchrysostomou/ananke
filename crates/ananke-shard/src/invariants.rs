@@ -154,7 +154,7 @@
 mod after_removal;
 pub mod balance;
 pub mod cap;
-pub use after_removal::AfterRemoval;
+pub use after_removal::{AfterRemoval, served_plainly};
 mod configurations;
 use configurations::{Candidate, Configurations};
 mod durable;
@@ -5125,13 +5125,6 @@ impl Checker {
         self.routes.push(record);
         self.rounds.push(record);
         self.after_removal.push(record);
-    }
-
-    /// The clause on a node without the replica as it stands: how many applies and reads it has judged.
-    // D-NNN
-    #[must_use]
-    pub const fn after_removal(&self) -> &AfterRemoval {
-        &self.after_removal
     }
 
     /// Check 25's fold as it stands (D-223).

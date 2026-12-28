@@ -32,6 +32,9 @@ use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, TraceEvent};
 use ananke_raft::steps::{Map, Set};
 
+mod plain;
+pub use plain::served_plainly;
+
 /// A time in which a node had no replica of a range.
 #[derive(Clone, Copy, Debug)]
 struct Gap {
@@ -61,6 +64,7 @@ pub struct AfterRemoval {
     /// an earlier one.
     gaps: Map<(u64, u64), Vec<Gap>>,
     judged: u64,
+    gone: u64,
     violation: Option<String>,
 }
 
@@ -132,6 +136,7 @@ impl AfterRemoval {
         self.held.entry(node).or_default().remove(&range);
         let gaps = self.gaps.entry((node, range)).or_default();
         if gaps.last().is_none_or(|gap| gap.to.is_some()) {
+            self.gone += 1;
             gaps.push(Gap {
                 from,
                 how,
@@ -155,10 +160,18 @@ impl AfterRemoval {
         });
     }
 
-    /// How many applies and reads it has judged.
+    /// Folds `records` up to the first one that is wrong, and gives back its place, as [`served_plainly`] does.
+    pub fn first_wrong(&mut self, records: &[TraceRecord]) -> Option<usize> {
+        records.iter().position(|record| {
+            self.push(record);
+            self.violation.is_some()
+        })
+    }
+
+    /// How many applies and reads it has judged, and how many replicas had gone.
     #[must_use]
-    pub const fn judged(&self) -> u64 {
-        self.judged
+    pub const fn judged(&self) -> (u64, u64) {
+        (self.judged, self.gone)
     }
 
     /// # Errors
