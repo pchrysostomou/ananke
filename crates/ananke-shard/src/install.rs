@@ -2111,8 +2111,9 @@ impl<E: Environment> Task<E> {
                 return self.retake(range, to);
             }
         };
-        // The last chunk says what is open now, which can be less than when the stream began. A
-        // follower that stands still at a merge waits for that word (`split_first`).
+        // The last chunk says what is open now, as far as this node knows, which can be less than
+        // when the stream began. A follower that stands still at a merge waits for that word
+        // (`split_first`).
         // D-NNN
         if let Message::InstallSnapshot {
             last_index,
@@ -2121,7 +2122,9 @@ impl<E: Environment> Task<E> {
             ..
         } = &mut chunk
         {
-            *open = open_splits::encode(&self.switching.open.up_to(range, *last_index));
+            let mut now = self.switching.open.up_to(range, *last_index);
+            open_splits::retain_open(&mut now, &self.stores, &self.marks);
+            *open = open_splits::encode(&now);
         }
         let encoded = Frame {
             from: self.id,

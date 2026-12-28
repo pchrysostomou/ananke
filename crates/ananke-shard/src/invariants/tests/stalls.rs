@@ -358,6 +358,36 @@ fn a_change_that_is_open_has_the_server_fed() {
     }
 }
 
+/// A leader has not heard that another one leads in a later term, and accepts a change. That opens
+/// none: it feeds nobody, and what the later leader has open stays open.
+#[test]
+fn a_leader_whose_term_is_over_opens_no_change() {
+    let leads = takes(400, 2, 6, 5, "leader");
+    let takes_in = [leads.clone(), accepts(500, 1, &[1, 2, 3])];
+    late_among(
+        &OUTSIDE,
+        &takes_in,
+        after(left_out()),
+        "it takes the server in",
+    );
+    let mut has_it = accepts(500, 2, &[1, 2, 3]);
+    if let TraceEvent::RaftChangeAccepted { term, .. } = &mut has_it.2 {
+        *term = 5;
+    }
+    let of_others = [leads, has_it, accepts(after(1_000), 1, &[1, 2, 5])];
+    late_among(&OUTSIDE, &of_others, after(bound()), "it takes another in");
+    // Its votes came late, and it began to lead after the later one.
+    let late = [
+        takes(300, 2, 6, 5, "leader"),
+        takes(400, 1, 6, 4, "leader"),
+        accepts(500, 1, &[1, 2, 3]),
+    ];
+    late_among(&OUTSIDE, &late, after(left_out()), "its votes came late");
+    // While nobody has led in a later term, its word counts.
+    let first = [takes(400, 1, 6, 4, "leader"), accepts(500, 1, &[1, 2, 3])];
+    late_among(&OUTSIDE, &first, after(bound()), "nobody leads later");
+}
+
 #[test]
 fn each_bound_is_the_time_for_a_leader_and_for_what_only_a_leader_can_do() {
     let raft = RaftConfig::default();

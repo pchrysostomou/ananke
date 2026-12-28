@@ -1095,7 +1095,11 @@ fn an_answer_whose_reads_a_split_came_between_tells_nothing() {
 /// leader, and the node's proof has the index and the term of each (SHARD.md §5). An operator's
 /// read of the same descriptor hears the descriptor and nothing else, which is all that a client
 /// reads out of the answer. Under `OpenSplitsUnnamed` that is all the dropped node hears too.
+///
+/// A split that the leader knows to be closed can still be on record, and the answer leaves it out:
+/// the leader's replica of the right half is past the split's entry.
 // D-262
+// D-NNN: a closed one is not named.
 #[test]
 fn a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not() {
     let unnamed = RangeVariants::of(&[RangeVariant::OpenSplitsUnnamed]);
@@ -1124,7 +1128,22 @@ fn a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not() 
 
             let proof = collected(&env, &host, &mut core, &before, &sock).await;
             let proof = proof.expect("the dropped node gets a proof");
-            assert_eq!((proof.excluded_at, proof.open), (2, named), "{variants}");
+            assert_eq!((proof.excluded_at, &proof.open), (2, &named), "{variants}");
+            let last = splits[1];
+            let (right, _) = (store.open_sibling(KeyPrefix::group(last.right.get())).await)
+                .expect("the right half's store");
+            let right = Arc::new(right);
+            lock(&host.stores).insert(last.right, right.clone());
+            for index in 1..=last.index + 1 {
+                let applied = right.apply(index, WriteBatch::new()).await;
+                applied.expect("the right half applies");
+                let proof = collected(&env, &host, &mut core, &before, &sock).await;
+                let open = proof.expect("the dropped node gets a proof").open;
+                let closed = index > last.index;
+                let still = (named.iter().copied()).filter(|split| !closed || *split != (3, 1));
+                let still: Vec<_> = still.collect();
+                assert_eq!(open, still, "the right half is at {index}, {variants}");
+            }
 
             let operator = request(ASKER, CLIENT, 1, Command::DescribeRange);
             let heard = served(&env, &host, &mut core, 3, operator, &sock).await;

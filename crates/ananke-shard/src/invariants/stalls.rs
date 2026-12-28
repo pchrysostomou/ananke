@@ -15,13 +15,16 @@
 //! a node's word that it leads. That voters stand still themselves is no such fault: a range that has
 //! no leader for that reason is named.
 //!
-//! **A server that its range has left out** gets no snapshot. Its node has to ask the leader about the
-//! replica and to delete it (§7, step 5), which takes longer. The range takes a server in, or has it,
-//! while its descriptor names the server as a voter or a change that is open does. Any other server is
-//! left out: one that was moved away, or one whose change was given up or ended with its leader's
-//! office. The bound that goes by that has its time begun anew each time that this changes. That a
-//! change is open is the one thing here that is read off a leader's own word. A false word can cost a
-//! server that is no voter the shorter of the two bounds, and no voter anything.
+//! **A server that its range has left out** gets no snapshot. Its node has to ask the leader about
+//! the replica and to delete it (§7, step 5), which takes longer. The range takes a server in, or
+//! has it, while its descriptor names the server as a voter or a change that is open does. Any
+//! other server is left out: one that was moved away, or one whose change was given up or ended
+//! with its leader's office. The bound that goes by that has its time begun anew each time that
+//! this changes. That a change is open is the one thing here that is read off a leader's own word,
+//! and the word of a leader counts for nothing once another one has led in a later term. A false
+//! word can ask the shorter bound of a server that is no voter. One that names others, or that
+//! gives the change up, asks the longer one of it and begins its time anew. For a voter no word
+//! changes anything.
 
 use std::time::Duration;
 
@@ -89,6 +92,8 @@ pub(super) struct StallBound {
     open: Map<(u64, u64), Stall>,
     /// The last change of each range, until its leader gives it up or leads no longer.
     changes: Map<u64, Change>,
+    /// The last term in which a server began to lead each range.
+    led: Map<u64, u64>,
     /// The longest that a stall took of its bound, and how many ended.
     ended: (Duration, usize),
     /// The first violation.
@@ -179,10 +184,11 @@ impl StallBound {
         self.time(record, cluster);
     }
 
-    /// A leader's word on a change of its range, or a record that ends the leader's office. A change is
-    /// open from the leader's word that it accepted it. It ends when the leader gives it up, takes
-    /// another role or term, or crashes, and when another server leads in a later term: a leader that
-    /// is cut off or paused says nothing itself. One that is made is in the descriptor.
+    /// A leader's word on a change of its range, or a record that ends the leader's office. A
+    /// change is open from the leader's word that it accepted it. It ends when the leader gives it
+    /// up, takes another role or term, or crashes, and when another server leads in a later term: a
+    /// leader that is cut off or paused says nothing itself. Such a leader can still accept a
+    /// change, which opens none. One that is made is in the descriptor.
     fn changes(&mut self, record: &TraceRecord, on: Option<u64>) {
         match &record.event {
             TraceEvent::RaftChangeAccepted {
@@ -191,7 +197,8 @@ impl StallBound {
                 term,
                 ..
             } => {
-                if let Some(leader) = on {
+                let over = self.led.get(range).is_some_and(|led| led > term);
+                if let Some(leader) = on.filter(|_| !over) {
                     let (term, voters) = (*term, voters.iter().copied().collect());
                     let change = Change {
                         leader,
@@ -211,10 +218,17 @@ impl StallBound {
                 term,
                 role,
                 ..
-            } => self.changes.retain(|of, change| {
-                let later = *role == "leader" && *term > change.term;
-                of != range || (change.leader != *server && !later)
-            }),
+            } => {
+                let leads = *role == "leader";
+                if leads {
+                    let led = self.led.entry(*range).or_default();
+                    *led = (*led).max(*term);
+                }
+                self.changes.retain(|of, change| {
+                    let later = leads && *term > change.term;
+                    of != range || (change.leader != *server && !later)
+                });
+            }
             TraceEvent::NodeCrashed { node } => {
                 self.changes.retain(|_, change| change.leader != id(*node));
             }

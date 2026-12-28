@@ -50358,24 +50358,30 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
 9. **A split of L behind `m` holds the snapshot up only until the new right half has an entry of its own.** A node whose
    log has a split that the stream names as open applies it before the install, since its log may be the second copy
    that the right half has (D-262). A replica that stands still at `m` never applies it, so the install waited for the
-   split and the split for the install, without an end. Now the last chunk of a snapshot says what its sender has open
-   as it sends the chunk, and a replica that stands still goes by that. Its node answers as before that it waits, the
-   sender sends the last chunk again, and once the right half has committed an entry of its own, a majority of its
-   voters have it: the split is named no longer, and the snapshot is let in. The node gets the right half by a snapshot
-   too. To pass the split over at once is not safe: check 26 names it. A replica that does not stand still goes by the
-   names of the first chunk, applies the split and has both halves, as D-262 has it.
+   split and the split for the install, without an end. Now the last chunk of a snapshot says what is open as far as its
+   sender's node knows when it sends the chunk, and a replica that stands still goes by that. The sender's own list is
+   not enough: what closes a split can leave the list as it is until the right half has another entry, and a quiet one
+   has none. So a split is left out as well where the sender's node has the right half past the split's entry, or has
+   left it. Meanwhile the replica's node answers as before that it waits, the sender sends the last chunk again, and
+   once the right half has committed an entry of its own, a majority of its voters have it: the split is named no
+   longer, and the snapshot is let in. The node gets the right half by a snapshot too. To pass the split over at once is
+   not safe: check 26 names it. A replica that does not stand still goes by the names of the first chunk, applies the
+   split and has both halves, as D-262 has it.
 10. **A replica that stands still and that its range has left out is deleted.** A leader takes a server in, the server
    comes to `m` and stands still, and the leader crashes. By rule 5 no joint entry was in the log, so the change ends
    with that leader's office. Nobody has to ask for it again, and then no snapshot comes. The server's node asks about
    the replica as about any other (D-166). But it deleted none that knew of a committed entry which it had not applied,
-   and such a replica knows of `m` for good. Now one that stands still does not wait for what it never applies. A split
-   that the answer names is waited for all the same, as in rule 9, and each answer says anew what is open.
+   and such a replica knows of `m` until its node starts again. Now one that stands still does not wait for what it
+   never applies. A split that the answer names is waited for all the same, and each answer says anew what is open, read
+   as in rule 9.
    This takes longer than a snapshot, and has a bound of its own, `LEFT_OUT_BOUND`, 22 s: ten timeouts for a leader, and
    ten questions, one after each ten timeouts. A server is left out where the descriptor does not name it and no change
    that is open takes it in. The time begins anew when that changes. That a change is open is the one thing here that is
-   read off a leader's word. A false word can ask the shorter bound of a server that is no voter, and changes nothing for
-   a voter. Before the second bound was chosen the deletion was measured: 2.09 s after the crash in the median of 1,000
-   runs and 8.08 s at the longest, which is the fourth question (run 52226776348).
+   read off a leader's word. The word of a leader counts for nothing once another one has led in a later term. A false
+   word can ask the shorter bound of a server that is no voter. One that names others, or that gives the change up, asks
+   the longer one of it and begins its time anew. For a voter no word changes anything. Before the second bound was
+   chosen the deletion was measured: 2.09 s after the crash in the median of 1,000 runs and 8.08 s at the longest, which
+   is the fourth question (run 52226776348).
 
 **What holds each rule.** Each break takes one rule out, and its test is red for the words that name the rule.
 
@@ -50396,10 +50402,10 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
 | 8 | `a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it`, `what_stood_behind_a_stall_applies_once_after_the_snapshot`, `an_install_past_a_stall_takes_back_what_waits_for_the_core_of_r` | the stall ends with the store; no marker; a marker that ends nothing; one for every install; the parked jobs stay; a gap is never told | 52179803853 |
 | 8, an entry that failed | `an_install_between_an_entry_that_failed_and_a_merge_lets_the_range_go_on` | the replica stands still at `m` and not at the entry that failed | 52188956629 |
 | 8, whole nodes | `a_node_without_the_right_range_stands_still_at_the_merge_until_a_snapshot_comes`: when the run ends, the server has applied all that any node had when the last cut ended | the stall ends with the store: "apply of 39 after 34" on seed 614; no marker: "the snapshot at 51 ended the stall, and the server has 51 of the 62 entries", so on 20 of 20 seeds; the two tasks have a table of the last entry begun each | 52179402140; 52179803853; 52188956629 |
-| 9 | `a_replica_that_stands_still_is_installed_once_the_leader_has_the_split_open_no_longer`, `a_replica_that_stands_still_below_a_split_waits_until_the_stream_names_it_no_longer`, `a_stream_that_meets_an_open_split_waits_for_it_and_is_installed` | the last chunk has the first names; the receiver does not go by it; every replica goes by it; the task is not told; the split is passed over | 52190924627 |
+| 9 | `a_replica_that_stands_still_is_installed_once_the_leader_has_the_split_open_no_longer`, `a_replica_that_stands_still_below_a_split_waits_until_the_stream_names_it_no_longer`, `a_stream_that_meets_an_open_split_waits_for_it_and_is_installed` | the last chunk has the first names; the receiver does not go by it; every replica goes by it; the task is not told; the split is passed over; the last chunk goes by the sender's list alone | 52190924627; 52229791945 |
 | 9, whole nodes | `a_split_behind_the_merge_keeps_no_snapshot_from_a_server_that_stands_still` | the last chunk has the first names, and the bound on a stall names the server; the split is passed over: "a right half keeps its majority", on seeds 163, 242, 264 and more of 1,000 | 52224999742 |
-| 10 | `a_replica_that_stands_still_is_deleted_once_no_answer_names_a_split_that_it_holds` | it waits for what it knows to be committed; the split is passed over | 52226776348 |
-| 10, the bound | `a_server_that_its_range_has_left_out_goes_within_a_bound_of_its_own`, `a_change_that_is_open_has_the_server_fed` | one bound for all; no change counts; each end of a change unread; another server's or an earlier leader's word ends one; the time is not begun anew | 52226776348 |
+| 10 | `a_replica_that_stands_still_is_deleted_once_no_answer_names_a_split_that_it_holds`, `a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not` | it waits for what it knows to be committed; the split is passed over; the answer goes by the record alone | 52226776348; 52229791945 |
+| 10, the bound | `a_server_that_its_range_has_left_out_goes_within_a_bound_of_its_own`, `a_change_that_is_open_has_the_server_fed`, `a_leader_whose_term_is_over_opens_no_change` | one bound for all; no change counts; each end of a change unread; another server's or an earlier leader's word ends one; the time is not begun anew; a leader whose term is over opens one; so does one that began to lead after a later one | 52226776348; 52229791945 |
 | 10, whole nodes | `a_server_that_is_left_out_while_it_stands_still_is_removed` | it waits: "its node has not removed it", on 20 of 20 seeds; one bound for all | 52226776348 |
 
 **How long a stall lasts,** in ms, over 1,000 seeds of every run in which one comes about (run 52180308837,
@@ -50468,9 +50474,12 @@ record, 20 of them with a merge (52168351094, 52169104206). So are those of a se
 stays a voter, and of one that was moved out before it and stays outside. Where the operator takes that one into the
 merged range again, all 200 differ: the first other record is the leader's `ProbeReplica`, rule 5 (52170240079,
 52170256987). Rule 8 came later. Of 22,200 runs in 111 families 599 differ from those right before it, and in each a
-replica stood still (52180327511, 52181564307).
+replica stood still (52180327511, 52181564307). Rules 9 and 10 came last. Of the same 22,200 runs two differ, on seeds
+56 and 148 of the sharded scenario, where no replica stands still: the last chunk of a snapshot names fewer open splits
+there than the first (52227257761). With the first names in it none differs (52229133495).
 
-The night's table has rows for the three runs of a stall (52183021427), and its 500 rows are divided again (D-206).
+The night's table has rows for the five runs of a stall (52183021427, 52227670710), and its 502 rows are divided again
+(D-206).
 
 ---
 

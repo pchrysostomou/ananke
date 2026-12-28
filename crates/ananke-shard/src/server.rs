@@ -3350,6 +3350,12 @@ impl<E: Environment> Host for ServerHost<E> {
                 } else {
                     (bytes, open)
                 };
+                // A node whose replica stands still at a merge waits for a split only while the
+                // answer names it.
+                // D-NNN
+                let open = open
+                    .map(|record| open_splits::still_open(record, &self.stores, &self.marks))
+                    .transpose()?;
                 let descriptor = bytes.clone().map(RangeDescriptor::decode).transpose()?;
                 let server = self.id.0;
                 let generation = descriptor.as_ref().map(|d| d.generation);

@@ -50,6 +50,9 @@ enum Case {
     /// The replica stands still at a merge and never applies the split. The leader has it open for
     /// [`LOOKS`] looks.
     StandsStill,
+    /// The same, and the leader's list has the split to the end. After [`LOOKS`] looks the leader's
+    /// own replica of the right half is past the split.
+    StandsStillListed,
     /// It is not applied until the slot has passed on, which another range asks for.
     Asked,
     /// It is applied, and the node knows that it is closed: its replica of the right half has
@@ -115,11 +118,14 @@ fn streamed(case: Case) -> Story {
                 assert!(looks <= 2 * LOOKS, "the stream waits for ever: {story:?}");
                 let (waits, closes) = match case {
                     Case::Waits => (looks <= LOOKS, looks == 1),
-                    Case::StandsStill => (named, looks == LOOKS),
+                    Case::StandsStill | Case::StandsStillListed => (named, looks == LOOKS),
                     Case::Asked => (story.kept.is_none(), false),
                     Case::Closed => (false, false),
                 };
-                if closes {
+                if closes && case == Case::StandsStillListed {
+                    let right = right_at(&env, "/right-there", SPLIT.index + 1).await;
+                    lock(&leader.stores).insert(SPLIT.right, right);
+                } else if closes {
                     leader.switching.open.set(R2, Vec::new());
                 }
                 let (range, from) = (R2, FOLLOWER);
@@ -127,7 +133,7 @@ fn streamed(case: Case) -> Story {
                     SnapJob::SplitFirst {
                         range,
                         from,
-                        stands_still: case == Case::StandsStill,
+                        stands_still: matches!(case, Case::StandsStill | Case::StandsStillListed),
                     }
                 } else {
                     let (repair, held) = (Box::new(r2_repair()), env.decision());
@@ -231,20 +237,26 @@ fn a_stream_that_meets_an_open_split_waits_for_it_and_is_installed() {
 /// leader has the split open no longer, since the right half has an entry of its own. The last
 /// chunk, which the leader sends again, says so, and the same stream is installed. Nothing is on
 /// record here then.
+///
+/// What closes a split at the leader can leave the leader's list as it is, until the right half has
+/// another entry, and a quiet one has none. So the last chunk goes by what the leader's node has of
+/// the right half as well.
 // D-NNN
 #[test]
 fn a_replica_that_stands_still_is_installed_once_the_leader_has_the_split_open_no_longer() {
-    let story = streamed(Case::StandsStill);
-    let mut looks = vec![vec![(28, 2)]; LOOKS];
-    looks.push(vec![]);
-    assert_eq!(story.looks, looks, "{story:?}");
-    let mut told = vec![SnapshotStatus::Waiting; LOOKS];
-    told.push(SnapshotStatus::Installed);
-    assert_eq!(story.told, told, "{story:?}");
-    assert_eq!((story.failed, story.kept), (0, None), "{story:?}");
-    assert!(story.whole, "{story:?}");
-    assert_eq!(story.record, [vec![], vec![]], "{story:?}");
-    assert_eq!(story.restarted, [], "{story:?}");
+    for case in [Case::StandsStill, Case::StandsStillListed] {
+        let story = streamed(case);
+        let mut looks = vec![vec![(28, 2)]; LOOKS];
+        looks.push(vec![]);
+        assert_eq!(story.looks, looks, "{story:?}");
+        let mut told = vec![SnapshotStatus::Waiting; LOOKS];
+        told.push(SnapshotStatus::Installed);
+        assert_eq!(story.told, told, "{story:?}");
+        assert_eq!((story.failed, story.kept), (0, None), "{story:?}");
+        assert!(story.whole, "{story:?}");
+        assert_eq!(story.record, [vec![], vec![]], "{story:?}");
+        assert_eq!(story.restarted, [], "{story:?}");
+    }
 }
 
 /// The node takes one stream at once, and another range asks for the slot while the split is not

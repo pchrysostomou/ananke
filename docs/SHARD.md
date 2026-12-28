@@ -1073,10 +1073,10 @@ committed (RAFT.md §1). It applies its log up to there, and has R, before the s
 installed or the replica deleted. Until then the sender hears that it has to wait. P's log and
 P's voters are not held for any of this. So a node that had `s` does not lose it without
 having R. A replica that stands still at a merge (§6) applies no split behind that. The last
-chunk of a snapshot says what the sender has open when it sends the chunk, and such a replica
-goes by that. It takes the snapshot, or is deleted (§7, step 5), once R has an entry of its
-own, and gets R by a snapshot too (D-NNN). While P's leader has `s` open, P neither merges
-nor is frozen for a merge (§6).
+chunk of a snapshot says what is open as far as the sender's node knows when it sends the
+chunk, and such a replica goes by that. It takes the snapshot, or is deleted (§7, step 5),
+once R has an entry of its own, and gets R by a snapshot too (D-NNN). While P's leader has
+`s` open, P neither merges nor is frozen for a merge (§6).
 
 **A range comes back no older than it left (D-211).** A node that deletes its replica of R
 keeps a *mark* of R: the generation of the descriptor that told it that it was out, and
@@ -1609,7 +1609,8 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    the leader answers once a majority has acknowledged a round that it sent at or after
    the question. Its lease does not answer: a leader whose machine was suspended can
    wake with a lease that is good by its own clock, long after another leader took `s`
-   back, and a deletion cannot be undone (D-211). The answer names X's open splits as well.
+   back, and a deletion cannot be undone (D-211). The answer names X's open splits as well,
+   but for one that the leader's node knows to be closed.
    Where the log of `s` has the entry of one and has not applied it, `s` applies it and asks
    again (§5, D-262). A replica that stands still at a merge (§6) applies nothing more. It is
    deleted whatever it knows to be committed, as soon as an answer names no split that its
