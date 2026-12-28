@@ -1184,6 +1184,8 @@ mod tests {
         let done = || Some(Reply::Outcome(Outcome::Done));
         // Node 4 comes to range 2 at 30 ms, and no move brings it.
         let mut report = crate::shard::run(0);
+        let clock = &report.checked.run;
+        let sent = (clock.node_time(report.admin, sent)).expect("a node of the run");
         let mut records: Vec<TraceRecord> = (1..=BOOTSTRAP)
             .flat_map(|node| {
                 [ROOT_RANGE, META_RANGE, FIRST_RANGE].map(|range| {
@@ -1271,6 +1273,38 @@ mod tests {
                 shape(&[names(&[2])], other).expect_err("the range refused it");
             }
         }
+    }
+
+    /// A change beside a merge has its time from the operator's clock, and the trace has the true one. So it stands
+    /// where that clock showed the time: ahead of what it brought, and behind what was there before it.
+    // D-NNN
+    #[test]
+    fn a_change_beside_a_merge_stands_where_its_operators_clock_showed_the_time() {
+        let records: Vec<TraceRecord> = [10, 25, 30, 60].map(|ms| placeholder(ms, 4, 2)).into();
+        let ms = |ms: u64| Instant::from_nanos(ms * 1_000_000);
+        let stands = |sent: u64, ahead: u64, behind: u64| {
+            let asked = merges::Asked {
+                drawn: merges::Beside {
+                    right: true,
+                    after: Duration::ZERO,
+                    what: merges::What::Change(0),
+                },
+                range: 2,
+                answer: "done",
+                changed: Some(merges::Changed {
+                    sent: ms(sent),
+                    to: 4,
+                    from: admin_addr(80),
+                    heard: vec![Some(Reply::Outcome(Outcome::Done))],
+                }),
+            };
+            let read =
+                |at: Instant| at + Duration::from_millis(ahead) - Duration::from_millis(behind);
+            asked.may_have_taken(&records, read)
+        };
+        assert_eq!(stands(25, 0, 0), Some((ms(25), 2, 4)), "a true clock");
+        assert_eq!(stands(65, 40, 0), Some((ms(25), 2, 4)), "40 ms ahead");
+        assert_eq!(stands(17, 0, 8), Some((ms(25), 2, 4)), "8 ms behind");
     }
 
     /// Both movers of the driver's node set out at once to move range 20 from node 1 to node 4, and nobody answers

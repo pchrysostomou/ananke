@@ -235,7 +235,7 @@ pub struct Asked {
 /// ([`moves::placements_with`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Changed {
-    /// When it went out first.
+    /// When it went out first, on its operator's clock.
     pub sent: Instant,
     /// The node that it brings.
     pub to: u64,
@@ -247,7 +247,8 @@ pub struct Changed {
 
 impl Asked {
     /// The change that this range may have taken: when it went out first, the range, and the node that it
-    /// brings.
+    /// brings. `read` says what the operator's clock showed at a time of the trace. The change has its time from
+    /// that clock, and the answer has the trace's.
     ///
     /// There is none where the range said no: the last answer is a refusal or a mismatch that names the
     /// range, and every request before it was answered too. A server that answers so has taken nothing
@@ -255,8 +256,15 @@ impl Asked {
     /// have been taken. So may one where the network brought a message of the two twice: the second copy of
     /// a request can come when the range is free again, and that of an answer can pass for the next one's.
     // D-NNN
-    pub(crate) fn may_have_taken(&self, records: &[TraceRecord]) -> Option<(Instant, u64, u64)> {
+    pub(crate) fn may_have_taken(
+        &self,
+        records: &[TraceRecord],
+        read: impl Fn(Instant) -> Instant,
+    ) -> Option<(Instant, u64, u64)> {
         let changed = self.changed.as_ref()?;
+        // The request itself is on the trace at the moment that this finds, or behind it.
+        let first = records.partition_point(|record| read(record.at) < changed.sent);
+        let sent = records.get(first).map_or(changed.sent, |record| record.at);
         let names = |one: &Bytes| {
             RangeDescriptor::decode(one.clone()).is_ok_and(|one| one.range.get() == self.range)
         };
@@ -266,13 +274,13 @@ impl Asked {
             _ => false,
         };
         let twice = |record: &TraceRecord| {
-            record.at >= changed.sent
+            record.at >= sent
                 && matches!(&record.event, TraceEvent::MessageDelivered { from, to, dup: true, .. }
                     if [from, to].contains(&&changed.from))
         };
         let answered = changed.heard.iter().all(Option::is_some);
         let took_nothing = refused && answered && !records.iter().any(twice);
-        (!took_nothing).then_some((changed.sent, self.range, changed.to))
+        (!took_nothing).then_some((sent, self.range, changed.to))
     }
 }
 

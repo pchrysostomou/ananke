@@ -4594,7 +4594,11 @@ impl Report {
         // the range refused it.
         let beside = self.driver.beside_merges.iter();
         let changes: Vec<(Instant, u64, u64)> = beside
-            .filter_map(|asked| asked.may_have_taken(self.records()))
+            .filter_map(|asked| {
+                asked.may_have_taken(self.records(), |at| {
+                    (self.checked.run.node_time(self.admin, at)).expect("a node of the run")
+                })
+            })
             .collect();
         moves::placements_with(self.records(), &changes)
             .map_err(|why| format!("seed {seed}: {why}"))?;
