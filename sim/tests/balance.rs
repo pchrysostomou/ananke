@@ -675,8 +675,9 @@ fn a_rebalancer_that_counts_nothing_in_flight_is_caught() {
 }
 
 /// How long after the last fault or change of its nodes the cluster that gets a node and loses one is
-/// balanced. Not measured yet.
-const CLUSTER_BOUND: Duration = Duration::from_secs(30);
+/// balanced. The first phase, in which 144 replicas move, took 42.9 s at the most on four seeds without
+/// faults, and this is a quarter more.
+const CLUSTER_BOUND: Duration = Duration::from_secs(55);
 
 /// How many seeds a run with 118 ranges has: 2 at the gate, 5 in CI, 100 before a merge and 1,000 in the
 /// night. One costs as much as dozens of the other runs here (D-040).
@@ -688,22 +689,42 @@ fn cluster_share() -> u64 {
     }
 }
 
+/// The most memory that this process has had, where the system says it.
+fn most_memory() -> String {
+    let said = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let most = said.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+    most.map_or("no figure", str::trim).to_owned()
+}
+
 /// The runs of a cluster that gets a node and loses one, with `faults` or without. Each is judged where it
 /// was made, and only the verdict is kept: twenty of these traces would fill a machine.
 fn gets_a_node_and_loses_one(faults: bool, count: u64) {
     let runs = sweep(count, |seed| {
         let correct = RangeVariants::correct();
+        let begun = std::time::Instant::now();
         let run = lean(|| cluster::run(seed, faults, correct, CLUSTER_BOUND + REST));
+        let ran = begun.elapsed();
         println!("{}", run.figures());
-        for (name, verdict) in run.verdicts() {
-            if let Err(why) = verdict {
-                let why: String = why.chars().take(900).collect();
-                println!("R {seed} {name}: {why}");
-            }
-        }
-        run.check()?;
+        // Each check is asked once: they cost as much as a small run.
+        let red = |(name, verdict): (_, Result<(), String>)| Some((name, verdict.err()?));
+        let mut red: Vec<(&str, String)> = run.verdicts().into_iter().filter_map(red).collect();
         if run.uniform {
-            run.balanced(CLUSTER_BOUND)?;
+            let unbalanced = run.balanced(CLUSTER_BOUND).err();
+            red.extend(unbalanced.map(|why| ("balance", why)));
+        }
+        println!(
+            "T {seed} ran {ran:.1?}, judged in {:.1?}, the process so far {}",
+            begun.elapsed() - ran,
+            most_memory()
+        );
+        for (name, why) in &red {
+            println!(
+                "R {seed} {name}: {}",
+                why.chars().take(900).collect::<String>()
+            );
+        }
+        if let Some((name, why)) = red.first() {
+            return Err(format!("seed {seed}: {name}: {why}"));
         }
         Ok::<_, String>(())
     });

@@ -722,19 +722,6 @@ impl Run {
         ]
     }
 
-    /// The first of [`verdicts`](Self::verdicts) that fails.
-    ///
-    /// # Errors
-    ///
-    /// That one, with the seed.
-    pub fn check(&self) -> Result<(), String> {
-        let mut verdicts = self.verdicts().into_iter();
-        let failed = verdicts.find_map(|(name, verdict)| Some((name, verdict.err()?)));
-        failed.map_or(Ok(()), |(name, why)| {
-            Err(format!("seed {}: {name}: {why}", self.seed))
-        })
-    }
-
     /// The run's figures in one line, for a measurement.
     #[must_use]
     pub fn figures(&self) -> String {
