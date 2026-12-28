@@ -51906,7 +51906,8 @@ the node, whose host is a stand-in there, it is the time from the end of the row
 sweep was as long as these rows, 69.0 ms at most before (the table below), so no sweep has such a row.
 
 **What it changes on the runs.** 1,000 seeds of each sweep, before (run 52188200120) and after the first rule (52188217347).
-The third figure of one group is with both rules (52233932921). On the node the second rule takes nothing early in these sweeps.
+The third figure of one group is with both rules (52233932921). On the node the second rule took no answer early in the first
+200 seeds of these sweeps.
 A late tick is one that was stepped a tick or more after it was due. The time of a read is its client's, from the question to the answer.
 
 | | one group | node sweep | sharded sweep | membership on the node |

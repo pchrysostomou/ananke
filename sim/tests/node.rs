@@ -7696,6 +7696,7 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
     restarts_onto_a_switch_without_its_repair(
         &buggy_as_found(SEED, Variant::SnapshotWithoutCurrentLast),
         SwitchWithoutRepair {
+            how: "as found",
             server: 2,
             range: 22,
             crashed: 12_789_000_000,
@@ -7709,6 +7710,7 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
     restarts_onto_a_switch_without_its_repair(
         &buggy_before_offices(720, Variant::SnapshotWithoutCurrentLast),
         SwitchWithoutRepair {
+            how: "as found before D-262",
             server: 3,
             range: 6,
             crashed: 14_412_000_000,
@@ -7730,6 +7732,7 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
     restarts_onto_a_switch_without_its_repair(
         &of_its_time(695),
         SwitchWithoutRepair {
+            how: "as found before D-270",
             server: 3,
             range: 38,
             crashed: 18_949_000_000,
@@ -7742,6 +7745,7 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
     restarts_onto_a_switch_without_its_repair(
         &of_its_time(720),
         SwitchWithoutRepair {
+            how: "as found before D-270",
             server: 3,
             range: 3,
             crashed: 14_432_000_000,
@@ -7761,6 +7765,7 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
     restarts_onto_a_switch_without_its_repair(
         &buggy(SEED, Variant::SnapshotWithoutCurrentLast),
         SwitchWithoutRepair {
+            how: "as it stands",
             server: 1,
             range: 30,
             crashed: 12_799_000_000,
@@ -7898,6 +7903,8 @@ fn a_torn_log_refuses_node_1_whole() {
 // D-118
 #[derive(Clone, Copy, Debug)]
 struct SwitchWithoutRepair {
+    /// Which run of the seed it is: one "as found", or the one "as it stands".
+    how: &'static str,
     /// The server, and the range whose switch it is.
     server: u64,
     range: u64,
@@ -7918,6 +7925,7 @@ struct SwitchWithoutRepair {
 fn restarts_onto_a_switch_without_its_repair(report: &raft::Report, pin: SwitchWithoutRepair) {
     let seed = report.seed;
     let SwitchWithoutRepair {
+        how,
         server,
         range,
         crashed,
@@ -7926,10 +7934,12 @@ fn restarts_onto_a_switch_without_its_repair(report: &raft::Report, pin: SwitchW
         unheld,
         others,
     } = pin;
-    let violation = checked(report).expect_err(
-        "the variant's switch is restated as the record says, a taken snapshot and an applied \
-         index past its log",
-    );
+    let Err(violation) = checked(report) else {
+        panic!(
+            "seed {seed}, {how}: the variant's switch is restated as the record says, a taken \
+             snapshot and an applied index past its log, and no check trips"
+        );
+    };
     assert_eq!(mechanism(&violation), "state machine safety", "{violation}");
     assert!(
         violation.contains(&format!(
@@ -9956,42 +9966,49 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
     // D-252: seed 9 leaves k1 so still, but D-249 has a split cut its range.
     // D-262, D-270: and k5 beside it with the names. Both on the node of their time, and the second as
     // things stand too.
-    for (cores, node, ranges, keys) in [
+    for (how, cores, node, ranges, keys) in [
         (
+            "as found before the names",
             found_cores,
             of_its_time,
             ranges_before_names(ranges),
             &["k1"][..],
         ),
         (
+            "as found before D-278",
             found_cores,
             of_its_time,
             ranges_before_takes(ranges),
             &["k1", "k5"],
         ),
-        (cores, variant, ranges, &["k1", "k5"]),
+        ("as it stands", cores, variant, ranges, &["k1", "k5"]),
     ] {
         let nine = raft::run_on_the_node(9, cores, node, ranges);
-        assert_eq!(excused_by_older_evidence(&nine), keys, "seed 9");
+        assert_eq!(excused_by_older_evidence(&nine), keys, "seed 9, {how}");
         assert!(
             !splits_of(&nine, 2).is_empty(),
-            "seed 9 no longer splits range 2: run the pin there (CONTRIBUTING.md)"
+            "seed 9, {how}, no longer splits range 2: run the pin there (CONTRIBUTING.md)"
         );
     }
     // D-262: and seed 504 leaves two other keys so.
     // D-270: on the node of its time, and one of the two as things stand. Seed 121 leaves none now.
-    for (seed, node, keys) in [
-        (145, variant, &[][..]),
-        (121, variant, &[]),
-        (504, of_its_time, &["k3", "k4"]),
-        (504, variant, &["k3"]),
+    for (how, seed, node, keys) in [
+        ("as it stands", 145, variant, &[][..]),
+        ("as it stands", 121, variant, &[]),
+        (
+            "with the streams of its time",
+            504,
+            of_its_time,
+            &["k3", "k4"],
+        ),
+        ("as it stands", 504, variant, &["k3"]),
     ] {
         let now = raft::run_on_the_node(seed, cores, node, ranges);
         assert_eq!(
             excused_by_older_evidence(&now),
             keys,
-            "seed {seed} leaves other keys to a stall that older evidence would excuse on the node as \
-             it stands: where k1 is among them, run the pin there (CONTRIBUTING.md)"
+            "seed {seed}, {how}, leaves other keys to a stall that older evidence would excuse: \
+             where k1 is among them, run the pin there (CONTRIBUTING.md)"
         );
     }
 }
