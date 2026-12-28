@@ -4835,6 +4835,7 @@ pub(crate) mod tests {
             generation,
             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
             state: ananke_env::RangeState::Live,
+            since: 0,
         }
     }
 
@@ -10035,6 +10036,49 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// The range is made here between the two questions of a placeholder's install: the node has a store of
+    /// it, and nothing about it in its table yet. The first question came before that. The second one looks at
+    /// the stores too, so the install is refused, and the node does not make the range a second time.
+    // D-267: the look at the stores by itself.
+    #[test]
+    fn a_placeholders_install_asks_the_stores_too_before_its_switch() {
+        let (sent, trace) = on_a_node(move |env| async move {
+            let left = described(R2, "k0", "k1", 2);
+            let streamed = described(R9, "k1", "k2", 2);
+            let (mut task, store, _local, follower) = task_on(&env, R2, &[left]).await;
+            let source = PathBuf::from("/n1/staging-r9-s3");
+            checkpoint_of(&env, R9, 40, Some(&streamed), &source).await;
+            let install = Install {
+                range: R9,
+                from: FOLLOWER,
+                at: Identity {
+                    term: 2,
+                    last_index: 40,
+                    last_term: 2,
+                    take: TAKE,
+                },
+                source,
+                spans: vec![KeyPrefix::group(R9.get()).span()],
+                repair_in_switch: true,
+                reopens_engine: false,
+                adopted: false,
+            };
+            let sibling = store.open_sibling(KeyPrefix::group(R9.get())).await;
+            let made_here = Arc::new(sibling.expect("it opens").0);
+            let stores = task.stores.clone();
+            *lock(&task.at_the_switch) = Some(Box::pin(async move {
+                lock(&stores).insert(R9, made_here);
+            }));
+            task.install_placeholder(R9, asker(FOLLOWER), install).await;
+            answered(&env, &follower).await
+        });
+        assert_eq!(sent, Some(SnapshotStatus::Overlaps), "the range is here");
+        let made_twice = trace.iter().any(|record| {
+            matches!(&record.event, TraceEvent::RangeCreated { range, .. } if *range == R9.get())
+        });
+        assert!(!made_twice, "the install made nothing");
     }
 
     /// A refused placeholder's install has its node ask about the old replica over that span, at

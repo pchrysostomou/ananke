@@ -39,8 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::{
-    Clock, Either, Environment, Instant, Network, RangeState, RebalancePhase, Socket, TraceEvent,
-    race,
+    Clock, Either, Environment, Instant, Network, RebalancePhase, Socket, TraceEvent, race,
 };
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
@@ -237,15 +236,7 @@ impl Tables {
         // are of one generation, and otherwise the later one is right.
         let mut ranges: BTreeMap<RangeId, RangeDescriptor> = BTreeMap::new();
         for (end, record) in meta::records(engine, &version).await? {
-            let described = RangeDescriptor {
-                range: record.range,
-                start: record.start,
-                end,
-                generation: record.generation,
-                voters: record.voters,
-                // Meta never has a range's state (§7). The range's leader says it.
-                state: RangeState::Live,
-            };
+            let described = record.descriptor(end);
             let held = ranges.get(&described.range);
             if held.is_none_or(|held| held.generation < described.generation) {
                 ranges.insert(described.range, described);
@@ -753,6 +744,7 @@ mod tests {
             generation: 1,
             voters: [1, 2, 3].map(ServerId).to_vec(),
             state: RangeState::Live,
+            since: 0,
         };
         let memory = task.memory.as_mut().expect("an office");
         let now = env.clock().now();

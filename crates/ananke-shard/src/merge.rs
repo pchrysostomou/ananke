@@ -503,17 +503,27 @@ pub fn merge(
             None => MergeEffect::Nothing,
         };
     }
+    MergeEffect::Merges(merged(left, &entry.right, rules))
+}
+
+/// The descriptor of L once it has taken R in: both spans, live, at a generation above both. `left`
+/// is L's at the entry's index and `right` is R's at its freeze. Every replica of L computes the
+/// same one from what the entry and L's state say.
+#[must_use]
+pub fn merged(left: &RangeDescriptor, right: &RangeDescriptor, rules: Rules) -> RangeDescriptor {
     let above = if rules.hold(Rule::HigherGeneration) {
-        left.generation.max(entry.right.generation)
+        left.generation.max(right.generation)
     } else {
         left.generation
     };
-    MergeEffect::Merges(RangeDescriptor {
-        end: entry.right.end.clone(),
+    RangeDescriptor {
+        end: right.end.clone(),
         generation: above + 1,
         state: RangeState::Live,
+        // D-267
+        since: above + 1,
         ..left.clone()
-    })
+    }
 }
 
 /// The state of an R that is frozen at `index` for the attempt `begun` of `left`.

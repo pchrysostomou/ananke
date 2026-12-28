@@ -26,6 +26,7 @@ fn described(generation: u64, voters: [u64; 3]) -> RangeDescriptor {
         generation,
         voters: voters.map(ServerId).to_vec(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 

@@ -49509,7 +49509,7 @@ and let go of its replica 7.9 s after the thaw at the latest. With the old compa
 | an entry's apply | the plain run, `a_range_is_frozen_and_freed_twice_…`; the doubled write | one replica applies while frozen: check 4 |
 | a read's serving | the plain run | R serves reads while frozen: check 9, on 22 of 200 seeds |
 | a change of voters asked for | `a_change_of_ls_voters_is_refused_…`; a replica fed by a snapshot, `…_refuses_a_change_…` | taken in the window; an install that forgets the state |
-| a split at its proposal | the library, `from_the_proposal_of_a_merge_on_no_change_and_no_split_is_taken` | taken: the same test |
+| a split at its proposal | the library, `from_the_proposal_of_a_merge_on_no_change_no_split_and_no_hand_over_is_taken` | taken: the same test |
 | a split at its apply | `a_split_of_r_that_was_taken_before_the_freeze_is_refused_at_its_apply` | it cuts R: the test's words, 20 of 20 seeds |
 | the apply of a change keeps the state | `a_change_of_rs_voters_that_was_taken_before_the_freeze_leaves_r_frozen` | the state is lost: the test's words and check 7, 20 of 20 |
 | the record at a start and after a change | the four `a_node_that_crashes_as_…`; the test above | the state is forgotten, or traced as live: the test's words |
@@ -49846,7 +49846,7 @@ seven shards are the heaviest now, and the table's rule asks for a new division,
 - **A leader that crashes during an attempt.** The runs cut a leader off and crash none; the one shape that starts the
   nodes again does so after the attempt's end. The freeze's own runs crash nodes, but have no coordinator.
 - **A coordinator beside the rest of the node's work.** No sweep asks for a merge, and the nodes of the sweeps have no
-  wait. So no run has an attempt beside a split, a move or the rebalancer.
+  wait. So no run has a coordinator beside a split, a move or the rebalancer.
 - **10,000 seeds have not run.** The bound of 3 s is 0.55 s above the most of 1,000, and one more wait of R's leader
   would be a second.
 - **Two things rest on reading.** A node notes an abort for its answers before it changes the descriptor, and the
@@ -50346,4 +50346,245 @@ The four new tests have their rows in the shard list. Each ran alone at 1,000 se
 
 ---
 
-_Next entry: D-267. Add one before implementing anything not covered above._
+## D-267 — The entry `Merge` makes one range of two on every node, and the coordinator on the left range's leader proposes it (SHARD.md §3, §6, §8, §10; Stage E, M7; after D-191, D-208, D-211, D-249, D-259 to D-262; decided under the owner's delegation)
+
+**Decided 2026-12-27** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+What happens on a node when it comes to `Merge`, the entry at `m` in L's log that takes in R, the range on the right:
+
+- Everything of L before `m` has applied, and the `raft` task holds the node's core of R still. So nobody installs, collects or writes R
+  meanwhile.
+- The node asks what every replica of L answers alike: whether L is in this attempt, whether the R that the entry names fits it, and
+  whether L has R's voters. If not, the attempt ends as an abort.
+- It asks for its own R: whether it is here, frozen by this attempt, with everything applied up to its freeze. If not, nothing is
+  written. The trace says so once, and L stands still before `m` until a snapshot of L has the entry.
+- It writes to the disk that no message may ever make R here again (the mark at *never*).
+- One synced write is the merge: L has both spans, at a generation above both. R's own table goes, and its records of attempts that
+  ended stand under L. No key of a user moves.
+- Then the trace has it, the node's tables change under one lock, whoever waits for R is told of L, and R's core, streams and files go.
+  L's leader tells the meta range.
+- A crash before the write leaves both ranges, and the start comes to the entry again. A crash after it leaves L alone.
+
+**The rules, each with its test and with the break that turns the test red.** T is `server/switch_tests/parked/taken.rs`, P is
+`server/switch_tests/parked.rs`, S `server/merge/start_tests.rs`, M `server/merge/tests.rs`, C `server/merge/coordinate/tests.rs`. The
+breaks were red in runs 52101785687, 52104321282, 52105693239, 52106113489, 52136286329, 52142977211 and 52144754924.
+
+1. The shared checks come first, and one that fails ends the attempt. M `a_merge_that_fails_a_check_ends_its_attempt_as_an_abort_does`;
+   the abort left out, and an abort that the coordinator's list does not get.
+2. The node's own R decides whether the entry applies here. T `a_merge_stands_still_where_the_node_has_not_got_r_as_the_entry_asks`; any
+   R is good enough, and an R whose core is not held.
+3. The mark is raised before the batch. T `a_merge_takes_in_the_range_that_the_node_has_as_the_entry_asks` without the mark; S
+   `a_crash_inside_a_merge_leaves_both_ranges_or_the_merged_one` with the mark after the batch.
+4. One batch, compared on the disk key by key. T, as in 3: R's table left, R's records lost, the index of the merge not written.
+5. The trace says merged, R removed, L's descriptor, applied, with nothing between. T, as in 3.
+6. Who waits for R is told of L when R's core goes: a read, and a write of which no entry can stand at or below the freeze. Of any other
+   write nothing is said: a snapshot can have brought its effect, and a refusal is final. A node can have proposed a write twice, so it
+   asks for both places. T `whoever_waits_for_the_range_that_was_taken_in_is_told_of_the_other`; nobody is told, the wrong write is
+   told, and the last place alone is asked for. `once/model.rs` walks the whole order, which takes five voters:
+   `a_write_that_was_proposed_twice_can_take_effect_by_its_first_entry`.
+7. R's core goes and is not let go. T, as in 3.
+8. A crash at any point. S crashes one of three whole servers at 81 points and inside the last sync, with an R that configuration names
+   and with one that a split made. Breaks: a marked R stays shut at the start; the batch in two.
+9. The meta range has one record over both spans. S; the leader does not tell it.
+10. The merge waits for an install of R that is under way. T `a_merge_waits_for_an_install_of_r_that_has_its_hold`; the question for R's
+    core passes the install. The merge takes R's hold too. Without that every test stays green, since R's core keeps everybody else out.
+11. A key of L or R is in one range of the node's table at every moment. T's runs ask it every 100 µs; two locks with a wait between
+    them, in both orders. With no wait between them they are not seen, for no task runs in between.
+12. It is the replica that stands still at a `Merge`, and not the range. One that comes back after it had left the node applies its own
+    log. P `a_replica_that_comes_back_does_not_stand_where_the_one_before_it_stood`; the store not compared.
+13. An entry before the merge that fails gives its own reason, once, and the merge behind it says nothing. A gap that no failed entry
+    explains is still told. P `a_merge_behind_an_entry_that_failed_leaves_the_reason_to_it`; two breaks.
+14. L stands still up to a marker in the `apply` task's queue, which the `raft` task puts there with the core that an install built. A job
+    that the core before it had named can still wait then, behind another range's long one. What came before that job was dropped, so it
+    would find a gap, and the node would say that it has failed, although nothing is lost. A run of a later piece did so, on 1 of 1,000 seeds. P
+    `a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it`, `an_install_past_a_stall_takes_back_what_waits_for_the_core_of_r`;
+    T `what_stood_behind_a_stall_applies_once_after_the_snapshot`; six breaks, run 52177925419. The runs of whole nodes stay green over
+    1,000 seeds (run 52177285453). They do not show this rule: at 200 seeds they are green too where the two tasks do not share the
+    table of the last entry begun (run 52182714233).
+
+**What else can come between.**
+
+- *L's leader changes between the batch on one node and on another.* Nothing in `take_in` asks who leads: it reads the entry, L's
+  descriptor and configuration, and the node's own R.
+- *The node's replica of L is a learner, or was taken off L.* At `m` L's configuration is plain and has R's voters, or the entry is an
+  abort. So a server that a change took off before `m` is no voter of R either, and one that is taken off after `m` has merged first.
+  One that joins later can get a log with `m` in it and has no R: it stands still, as in rule 2.
+- *A snapshot of L from below `m` comes after `m`.* `Task::finish` compares it with what the store has applied, before it asks for L's
+  hold and again with the hold in hand, and installs nothing. T `a_snapshot_of_l_from_below_the_merge_does_not_undo_it`, at 120 points;
+  without both comparisons L is back below the merge.
+- *The next entry splits the merged range.* Its new range waits in `enter_to_make` until R has left. T
+  `the_merged_range_splits_at_the_next_entry`.
+- *The next attempt takes in the range behind R.* `unpark` hands over what waited, so a second `Merge` in it parks again and asks for
+  its own core. T `the_merged_range_takes_in_the_next_one`; handed over without that, L stands still at it.
+- *The split that made R is open on this node.* The merge's batch takes R off L's record of open splits and off the list that L's
+  streams name (D-262). Else a node that is behind on L applies the split first and makes an R that has ended. T
+  `a_merge_closes_the_split_that_made_the_range_that_it_takes_in`, four breaks, run 52126507944.
+
+**The coordinator.**
+
+- *One function says which rules a node keeps* (`rules_under`): the leader's looks, the coordinator and the apply ask it. A node that
+  broke a rule on one side alone would be caught by the other, and a variant would show nothing. C
+  `a_coordinator_keeps_the_rules_that_its_node_keeps`.
+- *It asks again after a heartbeat's interval*, two ticks, since every message can be lost. At ten ticks one undisturbed attempt of
+  1,000 was given up, at two none (run 52115567415). An operator's request and a frozen range that asks for the abort keep the
+  shortest election timeout: they look meta up again after four asks.
+- *No hand-over on an operator's word* from the proposal of `MergeBegin` on, and none of a frozen range. Each leader that finds the
+  attempt waits from the start, so one hand-over after the other would keep R frozen.
+- *The wait stays at a second* (D-191). From the begin to the proposal of `Merge` it took 105 ms in the median and 265 ms at most in
+  1,000 first merges, and none was given up. With a leader lost and back it was up to 1.02 s, over two leaders, each of which waits its
+  own second (run 52145787801).
+
+**What the checks see.**
+
+- *Check 11* (`invariants/merge/applies.rs`) reads each `RangeMerged`: R was frozen by this attempt where the entry says so, this
+  server's own R had applied up to there (or a snapshot from behind it made that R), the ranges are neighbours, they have the same
+  voters and neither was changing them, and no replica of R ever shows a generation above that of the freeze. A break of each clause
+  turns `a_merge_that_lacks_one_precondition_is_named_by_it_alone` red. A merge that it cannot judge by the run's end is a violation.
+- *The fence* (a clause of check 9, `fence.rs`): a write is `fenced` only behind a merge, and none applies behind one that its client
+  named below the merged generation. Seven breaks, run 52119968072. `sim/merge/late.rs` builds the order: with the fence a late copy's
+  value is written once on 1,000 of 1,000 seeds, without it twice (run 52121130039). A range may refuse so only a key that it serves
+  (check 9): `a_range_refuses_as_from_before_a_merge_only_what_it_serves`.
+- *What the fence stands on*, the generation of the last merge, stays through an attempt and its abort, a freeze and its end, a change
+  of voters and a split: M `since_stays_through_every_later_change_of_a_range`, a break for each, run 52145543555. A write that names a
+  generation between two merges is judged by the second (`a_write_from_between_two_merges_is_judged_by_the_second`).
+
+**Three merges done wrongly** (§10), 1,000 seeds each, run 52131566415. The correct system is green in both shapes.
+
+- (a) `sim/merge/apart.rs`: an operator moves R's replica to a fourth node and asks for the merge. It is refused, with both ranges as
+  they stand. He brings the replica back, R is two generations above L, and the merge is completed. `MergeDivergentReplicas`: check 11
+  at the first merge, on every seed. L goes on only on the node that has both ranges. `MergeTakesLeftGeneration`: check 18 and meta's
+  bound on every seed, check 10 on 288. Meta goes on naming R.
+- (b) `behind.rs`: one replica of R is cut off from before the freeze. The attempt is given up and R is freed.
+  `MergeBeforeRightApplied`: check 11 and the clients' history, on every seed. The server that was behind leads L and answers a read
+  without a write that R had committed. That write's client asks R's leader first: where it drew its first server, ten clients in a row
+  waited for their answer in vain on 1 of 10,000 seeds (2663, run 52224589197).
+
+**Two directed runs** (`sim/merge/after.rs`), R named by the configuration, 1,000 seeds (run 52145787801).
+
+- A node crashes at the merge: before the batch, between the batch and its trace, or after, each on a third of the seeds. It starts with
+  both ranges, or with the merged one alone, leads it, and serves every key.
+- Every node starts again after the merge: none makes R again, and L serves both spans. If a start ignores the mark
+  (`start-ignores-mark`), older checks say so before this test does, on 20 of 20 seeds: election safety on 14, check 20 on 3, leader
+  completeness on 2 and state machine safety on 1 (run 52138490685).
+- *Meta* names L for R's keys within the bound that its other changes have, in both runs: after 690 ms at most.
+
+**Not covered.**
+
+- A replica of L that stands still goes on as a voter, and as a leader it answers nobody. SHARD.md §6 has it answer as a placeholder
+  and grant no vote until a snapshot comes. That is M8a's, with `FreshTake` and `JoinsPastMerge`. So is a bound on the stall, for
+  nothing ends it before.
+- A server that left R while R was frozen, where R is then merged: its replica of R stays (D-208). `collection.rs`
+  `a_replica_of_a_range_that_was_merged_away_without_it_stays_as_yet`. M8a's too.
+- **A record of an open split that nothing on the node ends** (SHARD.md §6, "A limit"). A node that was given P between a split and the
+  right half's first own entry, and holds no replica of that half, refuses every merge of P while it leads. The operator hands the lead
+  to a voter that has the half and asks again: C `a_leader_with_a_record_that_stays_hands_the_lead_to_one_that_takes_the_request`. Where
+  the half has ended in a range that is not P, a node behind on P can make it again, until an install replaces it. A question that ends
+  the record is not built: it would need the half's start key, so new bytes in every split.
+- Shape (a) runs without faults of the network. The sweep with merges (M11) brings them.
+- A node remembers a replica's last 4,096 proposals at most (D-249). A write whose record was dropped for that and that still waits is
+  refused by its last place alone.
+
+**Without a merge nothing changes:** 9,800 runs of 49 families in which nobody asks for one are the same as on the base, record for
+record (runs 52143723710 and 52143745233). The 12 new tests take every seed of their tier; they were weighed (run 52143870080), and the
+night's rows are divided again.
+
+---
+
+## D-268 — After a heal, a range has ten election timeouts of a clock that can win it (issue #401)
+
+**What was wrong.** After the last fault of a simulated run has healed, each range (one Raft group) has to complete a client's
+write within ten maximum election timeouts. That was 2 s of true time, and the run ended 2.2 s after the heal. But a server counts
+its election timeout by its own clock, and on a quarter of the seeds one server's clock runs at a quarter to 35 % of the true
+rate. Such a server needs 0.3 to 0.8 s for a timeout of 100 to 200 ms. Where only it can win, 2 s are worth two to seven elections, and
+two lost messages fail a correct run. Seed 577 of the sharded scenario's plain schedule is such a run. Node 1 has lost its store. Range
+44, which has the key `k02`, was split from range 2, and node 3 has no replica of it yet, because it has not applied the split. Node 2
+leads range 44 and can commit nothing there until node 3 has that replica, and it got it only once range 2 had a leader again. Only
+node 2 can win range 2, and its clock is slow. It stands three times, the network drops a message of the first two elections, and the
+run ends 0.34 s after the third is won.
+
+**What was decided.** Ten timeouts stay the bound. What changes is the clock that measures them.
+1. The bound asks for a completed write. So at each moment after the heal the time counts by the fastest clock among the servers that
+   could win the range just then with voters that hold a replica of it: a server that is up and may vote, with a majority of such
+   voters whose logs are no more up to date than its own. A voter without a replica may give its vote (D-251), but it acknowledges
+   no entry, so a range can have a leader by that vote and still complete nothing. The majority rule (SHARD.md §8) already says who is
+   up and which voters count, and the same code answers here.
+
+   A right half can lack nothing but such replicas. A node makes its own when it applies the split, and for that it needs the log of the
+   range that was split. So while replicas are all that is missing, the time counts by the servers that can win that range, by this
+   same rule, and so on up the line of splits. Once the missing node has that log, it can win that range itself. If its clock is not
+   slow, true time counts from then on, and a defect that keeps only the right half's replica away still fails at 2 s.
+
+   Where one of the servers that can win has no slow clock, true time counts, and the bound is the 2 s that it was. Where all have one,
+   2 s of that clock are at most 8 s. Where nobody can win, true time counts too, but for a right half that waits for its replica
+   (above).
+2. A clock is slow from 500,000 parts per million on. The draw gives 650,000 to 750,000, or 100,000 at most, and with the latter 2 s
+   are still nine timeouts. The rate is the one that the run was started with.
+3. A run that ends after 2.2 s cannot say what happens at 5 s. So the driver goes on in steps of 200 ms, and the clients with it,
+   while the check finds a range late and each range that it finds late has time left by rule 1. If it finds anything of a range
+   without time left, the run ends at once and fails, as before.
+
+So the check asks the same question later. It asks less of such a range in one way: a defect that keeps it silent for longer than
+2 s and for less than its longer bound no longer fails this check. And a range that loses its majority while the run goes on is asked
+nothing any more, as at the end of every run. Every run that failed after 2.2 s either fails still or goes on
+until the range has its write or its time is over. A run that passed after 2.2 s ends there and keeps its trace byte for byte. Nothing
+is drawn, so no schedule moves, and a run that goes on has the old trace as its first part.
+
+**Why not one moment.** Who can win changes after the heal. On seed 577 node 1 finds its loss 88 ms after the heal, so by the trace at
+the heal it could still win range 2. When the run ends node 3 has received the log of that range and could win it as well. Either
+moment gives the wrong clock. Counting moment by moment needs no choice.
+
+**Not chosen.** An excuse for a range whose elections each lost a message, which issue #401 names: it would let a range pass that never
+came back. A longer bound for every run with a slow clock: a broken server that is fast would get 8 s for what it has to do in 2.
+Every voter, with a replica or without, as the majority rule counts them: then a range that waits for a replica has a server that can
+win, and a defect that keeps the replica away gets up to 8 s, although every clock that could bring it is fast.
+
+**Which runs it concerns.** The one-group sweep, the node's and the sharded one draw their clocks with one function (`draw_clocks`)
+and go on through one function (`slow_clock::go_on`). The membership scenario draws rate errors of at most 333 parts per million, and
+the scenario of four ranges on true clocks draws none, so no server there is slow and nothing changes. The lease shapes draw at most 333
+as well.
+
+**What holds it.** `sim/raft/slow_clock.rs` has runs written by hand: a range that only a slow server can win fails after ten
+timeouts of that clock and not before, with a late write and with none; one that a fast server can win, or without a slow clock, fails
+at 2 s, and so does one with a voter that has no replica. A right half that waits for its replica has the longer bound beside a range that
+only a slow server can win, and 2 s beside one that a fast server can win, also when that is the missing node itself. Two splits in a
+row are read one after the other. A range that nobody can win for another reason has true time. A run does not go on for a range that no
+client wrote to since the heal, and it ends with the first range that has no time left. Each of these tests is red without its rule.
+`seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock` holds the driver, and asserts what the seed is about: when
+2 s are over range 44 has a leader and no replica on node 3, which gets it from the third election in range 2. Each sweep prints the
+runs that went on and asserts that they are few.
+
+**Measured on the correct system, seeds 0 to 999.** None of the one-group, the node's and the sharded sweep's runs goes on, and all
+3,000 traces have the hash that they had. On the sharded sweep's plain schedule one run goes on, seed 577, for 0.4 s: its key `k02` is
+written 2.43 s after the heal. The other 999 traces of that schedule have the hash that they had, and the first part of 577's is the
+whole trace of before. So a sweep fails if more than two of its runs and one in 250 go on.
+
+**The broken variants are caught as often as before.** Every test of the binaries `raft`, `node` and `shard` ran alone at 1,000 seeds on
+the tree before and on this one, and no rate moved. A run of one variant goes on: `ResetTimerOnAnyRpc` in the one-group scenario, on five
+of 1,000 seeds and on the pinned seed 2605. These six runs end 5.9 to 8.0 s after the heal without a write, and fail by this bound
+itself. The variant is caught on 356 seeds with the rule and without it. `SharedSnapshotDir` on the node
+breaks the write bound on 20 of 100 seeds both times, and `ClientIgnoresMismatch` on 13 of 1,500 uniform seeds of the sharded sweep.
+
+**What it costs.** Only a run with a slow clock is read twice, by the driver and by the check. On two machines, each with the three sweeps
+of before and after in turn at 1,000 seeds, the CPU seconds moved by -0.4 % and -0.9 % in the one-group sweep, by +1.0 % and +1.7 % in the
+node's and by +0.1 % and 0.0 % in the sharded one. This was measured while rule 1 still counted a voter without a replica. The rule is
+read only in a run with a slow clock where a write took longer than 2 s or is missing.
+
+**Not covered.** A learner that has the whole log counts as a server that can win, so a range with a fast one keeps the 2 s although only
+a slow server can win it. A node that got the range that was split by a snapshot from behind the split never applies it, and the right
+half's own leader has to bring the replica (SHARD.md §5). That node has the log, so if its clock is not slow the right half keeps the 2 s,
+although only a slow server may be able to lead it. The timeouts of a slow leader that is in office do not count by its
+clock once another server could win. Two cases get the longer bound although a fast server could bring the write. A fast
+server with a shorter log than the slow one's can be elected by the vote of a voter without a replica, and the slow one
+then acknowledges its entries. And where the node without a replica has the slow clock, got the range that was split by a
+snapshot from behind the split and alone can win it, a fast leader of the right half could bring the replica. A range
+whose clients asked for a write that no leader took is still in no history (issue #197). No run that this bound judges has a merge
+in it, and the reading follows splits alone: behind a merge it would ask the range that has ended for its keys, and count by the
+servers of the range that this one was split from. It has to learn the merge before a sweep has both.
+
+Decided under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+---
+
+_Next entry: D-269. Add one before implementing anything not covered above._

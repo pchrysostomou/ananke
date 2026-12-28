@@ -25,13 +25,14 @@ use ananke_env::{
 };
 use ananke_raft::apply::{SplitRefusal, user_key_of};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::core::Role;
+use ananke_raft::core::{RaftConfig, Role};
 use ananke_raft::queue::Queue;
 use ananke_raft::types::{Index, Term};
 use ananke_raft::{Command, Outcome, Raft, ServerId};
 use bytes::Bytes;
 
 use super::super::{Local, ServerHost, Target, lock, meta_client};
+use super::rules_under;
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::merge::{
@@ -66,15 +67,38 @@ pub fn merge_tick_client(id: ServerId) -> u64 {
 /// An index that no entry has. Asked with it, a range says how it stands while no attempt names it.
 const NO_ATTEMPT: Index = 0;
 
-/// Whether a coordinator completes an attempt. Nothing applies `Merge` yet. So an attempt that could be
-/// completed waits for its bound, and is given up then.
-const COMPLETES: bool = false;
-
 /// How many ticks an operator's request lives, or longer where a coordinator of the node waits longer. The
 /// `merge` task has to find meta's leader for it and then R's. It asks one server after the other, each
 /// for the shortest election timeout, which is ten ticks. In the simulator that took up to six of these
 /// steps, and here are ten.
 const REQUEST_LIVES: u64 = 100;
+
+/// How long the `merge` task waits for an answer until it asks again.
+#[derive(Clone, Copy, Debug)]
+struct Resend {
+    /// For an attempt: a heartbeat's interval, after which a leader sends to a follower again, too. An
+    /// attempt waits for a bounded time and freezes R meanwhile, and each of its messages can be lost. With
+    /// the shortest election timeout here, seven lost messages were enough for an attempt that nothing else
+    /// disturbed to be given up after its wait of ten of these: one of 1,000 of the simulator's runs, on a
+    /// network that loses one message in twenty. An answer that is only slow costs a request more, which
+    /// goes out under the same number.
+    // D-267
+    attempt: Duration,
+    /// For an operator's request and for a frozen range, whose errands have no such bound: the shortest
+    /// election timeout, as the `meta` task does. They look meta up again after a few of these, and a
+    /// leader that needs longer for its answer than those take would never be heard.
+    other: Duration,
+}
+
+impl Resend {
+    fn of(raft: &RaftConfig) -> Self {
+        let ticks = |ticks: u64| Duration::from_nanos(raft.tick_nanos.saturating_mul(ticks));
+        Self {
+            attempt: ticks(raft.heartbeat_ticks),
+            other: ticks(raft.election_ticks.0),
+        }
+    }
+}
 
 /// What a node knows of the merges that it carries out. The tick and the `merge` task share it.
 pub(in crate::server) struct Merges {
@@ -427,12 +451,16 @@ impl State {
         &mut self,
         meta: &[ServerId],
         now: Instant,
-        resend: Duration,
+        resend: Resend,
     ) -> Vec<(ServerId, RangeId, u64, Command)> {
+        let Resend {
+            attempt: soon,
+            other: resend,
+        } = resend;
         let seq = &mut self.seq;
         let mut sends = Vec::new();
         for (name, attempt) in &mut self.attempts {
-            sends.extend(attempt.errand.sends(*name, meta, seq, now, resend));
+            sends.extend(attempt.errand.sends(*name, meta, seq, now, soon));
         }
         for ((left, ..), asked) in &mut self.requests {
             let name = (*left, NO_ATTEMPT);
@@ -455,7 +483,7 @@ impl State {
     ///
     /// Its wait counts from this tick, whether this leader began the attempt or found it. The rules
     /// count the wait of one who began it from the first ask, and that is due in this tick too.
-    fn take_up(&mut self, left: &RangeDescriptor, core: &Raft) {
+    fn take_up(&mut self, left: &RangeDescriptor, core: &Raft, rules: Rules) {
         let RangeState::Merging { right, begun, .. } = left.state else {
             return;
         };
@@ -463,7 +491,7 @@ impl State {
         if self.attempts.contains_key(&name) {
             return;
         }
-        if let Some(coordinator) = Coordinator::of(left, true, self.now, Rules::ALL) {
+        if let Some(coordinator) = Coordinator::of(left, true, self.now, rules) {
             let attempt = Attempt {
                 term: core.term(),
                 coordinator,
@@ -555,10 +583,10 @@ impl Merges {
     /// led in `term`. One that a later tick has asked for again is as good as the later one ([`Asks`]).
     /// One from an earlier office is dropped, and so is one for an act that the last tick did not want.
     ///
-    /// The rule is the same for every entry that the tick proposes: the abort, the `Unfreeze` of a
-    /// frozen range, and also `Merge`, which no coordinator proposes yet. Every request for it that
-    /// counts carries the entry that the last tick wanted. Once the tick asks for the abort in its
-    /// place, no request for `Merge` counts any more.
+    /// The rule is the same for every entry that the tick proposes: `Merge`, the abort and the
+    /// `Unfreeze` of a frozen range. Every request for it that counts carries the entry that the last
+    /// tick wanted. So an attempt has one end: once the tick asks for the abort in the place of
+    /// `Merge`, no request for `Merge` counts any more.
     pub(in crate::server) fn wants(&self, range: RangeId, term: Term, seq: u64) -> bool {
         let state = lock(&self.state);
         let of_a_merge = state.attempts.iter().any(|((left, _), attempt)| {
@@ -651,10 +679,6 @@ impl<E: Environment> ServerHost<E> {
         if !state.running {
             state.running = true;
             self.number_from_the_run(state);
-            let resend = self
-                .raft
-                .tick_nanos
-                .saturating_mul(self.raft.election_ticks.0);
             self.env.spawn(
                 "merge",
                 merge_sender(
@@ -666,7 +690,7 @@ impl<E: Environment> ServerHost<E> {
                     self.initial.clone(),
                     self.merges.clone(),
                     self.local.clone(),
-                    Duration::from_nanos(resend),
+                    Resend::of(&self.raft),
                 ),
             );
         }
@@ -743,7 +767,7 @@ impl<E: Environment> ServerHost<E> {
             (&left, core.changing()),
             (&status.right, status.changing, status.open),
             Some(wait.get()),
-            Rules::ALL,
+            rules_under(self.range_variants),
         )
         .map(Some)
         .map_err(|refusal| match refusal {
@@ -785,7 +809,9 @@ impl<E: Environment> ServerHost<E> {
         for range in cores.ranges().filter(|range| !range.is_system()) {
             if let (Some(core), Some(own)) = (led(range), own(range)) {
                 match own.state {
-                    RangeState::Merging { .. } => state.take_up(&own, core),
+                    RangeState::Merging { .. } => {
+                        state.take_up(&own, core, rules_under(self.range_variants));
+                    }
                     RangeState::Subsumed { .. } => self.thaw(state, &own, core),
                     _ => {}
                 }
@@ -831,6 +857,7 @@ impl<E: Environment> ServerHost<E> {
     /// What comes next for one attempt, by the rules.
     fn go_on(&self, state: &mut State, name: (RangeId, Index), core: &Raft) {
         let (range, now) = (name.0, state.now);
+        let rules = rules_under(self.range_variants);
         let left = lock(&self.descriptors).get(&range).cloned();
         let records = self
             .replica(range)
@@ -839,7 +866,7 @@ impl<E: Environment> ServerHost<E> {
             return;
         };
         for status in std::mem::take(&mut attempt.stands) {
-            attempt.coordinator.heard(&status, &left, Rules::ALL);
+            attempt.coordinator.heard(&status, &left, rules);
         }
         let view = View {
             left: &left,
@@ -850,7 +877,7 @@ impl<E: Environment> ServerHost<E> {
             now,
             bound: self.merges.wait.map(NonZeroU64::get),
         };
-        let acts = attempt.coordinator.next(&view, Rules::ALL);
+        let acts = attempt.coordinator.next(&view, rules);
         let under_way = matches!(left.state, RangeState::Merging { begun, .. } if begun == name.1);
         if !under_way && (attempt.freed || acts.is_empty()) {
             return;
@@ -872,7 +899,7 @@ impl<E: Environment> ServerHost<E> {
                     want = Some(Want::Unfreeze(unfreeze.clone()));
                     None
                 }
-                Act::Merge(entry) => COMPLETES.then(|| Entry::Merge(entry.clone())),
+                Act::Merge(entry) => Some(Entry::Merge(entry.clone())),
                 Act::Abort(entry) => Some(Entry::Abort(entry.clone())),
             };
             if let Some(entry) = proposal {
@@ -908,6 +935,7 @@ impl<E: Environment> ServerHost<E> {
             return;
         };
         let (now, longest) = (state.now, self.raft.election_ticks.1);
+        let rules = rules_under(self.range_variants);
         let mut thaw = state.thaws.remove(&own.range).unwrap_or_else(|| Thaw {
             term: core.term(),
             freeze: own.state.clone(),
@@ -920,21 +948,19 @@ impl<E: Environment> ServerHost<E> {
         });
         let mut wakes = false;
         let bound = self.merges.wait.map_or(longest, NonZeroU64::get);
-        if thaw.records.is_empty()
-            && merge::ask_is_due(thaw.since, thaw.asked, now, bound, Rules::ALL)
-        {
+        if thaw.records.is_empty() && merge::ask_is_due(thaw.since, thaw.asked, now, bound, rules) {
             thaw.asked = Some(now);
             let here = self
                 .replica(RangeId(into))
                 .map(|replica| lock(&replica).given_up.clone())
                 .unwrap_or_default();
-            if merge::unfreeze_on(own, &here, Rules::ALL).is_some() {
+            if merge::unfreeze_on(own, &here, rules).is_some() {
                 thaw.records = here;
             } else {
                 // One that nobody has answered goes on. An answered one begins with meta again, since
                 // the record can have moved with its key since then.
                 thaw.errands.retain(|errand| errand.want.is_some());
-                for key in merge::keys_to_ask(own, Rules::ALL) {
+                for key in merge::keys_to_ask(own, rules) {
                     let key = user_key_of(&key).map(Bytes::copy_from_slice);
                     if key.is_some() && thaw.errands.iter().all(|errand| errand.key != key) {
                         let mut errand = Errand::new(RangeId(into), None, key);
@@ -945,7 +971,7 @@ impl<E: Environment> ServerHost<E> {
                 }
             }
         }
-        if let Some(unfreeze) = merge::unfreeze_on(own, &thaw.records, Rules::ALL)
+        if let Some(unfreeze) = merge::unfreeze_on(own, &thaw.records, rules)
             && !thaw.proposed
         {
             thaw.errands.clear();
@@ -972,7 +998,7 @@ async fn merge_sender<E: Environment>(
     meta: Vec<ServerId>,
     merges: Arc<Merges>,
     local: Queue<Local>,
-    resend: Duration,
+    resend: Resend,
 ) {
     loop {
         let due = lock(&merges.state).due();

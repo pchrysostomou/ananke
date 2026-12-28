@@ -46,7 +46,16 @@ pub struct RangeDescriptor {
     pub voters: Vec<ServerId>,
     /// `Live`, or the state of a merge, with its attempt (§6).
     pub state: RangeState,
+    /// The generation at which the range last gained keys by a merge, or zero if it never did. A
+    /// split leaves it with the left half. A write that names an older generation is refused
+    /// ([`crate::once::is_from_before`]).
+    // D-267
+    pub since: u64,
 }
+
+/// Set in the state's byte of a range that has gained keys by a merge. A build without the fence
+/// refuses such bytes, and does not serve the range without it.
+const FENCED: u8 = 0x80;
 
 const TAG_LIVE: u8 = 0;
 const TAG_MERGING: u8 = 1;
@@ -76,8 +85,10 @@ impl RangeDescriptor {
     /// | voters_len | voters | state`, every integer little-endian. The state is one byte,
     /// and nothing follows it on a live range. On a merging one `right | right_generation |
     /// begun` follows, and on a subsumed one `into | into_start_len | into_start | begun |
-    /// index`.
+    /// index`. A range that has gained keys by a merge has the state's byte marked, and `since`
+    /// between that byte and the state's fields. No other range has a byte of it.
     // D-240: the fields of a merge's states. A live range's bytes are those of Stage C.
+    // D-267: `since`.
     #[must_use]
     pub fn encode(&self) -> Bytes {
         let mut out = BytesMut::with_capacity(64 + self.start.len() + self.end.len());
@@ -91,13 +102,22 @@ impl RangeDescriptor {
         for voter in &self.voters {
             out.put_u64_le(voter.0);
         }
+        let since = self.since;
+        let put_tag = |out: &mut BytesMut, tag: u8| {
+            if since == 0 {
+                out.put_u8(tag);
+            } else {
+                out.put_u8(tag | FENCED);
+                out.put_u64_le(since);
+            }
+        };
         match &self.state {
             RangeState::Merging {
                 right,
                 right_generation,
                 begun,
             } => {
-                out.put_u8(TAG_MERGING);
+                put_tag(&mut out, TAG_MERGING);
                 out.put_u64_le(*right);
                 out.put_u64_le(*right_generation);
                 out.put_u64_le(*begun);
@@ -108,14 +128,14 @@ impl RangeDescriptor {
                 begun,
                 index,
             } => {
-                out.put_u8(TAG_SUBSUMED);
+                put_tag(&mut out, TAG_SUBSUMED);
                 out.put_u64_le(*into);
                 out.put_u32_le(u32::try_from(into_start.len()).expect("a key fits u32"));
                 out.put_slice(into_start);
                 out.put_u64_le(*begun);
                 out.put_u64_le(*index);
             }
-            RangeState::Live => out.put_u8(TAG_LIVE),
+            RangeState::Live => put_tag(&mut out, TAG_LIVE),
             // Live is the worst guess for a state without bytes: a frozen range would serve.
             _ => unreachable!("a range's state that has no bytes"),
         }
@@ -158,7 +178,20 @@ impl RangeDescriptor {
             return Err(bad());
         }
         let voters = (0..n).map(|_| ServerId(bytes.get_u64_le())).collect();
-        let state = match bytes.get_u8() {
+        let tag = bytes.get_u8();
+        let since = if tag & FENCED == 0 {
+            0
+        } else {
+            if bytes.len() < 8 {
+                return Err(bad());
+            }
+            let since = bytes.get_u64_le();
+            if since == 0 {
+                return Err(bad());
+            }
+            since
+        };
+        let state = match tag & !FENCED {
             TAG_LIVE => RangeState::Live,
             TAG_MERGING => {
                 if bytes.len() < 24 {
@@ -199,6 +232,7 @@ impl RangeDescriptor {
             generation,
             voters,
             state,
+            since,
         })
     }
 }
@@ -216,6 +250,7 @@ mod tests {
             generation: 3,
             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
             state: RangeState::Live,
+            since: 0,
         };
         assert_eq!(
             RangeDescriptor::decode(descriptor.encode()).unwrap(),
@@ -238,6 +273,7 @@ mod tests {
             generation: 3,
             voters: vec![ServerId(1), ServerId(9)],
             state,
+            since: 0,
         }
     }
 
@@ -322,5 +358,56 @@ mod tests {
         }
         let unknown = [BEFORE_THE_STATE, b"\x03"].concat();
         assert!(RangeDescriptor::decode(Bytes::from(unknown)).is_err());
+    }
+
+    /// `since` stands behind the state's byte, in every state, and only where a merge has given the
+    /// range keys. Bytes without it read as zero, and are what a range without a merge still has.
+    /// Cut short anywhere it is refused: read as zero, it would let every late copy in.
+    // D-267
+    #[test]
+    fn the_fence_has_bytes_only_after_a_merge_and_a_torn_one_is_refused() {
+        let states = [
+            RangeState::Live,
+            RangeState::Merging {
+                right: 8,
+                right_generation: 2,
+                begun: 40,
+            },
+            RangeState::Subsumed {
+                into: 6,
+                into_start: Bytes::from_static(b"a"),
+                begun: 40,
+                index: 17,
+            },
+        ];
+        for state in states {
+            let old = in_state(state);
+            let fenced = RangeDescriptor {
+                since: 0x0203,
+                ..old.clone()
+            };
+            let (before, whole) = (old.encode(), fenced.encode());
+            assert_eq!(RangeDescriptor::decode(before.clone()).unwrap().since, 0);
+            let (span, state) = before.split_at(BEFORE_THE_STATE.len());
+            let by_hand = [
+                span,
+                &[state[0] | 0x80],
+                b"\x03\x02\0\0\0\0\0\0",
+                &state[1..],
+            ]
+            .concat();
+            assert_eq!(whole, by_hand);
+            assert_eq!(RangeDescriptor::decode(whole.clone()).unwrap(), fenced);
+            for cut in 0..whole.len() {
+                assert!(
+                    RangeDescriptor::decode(whole.slice(..cut)).is_err(),
+                    "{fenced:?} cut at {cut}"
+                );
+            }
+            // No build writes a mark with nothing behind it.
+            let mut none = by_hand;
+            none[span.len() + 1..span.len() + 9].fill(0);
+            assert!(RangeDescriptor::decode(Bytes::from(none)).is_err());
+        }
     }
 }

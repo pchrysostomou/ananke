@@ -4,6 +4,7 @@
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
 use ananke_raft::store::PURPOSE_ABORTS;
 
+use super::super::fence_tests::applier;
 use super::super::tests::{asked_of, led_host};
 use super::super::*;
 use super::{abort_key, state_entry};
@@ -47,6 +48,7 @@ fn here(state: RangeState) -> RangeDescriptor {
         generation: GENERATION,
         voters: voters(),
         state,
+        since: 0,
     }
 }
 
@@ -150,13 +152,19 @@ fn applied(start: Start, entries: &[Merging]) -> Left {
 
 /// [`applied`], for any commands.
 fn applied_commands(start: Start, commands: Vec<Command>) -> Left {
+    let entries = commands.iter().map(|one| Payload::Command(one.encode()));
+    applied_payloads(start, entries.collect())
+}
+
+/// [`applied`], for any entries.
+fn applied_payloads(start: Start, entries: Vec<Payload>) -> Left {
     let mut sim = Sim::new(SimConfig::new(11));
     let node = sim.add_node();
     let env: SimEnv = sim.env(node);
     let out: Arc<Mutex<Option<Left>>> = Arc::default();
     env.clone().spawn("test", {
         let (env, out) = (env.clone(), out.clone());
-        async move { *lock(&out) = Some(run(env, start, commands).await) }
+        async move { *lock(&out) = Some(run(env, start, entries).await) }
     });
     sim.run_for(Duration::from_secs(2));
     let mut left = lock(&out).take().expect("the task comes to its end");
@@ -170,6 +178,7 @@ fn applied_commands(start: Start, commands: Vec<Command>) -> Left {
                 TraceEvent::RangeSubsumed { .. }
                     | TraceEvent::RangeMergeAborted { .. }
                     | TraceEvent::RangeUnfrozen { .. }
+                    | TraceEvent::RangeMergeStalled { .. }
                     | TraceEvent::RangeDescriptor { .. }
                     | TraceEvent::RaftApply { .. }
                     | TraceEvent::RaftServerFailed { .. }
@@ -179,7 +188,7 @@ fn applied_commands(start: Start, commands: Vec<Command>) -> Left {
     left
 }
 
-async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
+async fn run(env: SimEnv, start: Start, payloads: Vec<Payload>) -> Left {
     let range = start.range;
     let prefix = KeyPrefix::group(range.get());
     let (store, _) = RaftStore::open_dir(
@@ -205,16 +214,19 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
         term: 1,
         config: start.at,
     };
+    let replica = Arc::new(Mutex::new(Replica::new()));
     let applier = ServerApplier {
-        failed_merges: Mutex::default(),
+        last_begun: Arc::default(),
         env: env.clone(),
         id: ServerId(1),
         sock: Arc::new(sock),
         stores: Arc::new(Mutex::new([(range, store.clone())].into())),
-        replicas: Arc::default(),
+        replicas: Arc::new(Mutex::new([(range, replica.clone())].into())),
         local: Queue::new(),
         snaps: Queue::new(),
         engine_dir: PathBuf::from("/n1"),
+        base_dir: PathBuf::from("/n1"),
+        placeholders: Arc::default(),
         node_variants: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
         cores: Variants::default(),
@@ -239,11 +251,11 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
         ),
     };
     let entries = (FIRST..)
-        .zip(&commands)
-        .map(|(index, command)| Entry {
+        .zip(payloads)
+        .map(|(index, payload)| Entry {
             term: 1,
             index,
-            payload: Payload::Command(command.encode()),
+            payload,
         })
         .collect();
     applier
@@ -262,7 +274,7 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
     assert_eq!(on_disk, in_the_table, "the table has what the disk has");
     let span = prefix.purpose_span(PURPOSE_ABORTS);
     let version = store.engine().snapshot();
-    let records = store
+    let records: Vec<AbortRecord> = store
         .engine()
         .scan(&span.start[..]..&span.end[..], &version)
         .await
@@ -279,6 +291,11 @@ async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
             }
         })
         .collect();
+    let given_up = lock(&replica).given_up.clone();
+    assert_eq!(
+        given_up, records,
+        "the coordinator's list has what the disk has"
+    );
     Left {
         said: Vec::new(),
         held: on_disk,
@@ -649,11 +666,11 @@ fn a_merge_that_fails_a_check_ends_its_attempt_as_an_abort_does() {
     );
 }
 
-/// Where every check passes the apply fails before it writes anything, and says why: no node can
-/// take a range in yet.
+/// Where every check passes on a node that has no R, L stands still before the entry: nothing is
+/// written, and the trace says so once, also where a second copy stands behind the first.
 // D-260: `Merge` too.
 #[test]
-fn a_merge_that_passes_every_check_is_an_error_and_writes_nothing() {
+fn a_merge_that_passes_every_check_writes_nothing_where_the_node_has_no_r() {
     let taken = RangeDescriptor {
         range: RangeId(OTHER),
         start: user_key(b"k5"),
@@ -666,15 +683,70 @@ fn a_merge_that_passes_every_check_is_an_error_and_writes_nothing() {
             begun: FIRST,
             index: BEGUN,
         },
+        since: 0,
     };
-    let left = applied(Start::at(RangeState::Live), &[begin(), merge(taken, FIRST)]);
-    let stopped = |event: &TraceEvent| {
-        matches!(event, TraceEvent::RaftServerFailed { reason, .. }
-            if reason.contains(&format!("takes in range {OTHER}")))
-    };
-    assert!(left.said.last().is_some_and(stopped), "{:?}", left.said);
+    let entry = || merge(taken.clone(), FIRST);
+    let left = applied(Start::at(RangeState::Live), &[begin(), entry(), entry()]);
+    let mut expected = said(HERE, FIRST, &begin(), Some((None, here(merging(FIRST)))));
+    expected.push(TraceEvent::RangeMergeStalled {
+        range: HERE.get(),
+        right: OTHER,
+        index: FIRST + 1,
+    });
+    assert_eq!(left.said, expected);
     assert_eq!(left.held, Some(here(merging(FIRST))));
     assert_eq!((left.records, left.applied), (Vec::new(), FIRST));
+}
+
+/// By `since` a range refuses every copy of a write from before its last merge (SHARD.md §3). So it stays as
+/// that merge set it through whatever changes the range later: the next attempt and its abort, a
+/// freeze and its end, a change of voters, and a split, whose left half is the range from then on.
+// D-267
+#[test]
+fn since_stays_through_every_later_change_of_a_range() {
+    let merged = |state| RangeDescriptor {
+        since: GENERATION - 1,
+        ..here(state)
+    };
+    let live = merged(RangeState::Live);
+    let plain = Configuration::of(&[1, 2, 4].map(ServerId));
+    let joint = Configuration {
+        new_voters: Some(plain.voters.clone()),
+        ..Configuration::of(&voters())
+    };
+    let moved = RangeDescriptor {
+        generation: GENERATION + 1,
+        voters: plain.voters.clone(),
+        ..live.clone()
+    };
+    let half = RangeDescriptor {
+        generation: GENERATION + 2,
+        end: user_key(b"k3"),
+        ..moved.clone()
+    };
+    let split = Command::Split {
+        key: Bytes::from_static(b"k3"),
+        right: 8,
+    };
+    let entry = |command: Command| Payload::Command(command.encode());
+    let steps = [
+        (entry(begin().command()), merged(merging(FIRST))),
+        (entry(abort(FIRST).command()), live.clone()),
+        (entry(subsume().command()), merged(frozen(FIRST + 2))),
+        (entry(unfreeze(FIRST + 2).command()), live.clone()),
+        (Payload::Config(joint), live.clone()),
+        (Payload::Config(plain), moved),
+        (entry(split), half),
+    ];
+    for (last, (entry, expected)) in steps.iter().enumerate() {
+        let start = Start {
+            held: Some(live.clone()),
+            ..Start::at(RangeState::Live)
+        };
+        let entries = steps[..=last].iter().map(|(entry, _)| entry.clone());
+        let left = applied_payloads(start, entries.collect());
+        assert_eq!(left.held.as_ref(), Some(expected), "after {entry:?}");
+    }
 }
 
 /// The operator's request and the read are no entry of a merge.
@@ -727,10 +799,11 @@ fn begin_of(live: &RangeDescriptor) -> Command {
 }
 
 /// A leader takes no split and no change of its voters from the moment that it has proposed a
-/// `MergeBegin`, though the range is live until the entry applies. It takes them again where the
-/// entry has applied as nothing, and refuses them where the range merges now.
+/// `MergeBegin`, though the range is live until the entry applies, and it hands its lead over to nobody. It
+/// takes them again where the entry has applied as nothing, and refuses them where the range merges now.
+// D-267: a hand-over too.
 #[test]
-fn from_the_proposal_of_a_merge_on_no_change_and_no_split_is_taken() {
+fn from_the_proposal_of_a_merge_on_no_change_no_split_and_no_hand_over_is_taken() {
     let (_sim, host, mut core, live) = led_host();
     let range = live.range;
     let ids = LeaseRecord {
@@ -752,6 +825,7 @@ fn from_the_proposal_of_a_merge_on_no_change_and_no_split_is_taken() {
                 key: Bytes::from_static(b"k5"),
                 right: 0,
             },
+            Command::Transfer { to: 2 },
         ]
         .map(|command| {
             seq += 1;
@@ -763,9 +837,10 @@ fn from_the_proposal_of_a_merge_on_no_change_and_no_split_is_taken() {
             descriptors: vec![own.encode()],
         };
         let not_live = Reply::Outcome(Outcome::Refused(SplitRefusal::NotLive));
-        [mismatch.clone(), mismatch, not_live].map(|reply| (false, Some(reply)))
+        [mismatch.clone(), mismatch.clone(), not_live, mismatch].map(|reply| (false, Some(reply)))
     };
-    let taken = [(true, None), (true, None), (true, None)];
+    let done = Some(Reply::Outcome(Outcome::Done));
+    let taken = [(true, None), (true, None), (true, None), (true, done)];
 
     assert_eq!(ask(&core), taken, "before the merge");
     propose(&host, &mut core, range, begin_of(&live));
@@ -825,13 +900,16 @@ fn a_split_of_a_merging_range_is_refused_at_its_apply() {
     assert_eq!(left.records.len(), 1);
 }
 
-/// The copy of a write whose entry stands in the log, as that of a write which the freeze refused
-/// at its apply, hears nothing in the freeze and nothing after it.
+/// A copy of a write whose entry is on its way hears nothing, whether the range is frozen or free
+/// again: the entry gives the one answer. Once the entry has applied in the freeze, with no effect,
+/// the next copy is answered: by the frozen range's refusal, and in the free one by an entry of its
+/// own.
+// D-267
 #[test]
-fn a_write_that_a_freeze_refused_at_its_apply_is_never_answered_again() {
+fn a_copy_of_a_write_that_a_freeze_refused_is_answered_once_its_entry_has_applied() {
     let (_sim, host, core, live) = led_host();
     let last = core.last_index();
-    let term = core.term_at(last).expect("the log's last entry");
+    let place = (last, core.term_at(last).expect("the log's last entry"));
     let replica = lock(&host.replicas).get(&live.range).cloned();
     let replica = replica.expect("the host's replica");
     for (seq, state) in (0..).zip([frozen(FIRST), RangeState::Live]) {
@@ -842,16 +920,25 @@ fn a_write_that_a_freeze_refused_at_its_apply_is_never_answered_again() {
         lock(&host.descriptors).insert(own.range, own.clone());
         lock(&replica)
             .proposed
-            .insert((1, seq), crate::once::Places::of((last, term)));
-        let put = Command::Put {
-            key: Bytes::from_static(b"k3"),
-            value: Bytes::from_static(b"v"),
+            .insert((1, seq), crate::once::Places::of(place));
+        let ask = || {
+            let put = Command::Put {
+                key: Bytes::from_static(b"k3"),
+                value: Bytes::from_static(b"v"),
+            };
+            asked_of(&host, &core, own.range, seq, put)
         };
-        assert_eq!(
-            asked_of(&host, &core, own.range, seq, put),
-            (false, None),
-            "{own:?}"
-        );
+        assert_eq!(ask(), (false, None), "{own:?}");
+        applier(&host).entry_leaves_record(own.range, place);
+        let refused = Reply::RangeMismatch {
+            descriptors: vec![own.encode()],
+        };
+        let answered = if own.state.is_subsumed() {
+            (false, Some(refused))
+        } else {
+            (true, None)
+        };
+        assert_eq!(ask(), answered, "{own:?}");
     }
 }
 

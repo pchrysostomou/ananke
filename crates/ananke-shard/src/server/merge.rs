@@ -7,12 +7,15 @@
 //! descriptor is a rule of [`crate::merge`]. Here is what a node reads for the rule, and what it
 //! writes and traces for the answer.
 //!
-//! The fifth entry, `Merge`, is not applied yet. No node proposes one.
-// D-259
+//! The fifth entry, `Merge`, takes R in: [`ServerApplier::take_in`]. The coordinator on L's leader
+//! proposes it ([`coordinate`]).
+// D-267
 
+use std::collections::BTreeMap;
 use std::io;
+use std::sync::{Arc, Mutex, Weak};
 
-use ananke_env::{ApplyEffect, Environment, RangeState, TraceEvent};
+use ananke_env::{ApplyEffect, Environment, RangeRemovedCause, RangeState, TraceEvent};
 use ananke_raft::client::Reply;
 use ananke_raft::store::{KeyPrefix, PURPOSE_ABORTS, RaftStore};
 use ananke_raft::types::{Configuration, Index, Term};
@@ -21,13 +24,20 @@ use ananke_storage::WriteBatch;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{ServerApplier, ServerHost, lock, state_descriptor};
+use crate::collection::{Mark, NEVER};
 use crate::descriptor::RangeDescriptor;
-use crate::merge::{self, AbortRecord, Entry, LookAt, MergeEffect, Question, Rules, Standing};
+use crate::install::SnapJob;
+use crate::merge::{
+    self, AbortRecord, Entry, LookAt, MergeEffect, Question, Rule, Rules, Standing,
+};
 use crate::once::{self, Places};
 use crate::open_splits;
 use crate::range::RangeId;
+use crate::range_variant::{RangeVariant, RangeVariants};
 
 pub(super) mod coordinate;
+#[cfg(test)]
+mod start_tests;
 #[cfg(test)]
 mod tests;
 
@@ -76,6 +86,7 @@ fn effect_of(
     at: &Configuration,
     entry: &Entry,
     index: Index,
+    rules: Rules,
 ) -> io::Result<Option<Effect>> {
     let range = held.range.get();
     let aborted = |right, begun, descriptor, record| Effect {
@@ -90,14 +101,14 @@ fn effect_of(
     };
     let effect = match entry {
         Entry::Begin(begin) => {
-            merge::begin(held, at, begin, index, Rules::ALL).map(|descriptor| Effect {
+            merge::begin(held, at, begin, index, rules).map(|descriptor| Effect {
                 descriptor,
                 record: None,
                 deed: None,
             })
         }
         Entry::Subsume(subsume) => {
-            let after = merge::subsume(held, at, subsume, index, Rules::ALL);
+            let after = merge::subsume(held, at, subsume, index, rules);
             after.map(|descriptor| {
                 let deed = TraceEvent::RangeSubsumed {
                     range,
@@ -127,7 +138,7 @@ fn effect_of(
                 index,
             }),
         }),
-        Entry::Merge(entry) => match merge::merge(held, at, entry, Rules::ALL) {
+        Entry::Merge(entry) => match merge::merge(held, at, entry, rules) {
             MergeEffect::Nothing => None,
             // The attempt that ends is the one of L's own state, whatever R the entry names.
             MergeEffect::Aborts(descriptor, record) => match held.state {
@@ -136,15 +147,11 @@ fn effect_of(
                 }
                 _ => None,
             },
-            MergeEffect::Merges(_) => {
-                let right = entry.right.range.get();
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "range {range}: the merge at {index} takes in range {right}, which this node cannot do yet"
-                    ),
-                ));
-            }
+            MergeEffect::Merges(descriptor) => Some(Effect {
+                descriptor,
+                record: None,
+                deed: None,
+            }),
         },
     };
     Ok(effect)
@@ -248,8 +255,9 @@ impl<E: Environment> ServerHost<E> {
         let Command::MergeStatus { left, begun } = command else {
             return None;
         };
+        let rules = rules_under(self.range_variants);
         let mut question = Question::new(*left, *begun, core.term());
-        while let Some(look) = question.next(Some(core.term()), Rules::ALL) {
+        while let Some(look) = question.next(Some(core.term()), rules) {
             match look {
                 LookAt::Freeze => question.saw_freeze(lock(&self.descriptors).get(&range)?),
                 LookAt::Change => question.saw_change(core.changing()),
@@ -312,26 +320,110 @@ impl<E: Environment> ServerHost<E> {
         let own = own.map(RangeDescriptor::decode).transpose()?;
         // Looked at after the trace: a split is on the list before it is traced.
         let open = self.has_a_split_open(range);
+        let rules = rules_under(self.range_variants);
         Ok(own
             .filter(|_| traced)
-            .and_then(|own| question.answer((own, open), Some(question.term), Rules::ALL))
+            .and_then(|own| question.answer((own, open), Some(question.term), rules))
             .map(|status| Standing { status, given_up }))
     }
 }
 
+/// Of each range's replica the last entry that the `apply` task has begun. That task writes it, and
+/// the `raft` task asks it where an install has switched ([`is_past_where_it_stood`]).
+// D-267
+pub(super) type LastBeguns<E> = Arc<Mutex<BTreeMap<RangeId, LastBegun<E>>>>;
+
+/// The last entry that the `apply` task has begun on a replica. The replica has come past it once
+/// its store says so. Until then the entry is under way, or it failed and the trace has the reason.
+// D-267
+pub(super) struct LastBegun<E: Environment> {
+    at: Index,
+    /// Whether it is a `Merge` at which the replica stands still.
+    stands: bool,
+    /// The replica's store: one that comes back after it had left the node has another.
+    of: Weak<RaftStore<E>>,
+}
+
+impl<E: Environment> LastBegun<E> {
+    fn is_of(&self, store: &Arc<RaftStore<E>>) -> bool {
+        Weak::ptr_eq(&self.of, &Arc::downgrade(store))
+    }
+
+    fn is_not_passed(&self, store: &Arc<RaftStore<E>>) -> bool {
+        store.applied() < self.at && self.is_of(store)
+    }
+}
+
+/// Whether this replica of `range` stood still at a `Merge` that its store is past now. Only an
+/// install brings it there.
+// D-267
+pub(super) fn is_past_where_it_stood<E: Environment>(
+    last: &LastBeguns<E>,
+    range: RangeId,
+    store: &Arc<RaftStore<E>>,
+) -> bool {
+    let last = lock(last);
+    last.get(&range)
+        .is_some_and(|last| last.stands && last.is_of(store) && !last.is_not_passed(store))
+}
+
 impl<E: Environment> ServerApplier<E> {
-    /// Whether `range` stands still at a `Merge` that failed here. The `apply` task takes none of
-    /// its entries then: each would only say once more that the one before it is missing. A
-    /// snapshot that has the `Merge` ends that. A take, a compaction record and a collection go on:
+    /// Whether `range` stands still at a `Merge` that this node could not apply, for want of its own
+    /// R or after an error. The `apply` task takes none of its entries then: each would only say once
+    /// more that the one before it is missing. A take, a compaction record and a collection go on:
     /// they apply nothing, and somebody waits for each.
-    // D-260: the entry applies, but for its body.
-    pub(super) fn stands_at_a_merge(&self, range: RangeId, store: &RaftStore<E>) -> bool {
-        let mut failed = lock(&self.failed_merges);
-        let stands = failed.get(&range).is_some_and(|at| store.applied() < *at);
-        if !stands {
-            failed.remove(&range);
-        }
-        stands
+    ///
+    /// A snapshot that has the `Merge` ends that. What was dropped behind the entry until then is
+    /// not lost: the count of the entries handed over moves to the snapshot with the core that the
+    /// switch builds (`Cores::installed`), so every committed entry above it is named once more.
+    ///
+    /// It ends in the order of the jobs, and not when the store is past the entry: at a marker which
+    /// the `raft` task pushes with the core that the switch builds ([`Self::goes_on`]). A job that
+    /// the core before it had named can still wait then, behind a long one of another range. What
+    /// came before that job was dropped, so it would find a gap, and say that an entry is missing.
+    /// Behind the marker a gap is one.
+    ///
+    /// It is the replica that stands still, and not the range. One that comes back to this node
+    /// after it had left it applies what its own log has, from its own snapshot on.
+    // D-267: the entry applies.
+    pub(super) fn stands_at_a_merge(&self, range: RangeId, store: &Arc<RaftStore<E>>) -> bool {
+        let last = lock(&self.last_begun);
+        let last = last.get(&range);
+        last.is_some_and(|last| last.stands && last.is_of(store))
+    }
+
+    /// The marker of an install that brought `range` past the `Merge` at which it stood still
+    /// ([`ApplyWork::PastTheMerge`]). What comes behind it is of the core that the install built.
+    // D-267
+    pub(super) fn goes_on(&self, range: RangeId) {
+        lock(&self.last_begun).remove(&range);
+    }
+
+    /// Whether an entry has failed on this replica of `range`, which never came past it. The trace
+    /// has the reason.
+    // D-267
+    pub(super) fn failed_before(&self, range: RangeId, store: &Arc<RaftStore<E>>) -> bool {
+        let last = lock(&self.last_begun);
+        let last = last.get(&range);
+        last.is_some_and(|last| !last.stands && last.is_not_passed(store))
+    }
+
+    /// The entry at `at` begins on this replica of `range`.
+    // D-267
+    pub(super) fn begins(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
+        self.note(range, at, store, false);
+    }
+
+    /// This replica of `range` stands still at the `Merge` at `at` from here on.
+    // D-267
+    pub(super) fn stands_still_at(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>) {
+        self.note(range, at, store, true);
+    }
+
+    fn note(&self, range: RangeId, at: Index, store: &Arc<RaftStore<E>>, stands: bool) {
+        let of = Arc::downgrade(store);
+        let last = LastBegun { at, stands, of };
+        lock(&self.last_begun).insert(range, last);
     }
 
     /// Applies an entry of a merge on this replica of `range`, at `index`. The rule decides by
@@ -342,8 +434,8 @@ impl<E: Environment> ServerApplier<E> {
     /// neither merges nor splits.
     ///
     /// `Merge` applies as nothing where its attempt has ended, and as an abort where a check fails
-    /// that every replica of L makes alike. Where all pass, this is an error, before anything is
-    /// written: no node can take a range in yet, and none proposes the entry.
+    /// that every replica of L makes alike. Where all pass, R is taken in ([`Self::take_in`]). The
+    /// answer is `None` where this node's own R does not let it: nothing has applied then.
     ///
     /// The caller holds the range against its install ([`hold`](Self::hold)), as for every entry.
     ///
@@ -356,7 +448,8 @@ impl<E: Environment> ServerApplier<E> {
         index: Index,
         entry: &Entry,
         store: &RaftStore<E>,
-    ) -> io::Result<(ApplyEffect, Outcome)> {
+        held_right: bool,
+    ) -> io::Result<Option<(ApplyEffect, Outcome)>> {
         let key = store.prefix().descriptor_key();
         let held = match store.engine().get(&key).await? {
             Some(bytes) => Some(RangeDescriptor::decode(bytes)?),
@@ -367,7 +460,7 @@ impl<E: Environment> ServerApplier<E> {
             .map(|applied| applied.config.clone())
             .unwrap_or_default();
         let effect = match held.filter(|_| !range.is_system()) {
-            Some(held) => effect_of(&held, &at, entry, index)?,
+            Some(held) => effect_of(&held, &at, entry, index, rules_under(self.range_variants))?,
             None => None,
         };
         let Some(Effect {
@@ -377,8 +470,14 @@ impl<E: Environment> ServerApplier<E> {
         }) = effect
         else {
             store.apply(index, WriteBatch::new()).await?;
-            return Ok((ApplyEffect::Refused, Outcome::Swapped(false)));
+            return Ok(Some((ApplyEffect::Refused, Outcome::Swapped(false))));
         };
+        if let (Entry::Merge(merge), None) = (entry, &record) {
+            let took = self
+                .take_in(range, index, merge, descriptor, store, held_right)
+                .await?;
+            return Ok(took.then_some((ApplyEffect::Took, Outcome::Swapped(true))));
+        }
         let mut writes = WriteBatch::new();
         writes.put(key, descriptor.encode());
         if let Some(record) = &record {
@@ -398,6 +497,182 @@ impl<E: Environment> ServerApplier<E> {
             lock(replica).given_up.push(record);
         }
         lock(&self.descriptors).insert(range, descriptor);
-        Ok((ApplyEffect::Took, Outcome::Swapped(true)))
+        Ok(Some((ApplyEffect::Took, Outcome::Swapped(true))))
     }
+
+    /// Takes the range of `entry` into `range` on this node, once the shared checks hold, and says
+    /// whether it did (SHARD.md §6, step 3). `merged` is L's descriptor over both spans.
+    ///
+    /// The node's own R has to be here, frozen by this attempt, with all that it had applied by the
+    /// freeze. `held_right` says that the `raft` task holds R's core for this. Without it nothing is
+    /// taken in, whatever the tables say of R, since an install can have made R since the question.
+    /// L then stays at the entry before, which is traced once, until a snapshot has the entry.
+    ///
+    /// R's hold is asked for with L's in hand, and nobody who has R's waits for L's: an install and
+    /// a deletion of R hold R's core before they ask for its hold, so neither is under way while the
+    /// core is held for this, and an entry of R would be another job of this same task. One that
+    /// makes R holds nothing while it waits (`enter_to_make`), and a placeholder's vote, which waits
+    /// for nobody, has the hold only of a range that the node has not got.
+    ///
+    /// The order is the rule: the mark at *never*, then one synced batch, then the records with
+    /// nothing in between that can wait, then the tables, and last the `snapshot` task's half. A
+    /// crash before the batch leaves R and L as they stood. The mark then says no more than is
+    /// true, for the entry is committed and every replica of L takes R in: a start opens R again,
+    /// since a mark is asked only where a replica is made, and L comes to the entry once more.
+    // D-267
+    async fn take_in(
+        &self,
+        range: RangeId,
+        index: Index,
+        entry: &merge::Merge,
+        merged: RangeDescriptor,
+        store: &RaftStore<E>,
+        held_right: bool,
+    ) -> io::Result<bool> {
+        let right = entry.right.range;
+        let rules = rules_under(self.range_variants);
+        super::install::SwitchOrSplit::left_first(&merged.start, &entry.right.start);
+        let here = lock(&self.stores)
+            .get(&right)
+            .cloned()
+            .filter(|_| held_right);
+        let inside = match &here {
+            Some(_) => Some(self.switching.enter(&self.env, right).await),
+            None => None,
+        };
+        let own = match &here {
+            Some(here) => here
+                .engine()
+                .get(&here.prefix().descriptor_key())
+                .await?
+                .map(RangeDescriptor::decode)
+                .transpose()?
+                .map(|descriptor| merge::Held {
+                    descriptor,
+                    initialised: true,
+                    applied: here.applied(),
+                }),
+            None => None,
+        };
+        let (Some(here), Some(own)) = (
+            here,
+            own.filter(|own| merge::right_is_here(Some(own), entry, rules)),
+        ) else {
+            self.env.trace(TraceEvent::RangeMergeStalled {
+                range: range.get(),
+                right: right.get(),
+                index,
+            });
+            return Ok(false);
+        };
+        let mark = Mark {
+            excluded_at: NEVER,
+            term: here.term(),
+            vote: here.vote(),
+        };
+        self.marks
+            .raise(&self.env, &self.base_dir, right, mark, self.range_variants)
+            .await?;
+        // R's table goes key by key, and the records of its aborts go on under L's keys.
+        let (engine, prefix) = (here.engine(), here.prefix());
+        let aborts = prefix.key(PURPOSE_ABORTS, &[]);
+        let now = engine.snapshot();
+        let span = prefix.span();
+        let mut writes = WriteBatch::new();
+        writes.put(store.prefix().descriptor_key(), merged.encode());
+        writes.put(
+            store.prefix().merged_key(),
+            Bytes::copy_from_slice(&index.to_be_bytes()),
+        );
+        for (key, value) in engine.scan(&span.start[..]..&span.end[..], &now).await? {
+            if key.starts_with(&aborts) {
+                writes.put(
+                    store.prefix().key(PURPOSE_ABORTS, &key[aborts.len()..]),
+                    value,
+                );
+            }
+            writes.delete(key);
+        }
+        drop(now);
+        // R has ended, so the split that made it is open no more. Were it named after this, a node
+        // that is behind on L would apply it first and make R again, and the keys of that R would
+        // stand in the way of L's snapshots. L is held for this entry, so nobody else writes its
+        // record. The record is written whatever the list says: what closed a split was not synced.
+        // D-267, D-262
+        let mut open = self.switching.open.of(range);
+        open.retain(|split| split.right != right);
+        open_splits::record_into(store.prefix(), &open, &mut writes);
+        store.apply(index, writes).await?;
+        self.switching.open.set(range, open);
+        self.env.trace(TraceEvent::RangeMerged {
+            range: range.get(),
+            right: right.get(),
+            begun: entry.begun,
+            index,
+            right_index: entry.right_index,
+            right_generation: entry.right.generation,
+            right_applied: own.applied,
+        });
+        self.env.trace(TraceEvent::RangeRemoved {
+            range: right.get(),
+            generation: own.descriptor.generation,
+            incarnation: here.incarnation(),
+            cause: RangeRemovedCause::Merged,
+            kept: None,
+        });
+        state_descriptor(&self.env, &merged, index);
+        self.snaps.push(SnapJob::Host {
+            range,
+            spans: vec![
+                store.prefix().span(),
+                merged.start.clone()..merged.end.clone(),
+            ],
+        });
+        // Whoever waits for R here is told of L when R's core goes.
+        let waited_for = lock(&self.replicas).get(&right).cloned();
+        if let Some(replica) = waited_for {
+            lock(&replica).taken_by = Some((merged.clone(), entry.right_index));
+        }
+        // One lock over both, so that no request finds a key in neither range or in both.
+        {
+            let mut table = lock(&self.descriptors);
+            table.insert(range, merged);
+            table.remove(&right);
+        }
+        super::install::leave_the_tables(
+            right,
+            &self.stores,
+            &self.descriptors,
+            &self.applied,
+            &self.placeholders,
+            &self.switching.open,
+        );
+        drop(inside);
+        Ok(true)
+    }
+}
+
+/// The rules of a merge that a node with `variants` keeps: all but those that a variant of §10 leaves
+/// out. The coordinator, the leader's looks and the apply all ask here. A node that broke a rule on one
+/// side alone would be caught by the other side, and the variant would show nothing.
+// D-267
+fn rules_under(variants: RangeVariants) -> Rules {
+    [
+        // Every check of the two voter sets: at the request, at the coordinator's reading of R, and at the
+        // apply of `MergeBegin`, `Subsume` and `Merge`.
+        (RangeVariant::MergeDivergentReplicas, Rule::SameVoters),
+        // The coordinator's wait for every replica of R, and the node's own look at its R.
+        (
+            RangeVariant::MergeBeforeRightApplied,
+            Rule::EveryRightApplied,
+        ),
+        // The merged range's generation above both.
+        (
+            RangeVariant::MergeTakesLeftGeneration,
+            Rule::HigherGeneration,
+        ),
+    ]
+    .into_iter()
+    .filter(|(variant, _)| variants.contains(*variant))
+    .fold(Rules::ALL, |rules, (_, rule)| rules.and_without(rule))
 }

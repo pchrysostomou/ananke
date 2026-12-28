@@ -84,6 +84,7 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::answers::Judge;
 use ananke_sim::collection;
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
+use ananke_sim::raft::slow_clock::few_went_on;
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::resets::Resets;
 use ananke_sim::split::crash::crash_splitting;
@@ -630,6 +631,10 @@ struct Coverage {
     /// the seed, the range and the time from the heal.
     // D-235
     first_writes_asked_late: Vec<(u64, u64, Duration)>,
+    /// How much longer each run went on that did, for a range that only a server with a slow
+    /// clock can win (`raft::Report::went_on`), by its seed.
+    // D-268
+    went_on: BTreeMap<u64, Duration>,
     /// The restatements past a split the clause excused, by a voter that had not applied
     /// it and whose P an install had put there since its last refusal, or that had applied it
     /// beside a part of the right half (D-214) (`Excused`), and the seeds on which one was;
@@ -779,6 +784,7 @@ impl std::fmt::Debug for Coverage {
             .field("takes_restated", &self.takes_restated)
             .field("takes_restated_seeds", &self.takes_restated_seeds)
             .field("first_writes_asked_late", &self.first_writes_asked_late)
+            .field("went_on", &self.went_on)
             .field("right_half_not_restated", &self.right_half_not_restated)
             .field("right_half_excused", &self.right_half_excused)
             .field("right_half_excused_seeds", &self.right_half_excused_seeds)
@@ -850,6 +856,10 @@ impl Coverage {
         let takes_restated = report.takes_restated();
         self.takes_restated += takes_restated;
         self.takes_restated_seeds += u64::from(takes_restated > 0);
+        // D-268
+        if !report.went_on.is_zero() {
+            self.went_on.insert(report.seed, report.went_on);
+        }
         // D-235
         let late = report.first_writes_asked_late();
         self.first_writes_asked_late.extend(
@@ -1201,6 +1211,7 @@ impl Coverage {
             takes_restated,
             takes_restated_seeds,
             first_writes_asked_late,
+            went_on,
             right_half_not_restated,
             right_half_excused,
             right_half_excused_seeds,
@@ -1346,6 +1357,7 @@ impl Coverage {
         self.takes_restated += takes_restated;
         self.takes_restated_seeds += takes_restated_seeds;
         self.first_writes_asked_late.extend(first_writes_asked_late);
+        self.went_on.extend(went_on);
         self.first_writes_asked_late.sort_unstable();
         self.right_half_not_restated.extend(right_half_not_restated);
         self.right_half_not_restated.sort();
@@ -1990,6 +2002,7 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         coverage.first_writes_asked_late.len(),
         coverage.first_writes_asked_late,
     );
+    few_went_on("node", seeds, &coverage.went_on);
     assert!(
         coverage.first_writes_asked_late.len()
             <= usize::try_from(2 + seeds / 2_000).expect("a few"),

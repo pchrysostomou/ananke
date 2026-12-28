@@ -10,9 +10,9 @@ use super::collection_tests::{X, described, plain, server_one, silent};
 use super::*;
 use crate::install::tests::on_a_node;
 
-/// Server 1's core of X, which has heard of no commit past the entry at 1 and has applied that
-/// one. Its log goes on to 6: the entries to 3 are of term 1, the later ones of term 2.
-fn behind() -> Raft {
+/// Server 1's core of X, which has heard of no commit past the entry at `applied`, 1 or none, and has
+/// applied that one. Its log goes on to 6: the entries to 3 are of term 1, the later ones of term 2.
+pub(super) fn behind(applied: Index) -> Raft {
     let config = RaftConfig {
         range: X.get(),
         ..RaftConfig::default()
@@ -32,15 +32,17 @@ fn behind() -> Raft {
             prev_index: 0,
             prev_term: 0,
             entries,
-            commit: 1,
+            commit: applied,
             sent: 1,
             settled: false,
         },
         now: 1,
     });
-    core.step(Input::Applied(1));
+    if applied > 0 {
+        core.step(Input::Applied(applied));
+    }
     let stands = (core.last_index(), core.commit(), core.applied());
-    assert_eq!(stands, (6, 1, 1));
+    assert_eq!(stands, (6, applied, applied));
     core
 }
 
@@ -87,7 +89,7 @@ fn the_last_split_that_a_stream_names_and_the_replica_has_not_applied_goes_befor
         on_a_node(move |env| async move {
             let held = described(1, &[1, 2, 3]);
             let (host, _) = server_one(&env, &held, &Queue::new()).await;
-            let mut core = behind();
+            let mut core = behind(1);
             let ready = || {
                 Local::Snapshot(SnapAnswer::Ready {
                     range: X,
@@ -142,7 +144,7 @@ fn a_replica_is_deleted_only_after_the_split_that_the_answer_names() {
     on_a_node(|env| async move {
         let held = described(1, &[1, 2, 3]);
         let (mut host, _) = server_one(&env, &held, &Queue::new()).await;
-        let mut core = behind();
+        let mut core = behind(1);
         let unnamed = silent(&env, &mut host);
         let mut named = unnamed.clone();
         named.open = vec![(3, 1)];

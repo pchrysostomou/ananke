@@ -56,6 +56,7 @@ pub(super) fn described(generation: u64, voters: &[u64]) -> RangeDescriptor {
         generation,
         voters: servers(voters),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -123,7 +124,7 @@ pub(super) async fn server_over(
         config: Configuration::of(&held.voters),
     };
     let applier = ServerApplier {
-        failed_merges: Mutex::default(),
+        last_begun: Arc::default(),
         env: env.clone(),
         id: ServerId(id),
         sock: Arc::new(listening(env, id).await),
@@ -134,6 +135,8 @@ pub(super) async fn server_over(
         local: local.clone(),
         snaps: Queue::new(),
         engine_dir: PathBuf::from(format!("/n{id}")),
+        base_dir: PathBuf::from(format!("/n{id}")),
+        placeholders: Arc::default(),
         node_variants: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
         cores: Variants::default(),
@@ -157,6 +160,7 @@ pub(super) async fn server_over(
         stores: applier.stores.clone(),
         left_records: Mutex::default(),
         parked: Mutex::default(),
+        last_begun: applier.last_begun.clone(),
         replicas: applier.replicas.clone(),
         jobs: Queue::new(),
         answers: Queue::new(),

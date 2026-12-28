@@ -17,6 +17,7 @@ use ananke_raft::store::{LOST_STATE, STORE_MARKER};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::DRIFT_BOUND_PPM;
+use ananke_sim::raft::slow_clock::few_went_on;
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
 use ananke_sim::{
     VariantOutcome, assert_decided, lease, released_seeds, seeds, sweep, tally, traced,
@@ -3057,6 +3058,7 @@ fn the_correct_server_passes_every_seed() {
     });
     let coverage = coverage.into_inner().unwrap();
     eprintln!("Correct: {coverage:?}");
+    few_went_on("raft", seeds(), &coverage.went_on);
     // Each expected count is a sum of fractions. Preserve both the seed order
     // and the order of the episodes within it, including on parallel runners.
     let mut episodes = ReseedEpisodes::default();
@@ -4567,6 +4569,10 @@ fn a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes() {
 /// What the correct server's sweep saw.
 #[derive(Debug, Default)]
 struct Coverage {
+    /// How much longer each run went on that did, for a range that only a server with a slow
+    /// clock can win (`raft::Report::went_on`), by its seed.
+    // D-268
+    went_on: BTreeMap<u64, Duration>,
     seeds: u64,
     uniform_seeds: u64,
     partitions: usize,
@@ -4790,6 +4796,9 @@ fn reseed_completed(report: &raft::Report) -> bool {
 impl Coverage {
     fn add(&mut self, report: &raft::Report) {
         self.seeds += 1;
+        if !report.went_on.is_zero() {
+            self.went_on.insert(report.seed, report.went_on);
+        }
         self.uniform_seeds += u64::from(report.uniform());
         self.partitions += report.count(|e| matches!(e, TraceEvent::PartitionStarted { .. }));
         self.one_way_blocks += report

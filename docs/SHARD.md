@@ -282,8 +282,8 @@ Three rules keep it from that (D-249, issue #327):
    or may do it yet: one that answered `NotLeader` can have come to lead before the split,
    and have proposed a late copy then.
 
-So where every send went to the replica that refused it, the client sends the write again
-to the range the descriptors name, under a fresh sequence number that the history pairs
+So where the refusal is final (below) and every send went to the replica that refused it, the
+client sends the write again to the range the descriptors name, under a fresh sequence number that the history pairs
 with the original's (§9), and the leader keeps its record of the original (Q10). Where a
 send to another server is open, the client sends nothing more, waits out the write's
 deadline for its outcome from any server, and abandons it as pending if none comes. To go
@@ -355,6 +355,12 @@ the leader keeps its record of the original, which goes on deduplicating copies 
 as D-026 does (DECISIONS.md:856-857), and the resend goes under a fresh `seq`, which the
 history pairs with the original's (§9).
 
+That is so where the refusal is final. After one that is not, the client goes again under the
+number that it has, and a leader that kept its record would never answer it. So an entry that was
+refused at its apply leaves the record then, and only its own place in the log does. The late copy
+above gets in by that no more: R comes back into P by a merge, and a request from before a merge is
+refused (the fence, below; D-267).
+
 **The client cache.** An ordered map from end key to descriptor, with a leader hint per
 range. It merges by the generation rule of §1: a descriptor learned replaces the cached
 entries it overlaps that carry a lower generation, and where an entry of a higher
@@ -407,6 +413,25 @@ nothing at its apply. Such a write is refused once and hears nothing after that,
 client abandons it as pending. An operation ends at its deadline and is sent nowhere
 after it. A write that is still waiting then is abandoned as pending, and the client's
 next operation on the range asks meta first.
+
+**The fence: a range refuses the writes from before a merge** (D-267). A split takes a key from a
+range, the range refuses a write of it, and the client writes again in the right half. A merge can
+give the range the key back. Then a late copy of the first request finds the key and no record, and
+the write would take effect twice. So a descriptor has `since`, the generation at which its range
+last gained keys by a merge. A write that names a lower generation is refused, whatever its key:
+
+- when it is received, by the generation in the request;
+- and again when its entry applies, since a leader can take it in before it has applied the merge. A
+  range that has merged writes the client's generation into the entry for that. The log of a range
+  that never merged has the bytes that it always had.
+
+The refusal shows `since`, which never falls, so it is final for a request that named less. The
+client goes on in the same range under a new number, if every send went to that server.
+
+It is not final for a client that knew of the merge before its leader had applied it: that leader
+wrote no generation into the entry. The write keeps its number, waits as above, and goes back to the
+server that refused it, whose range is as new by then as the client's descriptor. A replica that lags
+shows an older one, and from there the client goes on to the next voter.
 
 ## 4. Multi-raft: one ticker, batched frames, and what breaks at 1 000 and 10 000 ranges
 
@@ -1164,11 +1189,20 @@ has closed stays so, and a range that merges or is frozen takes no new one. So w
 snapshot names a split of such a range, its sender did not know yet, and the merge goes
 on.
 
-**A limit.** A leader that holds no replica of the split's right half, and never did,
-does not learn that the split has closed. It refuses every merge of the range for as
-long as it leads. No merge takes effect yet, so this costs nothing today. The question
-that ends it comes with the merge itself: when the right half's leader answers a
-confirmed read, that half has an entry of its own.
+**A limit: a record that nothing on the node ends.** A node that was given a range P
+between a split of P and the first entry of the right half's own, and that holds no
+replica of that half, does not learn that the split has closed. This is rare: the right
+half's first leader proposes such an entry as soon as it is elected. The record costs two
+things.
+- While the node leads P it refuses every merge of P with `split-open`. The operator
+  hands P's lead to a voter that has the right half, and asks again.
+- The right half can end, taken in by a range that is not P. A node that is behind on P
+  and is told of the split by this one can then make that range again, although it has
+  ended. An install of the range that has its keys now replaces it.
+
+The node does not ask anybody, and that is a decision. To find the right half after later
+splits and merges the record would need that half's start key, which is more bytes in
+every split. How often a merge is refused for this is counted in every run of one.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a
@@ -1226,6 +1260,10 @@ holds:
   the engine lacks (§11);
 - every abort record that R's table holds, also those that R took over from a range
   which it had merged itself, written under L's keys (below);
+- L's record of its open splits (§5) without the split that made R, if that one is on it
+  still. R has ended. A node that applied that split first, because L's snapshot or
+  answer named it, would make a replica of R whose keys stand in the way of every
+  snapshot of L;
 - no user key: R's data is already where L now serves it (Q2).
 
 R ends for good, so before the batch the node's mark of R (§5) is raised, durably, to a
@@ -1241,6 +1279,15 @@ hold then, and L's and R's installs could be queued behind that (D-260). Once th
 durable, R leaves the node as a collected replica does, and only then its core goes. Where
 `m` has not applied, R's leader goes on and can still write to this node. The mark at *never*
 lets no message and no chunk of R make anything here again.
+
+A client that waits on this node for an answer of R gets L's descriptor as its refusal when
+R's core goes. That holds for a read, and for a write that this node proposed at no place at or
+below `f`: an entry above `f` takes effect on no replica. A write can have two entries, where the
+node led twice and lost the first one's place in between. Of a write that may stand at or
+below `f` the node says nothing. It waits because a snapshot of R brought what stands there,
+and no apply of this node ended the wait. So the write may have taken effect, and a refusal,
+which a client takes as final, could be false. Its client hears nothing and abandons it as
+pending, as after any answer that is lost (D-267).
 
 The node traces, in this order, `RangeMerged`, `RangeRemoved { cause:
 merged }` for R and `RangeDescriptor` for L at `m`, then the entry's `RaftApply` (§8).
@@ -1650,7 +1697,7 @@ Changes to existing events, each recorded with its node and two times as today (
 | Event | Change |
 |---|---|
 | every `Raft*` event about a replica | gains `range`; the events about a node's store are below the table |
-| `RaftApply` | gains `key` for a single-key command, and `effect`: `applied` for a client command executed within its range's span, whatever it wrote — a `Cas` whose compare failed returns `Swapped(false)` and writes nothing (apply.rs:260-267) and is `applied`; `out_of_span` or `frozen` for a client command refused at apply (§3); `took` for a range command (§5, §6) that took effect; `aborted` for a `Merge` that applied as an abort; `refused` for a range command whose re-check failed and that applied as nothing; `none` for a no-op or a configuration entry |
+| `RaftApply` | gains `key` for a single-key command, and `effect`: `applied` for a client command executed within its range's span, whatever it wrote — a `Cas` whose compare failed returns `Swapped(false)` and writes nothing (apply.rs:260-267) and is `applied`; `out_of_span`, `frozen` or `fenced` for a client command refused at apply (§3), the last for a write from before the range's last merge; `took` for a range command (§5, §6) that took effect; `aborted` for a `Merge` that applied as an abort; `refused` for a range command whose re-check failed and that applied as nothing; `none` for a no-op or a configuration entry |
 | `RaftRead` | moves from the core, which traces it when a read is confirmed (core.rs:1175, 1202), before the server holds the key or has served anything, to the server where it serves (node.rs:2131-2150); keeps `index` and `lease`, and gains `key` and `applied`, the applied index of the engine version it was served from (§3) |
 | `RaftProposed` | gains `range` (with every `Raft*` event), which the history's closure needs (§9) |
 | `ClientInvoke`, `ClientReturn` | unchanged: the history knows no ranges (§9) |
@@ -1824,7 +1871,12 @@ only when its consequence lands.
    `RaftApply` whose effect is `applied` and whose key lies outside the span of its
    range's descriptor in force before its index, or whose descriptor is subsumed, is a
    violation; so is one whose effect is `out_of_span` for a key inside it, whatever the
-   state, and one whose effect is `frozen` on a range that is not subsumed. A `RaftRead`
+   state, and one whose effect is `frozen` on a range that is not subsumed. So is one whose
+   effect is `fenced` for a key that the range does not serve. The fence of a merge has a
+   clause of its own (D-267, §3). A write whose effect is `fenced` needs a merge into its
+   range below its index. Where the client named the range at that merge's generation or
+   later alone, the leader that proposed the entry had not applied the merge. And behind the
+   merge no write is `applied` that its client named at lower generations alone. A `RaftRead`
    whose key lies outside the span of the descriptor at its `applied`, or on a subsumed
    one, is a violation. Where the replica had stated a later generation of its range, or
    another state at the same one (D-256), than any value traced at or below that index —
@@ -1861,7 +1913,8 @@ only when its consequence lands.
     server, invariants.rs:278-279), and check 4's applied index per (range, server). At
     each `RangeMerged { range: L, right: R, begun: h, index: m, right_index: f }` on node
     `n`: some replica of R traced `RangeSubsumed { range: R, into: L, begun: h, index: f
-    }` at the merge's right generation; L's end at `m − 1` is R's start at `f`; L's
+    }` at the merge's right generation, or a replica's descriptor states that freeze,
+    where a crash cut the record of it; L's end at `m − 1` is R's start at `f`; L's
     configuration in force at `m − 1` and R's at `f` are the same plain voter set; no
     replica of R ever traces a descriptor of a higher generation than that one, as a
     change that was in flight at `f` would give it; and `n`'s replica of R has applied
@@ -1869,7 +1922,8 @@ only when its consequence lands.
     are not checked here: configuration entries carry none (core.rs:1985-1988,
     2044-2047), so a `RaftConfig`'s `learners` is always empty; a replica of L on a node
     that lacks R, a learner or not, is caught by the last clause if it merges at all.
-    Cheap, exact.
+    A merge that still waits for the spans or the voters where the whole run ends is a
+    violation. Cheap, exact.
 12. **A freeze ends only by its merge or an abort that took effect.** Fold `RangeSubsumed`,
     `RangeMerged`, `RangeMergeAborted`, `RangeUnfrozen` and `RangeDescriptor`, in record
     order, by first apply across replicas, and `NodeCrashed` and `RangesRestated`, between
@@ -2194,6 +2248,10 @@ every write (sim/raft.rs:990-998), which a wedged range beside a live one would 
 it is asked per key. Each range also has to complete its first write within that time of
 the heal (D-076). Where the clients ask for it late, and the range answers until then,
 the time runs from the asking (D-235).
+While only servers with a slow clock can win the range, the time counts by the fastest of their
+clocks, and the run goes on for it. Where nobody can win it, true time counts. But a right half that
+lacks nothing but a replica waits for a node to apply the split, so there the time counts by the
+servers that can win the range it was split from (D-268).
 After the last heal, meta names every key's current descriptor
 within a bound, which asks nothing of a right half §5's second exception has left with
 no possible majority (PROPOSED D-113 §6, #220; a voter quarantined under D-130's rule counted
@@ -2666,6 +2724,8 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `RebalancerIgnoresLeaders` | SPEC §4: the rebalancer balances range count and leader count; the variant balances replicas only | the balance check of §8: leaders gathered where splits put them (Q21) stay there | `sim/balance.rs` |
 | `MetaOverwritesByArrival` | §1: the meta range keeps, per key, the descriptor of the highest generation; the variant stores each update as it arrives | check 16 at the first key whose named generation falls; the meta convergence bound of §8 when the regressed record names a range that no longer exists | `Fault::MetaReorder` |
 | `MergesByHand` | none: it is a switch and no fault, and none of the twenty-eight. A node with it carries no attempt of a merge on (§6): it makes no coordinator, and the leader of a frozen range does not ask what became of the attempt. The run brings each entry itself, so that it can hold a range frozen for as long as it wants (D-261) | nothing: every check holds under it. A test of `sim/merge.rs` says that no other run uses it | `sim/merge.rs` |
+| `MergeWithoutTheFence` | §3 (D-267), and none of the twenty-eight: a range refuses a write from before its last merge, when it is received and when it applies; the variant asks neither time | check 9's clause on the fence, and check 5: a write from before the merge takes effect a second time, and the value that another client overwrote comes back | `sim/merge/late.rs`; the host's tests of the fence; `once/model.rs`, which finds the second effect with neither look |
+| `RefusedEntryKeepsRecord` | §3 (D-267), and none of the twenty-eight: an entry that was refused for now leaves the record of proposals; the variant keeps it, as the server did before | nothing: the client's next try meets silence, and the write ends as pending | the host's tests of the fence, and `once/model.rs` |
 
 `ReplicaInTheWayWaits` (D-255) is an instrument outside this count. A node that refuses a
 new replica for an old one in its way asks nothing for it, and the old one waits its ten

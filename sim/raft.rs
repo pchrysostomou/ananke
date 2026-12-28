@@ -93,6 +93,7 @@ use ananke_raft::{NodeConfig, ServerId, invariants, run as run_server};
 use ananke_shard::client::{Cache, REFUSED_WAIT, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::invariants::ClientRefreshes;
+use ananke_shard::invariants::merge::fence;
 use ananke_shard::once;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
@@ -106,7 +107,9 @@ use moirae_sched::Policy;
 use crate::lin::{self, History};
 
 pub mod judged;
+pub mod slow_clock;
 pub use judged::Judged;
+use slow_clock::{Late, cut_from, first_of};
 
 /// How many servers.
 pub const SERVERS: u64 = 3;
@@ -840,6 +843,7 @@ pub fn root_descriptor() -> RangeDescriptor {
         generation: FIRST_GENERATION,
         voters: (1..=SERVERS).map(ServerId).collect(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -1255,6 +1259,7 @@ pub fn stale_descriptor() -> RangeDescriptor {
         generation: 0,
         voters: (1..=SERVERS).map(ServerId).collect(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -1275,6 +1280,7 @@ pub fn node_descriptors() -> Vec<RangeDescriptor> {
                 generation: FIRST_GENERATION,
                 voters: (1..=SERVERS).map(ServerId).collect(),
                 state: RangeState::Live,
+                since: 0,
             }
         })
         .collect()
@@ -2577,6 +2583,10 @@ pub struct Report {
     pub aimed: Vec<(u64, u64, Instant)>,
     /// What the split arms' admins recorded (D-100).
     pub splits: SplitStats,
+    /// How much longer than its settling time the run went on, for a range that only a server
+    /// with a slow clock can win ([`slow_clock`]).
+    // D-268
+    pub went_on: Duration,
 }
 
 /// One client operation that says something of the servers ([`heard`]).
@@ -3034,6 +3044,7 @@ impl Report {
             cluster: Cluster::OneGroup,
             aimed: Vec::new(),
             splits: SplitStats::default(),
+            went_on: Duration::ZERO,
         }
     }
 
@@ -3617,7 +3628,9 @@ pub fn range_of_key(_key: &Bytes) -> u64 {
 ///   a command naming no key — carries none. The other five effects belong to §3's
 ///   re-check and to §5's and §6's range commands and no apply of this stage can
 ///   produce one (`node.rs`), so one here is a stamp from nowhere and fails too;
-///   the stage that emits them widens this arm;
+///   the stage that emits them widens this arm. [`ApplyEffect::Fenced`] is one of a merge's:
+///   it is right only behind a merge of its range, which that merge's own check asks
+///   ([`fence::fence`]);
 /// - a [`TraceEvent::RaftRead`]'s `applied` is at or above its read index: the core
 ///   holds a confirmed read until `applied >= index` (`core.rs`), and the value and
 ///   the index come from one engine version, so a record saying otherwise says the
@@ -3649,6 +3662,7 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
             _ => {}
         }
     }
+    let mut fenced = false;
     for record in records {
         let range = range_of(&record.event);
         if let Some(range) = range
@@ -3681,10 +3695,11 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
                     ));
                 }
                 // D-097: the apply check's refusal, which names its key.
-                ApplyEffect::OutOfSpan if key.is_none() => {
+                ApplyEffect::OutOfSpan | ApplyEffect::Fenced if key.is_none() => {
                     return Err(format!(
-                        "the trace's payload: server {server}'s apply of {index} is \
-                         `out_of_span` and names no key"
+                        "the trace's payload: server {server}'s apply of {index} is `{}` and \
+                         names no key",
+                        effect.as_str()
                     ));
                 }
                 // D-098: a range command's effects, which name no key — a
@@ -3701,6 +3716,8 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
                 | ApplyEffect::OutOfSpan
                 | ApplyEffect::Took
                 | ApplyEffect::Refused => {}
+                // D-267: whether a merge stands before it, its own check says.
+                ApplyEffect::Fenced => fenced = true,
                 other => {
                     return Err(format!(
                         "the trace's payload: server {server}'s apply of {index} is `{}`, which \
@@ -3741,6 +3758,11 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
             }
             _ => {}
         }
+    }
+    // D-267
+    if fenced {
+        (fence::fence(records).verdict())
+            .map_err(|fault| format!("the trace's payload: {fault}"))?;
     }
     Ok(())
 }
@@ -4029,15 +4051,18 @@ impl Voters {
     }
 }
 
-/// Whether a voter that holds no replica of its range counts as able to help elect
-/// ([`Report::electorates_in`]). It has a placeholder at most and votes for nobody (Q22).
+/// Whether a voter that holds no replica of its range counts as able
+/// ([`Report::electorates_in`]). It has a placeholder at most. That one can give a candidate its
+/// vote where its engine never held the range (D-251), but it acknowledges nothing (Q22).
 // D-239
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unheld {
     /// It does, as the majority rule has it, by which the checks about time ask a range or let it
     /// be ([`Report::ranges_with_a_majority_up`]).
     Counts,
-    /// It does not. This is asked for a move alone, whose operator only a leader can answer.
+    /// It does not. This is asked for a move, whose operator only a leader can answer, and for the
+    /// clock of the write bound, since no write completes with such a voter.
+    // D-268: the clock.
     DoesNot,
 }
 
@@ -4054,6 +4079,37 @@ struct Electorate {
     /// Whether its able servers state different voters, so that their logs were compared.
     // D-166: a report says what the rule had to judge.
     disputed: bool,
+    /// Its able servers, each with its own configuration in force.
+    // D-268: the write bound counts by the clock of a server that can win.
+    standing: Vec<(u64, Voters)>,
+    /// The voters of those configurations that are able.
+    // D-268
+    able: BTreeSet<u64>,
+}
+
+/// Per range and server, the terms of a log's entries by their index.
+type Logs = BTreeMap<(u64, u64), BTreeMap<u64, u64>>;
+
+/// The term and the index of the last entry of `log`, in the order a voter compares them.
+fn end_of(log: &BTreeMap<u64, u64>) -> Option<(u64, u64)> {
+    let (&index, &term) = log.last_key_value()?;
+    Some((term, index))
+}
+
+/// Whether `event` is what a node says of who can vote in `range`, or of who its voters are.
+// D-239
+fn says_who_votes(event: &TraceEvent, range: u64) -> bool {
+    match event {
+        TraceEvent::RaftReplicaRefused { range: of, .. }
+        | TraceEvent::RaftRecovered { range: of, .. }
+        | TraceEvent::RaftReseeded { range: of, .. }
+        | TraceEvent::RaftConfig { range: of, .. }
+        | TraceEvent::RangeCreated { range: of, .. }
+        | TraceEvent::RangeRemoved { range: of, .. } => *of == range,
+        // It is every replica's of its node.
+        TraceEvent::RaftRefused { .. } => true,
+        _ => false,
+    }
 }
 
 /// What one replica's log looks like as the trace tells it, and whether the
@@ -4529,19 +4585,7 @@ impl Report {
         let mut before = up(&self.records[..after]);
         let mut back = None;
         for (at, record) in self.records.iter().enumerate().skip(after) {
-            // What a node says of who can vote in a range, and of who its voters are.
-            let of = match &record.event {
-                TraceEvent::RaftReplicaRefused { range, .. }
-                | TraceEvent::RaftRecovered { range, .. }
-                | TraceEvent::RaftReseeded { range, .. }
-                | TraceEvent::RaftConfig { range, .. }
-                | TraceEvent::RangeCreated { range, .. }
-                | TraceEvent::RangeRemoved { range, .. } => *range,
-                // It is every replica's of its node.
-                TraceEvent::RaftRefused { .. } => range,
-                _ => continue,
-            };
-            if of == range {
+            if says_who_votes(&record.event, range) {
                 let now = up(&self.records[..=at]);
                 if now && !before {
                     back = Some(record.at);
@@ -4585,7 +4629,7 @@ impl Report {
 
     /// [`Report::electorates`] of a run that was over after `records`, and of `unheld`.
     fn electorates_in(records: &[TraceRecord], unheld: Unheld) -> BTreeMap<u64, Electorate> {
-        // D-239: read for a move alone.
+        // D-239, D-268: read for a move and for the clock of the write bound alone.
         let holders = (unheld == Unheld::DoesNot).then(|| Self::replicas_held(records));
         let ranges = Self::ranges_in(records);
         let mut down: BTreeSet<(u64, u64)> = BTreeSet::new();
@@ -4785,11 +4829,14 @@ impl Report {
                     .iter()
                     .map(|&voter| (voter, unable(range, voter)))
                     .collect();
+                let voters = servers.iter().flat_map(|(_, voters)| voters.all());
                 let electorate = Electorate {
                     live,
                     impaired,
                     why,
                     disputed: disputed.contains(&range),
+                    able: voters.filter(|&voter| able(range, voter)).collect(),
+                    standing: servers,
                 };
                 (range, electorate)
             })
@@ -4812,8 +4859,16 @@ impl Report {
         if ranges.is_empty() {
             return BTreeMap::new();
         }
-        // Each replica's entries: their terms, by index.
-        let mut logs: BTreeMap<(u64, u64), BTreeMap<u64, u64>> = BTreeMap::new();
+        let mut logs = BTreeMap::new();
+        Self::follow_logs(&mut logs, records, ranges);
+        logs.into_iter()
+            .filter_map(|(replica, log)| Some((replica, end_of(&log)?)))
+            .collect()
+    }
+
+    /// What `records` do to the logs of `ranges`: each replica's entries, their terms by index.
+    // D-268: read record by record too, for the clock that the write bound counts by.
+    fn follow_logs(logs: &mut Logs, records: &[TraceRecord], ranges: &BTreeSet<u64>) {
         for record in records {
             match &record.event {
                 TraceEvent::RaftAppend {
@@ -4879,12 +4934,6 @@ impl Report {
                 _ => {}
             }
         }
-        logs.into_iter()
-            .filter_map(|(replica, log)| {
-                let (&index, &term) = log.last_key_value()?;
-                Some((replica, (term, index)))
-            })
-            .collect()
     }
 
     /// Whether every range of the run has a majority that can still elect a leader
@@ -5469,20 +5518,34 @@ impl Report {
     // PROPOSED(D-086): the fold is readable on its own, so a wedge is attributed.
     // PROPOSED(D-121): the keys and the halves are read through the range serving them.
     pub fn liveness(&self) -> Result<(), String> {
+        first_of(self.late_writes())
+    }
+
+    /// All that [`Report::liveness`] finds, in its order.
+    // D-268
+    pub(crate) fn late_writes(&self) -> Vec<Late> {
         let live = self.ranges_with_a_majority_up();
         if live.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
         let splits = self.splits_taken();
-        let asked = self.every_key_written_after_the_heal(&live, &splits)?;
-        self.ranges_recovered(&live, &splits)?;
+        let (asked, mut late) = self.every_key_written_after_the_heal(&live, &splits);
+        late.extend(self.ranges_recovered(&live, &splits));
         if asked == 0 {
-            return Err(format!(
+            late.push(self.nothing_written(live));
+        }
+        late
+    }
+
+    /// The clients wrote nothing after the last heal, though each range of `live` could serve.
+    fn nothing_written(&self, live: BTreeSet<u64>) -> Late {
+        Late {
+            of: live,
+            why: format!(
                 "liveness: no client write completed after the last heal at {:?}",
                 self.last_heal
-            ));
+            ),
         }
-        Ok(())
     }
 
     /// [`Report::liveness`]'s per-range answer: the arms it asks of the ranges, in its
@@ -5503,7 +5566,7 @@ impl Report {
         if live.is_empty() {
             return Ok(());
         }
-        self.ranges_recovered(&live, &self.splits_taken())
+        first_of(self.ranges_recovered(&live, &self.splits_taken()))
     }
 
     /// The per-range arms of [`Report::liveness`], shared with
@@ -5516,20 +5579,21 @@ impl Report {
         &self,
         live: &BTreeSet<u64>,
         splits: &[(u64, u64, Bytes, Instant)],
-    ) -> Result<(), String> {
-        self.recovery_from_the_heal(live)?;
+    ) -> Vec<Late> {
+        let mut late = self.recovery_from_the_heal(live, splits);
         let cut: BTreeSet<u64> = splits
             .iter()
             .flat_map(|(parent, right, _, _)| [*parent, *right])
             .collect();
-        self.recovery_from_the_first_call(live, splits, |range| cut.contains(&range))
+        late.extend(self.recovery_from_the_first_call(live, splits, |range| cut.contains(&range)));
+        late
     }
 
     /// The per-key reading of the write bound: every key some client wrote after the heal
     /// whose range serving it at the run's end ([`Report::serving_at`]) is in `live`, its
     /// slowest post-heal write from its own call within the bound, and a key whose
     /// post-heal writes all stayed pending the wedge ([`Report::writes_after_heal_by_key`]).
-    /// The number of keys asked, or the first violation.
+    /// The number of keys asked, and what is late.
     // PROPOSED(D-071): the write bound is asked per key.
     // D-113: asked where the range serving the key at the end has a majority.
     // PROPOSED(D-121): on every run, and not only the sharded sweep's.
@@ -5537,31 +5601,36 @@ impl Report {
         &self,
         live: &BTreeSet<u64>,
         splits: &[(u64, u64, Bytes, Instant)],
-    ) -> Result<usize, String> {
+    ) -> (usize, Vec<Late>) {
         let bound = election_max() * LIVENESS_TIMEOUTS;
         let mut asked = 0usize;
+        let mut late = Vec::new();
         for (key, took) in self.writes_after_heal_by_key() {
-            if !live.contains(&self.serving_at(splits, &key, self.ended)) {
+            let range = self.serving_at(splits, &key, self.ended);
+            if !live.contains(&range) {
                 continue;
             }
             asked += 1;
-            let key = String::from_utf8_lossy(&key).into_owned();
-            match took {
-                Some(took) if took <= bound => {}
-                Some(took) => {
-                    return Err(format!(
-                        "liveness: the slowest client write to {key} after the last heal took {took:?} from its own call, over {bound:?}"
-                    ));
+            let of = BTreeSet::from([range]);
+            let name = String::from_utf8_lossy(&key).into_owned();
+            let why = match took {
+                Some(took) if took <= bound => continue,
+                Some(_) => {
+                    let Some(took) = self.slowest_over_the_bound(&key, &of) else {
+                        continue;
+                    };
+                    format!(
+                        "liveness: the slowest client write to {name} after the last heal took {took:?} from its own call, over {bound:?}"
+                    )
                 }
-                None => {
-                    return Err(format!(
-                        "liveness: no client write to {key} completed after the last heal at {:?}",
-                        self.last_heal
-                    ));
-                }
-            }
+                None => format!(
+                    "liveness: no client write to {name} completed after the last heal at {:?}",
+                    self.last_heal
+                ),
+            };
+            late.push(Late { of, why });
         }
-        Ok(asked)
+        (asked, late)
     }
 
     /// The recovery time proper (D-076): per range of [`Report::key_range`] with a majority
@@ -5571,33 +5640,40 @@ impl Report {
     /// (`Report::first_write_was_asked_late`).
     // PROPOSED(D-076): the recovery time proper is asked per range.
     // D-113: read beside the per-range arm from the first call.
-    fn recovery_from_the_heal(&self, live: &BTreeSet<u64>) -> Result<(), String> {
+    fn recovery_from_the_heal(
+        &self,
+        live: &BTreeSet<u64>,
+        splits: &[(u64, u64, Bytes, Instant)],
+    ) -> Vec<Late> {
         let bound = election_max() * LIVENESS_TIMEOUTS;
+        let mut late = Vec::new();
         for (range, took) in self.writes_after_heal_by_starting_range() {
             if !live.contains(&range) {
                 continue;
             }
-            match took {
-                Some(took) if took <= bound => {}
+            // Any range that serves a part of this span could complete the write.
+            // D-268
+            let of = cut_from(splits, range);
+            let why = match took {
+                Some(took) if took <= bound => continue,
+                // D-268
+                Some(took) if self.in_time(&of, self.last_heal, self.last_heal + took) => continue,
                 // D-235
-                Some(took) if self.first_write_was_asked_late(range, took) => {}
-                Some(took) => {
-                    return Err(format!(
-                        "liveness: range {range} took {took:?} after the last heal to complete a client write, over {bound:?}"
-                    ));
-                }
+                Some(took) if self.first_write_was_asked_late(range, took) => continue,
+                Some(took) => format!(
+                    "liveness: range {range} took {took:?} after the last heal to complete a client write, over {bound:?}"
+                ),
                 // A range every one of whose post-heal writes stayed pending is
                 // already the per-key reading's wedge, key by key; this arm is here
                 // so the two readings cannot disagree about what pending means.
-                None => {
-                    return Err(format!(
-                        "liveness: no client write to range {range} completed after the last heal at {:?}",
-                        self.last_heal
-                    ));
-                }
-            }
+                None => format!(
+                    "liveness: no client write to range {range} completed after the last heal at {:?}",
+                    self.last_heal
+                ),
+            };
+            late.push(Late { of, why });
         }
-        Ok(())
+        late
     }
 
     /// Whether it was the clients that made `range`'s first write after the last heal late,
@@ -5673,6 +5749,11 @@ impl Report {
             .filter(|(range, took)| {
                 live.contains(range)
                     && *took > bound
+                    && !self.in_time(
+                        &cut_from(&self.splits_taken(), *range),
+                        self.last_heal,
+                        self.last_heal + *took,
+                    )
                     && self.first_write_was_asked_late(*range, *took)
             })
             .collect()
@@ -5691,30 +5772,34 @@ impl Report {
         live: &BTreeSet<u64>,
         splits: &[(u64, u64, Bytes, Instant)],
         asked: impl Fn(u64) -> bool,
-    ) -> Result<(), String> {
+    ) -> Vec<Late> {
         let bound = election_max() * LIVENESS_TIMEOUTS;
+        let mut late = Vec::new();
         for (range, recovery) in self.recoveries_by(splits) {
             if !live.contains(&range) || !asked(range) {
                 continue;
             }
-            match recovery.first_completed {
+            let of = BTreeSet::from([range]);
+            let why = match recovery.first_completed {
                 Some(completed) => {
-                    let took = completed.duration_since(recovery.first_call.max(self.last_heal));
-                    if took > bound {
-                        return Err(format!(
-                            "liveness: range {range} took {took:?} from its first client write after the last heal to complete one, over {bound:?}"
-                        ));
+                    let from = recovery.first_call.max(self.last_heal);
+                    // D-268
+                    if self.in_time(&of, from, completed) {
+                        continue;
                     }
+                    let took = completed.duration_since(from);
+                    format!(
+                        "liveness: range {range} took {took:?} from its first client write after the last heal to complete one, over {bound:?}"
+                    )
                 }
-                None => {
-                    return Err(format!(
-                        "liveness: no client write to range {range} completed after the last heal at {:?}",
-                        self.last_heal
-                    ));
-                }
-            }
+                None => format!(
+                    "liveness: no client write to range {range} completed after the last heal at {:?}",
+                    self.last_heal
+                ),
+            };
+            late.push(Late { of, why });
         }
-        Ok(())
+        late
     }
 
     /// The range serving `key` where the run stopped: [`Report::key_range`]'s, then every
@@ -5824,14 +5909,20 @@ impl Report {
     // D-113: the write bound per range the run ended with.
     // PROPOSED(D-121): its arms shared with `liveness`, which asks them of a split's halves.
     pub fn liveness_by_final_range(&self) -> Result<(), String> {
+        first_of(self.late_writes_by_final_range())
+    }
+
+    /// All that [`Report::liveness_by_final_range`] finds, in its order.
+    // D-268
+    pub(crate) fn late_writes_by_final_range(&self) -> Vec<Late> {
         let live = self.ranges_with_a_majority_up();
         if live.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
         let splits = self.splits_taken();
-        let asked = self.every_key_written_after_the_heal(&live, &splits)?;
-        self.recovery_from_the_first_call(&live, &splits, |_| true)?;
-        self.recovery_from_the_heal(&live)?;
+        let (asked, mut late) = self.every_key_written_after_the_heal(&live, &splits);
+        late.extend(self.recovery_from_the_first_call(&live, &splits, |_| true));
+        late.extend(self.recovery_from_the_heal(&live, &splits));
         let touched: BTreeSet<u64> = self
             .history
             .ops
@@ -5839,12 +5930,9 @@ impl Report {
             .map(|op| self.serving_at(&splits, op.op.key(), self.ended))
             .collect();
         if asked == 0 && touched.iter().all(|range| live.contains(range)) {
-            return Err(format!(
-                "liveness: no client write completed after the last heal at {:?}",
-                self.last_heal
-            ));
+            late.push(self.nothing_written(live));
         }
-        Ok(())
+        late
     }
 
     /// Whether reading records by decision time (D-047) moved this run's
@@ -11214,6 +11302,10 @@ async fn wait_out<E: Environment>(
 /// with [`WRITE_TIMEOUT`] up to three times in all, and is sent nowhere after it. A write is
 /// abandoned as pending then, and the client's next operation on the range asks meta first.
 ///
+/// **A refusal behind a merge that is not final** (SHARD.md §3). The client knew of the merge and its
+/// leader did not yet, so the entry was refused when it applied. The write waits as at a frozen
+/// range, and goes back to the server that refused it for the same reason ([`once::goes_back`]).
+///
 /// A [`Scripted`] operation's first send goes to the server it names, where it names
 /// one, in place of the hint or the draw.
 // D-195
@@ -11339,7 +11431,7 @@ pub(crate) async fn client_with<E: Environment>(
         let mut refusers = Refusers::default();
         // D-249: a write that a replica refused while a send to another server is open.
         let mut open = false;
-        // D-259: the number that a frozen range refused last, if one did.
+        // D-259: the number that goes back to the server that refused it last, if it does.
         let mut unfinished: Option<u64> = None;
         loop {
             // D-195: K4, no send past the deadline once a node with no replica refused.
@@ -11495,9 +11587,9 @@ pub(crate) async fn client_with<E: Environment>(
                     // D-259: whether the server refuses every later copy of the request too.
                     let last =
                         once::is_final(&decoded, RangeId(range), generation, &user_key(&key));
-                    // D-259: the server that refused the write while its range was frozen has
-                    // no replica of it now, and names the range that took it in. The write goes
-                    // on there, or waits if another server had it too, as after a split below.
+                    // D-259: the server that the write went back to has no replica of the range
+                    // now, and names the range that took it in. The write goes on there, or
+                    // waits if another server had it too, as after a split below.
                     let taken_in = unfinished == Some(seq) && last;
                     // D-195: K2-K5, a refusal from a node with no replica of the range:
                     // definite for this delivery alone.
@@ -11545,12 +11637,16 @@ pub(crate) async fn client_with<E: Environment>(
                             None => exhausted = true,
                         }
                     } else if op.is_write() && !as_found && !last {
-                        // D-259: the range holds the key and is frozen for a merge, or the
-                        // replica lags. The write may still take effect there under this
-                        // number, so it keeps both. It waits, taking its outcome from any
-                        // server as K3's wait does, and looks nothing up, which could drop that
-                        // outcome (K6). From a frozen range it goes back to the server that
-                        // refused it: only that one's final refusal can end the number.
+                        // D-259, D-267: the range holds the key and is frozen for a merge, or had not
+                        // applied one when it took the write in, or the replica lags. The write
+                        // may still take effect there under this number, so it keeps both. It
+                        // waits, taking its outcome from any server as K3's wait does, and looks
+                        // nothing up, which could drop that outcome (K6). But for a replica that
+                        // lags it goes back to the server that refused it: only that one's final
+                        // refusal can end the number.
+                        let named = generation;
+                        let back =
+                            once::goes_back(&decoded, RangeId(range), named, &user_key(&key));
                         for descriptor in &decoded {
                             cache.learn(descriptor);
                             if descriptor.range.get() == range {
@@ -11572,7 +11668,7 @@ pub(crate) async fn client_with<E: Environment>(
                             Ok(None) => break,
                             Err(()) => return,
                         }
-                        if frozen {
+                        if back {
                             unfinished = Some(seq);
                         } else {
                             match refusers.next(&cache, range, servers, target) {
@@ -12704,6 +12800,22 @@ pub fn run_on_engine<S: Into<Storage>>(
     if watch.stopped.is_none() {
         advance(&mut sim, schedule.settle, &mut watch);
     }
+    // D-268: the two seconds are too short where only a server with a slow clock can win.
+    let went_on = slow_clock::go_on(
+        &mut sim,
+        &schedule.drifts,
+        watch.stopped.is_some(),
+        |sim, records| {
+            let mut so_far = Report::so_far(sim, records, last_heal, cluster.key_range());
+            so_far.cluster = cluster;
+            so_far
+        },
+        Report::late_writes,
+        |sim, step| {
+            advance(sim, step, &mut watch);
+            watch.stopped.is_none()
+        },
+    );
     // Where the run stopped, read off the simulator: each budgeted wait above returns
     // when its event lands, and an arm skips its tail when its wait ran out, so the
     // schedule's total is not this (D-102).
@@ -12745,6 +12857,7 @@ pub fn run_on_engine<S: Into<Storage>>(
         cluster,
         aimed,
         splits: split_stats.lock().unwrap().clone(),
+        went_on,
     }
 }
 
@@ -13426,6 +13539,7 @@ mod tests {
             cluster: Cluster::OneGroup,
             aimed: Vec::new(),
             splits: SplitStats::default(),
+            went_on: Duration::ZERO,
         }
     }
 
@@ -18719,6 +18833,53 @@ mod tests {
         );
     }
 
+    /// An apply that the fence of a merge refused names a key, and stands behind a merge of its
+    /// range. In a run in which nothing merges it is a stamp from nowhere, as before.
+    // D-267
+    #[test]
+    fn the_payload_oracle_takes_a_fenced_apply_only_behind_a_merge() {
+        const LEFT: u64 = 1;
+        let by_one = |event| record(ms(1), ms(1), Some(1), event);
+        let shows = |index, end: &'static [u8], generation, state| {
+            by_one(TraceEvent::RangeDescriptor {
+                range: LEFT,
+                index,
+                applied: index,
+                start: Bytes::new(),
+                end: Bytes::from_static(end),
+                generation,
+                voters: vec![1, 2, 3],
+                state,
+            })
+        };
+        let refused = |key: Option<&'static [u8]>| {
+            by_one(TraceEvent::RaftApply {
+                server: 1,
+                range: LEFT,
+                index: 9,
+                entry_term: 1,
+                hash: 9,
+                key: key.map(Bytes::from_static),
+                effect: ApplyEffect::Fenced,
+            })
+        };
+        let merging = ananke_env::RangeState::Merging {
+            right: 2,
+            right_generation: 1,
+            begun: 4,
+        };
+        let merge = [
+            shows(4, b"k", 1, merging),
+            shows(6, b"z", 2, ananke_env::RangeState::Live),
+        ];
+        let says = |records: &[TraceRecord]| payload_is_well_formed(records, &[LEFT]);
+        says(&[&merge[..], &[refused(Some(b"m"))]].concat()).expect("the merge is below it");
+        let why = says(&[refused(Some(b"m"))]).expect_err("nothing merged");
+        assert!(why.contains("from before a merge"), "{why}");
+        let why = says(&[&merge[..], &[refused(None)]].concat()).expect_err("no key");
+        assert!(why.contains("`fenced` and names no key"), "{why}");
+    }
+
     /// Server 4's answer to node 2's collector: `range`'s descriptor, confirmed at 9 and read
     /// from an engine version at `applied`.
     // D-166
@@ -21487,6 +21648,7 @@ mod refusers {
             generation: 2,
             voters: voters.iter().map(|v| ServerId(*v)).collect(),
             state: RangeState::Live,
+            since: 0,
         }
     }
 
@@ -22613,6 +22775,164 @@ mod refusers {
             "{counted:?}"
         );
         assert_eq!(writes_keep_their_seq(&records), Ok(()));
+    }
+
+    /// **The fence of a merge** (SHARD.md §3): the range has taken another in, holds the key, and
+    /// refuses a put. The refusal says at which generation the range last gained keys.
+    /// - The put named an older generation. The refusal is final, so the put goes on in the same
+    ///   range under a new number.
+    /// - The same, and another server had the put too: it keeps its number and waits out its
+    ///   deadline (D-249).
+    /// - The put named the merge's own generation: its leader had not applied the merge when it took
+    ///   the put in. That is not final. The put waits for [`REFUSED_WAIT`], keeps its number and
+    ///   goes back to that server.
+    // D-267
+    #[test]
+    fn a_client_goes_on_under_a_new_number_only_where_the_fence_refused_an_old_generation() {
+        const MERGED: u64 = 5;
+        fn merged() -> RangeDescriptor {
+            RangeDescriptor {
+                generation: MERGED,
+                since: MERGED,
+                ..descriptor(ASKED, &[1, 2, 3])
+            }
+        }
+        fn fenced_at_first(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let reply = match (server, nth) {
+                (1, 0) => Reply::NotLeader {
+                    leader: Some(ServerId(2)),
+                },
+                (2, 0) => Reply::RangeMismatch {
+                    descriptors: vec![merged().encode()],
+                },
+                _ => Reply::Outcome(Outcome::Done),
+            };
+            vec![(0, reply)]
+        }
+        let numbers = |records: &[TraceRecord]| -> Vec<(u64, u64)> {
+            let sends = sends(records).into_iter();
+            sends.map(|(seq, range, _)| (seq, range)).collect()
+        };
+        assert!(descriptor(ASKED, &[1, 2, 3]).generation < MERGED);
+
+        let old = holding_the_range(None);
+        let (records, counted) = client_from(7, old, fenced_at_first, vec![put_first_to(2)]);
+        assert_eq!(numbers(&records), [(0, ASKED), (1, ASKED)]);
+        assert_eq!((counted.completed, counted.abandoned), (1, 0));
+
+        let old = holding_the_range(None);
+        let (records, counted) = client_from(7, old, fenced_at_first, vec![put_first_to(1)]);
+        assert_eq!(numbers(&records), [(0, ASKED), (0, ASKED)]);
+        assert_eq!(
+            (counted.refused_with_a_send_open, counted.abandoned),
+            (1, 1),
+            "{counted:?}"
+        );
+
+        let mut ahead = holding_the_range(None);
+        ahead.learn(&merged());
+        let (records, counted) = client_from(7, ahead, fenced_at_first, vec![put_first_to(2)]);
+        let sent: Vec<Instant> = records
+            .iter()
+            .filter(|record| matches!(record.event, TraceEvent::ClientSend { .. }))
+            .map(|record| record.at)
+            .collect();
+        assert_eq!(sends(&records), [(0, ASKED, 2), (0, ASKED, 2)]);
+        assert!(sent[1].duration_since(sent[0]) >= REFUSED_WAIT);
+        assert_eq!((counted.completed, counted.abandoned), (1, 0));
+    }
+
+    /// **Where a put goes after a refusal that is not final** (SHARD.md §3). The client knows of a
+    /// merge, and sends its put to server 2 first. The next voter is server 3.
+    /// - Server 2 had not applied the merge when it took the put in, and has now. The put goes back
+    ///   to it. In between the range has split, or another one has taken it in: this refusal is
+    ///   final, and the put goes on under a new number. Server 3 says the same. But a put that asked
+    ///   it would have a send open at server 2, and end as pending (D-249).
+    /// - Server 2 lags, and shows the range from before the merge. The put goes on to server 3.
+    // D-267
+    #[test]
+    fn a_client_goes_back_to_the_server_that_refused_its_write_behind_a_merge() {
+        // A send's number, range and server, as [`sends`] has them.
+        type Sent = (u64, u64, u64);
+        const MERGED: u64 = 5;
+        const INTO: u64 = 3;
+        fn at(generation: u64, range: u64) -> RangeDescriptor {
+            RangeDescriptor {
+                generation,
+                ..descriptor(range, &[1, 2, 3])
+            }
+        }
+        fn merged() -> RangeDescriptor {
+            RangeDescriptor {
+                since: MERGED,
+                ..at(MERGED, ASKED)
+            }
+        }
+        // What the range keeps of the key's side in a split, and what it gives away.
+        fn left(generation: u64) -> RangeDescriptor {
+            RangeDescriptor {
+                end: user_key(KEY),
+                ..at(generation, ASKED)
+            }
+        }
+        fn right(generation: u64) -> RangeDescriptor {
+            RangeDescriptor {
+                start: user_key(KEY),
+                ..at(generation, MOVED_TO)
+            }
+        }
+        fn refused(held: &[RangeDescriptor]) -> Reply {
+            Reply::RangeMismatch {
+                descriptors: held.iter().map(RangeDescriptor::encode).collect(),
+            }
+        }
+        fn answered(server: u64, nth: usize, first: Reply, next: Reply) -> Vec<(u64, Reply)> {
+            let reply = match (server, nth) {
+                (2, 0) => first,
+                (2, 1) | (3, 0) => next,
+                _ => Reply::Outcome(Outcome::Done),
+            };
+            vec![(0, reply)]
+        }
+        let split: Answers = |server, nth| {
+            let since = refused(&[left(MERGED + 1), right(MERGED + 1)]);
+            answered(server, nth, refused(&[merged()]), since)
+        };
+        let taken_in: Answers = |server, nth| {
+            let since = refused(&[at(MERGED + 1, INTO)]);
+            answered(server, nth, refused(&[merged()]), since)
+        };
+        let lags: Answers = |server, nth| {
+            let before = refused(&[left(MERGED - 1), right(MERGED - 1)]);
+            answered(server, nth, before, Reply::Outcome(Outcome::Done))
+        };
+        let cases: [(&str, Answers, &[Sent]); 3] = [
+            (
+                "a split since",
+                split,
+                &[(0, ASKED, 2), (0, ASKED, 2), (1, MOVED_TO, 1)],
+            ),
+            (
+                "taken in since",
+                taken_in,
+                &[(0, ASKED, 2), (0, ASKED, 2), (1, INTO, 1)],
+            ),
+            ("a replica that lags", lags, &[(0, ASKED, 2), (0, ASKED, 3)]),
+        ];
+        for (what, answers, sent) in cases {
+            let mut ahead = holding_the_range(None);
+            ahead.learn(&merged());
+            for range in [MOVED_TO, INTO] {
+                ahead.set_hint(RangeId(range), ServerId(1));
+            }
+            let (records, counted) = client_from(7, ahead, answers, vec![put_first_to(2)]);
+            let open = counted.refused_with_a_send_open;
+            assert_eq!(
+                (&sends(&records)[..], open, counted.completed),
+                (sent, 0, 1),
+                "{what}: {counted:?}"
+            );
+        }
     }
 
     /// **K4's deadline** (SHARD.md §3; D-195, K4): once a node with no replica has refused an
