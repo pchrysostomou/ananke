@@ -600,10 +600,10 @@ fn a_merge_that_is_asked_for_while_a_split_is_open_waits_for_its_end() {
 }
 
 /// How long an operator takes at most to give a move up once nothing keeps the end of its range from him
-/// ([`Gone::took`]). He can be in the middle of a round that comes to nothing then: 100 ms for the range, 100 ms for
-/// the meta range and 40 ms of pause. In the next one he waits 100 ms for the range again, and the meta range
-/// answers.
-const GIVES_UP_WITHIN: Duration = Duration::from_millis(400);
+/// ([`Gone::took`]). The longest of 1,000 seeds was 261.1 ms, and this is a quarter more. He can have asked the meta
+/// range in vain just before that moment. Then his round lasts up to 100 ms more, his pause 40 ms, and in the next
+/// round he waits 100 ms for the range before he asks the meta range again and hears from it.
+const GIVES_UP_WITHIN: Duration = Duration::from_millis(330);
 
 /// **What the two runs are about**, on every seed. The operator's request got lost and no change of voters was ever
 /// open. Or one was, the merge was refused meanwhile, and none began before the leader had given the change up.
