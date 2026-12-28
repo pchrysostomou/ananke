@@ -83,6 +83,9 @@ pub const WITHIN: Duration = Duration::from_secs(240);
 /// How many splits the driver has under way at once. A split is under way until the right half has a leader
 /// and a replica on each of its voters.
 pub const AT_ONCE: usize = 10;
+/// How long the right half of a split may take once the driver knows that the split was done. A run in which
+/// one takes longer ends there, in words.
+pub const HALF: Duration = Duration::from_secs(30);
 /// How long the nodes are left alone before the quiet window, for what the clients left.
 pub const DRAIN: Duration = Duration::from_millis(500);
 /// The moves that the rebalancers may have in flight at once, which is their default (Q30).
@@ -295,14 +298,18 @@ impl View {
         }
     }
 
-    /// Whether the range that begins with piece `at` has a leader and a replica on each of its voters.
-    fn whole(&self, at: u64) -> bool {
+    /// What the range that begins with piece `at` lacks of a leader and a replica on each of its voters, in
+    /// words; `None` where it has both.
+    fn lacks(&self, at: u64) -> Option<String> {
         let mut ranges = self.ranges.iter();
-        let found = ranges.find(|(_, known)| known.pieces.0 == at);
-        found.is_some_and(|(range, known)| {
-            let made = self.made.get(range);
-            self.leaders.contains_key(range)
-                && made.is_some_and(|made| known.voters.is_subset(made))
+        let Some((range, known)) = ranges.find(|(_, known)| known.pieces.0 == at) else {
+            return Some("no node has made it".to_owned());
+        };
+        let (made, leader) = (self.made.get(range), self.leaders.get(range));
+        let whole = leader.is_some() && made.is_some_and(|made| known.voters.is_subset(made));
+        (!whole).then(|| {
+            let voters = &known.voters;
+            format!("range {range} is on {made:?} of its voters {voters:?}, led by {leader:?}")
         })
     }
 
@@ -350,6 +357,8 @@ struct Asked {
     of: u64,
     since: Instant,
     answer: Arc<Mutex<Option<Reply>>>,
+    /// Since when the driver has known that the split was done.
+    done: Option<Instant>,
 }
 
 /// A run while it goes on.
@@ -365,6 +374,8 @@ struct Life<W> {
     refused: Refusals,
     /// The last of them: the range, its generation, the server and the refusal.
     last_refused: Option<(u64, u64, u64, &'static str)>,
+    /// The longest time from the request for a split until its right half had come.
+    longest_half: Duration,
     stopped: Option<String>,
     caps: Caps,
     watch: W,
@@ -436,25 +447,44 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
         let mut alone: BTreeMap<u64, Instant> = BTreeMap::new();
         self.part(name, |life| {
             let now = life.now();
+            let mut lost = None;
             under_way.retain(|range, asked| {
-                if life.view.ranges[range].generation > asked.generation {
-                    return !life.view.whole(asked.at);
-                }
+                // The split ends the range at the key. A risen generation is not enough: a move of the
+                // range raises it too, and the split that was asked for before it is refused then.
+                // D-NNN
+                let split = life.view.ranges[range].pieces.1 <= asked.at;
                 let refusal = match asked.answer.lock().expect("a split's answer").as_ref() {
-                    Some(Reply::Outcome(Outcome::Refused(reason))) => reason.name(),
-                    // The word that it was done can come before the trace is read.
-                    Some(Reply::Outcome(_)) if now < asked.since + PATIENCE => return true,
-                    Some(Reply::Outcome(_)) => "done, and not seen",
-                    Some(Reply::NotLeader { .. }) => "not the leader",
-                    Some(Reply::RangeMismatch { .. }) => "mismatch",
+                    _ if split => None,
+                    Some(Reply::Outcome(Outcome::Refused(reason))) => Some(reason.name()),
+                    Some(Reply::Outcome(_)) => None,
+                    Some(Reply::NotLeader { .. }) => Some("not the leader"),
+                    Some(Reply::RangeMismatch { .. }) => Some("mismatch"),
                     None if now < asked.since + PATIENCE => return true,
-                    None => "no answer",
+                    None => Some("no answer"),
+                };
+                let Some(refusal) = refusal else {
+                    let Some(lacks) = life.view.lacks(asked.at) else {
+                        life.longest_half = life.longest_half.max(now.duration_since(asked.since));
+                        return false;
+                    };
+                    if now > *asked.done.get_or_insert(now) + HALF {
+                        lost = Some(format!(
+                            "{name}: the split of range {range} at piece {} was done, and {HALF:?} later its \
+                             right half has not come: {lacks}",
+                            asked.at
+                        ));
+                    }
+                    return true;
                 };
                 *life.refused.entry((refusal, asked.of)).or_default() += 1;
                 life.last_refused = Some((*range, asked.generation, asked.of, refusal));
                 alone.insert(*range, now + PAUSE);
                 false
             });
+            if lost.is_some() {
+                life.stopped = lost;
+                return false;
+            }
             let ranges = life.view.ranges.iter();
             let wide: Vec<(u64, u64, u64)> = ranges
                 .filter(|(_, known)| known.pieces.1 - known.pieces.0 > most)
@@ -481,6 +511,7 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                         of: leader,
                         since: now,
                         answer,
+                        done: None,
                     };
                     under_way.insert(*range, asked);
                 }
@@ -579,6 +610,8 @@ pub struct Thousand {
     pub quiet: (Instant, Instant),
     /// How often each refusal of a split came, and how often no answer did, by the server.
     pub refused: Refusals,
+    /// The longest time from the request for a split until its right half had come.
+    pub longest_half: Duration,
     /// What the clients did.
     pub clients: ClientStats,
     /// Its trace.
@@ -618,6 +651,7 @@ pub fn run_watched(
         parts: Vec::new(),
         refused: BTreeMap::new(),
         last_refused: None,
+        longest_half: Duration::ZERO,
         stopped: None,
         caps,
         watch,
@@ -661,6 +695,7 @@ pub fn run_watched(
         cluster,
         parts,
         refused,
+        longest_half,
         stopped,
         ..
     } = life;
@@ -671,6 +706,7 @@ pub fn run_watched(
         parts,
         quiet: (from, ended),
         refused,
+        longest_half,
         clients,
         records,
         stopped,
@@ -812,7 +848,8 @@ impl Thousand {
                 .or_default() += 1;
         }
         format!(
-            "K {} uniform {} records {} moves {}/{}/{} refused {:?} client ops {} frames at rest {at_rest:?} | {}",
+            "K {} uniform {} records {} moves {}/{}/{} refused {:?} longest half {:?} client ops {} \
+             frames at rest {at_rest:?} | {}",
             self.seed,
             self.uniform,
             self.records.len(),
@@ -820,6 +857,7 @@ impl Thousand {
             moves(RebalancePhase::Done),
             moves(RebalancePhase::Abandoned),
             self.refused,
+            self.longest_half,
             self.clients.completed,
             parts.join(", "),
         )
