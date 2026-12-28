@@ -705,7 +705,7 @@ fn refuses_for_now(
 ///   no longer holds the key and the number stays on the range.
 /// - A merge adds two refusals to these (D-259, D-267). A range that is frozen for one still holds the
 ///   key, and so does one that has not applied one yet when it takes the write in. Such a replica refuses
-///   the write for now ([`refuses_for_now`]), and the write goes back to that server under its number and
+///   the write for now (`refuses_for_now`), and the write goes back to that server under its number and
 ///   its range. That server can have no replica of the range by then, and name the range that took it in.
 ///   It never serves the old one again, so this refusal ends the number. The write may go on under a new
 ///   one if every send of the old one went to that server, and sends nothing more otherwise.
