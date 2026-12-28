@@ -34,7 +34,8 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
-use ananke_sim::raft::slow_clock::few_went_on;
+use ananke_sim::raft::slow_clock::{GoesOnFor, few_went_on};
+use ananke_sim::shard::merges;
 use ananke_sim::shard::moves::Kind;
 use ananke_sim::shard::reached::{Phase, Reached};
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
@@ -51,6 +52,14 @@ struct Seen {
     /// How much longer the run went on (`raft::Report::went_on`).
     // D-268
     went_on: Duration,
+    /// Each attempt at a merge that the trace has, and when the last fault healed.
+    // D-280
+    attempts: Vec<merges::Attempted>,
+    met: merges::Met,
+    healed: Instant,
+    /// The freezes without an end of which the bound on their end asks nothing, and why.
+    // D-280
+    left_out: Vec<((u64, u64, u64), merges::Lost)>,
     /// What the run's moves came to, and what their operators saw.
     // D-239
     moves: shard::moves::Figures,
@@ -534,6 +543,14 @@ fn seen_of(seed: u64) -> Seen {
         new_voters,
         excused: checked.ranges_excused(),
         seed,
+        attempts: merges::attempts_of(&checked.records),
+        left_out: merges::left_out(checked),
+        met: merges::Met::of(
+            &checked.records,
+            &merges::attempts_of(&checked.records),
+            &report.driver,
+        ),
+        healed: report.last_fault_healed,
         verdict,
     }
 }
@@ -556,6 +573,221 @@ fn few_moves_are_let_go(system: &str, seeds: usize, let_go: &[u64]) {
         "{system}: a move is let go on {} of {seeds} seeds only because a voter without a replica \
          votes for nobody, and {most} may have one: {let_go:?}",
         let_go.len()
+    );
+}
+
+/// Floors under what the drawn merges meet: a change of the schedule, or of the server, that keeps them from it is
+/// red. Seeds 0 to 999 gave 282 completed merges, 72 seeds on which a range refused a split or a change, 134 with
+/// a snapshot over a merge, 321 with a request again under its number, 21 with a split during an attempt and 20
+/// with a move beside one. Each floor is half of that at the most. A leader's crash during an attempt came on
+/// seven seeds, too few for a floor.
+// D-280
+fn merges_meet(seen: &[Seen], seeds: u64) {
+    let attempts = seen.iter().flat_map(|s| &s.attempts);
+    let merged = attempts
+        .filter(|one| matches!(one.ended, Some((_, true))))
+        .count();
+    assert!(
+        seeds < 20 || merged > 0,
+        "no drawn merge was completed on {seeds} seeds"
+    );
+    let on = |met: fn(&merges::Met) -> usize| seen.iter().filter(|s| met(&s.met) > 0).count();
+    let per_thousand = [
+        ("completed merges", merged, 140),
+        (
+            "seeds with a split or a change refused",
+            on(|met| met.refused),
+            24,
+        ),
+        (
+            "seeds with a snapshot over a merge",
+            on(|met| met.snapshots),
+            45,
+        ),
+        (
+            "seeds with a request again under its number",
+            on(|met| met.repeated),
+            107,
+        ),
+        (
+            "seeds with a split during an attempt",
+            on(|met| met.splits),
+            4,
+        ),
+        (
+            "seeds with a move beside an attempt",
+            on(|met| met.moves),
+            4,
+        ),
+    ];
+    let thousands = usize::try_from(seeds / 1000).expect("small");
+    for (what, met, floor) in per_thousand {
+        let floor = floor * thousands;
+        assert!(
+            met >= floor,
+            "{what}: {met} over {seeds} seeds, and {floor} is the floor"
+        );
+    }
+}
+
+/// Prints of each seed that draws a merge what was drawn and how it ended, on the operator's word and in
+/// the trace, and then how many came to what.
+// D-280
+fn print_merges(seen: &[Seen]) {
+    let mut ends: BTreeMap<String, usize> = BTreeMap::new();
+    let mut spans: Vec<Duration> = Vec::new();
+    let (mut merged, mut given_up, mut open, mut late) = (0, 0, 0, 0);
+    let mut drew = 0;
+    let (mut frozen_past, mut wrote_past, mut wrote) = (Vec::new(), Vec::new(), Vec::new());
+    for s in seen {
+        let begun = s.attempts.len();
+        for merge in &s.driver.merges {
+            drew += 1;
+            let kind = format!("{:?}", merge.last);
+            let kind = kind.split('(').next().unwrap_or_default().to_owned();
+            *ends.entry(kind).or_default() += 1;
+            println!(
+                "shard: merge: seed {}: at {:?}, last request by {:?}, {:?}: ranges {:?}, {} requests, {} of \
+                 them again, refused {:?}, {:?} after {} attempts heard and {begun} in the trace{}",
+                s.seed,
+                merge.drawn.at,
+                merge.drawn.last,
+                merge.drawn.beside,
+                merge.pair,
+                merge.requests,
+                merge.repeated,
+                merge.refused,
+                merge.last,
+                merge.attempts.len(),
+                if s.verdict.is_err() { "; RED" } else { "" },
+            );
+        }
+        for asked in &s.driver.beside_merges {
+            println!(
+                "shard: beside: seed {}: {:?} to range {}: {}",
+                s.seed, asked.drawn, asked.range, asked.answer
+            );
+        }
+        for one in &s.attempts {
+            let since = |to: Option<Instant>| to.map(|to| to.duration_since(one.at));
+            match one.ended {
+                Some((_, true)) => merged += 1,
+                Some((_, false)) => given_up += 1,
+                None => open += 1,
+            }
+            // A range that froze is let go by its unfreeze or its merge, and not by the end of the attempt.
+            let over = if one.frozen.is_some() {
+                one.free
+            } else {
+                one.ended.map(|(at, _)| at)
+            };
+            if one.frozen.is_some() && one.free.is_none() {
+                let red = if s.verdict.is_err() {
+                    ", in a red run"
+                } else {
+                    ""
+                };
+                let why = s.left_out.iter().find(|(name, _)| *name == one.name);
+                println!(
+                    "shard: attempt: seed {}: {:?} NEVER LET GO{red}, lost: {:?}",
+                    s.seed,
+                    one.name,
+                    why.map(|(_, lost)| lost)
+                );
+            }
+            spans.extend(since(over));
+            // A run that a check stopped did not come to its last heal.
+            late += usize::from(s.verdict.is_ok() && over.is_none_or(|over| over > s.healed));
+            println!(
+                "shard: attempt: seed {}: {:?} began {:?} before the last heal, frozen after {:?}, ended {:?} \
+                 after {:?}, free after {:?}, a write heard of after {:?}",
+                s.seed,
+                one.name,
+                s.healed.checked_duration_since(one.at),
+                since(one.frozen),
+                one.ended.map(|(_, merged)| merged),
+                since(one.ended.map(|(at, _)| at)),
+                since(one.free),
+                since(one.written),
+            );
+            let past = |to: Option<Instant>| to.and_then(|to| to.checked_duration_since(s.healed));
+            if s.verdict.is_ok() && one.frozen.is_some() && past(one.free).is_some() {
+                frozen_past.push((past(one.free), s.seed));
+                wrote_past.push((past(one.written), s.seed));
+            }
+            if let (Some(free), Some(written)) = (one.free, one.written) {
+                wrote.push((written.duration_since(free), s.seed));
+            }
+        }
+    }
+    spans.sort_unstable();
+    let met = |count: fn(&merges::Met) -> usize| {
+        let counts = seen.iter().map(|s| count(&s.met)).filter(|n| *n > 0);
+        let (seeds, all) = counts.fold((0, 0), |(seeds, all), n| (seeds + 1, all + n));
+        format!("{all} on {seeds} seeds")
+    };
+    println!(
+        "shard: merges met: splits that took effect {}, splits and changes refused {}, moves {}, a leader's \
+         crash before the freeze {}, before the end {}, before the keys were free {}, snapshots over a merge \
+         {}, requests again under their number {}",
+        met(|met| met.splits),
+        met(|met| met.refused),
+        met(|met| met.moves),
+        met(|met| met.crashes[0]),
+        met(|met| met.crashes[1]),
+        met(|met| met.crashes[2]),
+        met(|met| met.snapshots),
+        met(|met| met.repeated),
+    );
+    // D-280: no server refused these. An operator knows what it has begun, and has one move of a range open.
+    let beside = |s: &&Seen| {
+        let mut asked = s.driver.beside_merges.iter();
+        asked.any(|asked| asked.answer == shard::moves::OWN_OPEN)
+    };
+    let drawn = |s: &&Seen| s.fates.iter().any(|fate| fate.own_open > 0);
+    let on = |of: &dyn Fn(&&Seen) -> bool| -> Vec<u64> {
+        seen.iter().filter(|s| of(s)).map(|s| s.seed).collect()
+    };
+    println!(
+        "shard: moves that were not begun, since {}: beside a merge on the seeds {:?}, and drawn ones, which \
+         looked again, on the seeds {:?}",
+        shard::moves::OWN_OPEN,
+        on(&beside),
+        on(&drawn),
+    );
+    // Only the mover beside a merge can be in a drawn one's way: a move that has ended gives its range back.
+    let own = on(&|s| drawn(s) && s.attempts.is_empty());
+    assert!(
+        own.is_empty(),
+        "a drawn move was in its own way on the seeds {own:?}"
+    );
+    let left_out = |why: merges::Lost| -> Vec<u64> {
+        let named = |s: &&Seen| s.left_out.iter().any(|(_, lost)| *lost == why);
+        seen.iter().filter(named).map(|s| s.seed).collect()
+    };
+    println!(
+        "shard: merges: freezes without an end that nobody could end, and that no bound asks for: with a \
+         majority of the right range lost on the seeds {:?}, and with one of the left range lost while the \
+         attempt was open on the seeds {:?}",
+        left_out(merges::Lost::Right),
+        left_out(merges::Lost::Left),
+    );
+    println!(
+        "shard: merges and the last heal: {} freezes ended after it, the last {:?} after it (time, seed); a \
+         write to a key that had been frozen then was heard of {:?} after it at the latest, and {:?} after \
+         the freeze over all",
+        frozen_past.len(),
+        frozen_past.iter().max(),
+        wrote_past.iter().max(),
+        wrote.iter().max(),
+    );
+    println!(
+        "shard: merges: {drew} of {} seeds asked for one: {ends:?}; {merged} attempts merged, {given_up} were \
+         given up, {open} have no end, {late} were not over at the last heal; from the first entry to the end \
+         of the freeze {:?} in the median, {:?} at most",
+        seen.len(),
+        spans.get(spans.len() / 2),
+        spans.last(),
     );
 }
 
@@ -893,10 +1125,16 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
             println!("shard: red: {why}");
         }
     }
-    // D-268
+    // D-268. D-280: a run with a freeze after the last heal counts apart, whatever its clocks.
     let went_on = seen.iter().filter(|s| !s.went_on.is_zero());
-    let went_on = went_on.map(|s| (s.seed, s.went_on)).collect();
-    few_went_on("shard", seeds(), &went_on);
+    let (froze, slow): (Vec<&Seen>, Vec<&Seen>) =
+        went_on.partition(|s| s.attempts.iter().any(|one| one.outlasts(s.healed)));
+    for (why, runs) in [(GoesOnFor::ASlowClock, slow), (GoesOnFor::AFreeze, froze)] {
+        let went_on = runs.iter().map(|s| (s.seed, s.went_on)).collect();
+        few_went_on("shard", seeds(), why, &went_on);
+    }
+    print_merges(&seen);
+    merges_meet(&seen, seeds());
     print_moves(&seen);
     print_reached(&seen);
     let count = seen.len();
@@ -1683,6 +1921,159 @@ fn a_client_that_keeps_its_number_past_a_pending_send_is_caught_by_the_k3_check_
     );
 }
 
+/// §10's `ChangeWhileFrozen` on the sharded sweep: a leader that takes a change of voters while its range merges or
+/// is frozen. The operator beside a merge asks for one, and check 22 names the leader that takes it. Its request
+/// has to meet the attempt, so that is rare: 23 of seeds 0 to 999, on 435 of which somebody asks for a merge. The
+/// catch is asserted from a thousand seeds on, at the premerge and the nightly tier (D-061). Below that the test
+/// runs the share, and asks that no other check finds anything.
+// D-280
+#[test]
+fn a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharded_sweep() {
+    let words = "membership change on a merging or frozen range";
+    caught_beside_a_merge(RangeVariant::ChangeWhileFrozen, "check 22", words);
+}
+
+/// §10's `MergeNotResumed`: a leader of the left range that finds an attempt leaves it alone, so the right range
+/// stays frozen. The bound on a freeze finds that, and nothing else does. It takes a leader of the left range that
+/// is lost while its attempt is open, on 11 of seeds 0 to 999. So it is asserted from a thousand seeds on, at the
+/// premerge and the nightly tier (D-061). Below that the test runs the share.
+// D-280
+#[test]
+fn a_leader_that_leaves_an_attempt_alone_is_caught_by_the_bound_on_a_freeze_on_the_sharded_sweep() {
+    let words = "a freeze ends 2.26s after that at the latest";
+    caught_beside_a_merge(
+        RangeVariant::MergeNotResumed,
+        "the bound on a freeze",
+        words,
+    );
+}
+
+/// A freeze has its time under every policy, so a run goes on for one under every policy too. Seed 411 has a policy
+/// that is not the uniform one. Its run would end 60 ms before the time of a freeze that a leader left alone, and
+/// nobody would ask for that freeze's end.
+// D-280
+#[test]
+fn seed_411_a_run_goes_on_for_a_freeze_whatever_its_policy_is() {
+    let (raft, node) = (Variants::default(), NodeVariants::correct());
+    let variants = RangeVariants::of(&[RangeVariant::MergeNotResumed]);
+    let report = shard::run_with(411, shard::Schedule::draw(411), raft, node, variants);
+    assert!(!report.checked.uniform(), "seed 411 has another policy");
+    let went_on = report.checked.went_on;
+    assert!(
+        !went_on.is_zero(),
+        "the run ended before the freeze's time was over"
+    );
+    let why = report.check().expect_err("the freeze never ends");
+    assert!(
+        why.contains("a freeze ends 2.26s after that at the latest"),
+        "{why}"
+    );
+}
+
+/// Runs `variant` on the sweep's seeds that ask for a merge. What a run's checks find has to have `words`, those of
+/// `check`, and from a thousand seeds on they have to find something.
+// D-280
+fn caught_beside_a_merge(variant: RangeVariant, check: &str, words: &str) {
+    let run = if seeds() >= 1000 {
+        share().max(1000)
+    } else {
+        share()
+    };
+    let found = sweep(run, |seed| {
+        let schedule = shard::Schedule::draw(seed);
+        (!schedule.merges.is_empty()).then(|| {
+            let (raft, node) = (Variants::default(), NodeVariants::correct());
+            let variants = RangeVariants::of(&[variant]);
+            let report = shard::run_with(seed, schedule, raft, node, variants);
+            report.check().err().map(|why| (seed, why))
+        })
+    });
+    let asked = found.iter().flatten().count();
+    let caught: Vec<&(u64, String)> = found.iter().flatten().flatten().collect();
+    let seeds: Vec<u64> = caught.iter().map(|(seed, _)| *seed).collect();
+    println!(
+        "shard: {}: {check} on {} of {asked} seeds that ask for a merge, of {run}: {seeds:?}, first {:?}",
+        variant.name(),
+        caught.len(),
+        caught.first()
+    );
+    assert!(
+        caught.iter().all(|(_, why)| why.contains(words)),
+        "something else was found: {caught:?}"
+    );
+    assert!(
+        run < 1000 || !caught.is_empty(),
+        "no request met an attempt on {run} seeds, or {check} is silent"
+    );
+}
+
+/// Whether the meta apply that `why` tells of, a finding of check 16 on `records`, names a range that a merge had
+/// ended before it.
+// D-280
+fn names_an_ended_range(records: &[TraceRecord], why: &str) -> bool {
+    let named = why.split_once(" for range ").and_then(|(_, rest)| {
+        let (range, rest) = rest.split_once(" at generation ")?;
+        let (generation, _) = rest.split_once(", where meta")?;
+        Some((range.parse::<u64>().ok()?, generation.parse::<u64>().ok()?))
+    });
+    let mut ended: BTreeSet<u64> = BTreeSet::new();
+    records.iter().any(|record| match &record.event {
+        TraceEvent::RangeMerged { right, .. } => {
+            ended.insert(*right);
+            false
+        }
+        TraceEvent::MetaApplied { descriptors, .. } => named.is_some_and(|named| {
+            let late = descriptors
+                .iter()
+                .any(|it| (it.range, it.generation) == named);
+            late && ended.contains(&named.0)
+        }),
+        _ => false,
+    })
+}
+
+/// The second way to §10's `MetaOverwritesByArrival`: a record of a range comes to meta after the merge that ended
+/// the range, and is stored over what the merge left there. The first is a record that a split has overtaken
+/// (`sim/tests/node.rs`). This one is rare: check 16 finds the variant on 155 of seeds 0 to 999, of the 435 on
+/// which somebody asks for a merge, and on seven of them the late record is of a range that had ended. So it is
+/// asserted from a thousand seeds on, at the premerge and the nightly tier (D-061). Below that the test runs the
+/// share.
+// D-280
+#[test]
+fn an_old_record_of_a_range_that_a_merge_ended_is_caught_by_check_16_on_the_sharded_sweep() {
+    let run = if seeds() >= 1000 {
+        share().max(1000)
+    } else {
+        share()
+    };
+    let found = sweep(run, |seed| {
+        let schedule = shard::Schedule::draw(seed);
+        (!schedule.merges.is_empty()).then(|| {
+            let variant = RangeVariants::of(&[RangeVariant::MetaOverwritesByArrival]);
+            let (raft, node) = (Variants::default(), NodeVariants::correct());
+            let report = shard::run_with(seed, schedule, raft, node, variant);
+            let why = report.check().err()?;
+            let ended = names_an_ended_range(&report.checked.records, &why);
+            Some((seed, ended, why))
+        })
+    });
+    let asked = found.iter().flatten().count();
+    let caught = || found.iter().flatten().flatten();
+    let of_check_16 = |why: &str| why.contains("meta never goes back");
+    let late = caught().filter(|(_, ended, why)| *ended && of_check_16(why));
+    let late: Vec<u64> = late.map(|(seed, ..)| *seed).collect();
+    println!(
+        "shard: MetaOverwritesByArrival: caught on {} of {asked} seeds that ask for a merge, of {run}, and with \
+         the record of a range that a merge had ended on {}: {late:?}",
+        caught().count(),
+        late.len(),
+    );
+    assert!(
+        run < 1000 || !late.is_empty(),
+        "no record of a range came after the merge that ended it on {run} seeds, or check 16 is silent"
+    );
+}
+
 /// The write bound's words where no write of any key completed after the heal, and where the first
 /// came later than the bound from the heal.
 // D-113
@@ -1825,7 +2216,9 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
             "seed {seed} trips the write bound again: re-audit the pin (CONTRIBUTING.md)"
         );
     }
-    let found = sweep(run, |seed| bound(seed, shard::Schedule::draw(seed)));
+    let found = sweep(run, |seed| {
+        bound(seed, shard::Schedule::without_merges(seed))
+    });
     let uniform = found.iter().filter(|f| f.0).count();
     let caught: Vec<&String> = found.iter().filter_map(|f| f.1.as_ref()).collect();
     let by = |words: &str| caught.iter().filter(|why| why.contains(words)).count();
@@ -2727,7 +3120,7 @@ fn clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_
     let held = raft::election_max() * raft::LIVENESS_TIMEOUTS + Duration::from_millis(50);
     let run = share();
     let found = sweep(run, |seed| {
-        let mut schedule = shard::Schedule::draw(seed);
+        let mut schedule = shard::Schedule::without_merges(seed);
         schedule.clients_held_off = Some(held);
         let report = shard::run_with(
             seed,

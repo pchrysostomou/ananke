@@ -28,6 +28,10 @@
 //! draws a shape, of one replica of a user range onto node 4 or 5 ([`moves`]). A pinned seed runs
 //! the schedule on which it was found, without them ([`Schedule::without_moves`]).
 //!
+//! **The merges** (SHARD.md §6; §12, Stage E), on stream `shard-merges`: one on a part of the seeds that
+//! draw a shape, of two neighbours that the run's splits made, each over by the last heal ([`merges`]).
+//! Every seed that was pinned before them runs without them ([`Schedule::without_merges`]).
+//!
 //! **The workload's shapes** (SHARD.md §10, §12's Stage C; D-131), each aimed at the
 //! window one of §10's variants breaks and each drawn from the seed, so a shape is a schedule
 //! the sweep can take. Stream `shard-load` gives each of the driver's splits a [`Load`]: the
@@ -86,6 +90,7 @@
 // D-239: and the moves of Stage D.
 
 mod changing;
+pub mod merges;
 pub mod moves;
 pub mod reached;
 
@@ -111,6 +116,8 @@ use ananke_raft::store::KeyPrefix;
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::invariants::MOVE_BOUND;
+use ananke_shard::invariants::merge::merges as merges_of;
+use ananke_shard::invariants::merge::proposals::proposals;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::{Range, ServerConfig};
@@ -119,6 +126,7 @@ use ananke_storage::EngineConfig;
 use bytes::Bytes;
 
 use crate::lin::History;
+use crate::merge::coordinated::WAIT;
 use crate::raft::{
     self, ClientKeys, ClientStats, DRIFT_BOUND_PPM, LIVENESS_TIMEOUTS, SLICE, SharedStats, TICK,
     admin_addr, burst_addr, election_max, server_addr,
@@ -402,6 +410,9 @@ pub struct Schedule {
     /// The moves, each drawn on a stream of its own.
     // D-239
     pub moves: Vec<moves::Move>,
+    /// The merges, each drawn on streams of their own.
+    // D-280
+    pub merges: Vec<merges::Merge>,
     /// The quiet after the last fault and the driver's last admin: the liveness window.
     pub settle: Duration,
     /// Each node's clock rate error in parts per million, by node index.
@@ -422,11 +433,25 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// The schedule the sweep runs for `seed`: [`Schedule::without_moves`] and, on every seed that
-    /// draws its shapes, one move of a replica from stream `shard-moves` at an instant in the
-    /// faults' span. The one seed in [`PLAIN_ONE_IN`] that draws no shape moves nothing either.
+    /// The schedule the sweep runs for `seed`: [`Schedule::without_merges`] and, on some of the seeds
+    /// that draw its shapes, one merge from stream `shard-merges`.
+    // D-280
     #[must_use]
     pub fn draw(seed: u64) -> Self {
+        let mut schedule = Self::without_merges(seed);
+        if !Self::draws_no_shape(seed) {
+            merges::draw(seed, &mut schedule);
+        }
+        schedule
+    }
+
+    /// The schedule the sweep ran before it merged ranges: [`Schedule::without_moves`] and, on every seed
+    /// that draws its shapes, one move of a replica from stream `shard-moves` at an instant in the
+    /// faults' span. The one seed in [`PLAIN_ONE_IN`] that draws no shape moves nothing either. The pins
+    /// found on it run it.
+    // D-280: the name.
+    #[must_use]
+    pub fn without_merges(seed: u64) -> Self {
         let mut schedule = Self::without_moves(seed);
         if !Self::draws_no_shape(seed) {
             moves::draw(seed, &mut schedule);
@@ -627,6 +652,7 @@ impl Schedule {
             picks,
             actions,
             moves: Vec::new(),
+            merges: Vec::new(),
             settle: election_max() * LIVENESS_TIMEOUTS + Duration::from_millis(200),
             drifts,
             skews,
@@ -643,6 +669,22 @@ impl Schedule {
             .zip(&self.gaps)
             .map(|(fault, gap)| fault.length() + *gap)
             .sum()
+    }
+
+    /// When the last fault heals, after the faults begin.
+    #[must_use]
+    pub fn last_heal(&self) -> Duration {
+        self.faults_span() - self.gaps.last().copied().unwrap_or_default()
+    }
+
+    /// Whether what each merge's last request begins is over when the last fault heals: the order of the
+    /// bounds ([`merges`]).
+    // D-280
+    #[must_use]
+    pub fn merges_end_before_the_heal(&self) -> bool {
+        let over = |merge: &merges::Merge| merge.last + merges::OVER_WITHIN;
+        let heal = self.last_heal();
+        (self.merges.iter()).all(|merge| merge.at <= merge.last && over(merge) <= heal)
     }
 
     /// The whole run's virtual duration at most: the warmup, the faults, the driver's
@@ -963,12 +1005,22 @@ pub struct DriverStats {
     /// What became of each drawn move, as its operator saw it, in the order in which they ended.
     // D-239
     pub moves: Vec<moves::Fate>,
+    /// What became of each drawn merge, as its operator saw it.
+    // D-280
+    pub merges: Vec<merges::Fate>,
+    /// What came of each change or split that was sent beside a merge.
+    // D-280
+    pub beside_merges: Vec<merges::Asked>,
+    /// The ranges of which a mover on the driver's node has a move open, or is about to begin one
+    /// (`moves::begin_alone`).
+    // D-280
+    pub moving: BTreeSet<u64>,
     /// Where the drawn move's operator sent the change when it first began it: the range's leader.
     // PROPOSED(D-253)
     pub sent_to: Option<SocketAddr>,
     /// Admins still asking.
     pub outstanding: u64,
-    /// Operators of a move still at work. The liveness window does not wait for them: a range takes
+    /// Operators of a move or a merge still at work. The liveness window does not wait for them: a range takes
     /// a write while a replica of it moves, as at any other time. The run's end does.
     // D-239
     pub operating: u64,
@@ -1713,6 +1765,9 @@ async fn stale_clients<E: Environment>(
 struct Watch {
     checks: raft::Watch,
     spans: Spans,
+    /// What the run's merges froze, and until when.
+    // D-280
+    freezes: merges::Freezes,
 }
 
 impl Watch {
@@ -1724,21 +1779,32 @@ impl Watch {
         Self {
             checks,
             spans: Spans::default(),
+            freezes: merges::Freezes::default(),
         }
     }
 
     /// Folds what the trace holds past the last look, and stops the run at a violation.
     fn look(&mut self, sim: &Sim) {
-        let spans = &mut self.spans;
-        self.checks.look(sim, |records| spans.extend(records));
+        let (spans, freezes) = (&mut self.spans, &mut self.freezes);
+        self.checks.look(sim, |records| {
+            spans.extend(records);
+            freezes.extend(records);
+        });
     }
 }
 
 /// Advances the run by `duration`, as the raft sweep's advance does.
 fn advance(sim: &mut Sim, duration: Duration, watch: &mut Watch) {
-    let Watch { checks, spans } = watch;
+    let Watch {
+        checks,
+        spans,
+        freezes,
+    } = watch;
     raft::advance_with(sim, duration, checks, |checks, sim| {
-        checks.look(sim, |records| spans.extend(records));
+        checks.look(sim, |records| {
+            spans.extend(records);
+            freezes.extend(records);
+        });
     });
 }
 
@@ -1833,6 +1899,9 @@ enum Step {
     MetaSplit(usize),
     /// The drawn move `i` fires.
     Move(usize),
+    /// The operator of drawn merge `i` begins.
+    // D-280
+    Merge(usize),
 }
 
 /// What a shape resolved to when it fired, as a split's [`Load`] and a restart arm do not
@@ -1944,7 +2013,9 @@ pub fn run_without_moves(
 }
 
 /// Runs `seed` with the cores carrying `variants`, the node `node_variants` and the
-/// range layer `range_variants` (Q37).
+/// range layer `range_variants` (Q37), on the schedule that merges nothing
+/// ([`Schedule::without_merges`]): every seed that a test names was found on it.
+// D-280
 #[must_use]
 pub fn run_of(
     seed: u64,
@@ -1954,7 +2025,7 @@ pub fn run_of(
 ) -> Report {
     run_with(
         seed,
-        Schedule::draw(seed),
+        Schedule::without_merges(seed),
         variants.into(),
         node_variants,
         range_variants,
@@ -1973,7 +2044,7 @@ pub fn run_to_the_end(
 ) -> Report {
     run_to_the_end_with(
         seed,
-        Schedule::draw(seed),
+        Schedule::without_merges(seed),
         variants.into(),
         node_variants,
         range_variants,
@@ -2033,7 +2104,9 @@ fn run_watched(
     let clients: Vec<NodeId> = (0..CLIENTS).map(|_| sim.add_node()).collect();
     let admin = sim.add_node();
     let config_of = |id| {
-        let config = server_config(id, variants, node_variants, range_variants);
+        let mut config = server_config(id, variants, node_variants, range_variants);
+        // D-280: a node begins a merge only if it was told how long a coordinator waits.
+        config.merge_wait = (!schedule.merges.is_empty()).then_some(WAIT);
         if schedule.moves.is_empty() {
             config
         } else {
@@ -2118,6 +2191,9 @@ fn run_watched(
     for (i, drawn) in schedule.moves.iter().enumerate() {
         steps.push((begin + drawn.at, 2, Step::Move(i)));
     }
+    for (i, drawn) in schedule.merges.iter().enumerate() {
+        steps.push((begin + drawn.at, 2, Step::Merge(i)));
+    }
     steps.sort_by_key(|(at, order, _)| (*at, *order));
     // D-143: where a split's asker's window opens, the last fault's heal, known from the schedule
     // before the run and read on the admins' clock, where the asker reads its own times.
@@ -2137,6 +2213,12 @@ fn run_watched(
         .run_header()
         .node_time(admin, last_step + DRIVER_DRAIN)
         .expect("the admins' node is one of the run's");
+    // D-280: from when on a merge's operator asks for nothing more.
+    let asks_until = |drawn: &merges::Merge| {
+        let time = sim.run_header().node_time(admin, begin + drawn.last);
+        time.expect("the admins' node is one of the run's")
+    };
+    let asks_until: Vec<Instant> = schedule.merges.iter().map(asks_until).collect();
 
     let all: Vec<NodeId> = nodes
         .iter()
@@ -2284,6 +2366,20 @@ fn run_watched(
                     &driver,
                     heal,
                 );
+            }
+            // D-280
+            Step::Merge(i) => {
+                lock(&driver).operating += 1;
+                let env = sim.env(admin);
+                let operator = merges::operate(
+                    env.clone(),
+                    i as u64,
+                    schedule.merges[i],
+                    range_variants,
+                    (asks_until[i], until),
+                    driver.clone(),
+                );
+                env.spawn("merge-operator", operator);
             }
             Step::Move(i) => {
                 lock(&driver).operating += 1;
@@ -2435,13 +2531,30 @@ fn run_watched(
     } {
         advance(&mut sim, SLICE, &mut watch);
     }
-    // D-268: the two seconds are too short where only a server with a slow clock can win.
+    // D-268: the two seconds are too short where only a server with a slow clock can win. D-280: and so is
+    // the time for a freeze whose range such a server leads. A freeze that outlasts the last heal has its own
+    // time under any clock, and the write to its keys has two seconds after that.
+    let drawn = !schedule.merges.is_empty();
+    let frozen = drawn && {
+        let rest = sim.trace_from(watch.freezes.read());
+        watch.freezes.outlast(&rest, last_fault_healed)
+    };
     let went_on = raft::slow_clock::go_on(
         &mut sim,
         &schedule.drifts,
+        frozen,
         watch.checks.stopped.is_some(),
         |sim, records| raft::Report::so_far(sim, records, last_heal, first_range_of_key),
-        raft::Report::late_writes_by_final_range,
+        |run| {
+            let mut late = Vec::new();
+            if run.uniform() {
+                late.extend(run.late_writes_by_final_range());
+            }
+            if drawn {
+                late.extend(merges::late_thaws(run, last_fault_healed));
+            }
+            late
+        },
         |sim, step| {
             advance(sim, step, &mut watch);
             watch.checks.stopped.is_none()
@@ -4483,7 +4596,18 @@ impl Report {
     // D-239: what the two nodes that join may hold.
     pub fn shape(&self) -> Result<(), String> {
         let seed = self.seed;
-        moves::placements(self.records()).map_err(|why| format!("seed {seed}: {why}"))?;
+        // D-280: a change that was sent beside a merge is no move, and brings a node all the same, unless
+        // the range refused it.
+        let beside = self.driver.beside_merges.iter();
+        let changes: Vec<(Instant, u64, u64)> = beside
+            .filter_map(|asked| {
+                asked.may_have_taken(self.records(), |at| {
+                    (self.checked.run.node_time(self.admin, at)).expect("a node of the run")
+                })
+            })
+            .collect();
+        moves::placements_with(self.records(), &changes)
+            .map_err(|why| format!("seed {seed}: {why}"))?;
         let bootstrapped: BTreeSet<(u64, u64)> = self
             .records()
             .iter()
@@ -4604,6 +4728,29 @@ impl Report {
         self.check_counting().map(|_| ())
     }
 
+    /// What the directed runs hold a merge to (`sim/merge.rs`), over this run's trace: check 12 and check
+    /// 22's clause on a merge, on each replica that took one, and the rule on who may end an attempt. And the
+    /// run's half of the order of the bounds ([`merges::over_after_the_heal`]).
+    // D-280
+    fn merges_hold(&self) -> Result<(), String> {
+        if self.schedule.merges.is_empty() {
+            return Ok(());
+        }
+        let records = &self.checked.records;
+        let taken = merges_of(records);
+        taken
+            .verdict()
+            .and_then(|()| taken.change_verdict())
+            .and_then(|()| proposals(records).verdict())
+            .map_err(|violation| format!("seed {}: {violation}", self.seed))?;
+        // A run that a check stopped did not come to its last heal.
+        if self.checked.stopped.is_some() {
+            return Ok(());
+        }
+        merges::over_after_the_heal(&self.checked, self.last_fault_healed)
+            .map_err(|why| format!("seed {}: {why}", self.seed))
+    }
+
     /// [`Self::check`], and what its last check had to judge ([`Self::new_voters`]).
     ///
     /// # Errors
@@ -4619,6 +4766,7 @@ impl Report {
             self.retries_take_effect()?;
             self.moves_without_an_end()?;
         }
+        self.merges_hold()?;
         self.losses_are_named()?;
         self.checked.no_vote_after_a_loss()?;
         // D-266
@@ -6807,6 +6955,32 @@ mod tests {
         assert_eq!((found.second_applied, found.reordered), (None, false));
     }
 
+    /// A merge changes no other draw of its seed. Its operator's last request falls so early that what it
+    /// begins is over when the last fault heals, on every seed. A seed has a merge where it draws a shape,
+    /// asks for one and has room for it, and there are enough of those.
+    // D-280
+    #[test]
+    fn a_merge_is_drawn_beside_the_others_and_ends_before_the_last_heal() {
+        let (mut merges, mut beside) = (0, 0);
+        for seed in 0..4096 {
+            let drawn = Schedule::draw(seed);
+            assert!(drawn.merges_end_before_the_heal(), "seed {seed}");
+            for merge in &drawn.merges {
+                assert!(merge.last + merges::OVER_WITHIN <= drawn.last_heal());
+                assert!(!Schedule::draws_no_shape(seed), "seed {seed}");
+                merges += 1;
+                beside += usize::from(merge.beside.is_some());
+            }
+            let mut others = drawn;
+            others.merges.clear();
+            assert_eq!(others, Schedule::without_merges(seed), "seed {seed}");
+        }
+        assert!(
+            merges > 1000 && beside > 400,
+            "{merges} merges, {beside} with a request beside"
+        );
+    }
+
     /// A shape is a schedule the sweep can take: a drawn schedule keeps every draw of the plain
     /// one (D-031's stream of its own), adds the shapes, and on one seed in [`PLAIN_ONE_IN`]
     /// adds nothing. Over the shaped schedule it adds the reorder arm and nothing else (PROPOSED
@@ -6817,7 +6991,7 @@ mod tests {
         let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
         for seed in 0..4096 {
             let plain = Schedule::moving_plainly(seed);
-            let mut drawn = Schedule::draw(seed);
+            let mut drawn = Schedule::without_merges(seed);
             let Some(moved) = drawn.moves.pop() else {
                 assert_eq!(drawn, plain);
                 continue;

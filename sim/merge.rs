@@ -347,6 +347,8 @@ impl Pair {
     /// `range`'s newest descriptor in the trace.
     fn descriptor(&self, range: u64) -> RangeDescriptor {
         let records = self.cluster.sim.trace();
+        // D-280: a range that has gained keys is asked under the generation at which it did.
+        let since = gained_at(&records, range);
         let shown = records.iter().filter_map(|record| match &record.event {
             TraceEvent::RangeDescriptor {
                 range: of,
@@ -363,7 +365,7 @@ impl Pair {
                 generation: *generation,
                 voters: voters.iter().copied().map(ServerId).collect(),
                 state: state.clone(),
-                since: 0,
+                since,
             }),
             _ => None,
         });
@@ -427,6 +429,31 @@ pub enum Freer {
     OwnLeader,
     /// The driver of the run.
     Driver,
+}
+
+/// The generation at which `range` last gained keys, or zero if it never did: the trace has no such number,
+/// and a merge alone moves a range's end to the right.
+// D-280
+fn gained_at(records: &[TraceRecord], range: u64) -> u64 {
+    let mut ends: BTreeMap<u64, &Bytes> = BTreeMap::new();
+    for record in records {
+        if let TraceEvent::RangeDescriptor {
+            range: of,
+            end,
+            generation,
+            ..
+        } = &record.event
+            && *of == range
+        {
+            ends.insert(*generation, end);
+        }
+    }
+    let pairs = ends.iter().zip(ends.iter().skip(1));
+    let gains = pairs.filter(|((_, before), (_, after))| before < after);
+    gains
+        .map(|(_, (generation, _))| *generation)
+        .next_back()
+        .unwrap_or(0)
 }
 
 /// The `MergeAbort` that gives the attempt `begun` up.
@@ -857,6 +884,43 @@ mod tests {
             found.sort();
             found
         })
+    }
+
+    /// A range gains keys where its end moves to the right. A split, an abort and a statement that repeats an
+    /// older generation change nothing of that.
+    // D-280
+    #[test]
+    fn a_range_gains_keys_at_the_generation_that_moves_its_end_to_the_right() {
+        let stated = |range, generation, end: &'static str| TraceRecord {
+            at: Instant::from_nanos(0),
+            decided: Instant::from_nanos(0),
+            node: None,
+            event: TraceEvent::RangeDescriptor {
+                range,
+                index: 0,
+                applied: 0,
+                start: Bytes::from_static(b"a"),
+                end: Bytes::from_static(end.as_bytes()),
+                generation,
+                voters: vec![1, 2, 3],
+                state: RangeState::Live,
+            },
+        };
+        let split = [
+            stated(LEFT, 1, "z"),
+            stated(LEFT, 2, "m"),
+            stated(RIGHT, 9, "zz"),
+        ];
+        assert_eq!(gained_at(&split, LEFT), 0);
+        let merged = [
+            stated(LEFT, 3, "m"),
+            stated(LEFT, 4, "z"),
+            stated(LEFT, 2, "m"),
+        ];
+        let merged = [&split[..], &merged[..]].concat();
+        assert_eq!(gained_at(&merged, LEFT), 4);
+        let again = [&merged[..], &[stated(LEFT, 5, "k")]].concat();
+        assert_eq!(gained_at(&again, LEFT), 4);
     }
 
     /// **Only the runs by hand have nodes that carry no merge on.** A coordinator's runs are on the range

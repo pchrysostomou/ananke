@@ -13,7 +13,7 @@ use ananke_shard::invariants::{Checker, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::merge::across::{self, Across, across};
 use ananke_sim::merge::after::{After, all_start_again, crash_at_the_merge};
-use ananke_sim::merge::apart::{Apart, apart};
+use ananke_sim::merge::apart::{Apart, apart, moved_after_the_merge};
 use ananke_sim::merge::behind::{Behind, VALUE, behind};
 use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
 use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, first_merge, neighbours};
@@ -869,6 +869,50 @@ fn ranges_whose_voters_are_apart_merge_once_they_are_brought_together() {
         shown.len(),
         shown.iter().map(|(named, _)| named).max(),
         shown.iter().map(|(_, open)| open).sum::<usize>()
+    );
+}
+
+/// A range that has taken its neighbour in is moved as any other. The operator's driver knows the generation at
+/// which it gained the keys, so its first look is the last one that it needs. In the end the range has its
+/// replica on node 4 and none on node 3, and holds the keys of both.
+// D-280
+#[test]
+fn a_range_that_has_merged_is_moved_like_any_other() {
+    let ends = sweep(seeds(), |seed| {
+        let run = moved_after_the_merge(seed);
+        run.check().expect("the run is right");
+        let stated = run
+            .records
+            .iter()
+            .rev()
+            .find_map(|record| match &record.event {
+                TraceEvent::RangeDescriptor {
+                    range: LEFT,
+                    voters,
+                    state: RangeState::Live,
+                    ..
+                } => Some(voters.iter().copied().collect::<BTreeSet<_>>()),
+                _ => None,
+            });
+        assert_eq!(stated, Some(BTreeSet::from([1, 2, 4])), "seed {seed}");
+        let of = |wanted: fn(&TraceEvent) -> bool| {
+            run.records
+                .iter()
+                .find(|record| wanted(&record.event))
+                .map(|record| record.at)
+        };
+        let merged = of(|event| matches!(event, TraceEvent::RangeMerged { .. })).expect("merged");
+        let left = of(|event| matches!(event, TraceEvent::RangeRemoved { range: LEFT, .. }));
+        assert!(
+            left.is_some_and(|at| at > merged),
+            "seed {seed}: node 3 let it go before the merge or never"
+        );
+        left.expect("it did").duration_since(merged)
+    });
+    println!(
+        "a merged range moved: {} seeds, its old replica gone at most {:?} after the merge",
+        ends.len(),
+        ends.iter().max()
     );
 }
 
