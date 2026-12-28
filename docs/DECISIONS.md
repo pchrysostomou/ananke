@@ -51710,15 +51710,21 @@ its apply. So a node that was up, and had its majorities, answered nobody on its
 **The rule.** After a take the task does every other job that waits then, of any range, before it begins the next take (`Turns`,
 `crates/ananke-shard/src/node/turns.rs`). The takes keep their order among each other, and so do the other jobs.
 - *A job may be done before a take of its own range that was asked for sooner.* The take is of the applied index at the time when
-  it runs, which is what the core asks for (RAFT.md §1), and it is of a newer one then. The module says of `Entries`,
-  `AsksForRight`, `Merge` and `Record` why each may pass. A new kind of job does not compile until the same is said of it.
-- *One kind may not: `Collect`, the order to delete a replica, stays behind the takes of its own range.* The `snapshot` task
-  begins the deletion as soon as it has the order, and a take and a deletion of one range exclude each other (D-220). So the
+  it runs, which is what the core asks for (RAFT.md §1), and it is of a newer one then. The module says of each kind of job
+  why it may pass. A new kind does not compile until the same is said of it.
+- *One kind has to pass: `PastTheMerge`,* the marker behind an install that brought a replica past a merge (D-267). Entries that
+  stand before it are dropped and those behind it apply. They pass every take, so from behind a take it would come after them.
+- *Two kinds may not, and stay behind the takes of their own range.* `Collect` is the order to delete a replica. The `snapshot`
+  task begins the deletion as soon as it has the order, and a take and a deletion of one range exclude each other (D-220). So the
   deletion would be given up and asked for again, or this task would wait in the take until the whole deletion is over, and every
-  range with it. What stands behind such a `Collect` passes it. The range's core is held by then, so no job there needs it.
+  range with it. `HeldForInstall` tells an install that the range whose replica it ends is through (D-272). The install then has
+  the hold of that range until its switch is over, and a take of the range would wait for it in the same way.
+- *A job that stays behind the takes of its own range is passed by what stands behind it.* So only a job whose core is held from
+  the moment it is queued may stay behind them. Both of these are.
 - *No take starves.* Only the jobs that waited when the last take ended go before the next one. What comes while they are done
-  waits behind it. So the next take has a fixed number of jobs before it, also where entries never end. And no job waits for more
-  than one take: for the rest of the one that is on, or for the whole of the next.
+  waits behind it. So the next take has a fixed number of jobs before it, also where entries never end. And no job but a take, or
+  one that stays behind the takes of its own range, waits for more than one take: for the rest of the one that is on, or for the
+  whole of the next.
 - *Two waiting takes of one range are not made one.* A core asks again only when it was answered. A leader with a short log takes
   the same snapshot twice when two followers need it. That is ananke#430, and this rule makes it neither better nor worse.
 
@@ -51796,6 +51802,9 @@ they were found now, and beside them stands what a thousand seeds show as things
 - *Which job passes which take*: T `a_merge_and_a_record_pass_the_takes_that_wait` and
   `a_collection_stays_behind_the_takes_of_its_own_range_alone`. Breaks: a merge that waits, a record that waits, a collection that
   passes the take of its range, and one that holds up what stands behind it (the same runs).
+- *The two kinds of a merge*: T `the_marker_past_a_merge_passes_every_take_and_stays_before_the_entries_behind_it` and
+  `the_word_that_a_range_is_through_stays_behind_the_takes_of_that_range_alone`. Breaks: a marker that waits behind the take of
+  its range, and such a word that passes it.
 - *No take starves*: T `a_take_waits_for_no_job_that_came_after_the_last_one_ended`. The break lets every waiting job go before
   the next take. It is red there (run 52183800278), and in the directed run no snapshot is taken at all, on 20 of 20 (run
   52186993647).
@@ -51842,7 +51851,12 @@ took one or the other by lot.
 6. The node asks where it steps the tick of a range, so it goes over its ranges no second time. The answers in the round
    that it has in hand go first, then those in the inbox. Nothing is taken for a range that is held. If the step of an
    answer asks for a persist itself, the other answers that wait are held behind that persist and the tick behind them.
-7. The loops as they were are `Variant::ReadsBeforeADueTick`, bit 39, and `Variant::WaitingAnswersDoNotCount`, bit 42,
+7. A read that is confirmed stays registered until its turn, and does not count against the bound on registered reads
+   (`READS_OUTSTANDING`, 38). The bound is there for a registration that nobody takes back (D-076, D-129), and this one is
+   answered before the loop takes another event, which both loops assert. One event can confirm any number: the reads that
+   come during a persist are stepped together behind it. If they counted, a server would take itself for failed with 39 of
+   them, though it answers each (run 52238365888).
+8. The loops as they were are `Variant::ReadsBeforeADueTick`, bit 39, and `Variant::WaitingAnswersDoNotCount`, bit 42,
    both in `RAFT_AS_FOUND` (D-195).
 
 **Why a read may be served behind a tick.** Its index was confirmed after the read had come, by the lease or by a round, and
@@ -51892,22 +51906,22 @@ the node, whose host is a stand-in there, it is the time from the end of the row
 sweep was as long as these rows, 69.0 ms at most before (the table below), so no sweep has such a row.
 
 **What it changes on the runs.** 1,000 seeds of each sweep, before (run 52188200120) and after the first rule (52188217347).
+The third figure of one group is with both rules (52233932921). On the node the second rule takes nothing early in these sweeps.
 A late tick is one that was stepped a tick or more after it was due. The time of a read is its client's, from the question to the answer.
 
 | | one group | node sweep | sharded sweep | membership on the node |
 |---|---|---|---|---|
-| late ticks | 1,359, 1,359 | 133, 3 | 298, 81 | 88, 0 |
-| the latest, ms | 66.5, 64.9 | 42.4, 22.8 | 38.9, 22.8 | 38.6, 7.6 |
-| events of a tick or longer | 73, 13 | 248, 7 | 472, 186 | 7, 0 |
-| the longest, ms | 69.0, 74.5 | 44.2, 26.4 | 44.3, 25.9 | 15.1, 8.6 |
-| a read at the median, ms | 19.6, 19.6 | 20.9, 21.0 | 22.1, 22.2 | 15.0, 15.0 |
-| at the 99th of a hundred, ms | 180.6, 181.7 | 218.3, 218.4 | 227.2, 227.5 | 219.7, 220.0 |
-| offices that a tick ended | 4,693, 4,755 | 18,032, 17,952 | 5,384, 5,403 | 5,269, 5,321 |
-| of those with a majority's answers waiting | 1,236, 1,252 | 0, 0 | 0, 0 | 0, 0 |
+| late ticks | 1,359, 1,359, 2,942 | 133, 3 | 298, 81 | 88, 0 |
+| the latest, ms | 66.5, 64.9, 41.9 | 42.4, 22.8 | 38.9, 22.8 | 38.6, 7.6 |
+| events of a tick or longer | 73, 13, 20 | 248, 7 | 472, 186 | 7, 0 |
+| the longest, ms | 69.0, 74.5, 11.8 | 44.2, 26.4 | 44.3, 25.9 | 15.1, 8.6 |
+| a read at the median, ms | 19.6, 19.6, 19.5 | 20.9, 21.0 | 22.1, 22.2 | 15.0, 15.0 |
+| at the 99th of a hundred, ms | 180.6, 181.7, 186.0 | 218.3, 218.4 | 227.2, 227.5 | 219.7, 220.0 |
+| offices that a tick ended | 4,693, 4,755, 3,528 | 18,032, 17,952 | 5,384, 5,403 | 5,269, 5,321 |
+| of those with a majority's answers waiting | 1,236, 1,252, 0 | 0, 0 | 0, 0 | 0, 0 |
 
-The one-group server waits for its own disk within the loop, so its ticks are late for another reason and stay so. The last
-line counts every answer of the term that waited, also of followers whose answers do not count (D-049), so it is an upper
-bound.
+With both rules the late ticks of one group more than double. The last line counts every answer of the term that waited, also
+of followers whose answers do not count (D-049), so it is an upper bound.
 
 The second rule moves a run only where it takes an answer early. Of 200 seeds of each of 92 families that was so in three:
 the sweep of one group, on 160 seeds, and the two shapes of a late voter on the node (`lease::late_voter`), on 34 and 33. No
@@ -51934,6 +51948,11 @@ run in which nothing was taken early moved (runs 52228547871 and 52231271128).
 - *Nothing else goes early:* `an_append_beside_the_answers_that_wait_still_waits_for_its_ticks`.
 - *A range that an early answer holds:* `an_answer_behind_an_early_one_that_persists_is_held_before_the_tick`
   (`crates/ananke-shard/src/round.rs`).
+- *It is an answer about that range:* `an_answer_about_one_range_keeps_no_office_of_another` (`crates/ananke-shard/src/node.rs`),
+  a node that leads two ranges in one term. It leaves the length and the bytes of the other messages in the inbox:
+  `a_message_taken_before_its_turn_leaves_the_length_and_the_bytes_of_the_rest` (`crates/ananke-shard/src/inbox.rs`).
+- *A confirmed read does not count against the bound,* at the real host, with 60 reads behind one persist:
+  `reads_that_wait_for_their_turn_do_not_count_against_the_bound`. That the row is empty when an event is taken the loops assert.
 - *The question of point 5 against the tick,* over random states: `a_core_says_before_a_tick_whether_it_ends_the_office`
   (`crates/ananke-raft/tests/paper.rs`).
 
@@ -51964,8 +51983,11 @@ With both variants on, 18,400 runs, 200 seeds of each of 92 families, are the ba
   answers.
 - The answer to a chunk of a snapshot goes to the snapshot task, and on the node the progress of a stream waits in the
   node's own queue. Neither is taken early, so a refused follower's answer can still come to nothing at a late tick (D-049).
-- The search in the inbox goes from its front to the answer that is wanted, or through all of it if there is none. It is
-  made only before a tick that would end an office.
+- Nothing is taken early for a range that is held behind a persist. So a tick that was held with it can still end the office
+  while answers wait in the inbox.
+- The search in the inbox goes from its front to the answer that is wanted, or through all of it if there is none. It is made
+  only before a tick that would end an office, and anew for each answer taken. Where one follower has sent very many and no
+  majority comes, that is the product of the two lengths, once in a window. The node's inbox is bounded in bytes.
 
 ---
 
