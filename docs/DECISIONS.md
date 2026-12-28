@@ -51840,9 +51840,11 @@ with a patience of 0.3 s 9 to 43 of 60 seeds of the three shapes with a lost sto
 sharded sweep on one machine, on the tree on which this entry lands with D-278 to D-281, and all rows are divided again by
 the rule there.
 
-**Beside the tree before**, with nobody draining and no lost store, 200 seeds of each of 105 families: 90 have the same trace.
-The other 15 register a node. With the count left out of `AddNode` 14 of them have it too, and the sharded sweep has it once
-the operator's client asks for no record first (52223760039, 52223774693, 52224892144, 52226023477, 52227225683).
+**Beside the tree before**, with nobody draining and no lost store, 37,200 runs of 185 families: 140 families have the same
+trace (52281211019, 52281238923). The other 45 register a node. With the count left out of `AddNode`, and no look at the node's
+record before it, all 185 have it, seed by seed (52294886034). So nothing but that command moves a run. In three seeds of the
+sharded sweep, read record by record, 79 to 127 of 109,360 to 157,918 records differ: the command with its count, and the
+numbers of the client's requests after it.
 
 **The pin of `ChangeOverAtItsCommit`** in `a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind` stood on crash seed
 4. With this piece's runs seed 4 no longer comes to the moment that the pin needs, and it went to 14. The mechanism is the
