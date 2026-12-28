@@ -374,11 +374,21 @@ impl Pair {
                 // The freeze to wait for is the late copy's. While the servers started again, a new leader
                 // of the left range can have frozen the right one once more itself (#436).
                 let freezes = |record: &TraceRecord| match record.event {
-                    TraceEvent::RangeSubsumed { range: RIGHT, index, .. } => Some(index),
+                    TraceEvent::RangeSubsumed {
+                        range: RIGHT,
+                        index,
+                        ..
+                    } => Some(index),
                     _ => None,
                 };
                 let from = pair.cluster.sim.trace_len();
-                let earlier = pair.cluster.sim.trace_from(0).iter().filter_map(freezes).max();
+                let earlier = pair
+                    .cluster
+                    .sim
+                    .trace_from(0)
+                    .iter()
+                    .filter_map(freezes)
+                    .max();
                 pair.repeats(RIGHT, &subsume, from, |record| {
                     (freezes(record) > earlier).then_some(())
                 });
