@@ -14,9 +14,10 @@ use ananke_env::sim::{TraceRecord, catch_sim_panic};
 use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
-use ananke_sim::balance::{self, cluster, five};
+use ananke_sim::balance::{self, cluster, five, thousand};
 use ananke_sim::cores::schedules;
 use ananke_sim::far_behind::{self, Order};
+use ananke_sim::lean::{Caps, lean};
 use ananke_sim::r#move::collecting::{Leaves, crash_collecting};
 use ananke_sim::r#move::{replaying, retried, silent, superseded};
 use ananke_sim::raft::Cluster;
@@ -599,6 +600,36 @@ fn a_seed_of_the_rebalancer_inside_the_driver_gives_the_sequential_trace() {
         assert!(decided(&run.records), "seed {seed}: no hand-over");
         run.records
     });
+}
+
+/// The run in which ten ranges on ten nodes become a thousand, up to a million and a half records: ten ranges
+/// are spread and split into a hundred, these are spread, and their own splits have begun. The rest of them is
+/// more of the same, and what comes after them is the run below. The records are compared as they are, for as
+/// text they would take gigabytes, and the messages in them are those of the other runs of the node.
+// SHARD.md §11, env 7; §12, what every stage's exit asks. D-NNN
+#[test]
+fn a_seed_of_a_cluster_that_splits_its_ranges_inside_the_driver_gives_the_sequential_trace() {
+    let caps = Caps {
+        records: 1_500_000,
+        ..thousand::CAPS
+    };
+    let begun = |seed| {
+        let (range, node) = (RangeVariants::correct(), NodeVariants::correct());
+        let quiet = Duration::ZERO;
+        let run = lean(|| thousand::run_watched(seed, quiet, range, node, caps, |_, _| {}));
+        let stopped = run.stopped.unwrap_or_default();
+        assert!(stopped.contains("1500000"), "seed {seed}: {stopped}");
+        let splits: Vec<usize> = run.parts.iter().map(|part| part.splits).collect();
+        let into_the_second = matches!(splits[..], [10, 0, 90, 0, 100..900]);
+        assert!(into_the_second, "seed {seed}: {splits:?}");
+        run.records
+    };
+    let alone = begun(42);
+    let together = sweep(4, |seed| match 40 + seed {
+        42 => begun(42) == alone,
+        seed => begun(seed) != alone,
+    });
+    assert_eq!(together, [true; 4], "a cluster that splits its ranges");
 }
 
 /// The run in which a cluster gets a node and loses one, with faults, in its form with few ranges: the code
