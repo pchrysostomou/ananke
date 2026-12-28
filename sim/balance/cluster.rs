@@ -146,6 +146,8 @@ pub struct Run {
     pub clients: ClientStats,
     /// Its trace.
     pub records: Trace,
+    /// How many records it had, the polls that a lean trace leaves out among them: what [`RECORDS`] bounds.
+    pub counted: usize,
     /// Why the driver stopped it, if it did.
     pub stopped: Option<String>,
 }
@@ -577,6 +579,7 @@ pub fn run(seed: u64, faults: bool, variants: RangeVariants, afterwards: Duratio
         stopped,
         ..
     } = life;
+    let counted = driver.cluster.sim.whole_trace_len();
     let (_, records) = driver.cluster.sim.finish();
     Run {
         seed,
@@ -587,6 +590,7 @@ pub fn run(seed: u64, faults: bool, variants: RangeVariants, afterwards: Duratio
         faults,
         clients: total,
         records,
+        counted,
         stopped,
     }
 }
@@ -779,13 +783,14 @@ impl Run {
         let phases: Vec<String> = phases.collect();
         let cap = self.cap();
         format!(
-            "X {} uniform {} slow {:?} leaver {} records {} end {} settled {} moves in all {} to one {:?} \
+            "X {} uniform {} slow {:?} leaver {} records {} with polls {} end {} settled {} moves in all {} to one {:?} \
              off one {} client ops {} {}",
             self.seed,
             self.uniform,
             self.slow,
             self.leaver,
             self.records.len(),
+            self.counted,
             self.records.last().map_or(0, |last| ms(last.at)),
             self.settled_in().as_millis(),
             cap.most_in_all(),
