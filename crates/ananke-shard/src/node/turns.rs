@@ -9,11 +9,14 @@
 //! So **after a take every other job that waits then comes before the next take**, whatever its
 //! range. The others keep their order among each other, and so do the takes. What comes while those
 //! jobs are done waits behind the take that stands before it, so no take waits for ever. And no job
-//! waits for more than one take: for the rest of the one that is on, or for the whole of the next.
+//! but a take, or one that stays behind the takes of its own range, waits for more than one take: for
+//! the rest of the one that is on, or for the whole of the next.
 //!
 //! A job may so be done before a take of its own range that was asked for sooner. The take is of
 //! the applied index at the time when it runs, which is what the core asks for (RAFT.md §1), and it
-//! is of a newer one then. For each kind of job:
+//! is of a newer one then. Two kinds may not be done before it. A job that stays behind the takes of
+//! its own range is passed by what stands behind it. So only a job whose core is held from the moment
+//! it is queued may stay behind them. For each kind of job:
 //!
 //! - **`Entries`** may pass: the snapshot has them.
 //! - **`AsksForRight`** may. It says that every entry of its range before it has applied. Those

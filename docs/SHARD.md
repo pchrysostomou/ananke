@@ -581,9 +581,10 @@ groups (Q2, Q14):
   job that waits for an install of its range (§5, D-220). Takes do not stall it in a row: after a
   take the task does every other job that waits then, of any range, before it begins the next one.
   A job may so be done before a take of its own range that was asked for sooner, and the take is of
-  a newer index. The deletion of a replica alone stays behind the takes of its own range. What comes
-  while those jobs are done waits behind the next take. So no take waits for ever, and no job waits
-  for more than one take (D-278). One
+  a newer index. Two orders stay behind the takes of their own range: the deletion of a replica, and
+  the word that a replica stands still for the install that ends it. What comes while those jobs are
+  done waits behind the next take. So no take waits for ever, and no other job waits for more than one
+  take, but for those two orders (D-278). One
   `snapshot` task whose streams are keyed by range and follower, with per-node caps on
   the streams received and assembled, one assembly per (range, sender), and no per-node
   cap on streams sent that would stop a leader feeding all of a range's designated

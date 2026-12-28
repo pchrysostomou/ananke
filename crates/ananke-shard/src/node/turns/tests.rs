@@ -203,6 +203,10 @@ fn a_collection_stays_behind_the_takes_of_its_own_range_alone() {
 #[test]
 fn the_word_that_a_range_is_through_stays_behind_the_takes_of_that_range_alone() {
     assert_eq!(
+        order("t5 t1 t2 h2>6 h3>6 e1.4", &[]),
+        "t5 h3>6 e1.4 t1 t2 h2>6"
+    );
+    assert_eq!(
         order("t1 t2 t3 e3.7 h3>2 e4.1 h1>4 t5 e5.1", &[]),
         "t1 e3.7 e4.1 h1>4 e5.1 t2 t3 h3>2 t5"
     );
@@ -213,6 +217,7 @@ fn the_word_that_a_range_is_through_stays_behind_the_takes_of_that_range_alone()
 /// core before the install had named stay before it.
 #[test]
 fn the_marker_past_a_merge_passes_every_take_and_stays_before_the_entries_behind_it() {
+    assert_eq!(order("t5 t1 e1.7 p1 e1.9", &[]), "t5 e1.7 p1 e1.9 t1");
     assert_eq!(
         order("t5 t1 e1.8 p1 e1.10 t2 e1.11", &[]),
         "t5 e1.8 p1 e1.10 e1.11 t1 t2"
