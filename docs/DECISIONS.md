@@ -52006,7 +52006,7 @@ for on that tree (runs 52280202849 and 52283930203):
 | a rebalancer takes a change for over at its commit | crash 14 | crash 5 |
 | a crash inside the write that ends a re-seed | seed 0 at 39 ms | seed 0 at 45 ms |
 | a rejection sent back that tells a leader so | 880 | 842 |
-| a freeze left alone so late that the run has to go on for it | 411 | none; 411 runs as it was found |
+| a freeze left alone so late that the run has to go on for it | 411 | none (52300418153); 411 runs as it was found |
 
 Calm 0 is one of 21 of 283 calm seeds that fail in the pin's words, 7.4 percent, where it was 7.0 of 890 (52148899446).
 

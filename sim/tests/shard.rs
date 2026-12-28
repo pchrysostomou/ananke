@@ -1954,7 +1954,7 @@ fn a_leader_that_leaves_an_attempt_alone_is_caught_by_the_bound_on_a_freeze_on_t
 ///
 /// The seed runs as it was found, before D-277 and D-278: the operator adds a node without a look at its record,
 /// and the jobs of a node come in their old order. As things stand no freeze of seeds 0 to 999 is left alone so
-/// late: each of the 14 has its time before its run is over (52283930203).
+/// late: each of the 14 has its time before its run is over, with the bound at 2.82 s (52300418153).
 // D-280; D-277, D-278: the run as it was found.
 #[test]
 fn seed_411_a_run_goes_on_for_a_freeze_whatever_its_policy_is() {
