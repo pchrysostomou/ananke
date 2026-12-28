@@ -1566,7 +1566,7 @@ fn voters_that_joined_elect_a_leader_while_range_zero_has_none() {
 /// Two of the three first nodes lose their stores, and node 1 leads every range and can confirm no
 /// read of range 0 any more. A range gets a voter on a node that node 1 has to look up in range 0 for
 /// it, and range 0 answers nothing else than where a node is (`two_lost::replaced`). On every seed.
-// D-NNN
+// D-277
 #[test]
 fn a_range_on_two_lost_stores_gets_a_voter_that_its_leader_has_to_look_up() {
     let seeds = seeds();

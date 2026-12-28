@@ -19,13 +19,22 @@
 //! the group: that is group commit, and it is where every appender waiting on the same
 //! fsync shares it.
 //!
+//! A record can ask for no sync ([`append_with`](Wal::append_with)): it is acknowledged once
+//! written, and a crash can tear it. Whoever keeps it elsewhere from then on, and says so,
+//! asks for the sync first ([`sync_through`](Wal::sync_through)). A torn record is then
+//! always one that nobody holds elsewhere, and one below the expected head is damage (D-266).
+//!
 //! [`open`](Wal::open) recovers first: it reads the segments in order and stops at the
 //! first torn record, bad checksum, or gap in the numbering (which is how a missing
 //! segment shows: the segment numbers themselves may have holes, since a discarded
 //! segment's number is never reused), unless
 //! the record it would stop at is numbered below [`WalConfig::expected_head`], which
 //! the caller holds elsewhere: then the rest of that segment is skipped and reading
-//! goes on with the next. A gap *backwards* at a segment's first record is not a stop
+//! goes on with the next. Where the log begins with the record that cannot be read, none
+//! before it gives its number, and it counts as held elsewhere once the head is past 1.
+//! The write that a crash cut short is the exception: a torn record in the last segment
+//! whose own header gives the expected head as its number, or is not whole itself. It is a
+//! stop like any other (D-266). A gap *backwards* at a segment's first record is not a stop
 //! either: segments are created in increasing number order, so that segment is the
 //! later one and its copies of those numbers supersede the ones already read, which a
 //! betrayed cut had brought back (D-062). Everything after a stop is
@@ -36,13 +45,15 @@
 //! under [`HeadGapPolicy::Discard`] the whole log is discarded, since replaying past
 //! the gap would produce a state that never existed (D-022).
 //!
-//! The [`Variant`] enum carries the correct log and four with known bugs. The crash
+//! The [`Variant`] enum carries the correct log and five with known bugs. The crash
 //! sweep in `sim/wal.rs` must pass the first and catch the next three; that pair is
 //! what shows the fault model works (CONTRIBUTING.md). The fourth,
 //! [`Variant::TrustsAStaleSegment`], is reached on far too few seeds to assert at any
 //! tier (D-061), so it is caught instead by hand-built segments in `tests/wal.rs`, and
-//! the sweep asserts the shape it needs is reached. Production uses the default,
-//! [`Variant::Correct`].
+//! the sweep asserts the shape it needs is reached. The fifth,
+//! [`Variant::TornFirstRecordIsDamage`], needs a log whose head has moved, so the runs of
+//! an engine that only crashes catch it (`run_crash_alone` in `sim/engine.rs`), beside
+//! hand-built segments. Production uses the default, [`Variant::Correct`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -103,6 +114,28 @@ pub enum Variant {
     /// `tests/wal.rs` rather than by the sweep.
     // PROPOSED(D-062): the WAL's supersede rule.
     TrustsAStaleSegment,
+    /// Recovery takes any stop at the log's first record for one that the caller holds
+    /// elsewhere, once the expected head is past 1, and never asks a torn record for its
+    /// number. A flush deletes the segments that it covers, so a log can hold nothing but
+    /// the write that the crash cut short. Nobody holds that one elsewhere and nobody was
+    /// promised it, and an open with [`refuse_damage`](WalConfig::refuse_damage) refuses
+    /// the whole log for it.
+    // D-266: a torn record that the log begins with is judged by its own number.
+    TornFirstRecordIsDamage,
+    /// An open goes by the records that it reads and does not ask whether they are on the
+    /// disk. A process that was killed leaves the ones that it had not synced in the machine's
+    /// memory. The next process numbers its own records behind them, in a segment of its own
+    /// that it syncs, and acknowledges them. A loss of power then tears the older segment, and
+    /// the open after it stops there and discards the newer one.
+    // D-275: an open makes durable what it goes by.
+    OpenTrustsTheMemory,
+    /// A write or a sync that fails is told to whoever waited for it, and the writer goes on with
+    /// the next group. The numbers of the refused records are spent, so after a failed write the
+    /// next open takes the place where they are missing for the log's end, and discards what was
+    /// acknowledged behind it. After a failed sync they are in the file and stay in front of what
+    /// is acknowledged later, whether the disk has them or not.
+    // D-275: the first write or sync that fails ends the log.
+    GoesOnAfterAFailure,
 }
 
 /// What to do when the log's head is missing: its first record is numbered past
@@ -309,7 +342,8 @@ struct Superseded {
 /// so the records before it are dropped and the numbering restarts there rather than
 /// stopping. A jump *backwards* at a segment's first record supersedes instead, and
 /// returns what it dropped; `supersede` false is the [`Variant::TrustsAStaleSegment`]
-/// bug. `verify` false is the [`Variant::NoChecksum`] bug.
+/// bug. `verify` false is the [`Variant::NoChecksum`] bug. A stop comes with its offset and
+/// its reason, and at a torn record with the number that its header gives, if that is whole.
 fn parse_segment(
     bytes: &[u8],
     verify: bool,
@@ -318,13 +352,13 @@ fn parse_segment(
     first_seq: &mut Option<Seq>,
     records: &mut Vec<Bytes>,
     superseded: &mut Option<Superseded>,
-) -> Result<(), (u64, WalStopReason)> {
+) -> Result<(), (u64, WalStopReason, Option<Seq>)> {
     let mut offset = 0usize;
     while offset < bytes.len() {
         let rest = &bytes[offset..];
         let at = offset as u64;
         if rest.len() < HEADER_LEN {
-            return Err((at, WalStopReason::TornRecord));
+            return Err((at, WalStopReason::TornRecord, None));
         }
         let len = u32::from_le_bytes(rest[..4].try_into().expect("4 bytes")) as usize;
         let header_crc = u32::from_le_bytes(rest[4..8].try_into().expect("4 bytes"));
@@ -335,11 +369,11 @@ fn parse_segment(
             header.update(&rest[..4]);
             header.update(&rest[12..20]);
             if header.finish() != header_crc {
-                return Err((at, WalStopReason::BadChecksum));
+                return Err((at, WalStopReason::BadChecksum, None));
             }
         }
         let Some(payload) = rest.get(HEADER_LEN..HEADER_LEN + len) else {
-            return Err((at, WalStopReason::TornRecord));
+            return Err((at, WalStopReason::TornRecord, Some(seq)));
         };
         if verify {
             let mut hasher = crc32c::Hasher::new();
@@ -347,7 +381,7 @@ fn parse_segment(
             hasher.update(&rest[12..20]);
             hasher.update(payload);
             if hasher.finish() != crc {
-                return Err((at, WalStopReason::BadChecksum));
+                return Err((at, WalStopReason::BadChecksum, None));
             }
         }
         match *first_seq {
@@ -389,6 +423,7 @@ fn parse_segment(
                             expected,
                             found: seq,
                         },
+                        None,
                     ));
                 }
             }
@@ -449,13 +484,58 @@ struct Shared<E: Environment> {
 
 struct State {
     queue: VecDeque<Queued>,
+    /// Who waits for a sync through a record that is numbered already.
+    waiting: Vec<Waiting>,
     next_seq: Seq,
+    /// Every record numbered this or below is on the disk: a sync has covered it, or the open
+    /// has read it.
+    synced_through: Seq,
     writer: Option<Waker>,
     closed: bool,
+    /// The write or the sync that failed and ended the log. The writer is gone then, and whatever
+    /// is asked of the log gets this error.
+    // D-275
+    ended: Option<Failure>,
+}
+
+/// An [`io::Error`] that everybody gets who asked for what it refused.
+#[derive(Clone)]
+struct Failure {
+    kind: io::ErrorKind,
+    text: String,
+}
+
+impl Failure {
+    fn of(error: &io::Error) -> Self {
+        let (kind, text) = (error.kind(), error.to_string());
+        Self { kind, text }
+    }
+
+    fn error(&self) -> io::Error {
+        io::Error::new(self.kind, self.text.clone())
+    }
+
+    fn tell(&self, group: &[Queued], waiting: &[Waiting]) {
+        let slots = group.iter().map(|queued| &queued.slot);
+        for slot in slots.chain(waiting.iter().map(|waiting| &waiting.slot)) {
+            slot.resolve(Err(self.error()));
+        }
+    }
+}
+
+/// A call of [`Wal::sync_through`] that no sync has answered yet.
+struct Waiting {
+    seq: Seq,
+    slot: Arc<Slot>,
 }
 
 /// An open write-ahead log. Dropping it closes the log: the writer finishes what is
 /// queued and exits.
+///
+/// The first write or sync that fails ends the log (D-275). Every record that was not acknowledged
+/// yet and every call that waits gets the error, and so does each later one, at once. Nothing more
+/// is written or synced, also not when the log is closed. What of the refused records is on the
+/// disk the next open says.
 pub struct Wal<E: Environment> {
     shared: Arc<Shared<E>>,
 }
@@ -470,7 +550,8 @@ impl<E: Environment> std::fmt::Debug for Wal<E> {
 
 impl<E: Environment> Wal<E> {
     /// Recovers what is in `config.dir`, starts a fresh segment and the writer task,
-    /// and returns the log with what recovery found.
+    /// and returns the log with what recovery found. Every record that it returns is on the
+    /// disk, also one that a killed process had written and not synced (D-275).
     ///
     /// # Errors
     ///
@@ -485,6 +566,15 @@ impl<E: Environment> Wal<E> {
             .filter_map(|name| segment_of(name))
             .collect();
         segments.sort_unstable();
+        // What the last process wrote and did not sync is read below like any other record,
+        // though a loss of power still takes it. That can only be in the last segment: one is
+        // synced before the next is made, by a rotation, by a cut and here (D-275).
+        if let Some(&last) = segments.last()
+            && config.variant != Variant::OpenTrustsTheMemory
+        {
+            fs.sync_left_behind(&segment_path(&config.dir, last))
+                .await?;
+        }
 
         let verify = config.variant != Variant::NoChecksum;
         let supersede = config.variant != Variant::TrustsAStaleSegment;
@@ -499,6 +589,21 @@ impl<E: Environment> Wal<E> {
         let head = config.expected_head;
         let covered = |first_seq: Option<Seq>, len: usize| {
             first_seq.map_or(head > 1, |first| (first + len as u64) < head)
+        };
+        // Where the log begins with the stop, that takes any record for one held elsewhere
+        // once the head is past 1. A write that the crash cut short is not: a flush has
+        // deleted the segments before it, or a snapshot built the store and there were none.
+        // A segment is synced when it is left, so such a write is in the last one. The
+        // record's header has a checksum of its own and says the number; where the header is
+        // torn too, the segment holds less than one, and an empty last segment is no damage
+        // either (D-266).
+        let last = segments.last().copied();
+        let by_number = config.variant != Variant::TornFirstRecordIsDamage;
+        let cut_short = |segment: u64, reason: WalStopReason, seq: Option<Seq>| {
+            by_number
+                && reason == WalStopReason::TornRecord
+                && Some(segment) == last
+                && seq.is_none_or(|seq| seq == head)
         };
         let mut covered_stops: Vec<CoveredStop> = Vec::new();
         // Segment numbers may have holes, where a discarded segment's number was
@@ -550,8 +655,9 @@ impl<E: Environment> Wal<E> {
                     skip.resumed = Some(first + before);
                 }
             }
-            if let Err((offset, reason)) = parsed {
-                if covered(first_seq, records.len()) {
+            if let Err((offset, reason, seq)) = parsed {
+                let cut_short = first_seq.is_none() && cut_short(segment, reason, seq);
+                if !cut_short && covered(first_seq, records.len()) {
                     covered_stops.push(CoveredStop {
                         stop: WalStop {
                             segment,
@@ -702,9 +808,12 @@ impl<E: Environment> Wal<E> {
             config,
             state: Mutex::new(State {
                 queue: VecDeque::new(),
+                waiting: Vec::new(),
                 next_seq,
+                synced_through: next_seq - 1,
                 writer: None,
                 closed: false,
+                ended: None,
             }),
             segments: Mutex::new(firsts),
         });
@@ -780,13 +889,17 @@ impl<E: Environment> Wal<E> {
     /// Like [`append`](Self::append), but with `sync` off the record is acknowledged
     /// once written, without a sync forced for it: the next group that asks for one,
     /// or the next rotation or close, makes it durable (D-024). A crash before then
-    /// loses it, acknowledged or not.
+    /// loses it, acknowledged or not, and so may the end of the process once that sync has failed.
     pub fn append_with(&self, payload: Bytes, sync: bool) -> Append {
         let slot = Arc::new(Slot::default());
         let (seq, waker) = {
             let mut st = lock(&self.shared.state);
             let seq = st.next_seq;
             st.next_seq += 1;
+            if let Some(failure) = &st.ended {
+                slot.resolve(Err(failure.error()));
+                return Append { seq, slot };
+            }
             st.queue.push_back(Queued {
                 seq,
                 payload,
@@ -799,6 +912,43 @@ impl<E: Environment> Wal<E> {
             waker.wake();
         }
         Append { seq, slot }
+    }
+
+    /// Resolves once every record numbered `seq` or below is on the disk. Where a sync has
+    /// covered them, or the open has read them, that is at once, and the writer hears nothing
+    /// of it. Else the writer syncs: with the next group that it writes, or alone where nothing
+    /// is queued. `seq` is the number of a record that was appended.
+    ///
+    /// Whoever says of a record that it is held elsewhere asks this first (D-266): a crash
+    /// tears a record that no sync covered, and the next open takes a torn record below its
+    /// expected head for damage.
+    ///
+    /// # Errors
+    ///
+    /// The filesystem's, from that sync or from the group that it was to follow, or the one that
+    /// ended the log before. The records may not be on the disk then, and no later call puts them
+    /// there (D-275).
+    pub async fn sync_through(&self, seq: Seq) -> io::Result<()> {
+        let slot = Arc::new(Slot::default());
+        let waker = {
+            let mut st = lock(&self.shared.state);
+            debug_assert!(seq < st.next_seq, "record {seq} was never appended");
+            if let Some(failure) = &st.ended {
+                return Err(failure.error());
+            }
+            if seq <= st.synced_through {
+                return Ok(());
+            }
+            st.waiting.push(Waiting {
+                seq,
+                slot: slot.clone(),
+            });
+            st.writer.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Append { seq, slot }.await.map(drop)
     }
 
     /// Where the segments live.
@@ -850,19 +1000,21 @@ impl Future for Append {
     }
 }
 
-/// Resolves with everything queued, or with nothing once the log is closed and empty.
+/// Resolves with everything queued and with everybody who waits for a sync, or with nothing
+/// once the log is closed and empty.
 struct NextGroup<'a>(&'a Mutex<State>);
 
 impl Future for NextGroup<'_> {
-    type Output = Vec<Queued>;
+    type Output = (Vec<Queued>, Vec<Waiting>);
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Vec<Queued>> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut st = lock(self.0);
-        if !st.queue.is_empty() {
-            return Poll::Ready(st.queue.drain(..).collect());
+        if !st.queue.is_empty() || !st.waiting.is_empty() {
+            let group = st.queue.drain(..).collect();
+            return Poll::Ready((group, std::mem::take(&mut st.waiting)));
         }
         if st.closed {
-            return Poll::Ready(Vec::new());
+            return Poll::Ready((Vec::new(), Vec::new()));
         }
         st.writer = Some(cx.waker().clone());
         Poll::Pending
@@ -881,34 +1033,61 @@ struct Writer<E: Environment> {
     /// The current segment's size.
     size: u64,
     last_sync: Instant,
-    /// Whether records were written since the last sync (only ever true in the
-    /// `AckBeforeSync` variant).
+    /// Whether records were written since the last sync.
     unsynced: bool,
 }
 
 impl<E: Environment> Writer<E> {
     async fn run(mut self) {
         loop {
-            let group = NextGroup(&self.shared.state).await;
-            if group.is_empty() {
+            let (group, waiting) = NextGroup(&self.shared.state).await;
+            if group.is_empty() && waiting.is_empty() {
                 // Closed: what was acknowledged without a sync gets one now.
                 if self.unsynced {
                     let _ = self.sync().await;
                 }
                 return;
             }
-            if let Err(e) = self.commit(&group).await {
-                for queued in &group {
-                    queued
-                        .slot
-                        .resolve(Err(io::Error::new(e.kind(), e.to_string())));
+            // Looked up again: the sync that went on while they came may have covered them.
+            let synced = lock(&self.shared.state).synced_through;
+            let asked = waiting.iter().any(|w| w.seq > synced);
+            let done = if !group.is_empty() {
+                self.commit(&group, asked).await
+            } else if asked {
+                self.sync().await
+            } else {
+                Ok(())
+            };
+            match done {
+                // The group's own records are acknowledged by the commit.
+                Ok(()) => {
+                    for waiting in &waiting {
+                        waiting.slot.resolve(Ok(()));
+                    }
+                }
+                Err(e) => {
+                    let failure = Failure::of(&e);
+                    failure.tell(&group, &waiting);
+                    if self.shared.config.variant == Variant::GoesOnAfterAFailure {
+                        continue;
+                    }
+                    // Nobody is queued after this, so whoever came meanwhile is the last.
+                    let (group, waiting) = {
+                        let mut st = lock(&self.shared.state);
+                        st.ended = Some(failure.clone());
+                        let group: Vec<Queued> = st.queue.drain(..).collect();
+                        (group, std::mem::take(&mut st.waiting))
+                    };
+                    failure.tell(&group, &waiting);
+                    return;
                 }
             }
         }
     }
 
-    /// One group: rotate if the segment is full, write, sync, acknowledge.
-    async fn commit(&mut self, group: &[Queued]) -> io::Result<()> {
+    /// One group: rotate if the segment is full, write, sync, acknowledge. `asked` is whether
+    /// somebody waits for a sync beside the group's own records.
+    async fn commit(&mut self, group: &[Queued], asked: bool) -> io::Result<()> {
         if self.size >= self.shared.config.segment_bytes {
             self.rotate().await?;
         }
@@ -920,23 +1099,22 @@ impl<E: Environment> Writer<E> {
         self.file.write_at(self.size, Bytes::from(buf)).await?;
         self.size += len;
         self.written_up_to = group.last().expect("non-empty group").seq;
+        // Until the next sync, which can be the rotation's or the close's.
+        self.unsynced = true;
         match self.shared.config.variant {
             Variant::AckBeforeSync { interval } => {
                 for queued in group {
                     queued.slot.resolve(Ok(()));
                 }
-                self.unsynced = true;
-                if self.shared.env.clock().now() - self.last_sync >= interval {
+                if asked || self.shared.env.clock().now() - self.last_sync >= interval {
                     self.sync().await?;
                 }
             }
             _ => {
                 // A group nobody asked a sync for is acknowledged as written; the
                 // next synced group, rotation or close covers it.
-                if group.iter().any(|q| q.sync) {
+                if asked || group.iter().any(|q| q.sync) {
                     self.sync().await?;
-                } else {
-                    self.unsynced = true;
                 }
                 for queued in group {
                     queued.slot.resolve(Ok(()));
@@ -946,6 +1124,7 @@ impl<E: Environment> Writer<E> {
         Ok(())
     }
 
+    /// Syncs the current segment. Those before it were synced when they were left.
     async fn sync(&mut self) -> io::Result<()> {
         self.file.sync().await?;
         self.shared.env.trace(TraceEvent::WalSynced {
@@ -955,6 +1134,7 @@ impl<E: Environment> Writer<E> {
         });
         self.last_sync = self.shared.env.clock().now();
         self.unsynced = false;
+        lock(&self.shared.state).synced_through = self.written_up_to;
         Ok(())
     }
 

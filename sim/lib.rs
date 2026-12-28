@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
+use ananke_env::{Environment, File, FileSystem, NodeId, OpenOptions, RealEnv, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::{self, Checker, Traced};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
@@ -56,6 +56,7 @@ pub mod reseed;
 pub mod reseed_cut_short;
 pub mod resets;
 pub mod returning;
+pub mod scale;
 pub mod shard;
 pub mod split;
 pub mod switch;
@@ -76,6 +77,51 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
     records
         .iter()
         .map(|record| Traced::new(record.node.map(|node| u64::from(node.get())), &record.event))
+}
+
+/// **No manifest is ahead of its log** (D-266): where a node writes a manifest, a sync of its log
+/// has covered every record that the manifest names as flushed, or the open of that start has read
+/// it. A crash then tears no record that a manifest names, so a torn one below the log's expected
+/// head is always a damaged disk.
+///
+/// The records are of runs in which a node has one store open at a time. A sync counts from where
+/// the ones before it end, so a segment that was left without one is a hole that no later sync
+/// closes.
+///
+/// # Errors
+///
+/// The first manifest that is ahead: its node, its number, and the two records' numbers.
+// D-266
+pub fn manifests_behind_the_log<'a>(
+    records: impl IntoIterator<Item = &'a TraceRecord>,
+) -> Result<(), String> {
+    // For each node the last record that its log has on the disk, and whether an open is about to
+    // say where its first segment begins, which is after all that it has read.
+    let mut logs: BTreeMap<NodeId, (u64, bool)> = BTreeMap::new();
+    for record in records {
+        let Some(node) = record.node else { continue };
+        let (synced, opening) = logs.entry(node).or_default();
+        match record.event {
+            TraceEvent::WalRecovered { .. } => *opening = true,
+            TraceEvent::WalSegmentOpened { first, .. } if *opening => {
+                (*synced, *opening) = (first - 1, false);
+            }
+            TraceEvent::WalSynced { first, up_to, .. } if first <= *synced + 1 => {
+                *synced = up_to.max(*synced);
+            }
+            TraceEvent::ManifestWritten {
+                number,
+                flushed_seq,
+                ..
+            } if flushed_seq > *synced => {
+                return Err(format!(
+                    "manifest {number} of node {node} names record {flushed_seq} as flushed, and its log is synced through {synced}"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// `checker` as it asks a run whose cores carry `variants`. A leader of
@@ -183,6 +229,8 @@ pub const NODE_AS_FOUND: &[NodeVariant] = &[
     NodeVariant::StreamOfNoTake,
     // D-238
     NodeVariant::StuckSlotIsKept,
+    // D-270
+    NodeVariant::StreamOfOneOffice,
 ];
 
 /// The node set of a pin's run as its seed was found: `node` with [`NODE_AS_FOUND`] on as well.
@@ -363,7 +411,9 @@ fn write_panic_trace(name: &str, jsonl: String) -> std::io::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{deep_seeds, parse_seed_count, raft_checks, released_seeds, seeds};
+    use super::{
+        deep_seeds, manifests_behind_the_log, parse_seed_count, raft_checks, released_seeds, seeds,
+    };
     use std::ffi::OsStr;
 
     use ananke_env::sim::TraceRecord;
@@ -383,6 +433,92 @@ mod tests {
             event,
         };
         events.into_iter().map(record).collect()
+    }
+
+    /// A log that was opened, whose next record is `first`.
+    fn opened(first: u64) -> [(u32, TraceEvent); 2] {
+        let recovered = TraceEvent::WalRecovered {
+            records: 0,
+            stop: None,
+            discarded: 0,
+        };
+        [(1, recovered), (1, segment(first))]
+    }
+
+    fn segment(first: u64) -> TraceEvent {
+        TraceEvent::WalSegmentOpened { segment: 1, first }
+    }
+
+    fn synced(first: u64, up_to: u64) -> TraceEvent {
+        TraceEvent::WalSynced {
+            segment: 1,
+            first,
+            up_to,
+        }
+    }
+
+    fn manifest(flushed_seq: u64) -> TraceEvent {
+        TraceEvent::ManifestWritten {
+            number: 7,
+            flushed_seq,
+            tables: Vec::new(),
+        }
+    }
+
+    /// Node 1 opens its log at record `first`, and then these events come. The rule's answer.
+    fn behind_the_log(first: u64, then: &[(u32, TraceEvent)]) -> Result<(), String> {
+        let events = opened(first).into_iter().chain(then.iter().cloned());
+        manifests_behind_the_log(&records(events.collect()))
+    }
+
+    /// A manifest names what a sync has covered, or what the open has read, and no record more.
+    // D-266
+    #[test]
+    fn a_manifest_ahead_of_its_log_is_named() {
+        assert_eq!(behind_the_log(5, &[(1, manifest(4))]), Ok(()));
+        let ahead = |flushed, through| {
+            Err(format!(
+                "manifest 7 of node n1 names record {flushed} as flushed, and its log is synced through {through}"
+            ))
+        };
+        assert_eq!(behind_the_log(5, &[(1, manifest(5))]), ahead(5, 4));
+        let after = |sync| [(1, sync), (1, manifest(8))];
+        assert_eq!(behind_the_log(5, &after(synced(5, 8))), Ok(()));
+        assert_eq!(behind_the_log(5, &after(synced(5, 7))), ahead(8, 7));
+        // The sync that comes after the manifest is too late.
+        let late = [(1, manifest(8)), (1, synced(5, 8))];
+        assert_eq!(behind_the_log(5, &late), ahead(8, 4));
+    }
+
+    /// Each node has its own log. A start counts what it has read itself, and nothing that the
+    /// start before it synced: those records can be gone.
+    // D-266
+    #[test]
+    fn a_manifest_is_held_against_its_own_nodes_log_of_that_start() {
+        let others = [(2, synced(5, 8)), (1, manifest(8))];
+        assert!(behind_the_log(5, &others).is_err());
+        let [recovered, begun] = opened(6);
+        let again = [(1, synced(5, 8)), recovered, begun, (1, manifest(8))];
+        assert!(behind_the_log(5, &again).is_err());
+        assert_eq!(behind_the_log(5, &again[..1]), Ok(()));
+    }
+
+    /// A segment that was left before its last records were synced is a hole. A sync of the next
+    /// segment does not close it, and a rotation says nothing of what is on the disk.
+    // D-266
+    #[test]
+    fn a_sync_past_a_hole_in_the_log_covers_nothing() {
+        let hole = [(1, segment(7)), (1, synced(7, 9)), (1, manifest(9))];
+        assert!(behind_the_log(5, &hole).is_err());
+        let rotated = [(1, segment(7)), (1, manifest(6))];
+        assert!(behind_the_log(5, &rotated).is_err());
+        let whole = [
+            (1, synced(5, 6)),
+            (1, segment(7)),
+            (1, synced(7, 9)),
+            (1, manifest(9)),
+        ];
+        assert_eq!(behind_the_log(5, &whole), Ok(()));
     }
 
     /// Server 3 finds that its store lost state, and refuses it.

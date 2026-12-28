@@ -24,7 +24,7 @@ impl Cluster {
     /// held: the same bytes from the same socket. That leader has not proposed the request, so it
     /// proposes the copy, and its answer is what the apply of that entry says. A copy that is not
     /// proposed has no answer, which fails the run.
-    // D-NNN
+    // D-277
     fn late_copy(&mut self, seq: u64, command: Command) -> Reply {
         let to = raft::leader_of_range(&self.sim, ROOT_RANGE) % NODES + 1;
         self.call(ROOT_RANGE, Command::Transfer { to });
@@ -42,7 +42,7 @@ fn value(bytes: impl ToString) -> Reply {
 }
 
 /// `command`, a registration, for a record with `count` changes. `None` is one from before the count.
-// D-NNN
+// D-277
 fn made_for(mut command: Command, count: Option<u64>) -> Command {
     if let Command::AddNode { replaces, .. } | Command::RemoveNode { replaces, .. } = &mut command {
         *replaces = count;
@@ -110,7 +110,7 @@ fn the_root_retains_a_draining_nodes_address_across_restart() {
 /// The network brings a copy of an operator's command after a newer one, to a leader of range 0 that
 /// has not seen the first. The copy names a record that was changed since, so it applies as nothing: an
 /// `AddNode` does not take back a later `RemoveNode`, nor that one a later `AddNode`.
-// D-NNN
+// D-277
 #[test]
 fn a_late_copy_of_a_registration_undoes_no_newer_one() {
     let mut cluster = Cluster::new((1..=NODES).map(config));
@@ -137,7 +137,7 @@ fn a_late_copy_of_a_registration_undoes_no_newer_one() {
 
 /// A command that says no count is from before the count. It is taken where the record was changed at
 /// most once, and refused where it was changed since, and so is one that names another count.
-// D-NNN
+// D-277
 #[test]
 fn a_registration_without_a_count_is_refused_where_the_record_was_changed_since() {
     let mut cluster = Cluster::new((1..=NODES).map(config));
@@ -158,7 +158,7 @@ fn a_registration_without_a_count_is_refused_where_the_record_was_changed_since(
 }
 
 /// The operator's driver names the count that the record has, so it adds a node again that was to go.
-// D-NNN
+// D-277
 #[test]
 fn the_operator_adds_a_node_again_that_was_to_go() {
     let mut cluster = Cluster::new((1..=NODES).map(config));

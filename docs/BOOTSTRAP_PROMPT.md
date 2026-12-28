@@ -1,6 +1,6 @@
 # BOOTSTRAP_PROMPT.md — ananke
 
-> Paste this into a fresh Claude Code / agent session to bootstrap or resume work on ananke.
+> Read this first to start or to resume work on ananke.
 > It is the single source of truth for *what we are building and why*. SPEC.md is the
 > source of truth for *how*. DECISIONS.md is the log of *why we chose this over that*.
 
@@ -23,9 +23,8 @@ moirae is ananke's test harness. Each justifies the other.
 ## Who is building it
 
 Prodromos Chrysostomou — MSc Software Systems Engineering (UCL), starting MSc Information
-Security (UCL) in October 2026. Author of moirae. Solo developer with AI-assisted
-workflows. Interests: distributed systems, security, open source (curl, Redis, Home
-Assistant contributions).
+Security (UCL) in October 2026. Author of moirae. Interests: distributed systems, security,
+open source (curl, Redis, Home Assistant contributions).
 
 This is a long-horizon project (12–18 months) built alongside studies. Each phase must be
 independently shippable and blog-able. Optimise for *finished layers*, not breadth.
@@ -86,7 +85,7 @@ ananke/
     devlog/
 ```
 
-## Working agreements for an AI agent session
+## Working agreements
 
 - Read SPEC.md and DECISIONS.md before writing code. If a design question isn't
   answered there, propose an answer as a DECISIONS.md entry *before* implementing.
@@ -338,16 +337,15 @@ twice, on some schedules where the client before this change applied it at most 
 entry gives the schedules. They wait for client sessions (#21), and the directed test of one
 goes red the day sessions close it.
 
-**2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205, D-206).** One agent,
-Claude, works on the repository (D-202). CI on a pull request's exact head is the gate. The
-premerge's 1000 seeds and the nightly's 10 000 run on GitHub on that head before it merges
-(`nightly.yml`, `tier=both`, D-154). The tests are divided over its jobs by their measured time,
-and all the jobs run at once. The first such run took 46 minutes, and the last one before it took
-60 (D-206). CI and these tiers run the sweeps in the `sweep` profile, release with debug
-assertions and overflow checks on (D-197, D-205). Once a day the gate's 20 seeds also run on main
-without optimization (D-206). CI's test groups run at once, and one CI run is 6 to 10 minutes of
-work instead of 33 to 45 (D-205). The linearizability checker verifies each order that its search
-finds (D-199).
+**2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205, D-206).** CI on a pull
+request's exact head is the gate. The premerge's 1000 seeds and the nightly's 10 000 run on
+GitHub on that head before it merges (`nightly.yml`, `tier=both`, D-154). The tests are divided
+over its jobs by their measured time, and all the jobs run at once. The first such run took 46
+minutes, and the last one before it took 60 (D-206). CI and these tiers run the sweeps in the
+`sweep` profile, release with debug assertions and overflow checks on (D-197, D-205). Once a day
+the gate's 20 seeds also run on main without optimization (D-206). CI's test groups run at once,
+and one CI run is 6 to 10 minutes of work instead of 33 to 45 (D-205). The linearizability
+checker verifies each order that its search finds (D-199).
 
 **2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
 snapshot installs on split halves separately from checkpoint records emitted at
@@ -965,7 +963,7 @@ Move completion, collection and the policy that drains replicas follow.
   #166, PROPOSED D-107 (footer D-109 since the merge of `main` at 5e3d575), **Stage C's
   restatement, check 7's restatement clause, check 8, the install traces and the
   non-voter's delete** (#162's S6, continued
-  from an earlier agent's uncommitted tree, which this kept and split into commits). Four
+  from an earlier uncommitted tree, which this kept and split into commits). Four
   steps, each its own commit on a green gate. (1) #139: a split's replica that is not a
   voter of P at `s` writes its batch and removes the right span in **one manifest switch**,
   `RaftStore::apply_removing`, the batch riding as the repair of an install of nothing

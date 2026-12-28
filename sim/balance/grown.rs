@@ -9,7 +9,7 @@
 //! more, one or two of nodes 1 to 3 lose their stores. No replica there may vote any more, so all of
 //! them go, but for those of the two system ranges, which are never moved.
 // D-265
-// PROPOSED(D-NNN): an operator takes a node out, and nodes lose their stores.
+// D-277: an operator takes a node out, and nodes lose their stores.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -981,7 +981,7 @@ impl Grown {
     /// The policy moves none to and fro. One goes back where a rebalancer planned with voters that a
     /// change had replaced: it counts a replica where it was, has another one moved between nodes that
     /// are even already, and after that one goes back. A leader that says that no change is under way
-    /// says at which generation its descriptor is, so its rebalancer has the voters in force (D-NNN).
+    /// says at which generation its descriptor is, so its rebalancer has the voters in force (D-269).
     /// A range that comes back to a node from a third one is not named.
     ///
     /// # Errors
@@ -1065,7 +1065,7 @@ impl Grown {
     /// it is behind by no more than two minimum election timeouts, from the beginning of its office where
     /// that came after the command. A replica that has applied the command later than that, or says
     /// nothing of it, counts as if it had applied it then.
-    // PROPOSED(D-NNN)
+    // D-277
     fn knew(&self, by: u64, at: Instant) -> bool {
         let Some(gone) = self.gone else {
             return false;
@@ -1472,7 +1472,7 @@ mod tests {
     /// Node 1's rebalancer has to know that node 4 is to go from the second round on that asks after
     /// its own replica has applied the command, or 100 ms after that. Until then it goes by what it had
     /// read, however long ago another replica applied it.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn a_rebalancer_knows_of_a_drain_from_the_second_round_after_its_own_replica() {
         let command = Instant::ZERO + Duration::from_secs(3);
@@ -1563,7 +1563,7 @@ mod tests {
     /// The word is false where the replica is still there then, also where its removal is the next that
     /// the node says. It is false as well where a leader has taken a change that brings the node a replica
     /// and that is not over, also where the leader gives it up later.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn a_node_is_not_empty_while_it_holds_a_replica_or_a_change_can_bring_one() {
         let after = |ms: u64| Instant::ZERO + Duration::from_millis(ms);
@@ -1616,7 +1616,7 @@ mod tests {
     }
 
     /// Range 3 is the only one with a quarantined replica, and it is its healthy one that moves.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn a_healthy_replica_does_not_go_before_the_quarantined_one_of_its_range() {
         let healthy = TraceEvent::RebalanceMove {
@@ -1718,7 +1718,7 @@ mod tests {
 
     /// The rebalancer gave the move of a quarantined replica up and its change goes on. Then the range
     /// has what it needs, and the balance may go on beside it, however long that takes.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn a_range_does_not_wait_while_a_change_of_it_is_in_flight() {
         let goes_on = [(700, takes()), (9_000, done())];
@@ -1731,7 +1731,7 @@ mod tests {
     /// That change is over at 4 s and every descriptor still has the quarantined replica: its leader gave
     /// the change up, or it went with its leader, or it was done and nobody has applied that. The range
     /// waits again two rounds later.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn a_range_waits_again_two_rounds_after_a_change_of_it_was_over() {
         let given_up = TraceEvent::RaftChangeGivenUp {
@@ -1761,7 +1761,7 @@ mod tests {
 
     /// No leader ever took a change for the move that was given up. What the rebalancer had begun
     /// excuses nothing: the range waits from two rounds after that.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn a_range_waits_whose_move_was_given_up_and_never_became_a_change() {
         assert_eq!(with_a_lost_store(&[], 2_799), Ok(()));
@@ -1773,7 +1773,7 @@ mod tests {
     /// An operator takes node 4 out. What the node was given goes anywhere from then on, also to where
     /// it came from. A replica that left it before the command may not go back, and neither may one
     /// that leaves node 5, which stays, whenever that is.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn only_what_leaves_a_node_that_is_to_go_may_go_back() {
         let second = |n: u64| Instant::ZERO + Duration::from_secs(n);

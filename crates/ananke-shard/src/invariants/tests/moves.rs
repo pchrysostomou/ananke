@@ -630,7 +630,7 @@ fn left_behind() -> Vec<(u64, u64, TraceEvent)> {
 
 /// Nobody is asked for a word on it, but its change has an end within the bound. A server on which it
 /// never ends and that says nothing is named.
-// PROPOSED(D-NNN)
+// D-269
 #[test]
 fn a_move_that_a_crash_left_behind_is_judged_by_its_change() {
     assert_eq!(found_out(&left_behind()), IN_TIME);
@@ -657,7 +657,7 @@ fn a_move_that_a_crash_left_behind_is_judged_by_its_change() {
 
 /// A request that no leader had taken is over with the crash. If a leader takes it after all, its
 /// time runs from then on.
-// PROPOSED(D-NNN)
+// D-269
 #[test]
 fn a_request_that_a_crash_left_on_its_way_is_judged_once_it_is_taken() {
     let mut events = left_behind();
@@ -670,7 +670,7 @@ fn a_request_that_a_crash_left_on_its_way_is_judged_once_it_is_taken() {
 /// An office that ends aloud says how its moves ended. Of one that it leaves out it is asked for a
 /// word, also if its node crashes later, and whatever became of the change. So is an operator that is
 /// no rebalancer.
-// PROPOSED(D-NNN)
+// D-269
 #[test]
 fn an_office_that_ended_aloud_and_an_operator_are_asked_for_a_word() {
     let back = |events: &mut Vec<(u64, u64, TraceEvent)>| {

@@ -3,7 +3,7 @@
 //! The event of a move names its two ends. The request that leaves the rebalancer's node with it names
 //! the generation of the descriptor that the move was planned with too, and the trace has the voters of
 //! each generation.
-// PROPOSED(D-NNN)
+// D-269
 
 use std::collections::{BTreeMap, BTreeSet};
 

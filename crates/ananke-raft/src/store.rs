@@ -117,6 +117,11 @@ pub const PURPOSE_ABORTS: u64 = 5;
 /// (`ananke_shard`'s `open_splits`), as the descriptor's is.
 // D-262
 pub const PURPOSE_OPEN_SPLITS: u64 = 6;
+/// The purpose of the index at which a range last took its right neighbour in (SHARD.md §6,
+/// step 3). Only a merge writes it, so a range that never merged has none. A server that joins the
+/// range later reads it from the snapshot.
+// D-267
+pub const PURPOSE_MERGED: u64 = 7;
 const NO_VOTE: u64 = u64::MAX;
 
 /// A key under `tenant` and `table`, SPEC §2.6's encoding.
@@ -223,6 +228,14 @@ impl KeyPrefix {
     /// The `prefix / 3 / snapshot` key (RAFT.md §3).
     pub(crate) fn snapshot_key(&self) -> Bytes {
         self.key(PURPOSE_SNAPSHOT, b"snapshot")
+    }
+
+    /// The key of the index at which the range last took its right neighbour in
+    /// ([`PURPOSE_MERGED`]).
+    // D-267
+    #[must_use]
+    pub fn merged_key(&self) -> Bytes {
+        self.key(PURPOSE_MERGED, b"merged")
     }
 
     /// The key the range's descriptor lives under (SHARD.md §1; D-096).
@@ -494,10 +507,10 @@ impl std::error::Error for LostState {}
 /// manifests and `CURRENT.tmp`. Before the engine opens, a directory that carries
 /// the marker but no valid `CURRENT` is refused with [`LostState`]: it once held a
 /// Raft store, so it is a lost store, never a fresh one (RAFT.md §3, D-022). The
-/// engine's own rule (D-024) refuses a missing `CURRENT` only while manifests or
-/// tables remain; a directory emptied past that opened fresh, which is how the
-/// nightly's seed 6325 turned a voter with a hundred and nineteen committed
-/// entries into a blank one.
+/// engine's own rule (D-024) refuses a missing `CURRENT` only while a table, a segment
+/// of the log or a manifest other than an empty or torn first one remains; a directory
+/// emptied past that opened fresh, which is how the nightly's seed 6325 turned a voter
+/// with a hundred and nineteen committed entries into a blank one.
 ///
 /// The marker also carries the refusal itself (D-044): a store whose
 /// recovery lost state is marked lost, with the reason, before the server traces
@@ -591,7 +604,15 @@ impl Marker {
 /// The filesystem's.
 // D-044: a durable refusal, and a refused engine that does no work.
 pub async fn marker<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<Marker> {
-    let bytes = read_whole(env, &marker_path(engine_dir)).await?;
+    let path = marker_path(engine_dir);
+    let bytes = read_whole(env, &path).await?;
+    // The marker is written in place. A process that was killed before its sync leaves one that
+    // reads whole, and a loss of power can still cut it short: the store would then be a lost
+    // one, with all that was acknowledged in it since (D-275).
+    if bytes.is_some() {
+        env.fs().sync_left_behind(&path).await?;
+        env.fs().sync_left_behind(engine_dir).await?;
+    }
     Ok(Marker::of(bytes.as_deref()))
 }
 

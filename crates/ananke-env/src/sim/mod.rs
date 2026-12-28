@@ -40,7 +40,7 @@ use moirae_sched::Policy;
 
 pub use self::clock::{SimClock, SimSleep};
 pub use self::finished::Trace;
-pub use self::fs::{SimFile, SimFs};
+pub use self::fs::{Refused, SimFile, SimFs};
 pub use self::net::{SimNet, SimRecv, SimSocket};
 pub use self::recording::{PanicTrace, SimulationPanic, catch_sim_panic};
 pub use self::rng::SimRng;
@@ -777,6 +777,24 @@ impl Sim {
     /// model to its disk. Call [`restart`](Self::restart) and spawn again to bring it back.
     /// A [`pause`](Self::pause) of the node ends with the process.
     pub fn crash(&mut self, node: NodeId) {
+        self.end_process(node, true);
+    }
+
+    /// Kills every task on `node` and unbinds its sockets, and leaves the machine up: the end
+    /// of a process alone, by a kill or a panic. An operation of the disk that is on its way
+    /// never reaches it, as at a [`crash`](Self::crash). What the process wrote and did not
+    /// sync, in files and in directories, stays as it is: the next process reads it, and a
+    /// later crash tears it as it tears whatever is pending.
+    ///
+    /// Recorded as `NodeKilled` and then `NodeCrashed`, so whoever takes the second for the end
+    /// of a process takes a kill for one too.
+    // D-275
+    pub fn kill(&mut self, node: NodeId) {
+        self.end_process(node, false);
+    }
+
+    /// The end of `node`'s process, with the loss of the machine's `power` or without.
+    fn end_process(&mut self, node: NodeId, power: bool) {
         let futures: Vec<BoxFuture> = {
             let mut st = self.shared.lock();
             let victims: Vec<_> = st
@@ -791,7 +809,12 @@ impl Sim {
                 .collect();
             st.resume(node);
             st.fabric.remove_node_sockets(node);
-            st.apply_crash_faults(node);
+            if power {
+                st.apply_crash_faults(node);
+            } else {
+                st.node_fs(node).leave_behind();
+                st.record(Some(node), TraceEvent::NodeKilled { node });
+            }
             st.record(Some(node), TraceEvent::NodeCrashed { node });
             futures
         };
@@ -803,6 +826,15 @@ impl Sim {
     pub fn durable_contents(&self, node: NodeId, path: &std::path::Path) -> Option<Vec<u8>> {
         let st = self.shared.lock();
         st.fs.get(&node)?.durable_contents(path).map(<[u8]>::to_vec)
+    }
+
+    /// How many writes to the file at `path` no sync has covered yet, as a process on `node` sees
+    /// that file: what a crash right now can take of it. Zero for a file that does not exist.
+    // D-275
+    #[must_use]
+    pub fn unsynced(&self, node: NodeId, path: &std::path::Path) -> usize {
+        let st = self.shared.lock();
+        st.fs.get(&node).map_or(0, |fs| fs.unsynced(path))
     }
 
     /// The file names durably in directory `dir` on `node`'s disk: the entries a

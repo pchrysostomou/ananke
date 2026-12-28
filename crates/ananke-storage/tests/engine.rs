@@ -2,19 +2,20 @@
 //! memtables, the flush pipeline, and replay on reopen. The crash sweep with every
 //! fault on is `sim/engine.rs`.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::sim::{Sim, SimConfig, SimEnv, TraceRecord};
+use ananke_env::sim::{Refused, Sim, SimConfig, SimEnv, TraceRecord};
 use std::path::Path;
 
 use ananke_env::{
     Clock, Environment, File, FileSystem, OpenOptions, RangeRemovedCause, TraceEvent,
 };
 use ananke_storage::engine::{self, Variant};
-use ananke_storage::manifest::{current_path, sst_path};
+use ananke_storage::manifest::{self, Manifest, current_path, sst_path};
 use ananke_storage::sst::{BLOCK_BYTES, SstWriter};
-use ananke_storage::{Engine, EngineConfig, EngineRecovery, Rejected, Value, wal};
+use ananke_storage::{Engine, EngineConfig, EngineRecovery, OpenRefused, Rejected, Value, wal};
 use bytes::Bytes;
 
 fn config(memtable_bytes: u64) -> EngineConfig {
@@ -1044,6 +1045,470 @@ fn an_unsynced_write_is_durable_once_a_later_sync_or_the_close_covers_it() {
             assert_eq!(db.get(b"c").await.unwrap(), Some(b("3")));
         })
     });
+}
+
+/// Writes `bytes` bytes under `key`, and asks for a sync or for none.
+async fn write_one<E: Environment>(db: &Engine<E>, key: &str, bytes: usize, sync: bool) {
+    let mut batch = ananke_storage::WriteBatch::new();
+    batch.put(b(key), Bytes::from(vec![b'x'; bytes]));
+    db.write(batch, sync).await.unwrap();
+}
+
+/// A manifest names a write as flushed only once the log has synced it, also where the write
+/// asked for no sync: a crash would tear its record, and the next open would take that for
+/// damage. Where each write had its sync, a flush adds none.
+#[test]
+fn a_flush_syncs_the_log_through_its_memtable_before_its_manifest() {
+    let run = |variant: Variant, sync: bool| {
+        let mut sim = Sim::new(SimConfig::new(36));
+        let node = sim.add_node();
+        // Kept to the end of the run, for its close syncs too.
+        let _db = on_node(&mut sim, node, move |env| {
+            Box::pin(async move {
+                let mut c = config(200);
+                c.variant = variant;
+                let (db, _) = Engine::open(env.clone(), c).await.unwrap();
+                // Every few of them fill a memtable.
+                for i in 0..12 {
+                    write_one(&db, &format!("k{i}"), 40, sync).await;
+                }
+                env.clock().sleep(Duration::from_millis(1)).await;
+                db
+            })
+        });
+        // The syncs, and of each manifest that names a write what the log had synced by then.
+        let (mut syncs, mut synced, mut manifests) = (0, 0, Vec::new());
+        for record in sim.trace() {
+            match record.event {
+                TraceEvent::WalSynced { up_to, .. } => (syncs, synced) = (syncs + 1, up_to),
+                TraceEvent::ManifestWritten { flushed_seq, .. } if flushed_seq > 0 => {
+                    manifests.push((flushed_seq, synced));
+                }
+                _ => {}
+            }
+        }
+        assert!(manifests.len() > 2, "{manifests:?}");
+        (syncs, manifests)
+    };
+    let (syncs, manifests) = run(Variant::Correct, true);
+    assert_eq!(syncs, 12, "each write's own, and none for a flush");
+    assert!(manifests.iter().all(|(flushed, synced)| flushed <= synced));
+    let (syncs, manifests) = run(Variant::Correct, false);
+    assert!(syncs <= manifests.len(), "one for a flush, or fewer");
+    assert!(manifests.iter().all(|(flushed, synced)| flushed <= synced));
+    let (syncs, manifests) = run(Variant::FlushAheadOfTheLog, false);
+    assert_eq!(syncs, 0);
+    assert!(manifests.iter().all(|(flushed, synced)| flushed > synced));
+}
+
+/// A deletion and an install of spans raise the manifest's number to records of their own, which
+/// hold no write. No flush asks for these, so each is appended with a sync and waited for. Here
+/// every write had its sync already, and nothing else would bring one.
+#[test]
+fn a_deletion_and_an_install_of_a_span_sync_their_records_before_their_manifest() {
+    use ananke_storage::{SpanSource, WriteBatch};
+    let mut sim = Sim::new(SimConfig::new(38));
+    let node = sim.add_node();
+    // Kept to the end of the run, for its close syncs too.
+    let _db = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(1 << 20)).await.unwrap();
+            for key in ["a", "b", "c", "d"] {
+                write_one(&db, key, 40, true).await;
+            }
+            let deleted = db.delete_range(b("a")..b("b")).await.unwrap();
+            assert_eq!(deleted.seq, 5);
+            // An install that carries a repair takes two records.
+            let mut repair = WriteBatch::new();
+            repair.put(b("c"), b("repaired"));
+            let installed = db.install_spans(vec![b("b")..b("d")], SpanSource::empty(), repair);
+            assert_eq!(
+                (installed.seq(), installed.repair_seq()),
+                (Some(6), Some(7))
+            );
+            installed.await.unwrap();
+            db
+        })
+    });
+    // Of each manifest that names a record, what the log had synced by then.
+    let (mut synced, mut manifests) = (0, Vec::new());
+    for record in sim.trace() {
+        match record.event {
+            TraceEvent::WalSynced { up_to, .. } => synced = up_to,
+            TraceEvent::ManifestWritten { flushed_seq, .. } if flushed_seq > 0 => {
+                manifests.push((flushed_seq, synced));
+            }
+            _ => {}
+        }
+    }
+    for own in [5, 7] {
+        assert!(
+            manifests.iter().any(|(flushed, _)| *flushed == own),
+            "{manifests:?}"
+        );
+    }
+    let synced_first = |(flushed, synced): &(u64, u64)| flushed <= synced;
+    assert!(manifests.iter().all(synced_first), "{manifests:?}");
+}
+
+/// A sync of the log that fails is the end of the flush, as a manifest is that cannot be written:
+/// the flusher stops, no manifest names the table, and the memtables serve on.
+#[test]
+fn a_flush_whose_sync_of_the_log_fails_writes_no_manifest() {
+    let mut sim = Sim::new(SimConfig::new(37));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(200)).await.unwrap();
+            env.fs().refuse_next(Refused::Sync { kept: 0 }, of_the_log);
+            // The second fills the memtable, and nothing is written after it.
+            for (key, bytes) in [("a", 40), ("b", 400)] {
+                write_one(&db, key, bytes, false).await;
+            }
+            env.clock().sleep(Duration::from_millis(1)).await;
+            for (key, bytes) in [("a", 40), ("b", 400)] {
+                let read = db.get(key.as_bytes()).await.unwrap();
+                assert_eq!(read, Some(Bytes::from(vec![b'x'; bytes])));
+            }
+            assert_eq!(db.manifest().flushed_seq, 0);
+        })
+    });
+    let (mut errors, mut manifests) = (Vec::new(), 0);
+    for record in sim.trace() {
+        match record.event {
+            TraceEvent::FlusherFailed { error } => errors.push(error),
+            TraceEvent::ManifestWritten { .. } => manifests += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(errors, ["the disk refused the sync"]);
+    assert_eq!(manifests, 1, "the empty store's own");
+}
+
+fn of_the_log(path: &Path) -> bool {
+    path.extension() == Some("wal".as_ref())
+}
+
+fn of_the_store(path: &Path) -> bool {
+    path == Path::new("/db")
+}
+
+/// One operation of the log that the disk refuses, and what a process writes around it.
+#[derive(Clone, Copy)]
+struct Refusal {
+    place: &'static str,
+    refused: &'static [Refused],
+    of: fn(&Path) -> bool,
+    memtable_bytes: u64,
+    /// The writes before the disk is told to refuse: the bytes of the value, and whether the write
+    /// asks for a sync.
+    before: &'static [(usize, bool)],
+    /// The writes after it.
+    after: &'static [(usize, bool)],
+}
+
+const REFUSED_WRITES: &[Refused] = &[
+    Refused::Write { kept: 0 },
+    Refused::Write { kept: 30 },
+    Refused::Write { kept: usize::MAX },
+];
+const REFUSED_SYNCS: &[Refused] = &[Refused::Sync { kept: 0 }, Refused::Sync { kept: 1 }];
+const LATER: &[(usize, bool)] = &[(40, true), (40, false), (40, true), (600, true), (40, true)];
+
+/// A segment is full with 600 bytes, so the write after a value of that size begins the next one.
+const REFUSALS: &[Refusal] = &[
+    Refusal {
+        place: "the log's first record",
+        refused: REFUSED_WRITES,
+        of: of_the_log,
+        memtable_bytes: 1 << 20,
+        before: &[],
+        after: LATER,
+    },
+    Refusal {
+        place: "the sync of the log's first record",
+        refused: REFUSED_SYNCS,
+        of: of_the_log,
+        memtable_bytes: 1 << 20,
+        before: &[],
+        after: LATER,
+    },
+    Refusal {
+        place: "a record in the middle of a segment",
+        refused: REFUSED_WRITES,
+        of: of_the_log,
+        memtable_bytes: 1 << 20,
+        before: &[(40, true), (40, false)],
+        after: LATER,
+    },
+    Refusal {
+        place: "a sync in the middle of a segment",
+        refused: REFUSED_SYNCS,
+        of: of_the_log,
+        memtable_bytes: 1 << 20,
+        before: &[(40, true), (40, false)],
+        after: LATER,
+    },
+    Refusal {
+        place: "a segment's first record",
+        refused: REFUSED_WRITES,
+        of: of_the_log,
+        memtable_bytes: 1 << 20,
+        before: &[(40, true), (600, true)],
+        after: LATER,
+    },
+    Refusal {
+        place: "the sync of a segment's first record",
+        refused: REFUSED_SYNCS,
+        of: of_the_log,
+        memtable_bytes: 1 << 20,
+        before: &[(40, true), (600, true)],
+        after: LATER,
+    },
+    Refusal {
+        place: "the sync of a segment that is left",
+        refused: REFUSED_SYNCS,
+        of: of_the_log,
+        memtable_bytes: 1 << 20,
+        before: &[(40, true), (600, false)],
+        after: LATER,
+    },
+    Refusal {
+        place: "a new segment",
+        refused: &[Refused::Create],
+        of: of_the_log,
+        memtable_bytes: 1 << 20,
+        before: &[(40, true), (600, true)],
+        after: LATER,
+    },
+    Refusal {
+        place: "the name of a new segment",
+        refused: &[Refused::SyncDir],
+        of: of_the_store,
+        memtable_bytes: 1 << 20,
+        before: &[(40, true), (600, true)],
+        after: LATER,
+    },
+    Refusal {
+        place: "the sync that a flush waits for",
+        refused: REFUSED_SYNCS,
+        of: of_the_log,
+        memtable_bytes: 700,
+        before: &[(40, true), (40, false)],
+        // The first of these fills the memtable, and a later one is asked for once the flush is over.
+        after: &[(700, false), (40, true), (40, false), (40, true)],
+    },
+];
+
+/// How a process ends after the disk has refused it something.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    /// It closes its store first.
+    ByItself,
+    Killed,
+    /// With a loss of power.
+    LosesPower,
+}
+
+fn refusing_config(memtable_bytes: u64, log: wal::Variant) -> EngineConfig {
+    EngineConfig {
+        segment_bytes: 600,
+        wal_variant: log,
+        // As a server opens its store.
+        refuse_log_damage: true,
+        ..config(memtable_bytes)
+    }
+}
+
+/// Which of the writes `from..to` a read finds. Each has a key of its own.
+async fn there(db: &Engine<SimEnv>, from: usize, to: usize) -> Vec<usize> {
+    let mut there = Vec::new();
+    for write in from..to {
+        let read = db.get(format!("k{write}").as_bytes()).await.unwrap();
+        if read.is_some() {
+            there.push(write);
+        }
+    }
+    there
+}
+
+async fn ask(db: &Engine<SimEnv>, write: usize, bytes: usize, sync: bool) -> std::io::Result<u64> {
+    let mut batch = ananke_storage::WriteBatch::new();
+    batch.put(b(&format!("k{write}")), Bytes::from(vec![b'x'; bytes]));
+    db.write(batch, sync).await
+}
+
+/// What goes wrong around one refusal: with the process that meets it, with the next one, and with
+/// the one after that and a loss of power. Each fault begins with words of its own.
+fn faults(
+    refusal: Refusal,
+    refused: Refused,
+    end: End,
+    log: wal::Variant,
+    seed: u64,
+) -> Vec<String> {
+    let mut sim = Sim::new(SimConfig::new(seed));
+    let node = sim.add_node();
+    let store = refusing_config(refusal.memtable_bytes, log);
+    let writes = refusal.before.len() + refusal.after.len();
+    let first = store.clone();
+    let (db, acknowledged, mut faults) = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), first).await.unwrap();
+            let (mut acknowledged, mut faults) = (Vec::new(), Vec::new());
+            let asked = refusal.before.iter().chain(refusal.after);
+            for (write, &(bytes, sync)) in asked.enumerate() {
+                if write == refusal.before.len() {
+                    env.fs().refuse_next(refused, refusal.of);
+                }
+                match ask(&db, write, bytes, sync).await {
+                    Ok(_) => acknowledged.push((write, sync)),
+                    Err(error) => {
+                        let ended = error.to_string().starts_with("the disk refused the ");
+                        assert!(ended || log != wal::Variant::Correct, "{error}");
+                    }
+                }
+                // What a flush waits for is refused before the next write is asked for.
+                env.clock().sleep(Duration::from_micros(10)).await;
+                for read in there(&db, 0, write + 1).await {
+                    if !acknowledged.iter().any(|&(write, _)| write == read) {
+                        faults.push(format!("read though refused: write {read}"));
+                    }
+                }
+            }
+            assert!(!env.fs().refusal_is_due(), "{} was not met", refusal.place);
+            (db, acknowledged, faults)
+        })
+    });
+    match end {
+        End::ByItself => {
+            drop(db);
+            sim.run_for(Duration::from_millis(1));
+            sim.kill(node);
+        }
+        End::Killed => {
+            sim.kill(node);
+            drop(db);
+        }
+        End::LosesPower => {
+            sim.crash(node);
+            drop(db);
+        }
+    }
+
+    sim.restart(node);
+    let second = store.clone();
+    let next = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, second)
+                .await
+                .map_err(|error| format!("the next open fails: {error}"))?;
+            let found = there(&db, 0, writes).await;
+            for write in writes..writes + 3 {
+                ask(&db, write, 40, true).await.unwrap();
+            }
+            Ok::<_, String>((db, found))
+        })
+    });
+    let (db, found) = match next {
+        Ok(next) => next,
+        Err(fault) => return [faults, vec![fault]].concat(),
+    };
+    for &(write, sync) in &acknowledged {
+        // Without a sync it is safe from the end of the process, and not from the loss of power.
+        let safe = sync || !matches!(end, End::LosesPower);
+        if safe && !found.contains(&write) {
+            faults.push(format!("lost though acknowledged: write {write}"));
+        }
+    }
+    if found.iter().enumerate().any(|(at, &write)| at != write) {
+        faults.push(format!("there without an earlier one: {found:?}"));
+    }
+
+    sim.crash(node);
+    drop(db);
+    sim.restart(node);
+    let last = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, store)
+                .await
+                .map_err(|error| format!("the last open fails: {error}"))?;
+            Ok::<_, String>(there(&db, 0, writes + 3).await)
+        })
+    });
+    match last {
+        Ok(last) => {
+            for write in found.into_iter().chain(writes..writes + 3) {
+                if !last.contains(&write) {
+                    faults.push(format!("lost by the next process: write {write}"));
+                }
+            }
+        }
+        Err(fault) => faults.push(fault),
+    }
+    faults
+}
+
+/// The faults of 16 seeds at each place, for each refusal there and each end of the process, by
+/// their words without the number of the write.
+fn faults_by_place(log: wal::Variant) -> BTreeMap<(&'static str, String), BTreeMap<String, usize>> {
+    let mut by_place = BTreeMap::new();
+    for &refusal in REFUSALS {
+        for &refused in refusal.refused {
+            for end in [End::ByItself, End::Killed, End::LosesPower] {
+                let mut words = BTreeMap::new();
+                for seed in 0..16 {
+                    let mut found = faults(refusal, refused, end, log, seed);
+                    for fault in &mut found {
+                        fault.truncate(fault.find(':').unwrap_or(fault.len()));
+                    }
+                    found.sort();
+                    found.dedup();
+                    for word in found {
+                        *words.entry(word).or_default() += 1;
+                    }
+                }
+                by_place.insert((refusal.place, format!("{refused:?}, {end:?}")), words);
+            }
+        }
+    }
+    by_place
+}
+
+/// The disk refuses one operation of the log, and the process goes on asking for writes. None of
+/// them is read, whatever comes after it. The process ends, and the next one opens the store: it
+/// has every write that was acknowledged, and of the refused ones none without those before it. What
+/// it finds, and what it acknowledges itself, stays when the power is lost then.
+// D-275
+#[test]
+fn a_log_that_the_disk_refused_costs_no_acknowledged_write() {
+    for (place, faults) in faults_by_place(wal::Variant::Correct) {
+        assert!(faults.is_empty(), "{place:?}: {faults:?}");
+    }
+}
+
+/// A log that goes on after a failure has a hole there, or records that the disk gave up. Reads see
+/// a refused write as soon as a later one is acknowledged, and an open after that, at the latest the
+/// one after a loss of power, takes the place for damage and refuses the store. It is right at one
+/// place only: where the name of a new segment fails, every later rotation finds the file and fails
+/// too. Behind the sync that a flush waits for no record is refused, so none is read.
+// D-275
+#[test]
+fn a_log_that_goes_on_after_a_refusal_costs_the_store() {
+    let mut found: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+    for ((place, _), faults) in faults_by_place(wal::Variant::GoesOnAfterAFailure) {
+        let (read, refused) = found.entry(place).or_default();
+        *read |= faults.contains_key("read though refused");
+        *refused |= faults.keys().any(|fault| fault.ends_with("open fails"));
+    }
+    for refusal in REFUSALS {
+        let expected = match refusal.place {
+            "the name of a new segment" => (false, false),
+            "the sync that a flush waits for" => (false, true),
+            _ => (true, true),
+        };
+        assert_eq!(found[refusal.place], expected, "{}", refusal.place);
+    }
 }
 
 /// A checkpoint is a store of its own at the version it was taken: a fresh open on
@@ -2799,4 +3264,175 @@ fn a_fallback_passes_over_a_manifest_whose_table_is_not_the_one_listed() {
         "the first manifest lists no table"
     );
     assert_eq!(fell_back(Variant::OpenIgnoresEntry), (3, vec![]));
+}
+
+/// A store whose first open is cut short, at whatever step and by a loss of power or by a kill, is
+/// one that was never open: the next open begins it again, and what is acknowledged then is there
+/// after another loss of power. Where the first process had come so far that it acknowledged a
+/// write, that write is there.
+// D-275
+#[test]
+fn a_first_open_that_is_cut_short_begins_again() {
+    let ms = Duration::from_millis(1);
+    let write = |key: &'static str, out: &Out<()>| {
+        let out = out.clone();
+        move |env: SimEnv| async move {
+            let (db, _) = Engine::open(env, config(4096)).await.unwrap();
+            db.put(b(key), b("v")).await.unwrap();
+            *out.lock().unwrap() = Some(());
+            // The process stays, and its store with it.
+            std::future::pending::<()>().await;
+            drop(db);
+        }
+    };
+    let mut without_current = [0, 0];
+    for (seed, power) in (0..16).flat_map(|seed| [(seed, true), (seed, false)]) {
+        for steps in 1.. {
+            let mut sim = Sim::new(SimConfig::new(seed));
+            let node = sim.add_node();
+            sim.set_disk_delay(node, ms, ms);
+            let first = Out::<()>::default();
+            let env = sim.env(node);
+            env.clone().spawn("first", write("first", &first)(env));
+            sim.run_steps(steps);
+            let acknowledged = first.lock().unwrap().is_some();
+            if power {
+                sim.crash(node);
+                let names = sim.durable_names(node, Path::new("/db"));
+                let has = |name: &str| names.iter().any(|n| n == Path::new(name));
+                let manifest = manifest::manifest_path(Path::new(""), 1);
+                if has(manifest.to_str().unwrap()) && !has("CURRENT") {
+                    let bytes = sim.durable_contents(node, &Path::new("/db").join(manifest));
+                    let whole = Manifest::decode(&bytes.unwrap()).is_ok();
+                    without_current[usize::from(whole)] += 1;
+                }
+            } else {
+                sim.kill(node);
+            }
+            sim.restart(node);
+            let second = Out::<()>::default();
+            let env = sim.env(node);
+            env.clone().spawn("second", write("second", &second)(env));
+            sim.run_for(200 * ms);
+            assert!(
+                second.lock().unwrap().is_some(),
+                "seed {seed}, power lost: {power}, {steps} steps: the second open or its write"
+            );
+            sim.crash(node);
+            sim.restart(node);
+            let there = on_node_for(&mut sim, node, 200 * ms, |env| {
+                Box::pin(async move {
+                    let (db, _) = Engine::open(env, config(4096)).await.unwrap();
+                    let first = db.get(b"first").await.unwrap().is_some();
+                    (first, db.get(b"second").await.unwrap().is_some())
+                })
+            });
+            assert!(
+                there.1 && (there.0 || !acknowledged),
+                "seed {seed}, power lost: {power}, {steps} steps: {there:?} of {acknowledged}"
+            );
+            if acknowledged {
+                break;
+            }
+        }
+    }
+    println!("a first manifest without a CURRENT, torn and whole: {without_current:?}");
+    assert!(without_current.iter().all(|&met| met > 0));
+}
+
+/// What is no first open that was cut short keeps its refusal where its `CURRENT` is gone: a
+/// table, a segment of the log, a later manifest, and a first one that says that it holds
+/// something. What a first open can have left begins again.
+// D-275
+#[test]
+fn only_what_a_first_open_leaves_begins_again_without_a_current() {
+    let empty = Manifest {
+        number: 1,
+        ..Manifest::empty()
+    };
+    let later = Manifest {
+        number: 2,
+        ..Manifest::empty()
+    };
+    let flushed = Manifest {
+        flushed_seq: 7,
+        ..empty.clone()
+    };
+    let dir = Path::new("/db");
+    let first = manifest::manifest_path(dir, 1);
+    let torn = empty.encode().slice(..5);
+    let left = [
+        ("nothing", vec![], true),
+        (
+            "a first manifest, empty",
+            vec![(first.clone(), Bytes::new())],
+            true,
+        ),
+        ("a first manifest, torn", vec![(first.clone(), torn)], true),
+        (
+            "a first manifest, whole",
+            vec![(first.clone(), empty.encode())],
+            true,
+        ),
+        (
+            "a CURRENT that has not got its name",
+            vec![
+                (first.clone(), empty.encode()),
+                (dir.join("CURRENT.tmp"), manifest::encode_current(1)),
+            ],
+            true,
+        ),
+        (
+            "a table",
+            vec![(manifest::sst_path(dir, 1), Bytes::new())],
+            false,
+        ),
+        (
+            "a segment",
+            vec![(wal::segment_path(dir, 1), Bytes::new())],
+            false,
+        ),
+        (
+            "a second manifest, torn",
+            vec![(manifest::manifest_path(dir, 2), later.encode().slice(..5))],
+            false,
+        ),
+        (
+            "a second manifest",
+            vec![(manifest::manifest_path(dir, 2), later.encode())],
+            false,
+        ),
+        (
+            "a first manifest that counts writes",
+            vec![(first, flushed.encode())],
+            false,
+        ),
+    ];
+    for (what, files, begins_again) in left {
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let names: Vec<_> = files.iter().map(|(path, _)| path.clone()).collect();
+        let opened = on_node(&mut sim, node, |env| {
+            Box::pin(async move {
+                env.fs().create_dir_all(Path::new("/db")).await.unwrap();
+                for (path, bytes) in files {
+                    let options = OpenOptions::new().write(true).create(true);
+                    let file = env.fs().open(&path, options).await.unwrap();
+                    file.write_at(0, bytes).await.unwrap();
+                }
+                let opened = Engine::open(env, config(400)).await;
+                opened.map(|(_, recovery)| (recovery.manifest, recovery.replayed))
+            })
+        });
+        if begins_again {
+            assert_eq!(opened.unwrap(), (1, 0), "{what}");
+        } else {
+            let refused = OpenRefused::from_io(&opened.unwrap_err());
+            assert_eq!(refused, Some(OpenRefused::CurrentMissing), "{what}");
+            let kept = sim.trace().iter().all(|record| {
+                !matches!(&record.event, TraceEvent::OrphanRemoved { path } if names.contains(path))
+            });
+            assert!(kept, "{what}: a refusal takes nothing away");
+        }
+    }
 }

@@ -23,14 +23,14 @@
 //! **What it does not see.** A move that no office asked for, an operator's, is not counted. A
 //! request that a leader takes after the rebalancer gave the move up, because it was long on its
 //! way, counts for nobody. One office alone may have eight under way while a change of an earlier
-//! one goes on, though a right one counts that change among its own four (rule 2 of D-NNN).
+//! one goes on, though a right one counts that change among its own four (rule 2 of D-269).
 //!
 //! **What it names though nothing is wrong.** A leader says that no change is in flight and then
 //! takes a request that was long on its way, and the rebalancer, whose patience ends in that round,
 //! frees the place. Or a leader that was replaced gives that word. The change then counts on beside
 //! the next move.
 // D-265
-// PROPOSED(D-NNN): what the cluster has under way, and what an office leaves behind.
+// D-269: what the cluster has under way, and what an office leaves behind.
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, RebalancePhase, TraceEvent};

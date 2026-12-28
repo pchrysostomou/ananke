@@ -298,7 +298,7 @@ impl Driver {
     /// `node` crashes, and after [`AWAY`] it starts again and finds that it lost its store. So it is
     /// refused, builds a new one, and no replica that it gets there may vote (D-035). Without the
     /// mark it would take an empty directory for a first start, and its replicas would vote.
-    // PROPOSED(D-NNN)
+    // D-277
     fn loses_its_store(&mut self, node: u64) {
         self.leaves(node, true);
         self.cluster.sim.run_for(AWAY);
@@ -375,7 +375,7 @@ fn even(led: &BTreeMap<u64, usize>) -> bool {
 }
 
 /// The nodes that an operator had taken out by the end of `records`.
-// PROPOSED(D-NNN)
+// D-277
 fn taken_out(records: &[TraceRecord]) -> BTreeSet<u64> {
     let out = records.iter().filter_map(|record| match record.event {
         TraceEvent::NodeRemoved { node } => Some(node),

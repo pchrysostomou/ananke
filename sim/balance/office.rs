@@ -1,7 +1,7 @@
 //! How the rebalancer's office passes from one node to another while moves are in flight (SHARD.md §7;
 //! Q29), read off a trace: which offices there were, what the old one left behind, and when the next
 //! one began something.
-// PROPOSED(D-NNN)
+// D-269
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, RebalancePhase, TraceEvent};

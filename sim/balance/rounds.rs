@@ -5,7 +5,7 @@
 //! is under way. For a moment after each change of voters that is more than meta has. A rebalancer that
 //! went by meta alone would then count a replica where it is no more. This says in which rounds it was
 //! so, and a run can ask that it came to one.
-// PROPOSED(D-NNN)
+// D-269
 
 use std::collections::{BTreeMap, BTreeSet};
 

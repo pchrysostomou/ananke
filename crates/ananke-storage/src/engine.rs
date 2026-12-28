@@ -11,11 +11,17 @@
 //! immutable and a fresh one takes its place.
 //!
 //! A flusher task takes immutable memtables oldest first. For each it writes an
-//! SSTable and syncs it, writes the next manifest listing the table and syncs it,
+//! SSTable and syncs it, sees that the log is synced through the memtable's last record,
+//! writes the next manifest listing the table and syncs it,
 //! points `CURRENT` at that manifest by rename and syncs the directory, and only then
 //! releases the memtable and deletes the log segments whose records the tables now
 //! hold. A crash anywhere before the switch leaves the old manifest in force and the
 //! new files as orphans, which recovery removes; the log still has the records.
+//! The log's sync is for a write that asked for none (D-024): the manifest says that the
+//! tables hold its record, and a crash could still tear it in the log. A torn record that
+//! the tables hold is what a damaged disk leaves, and `refuse_log_damage` refuses the store
+//! for it. So a crash alone never leaves one (D-266). A later write with a sync has mostly
+//! covered the record by then, and the flush asks for nothing.
 //! Reads consult the active memtable, the immutable ones newest first, then the
 //! tables newest first, and take the newest write of the key at or below the
 //! snapshot they read at (D-023). A [`Snapshot`] pins the versions it can see against
@@ -75,8 +81,10 @@
 //! the repair in with a switch after its own; [`Variant::RepairBeforeSwitch`], whose
 //! install puts the repair in with a switch before its own;
 //! [`Variant::CheckpointVersionPerSpan`], whose checkpoint of several spans copies
-//! each at its own version; and [`Variant::OpenIgnoresEntry`], which takes any intact
-//! table for the one the manifest lists. The last one is caught by the crate's own tests
+//! each at its own version; [`Variant::OpenIgnoresEntry`], which takes any intact
+//! table for the one the manifest lists; and [`Variant::FlushAheadOfTheLog`], whose flush
+//! writes its manifest without a look at what the log has synced. The one before the last is
+//! caught by the crate's own tests
 //! and by no storage sweep: no run of those was seen to put one table in another's place.
 //! A broken server's snapshot stream does, and the tests of such servers run it beside them.
 
@@ -178,6 +186,17 @@ pub enum Variant {
     /// service, and the keys that the entry promises are gone without a word.
     // D-233: a table is compared with its entry in the manifest.
     OpenIgnoresEntry,
+    /// A flush writes its manifest without a look at what the log has synced. The manifest
+    /// then names a record as flushed that a crash can still tear in the log, and an open
+    /// with [`refuse_log_damage`](EngineConfig::refuse_log_damage) refuses the whole store
+    /// for it, though nothing was lost.
+    // D-266: the log is synced through what a manifest names as flushed.
+    FlushAheadOfTheLog,
+    /// An open goes by the `CURRENT` that it reads, and removes what that does not list,
+    /// without a sync of the directory first. A process that was killed between the rename and
+    /// that sync leaves a `CURRENT` that a loss of power still takes back.
+    // D-275: an open makes durable what it goes by.
+    OpenTrustsItsDirectory,
 }
 
 /// How to open an [`Engine`].
@@ -669,9 +688,10 @@ pub(crate) struct Shared<E: Environment> {
 pub enum OpenRefused {
     /// `CURRENT` exists but cannot be read: torn, or a bit flipped.
     CurrentUnreadable,
-    /// `CURRENT` is missing while manifests or tables are on disk: a checkpoint
-    /// written only part way, or a store damaged past recognition. Every store has
-    /// a `CURRENT` from its first open on.
+    /// `CURRENT` is missing while manifests, tables or segments of the log are on disk: a
+    /// checkpoint written only part way, or a store damaged past recognition. Every store has
+    /// a `CURRENT` from the end of its first open on. One whose first open was cut short is not
+    /// refused: it begins again.
     CurrentMissing,
     /// The manifest `CURRENT` names cannot be read.
     ManifestUnreadable(u64),
@@ -703,7 +723,7 @@ impl std::fmt::Display for OpenRefused {
             OpenRefused::CurrentMissing => {
                 write!(
                     f,
-                    "CURRENT is missing while manifests or tables are on disk"
+                    "CURRENT is missing while manifests, tables or segments are on disk"
                 )
             }
             OpenRefused::ManifestUnreadable(n) => {
@@ -913,6 +933,41 @@ async fn read_manifest<E: Environment>(
         .and_then(|bytes| Manifest::decode(&bytes).ok()))
 }
 
+/// Whether a store without a `CURRENT`, whose directory holds `names`, was never open: its first
+/// open was cut short, by a crash or a kill, before that name was there.
+///
+/// The first open writes the first manifest, which is the empty state, then `CURRENT`, and syncs
+/// the directory. Only then does it begin the log, and only with a log can a store take a write.
+/// So without a `CURRENT` such an open leaves no segment and no table, and at most the first
+/// manifest, whole or not. Nothing was acknowledged there, and the store begins again. Whatever
+/// else lacks its `CURRENT` was a store, or was to be one that holds something: a checkpoint
+/// writes its tables first, and its manifest says what they hold.
+// D-275
+async fn never_open<E: Environment>(env: &E, dir: &Path, names: &[PathBuf]) -> io::Result<bool> {
+    let first = Manifest {
+        number: 1,
+        ..Manifest::empty()
+    };
+    for name in names {
+        if manifest::sst_of(name).is_some() || crate::wal::segment_of(name).is_some() {
+            return Ok(false);
+        }
+        let Some(number) = manifest::manifest_of(name) else {
+            continue;
+        };
+        if number != first.number {
+            return Ok(false);
+        }
+        if read_manifest(env, dir, number)
+            .await?
+            .is_some_and(|whole| whole != first)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Opens and checks whole every table `manifest` lists, and compares it with its entry
 /// there: the readers of those that are on disk, intact and the ones listed, and the
 /// rest, reported as dropped with what was wrong when `report` is set.
@@ -1000,7 +1055,13 @@ impl<E: Environment> Engine<E> {
         let fs = env.fs();
         let dir = config.dir.clone();
         fs.create_dir_all(&dir).await?;
-        let names = fs.read_dir(&dir).await?;
+        // A process that was killed between a rename and the sync of the directory leaves a
+        // `CURRENT` that is not on the disk yet. This open goes by it, and removes what it does
+        // not list. The files that it names were synced before it (D-275).
+        if config.variant != Variant::OpenTrustsItsDirectory {
+            fs.sync_left_behind(&dir).await?;
+        }
+        let mut names = fs.read_dir(&dir).await?;
         let manifests: BTreeSet<u64> = names
             .iter()
             .filter_map(|n| manifest::manifest_of(n))
@@ -1026,13 +1087,27 @@ impl<E: Environment> Engine<E> {
         if current_bytes.is_none() {
             // A fresh store gets its first manifest, the empty state, and CURRENT
             // naming it, so that from here on a missing CURRENT is damage: a
-            // checkpoint written only part way, or a store past recognition.
-            if !manifests.is_empty() || !sst_files.is_empty() {
+            // checkpoint written only part way, or a store past recognition. Unless
+            // the first open itself was cut short before CURRENT had its name.
+            if !never_open(&env, &dir, &names).await? {
                 let refused = OpenRefused::CurrentMissing;
                 env.trace(TraceEvent::OpenRefused {
                     reason: refused.to_string(),
                 });
                 return Err(refused.into_io());
+            }
+            // What that open left is written anew, whole or not: a process that was
+            // killed may not have synced it (D-275).
+            let mut left: Vec<PathBuf> =
+                manifests.iter().map(|&n| manifest_path(&dir, n)).collect();
+            let tmp = |name: &PathBuf| name.as_path() == Path::new("CURRENT.tmp");
+            if names.iter().any(tmp) {
+                left.push(current_tmp_path(&dir));
+                names.retain(|name| !tmp(name));
+            }
+            for path in left {
+                fs.remove_file(&path).await?;
+                env.trace(TraceEvent::OrphanRemoved { path });
             }
             manifest.number = 1;
             write_manifest_in(&env, &dir, &manifest, false).await?;
@@ -1248,6 +1323,10 @@ impl<E: Environment> Engine<E> {
     /// written, and the next synced write, rotation or close makes it durable, so a
     /// crash before then loses it though it was acknowledged and read (D-024). An
     /// empty batch still takes a number.
+    ///
+    /// The first write that the disk refuses is the engine's last: it and every later one get the
+    /// error, and no read sees them. They may be there or not after the next open, the oldest
+    /// first (D-275).
     pub fn write(&self, batch: WriteBatch, sync: bool) -> Write<E> {
         let ops = batch.ops;
         let payload = encode_batch(&ops);
@@ -1425,9 +1504,11 @@ impl<E: Environment> Engine<E> {
     /// exist or must be empty, as a store of its own: a copy of every table in
     /// service, one table of what the memtables hold at that version, a manifest
     /// listing them, and `CURRENT`, each synced, in that order. A crash leaves either
-    /// a complete checkpoint or one without `CURRENT`, which `open` refuses. A fresh
-    /// [`Engine::open`] on `dir` is the store at that version (SPEC §2.7, D-024).
-    /// Holds the turnstile, so no flush or compaction runs meanwhile.
+    /// a complete checkpoint or one without `CURRENT`, which `open` refuses, unless it
+    /// lists no table and its manifest is torn or that of an empty store. Then it held
+    /// nothing, and `open` begins an empty store. A fresh [`Engine::open`] on `dir` is
+    /// the store at that version (SPEC §2.7, D-024). Holds the turnstile, so no flush or
+    /// compaction runs meanwhile.
     ///
     /// # Errors
     ///
@@ -1518,8 +1599,9 @@ impl<E: Environment> Engine<E> {
     /// key order, then a manifest listing them and `CURRENT`, each synced in that
     /// order. Deleted keys leave nothing: the checkpoint is the span's state, not its
     /// history. A crash leaves either a complete checkpoint or one without
-    /// `CURRENT`, which `open` and [`open_span_source`](Self::open_span_source)
-    /// refuse. Holds the turnstile, as [`checkpoint`](Self::checkpoint) does.
+    /// `CURRENT`. [`open_span_source`](Self::open_span_source) refuses that, and `open`
+    /// does too unless it held nothing, as with [`checkpoint`](Self::checkpoint).
+    /// Holds the turnstile, as that does.
     ///
     /// # Errors
     ///
@@ -2080,7 +2162,11 @@ impl<E: Environment> Shared<E> {
     }
 
     /// Applies every pending write up to and including `seq`, oldest first: the log
-    /// acknowledged `seq`, so all of them are durable.
+    /// acknowledged `seq`, so it wrote all of them, and synced those that asked for it.
+    ///
+    /// None of them was refused. The log ends with its first failure, so it numbers a write that
+    /// it refuses behind every one that it acknowledges (D-275). A refused one stays pending for as
+    /// long as the engine lives, and no read sees it.
     fn apply_through(&self, seq: Seq) {
         // PROPOSED(D-054): one applier at a time, so the pop order is the apply order.
         let _order = lock(&self.apply_order);
@@ -2192,14 +2278,18 @@ impl<E: Environment> Shared<E> {
         Ok((reader, len))
     }
 
-    /// Flushes `memtable`, the head of the immutable queue: table, manifest,
-    /// switch, release, then the log segments the table made redundant. Call it
+    /// Flushes `memtable`, the head of the immutable queue: table, the log's sync,
+    /// manifest, switch, release, then the log segments the table made redundant. Call it
     /// with the turnstile held.
     async fn flush(&self, memtable: &Arc<Memtable>) -> io::Result<()> {
         let (meta, reader) = self.write_sst(memtable).await?;
         let mut next = self.manifest_edit(&[], vec![meta.clone()]);
         next.flushed_seq = meta.max_seq;
         let max_seq = meta.max_seq;
+        // Asked as late as can be: by now a later write has often had its sync.
+        if self.config.variant != Variant::FlushAheadOfTheLog {
+            self.wal.sync_through(max_seq).await?;
+        }
         if self.config.variant == Variant::ReleaseBeforeManifest {
             // The bug: the table is taken for durable once written. It serves
             // reads, the memtable goes, the log segments go, and only then is
@@ -3141,8 +3231,8 @@ impl<E: Environment> Future for NextImmutable<'_, E> {
     }
 }
 
-/// The one task that flushes immutable memtables, oldest first: table, manifest,
-/// switch, release, then the log segments the table made redundant; after each
+/// The one task that flushes immutable memtables, oldest first: table, the log's sync,
+/// manifest, switch, release, then the log segments the table made redundant; after each
 /// flush, compaction rounds until no level is over its limit, when the engine runs
 /// compaction in the background. Each step holds the turnstile. On an I/O error it
 /// reports `FlusherFailed` and stops; reads keep working from the memtables it left,

@@ -25,17 +25,19 @@ use ananke_env::{
 };
 use ananke_raft::apply::{SplitRefusal, user_key_of};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::core::Role;
+use ananke_raft::core::{RaftConfig, Role};
 use ananke_raft::queue::Queue;
 use ananke_raft::types::{Index, Term};
 use ananke_raft::{Command, Outcome, Raft, ServerId};
 use bytes::Bytes;
 
 use super::super::{Local, ServerHost, Target, lock, meta_client};
+use super::joins::Joins;
+use super::rules_under;
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::merge::{
-    self, AbortRecord, Act, Coordinator, Entry, MergeBegin, Refusal, Rules, Standing, Status,
+    self, AbortRecord, Act, Coordinator, Entry, MergeBegin, Refusal, Rule, Rules, Standing, Status,
     Subsume, Unfreeze, View,
 };
 use crate::range::RangeId;
@@ -66,15 +68,38 @@ pub fn merge_tick_client(id: ServerId) -> u64 {
 /// An index that no entry has. Asked with it, a range says how it stands while no attempt names it.
 const NO_ATTEMPT: Index = 0;
 
-/// Whether a coordinator completes an attempt. Nothing applies `Merge` yet. So an attempt that could be
-/// completed waits for its bound, and is given up then.
-const COMPLETES: bool = false;
-
 /// How many ticks an operator's request lives, or longer where a coordinator of the node waits longer. The
 /// `merge` task has to find meta's leader for it and then R's. It asks one server after the other, each
 /// for the shortest election timeout, which is ten ticks. In the simulator that took up to six of these
 /// steps, and here are ten.
 const REQUEST_LIVES: u64 = 100;
+
+/// How long the `merge` task waits for an answer until it asks again.
+#[derive(Clone, Copy, Debug)]
+struct Resend {
+    /// For an attempt: a heartbeat's interval, after which a leader sends to a follower again, too. An
+    /// attempt waits for a bounded time and freezes R meanwhile, and each of its messages can be lost. With
+    /// the shortest election timeout here, seven lost messages were enough for an attempt that nothing else
+    /// disturbed to be given up after its wait of ten of these: one of 1,000 of the simulator's runs, on a
+    /// network that loses one message in twenty. An answer that is only slow costs a request more, which
+    /// goes out under the same number.
+    // D-267
+    attempt: Duration,
+    /// For an operator's request and for a frozen range, whose errands have no such bound: the shortest
+    /// election timeout, as the `meta` task does. They look meta up again after a few of these, and a
+    /// leader that needs longer for its answer than those take would never be heard.
+    other: Duration,
+}
+
+impl Resend {
+    fn of(raft: &RaftConfig) -> Self {
+        let ticks = |ticks: u64| Duration::from_nanos(raft.tick_nanos.saturating_mul(ticks));
+        Self {
+            attempt: ticks(raft.heartbeat_ticks),
+            other: ticks(raft.election_ticks.0),
+        }
+    }
+}
 
 /// What a node knows of the merges that it carries out. The tick and the `merge` task share it.
 pub(in crate::server) struct Merges {
@@ -83,6 +108,9 @@ pub(in crate::server) struct Merges {
     /// How many ticks a coordinator waits (D-191). A node that was given none begins no merge, and
     /// gives up at once an attempt that it finds.
     wait: Option<NonZeroU64>,
+    /// A rule that its coordinators do without, in a test
+    /// ([`ServerConfig::merge_without`](super::super::ServerConfig::merge_without)).
+    without: Option<Rule>,
     /// Wakes the `merge` task: there is something new to send.
     wake: Queue<()>,
     /// What the `merge` task's requests were answered, and by whom.
@@ -91,7 +119,7 @@ pub(in crate::server) struct Merges {
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     /// The node's ticks.
     now: u64,
     /// The number of the last request. The first is the run's own, as for the `meta` task (D-100).
@@ -104,8 +132,23 @@ struct State {
     attempts: BTreeMap<(RangeId, Index), Attempt>,
     /// Operators' requests that wait for R's leader, by L, client and number.
     requests: BTreeMap<(RangeId, u64, u64), Asked>,
+    /// What is asked for those requests, by L and R. All who want one merge share one question. So however
+    /// fast they come, at most one question of theirs is out, and a leader that is cut off and can confirm
+    /// no read does not fill up with them.
+    ///
+    /// A request that comes while the question is out waits for that answer and puts off no deadline. R's
+    /// leader can have given the answer before the request came. A merge may begin on such an answer: all that
+    /// it says of R is asked again before R is taken in. A refusal may not rest on it. The request waits for the
+    /// next question then, which is asked after it came ([`Asked::out`]).
+    ///
+    /// A question goes with its answer, or with the last request that waits for it.
+    // ananke#420, D-271
+    questions: BTreeMap<(RangeId, RangeId), Errand>,
     /// The frozen ranges that this node leads.
     thaws: BTreeMap<RangeId, Thaw>,
+    /// The servers that join a range which this node leads and which has merged.
+    // D-276
+    pub(super) joins: Joins,
 }
 
 /// The numbers under which the tick has asked its own core for one act, from the first to the last.
@@ -158,8 +201,18 @@ struct Asked {
     right: RangeId,
     /// The tick at which it came.
     since: u64,
-    stands: Option<Status>,
-    errand: Errand,
+    /// The number of the question that was out when it came. What is said under that number can be older
+    /// than the request.
+    out: Option<u64>,
+    /// What R's leader has said, and under which number.
+    stands: Option<(u64, Status)>,
+}
+
+impl Asked {
+    /// Whether this request of `left` waits for what is asked under `name`.
+    fn waits_for(&self, left: RangeId, name: (RangeId, RangeId)) -> bool {
+        self.stands.is_none() && name == (left, self.right)
+    }
 }
 
 /// A frozen range that this node leads in `term`, and what its leader has heard of the attempt.
@@ -413,12 +466,12 @@ impl State {
     /// The earliest deadline of a request in flight.
     fn due(&self) -> Option<Instant> {
         let attempts = self.attempts.values().map(|attempt| &attempt.errand);
-        let requests = self.requests.values().map(|asked| &asked.errand);
         let thaws = self.thaws.values().flat_map(|thaw| &thaw.errands);
         attempts
-            .chain(requests)
+            .chain(self.questions.values())
             .chain(thaws)
             .filter_map(|errand| errand.target.due)
+            .chain(self.joins.due())
             .min()
     }
 
@@ -427,16 +480,19 @@ impl State {
         &mut self,
         meta: &[ServerId],
         now: Instant,
-        resend: Duration,
+        resend: Resend,
     ) -> Vec<(ServerId, RangeId, u64, Command)> {
+        let Resend {
+            attempt: soon,
+            other: resend,
+        } = resend;
         let seq = &mut self.seq;
         let mut sends = Vec::new();
         for (name, attempt) in &mut self.attempts {
-            sends.extend(attempt.errand.sends(*name, meta, seq, now, resend));
+            sends.extend(attempt.errand.sends(*name, meta, seq, now, soon));
         }
-        for ((left, ..), asked) in &mut self.requests {
-            let name = (*left, NO_ATTEMPT);
-            sends.extend(asked.errand.sends(name, meta, seq, now, resend));
+        for ((left, _), question) in &mut self.questions {
+            sends.extend(question.sends((*left, NO_ATTEMPT), meta, seq, now, resend));
         }
         for thaw in self.thaws.values_mut() {
             if let RangeState::Subsumed { into, begun, .. } = thaw.freeze {
@@ -445,6 +501,8 @@ impl State {
                 }
             }
         }
+        // As for an attempt: a change waits for the answer, and nothing else goes on in the range.
+        sends.extend(self.joins.sends(seq, now, soon));
         sends
     }
 
@@ -455,7 +513,7 @@ impl State {
     ///
     /// Its wait counts from this tick, whether this leader began the attempt or found it. The rules
     /// count the wait of one who began it from the first ask, and that is due in this tick too.
-    fn take_up(&mut self, left: &RangeDescriptor, core: &Raft) {
+    fn take_up(&mut self, left: &RangeDescriptor, core: &Raft, rules: Rules) {
         let RangeState::Merging { right, begun, .. } = left.state else {
             return;
         };
@@ -463,7 +521,12 @@ impl State {
         if self.attempts.contains_key(&name) {
             return;
         }
-        if let Some(coordinator) = Coordinator::of(left, true, self.now, Rules::ALL) {
+        // Who began it makes a difference to the variant `MergeNotResumed` alone, which carries on what its own
+        // office began: there the entry of `MergeBegin` has the term of the office.
+        // D-271
+        let found = rules.hold(Rule::Resume) || core.term_at(begun) != Some(core.term());
+        if let Some(mut coordinator) = Coordinator::of(left, found, self.now, rules) {
+            coordinator.asked(self.now);
             let attempt = Attempt {
                 term: core.term(),
                 coordinator,
@@ -477,70 +540,100 @@ impl State {
         }
     }
 
-    /// An answer to one of the requests. Gives back the operator's request that can go on with it.
-    fn heard(
-        &mut self,
-        answer: &RangedResponse,
-        sent_by: impl Fn(ServerId) -> bool,
-    ) -> Option<Local> {
-        let (number, reply) = (Some(answer.response.seq), &answer.response.reply);
+    /// An answer to one of the requests. Gives back the operators' requests that can go on with it.
+    fn heard(&mut self, answer: &RangedResponse, sent_by: impl Fn(ServerId) -> bool) -> Vec<Local> {
+        let (number, reply) = (answer.response.seq, &answer.response.reply);
+        if self.joins.heard(answer, &sent_by) {
+            return Vec::new();
+        }
         for attempt in self.attempts.values_mut() {
-            if attempt.errand.number == number {
-                match attempt.errand.hear(reply, &sent_by)? {
-                    Told::Stands(standing) => attempt.stands.push(standing.status),
-                    Told::Applied(server, index) => attempt.applied.push((server, index)),
-                    Told::Freed => attempt.freed = true,
+            if attempt.errand.number == Some(number) {
+                match attempt.errand.hear(reply, &sent_by) {
+                    Some(Told::Stands(standing)) => attempt.stands.push(standing.status),
+                    Some(Told::Applied(server, index)) => attempt.applied.push((server, index)),
+                    Some(Told::Freed) => attempt.freed = true,
+                    None => {}
                 }
-                return None;
+                return Vec::new();
             }
         }
         for thaw in self.thaws.values_mut() {
             for errand in &mut thaw.errands {
-                if errand.number == number {
-                    let Told::Stands(standing) = errand.hear(reply, &sent_by)? else {
-                        return None;
-                    };
-                    errand.turn_to(None);
-                    if standing.given_up {
-                        thaw.records.extend(named_by(&thaw.freeze));
+                if errand.number == Some(number) {
+                    if let Some(Told::Stands(standing)) = errand.hear(reply, &sent_by) {
+                        errand.turn_to(None);
+                        if standing.given_up {
+                            thaw.records.extend(named_by(&thaw.freeze));
+                        }
                     }
-                    return None;
+                    return Vec::new();
                 }
             }
         }
-        for ((left, client, seq), asked) in &mut self.requests {
-            if asked.errand.number == number {
-                let Told::Stands(standing) = asked.errand.hear(reply, &sent_by)? else {
-                    return None;
-                };
-                asked.stands = Some(standing.status);
-                asked.errand.turn_to(None);
-                return Some(Local::Request {
-                    range: *left,
+        let mut questions = self.questions.iter_mut();
+        let Some((&name, question)) = questions.find(|(_, one)| one.number == Some(number)) else {
+            return Vec::new();
+        };
+        let Some(Told::Stands(standing)) = question.hear(reply, &sent_by) else {
+            return Vec::new();
+        };
+        self.questions.remove(&name);
+        let mut go_on = Vec::new();
+        for (&(left, client, seq), asked) in &mut self.requests {
+            if asked.waits_for(left, name) {
+                asked.stands = Some((number, standing.status.clone()));
+                let right = asked.right.get();
+                go_on.push(Local::Request {
+                    range: left,
                     from: asked.from,
                     request: Request {
-                        client: *client,
-                        seq: *seq,
-                        command: Command::RequestMerge {
-                            right: asked.right.get(),
-                        },
+                        client,
+                        seq,
+                        command: Command::RequestMerge { right },
                     },
                 });
             }
         }
-        None
+        go_on
+    }
+
+    /// Drops the questions for whose answer nobody waits any more.
+    fn drop_questions(&mut self) {
+        let requests = &self.requests;
+        self.questions.retain(|name, _| {
+            let mut asked = requests.iter();
+            asked.any(|((left, ..), asked)| asked.waits_for(*left, *name))
+        });
     }
 }
 
 impl Merges {
-    pub(in crate::server) fn new(own: SocketAddr, wait: Option<NonZeroU64>) -> Arc<Self> {
+    pub(in crate::server) fn new(
+        own: SocketAddr,
+        wait: Option<NonZeroU64>,
+        without: Option<Rule>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             own,
             wait,
+            without,
             wake: Queue::new(),
             answers: Queue::new(),
             state: Mutex::default(),
         })
+    }
+
+    pub(super) fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+
+    /// A server that joins has to be asked something new. Before the `merge` task runs, the next
+    /// tick starts it ([`ServerHost::coordinate`]).
+    // D-276
+    pub(super) fn wake_for_a_join(&self) {
+        if lock(&self.state).running {
+            self.wake.push(());
+        }
     }
 
     /// Hands the `merge` task an answer. Before the task runs there is none that anybody waits for: the
@@ -555,10 +648,10 @@ impl Merges {
     /// led in `term`. One that a later tick has asked for again is as good as the later one ([`Asks`]).
     /// One from an earlier office is dropped, and so is one for an act that the last tick did not want.
     ///
-    /// The rule is the same for every entry that the tick proposes: the abort, the `Unfreeze` of a
-    /// frozen range, and also `Merge`, which no coordinator proposes yet. Every request for it that
-    /// counts carries the entry that the last tick wanted. Once the tick asks for the abort in its
-    /// place, no request for `Merge` counts any more.
+    /// The rule is the same for every entry that the tick proposes: `Merge`, the abort and the
+    /// `Unfreeze` of a frozen range. Every request for it that counts carries the entry that the last
+    /// tick wanted. So an attempt has one end: once the tick asks for the abort in the place of
+    /// `Merge`, no request for `Merge` counts any more.
     pub(in crate::server) fn wants(&self, range: RangeId, term: Term, seq: u64) -> bool {
         let state = lock(&self.state);
         let of_a_merge = state.attempts.iter().any(|((left, _), attempt)| {
@@ -651,10 +744,6 @@ impl<E: Environment> ServerHost<E> {
         if !state.running {
             state.running = true;
             self.number_from_the_run(state);
-            let resend = self
-                .raft
-                .tick_nanos
-                .saturating_mul(self.raft.election_ticks.0);
             self.env.spawn(
                 "merge",
                 merge_sender(
@@ -666,7 +755,7 @@ impl<E: Environment> ServerHost<E> {
                     self.initial.clone(),
                     self.merges.clone(),
                     self.local.clone(),
-                    Duration::from_nanos(resend),
+                    Resend::of(&self.raft),
                 ),
             );
         }
@@ -675,9 +764,11 @@ impl<E: Environment> ServerHost<E> {
 
     /// What the leader of `range` says to an operator who asks it to take in `right` (SHARD.md §6):
     /// the entry that begins the merge, a refusal, or nothing yet. How R stands comes from R's leader and
-    /// not from meta, which may lag. So the first call sends for it, and the request comes back here
-    /// with the answer. A copy that comes in between is dropped, since the first is answered. Once
-    /// the request is back it is forgotten here, whatever comes of it, so nothing answers it twice.
+    /// not from meta, which may lag. So the first call sends for it, or waits with the others for whom that is
+    /// asked already ([`State::questions`]), and the request comes back here with the answer. A copy that
+    /// comes in between is dropped, since the first is answered. Once the request is back it is forgotten
+    /// here, whatever comes of it, so nothing answers it twice. Only a refusal by what R's leader can have
+    /// said before the request came is no answer yet: it waits again, for no longer than it would have.
     /// If it begins an attempt, the replica remembers its number ([`super::super::Replica::proposed`])
     /// and no later copy comes to this place.
     ///
@@ -695,9 +786,9 @@ impl<E: Environment> ServerHost<E> {
         };
         let name = (range, request.client, request.seq);
         let mut state = lock(&self.merges.state);
-        let status = match state.requests.get(&name) {
+        let asked = match state.requests.get(&name) {
             Some(asked) if asked.stands.is_none() => return Ok(None),
-            _ => state.requests.remove(&name).and_then(|asked| asked.stands),
+            _ => state.requests.remove(&name),
         };
         if range.is_system() || right.is_system() {
             return Err(refused(SplitRefusal::SystemRange));
@@ -719,42 +810,55 @@ impl<E: Environment> ServerHost<E> {
         if self.has_a_split_open(range) {
             return Err(refused(SplitRefusal::SplitOpen));
         }
-        let Some(status) = status else {
-            // The last range of the keyspace has none to its right.
-            let Some(end) = user_key_of(&left.end).map(Bytes::copy_from_slice) else {
-                return Err(standing(&[&left]));
-            };
-            let mut errand = Errand::new(right, None, Some(end));
-            errand.turn_to(Some(Want::Stands));
-            let asked = Asked {
-                term: core.term(),
-                from,
-                right,
-                since: state.now,
-                stands: None,
-                errand,
-            };
-            state.requests.insert(name, asked);
-            self.wake_merges(&mut state);
-            return Ok(None);
-        };
-        drop(state);
-        merge::request(
-            (&left, core.changing()),
-            (&status.right, status.changing, status.open),
-            Some(wait.get()),
-            Rules::ALL,
-        )
-        .map(Some)
-        .map_err(|refusal| match refusal {
-            Refusal::NoBound => refused(SplitRefusal::NoMergeWait),
-            Refusal::Changing => refused(SplitRefusal::ConfigurationChanging),
-            Refusal::SplitOpen => refused(SplitRefusal::SplitOpen),
-            // Both ranges as they stand. They say which voters differ, so which replica to move (D-208).
-            Refusal::NotAdjacent | Refusal::NotLive | Refusal::Voters { .. } => {
-                standing(&[&left, &status.right])
+        let (now, came) = (state.now, asked.as_ref().map(|asked| asked.since));
+        if let Some((out, (number, status))) =
+            asked.and_then(|asked| Some((asked.out, asked.stands?)))
+        {
+            let begins = merge::request(
+                (&left, core.changing()),
+                (&status.right, status.changing, status.open),
+                Some(wait.get()),
+                rules_under(self.range_variants),
+            );
+            // Not older than the request, or no refusal.
+            if out != Some(number) || begins.is_ok() {
+                return begins.map(Some).map_err(|refusal| match refusal {
+                    Refusal::NoBound => refused(SplitRefusal::NoMergeWait),
+                    Refusal::Changing => refused(SplitRefusal::ConfigurationChanging),
+                    Refusal::SplitOpen => refused(SplitRefusal::SplitOpen),
+                    // Both ranges as they stand. They say which voters differ, so which replica to move (D-208).
+                    Refusal::NotAdjacent | Refusal::NotLive | Refusal::Voters { .. } => {
+                        standing(&[&left, &status.right])
+                    }
+                });
             }
-        })
+        }
+        // The last range of the keyspace has none to its right.
+        let Some(end) = user_key_of(&left.end).map(Bytes::copy_from_slice) else {
+            return Err(standing(&[&left]));
+        };
+        // One that looks for R at an end that L no longer has would find another range there, for as long as
+        // requests come that wait for it.
+        let question = state.questions.entry((range, right));
+        let question = question.or_insert_with(|| Errand::new(right, None, None));
+        if question.key.as_ref() != Some(&end) {
+            *question = Errand::new(right, None, Some(end));
+        }
+        let wakes = question.turn_to(Some(Want::Stands));
+        let asked = Asked {
+            term: core.term(),
+            from,
+            right,
+            since: came.unwrap_or(now),
+            // What is out by now was asked after a request that has come back.
+            out: question.number.filter(|_| came.is_none()),
+            stands: None,
+        };
+        state.requests.insert(name, asked);
+        if wakes {
+            self.wake_merges(&mut state);
+        }
+        Ok(None)
     }
 
     /// One tick of the merges that this node carries out.
@@ -779,13 +883,21 @@ impl<E: Environment> ServerHost<E> {
             leads(*range, thaw.term) && own(*range).is_some_and(|own| own.state == thaw.freeze)
         });
         self.give_up_requests(state);
+        // D-276: the core of a server that joins is told by the `raft` task before each step.
+        let change = |range| cores.core(range).and_then(Raft::change_id);
+        state.joins.keep(change);
+        if !state.running && !state.joins.is_empty() {
+            self.wake_merges(state);
+        }
         if self.range_variants.contains(RangeVariant::MergesByHand) {
             return;
         }
         for range in cores.ranges().filter(|range| !range.is_system()) {
             if let (Some(core), Some(own)) = (led(range), own(range)) {
                 match own.state {
-                    RangeState::Merging { .. } => state.take_up(&own, core),
+                    RangeState::Merging { .. } => {
+                        state.take_up(&own, core, rules_under(self.range_variants));
+                    }
                     RangeState::Subsumed { .. } => self.thaw(state, &own, core),
                     _ => {}
                 }
@@ -816,6 +928,7 @@ impl<E: Environment> ServerHost<E> {
             }
             waits
         });
+        state.drop_questions();
     }
 
     /// What an operator hears whose request begins nothing: `range` as this node's table has it.
@@ -831,6 +944,8 @@ impl<E: Environment> ServerHost<E> {
     /// What comes next for one attempt, by the rules.
     fn go_on(&self, state: &mut State, name: (RangeId, Index), core: &Raft) {
         let (range, now) = (name.0, state.now);
+        let without = self.merges.without.into_iter();
+        let rules = without.fold(rules_under(self.range_variants), Rules::and_without);
         let left = lock(&self.descriptors).get(&range).cloned();
         let records = self
             .replica(range)
@@ -839,7 +954,10 @@ impl<E: Environment> ServerHost<E> {
             return;
         };
         for status in std::mem::take(&mut attempt.stands) {
-            attempt.coordinator.heard(&status, &left, Rules::ALL);
+            attempt.coordinator.heard(&status, &left, rules);
+        }
+        if let Some(right) = lock(&self.descriptors).get(&attempt.errand.right) {
+            attempt.coordinator.saw_own(right, &left, rules);
         }
         let view = View {
             left: &left,
@@ -850,7 +968,7 @@ impl<E: Environment> ServerHost<E> {
             now,
             bound: self.merges.wait.map(NonZeroU64::get),
         };
-        let acts = attempt.coordinator.next(&view, Rules::ALL);
+        let acts = attempt.coordinator.next(&view, rules);
         let under_way = matches!(left.state, RangeState::Merging { begun, .. } if begun == name.1);
         if !under_way && (attempt.freed || acts.is_empty()) {
             return;
@@ -872,7 +990,7 @@ impl<E: Environment> ServerHost<E> {
                     want = Some(Want::Unfreeze(unfreeze.clone()));
                     None
                 }
-                Act::Merge(entry) => COMPLETES.then(|| Entry::Merge(entry.clone())),
+                Act::Merge(entry) => Some(Entry::Merge(entry.clone())),
                 Act::Abort(entry) => Some(Entry::Abort(entry.clone())),
             };
             if let Some(entry) = proposal {
@@ -908,6 +1026,7 @@ impl<E: Environment> ServerHost<E> {
             return;
         };
         let (now, longest) = (state.now, self.raft.election_ticks.1);
+        let rules = rules_under(self.range_variants);
         let mut thaw = state.thaws.remove(&own.range).unwrap_or_else(|| Thaw {
             term: core.term(),
             freeze: own.state.clone(),
@@ -920,21 +1039,19 @@ impl<E: Environment> ServerHost<E> {
         });
         let mut wakes = false;
         let bound = self.merges.wait.map_or(longest, NonZeroU64::get);
-        if thaw.records.is_empty()
-            && merge::ask_is_due(thaw.since, thaw.asked, now, bound, Rules::ALL)
-        {
+        if thaw.records.is_empty() && merge::ask_is_due(thaw.since, thaw.asked, now, bound, rules) {
             thaw.asked = Some(now);
             let here = self
                 .replica(RangeId(into))
                 .map(|replica| lock(&replica).given_up.clone())
                 .unwrap_or_default();
-            if merge::unfreeze_on(own, &here, Rules::ALL).is_some() {
+            if merge::unfreeze_on(own, &here, rules).is_some() {
                 thaw.records = here;
             } else {
                 // One that nobody has answered goes on. An answered one begins with meta again, since
                 // the record can have moved with its key since then.
                 thaw.errands.retain(|errand| errand.want.is_some());
-                for key in merge::keys_to_ask(own, Rules::ALL) {
+                for key in merge::keys_to_ask(own, rules) {
                     let key = user_key_of(&key).map(Bytes::copy_from_slice);
                     if key.is_some() && thaw.errands.iter().all(|errand| errand.key != key) {
                         let mut errand = Errand::new(RangeId(into), None, key);
@@ -945,7 +1062,7 @@ impl<E: Environment> ServerHost<E> {
                 }
             }
         }
-        if let Some(unfreeze) = merge::unfreeze_on(own, &thaw.records, Rules::ALL)
+        if let Some(unfreeze) = merge::unfreeze_on(own, &thaw.records, rules)
             && !thaw.proposed
         {
             thaw.errands.clear();
@@ -972,7 +1089,7 @@ async fn merge_sender<E: Environment>(
     meta: Vec<ServerId>,
     merges: Arc<Merges>,
     local: Queue<Local>,
-    resend: Duration,
+    resend: Resend,
 ) {
     loop {
         let due = lock(&merges.state).due();
@@ -995,8 +1112,8 @@ async fn merge_sender<E: Environment>(
             Either::Left(Either::Left(Some(()))) | Either::Right(()) => {}
             Either::Left(Either::Right(Some((from, answer)))) => {
                 let sent_by = |peer| route(peer) == Some(from);
-                let goes_on = lock(&merges.state).heard(&answer, sent_by);
-                if let Some(request) = goes_on {
+                let go_on = lock(&merges.state).heard(&answer, sent_by);
+                for request in go_on {
                     local.push(request);
                 }
             }

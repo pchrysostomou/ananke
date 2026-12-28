@@ -19,7 +19,7 @@ use std::fmt;
 use ananke_env::TraceEvent;
 use bytes::Bytes;
 
-use crate::message::Message;
+use crate::message::{Message, NO_STORE};
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 
 /// The known-buggy variants beside the correct one (RAFT.md §5). Each breaks one
@@ -815,6 +815,20 @@ pub enum Input {
         /// The entry's term.
         term: Term,
     },
+    /// This replica cannot apply the entry `index`. It stands still before it and waits for a
+    /// snapshot from that entry or later (SHARD.md §6). From here on it answers as a server that
+    /// holds nothing of the log: it turns every append down and asks for index 1, so the leader
+    /// feeds it a snapshot. It grants no vote and does not stand for election. A leader hands over
+    /// as for an operator's request, and steps down one shortest election timeout later in any case.
+    ///
+    /// Its log, its term and its vote stay, so what it acknowledged stays acknowledged. Nothing of
+    /// this is durable. It ends with this core: the snapshot's install makes a new one. After a
+    /// restart the replica is a server like any other until it comes to the entry again.
+    // D-276
+    Stalled {
+        /// The entry.
+        index: Index,
+    },
 }
 
 /// A change to persistent state: what must be durable before anything after it.
@@ -1044,6 +1058,29 @@ struct Change {
     /// that the host has said since ([`Raft::tell_address`]).
     // D-223: a configuration carries its voters' addresses.
     addresses: BTreeMap<ServerId, Bytes>,
+    /// The last merge that the leader's replica has applied, by the generation that it gave the
+    /// range, or 0 where it has applied none ([`Raft::joins_past`]). The joint entry waits until
+    /// every learner has applied it.
+    // D-276: a server that joins a range has applied its last merge.
+    merge: u64,
+    /// The index of the no-op that the leader appended as it accepted the change. With the term it
+    /// names the change ([`Raft::change_id`]).
+    // D-276
+    noop: Index,
+}
+
+impl Change {
+    /// The last word that the change waited for has come. Each learner that had caught up runs one
+    /// round more, from `ticks` to `last`, the leader's last index: it can have fallen behind in the
+    /// wait, which may have taken an hour, and must not come into force then (thesis §4.2.1).
+    // D-223, D-276
+    fn runs_one_round_more(&mut self, ticks: u64, last: Index) {
+        for learner in self.learners.values_mut().filter(|l| l.caught_up) {
+            learner.caught_up = false;
+            learner.round_start = ticks;
+            learner.target = Some(last);
+        }
+    }
 }
 
 /// One learner's catch-up (thesis §4.2.1), measured in the leader's ticks: a round
@@ -1082,6 +1119,10 @@ struct Learner {
     /// from the start for a host that says nothing ([`RaftConfig::host_tells_addresses`]).
     // D-223: a configuration carries its voters' addresses.
     located: bool,
+    /// The last merge of the range that the host has said the learner has applied, as
+    /// [`Change::merge`] counts them, or 0. A store that the learner lost since takes it back.
+    // D-276: a server that joins a range has applied its last merge.
+    merged: u64,
     /// The tick at which the leader last heard of the learner, or accepted the change: an
     /// answer to an append, whatever it says, or word that the snapshot streamed to it has got
     /// further than before. The leader gives the change up [`SILENT_TIMEOUTS`] after it.
@@ -1324,6 +1365,12 @@ pub struct Raft {
     /// with it, and the next one is nobody's wish.
     // D-215: the mark of a hand-over holds for one election.
     transfer: bool,
+    /// Whether this replica stands still before an entry that it cannot apply ([`Input::Stalled`]).
+    // D-276
+    stalled: bool,
+    /// The tick at which a leader that stalled steps down, if it still leads then.
+    // D-276
+    steps_down_at: Option<u64>,
     rng: u64,
     /// Outputs of the step under way.
     outputs: Vec<Output>,
@@ -1462,6 +1509,8 @@ impl Raft {
             transferee: None,
             handing_over: None,
             handed_over: false,
+            stalled: false,
+            steps_down_at: None,
             transfer: false,
             rng: seed | 1,
             outputs: Vec::new(),
@@ -1741,12 +1790,77 @@ impl Raft {
             change.addresses.entry(server).or_insert(address);
         }
         if waited && change.learners.values().all(|l| l.located) {
-            for learner in change.learners.values_mut().filter(|l| l.caught_up) {
-                learner.caught_up = false;
-                learner.round_start = ticks;
-                learner.target = Some(last);
-            }
+            change.runs_one_round_more(ticks, last);
         }
+    }
+
+    /// Which change is in flight: the term of this office, and the index of the no-op that the
+    /// leader appended as it accepted the change. No two changes of a group share both.
+    // D-276: a server that joins a range has applied its last merge.
+    #[must_use]
+    pub fn change_id(&self) -> Option<(Term, Index)> {
+        self.change.as_ref().map(|change| (self.term, change.noop))
+    }
+
+    /// The host says that the last merge which its replica of the range has applied gave the range
+    /// the generation `merge`. The change in flight waits with its joint entry until every server
+    /// that it adds has applied it ([`Raft::tell_merged`]). A range that never merged waits for
+    /// nothing, and neither does a change that no learner is part of.
+    ///
+    /// A new server can hold a replica of the range from before the merge, which an earlier change
+    /// that came to nothing left there. It gets the rest of the log, and D-029's round counts the
+    /// log that it has. But without the range that was merged it stops at the merge, and as a voter
+    /// it would grant no vote (SHARD.md §6, §7).
+    // D-276: a server that joins a range has applied its last merge.
+    pub fn joins_past(&mut self, merge: u64) {
+        if let Some(change) = &mut self.change {
+            change.merge = change.merge.max(merge);
+        }
+    }
+
+    /// The servers that the change in flight adds and of which the host has not said yet that they
+    /// have applied the last merge that this one has ([`Raft::joins_past`]).
+    // D-276: a server that joins a range has applied its last merge.
+    pub fn merges_wanted(&self) -> impl Iterator<Item = ServerId> + '_ {
+        self.change.iter().flat_map(|change| {
+            let merge = change.merge;
+            let learners = change.learners.iter();
+            learners
+                .filter_map(move |(server, learner)| (learner.merged < merge).then_some(*server))
+        })
+    }
+
+    /// `server` has applied the merge that gave the range the generation `merge`, or one after it.
+    /// `change` names the change that the host asked for: the word of an earlier one, or of an
+    /// earlier office, says nothing here, and nor does a word of a server that joins no more.
+    ///
+    /// It appends nothing itself. As with an address ([`Raft::tell_address`]), the last word that
+    /// the change waits for has each learner that had caught up run one round more.
+    // D-276: a server that joins a range has applied its last merge.
+    pub fn tell_merged(&mut self, change: (Term, Index), server: ServerId, merge: u64) {
+        let (ticks, last) = (self.ticks, self.last_index());
+        if self.change_id() != Some(change) {
+            return;
+        }
+        let Some(change) = &mut self.change else {
+            return;
+        };
+        let wanted = change.merge;
+        let Some(learner) = change.learners.get_mut(&server) else {
+            return;
+        };
+        let waited = learner.merged < wanted;
+        learner.merged = learner.merged.max(merge);
+        if waited && change.learners.values().all(|l| l.merged >= wanted) {
+            change.runs_one_round_more(ticks, last);
+        }
+    }
+
+    /// Whether this replica stands still before an entry that it cannot apply ([`Input::Stalled`]).
+    // D-276
+    #[must_use]
+    pub fn stalled(&self) -> bool {
+        self.stalled
     }
 
     /// The configuration in force: the latest configuration entry in the log,
@@ -1807,6 +1921,7 @@ impl Raft {
             Input::SnapshotFailed { to, retake } => self.on_snapshot_failed(to, retake),
             Input::SnapshotAcked { to } => self.on_snapshot_acked(to),
             Input::Committed { index, term } => self.on_committed(index, term),
+            Input::Stalled { index } => self.on_stalled(index),
             Input::Message { from, message, now } => self.on_message(from, message, now),
         }
         self.finish()
@@ -2138,9 +2253,10 @@ impl Raft {
     /// is not a voter of the configuration in force does not try, also where it would
     /// stand at its own timer (D-213): the leader that asks is in office, and the
     /// lead would not stay with a server that the configuration leaves out. A
-    /// quarantined server never campaigns (RAFT.md §3).
+    /// quarantined server never campaigns (RAFT.md §3), and nor does one that stalled.
     fn on_timeout_now(&mut self, from: ServerId) {
         if self.quarantined
+            || self.stalled
             || self.role == Role::Leader
             || self.leader != Some(from)
             || !self.membership.is_voter(self.id)
@@ -2149,6 +2265,33 @@ impl Raft {
         }
         self.transfer = true;
         self.become_candidate();
+    }
+
+    /// This replica cannot apply the entry `index` ([`Input::Stalled`]). A core that a snapshot
+    /// made since has come past the entry, and the word is not for it.
+    ///
+    /// A leader asks the voter that has the most of its log to take over. It takes no new write
+    /// meanwhile, as in every hand-over (D-250). One shortest election timeout later it steps down,
+    /// whoever leads then, for what it commits applies nowhere on this node.
+    // D-276
+    fn on_stalled(&mut self, index: Index) {
+        if self.stalled || index <= self.applied {
+            return;
+        }
+        self.stalled = true;
+        match self.role {
+            Role::Leader => {
+                self.steps_down_at = Some(self.ticks + self.config.election_ticks.0);
+                let voters = self.voter_ids().into_iter().filter(|to| *to != self.id);
+                let matched = |to: &ServerId| self.progress.get(to).map_or(0, |p| p.matched);
+                let next = voters.max_by_key(|to| (matched(to), std::cmp::Reverse(*to)));
+                if let Some(to) = next {
+                    self.on_transfer(to);
+                }
+            }
+            Role::PreCandidate | Role::Candidate => self.become_follower(self.term, None),
+            Role::Follower => {}
+        }
     }
 
     /// Drops every pending read: this server stopped leading.
@@ -2241,6 +2384,7 @@ impl Raft {
         self.progress.clear();
         self.transferee = None;
         self.handing_over = None;
+        self.steps_down_at = None;
         self.transfer = false;
         self.change = None;
         self.drop_reads();
@@ -2319,6 +2463,7 @@ impl Raft {
     // D-213: a server that its configuration leaves out stands until it knows that it is out.
     fn may_campaign(&self) -> bool {
         !self.quarantined
+            && !self.stalled
             && (self.membership.is_voter(self.id)
                 || (!self.config.variants.contains(Variant::LeftOutNeverStands)
                     && !self.knows_it_is_out()))
@@ -2371,6 +2516,12 @@ impl Raft {
                 self.leader_ticks = self.leader_ticks.saturating_add(1);
                 self.give_up_silent_change();
                 self.end_hand_over();
+                if self.steps_down_at.is_some_and(|at| self.ticks >= at) {
+                    // D-276: nobody took over, and a leader that applies nothing more serves
+                    // nobody.
+                    self.become_follower(self.term, None);
+                    return;
+                }
                 if self.heartbeat_elapsed >= self.config.heartbeat_ticks {
                     self.heartbeat_elapsed = 0;
                     for peer in self.replication_peers() {
@@ -3274,6 +3425,8 @@ impl Raft {
                     new_voters: target,
                     learners: BTreeMap::new(),
                     addresses: self.membership.addresses.clone(),
+                    merge: 0,
+                    noop: self.last_index(),
                 });
                 self.propose_joint();
             } else {
@@ -3298,6 +3451,7 @@ impl Raft {
                             stores: BTreeSet::new(),
                             caught_up: false,
                             located: !self.config.host_tells_addresses,
+                            merged: 0,
                             heard: self.ticks,
                         },
                     );
@@ -3306,6 +3460,8 @@ impl Raft {
                     new_voters: target,
                     learners: tracked,
                     addresses: self.membership.addresses.clone(),
+                    merge: 0,
+                    noop,
                 });
                 self.append_local(vec![Entry {
                     term: self.term,
@@ -3406,10 +3562,12 @@ impl Raft {
     }
 
     /// Proposes the joint entry of the change under way, unless something holds it back. It
-    /// waits for each learner to catch up, for the host's word where each is (D-223), and for
-    /// every open fence. Whichever of them ends last brings the entry in: a learner's answer
+    /// waits for each learner to catch up, for the host's word where each is (D-223) and that each
+    /// has applied the range's last merge ([`Raft::joins_past`]), and for every open fence.
+    /// Whichever of them ends last brings the entry in: a learner's answer
     /// ([`Raft::note_learner_round`]), which the host's last word asks for once more
-    /// ([`Raft::tell_address`]), or the commit of a fence ([`Raft::maybe_commit`]).
+    /// ([`Raft::tell_address`], [`Raft::tell_merged`]), or the commit of a fence
+    /// ([`Raft::maybe_commit`]).
     ///
     /// The entry brings the new voters in force, and a fence that is still open then needs a
     /// majority of them too. Too few of them may count: the change can have fewer voters, or
@@ -3423,7 +3581,9 @@ impl Raft {
             return;
         };
         let beside = Variant::JointEntryBesideAnOpenFence;
-        if change.learners.values().all(|l| l.caught_up && l.located)
+        // D-276: the last look at the merge is a server's own word that it has applied it.
+        let ready = |l: &Learner| l.caught_up && l.located && l.merged >= change.merge;
+        if change.learners.values().all(ready)
             && (self.config.variants.contains(beside)
                 || self.progress.values().all(|progress| self.counts(progress)))
         {
@@ -3471,6 +3631,8 @@ impl Raft {
         if let Some(learner) = self.learner(from) {
             learner.caught_up = false;
             learner.target = None;
+            // D-276: what the lost store had applied says nothing of the next one.
+            learner.merged = 0;
         }
     }
 
@@ -3944,11 +4106,20 @@ impl Raft {
         self.quarantined && !votes_anyway
     }
 
+    /// Whether this replica grants nobody a vote or a pre-vote: a quarantined one (D-035), and one
+    /// that stands still before an entry which it cannot apply ([`Input::Stalled`]). The second has
+    /// lost nothing, and its vote would be a true one. But it answers appends as a server without a
+    /// log, and one that also votes would elect leaders that cannot commit with it.
+    // D-276
+    fn refuses_votes(&self) -> bool {
+        self.stalled || self.quarantine_refuses_votes()
+    }
+
     /// A pre-vote is granted only by a server that has not heard from a leader within
     /// its minimum election timeout and whose log the candidate's is at least as up
     /// to date as; it changes nothing here.
     fn on_pre_vote(&mut self, from: ServerId, term: Term, last_index: Index, last_term: Term) {
-        let granted = !self.quarantine_refuses_votes()
+        let granted = !self.refuses_votes()
             && term > self.term
             && !self.heard_from_leader()
             && self.log_up_to_date(last_index, last_term);
@@ -3994,7 +4165,7 @@ impl Raft {
     /// up to date; the vote is persisted before the response leaves, and granting it
     /// resets the election timer (moirae rule 5).
     fn on_request_vote(&mut self, from: ServerId, last_index: Index, last_term: Term) {
-        let granted = !self.quarantine_refuses_votes()
+        let granted = !self.refuses_votes()
             && self.vote.is_none_or(|v| v == from)
             && self.log_up_to_date(last_index, last_term);
         if granted {
@@ -4079,6 +4250,26 @@ impl Raft {
         self.leader = Some(from);
         self.hurry = false;
         self.election_elapsed = 0;
+        // D-276: a replica that waits for a snapshot answers as a placeholder does (SHARD.md §5).
+        // Its log stays as it is, and so does its commit index.
+        if self.stalled {
+            self.send(
+                from,
+                Message::AppendEntriesResponse {
+                    term: self.term,
+                    success: false,
+                    prev_index,
+                    match_index: 0,
+                    hint: 1,
+                    echo: 0,
+                    local: 0,
+                    incarnation: NO_STORE,
+                    refused: true,
+                    reseeded: self.marked(),
+                },
+            );
+            return;
+        }
         // The promise a response makes runs from `sent`; a quarantined server makes
         // none, so it echoes 0 and no lease is ever measured from it (RAFT.md §3).
         let echo = if self.quarantined { 0 } else { sent };

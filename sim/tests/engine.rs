@@ -863,6 +863,127 @@ fn a_span_checkpoint_without_syncs_is_caught() {
     );
 }
 
+/// A crash with nothing else wrong tears records that no sync covered, and never one that a
+/// manifest names as flushed: the store opens after every crash, and holds what was synced. The
+/// engine whose flush does not ask the log for a sync loses the whole store to a crash alone.
+// D-266
+#[test]
+fn a_crash_alone_never_costs_a_store() {
+    let runs = sweep(seeds(), |seed| {
+        let run = engine::run_crash_alone(seed, Variant::Correct, wal::Variant::Correct);
+        (run.check(), run.torn())
+    });
+    let torn = runs.iter().filter(|(_, torn)| *torn > 0).count();
+    println!(
+        "a crash tore a record of the log on {torn} of {} seeds",
+        seeds()
+    );
+    let verdicts: Vec<_> = runs.into_iter().map(|(checked, _)| checked).collect();
+    if let Err(violation) = verdict(&verdicts) {
+        panic!("{violation}");
+    }
+    assert!(torn > 0);
+}
+
+/// Why the store was refused on each seed of [`engine::run_crash_alone`] on which it was, and that
+/// this is so on one seed in `one_in` at least.
+fn refused_after_a_crash_alone(
+    variant: Variant,
+    wal_variant: wal::Variant,
+    one_in: u64,
+) -> Vec<String> {
+    let refused: Vec<String> = sweep(seeds(), |seed| {
+        engine::run_crash_alone(seed, variant, wal_variant).refused
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    let (of, count) = (seeds(), refused.len() as u64);
+    let first = refused.first();
+    println!("{variant:?} {wal_variant:?}: refused on {count} of {of} seeds: {first:?}");
+    assert!(count >= of / one_in, "refused on {count} of {of} seeds");
+    refused
+}
+
+/// The first half of the pair of the test above. A flush that does not ask the log has its manifest
+/// name a record that the crash can still tear. The store was refused on 386 of 1,000 seeds, on 42
+/// of 100 and on 12 of 20.
+// D-266
+#[test]
+fn a_flush_ahead_of_the_log_costs_a_store_at_a_crash_alone() {
+    let variant = Variant::FlushAheadOfTheLog;
+    refused_after_a_crash_alone(variant, wal::Variant::Correct, 8);
+}
+
+/// The second half. A log that takes any torn first record for damage refuses the write that the
+/// crash cut short. The store was refused on 96 of 1,000 seeds and on 6 of 100. That is too few to
+/// ask for one in 20 seeds (D-061).
+// D-266
+#[test]
+fn a_torn_first_record_taken_for_damage_costs_a_store_at_a_crash_alone() {
+    let log = wal::Variant::TornFirstRecordIsDamage;
+    let refused = refused_after_a_crash_alone(Variant::Correct, log, 40);
+    let first = |why: &String| why.contains("offset 0 (torn-record)");
+    assert!(refused.iter().all(first), "{refused:?}");
+}
+
+/// A process that is killed leaves in the machine's memory what it had not synced. The next one
+/// goes by it, acknowledges more and dies with the machine: every write that was synced is there,
+/// and no open removed a file before the disk had what it went by.
+// D-275
+#[test]
+fn a_kill_and_then_a_crash_never_cost_an_acknowledged_write() {
+    let runs = sweep(seeds(), |seed| {
+        let run = engine::run_killed(seed, Variant::Correct, wal::Variant::Correct);
+        (run.check(), run.torn())
+    });
+    let torn = runs.iter().filter(|(_, torn)| *torn > 0).count();
+    println!("a crash tore the log on {torn} of {} seeds", seeds());
+    let verdicts: Vec<_> = runs.into_iter().map(|(checked, _)| checked).collect();
+    if let Err(violation) = verdict(&verdicts) {
+        panic!("{violation}");
+    }
+    assert!(torn > 0);
+}
+
+/// What went wrong on each seed of [`engine::run_killed`] on which something did, and that this is
+/// so on one seed in `one_in` at least.
+fn caught_after_a_kill(variant: Variant, wal_variant: wal::Variant, one_in: u64) -> Vec<String> {
+    let caught: Vec<String> = sweep(seeds(), |seed| {
+        let run = engine::run_killed(seed, variant, wal_variant);
+        run.check().err()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    let (of, count) = (seeds(), caught.len() as u64);
+    let first = caught.first();
+    println!("{variant:?} {wal_variant:?}: caught on {count} of {of} seeds: {first:?}");
+    assert!(count >= of / one_in, "caught on {count} of {of} seeds");
+    caught
+}
+
+/// The log's half of the pair of the test above: an open that does not sync the last segment
+/// that it reads.
+// D-275
+#[test]
+fn an_open_that_trusts_the_memory_loses_acknowledged_writes_after_a_kill() {
+    caught_after_a_kill(Variant::Correct, wal::Variant::OpenTrustsTheMemory, 40);
+}
+
+/// The directory's half: an open that goes by a `CURRENT` whose rename is not on the disk yet.
+// D-275
+#[test]
+fn an_open_that_trusts_its_directory_removes_files_too_early() {
+    let caught = caught_after_a_kill(
+        Variant::OpenTrustsItsDirectory,
+        wal::Variant::Correct,
+        1_000,
+    );
+    let too_early = |why: &String| why.contains("removed a file while");
+    assert!(caught.iter().all(too_early), "{caught:?}");
+}
+
 /// The negative controls: each known bug is caught on some seed.
 fn is_caught(variant: Variant) {
     let caught: Vec<String> = sweep(released_seeds(), |seed| {

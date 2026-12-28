@@ -16,7 +16,7 @@
 //! that leaves (8) and the one that comes (8) follow. Integers are little-endian. A flag that this
 //! build does not know is refused and not passed over: the asker would not know what it missed.
 // D-246
-// PROPOSED(D-NNN): the two ends of a change, and the generation.
+// D-269: the two ends of a change, and the generation.
 
 use std::io;
 
@@ -50,7 +50,7 @@ const RESEEDED: u8 = 1;
 /// Beside it in the same byte, in every answer: the replicas have their generations. An answer without
 /// it is of the form before, 17 bytes a replica, and is refused. Its length alone would not tell: a
 /// replica with a change and one without were as long together as two are now.
-// PROPOSED(D-NNN)
+// D-269
 const WITH_GENERATIONS: u8 = 1 << 1;
 
 const LEADS: u8 = 1;
@@ -72,7 +72,7 @@ pub struct ReplicaSummary {
     /// The generation of the last descriptor that it has applied, 0 where it has applied none. If
     /// the replica leads its range, a record of the range with an earlier one is old. If it is not
     /// `changing` either, that descriptor has the voters in force.
-    // PROPOSED(D-NNN)
+    // D-269
     pub generation: u64,
     /// Whether it leads its range. It says so of itself, by its own role, and not of the leader
     /// that it last heard of.
@@ -84,13 +84,13 @@ pub struct ReplicaSummary {
     /// commit, and the descriptor moves only with the apply, which is a task of its own. An answer
     /// between the two would say that nothing is under way, at the generation of the voters before.
     /// A follower that is behind can say so after the change has ended.
-    // PROPOSED(D-NNN): until the apply, and not until the commit.
+    // D-269: until the apply, and not until the commit.
     pub changing: bool,
     /// The voter that leaves and the one that comes in its place, if the replica leads its range and
     /// the change under way swaps one for the other. The first is read from the descriptor at
     /// `generation`, so a leader names both for as long as the change is under way. That is so of one
     /// that took over with the last configuration in its log too, which nowhere names the first.
-    // PROPOSED(D-NNN)
+    // D-269
     pub swaps: Option<(ServerId, ServerId)>,
     /// Whether it leads and was asked to hand over in its term
     /// ([`Raft::handing_over`](ananke_raft::Raft::handing_over)).
@@ -130,7 +130,7 @@ pub struct NodeSummary {
 
 /// What a node's tables say of a replica: the last descriptor that it has applied, as far as an
 /// answer needs it. The default is the word for a replica that has applied none.
-// PROPOSED(D-NNN)
+// D-269
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
     pub(crate) generation: u64,
@@ -406,7 +406,7 @@ mod tests {
     /// An answer as it was before the generation was in it, 17 bytes a replica, is refused: with no
     /// replica, with one or more, and where the two ends of a change make it as long as an answer
     /// is now.
-    // PROPOSED(D-NNN)
+    // D-269
     #[test]
     fn an_answer_without_generations_is_refused() {
         let older = |flags: &[u8]| {

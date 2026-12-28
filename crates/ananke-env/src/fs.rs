@@ -109,7 +109,8 @@ pub trait FileSystem: Send + Sync + 'static {
         options: OpenOptions,
     ) -> impl Future<Output = io::Result<Self::File>> + Send;
 
-    /// Creates `path` and any missing parents. Succeeds if it already exists.
+    /// Creates `path` and any missing parents, each with its name on the disk: a loss of power
+    /// takes none of them. Succeeds if it already exists.
     fn create_dir_all(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
 
     /// The names of the entries directly inside `path`, sorted so that iteration order
@@ -125,6 +126,18 @@ pub trait FileSystem: Send + Sync + 'static {
 
     /// Flushes the directory entries of `path` to stable storage.
     fn sync_dir(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Makes durable what an earlier process may have left unsynced in the file or in the
+    /// directory at `path`. A process that is killed leaves what it wrote in the machine's
+    /// memory. The next one reads it there like anything else, though a loss of power still
+    /// takes it. Whoever goes by what an earlier process wrote asks this first.
+    ///
+    /// On a disk it writes what it reads of a file over itself, and syncs: nobody can tell there
+    /// whether anything is left, and a system may leave out of a sync what an earlier sync failed
+    /// to write. The simulator can tell. Where no killed process left anything the call takes no
+    /// time and draws nothing, whatever this process has pending itself.
+    // D-275
+    fn sync_left_behind(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
 }
 
 /// An open file with positional I/O.

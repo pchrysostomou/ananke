@@ -169,7 +169,7 @@ const GROWN_BOUND: Duration = Duration::from_secs(30);
 /// moves or so are of ranges that nodes 4 and 5 lead: they go two at a time, and slowly, since both nodes
 /// install other ranges without a pause (seed 14, 52179346992;
 /// [ananke#428](https://github.com/pchrysostomou/ananke/issues/428)).
-// PROPOSED(D-NNN)
+// D-277
 const STORE_BOUND: Duration = Duration::from_secs(36);
 
 /// The bound on the rest of `shape`, which says how long its runs go on too.

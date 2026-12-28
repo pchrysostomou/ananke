@@ -373,6 +373,21 @@ pub enum ApplyWork {
         /// The entry's index.
         at: Index,
     },
+    /// The replica stood still at a `Merge`, and an install has brought it past that. What stands
+    /// before this was named by the core that the install replaced, and is passed over as long as
+    /// the replica stands still. What comes behind it the new core names, which begins right behind
+    /// the snapshot.
+    // D-267
+    PastTheMerge,
+    /// The core of the range is held for an install of `range` that ends its replica, and everything
+    /// of it before this has applied.
+    // D-272: a snapshot replaces a replica whose range has ended.
+    HeldForInstall {
+        /// The range that is installed.
+        range: RangeId,
+        /// The sender of its snapshot.
+        from: ServerId,
+    },
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
     ///
     /// D-043's *re*take — a fresh checkpoint even at the recorded index, because the
@@ -468,6 +483,8 @@ pub struct Frames {
 
 /// A round whose persists are still outstanding, and the frames it has cost so far.
 struct Open {
+    /// How many it submitted.
+    persists: usize,
     outstanding: usize,
     frames: BTreeMap<ServerId, usize>,
     flushes: usize,
@@ -486,6 +503,9 @@ pub struct Node<E: Environment, H: Host> {
     next_round: u64,
     open: BTreeMap<u64, Open>,
     frames: Frames,
+    /// Whether each round is traced ([`TraceEvent::NodeRound`]).
+    // D-274
+    traces_rounds: bool,
     /// The node's own inputs held for a core whose persist is outstanding, in the
     /// order they arrived (SHARD.md §4).
     deferred: BTreeMap<RangeId, VecDeque<H::Local>>,
@@ -525,11 +545,20 @@ impl<E: Environment, H: Host> Node<E, H> {
             next_round: 0,
             open: BTreeMap::new(),
             frames: Frames::default(),
+            traces_rounds: false,
             deferred: BTreeMap::new(),
             votes: BTreeMap::new(),
             resolved_inside: VecDeque::new(),
             unrouted: BTreeMap::new(),
         }
+    }
+
+    /// The node, tracing each of its rounds as a [`TraceEvent::NodeRound`] if `on`.
+    // D-274
+    #[must_use]
+    pub fn tracing_rounds(mut self, on: bool) -> Self {
+        self.traces_rounds = on;
+        self
     }
 
     /// What the node's rounds cost in frames and flushes.
@@ -1031,7 +1060,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                 Some(id) => self.credit(id, &frames),
                 None if submits == 0 => {
                     self.frames.rounds_without_persists += 1;
-                    self.fold(&frames, 1);
+                    self.fold(0, &frames, 1);
                 }
                 None => {}
             }
@@ -1047,6 +1076,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             self.open.insert(
                 id,
                 Open {
+                    persists: submits,
                     outstanding: submits,
                     frames: if credit.is_none() {
                         frames
@@ -1327,7 +1357,16 @@ impl<E: Environment, H: Host> Node<E, H> {
 
     /// One flush of the outbox: one frame per peer with something queued.
     async fn flush(&mut self) -> BTreeMap<ServerId, usize> {
-        let frames = self.outbox.flush();
+        // D-274: the variant gives each message a frame of its own.
+        let frames = if self
+            .config
+            .variants
+            .contains(NodeVariant::FrameForEachMessage)
+        {
+            self.outbox.flush_singly()
+        } else {
+            self.outbox.flush()
+        };
         let mut per_peer: BTreeMap<ServerId, usize> = BTreeMap::new();
         for (to, frame) in frames {
             *per_peer.entry(to).or_default() += 1;
@@ -1390,12 +1429,22 @@ impl<E: Environment, H: Host> Node<E, H> {
             open.outstanding == 0
         };
         if done && let Some(open) = self.open.remove(&id) {
-            self.fold(&open.frames, open.flushes);
+            self.fold(open.persists, &open.frames, open.flushes);
         }
     }
 
-    /// Records a finished round's frames and flushes.
-    fn fold(&mut self, frames: &BTreeMap<ServerId, usize>, flushes: usize) {
+    /// Records a finished round's frames and flushes, and traces the round where the node is
+    /// configured to.
+    fn fold(&mut self, persists: usize, frames: &BTreeMap<ServerId, usize>, flushes: usize) {
+        // D-274: a round is traced once it is over, by a node that is asked to.
+        if self.traces_rounds && (persists > 0 || !frames.is_empty()) {
+            let count = |many: usize| u64::try_from(many).expect("a round's count fits a u64");
+            self.env.trace(TraceEvent::NodeRound {
+                server: self.config.id.0,
+                persists: count(persists),
+                frames: frames.iter().map(|(to, n)| (to.0, count(*n))).collect(),
+            });
+        }
         let most = frames.values().copied().max().unwrap_or(0);
         self.frames.most_frames_to_a_peer_in_a_round =
             self.frames.most_frames_to_a_peer_in_a_round.max(most);
@@ -1635,7 +1684,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use ananke_env::TraceEvent;
-    use ananke_env::sim::{Sim, SimConfig, SimEnv};
+    use ananke_env::sim::{Sim, SimConfig, SimEnv, TraceRecord};
     use ananke_raft::message::Message;
     use ananke_raft::types::{Configuration, Entry, Payload, Term};
     use ananke_raft::{Raft, RaftConfig, Variant};
@@ -1754,7 +1803,9 @@ mod tests {
                     Job::Entries(entries.iter().map(|entry| entry.index).collect())
                 }
                 ApplyWork::Merge { entry, .. } => Job::Entries(vec![entry.index]),
-                ApplyWork::AsksForRight { .. } => Job::Entries(Vec::new()),
+                ApplyWork::AsksForRight { .. }
+                | ApplyWork::PastTheMerge
+                | ApplyWork::HeldForInstall { .. } => Job::Entries(Vec::new()),
                 ApplyWork::Take => Job::Take,
                 ApplyWork::Record => Job::Record,
             }
@@ -2264,6 +2315,9 @@ mod tests {
         /// milliseconds from the start. What is fed meanwhile waits in the inbox.
         // D-215
         still: Option<(Duration, Duration)>,
+        /// Whether the node traces its rounds.
+        // D-274
+        rounds: bool,
         /// The simulation's seed, which is also the scheduling stream's.
         seed: u64,
     }
@@ -2286,6 +2340,7 @@ mod tests {
                 start_after: Duration::ZERO,
                 raft: Variants::correct(),
                 still: None,
+                rounds: false,
                 seed: 11,
             }
         }
@@ -2323,7 +2378,8 @@ mod tests {
             cores,
             Outbox::new(),
             probe,
-        );
+        )
+        .tracing_rounds(setup.rounds);
         for arrival in setup.arrivals {
             assert!(inbox.admit(on_the_wire(&env, arrival)).is_admitted());
         }
@@ -3816,6 +3872,66 @@ mod tests {
             "the early send left first and the deferred one after its sync: {:?}",
             measured.sent
         );
+    }
+
+    /// A node that is asked to trace its rounds says of each how many persists it submitted and how many
+    /// frames it made for each peer, once the last of its persists has resolved. The first round here
+    /// answers a pre-vote before its sync, and two appends each as its own persist resolves. The second
+    /// persists nothing. Where the node knows no address of the peer the answers go back to the requests'
+    /// sender, in none of the round's frames, and then the second round has nothing to say. A node that is
+    /// not asked says nothing, and does the same.
+    // D-274
+    #[test]
+    fn a_traced_round_says_its_persists_and_its_frames() {
+        const R3: RangeId = RangeId(3);
+        let ms = Duration::from_millis;
+        let cores = || Vec::from([R1, R2, R3].map(|range| (range, core(range))));
+        let arrivals = [
+            prevote(R3),
+            arrival(R1, append(1, 1)),
+            arrival(R2, append(1, 1)),
+        ];
+        let delays = [(R1, ms(33)), (R2, ms(5))];
+        let feed = [(ms(45), prevote(R3))];
+        let run = |rounds, unrouted| {
+            run_with(Setup {
+                cores,
+                arrivals: &arrivals,
+                feed: &feed,
+                duration: ms(60),
+                rounds,
+                unrouted,
+                ..Setup::new(NodeVariants::correct(), &delays)
+            })
+        };
+        // Each round that is said, with its time in milliseconds, and the records beside them.
+        let parted = |trace: Vec<TraceRecord>| {
+            let (mut said, mut rest) = (Vec::new(), Vec::new());
+            for record in trace {
+                if let TraceEvent::NodeRound {
+                    server,
+                    persists,
+                    frames,
+                } = record.event
+                {
+                    assert_eq!(server, ME.0);
+                    said.push((record.at.as_nanos() / 1_000_000, persists, frames));
+                } else {
+                    rest.push(record);
+                }
+            }
+            (said, rest)
+        };
+        let asked = run(true, &[]);
+        assert_eq!(asked.frames.most_frames_to_a_peer_in_a_round, 3);
+        let (said, rest) = parted(asked.trace);
+        let (to_one, second) = (vec![(LEADER.0, 3)], vec![(LEADER.0, 1)]);
+        assert_eq!(said, [(33, 2, to_one), (45, 0, second)]);
+        assert_eq!(rest, run(false, &[]).trace);
+
+        let sent_back = run(true, &[LEADER]);
+        assert_eq!(sent_back.frames.returned, 4);
+        assert_eq!(parted(sent_back.trace).0, [(33, 2, Vec::new())]);
     }
 
     /// The `apply` task takes every range's jobs one at a time, in the order they

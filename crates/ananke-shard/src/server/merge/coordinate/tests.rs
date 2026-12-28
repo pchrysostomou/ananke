@@ -1,10 +1,11 @@
 //! The coordinator and what its task sends and hears, on one host and without a network.
 
 use ananke_env::sim::{Sim, SimEnv};
+use ananke_raft::apply::user_key;
 use ananke_raft::client::Response;
-use ananke_raft::core::RaftConfig;
 use ananke_raft::types::Configuration;
 use ananke_raft::{Input, Message};
+use ananke_storage::WriteBatch;
 
 use super::super::super::Replica;
 use super::super::super::tests::{asked_of, client_addr, led_host};
@@ -15,7 +16,6 @@ use crate::open_splits::OpenSplit;
 use crate::variant::NodeVariants;
 
 const WAIT: u64 = 20;
-const RESEND: Duration = Duration::from_millis(100);
 const RIGHT: RangeId = RangeId(3);
 const GENERATION: u64 = 7;
 const META: [ServerId; 3] = [ServerId(4), ServerId(5), ServerId(6)];
@@ -32,7 +32,7 @@ fn led(wait: u64) -> Led {
     let (sim, mut host, mut core, mut left) = led_host();
     left.voters = vec![ServerId(1), ServerId(2), ServerId(3)];
     lock(&host.descriptors).insert(left.range, left.clone());
-    host.merges = Merges::new(client_addr(), NonZeroU64::new(wait));
+    host.merges = Merges::new(client_addr(), NonZeroU64::new(wait), None);
     core.step(Input::Applied(core.last_index()));
     Led {
         sim,
@@ -68,7 +68,8 @@ impl Led {
 
     /// What the task would send at `millis`.
     fn sent(&self, millis: u64) -> Vec<(u64, RangeId, u64, Command)> {
-        let sends = lock(&self.host.merges.state).sends(&META, at(millis), RESEND);
+        let sends =
+            lock(&self.host.merges.state).sends(&META, at(millis), Resend::of(&self.host.raft));
         let short = |(to, range, seq, command): (ServerId, RangeId, u64, Command)| {
             (to.0, range, seq, command)
         };
@@ -83,7 +84,15 @@ impl Led {
         (sent[0].0, sent[0].1, sent[0].2)
     }
 
+    /// The one request that an answer lets go on, where it does so for any.
     fn answers(&self, server: u64, seq: u64, reply: Reply) -> Option<Local> {
+        let mut go_on = self.told(server, seq, reply);
+        assert!(go_on.len() < 2, "one request at the most waits here");
+        go_on.pop()
+    }
+
+    /// All the requests that an answer lets go on.
+    fn told(&self, server: u64, seq: u64, reply: Reply) -> Vec<Local> {
         let answer = RangedResponse {
             range: RIGHT,
             response: Response {
@@ -93,6 +102,25 @@ impl Led {
             },
         };
         lock(&self.host.merges.state).heard(&answer, |peer| peer == ServerId(server))
+    }
+
+    /// What an operator hears next, and under which number.
+    fn heard(&self) -> Option<(u64, Reply)> {
+        let (_, bytes) = self.host.answers.remove_first(|_| true)?;
+        let answer = RangedResponse::decode(bytes).expect("it decodes");
+        Some((answer.response.seq, answer.response.reply))
+    }
+
+    /// An operator asks for the merge under `seq` and hears nothing at once.
+    fn asks(&self, seq: u64) {
+        let request = Command::RequestMerge { right: RIGHT.get() };
+        let said = asked_of(&self.host, &self.core, self.left.range, seq, request);
+        assert_eq!(said, (false, None), "request {seq}");
+    }
+
+    /// How many questions are asked for operators' requests.
+    fn questions(&self) -> usize {
+        lock(&self.host.merges.state).questions.len()
     }
 
     /// Hands the core what the tick asked of it, as the node does. Whether it took it.
@@ -154,6 +182,7 @@ impl Led {
             generation: GENERATION,
             voters: self.left.voters.clone(),
             state,
+            since: 0,
         }
     }
 
@@ -242,9 +271,53 @@ fn a_request_is_refused_where_no_merge_can_begin() {
     };
     assert_eq!(ask(&led, &led.core, &request), (false, Some(own)));
     led.becomes(RangeState::Live);
-    led.host.merges = Merges::new(client_addr(), None);
+    led.host.merges = Merges::new(client_addr(), None, None);
     let none = refused(SplitRefusal::NoMergeWait);
     assert_eq!(ask(&led, &led.core, &request), none);
+}
+
+/// A node was given P between a split of P and the right half's first own entry, and it has no replica of
+/// that half: nothing ends its record of the split. While it leads P, a merge of P is refused. It hands the
+/// lead over all the same, and a leader that has the right half takes the request, with the same record.
+// D-267, D-262
+#[test]
+fn a_leader_with_a_record_that_stays_hands_the_lead_to_one_that_takes_the_request() {
+    let request = Command::RequestMerge { right: RIGHT.get() };
+    let split = OpenSplit {
+        right: RangeId(8),
+        index: 3,
+        term: 1,
+    };
+    let mut nodes = [led(WAIT), led(WAIT)];
+    let range = nodes[0].left.range;
+    for node in &nodes {
+        node.host.switching.open.set(range, vec![split]);
+    }
+    let [stale, next] = &mut nodes;
+    let ask = |led: &Led, seq, command: &Command| {
+        asked_of(&led.host, &led.core, range, seq, command.clone())
+    };
+    let open = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
+    for seq in [1, 2] {
+        assert_eq!(ask(stale, seq, &request), (false, Some(open.clone())));
+        assert!(stale.sent(0).is_empty(), "nobody is asked");
+    }
+    let done = Some(Reply::Outcome(Outcome::Done));
+    let handed = ask(stale, 3, &Command::Transfer { to: 2 });
+    assert_eq!(handed, (true, done), "the core hands the lead over");
+
+    // One store serves both ranges here: only how far it has applied is read.
+    let half = lock(&next.host.stores)[&range].clone();
+    lock(&next.host.stores).insert(split.right, half.clone());
+    next.host.env.clone().spawn("apply", async move {
+        for index in half.applied() + 1..=split.index + 1 {
+            let applied = half.apply(index, WriteBatch::new()).await;
+            applied.expect("the right half's own entry applies");
+        }
+    });
+    next.sim.run_for(Duration::from_millis(100));
+    assert_eq!(ask(next, 1, &request), (false, None), "it is taken");
+    assert_eq!(next.sent(100).len(), 1, "and the right range is looked up");
 }
 
 /// The node finds R's voters in meta and R's leader among them. What R's leader says goes into
@@ -378,8 +451,8 @@ fn a_right_range_that_is_not_frozen_is_frozen_again() {
     let (to, _, seq) = led.one(1, &led.status(9));
     led.answers(to, seq, stands(&led.right(RangeState::Live), false));
     led.tick();
-    assert!(led.sent(99).is_empty());
-    led.one(100, &subsume);
+    assert!(led.sent(19).is_empty());
+    led.one(20, &subsume);
 }
 
 /// What R's leader said can refuse the merge. The operator sees both ranges as they stand.
@@ -538,6 +611,239 @@ fn a_request_that_is_on_its_way_back_is_not_given_up() {
     }
 }
 
+/// The question to meta where L ends at `kz`.
+fn look() -> Command {
+    let key = Bytes::from_static(b"kz");
+    Command::Lookup { key }
+}
+
+/// The first two steps of a question: meta names R's voters, and R's leader is asked. Whom, and under which number.
+fn asks_leader(led: &Led, millis: u64) -> (u64, u64) {
+    let live = led.right(RangeState::Live);
+    let (to, _, seq) = led.one(millis, &look());
+    assert!(led.told(to, seq, value(live.encode())).is_empty());
+    let (to, _, seq) = led.one(millis + 1, &led.status(NO_ATTEMPT));
+    (to, seq)
+}
+
+/// **All who want one merge share one question**, and each hears its own answer. One that comes while the
+/// question is out sends nothing. The first to come back begins the attempt and the others hear how L stands.
+// ananke#420
+#[test]
+fn requests_for_one_merge_share_one_question_and_each_is_answered() {
+    let mut led = led(WAIT);
+    led.asks(1);
+    let (to, _, seq) = led.one(0, &look());
+    led.asks(2);
+    assert!(led.sent(1).is_empty(), "nothing goes out for the second");
+    let live = led.right(RangeState::Live);
+    assert!(led.answers(to, seq, value(live.encode())).is_none());
+    let (to, _, seq) = led.one(2, &led.status(NO_ATTEMPT));
+    led.asks(3);
+    assert!(led.sent(3).is_empty(), "nor for the third");
+    assert_eq!(led.questions(), 1);
+    let go_on = led.told(to, seq, stands(&live, false));
+    assert_eq!(led.questions(), 0, "it has its answer");
+    let began: Vec<bool> = go_on.into_iter().map(|one| led.steps(one)).collect();
+    assert_eq!(began, [true, false, false], "one attempt");
+    let own = Reply::RangeMismatch {
+        descriptors: vec![led.left.encode()],
+    };
+    assert_eq!(led.heard(), Some((2, own.clone())));
+    assert_eq!(led.heard(), Some((3, own)));
+    assert_eq!(led.heard(), None, "the entry of the first answers it");
+    assert!(lock(&led.host.merges.state).requests.is_empty());
+}
+
+/// A refusal rests on nothing that R's leader can have said before the request came. Who came while meta was
+/// asked is refused by the answer of R's leader. Who came while that one was asked waits for one more answer,
+/// also where a later request has had the next question asked before this one was back.
+// ananke#420
+#[test]
+fn no_request_is_refused_by_an_answer_that_can_be_older() {
+    let refused = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
+    for later in [false, true] {
+        let mut led = led(WAIT);
+        let live = led.right(RangeState::Live);
+        led.asks(1);
+        let (to, seq) = asks_leader(&led, 0);
+        led.asks(2);
+        let go_on = led.told(to, seq, says(&live, false, true));
+        assert_eq!(go_on.len(), 2);
+        let mut next = None;
+        if later {
+            led.asks(3);
+            next = Some(asks_leader(&led, 10));
+        }
+        for one in go_on {
+            assert!(!led.steps(one));
+        }
+        assert_eq!(led.heard(), Some((1, refused.clone())));
+        assert_eq!(led.heard(), None, "the second waits, and so does a third");
+        let (to, seq) = next.unwrap_or_else(|| asks_leader(&led, 10));
+        let mut go_on = led.told(to, seq, says(&live, false, true)).into_iter();
+        assert!(!led.steps(go_on.next().expect("the second")));
+        assert_eq!(led.heard(), Some((2, refused.clone())), "later {later}");
+        assert_eq!(go_on.count(), usize::from(later));
+    }
+}
+
+/// A merge may begin on an answer that can be older than the only request that is left: what it says of R is asked again
+/// before R is taken in.
+// ananke#420
+#[test]
+fn a_merge_begins_on_an_answer_that_can_be_older() {
+    let mut led = led(WAIT);
+    let live = led.right(RangeState::Live);
+    led.asks(1);
+    let (to, seq) = asks_leader(&led, 0);
+    led.tick();
+    led.asks(2);
+    while led.host.answers.is_empty() {
+        led.tick();
+    }
+    assert_eq!(led.heard().map(|(seq, _)| seq), Some(1));
+    assert_eq!(led.questions(), 1);
+    let mut go_on = led.told(to, seq, stands(&live, false));
+    assert_eq!(go_on.len(), 1);
+    assert!(led.steps(go_on.remove(0)), "the second begins the attempt");
+}
+
+/// An answer about one right range goes to no request that named another one. The answer names the range that is there,
+/// so L would begin to merge with one that nobody asked for.
+// ananke#420
+#[test]
+fn an_answer_about_one_right_range_goes_to_no_request_for_another() {
+    let mut led = led(WAIT);
+    led.asks(1);
+    let right = RIGHT.get() + 40;
+    let request = Command::RequestMerge { right };
+    let said = asked_of(&led.host, &led.core, led.left.range, 2, request);
+    assert_eq!(said, (false, None));
+    assert_eq!(led.questions(), 2);
+    let live = led.right(RangeState::Live);
+    let sent = led.sent(0);
+    assert_eq!(sent.len(), 2);
+    for (to, _, seq, command) in sent {
+        assert_eq!(command, look());
+        assert!(led.told(to, seq, value(live.encode())).is_empty());
+    }
+    let (to, _, seq) = led.one(1, &led.status(NO_ATTEMPT));
+    let mut go_on = led.told(to, seq, stands(&live, false));
+    assert_eq!(go_on.len(), 1, "only the request that named the range");
+    assert!(led.steps(go_on.remove(0)));
+}
+
+/// A request that waits for a second answer is given up when it would have been without the first.
+// ananke#420
+#[test]
+fn a_request_that_waits_again_keeps_its_deadline() {
+    let mut led = led(WAIT);
+    let live = led.right(RangeState::Live);
+    led.asks(1);
+    let (to, seq) = asks_leader(&led, 0);
+    led.asks(2);
+    let lives = WAIT.max(REQUEST_LIVES);
+    let mut ticks = lives / 2;
+    for _ in 0..ticks {
+        led.tick();
+    }
+    for one in led.told(to, seq, says(&live, false, true)) {
+        assert!(!led.steps(one));
+    }
+    assert_eq!(led.heard().map(|(seq, _)| seq), Some(1));
+    assert_eq!(led.heard(), None, "the second waits again");
+    while led.host.answers.is_empty() {
+        led.tick();
+        ticks += 1;
+    }
+    assert_eq!(led.heard().map(|(seq, _)| seq), Some(2));
+    assert_eq!(ticks, lives, "at its first deadline");
+    assert_eq!(led.questions(), 0);
+}
+
+/// A request that has its answer and has not come back with it yet hears nothing of the next question.
+// ananke#420
+#[test]
+fn a_request_on_its_way_back_goes_back_once() {
+    let mut led = led(WAIT);
+    let live = led.right(RangeState::Live);
+    led.asks(1);
+    let (to, seq) = asks_leader(&led, 0);
+    let first = led.told(to, seq, says(&live, false, true));
+    assert_eq!(first.len(), 1);
+    led.asks(2);
+    let (to, seq) = asks_leader(&led, 10);
+    let second = led.told(to, seq, says(&live, false, true));
+    assert_eq!(second.len(), 1, "only the second request");
+    for one in first.into_iter().chain(second) {
+        assert!(!led.steps(one));
+    }
+    assert_eq!(led.heard().map(|(seq, _)| seq), Some(1));
+    assert_eq!(led.heard().map(|(seq, _)| seq), Some(2));
+    assert_eq!(led.heard(), None);
+}
+
+/// Requests that keep coming put no deadline off, and a question lives as long as somebody waits for it: it goes with
+/// the last one, whether that is given up or its office is over.
+// ananke#420
+#[test]
+fn a_question_goes_with_the_last_request_that_waits() {
+    for keeps_office in [true, false] {
+        let led = led(WAIT);
+        let mut numbers = Vec::new();
+        for tick in 0..50 {
+            led.asks(1 + tick);
+            numbers.extend(led.sent(10 * tick).into_iter().map(|sent| sent.2));
+            led.tick();
+        }
+        assert_eq!(
+            numbers, [numbers[0]; 5],
+            "one question, once in each deadline"
+        );
+        if keeps_office {
+            for given_up in 1..=50 {
+                assert_eq!(led.questions(), 1, "request {given_up} waits");
+                while led.host.answers.is_empty() {
+                    led.tick();
+                }
+                assert_eq!(led.heard().map(|(seq, _)| seq), Some(given_up));
+            }
+        } else {
+            for asked in lock(&led.host.merges.state).requests.values_mut() {
+                asked.term -= 1;
+            }
+            led.tick();
+        }
+        assert_eq!(led.questions(), 0);
+        assert!(led.sent(2000).is_empty(), "and nobody is asked any more");
+    }
+}
+
+/// Meta knows R by the key at which L ends. Where that has moved, the next request has R looked up at the new end, for
+/// all who wait.
+// ananke#420
+#[test]
+fn a_question_follows_the_end_of_the_left_range() {
+    let mut led = led(WAIT);
+    led.asks(1);
+    let (to, _, old) = led.one(0, &look());
+    led.left.end = user_key(b"kp");
+    lock(&led.host.descriptors).insert(led.left.range, led.left.clone());
+    led.asks(2);
+    let key = Bytes::from_static(b"kp");
+    let (_, _, new) = led.one(1, &Command::Lookup { key });
+    let live = led.right(RangeState::Live);
+    assert!(led.answers(to, old, value(live.encode())).is_none());
+    assert!(
+        led.sent(2).is_empty(),
+        "an answer about the old end says nothing"
+    );
+    assert!(led.answers(to, new, value(live.encode())).is_none());
+    let (to, _, seq) = led.one(3, &led.status(NO_ATTEMPT));
+    assert_eq!(led.told(to, seq, stands(&live, false)).len(), 2);
+}
+
 /// Nothing tells the node to begin a coordinator: an attempt that applies after its leader took office has
 /// one at the next tick, each attempt has one, and a leader of a new term has a new one.
 #[test]
@@ -591,9 +897,11 @@ fn a_node_whose_merges_go_by_hand_carries_none_on() {
     assert!(lock(&led.host.merges.state).thaws.is_empty());
 }
 
-/// An attempt from its freeze to its end. R is frozen, then its leader says how it stands, then each
-/// replica is asked. Nothing is proposed before the wait is over, then the abort, once. R is freed
-/// only after L's table has the abort, and the coordinator ends when R's leader has answered.
+/// An attempt from its freeze to its end, where one replica of R never says that it is frozen for it. R
+/// is frozen, then its leader says how it stands, then each replica is asked. Nothing is proposed before
+/// the wait is over, then the abort, once, and no `Merge` after it, although the last replica answers
+/// then. R is freed only after L's table has the abort, and the coordinator ends when R's leader has
+/// answered.
 #[test]
 fn an_attempt_is_given_up_after_its_wait_and_then_the_right_range_is_freed() {
     let mut led = led(WAIT);
@@ -604,11 +912,12 @@ fn an_attempt_is_given_up_after_its_wait_and_then_the_right_range_is_freed() {
     led.answers(to, seq, DONE);
     let status = led.status(9);
     let (to, _, seq) = led.one(1, &status);
-    // R's leader still has a change under way: it is asked again at the deadline, and R stays frozen.
+    // R's leader still has a change under way: it is asked again at the deadline, a heartbeat's interval
+    // after the first ask, and R stays frozen.
     led.answers(to, seq, stands(&led.frozen(9, 5), true));
     led.tick();
-    assert!(led.sent(99).is_empty());
-    let (to, _, seq) = led.one(100, &status);
+    assert!(led.sent(19).is_empty());
+    let (to, _, seq) = led.one(20, &status);
     // An answer of an earlier attempt under an old number, and one under this number.
     led.answers(to, seq + 1, stands(&led.frozen(4, 3), false));
     led.answers(to, seq, stands(&led.frozen(9, 5), false));
@@ -628,12 +937,12 @@ fn an_attempt_is_given_up_after_its_wait_and_then_the_right_range_is_freed() {
     let left: Vec<u64> = led.sent(200).iter().map(|sent| sent.0).collect();
     assert_eq!(left, [2, 3]);
     led.answers(2, seq, value(led.frozen(9, 5).encode()));
-    led.answers(3, seq, value(led.frozen(9, 5).encode()));
     // Four ticks are gone, and the first ask was at the first.
-    for _ in 4..WAIT {
+    for tick in 4..WAIT {
         led.tick();
         assert!(led.proposal().is_none(), "nothing before the bound");
-        assert!(led.sent(10_000).is_empty(), "every replica has R frozen");
+        let behind: Vec<u64> = led.sent(tick * 100).iter().map(|sent| sent.0).collect();
+        assert_eq!(behind, [3], "the others have R frozen");
     }
     led.tick();
     let (local, command) = led.proposal().expect("the abort");
@@ -648,8 +957,12 @@ fn an_attempt_is_given_up_after_its_wait_and_then_the_right_range_is_freed() {
     let (again, _) = led.proposal().expect("the core has not taken it");
     assert!(led.steps(local), "the tick wants the same");
     assert!(!led.steps(again), "one is in the log");
+    knows_all_frozen(&led);
     led.tick();
-    assert!(led.proposal().is_none(), "once in a term");
+    assert!(
+        led.proposal().is_none(),
+        "once in a term, and one end alone"
+    );
     assert!(
         led.sent(20_000).is_empty(),
         "R stays frozen until the abort has applied"
@@ -672,6 +985,229 @@ fn an_attempt_is_given_up_after_its_wait_and_then_the_right_range_is_freed() {
     led.answers(1, seq, DONE);
     led.tick();
     assert_eq!(led.attempts(), []);
+}
+
+/// R's leader has said that R is frozen for the attempt at 9, and every replica has.
+fn knows_all_frozen(led: &Led) {
+    let mut state = lock(&led.host.merges.state);
+    let attempt = state.attempts.get_mut(&(led.left.range, 9));
+    let attempt = attempt.expect("L merges");
+    attempt.stands.push(Status {
+        right: led.frozen(9, 5),
+        frozen: true,
+        changing: false,
+        open: false,
+    });
+    attempt.applied = led.left.voters.iter().map(|voter| (*voter, 5)).collect();
+}
+
+/// The `Merge` of the attempt at 9, whose freeze stands at 5 in R's log.
+fn completes(led: &Led) -> Command {
+    let merge = merge::Merge {
+        right: led.frozen(9, 5),
+        begun: 9,
+        right_index: 5,
+    };
+    Entry::Merge(merge).command()
+}
+
+/// L as the attempt at 9 leaves it on this node once its `Merge` has applied.
+fn merged(led: &mut Led) {
+    led.left = merge::merged(&led.left, &led.frozen(9, 5), Rules::ALL);
+    lock(&led.host.descriptors).insert(led.left.range, led.left.clone());
+}
+
+/// **An attempt that is completed.** Two replicas of R are frozen for it, and nothing is proposed until the
+/// third says so too, whichever that is: the one on the node of L's leader counts like any other. At the next
+/// tick L's leader proposes `Merge`, with R as it is frozen. It goes on asking until the core has taken one, and
+/// then every older request is done. From then on it proposes nothing, also after the wait. When the entry
+/// has applied, the attempt is over: nobody is asked for anything, and R is not freed.
+// D-267
+#[test]
+fn an_attempt_is_completed_once_every_replica_has_the_freeze() {
+    for last in [1, 2, 3] {
+        let mut led = led(WAIT);
+        led.merges(9);
+        led.tick();
+        let (to, _, seq) = led.one(0, &Entry::Subsume(led.subsume(9)).command());
+        led.answers(to, seq, DONE);
+        let (to, _, seq) = led.one(1, &led.status(9));
+        led.answers(to, seq, stands(&led.frozen(9, 5), false));
+        led.tick();
+        let seq = led.sent(2)[0].2;
+        for server in [1, 2, 3] {
+            // The last one is frozen for an older attempt, so it says nothing about this one.
+            let begun = if server == last { (4, 3) } else { (9, 5) };
+            led.answers(server, seq, value(led.frozen(begun.0, begun.1).encode()));
+        }
+        led.tick();
+        assert!(
+            led.proposal().is_none(),
+            "{last} has not applied the freeze"
+        );
+        let behind: Vec<u64> = led.sent(200).iter().map(|sent| sent.0).collect();
+        assert_eq!(behind, [last]);
+        led.answers(last, seq, value(led.frozen(9, 5).encode()));
+        led.tick();
+        let (first, command) = led.proposal().expect("`Merge`");
+        assert_eq!(command, completes(&led), "{last}");
+        led.tick();
+        let (again, command) = led.proposal().expect("the core has not taken it");
+        assert_eq!(command, completes(&led), "{last}");
+        assert!(led.sent(10_000).is_empty(), "every replica has R frozen");
+        assert!(led.steps(first), "the tick wants the same");
+        assert!(!led.steps(again), "one is in the log");
+        let expected = TraceEvent::RangeMergeProposed {
+            server: 1,
+            range: led.left.range.get(),
+            right: RIGHT.get(),
+            begun: 9,
+            end: MergeEnd::Merge,
+            index: led.core.last_index(),
+            term: led.core.term(),
+            own_term_applied: true,
+        };
+        assert_eq!(led.ends(), [expected]);
+        for _ in 0..2 * WAIT {
+            led.tick();
+            assert!(led.proposal().is_none(), "an attempt has one end");
+        }
+        assert_eq!(led.attempts(), [9], "it is open until the entry applies");
+        merged(&mut led);
+        led.tick();
+        assert_eq!(led.attempts(), [], "it is over");
+        assert!(led.proposal().is_none());
+        assert!(led.sent(20_000).is_empty(), "R is not freed");
+    }
+}
+
+/// **The coordinator keeps the rules that its node keeps**, and leaves out what a variant leaves out
+/// (`rules_under`). With the voters of the two ranges apart, the request is refused, and an attempt whose R
+/// was read so is given up at once. Not under `MergeDivergentReplicas`: there the request begins an attempt,
+/// and the attempt is completed. While one replica of R has not said that it is frozen, nothing is
+/// proposed. Under `MergeBeforeRightApplied` a majority is enough.
+// D-267
+#[test]
+fn a_coordinator_keeps_the_rules_that_its_node_keeps() {
+    let divergent = RangeVariants::of(&[RangeVariant::MergeDivergentReplicas]);
+    let early = RangeVariants::of(&[RangeVariant::MergeBeforeRightApplied]);
+    let low = RangeVariants::of(&[RangeVariant::MergeTakesLeftGeneration]);
+    let elsewhere = vec![ServerId(1), ServerId(2), ServerId(8)];
+    for variants in [RangeVariants::correct(), divergent, early, low] {
+        let mut led = led(WAIT);
+        led.host.range_variants = variants;
+        let moved = |right: RangeDescriptor| RangeDescriptor {
+            voters: elsewhere.clone(),
+            ..right
+        };
+        let request = Command::RequestMerge { right: RIGHT.get() };
+        asked_of(&led.host, &led.core, led.left.range, 1, request.clone());
+        let look = Command::Lookup {
+            key: Bytes::from_static(b"kz"),
+        };
+        let (_, _, seq) = led.one(0, &look);
+        led.answers(4, seq, value(led.right(RangeState::Live).encode()));
+        let (to, _, seq) = led.one(1, &led.status(NO_ATTEMPT));
+        let live = moved(led.right(RangeState::Live));
+        assert!(led.answers(to, seq, stands(&live, false)).is_some());
+        let (begins, _) = asked_of(&led.host, &led.core, led.left.range, 1, request);
+        assert_eq!(begins, variants == divergent, "{variants}: the request");
+
+        led.merges(9);
+        led.tick();
+        let named = |led: &Led, right: RangeDescriptor, applied: &[u64]| {
+            let mut state = lock(&led.host.merges.state);
+            let attempt = state.attempts.get_mut(&(led.left.range, 9));
+            let attempt = attempt.expect("L merges");
+            attempt.applied = applied.iter().map(|on| (ServerId(*on), 5)).collect();
+            attempt.stands.push(Status {
+                right,
+                frozen: true,
+                changing: false,
+                open: false,
+            });
+        };
+        named(&led, led.frozen(9, 5), &[1, 3]);
+        led.tick();
+        let merges = |led: &Led| led.proposal().map(|(_, command)| command == completes(led));
+        let expected = (variants == early).then_some(true);
+        assert_eq!(merges(&led), expected, "{variants}: a majority");
+
+        led.merges(9);
+        lock(&led.host.merges.state).attempts.clear();
+        led.tick();
+        named(&led, moved(led.frozen(9, 5)), &[1, 2, 8]);
+        led.tick();
+        let (_, command) = led.proposal().expect("an end of the attempt");
+        let gives_up = matches!(command, Command::MergeAbort { .. });
+        assert_eq!(gives_up, variants != divergent, "{variants}: {command:?}");
+    }
+}
+
+/// **A `Merge` that the core has not taken when the wait is over** is not appended any more: the leader gives
+/// the attempt up in its place.
+// D-267
+#[test]
+fn a_merge_that_nobody_has_taken_at_the_bound_gives_way_to_the_abort() {
+    let mut led = led(WAIT);
+    led.merges(9);
+    led.tick();
+    knows_all_frozen(&led);
+    let mut asked = Vec::new();
+    for _ in 1..WAIT {
+        led.tick();
+        let (local, command) = led.proposal().expect("`Merge`");
+        assert_eq!(command, completes(&led));
+        asked.push(local);
+    }
+    led.tick();
+    let (local, command) = led.proposal().expect("the abort");
+    assert!(matches!(command, Command::MergeAbort { .. }), "{command:?}");
+    for late in asked {
+        assert!(!led.steps(late), "the tick wants the abort");
+    }
+    assert!(led.steps(local));
+    assert_eq!(led.ends().len(), 1);
+}
+
+/// **An end that an earlier leader left in the log.** The next one has not applied it, and does not know of it.
+/// Until an entry of its own term has applied it proposes neither end, though it knows that every replica of
+/// R is frozen, and though its wait passes. Once that entry has applied, so has everything below it. If L is
+/// still in the attempt then, no end of it stood there, and the leader proposes one.
+// D-267
+#[test]
+fn a_leader_waits_for_what_an_earlier_one_left_in_the_log() {
+    for ended in [true, false] {
+        for wait in [WAIT, 1] {
+            let mut led = led(wait);
+            let applied = std::mem::replace(&mut led.core, just_elected());
+            led.merges(9);
+            led.tick();
+            knows_all_frozen(&led);
+            for _ in 0..WAIT / 2 {
+                led.tick();
+                assert!(
+                    led.proposal().is_none(),
+                    "its own term's entry is not applied"
+                );
+            }
+            if ended {
+                merged(&mut led);
+            }
+            led.core = applied;
+            led.tick();
+            let next = led.proposal().map(|(_, command)| command);
+            let end = match (ended, wait) {
+                (true, _) => None,
+                (false, WAIT) => Some(completes(&led)),
+                (false, _) => Some(Command::MergeAbort {
+                    right: RIGHT.get(),
+                    begun: 9,
+                }),
+            };
+            assert_eq!(next, end, "ended {ended}, a wait of {wait}");
+        }
+    }
 }
 
 /// **Two attempts of L at once.** The first is over, and the answer that R is free has not come yet, when the
@@ -712,7 +1248,9 @@ fn a_late_answer_to_an_older_attempt_says_nothing_about_a_newer_one() {
                     led.tick();
                     led.proposal()
                 });
-                assert!(led.steps(after_the_wait.expect("the abort").0));
+                let (local, abort) = after_the_wait.expect("the abort");
+                assert!(matches!(abort, Command::MergeAbort { .. }), "{abort:?}");
+                assert!(led.steps(local));
                 lock(&replica).given_up.push(AbortRecord {
                     left: led.left.range.get(),
                     left_start: led.left.start.clone(),
@@ -733,8 +1271,10 @@ fn a_late_answer_to_an_older_attempt_says_nothing_about_a_newer_one() {
             assert!(led.sent(millis).is_empty(), "after {command:?}");
             for (to, _, seq, _) in asked {
                 own.push((to, seq, reply.clone()));
-                // The answer that ends the first attempt comes only once the second stands.
-                if begun == 20 || !last {
+                // The answer of one replica is lost, so the attempt is given up. The answer that ends
+                // the first attempt comes only once the second stands.
+                let lost = command == Command::ProbeReplica && to == 3;
+                if !lost && (begun == 20 || !last) {
                     led.answers(to, seq, reply.clone());
                 }
             }
@@ -769,8 +1309,8 @@ fn a_number_begins_one_attempt_however_late_a_copy_of_the_request_comes() {
             led.answers(to, seq, value(right.encode()));
         }
         let asked = led.sent(millis + 1);
-        let goes_on = |(to, _, seq, _)| led.answers(to, seq, stands(right, false));
-        asked.into_iter().filter_map(goes_on).collect()
+        let go_on = |(to, _, seq, _)| led.told(to, seq, stands(right, false));
+        asked.into_iter().flat_map(go_on).collect()
     };
     for seq in [1, 1, 2] {
         assert_eq!(ask(&led, seq), (false, None));
@@ -820,6 +1360,11 @@ fn a_number_begins_one_attempt_however_late_a_copy_of_the_request_comes() {
     });
     assert!(led.core.first_index() > begun, "the entry has left the log");
     begins_nothing(&led, "a copy after the log has dropped the entry");
+    let before = led.left.clone();
+    merged(&mut led);
+    begins_nothing(&led, "a copy after L has taken R in");
+    led.left = before;
+    led.becomes(led.left.state.clone());
     assert_eq!(ask(&led, 4), (false, None), "it is searched for anew");
     let again = found(&led, &right, 200).pop().expect("R's leader is found");
     assert!(led.steps(again));
@@ -849,6 +1394,22 @@ fn a_number_begins_one_attempt_however_late_a_copy_of_the_request_comes() {
     });
     assert_eq!(led.core.role(), Role::Follower);
     begins_nothing(&led, "a copy after the node has lost its office");
+}
+
+/// **A frozen range that was taken in.** Its core has left the node with the merge, so its leader is no
+/// leader any more, and what it had asked is not asked again.
+// D-267
+#[test]
+fn a_frozen_range_that_was_taken_in_has_nothing_left_to_ask() {
+    let mut led = led(0);
+    frozen_at(&mut led);
+    for _ in 0..=led.host.raft.election_ticks.1 {
+        led.tick();
+    }
+    looks(&led, 0);
+    led.host.ticked(&Cores::new(NodeVariants::correct()));
+    assert!(lock(&led.host.merges.state).thaws.is_empty());
+    assert!(led.sent(10_000).is_empty());
 }
 
 /// A leader that has applied no entry of its own term yet.
@@ -926,6 +1487,12 @@ fn what_waits_for_longer_than_a_tick_is_appended_once() {
         for _ in 0..=WAIT {
             led.tick();
         }
+        let last = lock(&led.host.merges.state).seq;
+        let wants = |number| (led.host.merges).wants(led.left.range, led.core.term(), number);
+        assert!(
+            wants(last) && !wants(last.wrapping_sub(1)),
+            "frozen {frozen}: from the first on"
+        );
         let first = led.core.last_index() + 1;
         let taken = (0..200).position(|_| {
             led.tick();
@@ -959,7 +1526,7 @@ fn a_request_for_what_the_tick_wants_no_more_is_dropped() {
         right_index: 5,
     };
     {
-        // As a coordinator that completes would have asked. Its numbers go past the largest.
+        // As the coordinator asks once every replica has answered. Its numbers go past the largest.
         let mut state = lock(&led.host.merges.state);
         let attempt = state.attempts.get_mut(&(range, 9)).expect("L merges");
         let asks = Asks::with(Some(Asks::with(None, u64::MAX - 1)), 1);

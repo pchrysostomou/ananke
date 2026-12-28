@@ -61,10 +61,25 @@ pub const ANSWERED_WITHIN: Duration = Duration::from_millis(1_500);
 /// are let go for runs that nobody has seen.
 pub const MOST_OFFICES: usize = 5;
 /// The same in [`run_long`]. Seeds 0 to 9,999 have five at most, and 25 at least where an
-/// acknowledged chunk counts for nothing.
+/// acknowledged chunk counts for nothing and a stream is of one office. Where the stream outlives
+/// its office it is 17 at least, on seeds 0 to 999.
 pub const MOST_OFFICES_LONG: usize = 6;
 /// How long R's snapshot streams in [`run_long`], at least: ten windows of check quorum.
 pub const LONG_STREAM: Duration = Duration::from_secs(1);
+/// How long each operation of its disk takes on the node that is left, in the runs with a slow disk
+/// there ([`run_slow_disk`]), and how long after the loss a client has its first answer to a write
+/// there, at most: one pair for each seed, in turn. The longest of seeds 0 to 999 took 2.6 s, 5.6 s
+/// and 19.7 s.
+///
+/// At 30 ms the node cannot lead at all. An office's first entry is on the disk after 114 ms, and
+/// check quorum asks after 100 ms who has answered. A whole range has another server that leads.
+pub const SLOW_DISKS: [(Duration, Duration); 3] = [
+    (Duration::from_millis(5), Duration::from_secs(5)),
+    (Duration::from_millis(10), Duration::from_secs(12)),
+    (Duration::from_millis(20), Duration::from_secs(35)),
+];
+/// The disk of 30 ms an operation, on which only a whole range serves.
+pub const SLOWEST_DISK: Duration = Duration::from_millis(30);
 /// How long the second candidate has `x` alone.
 const APART: Duration = Duration::from_millis(1_500);
 
@@ -88,6 +103,9 @@ pub struct Stood {
     pub stays: u64,
     /// R's leader before, which crashed: its store was lost, or it stands second.
     pub crashed: u64,
+    /// Whether the driver took the store of the one that crashed. Every other store is the run's
+    /// to keep: nothing is wrong with any disk here but what a crash tears.
+    pub taken: bool,
     /// The right half's id.
     pub right: u64,
     /// The place among the records of the crash.
@@ -103,13 +121,59 @@ fn on(record: &TraceRecord, node: u64) -> bool {
 }
 
 impl Stood {
-    /// Every check of the run, to its end.
+    /// Every check of the run, to its end, and that no server gave a store up that the driver left
+    /// alone. A server that comes back without its ranges makes these runs show nothing.
     ///
     /// # Errors
     ///
     /// The first violation, with the seed.
+    // D-266: a crash alone never costs a store.
     pub fn check(&self) -> Result<(), String> {
-        checked(self.seed, &self.records)
+        checked(self.seed, &self.records)?;
+        for record in &self.records {
+            if let TraceEvent::RaftRefused { server, reason } = &record.event
+                && !(self.taken && *server == self.crashed)
+            {
+                let seed = self.seed;
+                return Err(format!(
+                    "seed {seed}: a crash cost server {server} its store: {reason}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The moment that the first night of ananke#422 found, on the node that crashed. The last
+    /// record of a memtable had no sync yet when its table was written. The flush synced the log
+    /// through it before the manifest named it, and the crash came before another sync. The
+    /// number of that record, or `None` where the crash met another moment. A correct server
+    /// writes without a sync only where it ends the record of an open split
+    /// (`open_splits::close`), so it is the end of a split.
+    // D-266: the log is synced through what a manifest names as flushed.
+    #[must_use]
+    pub fn flushed_the_end_of_a_split(&self) -> Option<u64> {
+        let before = self.records[..self.from].iter();
+        let before = before.filter(|record| on(record, self.crashed));
+        let before: Vec<_> = before.map(|record| &record.event).collect();
+        // Through which record the log is synced after the first `count` events.
+        let synced = |count: usize| {
+            let mut last = before[..count].iter().rev();
+            last.find_map(|event| match event {
+                TraceEvent::WalSynced { up_to, .. } => Some(*up_to),
+                _ => None,
+            })
+        };
+        let named = |event: &TraceEvent| match event {
+            TraceEvent::ManifestWritten { flushed_seq, .. } => Some(*flushed_seq),
+            _ => None,
+        };
+        let end = before.iter().rev().find_map(|event| named(event))?;
+        let manifest = before.iter().position(|event| named(event) == Some(end))?;
+        let table = before[..manifest].iter().rposition(
+            |event| matches!(event, TraceEvent::SstWritten { max_seq, .. } if *max_seq == end),
+        )?;
+        let own = synced(table) < Some(end) && synced(manifest) == Some(end);
+        (own && synced(before.len()) == Some(end)).then_some(end)
     }
 
     /// That `x`'s P passed the split by a snapshot, and that `x` had nothing of R but what a
@@ -169,25 +233,37 @@ impl Stood {
         self.leaders().iter().filter(|led| led.2 <= served).count()
     }
 
-    /// The stream that gave R its second replica since the crash: how long it took from its first
-    /// chunk to the replica, and how often a server took office in R meanwhile. `None` where no
-    /// snapshot of R was installed.
+    /// For how long the stream that gave R its second replica since the crash went on in one office,
+    /// the one in which it ended: from its opening to the replica, or from the last time that a
+    /// server took office in R, if that came later. `None` where no snapshot of R was installed.
     #[must_use]
-    pub fn second_copy(&self) -> Option<(Duration, usize)> {
+    pub fn second_copy(&self) -> Option<Duration> {
         let since = &self.records[self.from..];
-        let made = since.iter().position(|record| {
-            matches!(record.event, TraceEvent::RangeCreated { range, cause: RangeCause::Snapshot, .. }
-                if range == self.right)
-        })?;
+        let made = self.second_made()?;
         let at = u64::from(since[made].node?.get());
-        let opened = since[..made].iter().rposition(|record| {
+        let opened = since[..made].iter().rfind(|record| {
             matches!(record.event, TraceEvent::RaftSnapshotStreams { range, to, .. }
                 if (range, to) == (self.right, at))
         })?;
-        let (from, to) = (self.after(&since[opened]), self.after(&since[made]));
+        let (from, to) = (self.after(opened), self.after(&since[made]));
         let leaders = self.leaders();
-        let meanwhile = leaders.iter().filter(|led| led.2 > from && led.2 < to);
-        Some((to - from, meanwhile.count()))
+        let offices = leaders.iter().map(|led| led.2).filter(|led| *led < to);
+        Some(to - offices.fold(from, Duration::max))
+    }
+
+    /// How long after the crash the second replica of R was made by a snapshot.
+    #[must_use]
+    pub fn copied(&self) -> Option<Duration> {
+        let made = self.second_made()?;
+        Some(self.after(&self.records[self.from + made]))
+    }
+
+    /// The place of that replica's creation among the records since the crash.
+    fn second_made(&self) -> Option<usize> {
+        self.records[self.from..].iter().position(|record| {
+            matches!(record.event, TraceEvent::RangeCreated { range, cause: RangeCause::Snapshot, .. }
+                if range == self.right)
+        })
     }
 
     /// The votes that `x` gave in R since the crash: for whom, the term, and whether `x` had a
@@ -289,7 +365,8 @@ fn led_by_one_of_two(sim: &Sim, right: u64) -> Option<u64> {
 /// The start of the shape was not built. The message names the seed.
 #[must_use]
 pub fn run_lost_and_behind(seed: u64, variants: RangeVariants) -> Stood {
-    lost_and_behind(seed, variants, Shape::Vote)
+    let correct = NodeVariants::correct();
+    lost_and_behind(seed, variants, correct, Shape::Vote, None, Store::Lost)
 }
 
 /// [`run_lost_and_behind`] with an R so long that its snapshot streams for tens of the windows in
@@ -299,13 +376,59 @@ pub fn run_lost_and_behind(seed: u64, variants: RangeVariants) -> Stood {
 ///
 /// The start of the shape was not built. The message names the seed.
 #[must_use]
-pub fn run_long(seed: u64, raft: Variants) -> Stood {
-    lost_and_behind(seed, RangeVariants::correct(), Shape::Long(raft))
+pub fn run_long(seed: u64, raft: Variants, nodes: NodeVariants) -> Stood {
+    let correct = RangeVariants::correct();
+    let long = Shape::Long(raft);
+    lost_and_behind(seed, correct, nodes, long, None, Store::Lost)
 }
 
-fn lost_and_behind(seed: u64, variants: RangeVariants, of: Shape) -> Stood {
-    let correct = NodeVariants::correct();
-    let shape = prefix(seed, variants, correct, of);
+/// [`run_lost_and_behind`] where each operation of the disk of the node that is left takes `disk`
+/// from the loss on, for `lasts`. So its take of R, which its followers need before the first chunk,
+/// can last for several of the windows in which a leader has to hear a majority. So can the opening
+/// of a stream, and reading one chunk can take most of a window. No office is sure to see a chunk
+/// acknowledged.
+///
+/// # Panics
+///
+/// The start of the shape was not built. The message names the seed.
+#[must_use]
+pub fn run_slow_disk(seed: u64, nodes: NodeVariants, disk: Duration, lasts: Duration) -> Stood {
+    let correct = RangeVariants::correct();
+    let slow = Some((disk, lasts));
+    lost_and_behind(seed, correct, nodes, Shape::Vote, slow, Store::Lost)
+}
+
+/// [`run_slow_disk`] for [`AFTER_THE_LOSS`], where the node that crashed comes back on its own store.
+/// R has two copies from the start then: what a disk of that speed lets a whole range do.
+///
+/// # Panics
+///
+/// The start of the shape was not built. The message names the seed.
+#[must_use]
+pub fn run_slow_disk_whole(seed: u64, disk: Duration) -> Stood {
+    let (ranges, nodes) = (RangeVariants::correct(), NodeVariants::correct());
+    let slow = Some((disk, AFTER_THE_LOSS));
+    lost_and_behind(seed, ranges, nodes, Shape::Vote, slow, Store::Kept)
+}
+
+/// What the node that crashed comes back on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Store {
+    /// An empty store: its own is marked as lost.
+    Lost,
+    /// Its own.
+    Kept,
+}
+
+fn lost_and_behind(
+    seed: u64,
+    variants: RangeVariants,
+    of_nodes: NodeVariants,
+    of: Shape,
+    slow: Option<(Duration, Duration)>,
+    store: Store,
+) -> Stood {
+    let shape = prefix(seed, variants, of_nodes, of);
     let Prefix {
         mut sim,
         nodes,
@@ -319,26 +442,43 @@ fn lost_and_behind(seed: u64, variants: RangeVariants, of: Shape) -> Stood {
     let at = node(&nodes, lost);
     sim.crash(at);
     sim.heal();
+    if let Some((disk, _)) = slow {
+        sim.set_disk_delay(node(&nodes, left(x, lost)), disk, disk);
+    }
     sim.restart(at);
     let env = sim.env(at);
     env.clone().spawn("node", async move {
-        let config = server_config_with(lost, variants, correct, of);
-        mark_store_lost(&env, &config.engine.dir, "lost by the run")
-            .await
-            .expect("the mark is written");
+        let config = server_config_with(lost, variants, of_nodes, of);
+        if store == Store::Lost {
+            mark_store_lost(&env, &config.engine.dir, "lost by the run")
+                .await
+                .expect("the mark is written");
+        }
         let _ = ananke_shard::server::run(env, config).await;
     });
-    sim.run_for(AFTER_THE_LOSS);
-    stood(&sim, report, (lost, right, from), x)
+    sim.run_for(slow.map_or(AFTER_THE_LOSS, |(_, lasts)| lasts));
+    stood(&sim, report, (lost, right, from), x, true)
 }
 
-fn stood(sim: &Sim, report: Report, (crashed, right, from): (u64, u64, usize), x: u64) -> Stood {
-    let stays = (1..NODES).find(|id| *id != x && *id != crashed);
+/// The one of R's three voters that is neither `a` nor `b`.
+fn left(a: u64, b: u64) -> u64 {
+    let left = (1..NODES).find(|id| *id != a && *id != b);
+    left.expect("three nodes had P")
+}
+
+fn stood(
+    sim: &Sim,
+    report: Report,
+    (crashed, right, from): (u64, u64, usize),
+    x: u64,
+    taken: bool,
+) -> Stood {
     Stood {
         seed: report.seed,
         x,
-        stays: stays.expect("three nodes had P"),
+        stays: left(x, crashed),
         crashed,
+        taken,
         right,
         from,
         records: sim.trace(),
@@ -427,5 +567,44 @@ pub fn run_two_candidates(seed: u64, variants: RangeVariants, between: Between) 
     sim.heal();
     sim.run_for(SETTLE);
     debug_assert_ne!(right, PARENT);
-    stood(&sim, report, (second, right, from), x)
+    stood(&sim, report, (second, right, from), x, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stream that gave R its second replica is measured in the office in which it ended. If a
+    /// server takes office in R in the middle of it, what came behind that is the measure. An
+    /// office of another range changes nothing, and neither does one that begins when the replica
+    /// is there.
+    // D-270, D-049
+    #[test]
+    fn a_stream_is_measured_in_the_office_in_which_it_ends() {
+        let run = run_long(0, Variants::correct(), NodeVariants::correct());
+        let took = run.second_copy().expect("a stream gives R its second copy");
+        let made = run.from + run.second_made().expect("R has a second copy");
+        let ended = run.after(&run.records[made]);
+        let with_an_office = |place: usize, range: u64| {
+            let mut run = run.clone();
+            let mut led = run.records[place].clone();
+            led.event = TraceEvent::RaftLeader {
+                server: run.stays,
+                range,
+                term: u64::MAX,
+                last_index: 0,
+            };
+            run.records.insert(place, led);
+            run.second_copy()
+        };
+        let inside = run.records[..made]
+            .iter()
+            .rposition(|record| run.after(record) + took / 2 <= ended)
+            .expect("records stand inside the stream");
+        let left = ended - run.after(&run.records[inside]);
+        assert!(took / 2 <= left && left < took, "{left:?} of {took:?}");
+        assert_eq!(with_an_office(inside, run.right), Some(left));
+        assert_eq!(with_an_office(inside, run.right + 1), Some(took));
+        assert_eq!(with_an_office(made + 1, run.right), Some(took));
+    }
 }

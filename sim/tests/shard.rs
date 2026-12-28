@@ -33,6 +33,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
+use ananke_sim::raft::slow_clock::few_went_on;
 use ananke_sim::shard::moves::Kind;
 use ananke_sim::shard::reached::{Phase, Reached};
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
@@ -46,6 +47,9 @@ use ananke_sim::{
 struct Seen {
     /// The seed (PROPOSED D-135: the reordered seeds are printed).
     seed: u64,
+    /// How much longer the run went on (`raft::Report::went_on`).
+    // D-268
+    went_on: Duration,
     /// What the run's moves came to, and what their operators saw.
     // D-239
     moves: shard::moves::Figures,
@@ -374,6 +378,7 @@ fn seen_of(seed: u64) -> Seen {
         raft::RIGHT_HALF_ARRIVAL,
     );
     Seen {
+        went_on: checked.went_on,
         judged: invariants::judged(report.records()),
         uniform: checked.uniform(),
         drift_exceeded: report.schedule.drift_exceeded(),
@@ -887,6 +892,10 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
             println!("shard: red: {why}");
         }
     }
+    // D-268
+    let went_on = seen.iter().filter(|s| !s.went_on.is_zero());
+    let went_on = went_on.map(|s| (s.seed, s.went_on)).collect();
+    few_went_on("shard", seeds(), &went_on);
     print_moves(&seen);
     print_reached(&seen);
     let count = seen.len();
@@ -1770,14 +1779,14 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
         );
         println!("shard: ClientIgnoresMismatch on seed {seed}: {why:?}");
     }
-    // D-262: the two pins before these, as they were found.
+    // D-262, D-270: the two pins before these, as they were found.
     for (seed, words) in [(12, NO_WRITE_COMPLETED), (137, LATER_THAN_THE_BOUND)] {
         let ignores = before_names().1.with(RangeVariant::ClientIgnoresMismatch);
         let found = shard::run_to_the_end_with(
             seed,
             shard::Schedule::without_moves(seed),
             Variants::default(),
-            NodeVariants::correct(),
+            before_offices(),
             ignores,
         );
         assert!(found.checked.uniform(), "seed {seed}");
@@ -2994,6 +3003,84 @@ fn pinned(seed: u64) -> shard::Report {
     )
 }
 
+/// Seed 577 on the plain schedule (issue #401). Node 1 has lost its store. Range 44, which has the
+/// key `k02`, was split from range 2, and node 3 has no replica of it yet, because it has not
+/// applied the split. Node 2 leads range 44 and can commit nothing there until node 3 has that
+/// replica, and it gets it only once range 2 has a leader again. Only node 2 can win range 2, since
+/// node 3 asks for votes with a log that is too short, and its clock runs at a quarter of the true
+/// rate. It stands three times, since the network drops a message of the first two elections. When
+/// two seconds are over `k02` has no write. The run goes on for two steps, until none of the
+/// range's keys is late, and passes. Range 2 gets its first write since the heal later still. No
+/// reading asks for that one, so the run does not wait for it.
+///
+/// That is the node on which a stream of a snapshot ends with its leader's office
+/// ([`before_offices`]). Where it goes on, this seed's schedule is another one: node 2 wins range 2
+/// at its first try after the heal, and the run passes without any more time.
+// D-268, D-270
+#[test]
+fn seed_577_a_range_that_only_a_slow_clock_can_win_gets_the_time_of_that_clock() {
+    let now = pinned(577);
+    assert_eq!((now.check(), now.checked.went_on), (Ok(()), Duration::ZERO));
+    let report = pinned_before_offices(577, as_it_stands());
+    let checked = &report.checked;
+    let after_the_heal = |at: Instant| at.checked_duration_since(checked.last_heal);
+    let first = checked.time_to_write_after_heal_of(b"k02");
+    let mut replicas = Vec::new();
+    let mut roles = Vec::new();
+    let mut stands = Vec::new();
+    let mut won = Vec::new();
+    for record in &checked.records {
+        match &record.event {
+            TraceEvent::RangeCreated { range: 44, .. } => {
+                let node = record.node.expect("a node makes it").get();
+                replicas.push((node, after_the_heal(record.at)));
+            }
+            TraceEvent::RaftTerm {
+                server: 2,
+                range: 44,
+                role,
+                ..
+            } => roles.push((*role, after_the_heal(record.at))),
+            TraceEvent::RaftTerm {
+                server: 2,
+                range: 2,
+                role: "pre-candidate",
+                ..
+            } => stands.extend(after_the_heal(record.at)),
+            TraceEvent::RaftLeader {
+                server, range: 2, ..
+            } => won.extend(after_the_heal(record.at).map(|at| (*server, at))),
+            _ => {}
+        }
+    }
+    let ended = after_the_heal(checked.ended).expect("a run ends after its last heal");
+    println!(
+        "seed 577: the last heal at {:?}, the first write to k02 {first:?} after it, the run went on for {:?} \
+         and ended {ended:?} after it; replicas of range 44: {replicas:?}; node 2 in it: {roles:?}; node 2 \
+         stands for range 2 after the heal: {stands:?}; who wins it: {won:?}",
+        checked.last_heal, checked.went_on
+    );
+    assert_eq!(report.check(), Ok(()));
+    let over = raft::election_max() * raft::LIVENESS_TIMEOUTS;
+    let first = first.expect("k02 is written");
+    assert!(first > over);
+    assert_eq!(checked.went_on, raft::election_max() * 2);
+    // Node 2 leads range 44 over all of the two seconds, and node 3 gets its replica after them.
+    assert!(matches!(roles.last(), Some(("leader", None))), "{roles:?}");
+    let made: Vec<Duration> = (replicas.iter())
+        .filter(|(node, _)| *node == 3)
+        .map(|(_, at)| at.expect("not before the heal"))
+        .collect();
+    assert_eq!(made.len(), 1);
+    assert!(over < made[0] && made[0] < first);
+    // It gets it from the third election of node 2 in range 2, the first that anybody wins there.
+    assert_eq!(stands.len(), 3);
+    assert_eq!(won.len(), 1);
+    let (winner, at) = won[0];
+    assert_eq!(winner, 2);
+    assert!(stands[2] < at && at < made[0] && first < ended);
+}
+
 /// A pin's run under the three sets, on the schedule it was found on.
 // PROPOSED(D-131)
 fn pinned_of(
@@ -3075,6 +3162,19 @@ fn before_names() -> Sets {
 // D-252
 fn pinned_with(seed: u64, (cores, range): Sets) -> shard::Report {
     pinned_of(seed, cores, NodeVariants::correct(), range)
+}
+
+/// The node on which a pin's seed was found, where a later rule for the stream of a snapshot took the
+/// situation away: a stream ends there with the office of its leader. All else is as it stands.
+// D-270
+fn before_offices() -> NodeVariants {
+    NodeVariants::of(&[NodeVariant::StreamOfOneOffice])
+}
+
+/// [`pinned_with`] on that node. A pin that still has its situation without it does not use this.
+// D-270
+fn pinned_before_offices(seed: u64, (cores, range): Sets) -> shard::Report {
+    pinned_of(seed, cores, before_offices(), range)
 }
 
 /// D-195: the node set a pin's seed was found on: a node with no replica of a range drops a
@@ -3351,12 +3451,14 @@ fn a_right_half_installed_before_its_parent(report: &shard::Report) -> bool {
 ///
 /// **Re-audited under D-252**: that run refuses two stores again, node 2's and then node 1's, and
 /// installs no right half on either before the range that it was split from. Other seeds do as
-/// things stand, 153 of the first thousand. Seed 19 is the first of them. It is asserted beside, and
+/// things stand, 164 of the first thousand. Seed 11 is the first of them. It is asserted beside, and
 /// it passes every check: the install of the range takes no key of the right half beside it. Seed 2
-/// was the first until D-262 moved it. It has the situation as it was found, and not as things stand.
+/// was the first until D-262 moved it, and seed 19 until D-270 did. Both have the situation as they
+/// were found, and not as things stand.
 // D-195: run as found; the situation asserted absent from the correct node's run.
 // D-252: and asserted of seed 2 as things stand.
 // D-262: of seed 19, and of seed 2 as it was found.
+// D-270: of seed 11, and of seeds 2 and 19 as they were found.
 #[test]
 fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
     let report = pinned_as_found(41);
@@ -3369,9 +3471,12 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
         "a right half installed on a refused node before the range it was split from",
         a_right_half_installed_before_its_parent,
     );
-    // D-252, D-262: the situation as things stand, and on the seed before as it was found.
-    for (seed, sets) in [(2, before_names()), (19, as_it_stands())] {
-        let has_it = pinned_with(seed, sets);
+    // D-252, D-262, D-270: the situation as things stand, and on the seed before as it was found.
+    for (seed, has_it) in [
+        (2, pinned_before_offices(2, before_names())),
+        (19, pinned_before_offices(19, as_it_stands())),
+        (11, pinned(11)),
+    ] {
         assert!(
             a_right_half_installed_before_its_parent(&has_it),
             "seed {seed} installs no right half on a refused node before the range it was split \
@@ -3379,13 +3484,15 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
         );
         has_it.check().unwrap();
     }
-    let moved = pinned(2);
-    moved.check().unwrap();
-    assert!(
-        !a_right_half_installed_before_its_parent(&moved),
-        "seed 2 installs a right half on a refused node before the range it was split from again: \
-         run the pin there (CONTRIBUTING.md)"
-    );
+    for seed in [2, 19] {
+        let moved = pinned(seed);
+        moved.check().unwrap();
+        assert!(
+            !a_right_half_installed_before_its_parent(&moved),
+            "seed {seed} installs a right half on a refused node before the range it was split from \
+             again: run the pin there (CONTRIBUTING.md)"
+        );
+    }
     report.check().unwrap();
     let refused = report.refusals();
     assert_eq!(refused.len(), 2, "two stores refused: {refused:?}");
@@ -3442,7 +3549,12 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
 #[test]
 fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
     for seed in [128, 643, 986] {
-        let report = pinned_with(seed, before_names());
+        // D-270: seed 128 as it was found, on the node of its time.
+        let report = if seed == 128 {
+            pinned_before_offices(seed, before_names())
+        } else {
+            pinned_with(seed, before_names())
+        };
         report.check().unwrap();
         // D-252: two on seed 128, and nobody is elected to lead after the second.
         let refused: Vec<u64> = report.refusals().iter().map(|refusal| refusal.0).collect();
@@ -3482,12 +3594,16 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
         )
         .check()
         .unwrap_or_else(|why| panic!("seed {seed} has a read to keep again: {why}"));
-        // D-262: as things stand.
+        // D-262, D-270: as things stand. Seed 128 left such a read under D-262, and it does not since a
+        // stream outlives its leader's office.
+        if seed == 128 {
+            let before = pinned_before_offices(seed, as_it_stands());
+            assert!(leaves_a_read_no_round_can_confirm(&before), "seed 128");
+        }
         let now = pinned(seed);
         now.check().unwrap();
-        assert_eq!(
-            leaves_a_read_no_round_can_confirm(&now),
-            seed == 128,
+        assert!(
+            !leaves_a_read_no_round_can_confirm(&now),
             "seed {seed}: a read that no round can confirm, as things stand: re-audit the pin \
              (CONTRIBUTING.md)"
         );
@@ -4673,8 +4789,8 @@ fn a_restart_restates_a_quarantine_taken_at_a_split(
 /// **D-249 and D-251 move seed 546** (D-250 alone leaves it): node 3's store is refused there still
 /// and its right halves take the quarantine, and the chain ends after two links. So it runs as it was
 /// found too ([`before_d249`]). A chain of three is asserted absent from both seeds as things stand.
-/// The lowest of the first thousand with the whole mechanism now is 516, on node 2, and 792 has it
-/// too (D-252).
+/// The lowest of the first thousand with the whole mechanism was then 516, on node 2, and 792 had it
+/// too (D-252). Seeds 300 and 516 run as they were found on the node of their time too (D-270).
 // D-130
 // PROPOSED(D-127): re-pinned from seed 9, whose schedule D-127 moved.
 // D-225: re-pinned from seed 68, and on the correct node again.
@@ -4685,28 +4801,30 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
         (
             300,
             before_d231(),
+            before_offices(),
             2,
             [(2, 35, 112), (35, 19, 214), (19, 20, 245)],
         ),
         (
             546,
             before_d249(),
+            NodeVariants::correct(),
             3,
             [(2, 27, 61), (27, 11, 89), (11, 12, 105)],
         ),
         (
             516,
             before_names(),
+            before_offices(),
             2,
             [(2, 19, 75), (19, 20, 88), (20, 21, 103)],
         ),
     ];
-    for (seed, sets, node, chain) in found {
-        a_chain_of_splits_carries_a_quarantine_down(seed, sets, node, chain);
-        // D-231, D-252: the situation, absent from the correct node's run as it stands.
-        assert!(
-            chains_of_quarantined_right_halves(&pinned_with(seed, sets)).contains(&(node, chain))
-        );
+    for (seed, sets, on, node, chain) in found {
+        a_chain_of_splits_carries_a_quarantine_down(seed, sets, on, node, chain);
+        // D-231, D-252, D-270: the situation, absent from the correct node's run as it stands.
+        let was = pinned_of(seed, sets.0, on, sets.1);
+        assert!(chains_of_quarantined_right_halves(&was).contains(&(node, chain)));
         let now = pinned(seed);
         now.check().unwrap();
         // D-262: seed 516 has such chains still, on a run that refuses two stores and not one.
@@ -4724,7 +4842,8 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
     }
     // D-262: the only seed of the first thousand with the whole mechanism as things stand.
     let chain = [(2, 3, 139), (3, 4, 166), (4, 59, 195)];
-    a_chain_of_splits_carries_a_quarantine_down(262, as_it_stands(), 2, chain);
+    let node = NodeVariants::correct();
+    a_chain_of_splits_carries_a_quarantine_down(262, as_it_stands(), node, 2, chain);
 }
 
 /// One link of a chain of splits: the parent, the right half that the split makes, and its index.
@@ -4757,6 +4876,7 @@ fn chains_of_quarantined_right_halves(report: &shard::Report) -> Vec<(u64, [Link
 fn a_chain_of_splits_carries_a_quarantine_down(
     seed: u64,
     (cores, range): Sets,
+    on: NodeVariants,
     node: u64,
     chain: [Link; 3],
 ) {
@@ -4774,7 +4894,7 @@ fn a_chain_of_splits_carries_a_quarantine_down(
         matches!(record.event, TraceEvent::RaftVote { server, range, granted: true, .. }
             if server == node && range == right)
     };
-    let correct = pinned_of(seed, cores, NodeVariants::correct(), range);
+    let correct = pinned_of(seed, cores, on, range);
     correct.check().unwrap();
     let records = correct.records();
     assert_eq!(correct.refusals().len(), 1, "one store refused");
@@ -4866,7 +4986,7 @@ fn a_chain_of_splits_carries_a_quarantine_down(
     let variant = pinned_of(
         seed,
         cores,
-        NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
+        on.with(NodeVariant::SplitLeavesQuarantineBehind),
         range,
     );
     caught_by_its_vote(&variant, node, chain[0].1);
@@ -5878,10 +5998,12 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
 // D-231: run as found, and seed 0 on the correct node.
 #[test]
 fn seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
-    a_retry_refused_once_the_refill_lands_takes_no_effect(156, before_d231());
-    a_retry_refused_once_the_refill_lands_takes_no_effect(0, before_d249());
+    let node = NodeVariants::correct();
+    a_retry_refused_once_the_refill_lands_takes_no_effect(156, before_d231(), node);
+    a_retry_refused_once_the_refill_lands_takes_no_effect(0, before_d249(), node);
     // D-262: none of the first thousand seeds has the mechanism as things stand. The lowest until then.
-    a_retry_refused_once_the_refill_lands_takes_no_effect(228, before_names());
+    // D-270: on the node of its time.
+    a_retry_refused_once_the_refill_lands_takes_no_effect(228, before_names(), before_offices());
     // D-231, D-252, D-262: the situation, absent from the variant's runs as they stand.
     for seed in [156, 0, 228] {
         let now = shard::run_without_moves(
@@ -5902,8 +6024,12 @@ fn seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
 
 /// The mechanism of seed 156's pin, on `seed` with these sets.
 // PROPOSED(D-137)
-fn a_retry_refused_once_the_refill_lands_takes_no_effect(seed: u64, (cores, found): Sets) {
-    let on = |range| shard::run_without_moves(seed, cores, NodeVariants::correct(), range);
+fn a_retry_refused_once_the_refill_lands_takes_no_effect(
+    seed: u64,
+    (cores, found): Sets,
+    node: NodeVariants,
+) {
+    let on = |range| shard::run_without_moves(seed, cores, node, range);
     let report = on(found.with(RangeVariant::RefusedAfterRefill));
     let asked = report.retries_asked();
     let retried = asked
@@ -6633,7 +6759,9 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         "node 1's placeholder sends node 4 a rejection of range 28 again: run the pin there (CONTRIBUTING.md)"
     );
     // D-262: seed 647 as it was found, and the one seed of the first thousand as things stand.
-    a_rejection_sent_back_ends_the_reads_that_wait(647, before_names().1, (2, 5, 51));
+    // D-270: on the node of its time.
+    let node = before_offices();
+    a_rejection_sent_back_ends_the_reads_that_wait(647, node, before_names().1, (2, 5, 51));
     assert!(
         first(
             moved_plainly(647, NodeVariants::correct(), RangeVariants::correct()).records(),
@@ -6643,7 +6771,8 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         .is_none(),
         "a placeholder of seed 647 sends a rejection back again: run the pin there (CONTRIBUTING.md)"
     );
-    a_rejection_sent_back_ends_the_reads_that_wait(880, RangeVariants::correct(), (3, 4, 2));
+    let (node, ranges) = (NodeVariants::correct(), RangeVariants::correct());
+    a_rejection_sent_back_ends_the_reads_that_wait(880, node, ranges, (3, 4, 2));
 }
 
 /// A run with these sets, on the schedule whose only move is the plain one.
@@ -6664,10 +6793,11 @@ fn moved_plainly(seed: u64, node: NodeVariants, range: RangeVariants) -> shard::
 // D-180, D-252
 fn a_rejection_sent_back_ends_the_reads_that_wait(
     seed: u64,
+    node: NodeVariants,
     ranges: RangeVariants,
     (holder, leader, range): (u64, u64, u64),
 ) {
-    let report = moved_plainly(seed, NodeVariants::correct(), ranges);
+    let report = moved_plainly(seed, node, ranges);
     report.check().unwrap();
     let records = report.records();
     let returned = records
@@ -6715,7 +6845,7 @@ fn a_rejection_sent_back_ends_the_reads_that_wait(
     );
     let why = moved_plainly(
         seed,
-        NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]),
+        node.with(NodeVariant::PlaceholderRefusalDropped),
         ranges,
     )
     .check()
@@ -6752,15 +6882,16 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
     const NEW: u64 = 27;
     /// Range 36's first key, where its node asks the meta range about it.
     const OLD_KEY: &[u8] = b"k02";
-    let ran = |range| {
+    let on = |node, range| {
         shard::run_with(
             SEED,
             shard::Schedule::moving_plainly(SEED),
             Variants::default(),
-            NodeVariants::correct(),
+            node,
             range,
         )
     };
+    let ran = |range| on(NodeVariants::correct(), range);
     let refused = |event: &TraceEvent| {
         matches!(event, TraceEvent::RaftSnapshotStartOver { server: NODE, range: NEW, reason, .. }
             if *reason == StartOver::Overlaps)
@@ -6796,9 +6927,12 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
     };
     let committed = |event: &TraceEvent| matches!(event, TraceEvent::RaftCommit { range: NEW, .. });
 
-    // D-262: both runs as they were found.
+    // D-262, D-270: both runs as they were found, on the node of their time.
     let waits = RangeVariants::of(&[RangeVariant::ReplicaInTheWayWaits]);
-    let found = ran(waits.with(RangeVariant::OpenSplitsUnnamed));
+    let found = on(
+        before_offices(),
+        waits.with(RangeVariant::OpenSplitsUnnamed),
+    );
     let why = found.check().unwrap_err();
     assert!(
         why.contains("no client write to k07 completed after the last heal"),
@@ -6855,7 +6989,7 @@ fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
     });
     ran(RangeVariants::correct()).check().unwrap();
 
-    let now = ran(before_names().1);
+    let now = on(before_offices(), before_names().1);
     now.check().unwrap();
     let records = now.records();
     let after = |from: usize, what: &str, is: &dyn Fn(&TraceRecord) -> bool| {

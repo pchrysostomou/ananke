@@ -41,7 +41,7 @@ const LEAVES: Duration = Duration::from_micros(10_540);
 /// that the change is under way: the core hears of the apply in a step of its own, which waits while
 /// what an earlier step wrote is not durable. Asked every millisecond on 1,000 seeds, a node said so
 /// in 9 answers, for up to 2.51 ms (52130205894). The bound is half as long again.
-// PROPOSED(D-NNN)
+// D-269
 const TELLS: Duration = Duration::from_micros(3_770);
 
 /// One answer of a node.
@@ -161,7 +161,7 @@ pub(super) struct Replica {
     leads: bool,
     quarantined: bool,
     /// The generation of the last descriptor that it has applied, and its voters.
-    // PROPOSED(D-NNN)
+    // D-269
     generation: u64,
     described: Vec<u64>,
     live: bool,
@@ -169,7 +169,7 @@ pub(super) struct Replica {
     accepted: bool,
     joint: bool,
     /// The voters that the change it has taken on, or the joint configuration, leads to.
-    // PROPOSED(D-NNN)
+    // D-269
     leads_to: Vec<u64>,
     /// The index of the configuration in force, and its voters.
     configured_at: u64,
@@ -177,7 +177,7 @@ pub(super) struct Replica {
     commit: u64,
     applied: u64,
     /// When it applied the configuration in force, and so the last one of a change.
-    // PROPOSED(D-NNN)
+    // D-269
     over: Option<Instant>,
     /// The last index of the snapshot that it has. A start takes no more than that as committed,
     /// so a replica can say that a change is under way until its leader has told it of a commit.
@@ -320,7 +320,7 @@ impl Replica {
     /// The voter that leaves and the one that comes, where this replica leads a change of one voter
     /// for another. The last configuration no longer names the one that left, and the descriptor
     /// does until it is applied.
-    // PROPOSED(D-NNN)
+    // D-269
     fn swaps(&self) -> Option<(ServerId, ServerId)> {
         let only = |of: &[u64], but: &[u64]| {
             let rest: Vec<u64> = of.iter().copied().filter(|id| !but.contains(id)).collect();

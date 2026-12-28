@@ -10,6 +10,8 @@
 //!
 //! 1. [`may_stand`], the server's: a replica reads its own record of a write before its span. A
 //!    copy of a write that it proposed gets the original's one answer or none, and no refusal.
+//!    An entry that applied with no effect leaves the record, unless its refusal is final
+//!    ([`is_final`]): the client goes again under the same number then, and would hear nothing.
 //! 2. [`counts`], the client's: a refusal counts only if it comes from the server that the
 //!    request's last send went to, and is about the range that this send named.
 //! 3. [`Sends::all_went_to`], the client's: a write takes a new number only if every send of the
@@ -23,6 +25,7 @@
 use ananke_raft::apply::Command;
 use ananke_raft::client::Reply;
 use ananke_raft::types::{Index, Term};
+use bytes::Bytes;
 
 use crate::descriptor::RangeDescriptor;
 use crate::range::RangeId;
@@ -143,6 +146,11 @@ pub fn counts(reply: &Reply, from_target: bool, names_range: bool) -> bool {
 /// `generation` for `key`. Only then may the client write again under a new number, and only if
 /// every send of the old one went to that server ([`Sends::all_went_to`]).
 ///
+/// The server asks it as well when it refuses a write at its apply, with the generation that this
+/// request named, and keeps its record of the write only if the answer is yes. The client asks with
+/// the highest generation that it has named, and what is final for that is final for every lower
+/// one. So no record ends for a write whose client goes on under a new number.
+///
 /// It is final where the range has left the key behind, which the refusal shows in one of two ways:
 /// its own descriptor is as new as the one that the request named and does not hold the key, or
 /// another range holds the key at a newer generation, as after a split or a completed merge.
@@ -154,19 +162,92 @@ pub fn counts(reply: &Reply, from_target: bool, names_range: bool) -> bool {
 /// final. Neither is the refusal of a replica that lags behind the descriptor that the client went
 /// by: it holds the key once it has caught up.
 ///
-/// **This holds while no merge applies.** One that gives a range a key back which it had lost by a
-/// split ends it for the requests from before that split, so the range has to refuse those from
-/// then on. That comes with the merge itself.
-// D-259
+/// **A merge can give the range the key back** which a split had taken. It holds all the same: the
+/// range refuses the requests from before the merge from then on ([`is_from_before`]), and that
+/// refusal is final as well, though the range holds the key and also where it is frozen.
+// D-267
 #[must_use]
 pub fn is_final(refusal: &[RangeDescriptor], range: RangeId, generation: u64, key: &[u8]) -> bool {
     refusal.iter().any(|held| {
         if held.range == range {
-            held.generation >= generation && !held.contains(key)
+            held.generation >= generation
+                && (!held.contains(key) || is_from_before(held, generation))
         } else {
             held.generation > generation && held.contains(key)
         }
     })
+}
+
+/// Whether the client goes back to the server that refused its write for now, and not on to the next
+/// voter. It asks where [`is_final`] says no, with the same arguments.
+///
+/// A new number needs the final refusal of a server that every send went to
+/// ([`Sends::all_went_to`]). Each further server that a send goes to can keep a late copy, and then
+/// no refusal ends the number. So the client goes back wherever that server will do the write, or
+/// will say for good that it does not:
+///
+/// - Its range is frozen for a merge. The freeze ends, or another range takes this one in.
+/// - Its range holds the key, and is not older than the client's descriptor. It refused the entry as
+///   one from before a merge, since it had not applied the merge when it proposed the entry
+///   ([`entry`]). It has by now.
+///
+/// A replica that lags has an older descriptor, and can lag for as long as it is cut off. From
+/// there the client goes on to the next voter.
+// D-267
+#[must_use]
+pub fn goes_back(refusal: &[RangeDescriptor], range: RangeId, generation: u64, key: &[u8]) -> bool {
+    refusal.iter().any(|own| {
+        own.range == range
+            && (own.state.is_subsumed() || (own.generation >= generation && own.contains(key)))
+    })
+}
+
+/// Whether a write that names its range at `generation` is from before the last merge that gave the
+/// range keys. A replica refuses it then, whatever its key: when it receives it, and again when its
+/// entry applies, since a leader can propose it before it has applied the merge.
+///
+/// It is what a copy needs that comes late. A split took the key away, and the client wrote again in
+/// the right half, under a new number. The merge brings the key back, and with it a range that holds
+/// the key and has no record of the copy.
+///
+/// The refusal is final ([`is_final`]): `since` never falls, so the replica refuses every copy.
+// D-267
+#[must_use]
+pub const fn is_from_before(own: &RangeDescriptor, generation: u64) -> bool {
+    generation < own.since
+}
+
+/// Whether a replica whose descriptor is `own` refuses `command`, named at `generation`, as a write
+/// from before the last merge that gave the range keys. Both looks ask this: the one at the receipt
+/// with what the request names, and the one at the apply with what the entry says ([`entry`]).
+///
+/// Only a write is asked. An operator's command names no generation, and whoever sends one asks
+/// again under the same number, so a late copy of it is no second effect under another one.
+// D-267
+#[must_use]
+pub fn is_fenced(own: &RangeDescriptor, command: &Command, generation: u64) -> bool {
+    is_write(command) && is_from_before(own, generation)
+}
+
+/// The bytes of the entry that a leader proposes for `command`, whose client named the range at
+/// `generation`. `since` is the one of the leader's own descriptor.
+///
+/// Every replica asks the entry of a write whether it is from before the last merge, so the entry
+/// has to say what its client went by. It does so only in a range that has taken another in: the
+/// log of a range that never merged has the bytes that it always had.
+///
+/// A leader that has not applied the merge yet leaves the generation out, and the entry counts as
+/// named at 0. So it is refused behind the merge, also where its client knew of the merge. No late
+/// copy gets in by that. The refusal is not final for such a client ([`is_final`]), which goes
+/// again under the same number.
+// D-267
+#[must_use]
+pub fn entry(command: &Command, generation: u64, since: u64) -> Bytes {
+    if since == 0 || generation == 0 || !is_write(command) {
+        return command.encode();
+    }
+    let write = Box::new(command.clone());
+    Command::WriteAt { generation, write }.encode()
 }
 
 /// The servers that a request has been sent to under its current number.
@@ -221,6 +302,7 @@ mod tests {
                 generation,
                 voters: Vec::new(),
                 state: Live,
+                since: 0,
             };
         let frozen = RangeDescriptor {
             state: Subsumed {
@@ -231,9 +313,21 @@ mod tests {
             },
             ..held(ASKED, ("k", "z"), 5)
         };
+        // Range 3 took its right neighbour in, and the merge's own generation is `since`.
+        let gained = |generation, since| RangeDescriptor {
+            since,
+            ..held(ASKED, ("a", "z"), generation)
+        };
         let other = RangeId(2);
-        // The request named range 3 at generation 5 for the key `m`.
-        let cases: [(&str, bool, Vec<RangeDescriptor>); 9] = [
+        // The request named range 3 at generation 5 for the key `m`. Where the refusal is not final:
+        // whether the client goes back to the server that sent it.
+        let goes_on_from = [
+            "a replica that lags",
+            "a merged range that lags",
+            "nothing",
+            "an owner from before",
+        ];
+        let cases: [(&str, bool, Vec<RangeDescriptor>); 15] = [
             ("frozen", false, vec![frozen.clone()]),
             (
                 "split at the key's left",
@@ -269,11 +363,107 @@ mod tests {
             (
                 "a neighbour",
                 false,
-                vec![frozen, held(other, ("a", "k"), 6)],
+                vec![frozen.clone(), held(other, ("a", "k"), 6)],
             ),
+            // The range has the key again, and refuses what is from before.
+            ("from before a merge", true, vec![gained(6, 6)]),
+            (
+                "and from before a later change too",
+                true,
+                vec![gained(8, 6)],
+            ),
+            (
+                "from before a merge, and frozen for the next",
+                true,
+                vec![RangeDescriptor {
+                    generation: 6,
+                    since: 6,
+                    ..frozen
+                }],
+            ),
+            (
+                "named at the merge's own generation",
+                false,
+                vec![gained(5, 5)],
+            ),
+            ("from after a merge", false, vec![gained(7, 4)]),
+            ("a merged range that lags", false, vec![gained(4, 4)]),
         ];
         for (what, last, refusal) in cases {
             assert_eq!(is_final(&refusal, ASKED, 5, b"m"), last, "{what}");
+            if !last {
+                let back = goes_back(&refusal, ASKED, 5, b"m");
+                assert_eq!(back, !goes_on_from.contains(&what), "{what}");
+            }
+        }
+    }
+
+    /// The fence has one edge, the merge's own generation, and a range that never merged has none.
+    // D-267
+    #[test]
+    fn a_write_is_from_before_a_merge_only_below_its_generation() {
+        let own = |generation, since| RangeDescriptor {
+            range: RangeId(3),
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"z"),
+            generation,
+            voters: Vec::new(),
+            state: ananke_env::RangeState::Live,
+            since,
+        };
+        // The range's own later changes do not move the edge.
+        for generation in [6, 9] {
+            for (named, before) in [(0, true), (5, true), (6, false), (9, false)] {
+                assert_eq!(
+                    is_from_before(&own(generation, 6), named),
+                    before,
+                    "{named}"
+                );
+            }
+        }
+        for named in [0, 1, u64::MAX] {
+            assert!(!is_from_before(&own(9, 0), named), "{named}");
+        }
+    }
+
+    /// The entry of a write says what its client went by where the leader has applied a merge, and
+    /// has the bytes of before everywhere else. An operator's command is not asked.
+    // D-267
+    #[test]
+    fn a_leader_names_the_generation_only_where_the_range_has_taken_another_in() {
+        let key = Bytes::from_static(b"m");
+        let put = Command::Put {
+            key: key.clone(),
+            value: key.clone(),
+        };
+        let split = Command::Split {
+            key: key.clone(),
+            right: 9,
+        };
+        let own = RangeDescriptor {
+            range: RangeId(3),
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"z"),
+            generation: 6,
+            voters: Vec::new(),
+            state: ananke_env::RangeState::Live,
+            since: 6,
+        };
+        let read = |bytes| Command::decode(bytes).expect("the log's bytes decode");
+        // No merge, or none that the leader has applied: as it always was, whatever the client named.
+        for generation in [0, 5, 6] {
+            assert_eq!(entry(&put, generation, 0), put.encode());
+        }
+        for (generation, fenced) in [(5, true), (6, false), (7, false)] {
+            let entry = read(entry(&put, generation, own.since));
+            assert_eq!((entry.generation(), entry.bare()), (generation, &put));
+            assert_eq!(is_fenced(&own, entry.bare(), entry.generation()), fenced);
+        }
+        // Without a generation the entry is from before every merge.
+        assert!(is_fenced(&own, &put, read(put.encode()).generation()));
+        for other in [split, Command::Get { key }] {
+            assert_eq!(entry(&other, 7, own.since), other.encode());
+            assert!(!is_fenced(&own, &other, 0), "{other:?}");
         }
     }
 

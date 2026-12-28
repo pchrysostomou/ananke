@@ -1521,6 +1521,27 @@ pub enum TraceEvent {
         /// entries or a snapshot, or tells a follower to campaign.
         answer: bool,
     },
+    /// A round of a node's `raft` task is over (SHARD.md §4, Q41): it has sent what it had, and each
+    /// persist that it submitted has resolved. A round is a tick's steps, the messages that had come,
+    /// or one input of the node's own (a client's request, an applied index, a replica that an
+    /// install or a split made). Only a node that is configured to traces it, since it has some
+    /// hundred rounds a second with nothing to do. A round that sent no frame and submitted nothing
+    /// is not traced, and neither is one that a crash cuts off.
+    // D-274
+    NodeRound {
+        /// The node.
+        server: u64,
+        /// How many persists the round submitted, each the write of one range.
+        persists: u64,
+        /// The frames of Raft messages that the round made, by the server that they are for. It makes
+        /// at most one for a server before its sync, and one more as each persist resolves. A frame
+        /// that the node then drops for want of an address is among them. A snapshot's chunks are in
+        /// none of them, nor is an answer that goes back to a request's sender for want of an address
+        /// ([`AnswerReturned`]).
+        ///
+        /// [`AnswerReturned`]: TraceEvent::AnswerReturned
+        frames: Vec<(u64, u64)>,
+    },
     /// A replica applied a split that took effect (SHARD.md §5).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
     // builds what it reports.
@@ -1760,7 +1781,7 @@ pub enum TraceEvent {
     /// the node is to go (SHARD.md §7, Q8). An operator can stop the node then. It is said once in an
     /// office, and again if the node was taken back and is to go again, or if a replica came to it after
     /// the word and has left it.
-    // PROPOSED(D-NNN)
+    // D-277
     NodeDrained {
         /// The node that is to go.
         node: u64,
@@ -1834,9 +1855,18 @@ pub enum TraceEvent {
         /// The descriptors the answer carried, as (range, generation, start, end).
         descriptors: Vec<(u64, u64, Bytes, Bytes)>,
     },
-    /// A node's tasks were killed and the filesystem fault model applied to its disk.
+    /// A node's tasks were killed and the filesystem fault model applied to its disk. Right
+    /// behind a `NodeKilled` only the tasks were killed.
     NodeCrashed {
         /// The crashed node.
+        node: NodeId,
+    },
+    /// The end of a node's process, whose `NodeCrashed` follows at once, is no loss of power:
+    /// what the process wrote and did not sync is still pending on the node's disk, where the
+    /// next process reads it and a later crash can tear it.
+    // D-275
+    NodeKilled {
+        /// The node.
         node: NodeId,
     },
     /// A task was polled more than `SimConfig::poll_budget` times at one virtual instant
@@ -1984,6 +2014,10 @@ pub enum ApplyEffect {
     Refused,
     /// A no-op or a configuration entry.
     None,
+    /// A client's write refused at apply because it is from before the last merge that gave its
+    /// range keys (SHARD.md §3).
+    // D-267
+    Fenced,
 }
 
 impl ApplyEffect {
@@ -1998,6 +2032,7 @@ impl ApplyEffect {
             ApplyEffect::Aborted => "aborted",
             ApplyEffect::Refused => "refused",
             ApplyEffect::None => "none",
+            ApplyEffect::Fenced => "fenced",
         }
     }
 }

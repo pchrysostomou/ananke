@@ -29,6 +29,7 @@ fn range(id: u64, generation: u64, voters: [u64; 3]) -> RangeDescriptor {
         generation,
         voters: voters.map(ServerId).to_vec(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -87,7 +88,7 @@ fn whole_round(
 /// and it may have taken a change that brings node 4 a replica. So the word that node 4 is empty waits
 /// until the leader has answered again and has no such change, or until a move that began before the
 /// command cannot go on any more. A node that is taken back and is to go again is waited for anew.
-// PROPOSED(D-NNN)
+// D-277
 #[test]
 fn the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command() {
     let ranges = [range(2, 5, [1, 2, 3])];
@@ -150,7 +151,7 @@ fn the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command()
 /// Range 2 split into 2 and 9 on nodes 1, 2 and 4, and then range 2 went from node 4 to node 3. Meta has
 /// that and has no record of range 9 yet. Node 4 was behind and has nothing of range 9, which it votes
 /// on. The nodes that have range 9 say so, and node 4, which is to go, is not called empty.
-// PROPOSED(D-NNN)
+// D-277
 #[test]
 fn the_word_waits_while_a_node_has_a_range_that_meta_does_not_have() {
     let nodes = register(4, &[4]);
@@ -189,7 +190,7 @@ fn the_word_waits_while_a_node_has_a_range_that_meta_does_not_have() {
 /// lost its store. Its replicas wait for node 7 as long as such a move may take, and go to node 6 then.
 /// Nodes 4 and 5 hold more than node 6, so nothing goes to them where they are up. It makes no
 /// difference whether this office asked for the two moves or found them.
-// PROPOSED(D-NNN)
+// D-277
 #[test]
 fn two_found_moves_that_hang_hold_up_no_replica_that_has_to_go() {
     let patience = u64::try_from(PATIENCE.as_millis()).expect("small");

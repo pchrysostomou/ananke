@@ -205,11 +205,12 @@ approves plus as-built detail and what the sweep found, per the house convention
 
 This machine has no `gh`, no Homebrew, and no GitHub credential in the keychain;
 `git` uses the `osxkeychain` helper and `user.name` / `user.email` are unset, so
-the branch's commits are authored `Makis <makis@Makiss-MacBook-Pro.local>` while
-`main`'s are `pchrysostomou <prodromosch@hotmail.co.uk>`.
+the branch's commits carry this machine's default author, while `main`'s are
+`pchrysostomou`'s.
 
 1. Identity, once: `git config --global user.name pchrysostomou` and
-   `git config --global user.email prodromosch@hotmail.co.uk`.
+   `git config --global user.email ADDRESS`, with the address of `main`'s commits for
+   `ADDRESS`, here and in step 3.
 2. A token: GitHub → Settings → Developer settings → Fine-grained tokens, repository
    `pchrysostomou/ananke`, permissions Contents and Pull requests read/write. Store it
    for git without ever pasting it into a chat:
@@ -217,7 +218,7 @@ the branch's commits are authored `Makis <makis@Makiss-MacBook-Pro.local>` while
    (or run any `git push` in a terminal and let the prompt store it).
 3. Re-author the unpushed commits to the identity above (optional; not a force-push,
    the branch has never been pushed):
-   `FILTER_BRANCH_SQUELCH_WARNING=1 git filter-branch -f --env-filter 'export GIT_AUTHOR_NAME=pchrysostomou GIT_AUTHOR_EMAIL=prodromosch@hotmail.co.uk GIT_COMMITTER_NAME=pchrysostomou GIT_COMMITTER_EMAIL=prodromosch@hotmail.co.uk' main..phase-2-overnight`
+   `FILTER_BRANCH_SQUELCH_WARNING=1 git filter-branch -f --env-filter 'export GIT_AUTHOR_NAME=pchrysostomou GIT_AUTHOR_EMAIL=ADDRESS GIT_COMMITTER_NAME=pchrysostomou GIT_COMMITTER_EMAIL=ADDRESS' main..phase-2-overnight`
 4. `git push -u origin phase-2-overnight`, then open
    `https://github.com/pchrysostomou/ananke/compare/main...phase-2-overnight?expand=1`
    and create the PR (a body was drafted in the session's hand-over, beside the
@@ -227,7 +228,7 @@ the branch's commits are authored `Makis <makis@Makiss-MacBook-Pro.local>` while
 
 ## Operational notes
 
-- Three agent instances died to a 600 s no-output watchdog mid-build and were
+- Three sessions died to a 600 s no-output watchdog mid-build and were
   resumed from their on-disk state; no work was lost beyond wall-clock.
 - The second 10k run lost most of its wall-clock to the Mac sleeping (battery,
   lid closed: sleep → 2 s DarkWake → sleep, 13:28–14:32). A 10k run here needs

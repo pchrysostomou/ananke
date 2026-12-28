@@ -93,6 +93,13 @@ Two implementations:
   unless the sim is in "strict" mode.
 - **Bit rot**: after crash, any block may be corrupted (checksums must catch this).
 - **Directory entry loss**: rename without directory fsync may be lost.
+- **Killed process**: a process can end alone, with the machine up. What it wrote and did
+  not sync, in files and in directories, stays pending: the next process reads it, and a
+  later crash can still take it (D-275).
+- **Refused operation**: the disk can answer the creation of a file, a write or a sync with
+  an error. Of a refused write it may keep a prefix. What a refused sync of a file was to
+  cover it may give up: that is read as before, and no later sync puts it on the disk
+  (D-275).
 - **Latency**: configurable distribution per op.
 
 These are the faults FoundationDB and TigerBeetle test against. If the storage engine
@@ -174,10 +181,23 @@ workload (Raft log + MVCC versions) is write-heavy.
   writing and its records supersede the copies already read: what produces the shape
   is a previous recovery's cut whose sync the disk lied about, which brings a
   discarded segment back under numbers the log has since re-issued (D-062).
+- A torn record is the end of the log only if no manifest names it as flushed. Before a
+  manifest does, the log is synced through that record, so a crash alone never tears one
+  below the head: there it is damage. The log's first record is judged by the number in
+  its header (D-266).
+- An open goes by nothing that a loss of power can still take. A killed process may have
+  left the last segment unsynced, and a sync may leave out what an earlier one could not
+  write. So before the open hands a record on it writes that segment over itself and syncs
+  it, and before it reads `CURRENT` it syncs the store's directory (D-275).
+- The first write or sync of the log that fails ends the log. Every record that is not
+  acknowledged yet gets the error, nothing more is written, and the server stops at its next
+  append at the latest. The next open says which of the refused records are there (D-275).
 
 ### 2.3 Memtable
 
 - Skiplist (crossbeam-skiplist). Flushed to SST when > `memtable_bytes` (default 64 MiB).
+  The order of a flush is table, sync of the log through the table's last record,
+  manifest (D-266).
 - Immutable memtables kept until flush completes; reads consult them.
 
 ### 2.4 SSTable

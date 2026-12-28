@@ -43,7 +43,8 @@
 //! office sees a command before it begins, so this wait is a part of the one for the word.
 // D-257
 // D-265: the moves.
-// PROPOSED(D-NNN): what a new office waits for, and the word that a node is empty.
+// D-269: what a new office waits for.
+// D-277: the word that a node is empty.
 
 mod moves;
 
@@ -55,8 +56,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::{
-    Clock, Either, Environment, Instant, Network, RangeState, RebalancePhase, Socket, TraceEvent,
-    race,
+    Clock, Either, Environment, Instant, Network, RebalancePhase, Socket, TraceEvent, race,
 };
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
@@ -145,7 +145,7 @@ struct HandOver {
 }
 
 /// Of which ranges a leader has answered since some moment.
-// PROPOSED(D-NNN)
+// D-277
 #[derive(Debug)]
 struct Heard {
     since: Instant,
@@ -176,7 +176,7 @@ impl Heard {
 }
 
 /// What an office knows of a node that is to go.
-// PROPOSED(D-NNN)
+// D-277
 #[derive(Debug)]
 struct Leaving {
     /// Who has answered since the first round in which this office saw that the node is to go. The
@@ -191,12 +191,12 @@ struct Leaving {
 struct Memory {
     term: Term,
     /// Who has answered since the office began.
-    // PROPOSED(D-NNN)
+    // D-269, D-277
     heard: Heard,
     hand_overs: BTreeMap<RangeId, HandOver>,
     moves: Moves,
     /// The nodes that are to go. One that was taken back is forgotten.
-    // PROPOSED(D-NNN)
+    // D-277
     leaving: BTreeMap<ServerId, Leaving>,
 }
 
@@ -213,7 +213,7 @@ impl Memory {
 
     /// Whether the office may begin something: it has heard of every range from a leader, or it has
     /// waited for as long as a move of an earlier one may take.
-    // PROPOSED(D-NNN)
+    // D-269
     fn sees(
         &mut self,
         view: &View,
@@ -298,7 +298,7 @@ impl Memory {
     /// - while any node has a replica of a range that meta does not have. That can be the right half of a
     ///   split, which can name the node, and the node can be so far behind that it has none of it yet.
     ///   This ends: the range gets its record, or it was merged and its replicas are deleted.
-    // PROPOSED(D-NNN)
+    // D-277
     fn emptied(
         &mut self,
         view: &View,
@@ -382,15 +382,7 @@ impl Tables {
         // are of one generation, and otherwise the later one is right.
         let mut ranges: BTreeMap<RangeId, RangeDescriptor> = BTreeMap::new();
         for (end, record) in meta::records(engine, &version).await? {
-            let described = RangeDescriptor {
-                range: record.range,
-                start: record.start,
-                end,
-                generation: record.generation,
-                voters: record.voters,
-                // Meta never has a range's state (§7). The range's leader says it.
-                state: RangeState::Live,
-            };
+            let described = record.descriptor(end);
             let held = ranges.get(&described.range);
             if held.is_none_or(|held| held.generation < described.generation) {
                 ranges.insert(described.range, described);
@@ -908,7 +900,7 @@ mod tests {
 
     /// Node 4 is to go. The word that it is empty waits for each thing that can still be there or
     /// come there, is said once, and is said again after the node was taken back and is to go again.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn a_node_that_is_to_go_is_called_empty_once_and_only_when_it_is() {
         const OTHER: RangeId = RangeId(3);
@@ -1076,7 +1068,7 @@ mod tests {
     /// one of the three ranges, and is silent. A move that an earlier office began for that range may be
     /// under way, to node 4 too. So the task begins nothing and calls no node empty in this office
     /// before node 3 has answered once, or [`MOVE_BOUND`] has passed.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn a_new_office_waits_with_its_moves_and_its_word_for_the_leader_that_is_silent() {
         let silent_for = Duration::from_secs(1);
@@ -1186,6 +1178,7 @@ mod tests {
             generation: 1,
             voters: [1, 2, 3].map(ServerId).to_vec(),
             state: RangeState::Live,
+            since: 0,
         };
         let memory = task.memory.as_mut().expect("an office");
         let now = env.clock().now();
@@ -1360,6 +1353,7 @@ mod tests {
             generation: 1,
             voters: [1, 2, 3].map(ServerId).to_vec(),
             state: RangeState::Live,
+            since: 0,
         };
         let (from, to) = (ServerId(3), ServerId(4));
         memory.moves.ask(&described, from, to, Instant::ZERO);
@@ -1383,7 +1377,7 @@ mod tests {
     /// Node 3 lost its store, and what the task asked for in range 2 came to nothing. The balance
     /// waits in the rounds in which range 2 is left alone, and the quarantined replica goes in the
     /// next one. A move of the balance would take the place that it needs then.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn the_balance_waits_while_a_quarantined_replica_is_left_alone() {
         let lost = Some(ServerId(3));
@@ -1409,7 +1403,7 @@ mod tests {
 
     /// The task gave up the move of the quarantined replica, and range 2's leader calls its change
     /// under way for good, or is silent. Nobody knows when that ends, so the balance goes on.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn the_balance_goes_on_while_the_move_of_a_quarantined_replica_hangs() {
         for word in [Some(true), None] {
@@ -1424,7 +1418,7 @@ mod tests {
 
     /// A range without a quarantined replica holds nothing back in the rounds in which it is left
     /// alone, whatever came to nothing there.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn the_balance_goes_on_while_any_other_range_is_left_alone() {
         for (what, mut memory, limit) in [

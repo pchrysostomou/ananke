@@ -26,6 +26,7 @@ fn described(generation: u64, voters: [u64; 3]) -> RangeDescriptor {
         generation,
         voters: voters.map(ServerId).to_vec(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -575,7 +576,7 @@ fn a_change_that_the_task_did_not_ask_for_counts_until_a_leader_says_that_it_is_
 /// heard of it, whether the range has no leader or one that calls it under way. It goes on counting at
 /// both its ends, and nothing is said of it. It is given up no longer once a leader says that none is in
 /// flight. A change with other ends is another one, for which the time begins anew.
-// PROPOSED(D-NNN)
+// D-277
 #[test]
 fn a_change_that_the_task_did_not_ask_for_is_given_up_after_the_patience() {
     let first = (FROM, TO);

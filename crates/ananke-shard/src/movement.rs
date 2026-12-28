@@ -229,7 +229,7 @@ impl<E: Environment> MoveDriver<E> {
     // D-239
     pub async fn register_node(&mut self, id: ServerId, address: SocketAddr) -> io::Result<bool> {
         let roots = self.roots.values().copied().collect();
-        // D-NNN
+        // D-277
         let lookup = Command::LookupNode { node: id.0 };
         let Some((_, held)) = self
             .read(&roots, ROOT_RANGE, FIRST_GENERATION, lookup)

@@ -312,9 +312,11 @@ pub fn server_config_with(
         id_block: ID_BLOCK,
         refill_at: REFILL_AT,
         merge_wait: None,
+        merge_without: None,
         node,
         range_variants,
         rebalance: None,
+        trace_rounds: false,
     }
 }
 
@@ -822,6 +824,10 @@ fn failures_of(records: &[TraceRecord]) -> Vec<String> {
 pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Some(failed) = failures_of(records).first() {
         return Err(format!("seed {seed}: a node stopped: {failed}"));
+    }
+    // D-266
+    if let Err(violation) = crate::manifests_behind_the_log(records) {
+        return Err(format!("seed {seed}: {violation}"));
     }
     if let Err(violation) = crate::raft_checks(records, BOOTSTRAP, Variants::default()) {
         return Err(format!("seed {seed}: {violation}"));
@@ -3513,6 +3519,7 @@ pub fn run_unheld_client(
                 generation: FIRST_GENERATION + 1,
                 voters: (1..=BOOTSTRAP).map(ServerId).collect(),
                 state: ananke_env::RangeState::Live,
+                since: 0,
             });
             report.range = GONE_RANGE;
             LEFT_KEY

@@ -364,6 +364,25 @@ impl Outbox {
         self.peers.retain(|_, peer| peer.queued() > 0);
         frames
     }
+
+    /// Everything that is queued, each message in a frame of its own, by peer and in the order that
+    /// they were queued in: what [`NodeVariant::FrameForEachMessage`] does in place of
+    /// [`flush`](Self::flush).
+    ///
+    /// [`NodeVariant::FrameForEachMessage`]: crate::variant::NodeVariant::FrameForEachMessage
+    // D-274
+    pub(crate) fn flush_singly(&mut self) -> Vec<(ServerId, Bytes)> {
+        let mut frames = Vec::new();
+        for (to, mut peer) in std::mem::take(&mut self.peers) {
+            while let Some((arrival, range)) = peer.oldest() {
+                let mut builder = Builder::new(self.cap);
+                builder.push(range, &peer.ranges[&range][0].1);
+                peer.take(arrival, range);
+                frames.push((to, builder.finish()));
+            }
+        }
+        frames
+    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! SHARD.md §8's checks 7 to 10, 12 and 14 to 26 as folds over the trace, in
+//! SHARD.md §8's checks 7 to 12 and 14 to 26 as folds over the trace, in
 //! the range layer where Q40 puts checks 7 to 26: descriptor agreement, one owner per key
 //! on a node, serving within span, owners' generations rising, meta never going back, a
 //! client refreshing on a mismatch, the lineage of range ids and splits, the ranges
@@ -124,7 +124,7 @@
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
 //! check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, check 19,
-//! check 12, check 22's clause on a merge, and check 26. The last four come after every other so that a
+//! check 12, check 22's clause on a merge, check 26, check 9's clause on the fence of a merge, and check 11. The last six come after every other so that a
 //! violation another fold names on the same records stays that fold's (PROPOSED D-140,
 //! D-256, D-262); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
@@ -172,12 +172,16 @@ mod readd;
 pub use installed::{InstallCounts, Installed, installs_compared};
 pub use judged::{Judged, judged};
 pub use readd::{DelayedAnswer, ReaddWindow};
+mod rounds;
+pub use rounds::Rounds;
 mod routes;
 pub use routes::Routes;
 mod removal;
 use removal::RemovalEvidence;
 mod returning;
 use returning::Returning;
+mod stalls;
+pub use stalls::{LEFT_OUT_BOUND, STALL_BOUND, stall_bound};
 mod untraced;
 use untraced::Untraced;
 
@@ -2305,6 +2309,14 @@ const FREEZE_ENDS: &str = "freeze ends:";
 // D-261
 const ATTEMPT_ENDS: &str = "attempt ends:";
 
+/// How a violation of check 9's clause on the fence of a merge begins.
+// D-267
+const FENCE_OF_A_MERGE: &str = "fence of a merge:";
+/// How a violation of check 11 begins.
+// D-267
+const MERGE_APPLIES: &str = "preconditions of a merge:";
+const JOINS_BEHIND_THE_MERGE: &str = "a new voter of a range that has merged:";
+
 /// How the folds that wait for a change end their words at a run's end.
 // D-224
 const UNTRACED: &str = "judged where the run ends, for no apply had traced the change that it \
@@ -2407,6 +2419,15 @@ impl Served {
                     "serving within span: server {server} refused index {index} of \
                      range {range} for key {key:?} as frozen, where its descriptor in \
                      force there ({held:?}) is not (SHARD.md §6)"
+                ))
+            }
+            // D-267: the fence of a merge refuses a key that the range serves. A key that it does
+            // not serve is refused as out of span or as frozen.
+            (How::Applied(index, ApplyEffect::Fenced), Some(held)) if !held.serves(&encoded) => {
+                Some(format!(
+                    "serving within span: server {server} refused index {index} of \
+                     range {range} for key {key:?} as from before a merge, which its \
+                     descriptor in force there ({held:?}) does not serve (SHARD.md §3)"
                 ))
             }
             (How::Read(applied), held) if !held.is_some_and(|held| held.serves(&encoded)) => {
@@ -4685,8 +4706,8 @@ impl ChangeAfterFirstApply {
     }
 }
 
-/// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 12, 14 to 17,
-/// 19 to 21, 23 and 24, two clauses each of checks 18 and 22 and check 8's five, each with a
+/// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 10, 14 to 17,
+/// 19 to 21, 23, 24 and 26, two clauses each of checks 9, 12, 18 and 22 and check 8's five, each with a
 /// verdict of its own
 /// in [`Checker`]. Check 25 has its own fold ([`Routes`]).
 // D-106: a verdict per fold.
@@ -4767,6 +4788,20 @@ pub enum Fold {
     /// applied an entry of its own term, and no abort of an attempt after its merge (SHARD.md §6).
     // D-261
     AttemptEnds,
+    /// Check 9's clause on the fence of a merge: a range that has taken another in refuses the writes
+    /// from before that merge, and no other one as such (SHARD.md §3).
+    // D-267
+    FenceOfAMerge,
+    /// Check 11: a merge applies only where its preconditions hold.
+    // D-267
+    MergeApplies,
+    /// Check 13 in a range that has merged: a new voter has come to the last merge.
+    // D-276
+    JoinsBehindTheMerge,
+    /// §8's bound on a stall: a replica that stands still at a merge is brought on in time. It has no
+    /// number, as the bound on a move has none.
+    // D-276
+    StallBound,
     /// Check 24: an install puts down what its take held. It is asked at a run's end
     /// ([`Checker::ended`]) and not by [`Checker::verdict`], so it stops no run.
     // D-216
@@ -4779,13 +4814,13 @@ pub enum Fold {
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
-    /// check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, then check 19, check 12 and check 22's clause on a
-    /// merge — and then check 8's right half's clause and check 24, which it does not ask ([`Fold::VERDICT`]),
-    /// and check 26, which it asks last.
+    /// check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, then check 19, check 12, check 22's clause on a
+    /// merge and check 9's on its fence — and then check 8's right half's clause and check 24, which it does not ask ([`Fold::VERDICT`]),
+    /// check 26, which it asks just before the fence's, and check 11, which it asks last.
     // PROPOSED(D-140): check 19.
     // D-216: check 24.
     // D-228: check 8's clause on a non-voter.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 29] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4808,9 +4843,13 @@ impl Fold {
         Self::FreezeEnds,
         Self::ChangeWhileMerging,
         Self::AttemptEnds,
+        Self::FenceOfAMerge,
         Self::RightHalf,
         Self::InstalledState,
         Self::RightHalfMajority,
+        Self::MergeApplies,
+        Self::JoinsBehindTheMerge,
+        Self::StallBound,
     ];
 
     /// The folds [`Checker::verdict`] asks, in its order: check 8's overlap clause and
@@ -4824,13 +4863,15 @@ impl Fold {
     /// short — the verdict names the other, and check 19 is named only where none of them
     /// sees anything (PROPOSED D-140). Check 12 and check 22's clause on a merge are last, so
     /// that a run which another fold names keeps its words (D-256), and check 12's clause on a
-    /// coordinator's proposals comes behind them. Check 26 comes behind that one, for the same reason.
+    /// coordinator's proposals comes behind them. Check 26 comes behind that one, and check 9's clause
+    /// on the fence of a merge behind check 26, for the same reason, and check 11 behind that. The bound
+    /// on a stall is the last, since another fold may say why a replica cannot be brought on.
     // D-107
     // D-116: the created-twice clause.
     // D-228: the clause on a non-voter, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    // D-262: check 26 after every other.
-    pub const VERDICT: [Self; 23] = [
+    // D-262: check 26 after every other but the fence's and check 11.
+    pub const VERDICT: [Self; 27] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4854,9 +4895,13 @@ impl Fold {
         Self::ChangeWhileMerging,
         Self::AttemptEnds,
         Self::RightHalfMajority,
+        Self::FenceOfAMerge,
+        Self::MergeApplies,
+        Self::JoinsBehindTheMerge,
+        Self::StallBound,
     ];
 
-    /// The check of SHARD.md §8 the fold is; check 8 is five folds, checks 12, 18 and 22 two each. The bound on
+    /// The check of SHARD.md §8 the fold is; check 8 is five folds, checks 9, 12, 18 and 22 two each. The bound on
     /// a move has no number there, and is 0 here.
     #[must_use]
     pub const fn check(self) -> u32 {
@@ -4879,8 +4924,11 @@ impl Fold {
             Self::ReplicationFactor => 15,
             Self::RemovalDurability => 21,
             Self::ReturnAfterRemoval => 23,
-            Self::MoveBound => 0,
+            Self::MoveBound | Self::StallBound => 0,
             Self::FreezeEnds | Self::AttemptEnds => 12,
+            Self::FenceOfAMerge => 9,
+            Self::MergeApplies => 11,
+            Self::JoinsBehindTheMerge => 13,
             Self::ChangeWhileMerging => 22,
             Self::InstalledState => 24,
             Self::RightHalfMajority => 26,
@@ -4912,9 +4960,13 @@ impl Fold {
             Self::RemovalDurability => "removal durability:",
             Self::ReturnAfterRemoval => "return after removal:",
             Self::MoveBound => "move bound:",
+            Self::StallBound => "stall bound:",
             Self::FreezeEnds => FREEZE_ENDS,
             Self::ChangeWhileMerging => "membership change on a merging or frozen range:",
             Self::AttemptEnds => ATTEMPT_ENDS,
+            Self::FenceOfAMerge => FENCE_OF_A_MERGE,
+            Self::MergeApplies => MERGE_APPLIES,
+            Self::JoinsBehindTheMerge => JOINS_BEHIND_THE_MERGE,
             Self::InstalledState => "installed state:",
             Self::RightHalfMajority => "a right half keeps its majority:",
         }
@@ -4944,7 +4996,7 @@ impl std::fmt::Display for Fold {
     }
 }
 
-/// The range layer's folds — checks 7 to 10, 12, 14 to 17 and 19 to 26, and check 18's two
+/// The range layer's folds — checks 7 to 12, 14 to 17 and 19 to 26, and check 18's two
 /// clauses — as one incremental checker: fed the records since its last look, with a verdict at
 /// any prefix that is what the folds over the whole prefix report, in the same words
 /// (D-046), for each fold on its own ([`Checker::verdict_of`], check 8 a verdict per
@@ -4983,13 +5035,22 @@ pub struct Checker {
     factor: Option<factor::ReplicationFactor>,
     // D-234
     moves: moves::MoveBound,
+    // D-276
+    stalls: stalls::StallBound,
     // D-244, D-256
     merges: merge::Merges,
     // D-261
     proposals: merge::proposals::Proposals,
+    // D-267
+    fence: merge::fence::Fence,
+    // D-267
+    applies: merge::applies::Applies,
+    joins: merge::joins::Joins,
     readd: ReaddWindow,
     // D-223
     routes: Routes,
+    // D-274
+    rounds: Rounds,
 }
 
 impl Checker {
@@ -5049,10 +5110,16 @@ impl Checker {
             factor.push(record);
         }
         self.moves.push(record);
+        self.stalls.push(record, &self.moves);
         self.merges.push(record);
         self.proposals.push(record);
+        self.fence.push(record);
+        self.applies
+            .push(record, &self.descriptors, &self.lineage.history);
+        self.joins.push(record);
         self.readd.push(record);
         self.routes.push(record);
+        self.rounds.push(record);
     }
 
     /// Check 25's fold as it stands (D-223).
@@ -5062,12 +5129,40 @@ impl Checker {
         &self.routes
     }
 
+    /// The fold on the frames of a node's rounds as it stands: how many it has judged.
+    // D-274
+    #[must_use]
+    pub const fn rounds(&self) -> &Rounds {
+        &self.rounds
+    }
+
     /// The freezes and what ended them. A run asks from this how long a range stayed frozen
     /// ([`merge::Merges::bound_verdict`]), for only the caller knows the bound.
     // D-244, D-256
     #[must_use]
     pub const fn merges(&self) -> &merge::Merges {
         &self.merges
+    }
+
+    /// The fold on the fence of a merge as it stands: how many writes it saw refused.
+    // D-267
+    #[must_use]
+    pub const fn fence(&self) -> &merge::fence::Fence {
+        &self.fence
+    }
+
+    /// Check 11's fold as it stands: how many merges it has judged, and each clause's verdict.
+    // D-267
+    #[must_use]
+    pub const fn applies(&self) -> &merge::applies::Applies {
+        &self.applies
+    }
+
+    /// Check 13's clause on a range that has merged, as its fold stands.
+    // D-276
+    #[must_use]
+    pub const fn joins(&self) -> &merge::joins::Joins {
+        &self.joins
     }
 
     /// The longest that an operator took of the bound on a move ([`Fold::MoveBound`]) before it
@@ -5145,12 +5240,22 @@ impl Checker {
             Fold::RemovalDurability => self.durability.verdict(),
             Fold::ReturnAfterRemoval => self.returning.verdict(),
             Fold::MoveBound => self.moves.error.clone().map_or(Ok(()), Err),
+            Fold::StallBound => self.stalls.error.clone().map_or(Ok(()), Err),
             Fold::FreezeEnds => {
                 (self.merges.verdict()).map_err(|fault| format!("{FREEZE_ENDS} {fault}"))
             }
             Fold::ChangeWhileMerging => self.merges.change_verdict(),
             Fold::AttemptEnds => {
                 (self.proposals.verdict()).map_err(|fault| format!("{ATTEMPT_ENDS} {fault}"))
+            }
+            Fold::FenceOfAMerge => {
+                (self.fence.verdict()).map_err(|fault| format!("{FENCE_OF_A_MERGE} {fault}"))
+            }
+            Fold::MergeApplies => {
+                (self.applies.verdict()).map_err(|fault| format!("{MERGE_APPLIES} {fault}"))
+            }
+            Fold::JoinsBehindTheMerge => {
+                (self.joins.verdict()).map_err(|fault| format!("{JOINS_BEHIND_THE_MERGE} {fault}"))
             }
             Fold::InstalledState => self.installed.verdict(),
             Fold::RightHalfMajority => self.halves.verdict(),
@@ -5160,14 +5265,14 @@ impl Checker {
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 25] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 29] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
     /// The first violation, in [`Fold::VERDICT`]'s order: 7, 9, 10, 16, 17, 18, 20, then
     /// check 8's overlap clause, its install, created-twice and non-voter's clauses, so that
-    /// earlier violations keep their order, followed by checks 22, 14, 15, 21 and 23, the bound on a move, check 19, check 12 and check 22's
-    /// clause on a merge, for the same reason (PROPOSED D-140, D-256). This is what stops a run, and it names one fold where several may
+    /// earlier violations keep their order, followed by checks 22, 14, 15, 21 and 23, the bound on a move, check 19, check 12, check 22's
+    /// clause on a merge, check 26, check 9's on the fence of a merge and check 11, for the same reason (PROPOSED D-140, D-256, D-262). This is what stops a run, and it names one fold where several may
     /// be in violation: read [`Checker::verdict_of`] for what each fold found. Check 8's
     /// right half's clause is folded and **not** in it (D-107): it is read apart
     /// ([`Fold::RightHalf`]), and asserted under the owner's reading R by the node sweep
@@ -5184,6 +5289,7 @@ impl Checker {
             .try_for_each(|fold| self.verdict_of(fold))
             .and_then(|()| self.readd.verdict())
             .and_then(|()| self.routes.verdict())
+            .and_then(|()| self.rounds.verdict())
     }
 
     /// Check 16's fold as it stands: how many named descriptors waited on a statement,
@@ -5269,6 +5375,9 @@ impl Checker {
             Fold::Tiling => self.tiling.ended(),
             Fold::NonVoterSplit => self.nonvoters.ended(&self.lineage.history),
             Fold::RightHalfMajority => self.halves.ended(),
+            Fold::MergeApplies => {
+                (self.applies.ended()).map_err(|fault| format!("{MERGE_APPLIES} {fault}"))
+            }
             Fold::DescriptorAgreement
             | Fold::ClientRefreshes
             | Fold::RangeIds
@@ -5286,13 +5395,16 @@ impl Checker {
             | Fold::FreezeEnds
             | Fold::ChangeWhileMerging
             | Fold::AttemptEnds
+            | Fold::FenceOfAMerge
+            | Fold::JoinsBehindTheMerge
+            | Fold::StallBound
             | Fold::InstalledState => self.verdict_of(fold),
         }
     }
 
     /// Every fold's own verdict on a whole run, in [`Fold::ALL`]'s order.
     // D-224
-    pub fn ends(&self) -> [(Fold, Result<(), String>); 25] {
+    pub fn ends(&self) -> [(Fold, Result<(), String>); 29] {
         Fold::ALL.map(|fold| (fold, self.ended_of(fold)))
     }
 }
@@ -5360,6 +5472,7 @@ mod tests {
     mod removal;
     mod restated;
     mod returning;
+    mod stalls;
     mod stated;
     mod states;
     mod taken;
@@ -9369,23 +9482,25 @@ mod tests {
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 12, 26
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 12,
+                26, 9, 11, 13, 0,
             ],
             "the order the checker's verdict asks the folds in"
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 12, 8,
-                24, 26
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 12, 9,
+                8, 24, 26, 11, 13, 0,
             ],
-            "every fold: the verdict's, check 8's right half's clause, check 24"
+            "every fold: the verdict's but checks 26, 11 and 13, check 8's right half's clause, check 24, and those three, and the bound on a stall"
         );
         assert_eq!(
             Fold::GenerationsRise.to_string(),
             "check 10 (owners' generations)"
         );
         assert_eq!(Fold::MoveBound.to_string(), "the move bound");
+        assert_eq!(Fold::StallBound.to_string(), "the stall bound");
     }
 
     /// Check 8's two clauses in the checker (D-107): the overlap clause is the

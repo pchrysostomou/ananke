@@ -1,5 +1,5 @@
 //! Two of the three first nodes lose their stores one after the other, and the third still leads
-//! every range (SHARD.md §7; #44, D-NNN). What a node gets back after such a loss confirms no read
+//! every range (SHARD.md §7; #44, D-277). What a node gets back after such a loss confirms no read
 //! (D-035), so range 0's leader can confirm none for good (D-129), and a node learns the address of
 //! one that joined later from range 0 alone. A range is to have one of its two lost replicas replaced
 //! on a node that its leader has sent nothing yet.
@@ -51,7 +51,7 @@ fn led_by_the_one_that_stays(run: &mut Run, range: u64) -> Result<(), String> {
 /// # Errors
 ///
 /// The first clause that does not hold, with the seed.
-// D-NNN
+// D-277
 pub fn replaced(seed: u64) -> Result<Duration, String> {
     let mut run = Run::of(seed, GOES, |_| {})?;
     let gone = fixture::remove(GOES, server_addr(GOES));

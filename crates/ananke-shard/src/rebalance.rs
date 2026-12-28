@@ -20,7 +20,7 @@
 //! begins.
 // D-241
 // D-265: what one node takes on at once.
-// PROPOSED(D-NNN): that nothing which has to go waits for it.
+// D-277: that nothing which has to go waits for it.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,7 +115,7 @@ pub struct RangeView {
 impl RangeView {
     /// What is under way where a change takes the voter `from` out and brings `to` in. Where these
     /// voters are already the ones after it, both nodes count as they will be.
-    // PROPOSED(D-NNN)
+    // D-269
     pub(crate) fn swapping(&self, from: ServerId, to: ServerId) -> Pending {
         if self.voters.contains(&from) && !self.voters.contains(&to) {
             Pending::Move { from, to }
@@ -136,12 +136,12 @@ pub struct View {
     /// The ranges whose move was given up and whose leader has not said since that no change is in
     /// flight. Such a move has its place still, and nobody knows for how long. A change that the task
     /// found and that takes longer than its patience is one of them.
-    // PROPOSED(D-NNN)
+    // D-277
     pub given_up: BTreeSet<RangeId>,
     /// The ranges that the task leaves alone for some rounds more, after a move or a hand-over of
     /// theirs that came to nothing. Nothing is under way there, and the policy hears of it as of a
     /// [`Pending::HandOver`]. The task counts the rounds, so this has an end.
-    // PROPOSED(D-NNN)
+    // D-277
     pub left_alone: BTreeSet<RangeId>,
 }
 
@@ -255,11 +255,11 @@ pub struct Settings {
     pub counts: bool,
     /// Whether the policy knows a node that is to go from one that stays. `false` is
     /// `RebalancerIgnoresDrains`, a broken policy.
-    // PROPOSED(D-NNN)
+    // D-277
     pub drains: bool,
     /// Whether it knows a node whose store was lost and built anew from any other. `false` is
     /// `RebalancerIgnoresQuarantine`, a broken policy.
-    // PROPOSED(D-NNN)
+    // D-277
     pub quarantine: bool,
 }
 
@@ -425,7 +425,7 @@ impl<'a> Plan<'a> {
     /// While a quarantined replica waits for a node that is full, nothing less urgent begins, also
     /// where a slot is free. It would take the room that the replica waits for, and a range that
     /// loses its leader while two of its replicas are quarantined has none for good (#44).
-    // PROPOSED(D-NNN): that nothing begins in the place of one that waits.
+    // D-277: that nothing begins in the place of one that waits.
     fn next_move(&mut self) -> bool {
         for least in [2, 1] {
             if self.clear(least, |node| node.reseeded) {
@@ -443,7 +443,7 @@ impl<'a> Plan<'a> {
     /// ([`View::left_alone`]). A range that no node can take waits for nothing. Neither does one whose
     /// leader [`hangs`](Self::hangs), since that can last for good and would hold back everything, nor
     /// one with a move that was given up and is not known to have ended.
-    // PROPOSED(D-NNN)
+    // D-277
     fn quarantined_wait(&self, least: usize) -> bool {
         let on_one = |node: &&ServerId| self.view.nodes.get(node).is_some_and(|node| node.reseeded);
         let waits = |(id, range, _): &(RangeId, &RangeView, ServerId)| match range.pending {
@@ -468,7 +468,7 @@ impl<'a> Plan<'a> {
     /// It has none at a node that is full with given-up moves alone, for as long as their leaders do not
     /// speak. That one is passed over ([`Self::hangs`]): the replica cannot come back to the node that it
     /// leaves, and costs one move of the balance more at most.
-    // PROPOSED(D-NNN)
+    // D-277
     fn clear(&mut self, least: usize, leaves: impl Fn(&NodeView) -> bool) -> bool {
         let on_one = |node: &ServerId| self.view.nodes.get(node).is_some_and(&leaves);
         let found = self.free().find_map(|(id, range, leader)| {
@@ -632,7 +632,7 @@ impl<'a> Plan<'a> {
     /// fewest. A quarantined one cannot lead, and one on a silent node might not. One on a node that
     /// is to go would have to hand it on again. It comes last, and only where `from` has to go itself:
     /// where `from` stays, the move is for the balance alone and can wait.
-    // PROPOSED(D-NNN): that a move for the balance waits.
+    // D-277: that a move for the balance waits.
     fn heir(&self, range: &RangeView, from: ServerId) -> Option<ServerId> {
         let stays = self.view.nodes.get(&from).is_some_and(|node| node.usable());
         let others = range.voters.iter().filter(|voter| **voter != from);
@@ -783,6 +783,7 @@ mod tests {
             generation: 3,
             voters: voters.to_vec(),
             state: RangeState::Live,
+            since: 0,
         };
         let on_123 = [N1, N2, N3];
         let meta = [
@@ -1058,7 +1059,7 @@ mod tests {
     ///
     /// It waits while one of the two moves is not given up, since that one ends soon. The balance
     /// waits in any case (`a_node_with_its_share_gets_nothing_in_the_place_of_a_full_one`).
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn two_moves_that_hang_hold_up_no_replica_that_has_to_go() {
         let off_node_3 = |has_to_go: fn(&mut NodeView), given_up: &[u64]| {
@@ -1093,7 +1094,7 @@ mod tests {
     ///
     /// Range 7 does not wait, and the balance goes on, where no node can take it, and where its leader
     /// has two moves that were given up.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn while_a_quarantined_replica_waits_nothing_less_urgent_begins() {
         let on = |voters: [ServerId; 3]| BTreeSet::from(voters);
@@ -1175,7 +1176,7 @@ mod tests {
     ///
     /// Where node 1 has to go itself node 3 may lead. No step asks for that today, since the replica
     /// that does not lead goes first.
-    // PROPOSED(D-NNN)
+    // D-277
     #[test]
     fn a_move_for_the_balance_has_no_node_that_is_to_go_lead() {
         let mut view = led(5, 5, |_| N1);

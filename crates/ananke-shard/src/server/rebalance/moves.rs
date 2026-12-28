@@ -37,7 +37,7 @@
 //! It asks the leader for the descriptor and plans with the new voters in the same round. A range
 //! whose leader does not give it in time is passed over in that round, and the others are not.
 // D-265
-// PROPOSED(D-NNN): the changes that it did not ask for, and the generations.
+// D-269: the changes that it did not ask for, and the generations.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -349,7 +349,7 @@ impl Moves {
 
 /// The ranges that are at an earlier generation in `ranges` than their leaders say, who also say that
 /// no change is in flight. The voters there can be the ones before a change that has ended.
-// PROPOSED(D-NNN)
+// D-269
 pub(super) fn behind(
     answers: &BTreeMap<ServerId, NodeSummary>,
     ranges: &[RangeDescriptor],

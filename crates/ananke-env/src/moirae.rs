@@ -14,6 +14,7 @@
 //! | `LinkBlocked` / `LinkUnblocked`          | `log` `ananke.link.blocked` / `.unblocked`    |
 //! | `LinkLimited` / `LinkUnlimited`          | `log` `ananke.link.limited` / `.unlimited`    |
 //! | `NodePaused` / `NodeResumed`             | `log` `ananke.node.paused` / `.resumed`       |
+//! | `NodeKilled`                             | `log` `ananke.node.killed`                    |
 //! | `DiskDelaySet`                           | `log` `ananke.fs.delay-set`                   |
 //! | `ClockStarted`                           | `log` `ananke.clock.started`                  |
 //! | `FramesHeld` / `FramesReleased`          | `log` `ananke.link.held` / `.released`        |
@@ -71,6 +72,7 @@
 //! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
 //! | `AnswerReturned`                         | `log` `ananke.range.answer-returned`          |
 //! | `FrameUnrouted`                          | `log` `ananke.range.frame-unrouted`           |
+//! | `NodeRound`                              | `log` `ananke.node.round`                     |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `RebalancerOffice` / `LeaderTransferDecided` | `log` `ananke.rebalance.office` / `.transfer` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
@@ -1770,6 +1772,29 @@ fn convert(
                 ("answer", Json::Bool(*answer)),
             ])),
         ),
+        // D-274
+        TraceEvent::NodeRound {
+            server,
+            persists,
+            frames,
+        } => log(
+            "ananke.node.round",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("persists", int(*persists)),
+                (
+                    "frames",
+                    Json::Array(
+                        frames
+                            .iter()
+                            .map(|(to, count)| {
+                                Json::obj(vec![("to", int(*to)), ("count", int(*count))])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])),
+        ),
         TraceEvent::RangeSplit {
             range,
             right,
@@ -2153,6 +2178,12 @@ fn convert(
             t,
             node: node.get(),
         }),
+        TraceEvent::NodeKilled { node } => Some(Event::Log {
+            t,
+            node: node.get(),
+            event: "ananke.node.killed".to_owned(),
+            data: None,
+        }),
         TraceEvent::NodePaused { node } => Some(Event::Log {
             t,
             node: node.get(),
@@ -2408,6 +2439,7 @@ mod tests {
         sim.run_for(Duration::from_micros(500));
         assert_eq!(sim.hold_frames(node, peer), 1);
         assert_eq!(sim.release_frames(node, peer), 1);
+        sim.kill(node);
         sim.crash(node);
         sim.start_clock(node);
         let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
@@ -2420,6 +2452,10 @@ mod tests {
         );
         assert!(
             has("\"node\":2,\"event\":\"ananke.node.paused\""),
+            "{jsonl}"
+        );
+        assert!(
+            has("\"node\":2,\"event\":\"ananke.node.killed\""),
             "{jsonl}"
         );
         assert!(

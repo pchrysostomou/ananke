@@ -260,7 +260,7 @@ pub struct NodeRecord {
     pub draining: bool,
     /// How many commands have changed the record: 1 for a node that was added once. A command names
     /// the count that it was made for, so an old copy of one changes nothing any more.
-    // D-NNN
+    // D-277
     pub changes: u64,
 }
 
@@ -287,7 +287,7 @@ impl NodeRecord {
         let marked = bytes.strip_prefix(b"draining ");
         let mut parts = marked.unwrap_or(bytes).splitn(2, |byte| *byte == b' ');
         let address = parts.next().and_then(parse_address);
-        // D-NNN
+        // D-277
         let changes = parts
             .next()
             .map_or(Some(1 + u64::from(marked.is_some())), |count| {
@@ -309,7 +309,7 @@ impl NodeRecord {
     /// right however old the record is, since range 0 never changes the address of an id and never
     /// gives it to another ([`registration_effect`]). Whether the node is to go can have changed since,
     /// so these bytes do not say it.
-    // D-NNN
+    // D-277
     pub(crate) fn address_alone(self) -> Bytes {
         Bytes::from(self.address.to_string())
     }
@@ -344,7 +344,7 @@ async fn address_in_use<E: Environment>(
 /// (`replaces`, [`NodeRecord::changes`]). The network can hold a copy of an `AddNode` until after a
 /// later `RemoveNode`, and one of that until after the next `AddNode`. The leader that proposed the
 /// command drops its copy (`Replica::proposed`, server.rs), and the next leader proposes it anew.
-// D-NNN: the count.
+// D-277: the count.
 async fn registration_effect<E: Environment>(
     engine: &Engine<E>,
     node: ServerId,
@@ -475,7 +475,7 @@ mod tests {
 
     /// The count of a record stands behind its address where it is not 1. A record from before the count
     /// is one with 1, and bytes with a count that no record has are none.
-    // D-NNN
+    // D-277
     #[test]
     fn a_record_carries_its_count_and_one_from_before_it_has_the_least_that_it_can_have() {
         for (bytes, draining, changes) in [
