@@ -172,6 +172,8 @@ mod readd;
 pub use installed::{InstallCounts, Installed, installs_compared};
 pub use judged::{Judged, judged};
 pub use readd::{DelayedAnswer, ReaddWindow};
+mod rounds;
+pub use rounds::Rounds;
 mod routes;
 pub use routes::Routes;
 mod removal;
@@ -5026,6 +5028,8 @@ pub struct Checker {
     readd: ReaddWindow,
     // D-223
     routes: Routes,
+    // D-274
+    rounds: Rounds,
 }
 
 impl Checker {
@@ -5092,6 +5096,7 @@ impl Checker {
             .push(record, &self.descriptors, &self.lineage.history);
         self.readd.push(record);
         self.routes.push(record);
+        self.rounds.push(record);
     }
 
     /// Check 25's fold as it stands (D-223).
@@ -5099,6 +5104,13 @@ impl Checker {
     #[must_use]
     pub fn routes(&self) -> &Routes {
         &self.routes
+    }
+
+    /// The fold on the frames of a node's rounds as it stands: how many it has judged.
+    // D-274
+    #[must_use]
+    pub const fn rounds(&self) -> &Rounds {
+        &self.rounds
     }
 
     /// The freezes and what ended them. A run asks from this how long a range stayed frozen
@@ -5243,6 +5255,7 @@ impl Checker {
             .try_for_each(|fold| self.verdict_of(fold))
             .and_then(|()| self.readd.verdict())
             .and_then(|()| self.routes.verdict())
+            .and_then(|()| self.rounds.verdict())
     }
 
     /// Check 16's fold as it stands: how many named descriptors waited on a statement,

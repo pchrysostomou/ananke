@@ -83,12 +83,11 @@
 //!   are caught with them (D-269): [`RangeVariant::LeaderNamesNoGeneration`] and
 //!   [`RangeVariant::ChangeOverAtItsCommit`].
 //!
-//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the
-//! thirty-one instruments beside them are more than a `u32` has bits for, and the node's own set,
-//! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
-//! reach no wire frame and no trace event (D-045), so the numbering is free to change;
-//! and a variant past the sixty-fourth bit is an overflow in `RangeVariant::bit`'s
-//! match, which does not compile, so the width cannot be outgrown silently.
+//! The set is a `u128` since D-274, as the node's is. It was a `u64` from D-105 on, and §10's
+//! twenty-eight and the instruments beside them left it four bits, which are kept for pieces
+//! built beside this one. The bits reach no wire frame and no trace event (D-045), so the
+//! numbering is free to change; and a variant past the last bit is an overflow in
+//! `RangeVariant::bit`'s match, which does not compile, so the width cannot be outgrown silently.
 //!
 //! Until D-105 the five sat in [`NodeVariants`](crate::variant::NodeVariants) at bits 49
 //! to 53, and until D-108 the two instruments at bits 48 and 25. Neither move moved a
@@ -652,8 +651,8 @@ impl RangeVariant {
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
     /// purpose, so a new variant does not compile until it has a bit, and a bit past
-    /// the sixty-fourth is an overflow, which does not compile either.
-    const fn bit(self) -> u64 {
+    /// the last one is an overflow, which does not compile either.
+    const fn bit(self) -> u128 {
         match self {
             // D-097: §10's three routing variants.
             RangeVariant::TrustStaleDescriptor => 1,
@@ -908,7 +907,7 @@ impl fmt::Display for RangeVariant {
 /// so the three read alike where a scenario configures them. The empty set is the
 /// correct range layer (D-045), and a set turns off exactly its members' fixes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RangeVariants(u64);
+pub struct RangeVariants(u128);
 
 impl RangeVariants {
     /// Draw an incarnation at a split, a snapshot creation or a re-seed.
@@ -1019,7 +1018,7 @@ mod tests {
 
     #[test]
     fn every_variant_takes_a_bit_of_its_own_and_says_whether_it_is_one_of_section_10s() {
-        let mut seen = 0u64;
+        let mut seen = 0u128;
         for variant in RangeVariant::BUGS {
             assert_eq!(seen & variant.bit(), 0, "{variant} shares a bit");
             seen |= variant.bit();

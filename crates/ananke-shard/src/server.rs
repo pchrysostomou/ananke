@@ -247,6 +247,10 @@ pub struct ServerConfig {
     /// that is to be rebalanced needs it, since any bootstrap node can come to lead range 0.
     // D-257
     pub rebalance: Option<RebalanceConfig>,
+    /// Whether the node traces each round of its `raft` task ([`TraceEvent::NodeRound`]). It has some
+    /// hundred rounds a second with nothing to do, so a run asks for them only to read them.
+    // D-274
+    pub trace_rounds: bool,
 }
 
 /// How many bootstrap nodes a cluster has: exactly as many as the replication factor,
@@ -5630,6 +5634,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         node: node_variants,
         range_variants,
         rebalance,
+        trace_rounds,
     } = config;
     // D-169: every core of this server is built from this configuration, at a start, at an
     // install and at a split.
@@ -6534,7 +6539,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         cores,
         Outbox::new(),
         host,
-    );
+    )
+    .tracing_rounds(trace_rounds);
     let ran = node.raft(&inbox, &local).await;
     jobs.close();
     answers.close();
@@ -9724,6 +9730,7 @@ mod tests {
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
                 rebalance: None,
+                trace_rounds: false,
             };
             let mut sim = Sim::new(SimConfig::new(7));
             let (node, other) = (sim.add_node(), sim.add_node());

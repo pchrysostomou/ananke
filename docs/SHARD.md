@@ -628,8 +628,10 @@ ranges can do. So an idle ordered pair carries one heartbeat frame and one respo
 frame per tick, 200 frames per second, 18 000 over ten nodes, whatever the range count,
 only while frames are drained whole. A round with persists adds, per peer, a frame for
 each later flush that has sends for it; how many flushes that is depends on how the
-group commit resolves the round's persists, which the node's stage measures. A range id
-adds 8 bytes to each message (Q10): 61 and 74 bytes.
+group commit resolves the round's persists, which the node's stage measures. A node that
+is asked to traces each round, and then a check holds it to one frame for a peer and one
+more for each persist (§8, `NodeRound`; D-274). A range id adds 8 bytes to each message
+(Q10): 61 and 74 bytes.
 
 | | 1 000 ranges | 10 000 ranges |
 |---|---|---|
@@ -1752,6 +1754,7 @@ New events:
 | `RangeReplicaCreated` | a node made a placeholder for a range it does not hold (§5) | `range` |
 | `RangePromised` | what the node of a placeholder that may vote has promised: when the placeholder is made, and after each vote's write (§5) | `range`, `term`, `vote` |
 | `FrameUnrouted` | a node dropped a Raft message because it has no address of the server that it is for: once for each range, server and kind of message while the range's configuration stays the same (D-223) | `range`, `to`, and `answer`: whether it answers a message of that server |
+| `NodeRound` | a round of a node's `raft` task is over: it sent a frame or submitted a persist, and the last of its persists has resolved. Only where the node's configuration asks for it, since a node has hundreds of rounds a second at rest (§4, D-274) | `server`, `persists`, and `frames`: how many frames it made for each server |
 | `RangeSplit` | a replica applied a split that took effect | `range`, `right`, `key`, `index` |
 | `RangeSubsumed` | a replica of R applied a `Subsume` that took effect | `range`, `into`, `begun`, `index`, `generation`, `voters` |
 | `RangeMerged` | a replica of L applied a `Merge` that took effect | `range`, `right`, `begun`, `index`, `right_index`, `right_generation`, `right_applied` |
@@ -2186,6 +2189,9 @@ only when its consequence lands.
     So is an answer that is dropped for that reason, whoever it is for: it could have gone
     back to its request's sender (§5). A request to a server that is catching up is counted
     and not judged. Cheap.
+    Beside it, and with no number of its own, stands *the rule on a round's frames* (§4,
+    D-274). Fold `NodeRound`. A round that made more frames for one server than one, and one
+    for each persist, is a violation. A trace without the event says nothing about it.
 26. **A right half keeps its majority** (§5, D-262). Fold `RaftAppend`, `RaftTruncate`,
     `RaftApply`, `RaftSnapshot`, `RaftCommit`, `RaftRecovered`, `RaftRefused`,
     `NodeRestarted`, `RangesRestated`, `RangeSplit`, `RangeCreated` and `RangeRemoved`, per
@@ -2357,13 +2363,14 @@ promised a later term before the isolation, the replica may end it in that term 
 (D-251).
 
 Decision time and durability time (D-047) divide as in RAFT.md §2. Checks 7 to 16, 18,
-19, 21, 23 and 24 are about what was durable and read durability time or record order: every
-event they fold is traced once its apply batch is durable. Check 20 folds `RaftVote`,
-traced once the vote is durable, as today. Check 17, check 22's `RaftChangeAccepted`,
-check 25's `FrameUnrouted` and the rebalancer's `RebalanceMove` are traced as they
-happen, so their two times are equal. `RaftMatchStarted` is traced by the leader's step
-that raised `matched`, as `RaftProgressReset` is, and the re-add window assertion reads
-record order. The timer check and pre-vote's property read decision time, as today.
+19, 21, 23 and 24 are about what was durable and read durability time or record order:
+every event they fold is traced once its apply batch is durable. Check 20 folds
+`RaftVote`, traced once the vote is durable, as today. Check 17, check 22's
+`RaftChangeAccepted`, check 25's `FrameUnrouted` and the rebalancer's `RebalanceMove`
+are traced as they happen, so their two times are equal, and so is `NodeRound` as its
+round ends. `RaftMatchStarted` is traced by the leader's step that raised `matched`, as
+`RaftProgressReset` is, and the re-add window assertion reads record order. The timer
+check and pre-vote's property read decision time, as today.
 
 The pair rule holds for each: a variant in §10 fails each check, the balance, move,
 subsume and hold bounds included, and the correct system passes every seed; the re-add
@@ -3985,6 +3992,9 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
   stands at this stage, below the 20 µs an idle tick at 1 000 ranges allows. Recorded
   beside §4's computed figures: the frames and bytes per ordered node pair, from each
   record's frame length.
+  The frames are asked on `sim/scale.rs`, whose ranges do not move: those of a tick off the
+  wire, and those of a round off `NodeRound`, where one with persists may make one more for
+  each of them (D-274).
 - The equivalence test, each fold against the variant of this stage that trips it:
   check 11 against `MergeDivergentReplicas` and `MergeBeforeRightApplied`; check 12
   against `UnfreezeBeforeAbortCommitted`; check 18's merge clause against

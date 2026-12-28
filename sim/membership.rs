@@ -655,6 +655,7 @@ pub fn node_server_config(
         // scenario runs.
         range_variants: range,
         rebalance: None,
+        trace_rounds: false,
     }
 }
 

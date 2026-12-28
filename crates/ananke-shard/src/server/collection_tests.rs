@@ -2315,6 +2315,7 @@ fn left_by_the_start_after_a_cut_removal(never: bool) -> Vec<PathBuf> {
         node: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
         rebalance: None,
+        trace_rounds: false,
     };
     let mut sim_config = SimConfig::new(7);
     sim_config.fs.latency_min = Duration::from_millis(1);
@@ -2460,6 +2461,7 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
                 rebalance: None,
+                trace_rounds: false,
             };
             run(env, config).await.expect("the node runs");
         });
