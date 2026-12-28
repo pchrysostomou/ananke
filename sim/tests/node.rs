@@ -5624,7 +5624,8 @@ fn gets_its_right_half_through_its_placeholder(
 /// **D-270 moved those two, and D-278 and D-279 moved seed 345**, which had the first order after D-270. The
 /// three run as they were found. A node does what waits between two takes of snapshots, so a split's apply
 /// waits less and an install seldom comes before it. Seed 200 has the first order as things stand, the only
-/// one of the first thousand. No seed has the second there: every seed of a directed run meets it
+/// one of the first thousand. No seed has the second there.
+/// On the node as it stands every seed of a directed run meets the refusal
 /// (`every_seed_of_the_overlap_shape_passes_on_the_correct_node`, `sim/tests/split.rs`).
 // D-116
 // PROPOSED(D-127): re-pinned from seed 219, whose schedule D-127 moved.
@@ -9724,8 +9725,8 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
 /// **D-270 moved seeds 216 and 309, and D-278 and D-279 moved seed 229**, which stood for a half without a
 /// lost write after D-270. The three run as they were found, and no half answers past the bound of the heal
 /// there as things stand, which is asserted. Seed 280 stands for a half without a lost write, the lowest of
-/// three in the first thousand; the others are 409 and 776. Seed 477 is the only one with one write lost
-/// first that needs no read to show that it was live. Both are range 2.
+/// three in the first thousand; the others are 409 and 776. Seed 477 stands for one with
+/// one write lost first, the lower of two, with 780. Both are range 2.
 // PROPOSED(D-121): a half's recovery is read from its first post-heal write.
 // D-221: seed 32 as found, and one seed on the node as it stands.
 // D-226: that one is seed 612, which was seed 468.
