@@ -52435,4 +52435,123 @@ times what it did, for three runs a seed in the place of two. All rows are divid
 
 ---
 
+## D-NNN — The checks on a merge are read a second time, check 15 is asked of the runs of splits and merges, and the runs of merges join the determinism test (SHARD.md §8, §10, §12, RAFT.md §5; Stage E; after D-046, D-106, D-168, D-244, D-256, D-261, D-271, D-272 and D-276)
+
+**Decided 2026-12-28** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Before.** Three things that the exit of Stage E asks of the tests were missing.
+
+- *The equivalence test had never seen two ranges merge.* SHARD.md §12 wants each fold of this stage compared on the
+  variant that trips it.
+- *And it compares a fold with itself.* `range_folds_under` holds a fold that goes with the records against
+  `invariants::all`, which is the same fold over the whole trace. That sees a verdict that depends on where the chunks
+  end, and nothing else. No check on a merge had a second form that asks its question in another way.
+- *Check 15 was asked of no run of `sim/split.rs` and `sim/merge.rs`*, though SHARD.md §12 says that both ask it. And no
+  run that merges was in the test which runs a seed inside the parallel driver and alone.
+
+**The second reading.** `sim/plain.rs` lays a whole run out by range and by replica and then asks each check's question
+of that. It was written from §8's sentences before the folds' code was read, and shares none with them, check 7's map
+included. `sim/tests/merge_folds.rs` feeds the folds one record after another. Each fold and its plain form have to
+break at the same record, or both at none. At eight prefixes the plain form reads the prefix alone, and all 29 folds,
+fed by thirty-seven records, are held against a checker that begins at the first record.
+
+| check | fold | what trips it | run | both name the same record |
+|---|---|---|---|---|
+| 11 | `MergeApplies` | `MergeDivergentReplicas` | `merge/apart.rs` | 1,000 of 1,000 |
+| 11 | `MergeApplies` | `MergeBeforeRightApplied` | `merge/behind.rs` | 1,000 of 1,000 |
+| 12, how a freeze ends | `FreezeEnds` | `UnfreezeBeforeAbortCommitted` | `merge/unheard.rs` | 1,000 of 1,000 |
+| 12, what a leader proposes | `AttemptEnds` | both rules that hold a new leader back, lifted | `merge/unapplied.rs` | 100 of 100 |
+| 13, a range that has merged | `JoinsBehindTheMerge` | `JoinWithoutTheMerge` | `merge/whole.rs`, `leaderless` | 1,000 of 1,000 |
+| 18, a merge | `SplitLineage` | `MergeTakesLeftGeneration` | `merge/apart.rs` | 100 of 100 |
+| 22, merging or frozen | `ChangeWhileMerging` | `ChangeWhileFrozen` | `merge/changed.rs`, L and R | 1,000 of 1,000 each |
+| 22, a leader's first entry | `ChangeAfterFirstApply` | `ChangeBeforeFirstApply`, of the core | `merge/early.rs`, two shapes | 100 of 100 each |
+| 9, the fence | `FenceOfAMerge` | `MergeWithoutTheFence` | `merge/late.rs` | 100 of 100 |
+| the bound on a stall | `StallBound` | `EndedRangeStandsInTheWay` | `merge/whole.rs`, `never_fed` | 1,000 of 1,000, read one way |
+
+The runs are [52272289530](https://github.com/pchrysostomou/ananke/actions/runs/52272289530) and, for the four rows
+whose fault, fold or reading was changed after it, [52284263631](https://github.com/pchrysostomou/ananke/actions/runs/52284263631).
+The tests compare a hundred seeds at most, and for the thousand this cap was lifted in the trial.
+
+Check 12's second clause needs two faults at once. A new leader takes an attempt up only once it has applied an entry of
+its own term, and proposes an end of one only then too (D-261, rule 8). `AttemptTakenUpAtOnce` lifts the first rule, and
+the second is lifted beside it. Either rule alone keeps the clause.
+
+On correct runs both forms are silent: on eight directed ones (voters apart, a right replica behind, an abort that is not
+heard, a change of L and of R, a late copy, a replica that stands still, and one that does so below a split) and on the
+sharded sweep with the merges that it draws, 1,000 seeds each in the first of these runs. The fence's fold was changed
+after it, and the directed ones were asked again in the second. The sweep under `ChangeWhileFrozen` trips check 22 on 22
+of 1,000 seeds and on 3 of the first 100. That is too rare for a floor, and the two directed runs hold the clause on
+every seed, so the test prints its count and asserts that the two forms agree.
+
+**What differed.** Three things came up.
+
+- *The reading of check 18* asked its clause at the merge's record. §8 asks it at the first apply of the entry, which
+  comes behind that one. A trace that ends between the two has not come to it.
+- *The reading of check 11* did not know the voters of a range that a split had made. They are those of its creation
+  until its first `RaftConfig`.
+- *The fold of check 9's clause on the fence* judged the writes behind a merge by the generation that the merge ought to
+  give, one above both ranges. §3 and §8 mean the one that the merged range has: its clients name it, and its servers
+  compare with it. Under `MergeTakesLeftGeneration`, which gives too low a one, the fold named a right write on every
+  seed. Now it goes by the generation that the range shows, and by the rule's where a later record shows more, since a
+  crash can take the merge's own record. On correct code the two are one number. That a merge gave a wrong generation is
+  check 18's to say, and it says so before any write.
+
+**Check 22's clause on a leader's first entry.** §10 and §12 said that `ChangeWhileFrozen` trips both clauses of
+check 22. It cannot. It lifts the range layer's refusal on a range that merges or is frozen. The refusal before a leader
+has applied an entry of its own term stands in the core, for every caller, and nothing lifted it. So no run of any stage
+had tripped the clause. `ChangeBeforeFirstApply` is a variant of the core that lifts this and nothing else. No build ever
+did so.
+
+In `merge/early.rs` an operator asks a server for a change of voters as soon as it is elected, while nothing of its term
+can commit. In one shape the range is a plain one. In the other it has been frozen, and the new leader has the freeze in
+its log and has not applied it. It holds the range for a live one, so the range layer lets the change pass, and the
+core's rule is all that is left. The clause names the change in both shapes, and check 22's other clause in neither. The
+correct core is asked at the same moment and refuses on every seed.
+
+**The bound on a stall** was held by hand-written traces and by breaks of the node (D-276), and no variant of a run
+tripped it. One does: where nothing proves to a node that a range has ended, the old right replica of a server that
+stands still at the merge refuses each snapshot that would bring it past. The run is `taken_in` of `whole.rs` with
+`EndedRangeStandsInTheWay`, and nothing is cut off and no node crashes from the stall on. The reading measures how long a
+replica stood still in all. So it can refute the fold where that speaks too early, and not where it is silent: whether
+the voters were in contact it does not ask. In this run nothing keeps them apart, and there the fold spoke between
+4.000000 s and 4.002849 s after the stall began. The bound is 4 s.
+
+**Check 15.** `split::checked` asks it now, and through it every run of `sim/split.rs`, `split/first_copy.rs`,
+`split/placeholder.rs` and `sim/merge.rs` with its folder. At 1,000 seeds five tests tripped it, on every seed
+([52259762520](https://github.com/pchrysostomou/ananke/actions/runs/52259762520)). All five have an operator that leaves
+a range with two voters on purpose, to have a change of voters in a window of the merge or to take a node off the range.
+The check is right to name that. So a run says which range its operator shrinks, and the verdict asks that check 15 names
+this change, from three voters to two, and nothing where that range's configurations are left out. Every other run keeps
+three voters throughout. All 58 tests of the two files are green at 1,000 seeds
+([52272289530](https://github.com/pchrysostomou/ananke/actions/runs/52272289530)).
+
+**Determinism.** `a_seed_of_a_directed_merge_inside_the_driver_gives_the_sequential_trace` runs one of each way in which
+the runs of a merge start their cluster or draw. Those that others lean on: `apart` for `across`, `behind`, `moved`,
+`outside`, `resplit`, `whole` and half of `insists`; `unheard` for `found`, `changed`, `unaware` and the other half;
+`crash` for `window`; `unapplied` for `early`; `told` for `fed`. `unfed` only calls others. Not in it is `doubled_write`
+of `sim/merge.rs`, which starts with no faults.
+
+**What holds each test.** Faults that were put in, at 20 seeds, each with a control that is green
+([52284263631](https://github.com/pchrysostomou/ananke/actions/runs/52284263631)):
+
+| fault | what turns red |
+|---|---|
+| the folds never see a run's first `RangeUnfrozen` | the comparison of how a freeze ends: the fold speaks a record late, on 20 of 20 |
+| the plain form leaves a run's first `RangeMerged` out | both comparisons of check 11, and that of check 18 |
+| a merge's cluster draws from how many runs came before | the determinism test |
+| the fence goes by the rule's generation alone, as it did | its host test, where a merged range stands too low |
+| the fence goes by the shown generation alone | its host test, where the merge's own record is missing |
+
+**Rejected.** *Reading the other folds a second time here.* Those of Stages B to D have one reading, but for check 26 and
+the balance check. That is an issue of its own. *A record put into a correct run*, for check 22's clause: it shows that
+the reading works, and not that a run can come to it. *Leaving the fence's fold as it was*, with a sentence in §8 that
+the merge's generation is the one §6 gives: the servers go by the one that the range has, and a check that asks for
+another says nothing about them.
+
+**What a comparison does not see.** A sentence of §8 that is itself wrong: both forms follow it. A record that no node
+traces. For the bound on a stall, a fold that is silent where voters were cut off.
+
+---
+
 _Next entry: D-282. Add one before implementing anything not covered above._
