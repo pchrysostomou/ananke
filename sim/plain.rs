@@ -785,10 +785,12 @@ impl<'a> Laid<'a> {
                     Answer::Open(what)
                 }
             };
-            // The clause is asked at the first apply of the entry, whose record comes last (§8).
-            let applied = self.first.get(&left).and_then(|first| first.get(&index));
-            let at = applied.map_or(at, |applied| at.max(*applied));
-            found.extend(self.ask(at, [left, right], question));
+            // The clause is asked at the first apply of the entry, whose record comes last (§8). A trace
+            // that ends between the two records has not come to it.
+            let Some(applied) = self.first.get(&left).and_then(|first| first.get(&index)) else {
+                continue;
+            };
+            found.extend(self.ask(at.max(*applied), [left, right], question));
         }
         found
     }
