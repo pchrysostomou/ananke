@@ -11308,7 +11308,9 @@ fn fills_a_placeholder(before: &[TraceRecord], server: u64, range: u64) -> bool 
 /// The guard that the absence pins keep (D-099, D-100): every live install on the run traces the state
 /// read back and the snapshot at one instant, which is what D-091's fourth arm reads a switch by, and
 /// nothing of the replica stands between them and its restatement but the configuration that comes with
-/// it. The `raft` task restates the replica once it has ended what it is in. If it is idle, that is the
+/// it. The end of a stream that the server sends of that range is no word of the replica: the `snapshot`
+/// task goes on with its streams at the instant of the switch, and gave one up there on seed 604. The
+/// `raft` task restates the replica once it has ended what it is in. If it is idle, that is the
 /// same instant. If it is not, the restatement stands at the instant at which that work ended: on seed 394,
 /// 1.77 ms after the switch, for a read of another range (D-279). Returned are how many installs there
 /// were, the server and the range of each that filled a placeholder, which this does not ask, and how many
@@ -11367,12 +11369,13 @@ fn live_installs_are_restated_next(
             before.at
         );
         // D-279: the first record of the replica after the switch, and before it the last of another range
-        // that is not of the apply task: what the `raft` task was in.
+        // that is neither of the apply task nor of the `snapshot` task: what the `raft` task was in.
         let on = |after: &&TraceRecord| after.node.map(|at| u64::from(at.get())) == Some(*server);
         let mut busy = None;
         let next = report.records[index + 1..].iter().filter(on).find(|after| {
             match (raft::range_of(&after.event), &after.event) {
                 (Some(of), TraceEvent::RaftConfig { .. }) if of == *range => false,
+                (_, TraceEvent::RaftSnapshotGaveUp { .. }) => false,
                 (Some(of), _) if of == *range => true,
                 (_, TraceEvent::RaftApply { .. }) | (None, _) => false,
                 (Some(_), _) => {
