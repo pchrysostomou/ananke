@@ -168,7 +168,9 @@ impl Host for Reader {
         Box::pin(async {})
     }
 
-    fn rejected(&self, _range: RangeId, _leader: Option<ServerId>) {}
+    fn rejected(&self, _: RangeId, _: Option<ServerId>, _: bool) -> Boxed<'_, io::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn apply(&self, job: ApplyJob) {
         if let ApplyWork::Entries(entries) = job.work
