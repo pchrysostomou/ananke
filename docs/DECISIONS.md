@@ -52460,10 +52460,14 @@ keeps the highest that it has seen.
 **What shows it.** `sim/merge/gone.rs` has four nodes and an operator who is cut off after he has asked for a move of
 the right range. The network loses his request in one run. In the other the range's leader takes it while the new
 server is cut off, refuses the merge until it has given the change up (D-245), and then the merge begins. He is back
-once the ranges are one, and gives his move up TO-FILL ms after nothing keeps the answer from him, on 1,000 seeds of each
-(TO-FILL-RUN). The bound is a quarter above the longest: TO-FILL. With the word dropped he waits on, on every seed. The variant
-`MoveNeverRetried` (D-234) does the same in both runs and stands for this too. Four tests of the driver have the
-cases above, and are red where any other range ends the move.
+once the ranges are one. When nothing keeps the answer from him any more, he gives his move up after 65.4 to 85.7 ms in
+the first run and after 5.5 to 261.1 ms in the second, on 1,000 seeds of each
+([52277814896](https://github.com/pchrysostomou/ananke/actions/runs/52277814896)). The bound is a quarter
+above the longest, 330 ms. With the word dropped he waits on, on all 20 seeds of the first run that were tried. The
+variant `MoveNeverRetried` (D-234) waits on in both runs, on each of the 1,000 seeds, and stands for this too. Four tests
+of the driver have the cases above. Two of them, on the right half and on an older descriptor of the neighbour, are red
+where any other range ends the move
+([52272370120](https://github.com/pchrysostomou/ananke/actions/runs/52272370120)).
 
 **The rebalancer has no such hole.** It gives a move up after its own patience whoever answers, and forgets it as soon
 as meta has the range no more. While meta still has it the move keeps its place.
@@ -52501,14 +52505,19 @@ for whoever takes its replica away: a merge, a collection and an install behind 
 takes none while it serves a read, and it serves none of a range that it holds (D-279).
 
 **What shows it.** Lists by hand have each way out against each way in, on both sides. The clause has a second form, which
-reads the whole trace for one replica at a time. The two agree on 4,000 drawn lists, and on whole nodes on a tenth of
-the sharded sweep's seeds (`sim/tests/first_copy.rs`: TO-FILL replicas gone, TO-FILL applies and reads judged). No correct
-run trips it at 1,000 seeds of merges, moves, collections, installs, balance and the sharded sweep (TO-FILL-RUN).
+reads the whole trace for one replica at a time. The two agree on 4,000 drawn lists. They agree on whole nodes too, on a
+tenth of the sharded sweep's seeds (`sim/tests/first_copy.rs`): on 100 seeds 501 replicas go, and 193,009 applies and
+reads are judged ([52301115778](https://github.com/pchrysostomou/ananke/actions/runs/52301115778)).
+No correct run trips it at 1,000 seeds of merges, collections, installs, balance and the sharded sweep
+([52282225750](https://github.com/pchrysostomou/ananke/actions/runs/52282225750)).
 
 **The pair is two breaks by patch.** No line of the server makes a node serve from such a replica. Its store leaves the
 tables with it, and a request for a range that the node has not got is refused (`refuse_unheld`). So a patch lets the
-node read the range's first key once more right after a collection, and another lets it apply the replica's last entry
-once more. The clause names both on every seed, and no other check does (TO-FILL-RUN).
+node read the range's first key once more right after a collection, and another lets it apply the replica's first entry
+once more. The clause names both on each of 20 seeds, and no other check does
+([52301115778](https://github.com/pchrysostomou/ananke/actions/runs/52301115778)). It has to be the first
+entry: check 1 takes a replica that has gone for an empty one, and names any later entry by itself
+([52282198978](https://github.com/pchrysostomou/ananke/actions/runs/52282198978)).
 
 **What it costs.** A record costs the same steps at 10, 100 and 1,000 ranges (`sim/tests/steps.rs`). A start and a
 refusal cost as much as the node has replicas.
