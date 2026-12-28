@@ -599,10 +599,10 @@ fn a_merge_that_is_asked_for_while_a_split_is_open_waits_for_its_end() {
     all_is_well(&runs);
 }
 
-/// How long an operator takes at most to give a move up once nothing keeps the end of its range from him
-/// ([`Gone::took`]). The longest of 1,000 seeds was 261.1 ms, and this is a quarter more. He can have asked the meta
-/// range in vain just before that moment. Then his round lasts up to 100 ms more, his pause 40 ms, and in the next
-/// round he waits 100 ms for the range before he asks the meta range again and hears from it.
+/// How long an operator takes at most to give a move up once nothing keeps the end of the range from it
+/// ([`Gone::took`]). The longest of 1,000 seeds was 261.1 ms, and this is a quarter more. It can have asked the meta
+/// range in vain just before that moment. Then its round lasts up to 100 ms more, its pause 40 ms, and in the next
+/// round it waits 100 ms for the range before it asks the meta range again and hears from it.
 const GIVES_UP_WITHIN: Duration = Duration::from_millis(330);
 
 /// **What the two runs are about**, on every seed. The operator's request got lost and no change of voters was ever
@@ -631,12 +631,13 @@ fn no_change_is_open_at_the_merge(seed: u64, Gone { run, refused, .. }: &Gone, a
             TraceEvent::RaftChangeGivenUp { range: RIGHT, .. }
         )
     });
-    let open = first(run, of_the_right).expect("a leader took it")..over.expect("he gave it up");
+    let open =
+        first(run, of_the_right).expect("a leader took it")..over.expect("the move was given up");
     assert!(open.start < open.end && open.end < merges, "seed {seed}");
     assert!(*refused > 0, "seed {seed}: the merge was not refused");
 }
 
-/// **ananke#411.** An operator who waits for the end of a move hears from the meta range that his range was merged away,
+/// **ananke#411.** An operator that waits for the end of a move hears from the meta range that its range was merged away,
 /// and says that the move came to nothing, on every seed of both runs.
 #[test]
 fn an_operator_whose_range_was_merged_away_gives_its_move_up() {
@@ -647,7 +648,7 @@ fn an_operator_whose_range_was_merged_away_gives_its_move_up() {
             no_change_is_open_at_the_merge(seed, &shape, ask);
             assert_eq!(shape.said, Some(RebalancePhase::Abandoned), "seed {seed}");
             let took = shape.took();
-            took.unwrap_or_else(|| panic!("seed {seed}: he spoke before he could know"))
+            took.unwrap_or_else(|| panic!("seed {seed}: it spoke before it could know"))
         });
         let (least, most) = (took.iter().min(), took.iter().max());
         println!(
@@ -658,7 +659,7 @@ fn an_operator_whose_range_was_merged_away_gives_its_move_up() {
     }
 }
 
-/// One who waits on for a leader's word, `MoveNeverRetried`, never hears one. No check of the trace names him, since
+/// One that waits on for a leader's word, `MoveNeverRetried`, never hears one. No check of the trace names it, since
 /// the bound on a move stands still while the range has no majority of voters.
 #[test]
 fn an_operator_who_waits_on_for_a_range_that_was_merged_away_is_seen() {
@@ -666,11 +667,11 @@ fn an_operator_who_waits_on_for_a_range_that_was_merged_away_is_seen() {
     for ask in [Ask::Lost, Ask::GivenUp] {
         let said = sweep(seeds(), |seed| {
             let shape = gone(seed, waits, ask);
-            shape.run.check().expect("no check names him");
+            shape.run.check().expect("no check names it");
             no_change_is_open_at_the_merge(seed, &shape, ask);
             shape.said
         });
         assert!(said.iter().all(Option::is_none), "{ask:?}: {said:?}");
-        println!("{ask:?}: {} seeds, he waits on in each", said.len());
+        println!("{ask:?}: {} seeds, it waits on in each", said.len());
     }
 }

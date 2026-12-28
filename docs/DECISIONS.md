@@ -52437,11 +52437,11 @@ times what it did, for three runs a seed in the place of two. All rows are divid
 
 ---
 
-## D-NNN — An operator whose range was merged away gives his move up (SHARD.md §7, `crates/ananke-shard/src/movement.rs`, `sim/merge/gone.rs`, ananke#411; after D-245 and D-261; decided under the owner's delegation)
+## D-NNN — An operator whose range was merged away gives its move up (SHARD.md §7, `crates/ananke-shard/src/movement.rs`, `sim/merge/gone.rs`, ananke#411; after D-245 and D-261; decided under the owner's delegation)
 
-An operator who hears no leader of his range asks meta who has it now (D-245). After a merge nobody leads the range
+An operator that hears no leader of its range asks meta who has it now (D-245). After a merge nobody leads the range
 any more, and meta names the left range for its keys. The operator dropped that answer, since it is of another range.
-So he waited for ever, and began no other move. D-261 left this open.
+So it waited for ever, and began no other move. D-261 left this open.
 
 **What is decided.** A descriptor from meta says that the range is gone where it covers the range's first key, names
 another range and has a generation above the one that the move named. The move is abandoned then, once the
@@ -52457,13 +52457,13 @@ keeps the highest that it has seen.
   nothing, and neither does an older descriptor of the left neighbour.
 - Whoever has the key after the merge is above it, also a range that a later split made at the old boundary.
 
-**What shows it.** `sim/merge/gone.rs` has four nodes and an operator who is cut off after he has asked for a move of
-the right range. The network loses his request in one run. In the other the range's leader takes it while the new
-server is cut off, refuses the merge until it has given the change up (D-245), and then the merge begins. He is back
-once the ranges are one. When nothing keeps the answer from him any more, he gives his move up after 65.4 to 85.7 ms in
-the first run and after 5.5 to 261.1 ms in the second, on 1,000 seeds of each
+**What shows it.** `sim/merge/gone.rs` has four nodes and an operator that is cut off after it has asked for a move of
+the right range. The network loses its request in one run. In the other the range's leader takes it while the new
+server is cut off, refuses the merge until it has given the change up (D-245), and then the merge begins. The operator
+is back once the ranges are one. When nothing keeps the answer from it any more, it gives its move up after 65.4 to
+85.7 ms in the first run and after 5.5 to 261.1 ms in the second, on 1,000 seeds of each
 ([52277814896](https://github.com/pchrysostomou/ananke/actions/runs/52277814896)). The bound is a quarter
-above the longest, 330 ms. With the word dropped he waits on, on all 20 seeds of the first run that were tried. The
+above the longest, 330 ms. With the word dropped it waits on, on all 20 seeds of the first run that were tried. The
 variant `MoveNeverRetried` (D-234) waits on in both runs, on each of the 1,000 seeds, and stands for this too. Four tests
 of the driver have the cases above. Two of them, on the right half and on an older descriptor of the neighbour, are red
 where any other range ends the move
@@ -52473,9 +52473,9 @@ where any other range ends the move
 as meta has the range no more. While meta still has it the move keeps its place.
 `a_move_of_a_range_that_is_gone_is_abandoned_and_forgotten` holds that.
 
-**Not covered.** No check of the trace names an operator who waits on for a range that is gone: the bound on a move
-stands still where no majority of the range's voters has a replica. The directed runs ask him instead. And an operator
-who *begins* a move of a range that is gone still hears that nobody answers. He reads meta again before he asks once
+**Not covered.** No check of the trace names an operator that waits on for a range that is gone: the bound on a move
+stands still where no majority of the range's voters has a replica. The directed runs ask it instead. And an operator
+that *begins* a move of a range that is gone still hears that nobody answers. It reads meta again before it asks once
 more, and finds the other range.
 
 ---

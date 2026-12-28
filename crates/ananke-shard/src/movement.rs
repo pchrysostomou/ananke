@@ -65,7 +65,7 @@ pub struct MoveAttempt {
     /// it lives, since a split takes the right end away.
     // D-245: an operator that hears no leader reads the descriptor again.
     key: Bytes,
-    /// The range as the operator had it when he asked, to compare with what meta has since.
+    /// The range as the operator had it when it asked, to compare with what meta has since.
     // D-NNN
     own: Box<RangeDescriptor>,
     from: ServerId,
@@ -605,7 +605,7 @@ mod tests {
     }
 
     /// The range itself, whatever became of it: as the operator knows it, moved, the left half of a split,
-    /// merged with its right half again, and as it was before he asked. What each says of the move is
+    /// merged with its right half again, and as it was before the request. What each says of the move is
     /// `poll`'s to decide.
     #[test]
     fn a_descriptor_that_names_the_range_says_where_it_is() {

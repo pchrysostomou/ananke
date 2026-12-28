@@ -1,7 +1,7 @@
 //! **An operator whose range is merged away** (SHARD.md §7; ananke#411). Four nodes, with the two ranges on the
 //! first three. An operator asks for a move of the right range's replica from node 3 to node 4, and is cut off
-//! before he hears more of it. Once no change of the range's voters is open, the left range takes the right one in
-//! for another operator. Then the first one is back. Nobody leads his range any more, and nobody holds a replica
+//! before it hears more of the move. Once no change of the range's voters is open, the left range takes the right one in
+//! for another operator. Then the first one is back. Nobody leads its range any more, and nobody holds a replica
 //! of it.
 // D-NNN
 
@@ -36,7 +36,7 @@ pub enum Ask {
 pub struct Gone {
     /// The run.
     pub run: Report,
-    /// What the operator said of his move in the end. `None` if he still waits.
+    /// What the operator said of its move in the end. `None` if it still waits.
     pub said: Option<RebalancePhase>,
     /// How often the merge was refused since a change of voters was open.
     pub refused: usize,
@@ -102,7 +102,7 @@ pub fn gone(seed: u64, variants: RangeVariants, ask: Ask) -> Gone {
     }
 }
 
-/// Whether `event` is a request for a move, as he who asks sends it.
+/// Whether `event` is a request for a move, as the operator sends it.
 fn asks_for_a_move(event: &TraceEvent) -> bool {
     let TraceEvent::MessageSent { payload, .. } = event else {
         return false;
@@ -113,7 +113,7 @@ fn asks_for_a_move(event: &TraceEvent) -> bool {
 
 impl Pair {
     /// Asks for the merge every [`AGAIN`] until the right range's leader has given the change of its voters up.
-    /// Gives back how often he who asked heard that a change is open.
+    /// Gives back how often the operator that asked heard that a change is open.
     fn refused_until_given_up(&mut self, from: usize) -> usize {
         let (limit, asked) = (self.cluster.sim.now() + STUCK, self.requests.len());
         loop {
@@ -141,9 +141,9 @@ impl Pair {
 }
 
 impl Gone {
-    /// How long the operator took to say how his move ended, from the moment at which nothing kept it from him any
-    /// more: his patience was over, he was back, and the meta range had the left range for the right one's keys.
-    /// `None` if he said nothing, or before that.
+    /// How long the operator took to say how its move ended, from the moment at which nothing kept that from it any
+    /// more: its patience was over, it was back, and the meta range had the left range for the right one's keys.
+    /// `None` if it said nothing, or before that.
     #[must_use]
     pub fn took(&self) -> Option<Duration> {
         let at = |which: &dyn Fn(&TraceEvent) -> bool| {
