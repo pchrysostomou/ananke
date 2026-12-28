@@ -44,7 +44,8 @@ fn beside_what_it_found(report: &Grown) -> usize {
 
 /// `RebalancerIgnoresTheCap` in the run where the changes of a rebalancer that crashed outlast the
 /// takeover: the next one begins moves beside them as if they were not there. The check of the cap names
-/// it, and the second reading finds more than four. The right one has four at most by the same reading, and
+/// it by the question that it asks of an office that is alone and young, and the second reading finds more
+/// than four. The right one has four at most by the same reading, and
 /// on some seeds it does begin a move beside a change that it found.
 #[test]
 fn a_rebalancer_that_counts_nothing_that_it_finds_is_caught() {
@@ -56,7 +57,7 @@ fn a_rebalancer_that_counts_nothing_that_it_finds_is_caught() {
         let broken = ran(RangeVariants::of(&[RangeVariant::RebalancerIgnoresTheCap]));
         let (most, said) = (beside_what_it_found(&broken), broken.capped().err());
         println!("F {seed} right {right} broken {most} {said:?}");
-        let named = (said.as_ref()).is_some_and(|said| said.contains("moves under way"));
+        let named = (said.as_ref()).is_some_and(|said| said.contains("alone in office since"));
         let caught = named && most > AT_ONCE && right <= AT_ONCE;
         let why = || format!("seed {seed}: right {right}, broken {most}, {said:?}");
         caught.then_some(()).ok_or_else(why)
