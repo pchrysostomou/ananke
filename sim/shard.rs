@@ -2536,7 +2536,10 @@ fn run_watched(
         watch.checks.stopped.is_some(),
         |sim, records| raft::Report::so_far(sim, records, last_heal, first_range_of_key),
         |run| {
-            let mut late = run.late_writes_by_final_range();
+            let mut late = Vec::new();
+            if run.uniform() {
+                late.extend(run.late_writes_by_final_range());
+            }
             if drawn {
                 late.extend(merges::late_thaws(run, last_fault_healed));
             }

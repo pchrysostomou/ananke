@@ -51787,8 +51787,8 @@ merge brought is explained by the move of the range that took it in; each has a 
 On 1,000 seeds 27 changes went to a range that merged or was frozen: 22 were refused, two were taken once the merge was over, and three had a
 request without an answer. No refused one is followed by a node that only it explains. Under a leader that refuses a change and takes it all the
 same 14 of 21 are, and point 9 finds 11 of them; in the other three a message came twice. Check 22 finds all 21.
-`ChangeWhileFrozen` is caught by check 22 on 23 of 1,000 seeds, and by nothing else. `MergeNotResumed` is caught by point 4's bound on 10, and by
-nothing else; with 1.25 s it was 11. `MetaOverwritesByArrival` is caught by check 16 on 155 of the 435
+`ChangeWhileFrozen` is caught by check 22 on 23 of 1,000 seeds, and by nothing else. `MergeNotResumed` is caught by point 4's bound on 11, and by
+nothing else. `MetaOverwritesByArrival` is caught by check 16 on 155 of the 435
 seeds that ask for a merge. On seven of these the late record is of a range that a merge had ended: the merged range's record begins before it
 and has a higher generation, and the old one is stored over it. A split cannot bring that about, for it moves no range's start. So the variant
 has a second way to be caught, with a test of its own.
@@ -51798,7 +51798,9 @@ Each of the runs that ask until the ranges are one (`Pair::merges_at_last`, thre
 at most: that network loses nothing.
 
 **Not judged**
-- A freeze or a write that has time left when the run ends. A run goes on for it only if its schedule is uniform and no check stopped it.
+- A freeze or a write that has time left when a check stopped the run. The write bound is asked under the uniform policy alone (D-016), and so a
+  run goes on for a write only under that one. For a freeze it goes on under every policy: seed 411 under `MergeNotResumed` ends 2.2 s after the
+  heal under another one, 60 ms before the time of its freeze does, and would be let through.
 - A freeze that was never let go, where the right range lost the data of a majority of its replicas, or the left one did and the attempt is
   open. Seed 820 of an older draw was one of the first kind: two of three replicas gone. The sweep prints the seeds of each kind,
   and on 1,000 seeds there is none of either.

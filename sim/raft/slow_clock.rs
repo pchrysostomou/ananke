@@ -504,8 +504,10 @@ impl Report {
 /// `late` is the reading that the run's check asks, and `advance` moves the run on and says whether it
 /// still goes.
 ///
-/// A run with neither a slow clock nor such a freeze ends where it did, and so does one of which liveness
-/// is not asked. None of them is read here, so its trace is not copied (D-264).
+/// A run with neither a slow clock nor such a freeze ends where it did. So does one with a slow clock alone
+/// of which liveness is not asked, since its policy is not the uniform one (D-016). None of them is read here,
+/// so its trace is not copied (D-264). The end of a freeze is asked for under every policy, and a run goes on
+/// for it under every one: it would end before the time of the freeze does.
 pub(crate) fn go_on(
     sim: &mut Sim,
     drifts: &[i64],
@@ -515,8 +517,8 @@ pub(crate) fn go_on(
     late: impl Fn(&Report) -> Vec<Late>,
     mut advance: impl FnMut(&mut Sim, Duration) -> bool,
 ) -> Duration {
-    let slow = drifts.iter().copied().any(is_slow);
-    if stopped || !(slow || frozen) || sim.policy() != Policy::Uniform {
+    let slow = sim.policy() == Policy::Uniform && drifts.iter().copied().any(is_slow);
+    if stopped || !(slow || frozen) {
         return Duration::ZERO;
     }
     let from = sim.now();
@@ -1494,10 +1496,15 @@ mod tests {
             let led = [Some((2, FOR_GOOD)); 2];
             run_frozen(TRUE_CLOCKS, EITHER, led, (Some(0), None, None), 0)
         };
-        let goes_on = |frozen, stopped| {
+        let under = |policy, drifts: [i64; 3], frozen, stopped| {
+            let policy = Some(policy);
+            let config = SimConfig {
+                policy,
+                ..SimConfig::new(0)
+            };
             go_on(
-                &mut Sim::new(SimConfig::new(0)),
-                &TRUE_CLOCKS,
+                &mut Sim::new(config),
+                &drifts,
                 frozen,
                 stopped,
                 |_, _| {
@@ -1511,11 +1518,19 @@ mod tests {
                 },
             )
         };
+        let goes_on = |frozen, stopped| under(Policy::Uniform, TRUE_CLOCKS, frozen, stopped);
         assert_eq!(goes_on(false, false), Duration::ZERO);
         assert_eq!(goes_on(true, true), Duration::ZERO, "a check stopped it");
         let steps = FREE_WITHIN.as_nanos().div_ceil(election_max().as_nanos());
         let steps = u32::try_from(steps).expect("few");
         assert_eq!(goes_on(true, false), election_max() * steps);
+        // The bound on a freeze is asked under every policy, and that on a write under the uniform one alone.
+        let other = Policy::Pct { depth: 2 };
+        assert_eq!(
+            under(other, TRUE_CLOCKS, true, false),
+            election_max() * steps
+        );
+        assert_eq!(under(other, SLOW, false, false), Duration::ZERO);
     }
 
     /// What says whether a freeze outlasts the last heal reads the trace as it comes. Wherever the last look at it
