@@ -5650,7 +5650,7 @@ impl Report {
     /// All that [`Report::liveness`] finds, in its order.
     // D-268
     pub(crate) fn late_writes(&self) -> Vec<Late> {
-        let live = self.ranges_with_a_majority_up();
+        let live = self.ranges_asked_for_a_write();
         if live.is_empty() {
             return Vec::new();
         }
@@ -5688,7 +5688,7 @@ impl Report {
     /// The violation, naming the range and the bound.
     // PROPOSED(D-121): `liveness`'s per-range arms, readable on their own.
     pub fn liveness_of_the_ranges(&self) -> Result<(), String> {
-        let live = self.ranges_with_a_majority_up();
+        let live = self.ranges_asked_for_a_write();
         if live.is_empty() {
             return Ok(());
         }
@@ -5878,7 +5878,7 @@ impl Report {
             return Vec::new();
         }
         let bound = election_max() * LIVENESS_TIMEOUTS;
-        let live = self.ranges_with_a_majority_up();
+        let live = self.ranges_asked_for_a_write();
         self.writes_after_heal_by_starting_range()
             .into_iter()
             .filter_map(|(range, took)| Some((range, took?)))
@@ -6056,7 +6056,7 @@ impl Report {
     /// All that [`Report::liveness_by_final_range`] finds, in its order.
     // D-268
     pub(crate) fn late_writes_by_final_range(&self) -> Vec<Late> {
-        let live = self.ranges_with_a_majority_up();
+        let live = self.ranges_asked_for_a_write();
         if live.is_empty() {
             return Vec::new();
         }

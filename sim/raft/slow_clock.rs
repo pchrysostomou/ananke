@@ -35,7 +35,7 @@
 //! Nobody can take a write to a frozen key, whoever could win its range. So while the freeze lasts, the
 //! time for that write counts by the same clock as the end of the freeze, and from then on as for any
 //! other. A write that any of several keys could have brought counts so only while each key that a client
-//! has asked for is frozen.
+//! has asked for is frozen. And where nobody can end the freeze, nobody is asked for that write.
 //!
 //! A run that ends 2.2 s after the heal cannot say what happens at 5 s. So the driver goes on
 //! (`go_on`) while such a range has time left. That asks the same question later. It is no
@@ -316,6 +316,18 @@ impl Report {
         !self.has_time(&late.owed, self.ended)
     }
 
+    /// The ranges of which the write bound asks a write: those with a majority up
+    /// ([`Report::ranges_with_a_majority_up`]), but for one that is still frozen and that nobody can let go
+    /// ([`Attempted::nobody_ends`]). Its keys take no write before that, and its freeze is not late either.
+    // D-NNN
+    pub(super) fn ranges_asked_for_a_write(&self) -> BTreeSet<u64> {
+        let live = self.ranges_with_a_majority_up();
+        let attempts = attempts_of(&self.records).into_iter();
+        let shut = attempts.filter(|one| one.nobody_ends(&live).is_some());
+        let shut: BTreeSet<u64> = shut.map(|one| one.name.1).collect();
+        &live - &shut
+    }
+
     /// A write to `key`, which `range` serves where the run stopped.
     // D-NNN
     pub(super) fn write_of_a_key(&self, key: &Bytes, range: u64) -> Owed {
@@ -370,9 +382,7 @@ impl Report {
                 for (key, _) in keys.iter().filter(|(_, asked)| **asked <= at) {
                     let range = self.serving_at(splits, key, at);
                     match freezes.iter().find(|one| one.freezes(range, at)) {
-                        Some(one) => {
-                            leaders_of.insert(one.waits_for(at));
-                        }
+                        Some(one) => wait_for(one),
                         None => writable = true,
                     }
                 }
@@ -1384,6 +1394,32 @@ mod tests {
         };
         assert!(pending(8_000), "it has time left");
         assert!(!pending(8_001), "never let go");
+    }
+
+    /// Nobody can take a write to a key that stays frozen because the left range lost its majority, so none
+    /// is late, by any of the three readings, and the run does not go on for one. With the majority there it
+    /// is. When it is there again the write has its two seconds from then on, and the freeze its share of them.
+    // D-NNN
+    #[test]
+    fn a_write_to_a_key_that_nobody_can_let_go_is_not_late() {
+        let of = |over: Option<u64>, ret, more: Vec<TraceRecord>| {
+            let led = [Some((2, FOR_GOOD)), Some((3, FOR_GOOD))];
+            let freeze = (Some(0), over, over.map(ms));
+            let mut run = run_frozen(TRUE_CLOCKS, EITHER, led, freeze, 5_200);
+            run.history.ops = vec![put("r", 0, ret)];
+            let run = with(run, more);
+            (late_in(&run), run.waits(Report::late_writes))
+        };
+        assert_eq!(of(None, None, vec![]), (3, false), "somebody can");
+        let gone = || lost(100, SINGLE_GROUP);
+        assert_eq!(of(None, None, vec![gone()]), (0, false), "nobody can");
+        let again = || vec![gone(), back(2_000, SINGLE_GROUP)];
+        assert_eq!(of(Some(3_000), Some(4_000), again()).0, 0, "just in time");
+        assert_eq!(of(Some(3_000), Some(4_001), again()).0, 3, "too late");
+        // Let go at 200 ms, it has two seconds from then on, for until then nobody could.
+        let ended = |ret| of(Some(200), ret, vec![gone()]).0;
+        assert_eq!((ended(Some(2_200)), ended(Some(2_201))), (0, 3));
+        assert_eq!(ended(None), 3, "never written");
     }
 
     /// The left range's own key is not frozen, and server 3 could win that range, so a write to it has two
