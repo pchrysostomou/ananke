@@ -20,7 +20,7 @@ use std::time::Duration;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, MessageId, NodeId, RangeState, TraceEvent};
 use ananke_raft::ServerId;
-use ananke_raft::apply::Command;
+use ananke_raft::apply::{Command, Outcome, SplitRefusal};
 use ananke_raft::client::Reply;
 use ananke_raft::message::Message;
 use ananke_shard::client::{RangedRequest, RangedResponse};
@@ -77,6 +77,35 @@ impl Pair {
                 .count(),
             led_next,
             run: self.end(),
+        }
+    }
+
+    /// Splits [`RIGHT`] at `k3` and stops within [`FINE`] of the first apply, which is behind the trace's record `from`.
+    /// Returns the new range. Its leader's node has no id for one until range 0 has granted it a block, and range 0 can
+    /// get its leader late where elections are [`SLOW`]. The node refuses until then, and the operator asks again.
+    // D-092
+    fn splits_the_right(&mut self, from: usize) -> u64 {
+        let limit = self.cluster.sim.now() + STUCK;
+        let key = Bytes::from_static(b"k3");
+        let ask = Command::Split { key, right: 0 };
+        let no_id = Reply::Outcome(Outcome::Refused(SplitRefusal::NoRangeId));
+        let mut answer = self.send(RIGHT, ask.clone());
+        let mut next = from;
+        loop {
+            let fresh = self.cluster.sim.trace_from(next);
+            next += fresh.len();
+            if let Some((new, _)) = fresh.iter().find_map(split) {
+                return new;
+            }
+            if self.cluster.sim.now() >= limit {
+                self.give_up("the right range was not split");
+            }
+            let said = answer.lock().unwrap().take();
+            if let Some(said) = said {
+                assert_eq!(said, no_id, "the split was refused for another reason");
+                answer = self.send(RIGHT, ask.clone());
+            }
+            self.cluster.sim.run_for(FINE);
         }
     }
 
@@ -230,9 +259,7 @@ pub fn while_split(seed: u64) -> Insisted {
     }
     pair.run_for(Duration::from_millis(300));
     let from = pair.cluster.sim.trace_len();
-    let key = Bytes::from_static(b"k3");
-    let _ = pair.send(RIGHT, Command::Split { key, right: 0 });
-    let (new, _) = pair.finely(from, "the split", split);
+    let new = pair.splits_the_right(from);
     let begun = pair.asks_while_open(from, new);
     pair.insists(from, begun)
 }
