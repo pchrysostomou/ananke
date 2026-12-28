@@ -84,17 +84,19 @@ pub const WITHIN: Duration = Duration::from_secs(240);
 /// and a replica on each of its voters.
 pub const AT_ONCE: usize = 10;
 /// How long the right half of a split may take once the driver knows that the split was done. A run in which
-/// one takes longer ends there, in words.
-pub const HALF: Duration = Duration::from_secs(30);
+/// one takes longer ends there, in words. On ten seeds the slowest had come 16.3 s after its split was asked
+/// for, and this is a quarter more.
+pub const HALF: Duration = Duration::from_secs(21);
 /// How long the nodes are left alone before the quiet window, for what the clients left.
 pub const DRAIN: Duration = Duration::from_millis(500);
 /// The moves that the rebalancers may have in flight at once, which is their default (Q30).
 const MOVES: usize = 4;
 
-/// What a run may take. The records are twice those of a right run with ten quiet seconds, polls counted.
+/// What a run may take: a quarter more than the largest of ten right runs with ten quiet seconds, which had
+/// 6.7 million records, polls counted, and 1.03 GB.
 pub const CAPS: Caps = Caps {
-    records: 12_000_000,
-    bytes: MOST_BYTES,
+    records: 8_400_000,
+    bytes: 1_300_000_000,
 };
 
 /// How often the driver reads the trace.
