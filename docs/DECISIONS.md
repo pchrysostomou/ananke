@@ -52488,7 +52488,10 @@ fault (`CLUSTER_BOUND`); a lean trace has 7 million records at the most, its pol
 passes one of them is red. These runs were made while `CLUSTER_BOUND` was still 31 s, so their last phase began 12 s
 later than it does now. With the bounds as they stand 200 seeds without faults are green
 ([52296613041](https://github.com/pchrysostomou/ananke/actions/runs/52296613041)). Their first two phases are the same
-to the millisecond, and the last one is at rest after 14.7 s at the most.
+to the millisecond, and the last one is at rest after 14.7 s at the most. On the tree joined with D-277 to D-281 the thousand
+seeds with faults were run once more, and all are green
+([52301963126](https://github.com/pchrysostomou/ananke/actions/runs/52301963126)): the longest phase was at rest after
+59.5 s, and none later than 12.9 s after its last fault.
 
 **The shares.** On each of the thousand seeds every phase had four faults or more, and its replicas in place while they
 still came. A crash with moves open struck the node whose rebalancer is at work in 98.6, 88.3 and 82.9 of a hundred
