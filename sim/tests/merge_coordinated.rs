@@ -700,7 +700,7 @@ fn two_live_neighbours_become_one_range() {
 
 /// Judges every seed's `run` of a late copy by `judge` and says when the copies came: the soonest and the latest
 /// after the last node had taken the right half in. Every copy names the range from before the split, and the
-/// merge's generation is above. No run is kept: a thousand of these traces do not fit in a runner's memory.
+/// merge's generation is above. No run is kept: the traces of a night's seeds do not fit in a machine's memory.
 fn late_copies(what: &str, run: impl Fn(u64) -> Late + Sync, judge: impl Fn(u64, &Late) + Sync) {
     let shown = sweep(seeds(), |seed| {
         let late = run(seed);
