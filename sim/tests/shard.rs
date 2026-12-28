@@ -1935,8 +1935,8 @@ fn a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharde
 
 /// §10's `MergeNotResumed`: a leader of the left range that finds an attempt leaves it alone, so the right range
 /// stays frozen. The bound on a freeze finds that, and nothing else does. It takes a leader of the left range that
-/// is lost while its attempt is open, on 11 of seeds 0 to 999. So it is asserted from a thousand seeds on, at the
-/// premerge and the nightly tier (D-061). Below that the test runs the share.
+/// is lost while its attempt is open, on 14 of seeds 0 to 999 (52283930203). So it is asserted from a thousand
+/// seeds on, at the premerge and the nightly tier (D-061). Below that the test runs the share.
 // D-280
 #[test]
 fn a_leader_that_leaves_an_attempt_alone_is_caught_by_the_bound_on_a_freeze_on_the_sharded_sweep() {
@@ -1951,12 +1951,20 @@ fn a_leader_that_leaves_an_attempt_alone_is_caught_by_the_bound_on_a_freeze_on_t
 /// A freeze has its time under every policy, so a run goes on for one under every policy too. Seed 411 has a policy
 /// that is not the uniform one. Its run would end 60 ms before the time of a freeze that a leader left alone, and
 /// nobody would ask for that freeze's end.
-// D-280
+///
+/// The seed runs as it was found, before D-277 and D-278: the operator adds a node without a look at its record,
+/// and the jobs of a node come in their old order. As things stand no freeze of seeds 0 to 999 is left alone so
+/// late: each of the 14 has its time before its run is over (52283930203).
+// D-280; D-277, D-278: the run as it was found.
 #[test]
 fn seed_411_a_run_goes_on_for_a_freeze_whatever_its_policy_is() {
-    let (raft, node) = (Variants::default(), NodeVariants::correct());
-    let variants = RangeVariants::of(&[RangeVariant::MergeNotResumed]);
-    let report = shard::run_with(411, shard::Schedule::draw(411), raft, node, variants);
+    let schedule = shard::Schedule {
+        registers_uncounted: true,
+        ..shard::Schedule::draw(411)
+    };
+    let (raft, ranges) = before_takes();
+    let variants = ranges.with(RangeVariant::MergeNotResumed);
+    let report = shard::run_with(411, schedule, raft, NodeVariants::correct(), variants);
     assert!(!report.checked.uniform(), "seed 411 has another policy");
     let went_on = report.checked.went_on;
     assert!(
@@ -7080,7 +7088,10 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
 /// of that time: node 2, a leader on node 5, range 51 (D-252). D-262 left seed 880 alone.
 ///
 /// **D-277 to D-279 move both.** Both run as they were found, with the operator of then
-/// ([`before_count`]), who added a node without a look at its record. FOUND_AS_THINGS_STAND
+/// ([`before_count`]), who added a node without a look at its record. As things stand 880 has no such
+/// rejection, and the two of 647 tell their leader nothing. Of the first thousand seeds 2 have all of
+/// it (52280202849). The lower of them, seed 842, stands beside the two: node 3, a leader on node 5,
+/// range 27.
 // D-180: what it asserts, point by point.
 // D-239: the seed, and that check 25 comes before the bound (D-223, D-230).
 // D-277 to D-279: seeds 647 and 880 as they were found, and the lowest one as things stand.
@@ -7254,19 +7265,28 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
     for seed in [647, 880] {
         let now = moved_plainly(seed, NodeVariants::correct(), RangeVariants::correct());
         now.check().unwrap();
-        let back =
-            |event: &TraceEvent| matches!(event, TraceEvent::PlaceholderRefusalReturned { .. });
+        let told = now.records().iter().enumerate().any(|(at, record)| {
+            let TraceEvent::PlaceholderRefusalReturned { server: holder, leader, range, .. } = record.event else {
+                return false;
+            };
+            let tells = |event: &TraceEvent| {
+                matches!(event, TraceEvent::RaftReadsConfirmable { server, range: of, follower, confirmable: false, .. }
+                    if (*server, *of, *follower) == (leader, range, holder))
+            };
+            first(now.records(), at, &tells).is_some()
+        });
         assert!(
-            first(now.records(), 0, &back).is_none(),
-            "a placeholder of seed {seed} sends a rejection back again: run the pin there (CONTRIBUTING.md)"
+            !told,
+            "a rejection that a placeholder of seed {seed} sends back tells its leader again: run the pin there \
+             (CONTRIBUTING.md)"
         );
     }
     // D-277 to D-279: seed 880 as it was found, and the lowest as things stand.
     let node = NodeVariants::correct();
     let of_its_time = (before_count(880), node, before_takes());
     a_rejection_sent_back_ends_the_reads_that_wait(880, of_its_time, (3, 4, 2));
-    let stands = (shard::Schedule::moving_plainly(159), node, as_it_stands());
-    a_rejection_sent_back_ends_the_reads_that_wait(159, stands, (2, 4, 43));
+    let stands = (shard::Schedule::moving_plainly(842), node, as_it_stands());
+    a_rejection_sent_back_ends_the_reads_that_wait(842, stands, (3, 5, 27));
 }
 
 /// A run with these sets, on the schedule whose only move is the plain one.

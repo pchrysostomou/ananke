@@ -51838,8 +51838,9 @@ The other 15 register a node. With the count left out of `AddNode` 14 of them ha
 the operator's client asks for no record first (52223760039, 52223774693, 52224892144, 52226023477, 52227225683).
 
 **The pin of `ChangeOverAtItsCommit`** in `a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind` stood on crash seed
-4 and stands on 14 now. With this piece's runs seed 4 no longer comes to the moment that the pin needs. The mechanism is
-the same: 31 of the crash seeds 0 to 299 fail with the pin's words (52172311713).
+4. With this piece's runs seed 4 no longer comes to the moment that the pin needs, and it went to 14. The mechanism is the
+same: 31 of the crash seeds 0 to 299 fail with the pin's words (52172311713). D-278 and D-279 came with this entry and moved
+it again, to 5 (D-278).
 
 **Two pins of the sharded sweep** run with the operator of their time, who adds a node without a look at its record and
 names no count (`Schedule::registers_uncounted`): seed 612, and seed 7745 with 647 and 880 beside it. Of 1,000 seeds no
@@ -51977,7 +51978,7 @@ what moved there moved by D-279 alone.
 | a leader that can confirm no read, with two stores refused | 137 | 657 |
 | a quarantine that a split made, restated at a restart | 313 | 329 |
 | a quarantine that goes down a chain of three splits | 262 | 129, without the votes |
-| a rejection sent back that tells a leader so | 880 | 159 |
+| a rejection sent back that tells a leader so | 880 | 842 |
 | a range that a split and an install both make | 345 | 200 |
 | a crash between the switch of one range and its trace | 12 | 509 |
 | a wedge that the run's true end alone would excuse | 232, 61 | 136, 48 |
@@ -51986,6 +51987,19 @@ what moved there moved by D-279 alone.
 | a gap of the timers held by a live install | 16 | 95, 1320 |
 | an old descriptor that meta applies after the split's update | 69, 142 | 99, 284 |
 | a stall that older evidence would excuse | 504 | 369 |
+
+Five pins stand where this entry, D-277 with its new way to add a node and D-280 with its merges had met. They were searched
+for on that tree (runs 52280202849 and 52283930203):
+
+| the situation of the pin | before | as things stand |
+|---|---|---|
+| a rebalancer that knows no generation moves a range whose leader is ahead of meta | crash 6, calm 49 | crash 4, calm 0 |
+| a rebalancer takes a change for over at its commit | crash 14 | crash 5 |
+| a crash inside the write that ends a re-seed | seed 0 at 39 ms | seed 0 at 45 ms |
+| a rejection sent back that tells a leader so | 880 | 842 |
+| a freeze left alone so late that the run has to go on for it | 411 | none; 411 runs as it was found |
+
+Calm 0 is one of 21 of 283 calm seeds that fail in the pin's words, 7.4 percent, where it was 7.0 of 890 (52148899446).
 
 No seed of the first thousand shows today that each link of the chain of three is asked for a vote and grants none. The rule
 is held on every seed by `a_right_half_made_after_a_reseed_is_quarantined_and_its_node_neither_leads_nor_takes`

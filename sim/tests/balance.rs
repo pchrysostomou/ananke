@@ -558,18 +558,18 @@ struct Pin<'a> {
 
 /// Three runs in which meta is behind a range's leader in the very round in which a rebalancer begins
 /// a move. The leader's word is what it goes by, and every check of the shape holds. A share of a tier
-/// can miss these moments, so the seeds are fixed. Each comes to its moment in 1, 3 and 22 rounds of its
+/// can miss these moments, so the seeds are fixed. Each comes to its moment in 1, 3 and 15 rounds of its
 /// 308 to 385. Where the leader's word is spoiled, each fails for what it is pinned for:
 ///
-/// - on seed 6 of the crash it moves a range whose change is over, and meta has the voters from before
+/// - on seed 4 of the crash it moves a range whose change is over, and meta has the voters from before
 ///   that change. If no leader names a generation, it goes by those and asks for a move from a node
 ///   that has no replica any more;
-/// - on seed 14 a leader has committed the last configuration of a change and not applied it yet. The
+/// - on seed 5 a leader has committed the last configuration of a change and not applied it yet. The
 ///   change is still under way then, and only other ranges are moved. If a leader calls it over at the
-///   commit, that range is moved too, by the voters of before, as on 31 of 300 seeds (52172311713);
-/// - on seed 49 with nothing in the way one replica more is where the leader says and not where meta
+///   commit, that range is moved too, by the voters of before, as on 25 of 284 seeds (52280202849);
+/// - on seed 0 with nothing in the way one replica more is where the leader says and not where meta
 ///   does. If no leader names a generation, two even nodes look uneven, and a replica goes there and
-///   later back, as on 62 of 890 seeds (52148899446).
+///   later back, as on 21 of 283 seeds (52280202849).
 #[test]
 fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
     let itself = |round: &Round| {
@@ -584,21 +584,21 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
     let pins = [
         Pin {
             shape: grown::Shape::Crash,
-            seed: 6,
+            seed: 4,
             moment: &itself,
             broken: RangeVariant::LeaderNamesNoGeneration,
-            says: "a move of range 3 began",
+            says: "a move of range 2 began",
         },
         Pin {
             shape: grown::Shape::Crash,
-            seed: 14,
+            seed: 5,
             moment: &|round| beside(round, Ahead::Unapplied),
             broken: RangeVariant::ChangeOverAtItsCommit,
             says: "a move of range 2 began",
         },
         Pin {
             shape: grown::Shape::Calm,
-            seed: 49,
+            seed: 0,
             moment: &|round| beside(round, Ahead::Generation),
             broken: RangeVariant::LeaderNamesNoGeneration,
             says: "a replica goes back",
