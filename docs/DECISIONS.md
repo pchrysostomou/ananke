@@ -50816,7 +50816,8 @@ its virtual time. A cap for large runs comes with the first one that has moves a
   [52185970403](https://github.com/pchrysostomou/ananke/actions/runs/52185970403)): a node that sends a frame for each
   message; a leader that heartbeats on every tick; heartbeats asked for half a tick only; an answer allowed by any
   node's heartbeat; the first tick asked too; clients that begin before every range is registered; a node that crashes
-  in the quiet window; half as long a log as there are ranges.
+  in the quiet window; half as long a log as there are ranges. The third run is red: one break took the end of a wait
+  out at one of its two places, which nothing can see.
 - *The timer check:* the two readings give the same gaps with each of its seven arms, by both times of a record, on
   five kinds of run: 27,179 gaps on a hundred seeds, all but two of them on the three kinds with a known fault. The
   correct node has none, so there it holds only that both readings find nothing and skip the same replicas. A seed
@@ -50846,12 +50847,13 @@ window in which nobody writes. Q12 asks for it in every round of a node's loop, 
 the node counted the frames of its rounds for its unit tests alone (D-073).
 
 **The event** is `NodeRound`, with the node, the persists that the round submitted, and the frames that it made for
-each other node. A round is a tick's steps, or the messages that had come. It is traced once the last of its persists
+each other node. A round is a tick's steps, the messages that had come, or one input of the node's own (a client's
+request, an applied index, a replica that an install or a split made). It is traced once the last of its persists
 has resolved, so what left behind them is in it. A round that sent nothing and wrote nothing is not traced, and
 neither is one that a crash cuts off. A snapshot's chunks are in no round: another task sends them.
 
 **Only a node that is asked to traces its rounds** (`ServerConfig::trace_rounds`, off everywhere else). At rest it has
-three hundred of them a second, whatever number of ranges it holds, so three nodes add 900 records to the 3,310 of a
+up to three hundred of them a second, however many ranges it holds, so three nodes add 900 records to the 3,310 of a
 lean second. The scenario with many ranges asks for them always. Every other run is record for record what it was: 200
 seeds each of 185 kinds of run have one hash before and after, 37,000 in all (before: run
 [52182376061](https://github.com/pchrysostomou/ananke/actions/runs/52182376061), after: runs
@@ -50862,11 +50864,14 @@ seeds each of 185 kinds of run have one hash before and after, 37,000 in all (be
 node, and one more for each persist that it submitted.* A round flushes once before its sync and once more as each of
 its persists resolves (Q41), and a flush makes one frame for a node. What does not fit under the limit of a frame
 waits for the next flush, so the rule has no exception. On the scenario the count is held against the wire too: in the
-quiet window the rounds of each node made just as many frames for each other node as went over the network.
+quiet window the rounds of each node made just as many frames for each other node as went over the network. Nothing
+else is traced in that window than time, tasks that wake, frames and rounds. It was so on fifty seeds of a thousand
+ranges, and a run with a commit in the window is refused (run
+[52189432046](https://github.com/pchrysostomou/ananke/actions/runs/52189432046)).
 
 **The instrument** is `FrameForEachMessage`, a node that gives each message a frame of its own. The rule names it on
-every seed. All 64 bits of the node's set were taken, so `NodeVariants` and `RangeVariants` are 128 bits wide now, in
-a commit of its own.
+every seed. One bit of the node's 64 was left, and nine of the range layer's are kept for pieces that are built beside
+this one, so both sets are 128 bits wide now, in a commit of its own.
 
 **What the rounds of a node are.** Three nodes, lean traces, ten seeds for each size and four for the largest (run
 [52179890278](https://github.com/pchrysostomou/ananke/actions/runs/52179890278)):
@@ -50878,8 +50883,8 @@ a commit of its own.
 | 300 | 300 | 88,351 to 92,374 | 7,596 to 7,684 | 2,547 to 2,607 | 31 to 41 | 21 to 35 |
 | 1,000 | 300 | 405,667 to 421,043 | 17,306 to 17,529 | 8,171 to 8,215 | 109 to 113 | 26 to 45 |
 
-- *At rest no round writes*, and a node makes 200 frames a second for each other one, half of them heartbeats. So the
-  figure of SHARD.md §4 holds round by round.
+- *At rest no round writes*, and from a hundred ranges on a node makes 200 frames a second for each other one, half of
+  them heartbeats. So the figure of SHARD.md §4 holds round by round.
 - *A round that writes much sends much.* With a thousand ranges one round submits up to 113 persists. Each of them
   resolves by itself and has a flush of its own, and the most frames that a round made for one node are as many as the
   most persists of a round. That is what §4 left to be measured. It is rare: 26 to 45 rounds of the 17,000 of such a
@@ -50897,7 +50902,11 @@ processor, whatever the tier).
 
 **What is not covered.** Only the scenario with many ranges traces rounds. In every other run the rule has nothing to
 read, and the instrument is seen in none of them. The rule counts frames and not what is in them. A message that the
-outbox drops, because too much waits for one node, is counted in the node and is in no trace (D-073).
+outbox drops, because too much waits for one node, is counted in the node and is in no trace (D-073). A round is what
+the node calls one. A node that made a round of each message would keep the rule, and only the rule on the frames of a
+tick would see it, in the quiet window and on a uniform schedule. A round with persists has room as well: two frames at
+one flush are seen only if the round makes more than one for each persist and one.
+
 ---
 
 _Next entry: D-272. Add one before implementing anything not covered above._

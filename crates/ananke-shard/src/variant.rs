@@ -867,7 +867,7 @@ impl NodeVariant {
             // 23. They take 26 to 29 instead, and D-083's ten follow at 30 to 39, so no
             // two variants share a bit. D-081's three for the directed re-seed shape
             // follow at 40 to 42. D-090's two are at 43 and 44 and D-076's review's two at 45
-            // and 46. The sixty-fourth variant took the last bit of a `u64`, so
+            // and 46. Sixty-three variants left one bit of a `u64`, bit 49, so
             // [`NodeVariants`] is a `u128` since D-NNN.
             NodeVariant::InstallWrongRangesSpans => 1 << 26,
             NodeVariant::AdmitsAnUnhostedRange => 1 << 27,
@@ -1031,8 +1031,8 @@ impl fmt::Display for NodeVariant {
 
 /// A set of [`NodeVariant`]s, shaped like [`ananke_raft::core::Variants`] so the two
 /// read alike where a scenario configures both. The word is 128 bits: the node's variants
-/// outgrew a `u32` in Stage B and have filled a `u64` since. Nothing but this module reads
-/// the bits.
+/// outgrew a `u32` in Stage B and have all but filled a `u64` since. Nothing but this module
+/// reads the bits.
 // D-NNN: a `u128`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeVariants(u128);

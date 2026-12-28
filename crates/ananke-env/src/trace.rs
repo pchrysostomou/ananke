@@ -1522,10 +1522,11 @@ pub enum TraceEvent {
         answer: bool,
     },
     /// A round of a node's `raft` task is over (SHARD.md §4, Q41): it has sent what it had, and each
-    /// persist that it submitted has resolved. A round is a tick's steps, or the messages that had
-    /// come. Only a node that is configured to traces it, since it has some hundred rounds a second
-    /// with nothing to do. A round that sent no frame and submitted nothing is not traced, and
-    /// neither is one that a crash cuts off.
+    /// persist that it submitted has resolved. A round is a tick's steps, the messages that had come,
+    /// or one input of the node's own (a client's request, an applied index, a replica that an
+    /// install or a split made). Only a node that is configured to traces it, since it has some
+    /// hundred rounds a second with nothing to do. A round that sent no frame and submitted nothing
+    /// is not traced, and neither is one that a crash cuts off.
     // D-NNN
     NodeRound {
         /// The node.
@@ -1533,9 +1534,10 @@ pub enum TraceEvent {
         /// How many persists the round submitted, each the write of one range.
         persists: u64,
         /// The frames of Raft messages that the round made, by the server that they are for. It makes
-        /// at most one for a server before its sync, and one more as each persist resolves. A
-        /// snapshot's chunks are in none of them, nor is an answer that goes back to a request's
-        /// sender for want of an address ([`AnswerReturned`]).
+        /// at most one for a server before its sync, and one more as each persist resolves. A frame
+        /// that the node then drops for want of an address is among them. A snapshot's chunks are in
+        /// none of them, nor is an answer that goes back to a request's sender for want of an address
+        /// ([`AnswerReturned`]).
         ///
         /// [`AnswerReturned`]: TraceEvent::AnswerReturned
         frames: Vec<(u64, u64)>,

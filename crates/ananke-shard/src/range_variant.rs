@@ -84,10 +84,10 @@
 //!   [`RangeVariant::ChangeOverAtItsCommit`].
 //!
 //! The set is a `u128` since D-NNN, as the node's is. It was a `u64` from D-105 on, and §10's
-//! twenty-eight and the instruments beside them have used its bits up. The bits reach no wire
-//! frame and no trace event (D-045), so the numbering is free to change; and a variant past the
-//! last bit is an overflow in `RangeVariant::bit`'s match, which does not compile, so the width
-//! cannot be outgrown silently.
+//! twenty-eight and the instruments beside them left it nine bits, which are kept for pieces
+//! built beside this one. The bits reach no wire frame and no trace event (D-045), so the
+//! numbering is free to change; and a variant past the last bit is an overflow in
+//! `RangeVariant::bit`'s match, which does not compile, so the width cannot be outgrown silently.
 //!
 //! Until D-105 the five sat in [`NodeVariants`](crate::variant::NodeVariants) at bits 49
 //! to 53, and until D-108 the two instruments at bits 48 and 25. Neither move moved a
@@ -619,7 +619,7 @@ impl RangeVariant {
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
     /// purpose, so a new variant does not compile until it has a bit, and a bit past
-    /// the sixty-fourth is an overflow, which does not compile either.
+    /// the last one is an overflow, which does not compile either.
     const fn bit(self) -> u128 {
         match self {
             // D-097: §10's three routing variants.
