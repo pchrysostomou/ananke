@@ -300,12 +300,13 @@ itself on whichever leader holds it. One change is in flight at a time.
 *A replica that stands still at a merge (D-NNN).* A host can come to an entry that its node
 cannot apply: a merge whose other range it does not hold (SHARD.md §6). It tells the core so
 (`Input::Stalled`). From then on the core rejects every append with a hint of 1 and
-incarnation 0, grants no vote and no pre-vote, and begins no election. The leader forgets
-that follower's progress and feeds it a snapshot, wherever its own log begins. A leader that
-is told so itself hands over to the voter with the most of its log, and steps down after one
-minimum election timeout in any case. None of it is persisted: refusing is safe at any
-moment, and a start comes to the same entry again. The core that a snapshot's switch makes
-begins without it.
+incarnation 0, grants no vote and no pre-vote, and begins no election. The rejection has the
+refused mark too, so for the leader's check quorum it counts only while its snapshot stream
+moves (D-049). The leader forgets that follower's progress and feeds it a snapshot, wherever
+its own log begins. A leader that is told so itself hands over to the voter with the most of
+its log, and steps down after one minimum election timeout in any case. None of it is
+persisted: refusing is safe at any moment, and a start comes to the same entry again. The core
+that a snapshot's switch makes begins without it.
 
 *A new server that is silent (D-245).* Before the joint entry the leader waits for the
 servers that it adds, and until it has them it refuses every other change and every split.

@@ -1072,7 +1072,10 @@ such an entry, in that term, and has not applied it, learns from the name that t
 committed (RAFT.md §1). It applies its log up to there, and has R, before the snapshot is
 installed or the replica deleted. Until then the sender hears that it has to wait. P's log and
 P's voters are not held for any of this. So a node that had `s` does not lose it without
-having R. While P's leader has `s` open, P neither merges nor is frozen for a merge
+having R. A replica that stands still at a merge (§6) applies no split behind that. The last
+chunk of a snapshot says what the sender has open when it sends the chunk, and such a replica
+goes by that. It takes the snapshot once R has an entry of its own, and gets R by a snapshot
+too (D-NNN). While P's leader has `s` open, P neither merges nor is frozen for a merge
 (§6).
 
 **A range comes back no older than it left (D-211).** A node that deletes its replica of R
@@ -1310,7 +1313,9 @@ of that log, and takes a snapshot for it even where its own log still reaches ba
 index 1. While it waits the replica grants no vote and no pre-vote, and it does not stand
 for election. A leader that comes to `m` like that hands its lead over, and steps down
 after one shortest election timeout in any case. None of this is written down, since a
-start brings the replica to `m` again. The wait has a bound (§8, D-NNN).
+start brings the replica to `m` again. Where L has split behind `m` and the replica's log has
+that entry, the snapshot is let in once the new right half has an entry of its own (§5). The
+wait has a bound (§8, D-NNN).
 The snapshot's span `[a, b)` overlaps this node's replica of R where that replica is
 initialised below `f`. The overlap rule has an exception for it (Q27, D-NNN). The
 descriptor of a range other than R that holds R's start key, at a generation above that

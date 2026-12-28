@@ -50315,8 +50315,9 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
 1. **It answers as a placeholder does** (SHARD.md §5). It rejects each append, with a hint of index 1, an echo of zero
    and incarnation 0. It grants no vote and no pre-vote, and it does not stand.
 2. **Nothing of this is written down.** What it promised before stays in its log and its hard state, and a Raft server
-   may always be silent, so to refuse is safe at any moment. After a start its replica votes again until it has applied
-   up to `m − 1`. That is safe too, since its log and its vote are whole. Then it stands still again.
+   may always be silent, so to refuse is safe at any moment. After a start its replica votes again until it comes to
+   `m` once more, which is when a leader tells it that `m` is committed. That is safe too, since its log and its vote
+   are whole. Then it stands still again.
 3. **A leader that comes to a stall gives its lead up.** It hands over to the voter with the most of its log, as for an
    operator's request. After one shortest election timeout it steps down in any case.
 4. **It is fed a snapshot and not the log.** Incarnation 0 says that there is no store. So the leader forgets how far
@@ -50354,6 +50355,15 @@ become a voter of L with a copy from below `m`: the log led it there, and it the
    the stall and needs no word that it is over. An install of a replica that did not stand still sends no marker. Where
    an entry of L failed and `m` waits behind it, the replica stands still at the entry that failed. So an install that
    ends between the two ends the stall, and does not leave L at `m` for good.
+9. **A split of L behind `m` holds the snapshot up only until the new right half has an entry of its own.** A node whose
+   log has a split that the stream names as open applies it before the install, since its log may be the second copy
+   that the right half has (D-262). A replica that stands still at `m` never applies it, so the install waited for the
+   split and the split for the install, without an end. Now the last chunk of a snapshot says what its sender has open
+   as it sends the chunk, and a replica that stands still goes by that. Its node answers as before that it waits, the
+   sender sends the last chunk again, and once the right half has committed an entry of its own, a majority of its
+   voters have it: the split is named no longer, and the snapshot is let in. The node gets the right half by a snapshot
+   too. To pass the split over at once is not safe: check 26 names it. A replica that does not stand still goes by the
+   names of the first chunk, applies the split and has both halves, as D-262 has it.
 
 **What holds each rule.** Each break takes one rule out, and its test is red for the words that name the rule.
 

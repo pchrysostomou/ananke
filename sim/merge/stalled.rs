@@ -149,12 +149,12 @@ pub fn stalled(seed: u64, splits: bool) -> Stalled {
     let (past, ended) = pair.until(from, "a snapshot from the merge or later", |record| {
         install(record).filter(|(last, _)| *last >= at)
     });
+    // The new range has no replica there before, so what brings it is a creation.
     pair.until(from, "the merged range on the server", |record| {
         let Some(new) = new else {
             return has_merged(record, node, &end, at);
         };
-        let made =
-            matches!(record.event, TraceEvent::RangeDescriptor { range, .. } if range == new);
+        let made = matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == new);
         (made && record.node == Some(node)).then_some(())
     });
     pair.cluster.sim.heal();
