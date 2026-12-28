@@ -328,9 +328,13 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         let mut gone = away(seed, shape);
         if shape == Shape::CrashAndStill {
             let joined = [NODES + 1, NODES + 2].map(|node| driver.at(node));
-            joined.map(|node| driver.cluster.sim.pause(node));
+            for node in joined {
+                driver.cluster.sim.pause(node);
+            }
             driver.cluster.sim.run_for(STILL);
-            joined.map(|node| driver.cluster.sim.resume(node));
+            for node in joined {
+                driver.cluster.sim.resume(node);
+            }
             gone = gone.saturating_sub(STILL);
         }
         driver.cluster.sim.run_for(gone);
