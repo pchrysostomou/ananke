@@ -119,10 +119,18 @@ impl<E: Environment> DerefMut for Connection<E> {
 }
 
 /// The driver's environment: `env`, whose net hands out the one socket that was bound for the driver.
-#[derive(Clone)]
 pub(super) struct Own<E: Environment> {
     env: E,
     net: Shared<<E::Net as Network>::Socket>,
+}
+
+impl<E: Environment> Clone for Own<E> {
+    fn clone(&self) -> Self {
+        Self {
+            env: self.env.clone(),
+            net: self.net.clone(),
+        }
+    }
 }
 
 impl<E: Environment> Environment for Own<E> {
