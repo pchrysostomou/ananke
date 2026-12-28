@@ -1440,11 +1440,14 @@ fn a_voter_that_stands_still_at_a_merge_neither_votes_nor_stands() {
         assert!(!run.votes.is_empty(), "seed {seed}: nobody asked it");
         for (candidate, granted) in &run.votes {
             assert!(
-                *candidate != run.server,
-                "seed {seed}: it stands for election while it stands still"
+                !granted,
+                "seed {seed}: it votes for {candidate} while it stands still"
             );
-            assert!(!granted, "seed {seed}: it votes while it stands still");
         }
+        assert_eq!(
+            run.stood_as, None,
+            "seed {seed}: it stands for election while it stands still"
+        );
         let value = || Some(Some(Bytes::from_static(across::VALUE.as_bytes())));
         assert_eq!(run.read, [value(), value()], "seed {seed}");
         // Check 13 names the server that joined too early, and the clients see nothing of it.
