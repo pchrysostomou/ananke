@@ -209,8 +209,7 @@ impl StallBound {
                 }
             }
             TraceEvent::RaftChangeGivenUp { range, .. } => {
-                self.changes
-                    .retain(|of, change| of != range || Some(change.leader) != on);
+                self.ends(*range, |change| Some(change.leader) == on);
             }
             TraceEvent::RaftTerm {
                 server,
@@ -224,15 +223,22 @@ impl StallBound {
                     let led = self.led.entry(*range).or_default();
                     *led = (*led).max(*term);
                 }
-                self.changes.retain(|of, change| {
-                    let later = leads && *term > change.term;
-                    of != range || (change.leader != *server && !later)
+                self.ends(*range, |change| {
+                    change.leader == *server || (leads && *term > change.term)
                 });
             }
             TraceEvent::NodeCrashed { node } => {
                 self.changes.retain(|_, change| change.leader != id(*node));
             }
             _ => {}
+        }
+    }
+
+    /// The open change of `range` has ended, if `over` says so of it. It looks at no other range's: a node
+    /// can have a thousand.
+    fn ends(&mut self, range: u64, over: impl Fn(&Change) -> bool) {
+        if self.changes.get(&range).is_some_and(over) {
+            self.changes.remove(&range);
         }
     }
 
