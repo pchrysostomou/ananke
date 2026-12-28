@@ -51693,7 +51693,7 @@ The night's table has rows for the five runs of a stall (52183021427, 5222767071
 
 ---
 
-## D-277 — The rebalancer empties a node that an operator takes out and replaces what a lost store held, and an old command undoes no newer one (SHARD.md §4, §7, §10, Q8, Q9, Q33; Stage E, R7; after D-035, D-234, D-239, D-257, D-262, D-265 and the entry on a rebalancer that takes over; decided under the owner's delegation)
+## D-277 — The rebalancer empties a node that an operator takes out and replaces what a lost store held, and an old command undoes no newer one (SHARD.md §4, §7, §10, Q8, Q9, Q33; Stage E, R7; after D-035, D-234, D-239, D-257, D-262, D-265 and D-269; decided under the owner's delegation)
 
 **Question.** Two things take replicas off a node for good. An operator takes the node out (`RemoveNode`, Q8): it is
 *to go*, and may be stopped once nothing is left on it. Or the node lost its store: its replicas are fed again and are
@@ -51715,7 +51715,7 @@ the rebalancer move such replicas, when may the operator stop the node, and what
    without a word and the node filled again. An old `RemoveNode` undid a later `AddNode` the same way.
 6. A leader was handed to a node that was to go, so that a replica of the balance could leave the leader's own node. The
    third voter's node was silent: on 1 of 890 seeds, 4.9 s after the operator's command (52174178791, seed 345).
-7. Two rules of the entry before were held by no unit test: the wait of a new office, and a leader's look at the voters.
+7. Two rules of D-269 were held by no unit test: the wait of a new office, and a leader's look at the voters.
 
 **Decided 2026-12-27** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). An *office* is the time for
@@ -51789,7 +51789,7 @@ which a node leads range 0, and with it does the rebalancer's work.
 | check of 4 | `a_node_is_not_empty_while_it_holds_a_replica_or_a_change_can_bring_one` | the word is judged by what the node holds after its next record; a change that is given up later is not named | @CHECK@ |
 | check of 1 | `a_healthy_replica_does_not_go_before_the_quarantined_one_of_its_range` | the range that moves does not count | @CHECK@ |
 | 7 | `the_root_retains_a_draining_nodes_address_across_restart` | the look is gone | 52179442335 |
-| the entry before, 3 | `a_move_is_refused_while_the_descriptor_is_behind_the_voters` | the leader does not compare them | 52173371962 |
+| D-269, 3 | `a_move_is_refused_while_the_descriptor_is_behind_the_voters` | the leader does not compare them | 52173371962 |
 
 **On a cluster** of five nodes with 58 user ranges, four moves at once and a round each 100 ms, 1,000 seeds of each run are
 green. Rest after the last thing that was done, in the middle and at most: a drain 12.5 and 18.5 s, and the word comes

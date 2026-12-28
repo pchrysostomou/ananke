@@ -1553,14 +1553,16 @@ every free move slot, in this order:
   no node that is to go, which would have to hand it on again. Where nobody else is awake, the
   next range is taken (D-277).
 
-No node takes part in more than two moves at once, be it as the one that receives the replica
-or as the one that leads the range and sends it (D-265). Either end costs the node's one
-`snapshot` task, which does one thing after the other. A node with two is full. A replica that
-has to leave its node waits while the emptiest node that can take it is full. But it passes over
-one that is full with abandoned moves alone, whose leaders have not spoken, since that can last
-for good (D-277). When loads are evened out, the next two nodes are asked instead, but then a node that has its share gets
-nothing, or it would have to give the replica away again. A full node holds such a move back while
-others go on, and an abandoned one whose leader has not spoken is among those. Once all of them
+No node takes part in more than two moves at once, be it as the one that receives the
+replica or as the one that leads the range and sends it (D-265). Either end costs the node's
+one `snapshot` task, which does one thing after the other. A node with two is full. A
+replica that has to leave its node waits while the emptiest node that can take it is full.
+But it passes over one that is full with abandoned moves alone, since those can last for
+good (D-277). A change that the rebalancer did not ask for counts as abandoned too, once it
+has known of it for as long as it waits for a move of its own. When loads are evened out,
+the next two nodes are asked instead, but then a node that has its share gets nothing, or it
+would have to give the replica away again. A full node holds such a move back while others
+go on, and an abandoned one whose leader has not spoken is among those. Once all of them
 have ended, the policy rests where it would without this.
 
 After that it asks for at most one leader transfer:
@@ -1739,17 +1741,19 @@ the rest (Q33). A move is a change on the range's leader, so a range with two
 quarantined replicas and no leader can neither elect nor be moved; that is not accepted
 silently, and is issue #44 (Q33).
 
-**Node add and remove (SPEC exit criterion 2).** A node is added by `AddNode` and
-removed by `RemoveNode`, operator writes to range 0 carrying the node's id and address
-(Q8) and the count of the record that they replace (§4); a removed node is drained by moves before it stops. The rebalancer says once in its office
-that the node is empty (`NodeDrained`, D-277): no descriptor in meta names it, it answers that it
-holds nothing, so what was removed there is deleted too, and since the node is to go a leader of every
-range has answered, or the bound on a move has passed, and none has named a change of voters that can
-bring it a replica. While a node holds a range that meta does not have, the word waits. Then the operator can stop it. Its record in range 0 stays as it is. A
-node that crashes and stays down is not detected in Phase 3: the rebalancer counts it and its
-replicas until an operator removes it (Q8). Its replicas are then moved off although it is silent,
-and it is never called empty, since it says nothing. A bootstrap node is never removed: range 0
-refuses the command. The exit criterion's add and remove use non-bootstrap nodes (Q9).
+**Node add and remove (SPEC exit criterion 2).** A node is added by `AddNode` and removed by
+`RemoveNode`, operator writes to range 0 carrying the node's id and address (Q8) and the
+count of the record that they replace (§4); a removed node is drained by moves before it
+stops. The rebalancer says once in its office that the node is empty (`NodeDrained`, D-277):
+no descriptor in meta names it, it answers that it holds nothing, so what was removed there
+is deleted too, and since the node is to go a leader of every range has answered, or the
+bound on a move has passed, and none has named a change of voters that can bring it a
+replica. While a node holds a range that meta does not have, the word waits. Then the
+operator can stop it. Its record in range 0 stays as it is. A node that crashes and stays
+down is not detected in Phase 3: the rebalancer counts it and its replicas until an operator
+removes it (Q8). Its replicas are then moved off although it is silent, and it is never
+called empty, since it says nothing. A bootstrap node is never removed: range 0 refuses the
+command. The exit criterion's add and remove use non-bootstrap nodes (Q9).
 
 ## 8. The invariants and how the trace checks each
 
