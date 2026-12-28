@@ -52437,4 +52437,43 @@ times what it did, for three runs a seed in the place of two. All rows are divid
 
 ---
 
+## D-NNN — An operator whose range was merged away gives his move up (SHARD.md §7, `crates/ananke-shard/src/movement.rs`, `sim/merge/gone.rs`, ananke#411; after D-245 and D-261; decided under the owner's delegation)
+
+An operator who hears no leader of his range asks meta who has it now (D-245). After a merge nobody leads the range
+any more, and meta names the left range for its keys. The operator dropped that answer, since it is of another range.
+So he waited for ever, and began no other move. D-261 left this open.
+
+**What is decided.** A descriptor from meta says that the range is gone where it covers the range's first key, names
+another range and has a generation above the one that the move named. The move is abandoned then, once the
+operator's patience is over. It can have completed before the merge, and nobody is left who could say so.
+
+**Why the comparison is sound.** A range keeps its first key for as long as it lives, and the owners of a key have
+rising generations: a merge gives one above both ranges, a split gives both halves one above the parent's, and meta
+keeps the highest that it has seen.
+- The left half of a split has the range's id, and so has a range that was split and merged back. Neither is another
+  range, and D-245 holds for both.
+- The right half does not have the first key. So its descriptor says nothing, whatever its generation.
+- Meta can be behind. It names the parent then, which has a lower generation than the range ever had. That says
+  nothing, and neither does an older descriptor of the left neighbour.
+- Whoever has the key after the merge is above it, also a range that a later split made at the old boundary.
+
+**What shows it.** `sim/merge/gone.rs` has four nodes and an operator who is cut off after he has asked for a move of
+the right range. The network loses his request in one run. In the other the range's leader takes it while the new
+server is cut off, refuses the merge until it has given the change up (D-245), and then the merge begins. He is back
+once the ranges are one, and gives his move up TO-FILL ms after nothing keeps the answer from him, on 1,000 seeds of each
+(TO-FILL-RUN). The bound is a quarter above the longest: TO-FILL. With the word dropped he waits on, on every seed. The variant
+`MoveNeverRetried` (D-234) does the same in both runs and stands for this too. Four tests of the driver have the
+cases above, and are red where any other range ends the move.
+
+**The rebalancer has no such hole.** It gives a move up after its own patience whoever answers, and forgets it as soon
+as meta has the range no more. While meta still has it the move keeps its place.
+`a_move_of_a_range_that_is_gone_is_abandoned_and_forgotten` holds that.
+
+**Not covered.** No check of the trace names an operator who waits on for a range that is gone: the bound on a move
+stands still where no majority of the range's voters has a replica. The directed runs ask him instead. And an operator
+who *begins* a move of a range that is gone still hears that nobody answers. He reads meta again before he asks once
+more, and finds the other range.
+
+---
+
 _Next entry: D-282. Add one before implementing anything not covered above._
