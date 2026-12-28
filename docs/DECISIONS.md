@@ -50385,9 +50385,20 @@ From then on another task takes the range's keys away, and a read could miss the
 before it came to the hold.
 
 **What stays as it was.** Every other message waits for the end of a row, and so do the persists that are done. A row of N
-reads holds them up as long as it did; ticks it no longer does. So a leader whose row is longer than its window of check
-quorum, 100 ms, can give up its office with the answers of its followers in the inbox, which is #379. A directed run shows
-it with sixty reads of 4 ms.
+reads holds them up as long as it did; ticks it no longer does. So a row that is longer than the leader's window of check
+quorum, 100 ms, can end the office of a healthy leader: the answers of its followers are in the inbox, behind the row. That
+is #379, and it is not repaired here.
+
+**What such a row did before.** It ended the office too, but in another way: the leader sent no heartbeat while it went on,
+and on most seeds a follower was elected. Sixty reads of 4 ms that one event confirms, 200 seeds, every server with the
+default timeouts (runs 52223975238 for one group, 52192096208 for the node's loop): with one group the office ended on 200
+seeds before and on 200 after, at the node's loop on 196 and on 200. The end costs more now. Before, the next leader was
+there while the old one still served its row, and with one group the range answered nobody for 10 ms at the median and 114 at
+most. Now the followers begin to count only when the office has ended, and it is 138 ms and 278. In shorter rows the node's
+loop as it was kept its office more often: at 120 ms it ended on none of the seeds and at 160 ms on 54, and now on 75 and on
+149. Where each read is confirmed by itself the office ended with one group on 195 seeds before and on 68 after, at the
+node's loop on none. No event of a sweep was as long as these before, 69.0 ms at most (the table below), so none has such a
+row.
 
 **What it changes on the runs.** 1,000 seeds of each sweep, before (run 52188200120) and after (52188217347). A late tick is
 one that was stepped a tick or more after it was due. The time of a read is its client's, from the question to the answer.
@@ -50424,7 +50435,8 @@ With the variant on, 18,400 runs, 200 seeds of each of 92 families, are the base
 **Not covered.**
 - The reads that a core holds unconfirmed when its range is removed are answered by nobody: their registrations go with the
   replica, and the client waits until its own time is over. That is older than this entry.
-- One read that is long by itself holds up everything, ticks too.
+- One read that is long by itself holds up everything, ticks too. The 186 events of a tick or longer that the sharded sweep
+  still has are such reads, all of them, the longest of 25.9 ms (run 52192724423).
 - A leader whose loop is late can still give up its office with a majority's answers in its inbox (#379).
 
 ---
