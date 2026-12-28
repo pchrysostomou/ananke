@@ -579,6 +579,7 @@ fn print_merges(seen: &[Seen]) {
     let mut spans: Vec<Duration> = Vec::new();
     let (mut merged, mut given_up, mut open, mut late) = (0, 0, 0, 0);
     let mut drew = 0;
+    let (mut frozen_past, mut wrote_past, mut wrote) = (Vec::new(), Vec::new(), Vec::new());
     for s in seen {
         let begun = s.attempts.len();
         for merge in &s.driver.merges {
@@ -617,10 +618,11 @@ fn print_merges(seen: &[Seen]) {
             }
             let over = one.free.or(one.ended.map(|(at, _)| at));
             spans.extend(since(over));
-            late += usize::from(over.is_none_or(|over| over > s.healed));
+            // A run that a check stopped did not come to its last heal.
+            late += usize::from(s.verdict.is_ok() && over.is_none_or(|over| over > s.healed));
             println!(
                 "shard: attempt: seed {}: {:?} began {:?} before the last heal, frozen after {:?}, ended {:?} \
-                 after {:?}, free after {:?}",
+                 after {:?}, free after {:?}, a write heard of after {:?}",
                 s.seed,
                 one.name,
                 s.healed.checked_duration_since(one.at),
@@ -628,7 +630,16 @@ fn print_merges(seen: &[Seen]) {
                 one.ended.map(|(_, merged)| merged),
                 since(one.ended.map(|(at, _)| at)),
                 since(one.free),
+                since(one.written),
             );
+            let past = |to: Option<Instant>| to.and_then(|to| to.checked_duration_since(s.healed));
+            if s.verdict.is_ok() && one.frozen.is_some() && past(one.free).is_some() {
+                frozen_past.push((past(one.free), s.seed));
+                wrote_past.push((past(one.written), s.seed));
+            }
+            if let (Some(free), Some(written)) = (one.free, one.written) {
+                wrote.push((written.duration_since(free), s.seed));
+            }
         }
     }
     spans.sort_unstable();
@@ -649,6 +660,15 @@ fn print_merges(seen: &[Seen]) {
         met(|met| met.crashes[2]),
         met(|met| met.snapshots),
         met(|met| met.repeated),
+    );
+    println!(
+        "shard: merges and the last heal: {} freezes ended after it, the last {:?} after it (time, seed); a \
+         write to a key that had been frozen then was heard of {:?} after it at the latest, and {:?} after \
+         the freeze over all",
+        frozen_past.len(),
+        frozen_past.iter().max(),
+        wrote_past.iter().max(),
+        wrote.iter().max(),
     );
     println!(
         "shard: merges: {drew} of {} seeds asked for one: {ends:?}; {merged} attempts merged, {given_up} were \

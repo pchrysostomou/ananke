@@ -450,7 +450,7 @@ fn gained_at(records: &[TraceRecord], range: u64) -> u64 {
     let gains = pairs.filter(|((_, before), (_, after))| before < after);
     gains
         .map(|(_, (generation, _))| *generation)
-        .last()
+        .next_back()
         .unwrap_or(0)
 }
 

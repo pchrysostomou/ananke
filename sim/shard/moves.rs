@@ -43,7 +43,7 @@ const ANSWER: Duration = Duration::from_millis(150);
 const LOOKS: Duration = Duration::from_millis(40);
 /// The most that [`MoveDriver::begin`] can take before it traces the move: four reads, each of
 /// which may go without an answer.
-const BEGINNING: Duration = Duration::from_millis(600);
+pub(super) const BEGINNING: Duration = Duration::from_millis(600);
 /// How long an operator that has asked for a split asks for the left half as it will be. A split
 /// that has not taken effect by then was refused, or a fault holds it up.
 // PROPOSED(D-253)
@@ -670,7 +670,10 @@ pub(super) fn unended(report: &Report) -> Result<Vec<Unended>, String> {
     let ended = report.driver.moves.iter().filter(said).count();
     // A range that goes back has a second move to make once the first is done.
     let seconds = (report.driver.moves.iter()).filter(|fate| fate.goes_back().is_some());
-    let asked = report.schedule.moves.len() + seconds.count();
+    // So has a move that was made beside a merge, and that its operator left open.
+    // D-NNN
+    let beside = (report.driver.beside_merges.iter()).filter(|asked| asked.answer == merges::OPEN);
+    let asked = report.schedule.moves.len() + seconds.count() + beside.count();
     let idle = asked.saturating_sub(ended + open.len());
     reasons.extend(std::iter::repeat_n(Unended::OutOfTime, idle));
     Ok(reasons)

@@ -3,7 +3,8 @@
 //!
 //! **What is drawn.** One in [`ONE_IN`] of the seeds that draw a shape draws one merge too, from the
 //! stream `shard-merges`: an instant in the faults' span and a number that names two neighbours. On
-//! some of these seeds the stream `shard-merge-changes` draws a change of voters or a split beside it.
+//! some of these seeds the stream `shard-merge-changes` draws a change of voters or a split beside it. The
+//! change puts another node in the place of one voter, so it never leaves a range with fewer voters.
 //! What the numbers name is read when the merge fires, so no draw depends on what the run did (D-031).
 //! [`Schedule::without_merges`] is the schedule without them, and every seed that was pinned before the
 //! sweep merged anything runs that one.
@@ -25,7 +26,8 @@
 
 use std::io;
 
-use ananke_shard::movement::MoveDriver;
+use ananke_env::RebalancePhase;
+use ananke_shard::movement::{MoveDriver, MoveStart, PATIENCE};
 
 use super::*;
 
@@ -36,12 +38,16 @@ const MERGE_READS: u64 = 70;
 const MERGE_ASKS: u64 = 75;
 /// The admin number of the change or the split beside it.
 const MERGE_BESIDE: u64 = 80;
-/// The client ids of the three, one for each drawn merge.
+/// The admin number of the moves' driver that makes such a change of a range that is live.
+const MERGE_MOVES: u64 = 85;
+/// The client ids of the four, one for each drawn merge.
 const LOOKER: u64 = 93 << 32;
 /// See [`LOOKER`].
 const MERGER: u64 = 92 << 32;
 /// See [`LOOKER`].
 const BESIDER: u64 = 91 << 32;
+/// See [`LOOKER`].
+const MOVER: u64 = 90 << 32;
 /// How long the operator waits for an answer to a read.
 const ANSWER: Duration = Duration::from_millis(150);
 /// How long it waits for the answer to its request, which comes once the entry that begins the attempt has
@@ -53,6 +59,8 @@ const LOOKS: Duration = Duration::from_millis(40);
 const BEGINNINGS: usize = 2;
 /// How often a change or a split beside the merge is sent.
 const BESIDE_TRIES: usize = 6;
+/// What came of a move beside a merge that has no end when its operator stops.
+pub(super) const OPEN: &str = "open";
 
 /// Of so many seeds that draw a shape, one asks for a merge.
 pub const ONE_IN: u64 = 2;
@@ -60,6 +68,10 @@ pub const ONE_IN: u64 = 2;
 const BESIDE_ONE_IN: u64 = 2;
 /// The latest that a change or a split comes after its attempt has begun.
 const BESIDE_AFTER: u64 = 250;
+/// The operator begins in the first of so many parts of its time, and has the others to find two ranges and
+/// an answer.
+// D-NNN
+const EARLY: u64 = 2;
 /// From the last request of an operator to the last heal, at the least: the time in which what that request
 /// begins is over.
 // D-NNN: first value; it is settled on the measured attempts.
@@ -92,7 +104,7 @@ pub struct Beside {
 /// See [`Beside`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum What {
-    /// The voter that the draw picks is taken out.
+    /// The draw picks a voter that goes, and the node that takes its place.
     Change(u64),
     /// The range is split at the key that the draw picks.
     Split(u64),
@@ -109,7 +121,7 @@ pub(super) fn draw(seed: u64, schedule: &mut Schedule) {
     };
     let room = u64::try_from(last.as_millis()).expect("small");
     schedule.merges.push(Merge {
-        at: Duration::from_millis(merges.below(room.max(1))),
+        at: Duration::from_millis(merges.below((room / EARLY).max(1))),
         last,
         pair: merges.below(1 << 16),
         beside: beside(seed),
@@ -260,6 +272,22 @@ async fn work<E: Environment>(
             return Ok(ended_unasked(fate));
         };
         fate.pair = Some((left.range.get(), right.range.get()));
+        // The node that a change beside the merge brings is registered before the merge is asked for: that
+        // takes time, and a freeze is short.
+        if let Some(Beside {
+            right: of_right,
+            what: What::Change(pick),
+            ..
+        }) = fate.drawn.beside
+            && let Some((_, to)) = replaced(if of_right { &right } else { &left }, pick)
+        {
+            while to.0 > BOOTSTRAP
+                && env.clock().now() < last
+                && !meta.register_node(to, server_addr(to.0)).await?
+            {
+                env.clock().sleep(LOOKS).await;
+            }
+        }
         line.target = left.voters[0];
         // One request after the other for this pair, until an attempt has begun.
         let mut asked: Option<Instant> = None;
@@ -316,6 +344,7 @@ async fn work<E: Environment>(
                 beside,
                 to.clone(),
                 line.target,
+                (variants, until),
                 stats.clone(),
             );
             env.spawn("merge-beside", asker);
@@ -538,6 +567,39 @@ impl Line {
         }
     }
 
+    /// How the range that `of` says stands, by the word of its leader, or of a server that refuses for it.
+    /// `None` if nobody says so.
+    async fn describes<E: Environment, S: Socket>(
+        &mut self,
+        env: &E,
+        sock: &S,
+        of: &RangeDescriptor,
+    ) -> io::Result<Option<RangeDescriptor>> {
+        for _ in 0..BESIDE_TRIES {
+            self.seq += 1;
+            let look = self.ask(env, sock, of, Command::DescribeRange, ANSWER);
+            match look.await? {
+                Some(Reply::Outcome(Outcome::Value(Some(own)))) => {
+                    return RangeDescriptor::decode(own).map(Some);
+                }
+                Some(Reply::RangeMismatch { descriptors }) => {
+                    let mut named = (descriptors.into_iter())
+                        .filter_map(|one| RangeDescriptor::decode(one).ok());
+                    if let Some(own) = named.find(|one| one.range == of.range) {
+                        return Ok(Some(own));
+                    }
+                    self.turn(None, of);
+                }
+                Some(Reply::NotLeader { leader }) => {
+                    self.turn(leader, of);
+                    env.clock().sleep(LOOKS).await;
+                }
+                Some(_) | None => self.turn(None, of),
+            }
+        }
+        Ok(None)
+    }
+
     /// Turns to `leader`, or to the voter of `of` that comes after the one asked last.
     fn turn(&mut self, leader: Option<ServerId>, of: &RangeDescriptor) {
         let at = of.voters.iter().position(|voter| *voter == self.target);
@@ -553,13 +615,12 @@ async fn ask_beside<E: Environment>(
     drawn: Beside,
     of: RangeDescriptor,
     target: ServerId,
+    (variants, until): (RangeVariants, Instant),
     stats: Driver,
 ) {
     env.clock().sleep(drawn.after).await;
-    let answer = match sent_beside(&env, i, drawn, &of, target).await {
-        Ok(answer) => answer,
-        Err(_) => "failed",
-    };
+    let sent = sent_beside(&env, i, drawn, &of, target, (variants, until));
+    let answer = sent.await.unwrap_or("failed");
     let mut stats = lock(&stats);
     stats.beside_merges.push(Asked {
         drawn,
@@ -569,20 +630,90 @@ async fn ask_beside<E: Environment>(
     stats.operating -= 1;
 }
 
+/// The voter of `range` that goes and the node that takes its place, both by the draw `pick`.
+fn replaced(range: &RangeDescriptor, pick: u64) -> Option<(ServerId, ServerId)> {
+    let coming: Vec<ServerId> = (1..=NODES)
+        .map(ServerId)
+        .filter(|id| !range.voters.contains(id))
+        .collect();
+    let pick = usize::try_from(pick).expect("small");
+    let goes = range
+        .voters
+        .get(pick.checked_rem(range.voters.len())?)
+        .copied()?;
+    let of_the_rest = pick / range.voters.len();
+    Some((goes, coming[of_the_rest.checked_rem(coming.len())?]))
+}
+
+/// Moves a replica of the live range `own` from the first node to the second, as the moves' operator does,
+/// and follows the move to its end.
+async fn moved<E: Environment>(
+    env: &E,
+    i: u64,
+    own: &RangeDescriptor,
+    (from, to): (ServerId, ServerId),
+    (variants, until): (RangeVariants, Instant),
+) -> io::Result<&'static str> {
+    if env.clock().now() + moves::BEGINNING + MOVE_BOUND > until {
+        return Ok("out-of-time");
+    }
+    let roots = (1..=BOOTSTRAP)
+        .map(|id| (ServerId(id), server_addr(id)))
+        .collect();
+    let at = admin_addr(MERGE_MOVES + i);
+    let driver = MoveDriver::bind(env.clone(), at, MOVER | (i + 1), roots, ANSWER).await?;
+    let mut driver = driver.with_variants(variants);
+    let mut attempt = match driver.begin(own, from, to, PATIENCE).await? {
+        MoveStart::Started(attempt) => attempt,
+        MoveStart::Ineligible => return Ok("ineligible"),
+        MoveStart::Occupied => return Ok("occupied"),
+        MoveStart::Changed => return Ok("changed"),
+        MoveStart::Unavailable => return Ok("unavailable"),
+    };
+    while env.clock().now() < until {
+        match driver.poll(&mut attempt).await? {
+            RebalancePhase::Began => env.clock().sleep(LOOKS).await,
+            RebalancePhase::Done => return Ok("moved"),
+            _ => return Ok("abandoned"),
+        }
+    }
+    Ok(OPEN)
+}
+
 /// [`ask_beside`], and what came of it.
+///
+/// A change is a move where the range is live, as after an attempt that is over. The moves' driver asks
+/// nothing of a range that merges or is frozen, since it reads the range's descriptor first. There the
+/// change itself is sent, and the range's leader has to refuse it (SHARD.md §6).
 async fn sent_beside<E: Environment>(
     env: &E,
     i: u64,
     drawn: Beside,
     of: &RangeDescriptor,
     target: ServerId,
+    (variants, until): (RangeVariants, Instant),
 ) -> io::Result<&'static str> {
+    let sock = env.net().bind(admin_addr(MERGE_BESIDE + i)).await?;
+    let mut line = Line {
+        process: BESIDER | (i + 1),
+        seq: 0,
+        target,
+    };
     let command = match drawn.what {
         What::Change(pick) => {
-            let mut left: Vec<u64> = of.voters.iter().map(|voter| voter.0).collect();
-            let out = usize::try_from(pick).expect("small") % left.len();
-            left.remove(out);
-            Command::Change { voters: left }
+            let Some(own) = line.describes(env, &sock, of).await? else {
+                return Ok("unanswered");
+            };
+            let Some((out, to)) = replaced(&own, pick) else {
+                return Ok("ineligible");
+            };
+            if own.state == RangeState::Live {
+                return moved(env, i, &own, (out, to), (variants, until)).await;
+            }
+            let after = |voter: &ServerId| if *voter == out { to.0 } else { voter.0 };
+            Command::Change {
+                voters: own.voters.iter().map(after).collect(),
+            }
         }
         What::Split(pick) => {
             let least = usize::try_from(MIN_KEYS).expect("small");
@@ -601,12 +732,7 @@ async fn sent_beside<E: Environment>(
             }
         }
     };
-    let sock = env.net().bind(admin_addr(MERGE_BESIDE + i)).await?;
-    let mut line = Line {
-        process: BESIDER | (i + 1),
-        seq: 1,
-        target,
-    };
+    line.seq += 1;
     for _ in 0..BESIDE_TRIES {
         match line
             .ask(env, &sock, of, command.clone(), SPLIT_WAIT)
@@ -642,14 +768,45 @@ pub struct Attempted {
     /// When the first replica of the right range was free again, or the keys were the left one's. From
     /// then on some server can take a write.
     pub free: Option<Instant>,
+    /// When a client first heard after that how its write to a key of the right range ended.
+    pub written: Option<Instant>,
 }
 
 /// Every attempt at a merge in `records`, in the order in which they began.
 #[must_use]
 pub fn attempts_of(records: &[TraceRecord]) -> Vec<Attempted> {
     let mut attempts: Vec<Attempted> = Vec::new();
+    // The span of each right range, and the keys of the writes that no client has heard of yet.
+    let mut spans: BTreeMap<u64, (Bytes, Bytes)> = BTreeMap::new();
+    let mut writes: BTreeMap<(u64, u64), Bytes> = BTreeMap::new();
     for TraceRecord { at, event, .. } in records {
         let (range, begun) = match event {
+            TraceEvent::RangeDescriptor {
+                range,
+                start,
+                end,
+                state: RangeState::Subsumed { .. },
+                ..
+            } => {
+                spans.insert(*range, (start.clone(), end.clone()));
+                continue;
+            }
+            TraceEvent::ClientInvoke { client, seq, op } if op.is_write() => {
+                writes.insert((*client, *seq), user_key(op.key()));
+                continue;
+            }
+            TraceEvent::ClientReturn { client, seq, .. } => {
+                let Some(key) = writes.remove(&(*client, *seq)) else {
+                    continue;
+                };
+                for one in attempts.iter_mut().filter(|one| one.free.is_some()) {
+                    let span = spans.get(&one.name.1);
+                    if span.is_some_and(|(start, end)| *start <= key && key < *end) {
+                        one.written.get_or_insert(*at);
+                    }
+                }
+                continue;
+            }
             TraceEvent::RangeDescriptor {
                 range,
                 state: RangeState::Merging { right, begun, .. },
@@ -663,6 +820,7 @@ pub fn attempts_of(records: &[TraceRecord]) -> Vec<Attempted> {
                         frozen: None,
                         ended: None,
                         free: None,
+                        written: None,
                     });
                 }
                 continue;
@@ -756,7 +914,7 @@ impl Met {
                 }
                 TraceEvent::RebalanceMove {
                     range,
-                    phase: ananke_env::RebalancePhase::Began,
+                    phase: RebalancePhase::Began,
                     ..
                 } if either(*range) => {
                     self.moves += usize::from(before(at, Duration::from_secs(1)) && within(at));
