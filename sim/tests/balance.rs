@@ -148,12 +148,12 @@ fn grown_share() -> u64 {
 /// | the rebalancer's node is cut off | 19.1 s | 15.5 s |
 /// | it crashes, and is back after 10 s | 15.3 s | 12.1 s |
 /// | it crashes, and is back within half a second | 20.7 s | 16.5 s |
-/// | an operator takes a node out | 18.5 s | 12.8 s |
-/// | the same, and the leader of a range crashes | 18.9 s | 11.8 s |
+/// | an operator takes a node out | 19.1 s | 12.8 s |
+/// | the same, and the leader of a range crashes | 17.8 s | 11.5 s |
 /// | the same before the node holds anything, and range 0 is handed over twice | 17.1 s | 16.4 s |
 /// | two first nodes lose their stores, with 36 ranges | 21.4 s | 18.3 s |
 ///
-/// The last four were measured on seeds 0 to 999 (52183984298, 52187756442).
+/// The last four were measured on seeds 0 to 999 (52264408705, 52271137372).
 ///
 /// On 1,000 seeds with an earlier rebalancer the first four took 21.7, 19.7, 22.1 and 20.1 s at most
 /// (52096316403, 52123411539). The bound is 35 % longer than the longest of all.
@@ -164,8 +164,8 @@ fn grown_share() -> u64 {
 /// open for 20.7 of its 21.7 s. In the shortest, seed 378, they led none of them, and it took 11.7 s.
 const GROWN_BOUND: Duration = Duration::from_secs(30);
 
-/// The same where a first node loses its store. It took 28.4 s at most and 19.8 s in the mean on 1,000
-/// seeds (52190301989), so the bound is a quarter longer than that. Where it takes long, the last ten
+/// The same where a first node loses its store. It took 28.6 s at most and 19.7 s in the mean on 1,000
+/// seeds (52271137372), so the bound is a quarter longer than that. Where it takes long, the last ten
 /// moves or so are of ranges that nodes 4 and 5 lead: they go two at a time, and slowly, since both nodes
 /// install other ranges without a pause (seed 14, 52179346992;
 /// [ananke#428](https://github.com/pchrysostomou/ananke/issues/428)).

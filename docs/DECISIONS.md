@@ -51779,21 +51779,21 @@ which a node leads range 0, and with it does the rebalancer's work.
 | 1 | `the_balance_waits_while_a_quarantined_replica_is_left_alone` | the policy does not hear that a range is left alone after a move; or after a hand-over | 52183597798 |
 | 1 | `the_balance_goes_on_while_the_move_of_a_quarantined_replica_hangs`, `the_balance_goes_on_while_any_other_range_is_left_alone` | a move that was given up and has not ended holds the rest back; a range that is left alone and has no quarantined replica does | 52184068949 |
 | check of 1 | `a_range_does_not_wait_while_a_change_of_it_is_in_flight`, `a_range_waits_again_two_rounds_after_a_change_of_it_was_over`, `a_range_waits_whose_move_was_given_up_and_never_became_a_change` | a change in flight counts as waiting; one that was seen once excuses the range for good; its end does not count; a move that was given up excuses the range | 52189844054, 52191031139 |
-| 3 | `a_range_that_has_a_replica_to_give_away_is_not_taken_for_the_balance`, `the_balance_beside_a_drain_moves_no_replica_twice`, and the shape with a drain and a lost store | the balance takes such a range; it leaves one alone only for a node that is to go; only for a lost store | @RULE@ |
+| 3 | `a_range_that_has_a_replica_to_give_away_is_not_taken_for_the_balance`, `the_balance_beside_a_drain_moves_no_replica_twice`, and the shape with a drain and a lost store | the balance takes such a range; it leaves one alone only for a node that is to go; only for a lost store | 52269686771, 52270418475 |
 | 3 | `a_move_for_the_balance_has_no_node_that_is_to_go_lead` | a leader that has to go itself may not hand over there | 52183597798 |
 | 4 | `a_node_that_is_to_go_is_called_empty_once_and_only_when_it_is` | any of the reasons to stay quiet is left out: it is not to go, it is silent, meta names it, it holds one, a move or a change may bring one; it is said twice; it is not said again | 52158726284, 52179995302, 52184489976, 52184761576, 52185168126 |
-| 4 | `the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command` | the answers since the office began count; none is waited for; the wait has no bound; it is not begun anew for a node that was taken back | @WORD@ |
-| 4 | `the_word_waits_while_a_node_has_a_range_that_meta_does_not_have` | the leaving node's own answer alone is asked | @WORD@ |
-| 2 | `two_found_moves_that_hang_hold_up_no_replica_that_has_to_go`, `a_change_that_the_task_did_not_ask_for_is_given_up_after_the_patience` | a found change is never given up; only where nobody leads the range; also once it is over; one with other ends has the time of the one before it | @WORD@ |
+| 4 | `the_word_waits_until_a_leader_of_every_range_has_answered_since_the_command` | the answers since the office began count; none is waited for; the wait has no bound; it is not begun anew for a node that was taken back | 52236152648, 52251000629, 52252837957 |
+| 4 | `the_word_waits_while_a_node_has_a_range_that_meta_does_not_have` | the leaving node's own answer alone is asked | 52236152648 |
+| 2 | `two_found_moves_that_hang_hold_up_no_replica_that_has_to_go`, `a_change_that_the_task_did_not_ask_for_is_given_up_after_the_patience` | a found change is never given up; only where nobody leads the range; also once it is over; one with other ends has the time of the one before it | 52251000629, 52252837957, @WORD@ |
 | 6 | `a_record_carries_its_count_and_one_from_before_it_has_the_least_that_it_can_have` | an old record of a node that is to go is read as changed once | @WORD@ |
-| 4 | `a_new_office_waits_with_its_moves_and_its_word_for_the_leader_that_is_silent` | the task begins moves at once; it says the word at once | 52173371962, @WORD@ |
+| 4 | `a_new_office_waits_with_its_moves_and_its_word_for_the_leader_that_is_silent` | the task begins moves at once; it says the word at once | 52173371962, 52251000629 |
 | 5 | `a_range_on_two_lost_stores_gets_a_voter_that_its_leader_has_to_look_up` | the rule is off; "no record" is told; an operator is told; the lookup of a key is; the mark is; a follower tells | 52167515382 |
 | 6 | `a_late_copy_of_a_registration_undoes_no_newer_one` | the count is not compared, for either command; it does not go up | 52167943955, 52185588053 |
 | 6 | `a_registration_without_a_count_...` | a command without a count is taken where the record changed; it is refused where it did not; only older counts are refused | 52167943955, 52185168126, 52185588053 |
 | 6 | `the_root_retains_a_draining_nodes_address_across_restart`, `the_operator_adds_a_node_again_...` | a repeat is refused; the operator's command does not read the record first | 52186220266 |
 | check of 4 | `a_rebalancer_knows_of_a_drain_from_the_second_round_after_its_own_replica` | the first replica of range 0 counts for every node; a third round may still go by what was read before; no time ends it; a replica that says nothing is never asked; one whose node has the office may be behind for 4 s | 52180601756, 52181097390, @CHECK@ |
 | check of 4 | `a_node_is_not_empty_while_it_holds_a_replica_or_a_change_can_bring_one` | the word is judged by what the node holds after its next record; a change that is given up later is not named | @CHECK@ |
-| check of 1 | `a_range_does_not_wait_while_its_leader_hangs`, `a_range_does_not_wait_while_each_node_that_could_take_it_hangs`, `a_range_that_nobody_could_take_is_not_excused` | the nodes that could take the range do not count; one of them is enough; the node that is to go is one; one given-up move is enough; the end that a leader told is not heard; nor that the office had room there; where there is no such node the range is excused | @CLAUSE@ |
+| check of 1 | `a_range_does_not_wait_while_its_leader_hangs`, `a_range_does_not_wait_while_each_node_that_could_take_it_hangs`, `a_range_that_nobody_could_take_is_not_excused` | the nodes that could take the range do not count; one of them is enough; the node that is to go is one; one given-up move is enough; the end that a leader told is not heard; nor that the office had room there; where there is no such node the range is excused | 52270024210, 52271162840, 52271642043, 52272238665, 52273338891 |
 | check of 1 | `a_healthy_replica_does_not_go_before_the_quarantined_one_of_its_range` | the range that moves does not count | @CHECK@ |
 | check of 1 | `a_lost_store_is_refused_with_what_never_left_it_and_fed_with_what_came_back` | the node is asked to be refused with a range that had left it and came back; nothing asks whether such a range is fed; nor whether it is refused with one that never left | @BOTH@ |
 | check of the balance | `a_replica_may_go_back_once_the_balance_goes_by_other_nodes`, `only_what_leaves_a_node_that_is_to_go_may_go_back` | a pair of moves across the command or the loss is named; one before it, or one after it, is not; what came late to a node that is to go may not leave it for where it was | @BOTH@ |
@@ -51801,11 +51801,11 @@ which a node leads range 0, and with it does the rebalancer's work.
 | D-269, 3 | `a_move_is_refused_while_the_descriptor_is_behind_the_voters` | the leader does not compare them | 52173371962 |
 
 **On a cluster** of five nodes with 58 user ranges, four moves at once and a round each 100 ms, 1,000 seeds of each run are
-green. Rest after the last thing that was done, in the middle and at most: a drain 12.5 and 18.5 s, and the word comes
-8.0 s after the command in the middle; with a leader that crashes 11.4 and 18.9 s (52183984298); with two more offices 16.4
-and 17.1 s; two lost stores, with 36 ranges, 18.5 and 21.4 s (52187756442); one lost store 18.9 and 28.4 s, with a bound of
-its own of 36 s (52190301989); a drain with a lost store 19.0 and 28.8 s, with one of 39 s (52256879819). The check of rule 1 was red on two of these last 1,000 seeds at first, since it called a range
-waiting whose change went on. It lets such a range be now, and on those two seeds ten moves for the balance begin beside one.
+green. Rest after the last thing that was done, in the middle and at most: a drain 12.4 and 19.1 s, and the word comes
+7.9 s after the command in the middle; with a leader that crashes 11.2 and 17.8 s; with two more offices 16.4 and 17.1 s
+(52264408705); two lost stores, with 36 ranges, 18.4 and 21.4 s; one lost store 18.9 and 28.6 s, with a bound of its own of
+36 s (52271137372); a drain with a lost store 19.0 and 28.8 s, with one of 39 s (52256879819). At first the check of rule 1
+called a range waiting whose change went on, and was red on two of the 1,000 seeds with one lost store.
 
 **What the checks let pass.** The runs hold the word to what the trace shows at that moment: the node holds nothing, and no
 change of voters that brings it a replica is in flight, however that change ends. They hold a rebalancer to know of the
