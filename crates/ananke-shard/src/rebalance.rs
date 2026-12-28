@@ -8,8 +8,9 @@
 //!
 //! A step counts what is under way as done. It fills the free move slots in this order: ranges
 //! with two quarantined replicas, ranges with one, nodes that are to go, and then replicas from
-//! the fullest node to the emptiest. After that it evens out the leaders. It rests when no
-//! range that it may touch has work of these kinds left.
+//! the fullest node to the emptiest. That last kind leaves a range alone which has a replica of the
+//! other kinds to give away. After that it evens out the leaders. It rests when no range that it may
+//! touch has work of these kinds left.
 //!
 //! No node takes part in more than [`Settings::per_node`] moves at once, as the one that receives
 //! the replica or as the one that leads the range and sends it. A node with that many is full. It
@@ -495,6 +496,9 @@ impl<'a> Plan<'a> {
     ///
     /// The next two are asked as well where the emptier node is full. But then a node that has its
     /// share gets nothing in the other's place: it would have to give the replica away again.
+    ///
+    /// A range that [has a replica to give away](Self::has_one_to_go) is left alone.
+    // D-277: what is left alone.
     fn even_replicas(&mut self) -> bool {
         let pairs = self.apart(&self.replicas);
         let one_is_full = pairs.iter().any(|(_, to)| self.is_full(*to));
@@ -506,12 +510,24 @@ impl<'a> Plan<'a> {
             .find_map(|(from, to)| {
                 self.free()
                     .filter(|(_, range, _)| range.voters.contains(&from) && !holds(range, to))
+                    .filter(|(_, range, _)| !self.has_one_to_go(range))
                     .filter(|(_, range, leader)| self.can_begin(range, *leader, from))
                     // One that `from` does not lead goes first: it needs no hand-over.
                     .min_by_key(|(id, _, leader)| (*leader == from, *id))
                     .map(|(id, range, leader)| (id, range, leader, from, to))
             });
         self.begin(found)
+    }
+
+    /// Whether `range` has a replica on a node that is to go or whose store was lost. That one goes to
+    /// the emptiest node that has nothing of the range, so it evens the nodes out as well. A move for
+    /// the balance before it is one too many: where three nodes stay, each of them ends with the range,
+    /// and what the balance took from one of them comes back to it.
+    // D-277
+    fn has_one_to_go(&self, range: &RangeView) -> bool {
+        let goes = |node: &NodeView| node.draining || node.reseeded;
+        let mut voters = range.voters.iter();
+        voters.any(|voter| self.view.nodes.get(voter).is_some_and(goes))
     }
 
     /// Hands the leadership of one range on, so that a node that leads more and one that leads
@@ -630,15 +646,13 @@ impl<'a> Plan<'a> {
 
     /// Who leads `range` once `from`, which leads it now, has handed over: the voter that leads the
     /// fewest. A quarantined one cannot lead, and one on a silent node might not. One on a node that
-    /// is to go would have to hand it on again. It comes last, and only where `from` has to go itself:
-    /// where `from` stays, the move is for the balance alone and can wait.
-    // D-277: that a move for the balance waits.
+    /// is to go comes last, since it would have to hand the range on again. `from` is to go as well
+    /// then: the balance takes no range that [has a replica to give away](Self::has_one_to_go).
     fn heir(&self, range: &RangeView, from: ServerId) -> Option<ServerId> {
-        let stays = self.view.nodes.get(&from).is_some_and(|node| node.usable());
         let others = range.voters.iter().filter(|voter| **voter != from);
         others
             .filter_map(|voter| Some((*voter, self.view.nodes.get(voter)?)))
-            .filter(|(_, node)| !node.reseeded && !node.silent && !(stays && node.draining))
+            .filter(|(_, node)| !node.reseeded && !node.silent)
             .min_by_key(|(id, node)| (node.draining, self.leaders.get(id).copied(), *id))
             .map(|(id, _)| id)
     }
@@ -1030,7 +1044,8 @@ mod tests {
     }
 
     /// Node 3 is to go and leads range 2. Node 1 is the only one that can lead it instead. With two
-    /// changes in flight it is not handed the range, which it could not send on.
+    /// changes in flight it is not handed the range, which it could not send on. The range waits then:
+    /// it is not taken for the balance.
     // D-265
     #[test]
     fn a_full_node_is_not_handed_a_range_that_it_would_send() {
@@ -1040,7 +1055,7 @@ mod tests {
         under_way(&mut view, 3, Pending::Change);
         assert_eq!(next(&view), [hands(2, N3, N1)]);
         under_way(&mut view, 4, Pending::Change);
-        assert_eq!(next(&view), [moves(2, N1, N4)]);
+        assert_eq!(next(&view), []);
     }
 
     /// Nobody is known to lead range 2 while it moves. It counts for node 4 all the same.
@@ -1090,7 +1105,7 @@ mod tests {
 
     /// Node 3 lost its store, and range 7 waits for node 4, the emptiest of those that can take it,
     /// which is full. Two slots are free and node 5 has room. Nothing is evened out meanwhile. A node
-    /// that is to go holds nothing back in the same place.
+    /// that is to go holds no other range back in the same place.
     ///
     /// Range 7 does not wait, and the balance goes on, where no node can take it, and where its leader
     /// has two moves that were given up.
@@ -1113,7 +1128,7 @@ mod tests {
         change(&mut view, 8, |range| range.voters = on([N1, N2, N4]));
         let mut drains = view.clone();
         node(&mut drains, N3).draining = true;
-        assert_eq!(begun(&drains), [moves(7, N2, N5), moves(8, N2, N5)]);
+        assert_eq!(begun(&drains), [moves(8, N2, N5)]);
         node(&mut view, N3).reseeded = true;
         assert_eq!(begun(&view), []);
         let mut nowhere = view.clone();
@@ -1172,7 +1187,8 @@ mod tests {
 
     /// Node 1 leads every range and has the most replicas, node 2 is silent and node 3 is to go. Node 1
     /// is full, so nothing is taken off node 3 now, and the balance is next. It begins no move for
-    /// which node 3 would have to lead, and takes the range that node 5 can lead.
+    /// which node 3 would have to lead, and takes the range that node 5 can lead, which has nothing on
+    /// node 3.
     ///
     /// Where node 1 has to go itself node 3 may lead. No step asks for that today, since the replica
     /// that does not lead goes first.
@@ -1190,17 +1206,47 @@ mod tests {
             range.voters = BTreeSet::from([N1, N2, N5]);
         });
         assert_eq!(next(&view), [hands(3, N1, N5)]);
-        let heir = |view: &View| {
-            let plan = Plan::new(view, &Settings::default());
-            plan.heir(&view.ranges[&RangeId(2)], N1)
-        };
-        assert_eq!(heir(&view), None);
         node(&mut view, N1).draining = true;
+        let plan = Plan::new(&view, &Settings::default());
         assert_eq!(
-            heir(&view),
+            plan.heir(&view.ranges[&RangeId(2)], N1),
             Some(N3),
             "node 1 has to go, and nobody else is awake"
         );
+    }
+
+    /// Node 3 has a replica of ranges 2 and 3 to give away, and range 3's cannot go in this step. The
+    /// balance does not take another one of that range instead. It takes range 4, which has nothing on
+    /// node 3.
+    ///
+    /// First node 3 is to go. It leads both ranges, and a step asks for one hand-over. Then it lost its
+    /// store, and neither can go. The balance begins beside such a replica where the range's leader
+    /// hangs: node 2 leads both, and two moves that it sends were given up.
+    // D-277
+    #[test]
+    fn a_range_that_has_a_replica_to_give_away_is_not_taken_for_the_balance() {
+        let settings = Settings {
+            leaders: false,
+            ..Settings::default()
+        };
+        let mut view = led(5, 3, |id| if id < 4 { N3 } else { N2 });
+        change(&mut view, 4, |range| {
+            range.voters = BTreeSet::from([N1, N2, N5]);
+        });
+        node(&mut view, N3).draining = true;
+        let step = [hands(2, N3, N2), moves(4, N1, N4)];
+        assert_eq!(checked(&view, &settings), step);
+
+        let mut view = led(5, 5, |id| if id == 4 { N1 } else { N2 });
+        change(&mut view, 4, |range| {
+            range.voters = BTreeSet::from([N1, N2, N4]);
+        });
+        for id in [5, 6] {
+            under_way(&mut view, id, Pending::Move { from: N3, to: N4 });
+        }
+        view.given_up = [5, 6].map(RangeId).into();
+        node(&mut view, N3).reseeded = true;
+        assert_eq!(checked(&view, &settings), [moves(4, N2, N5)]);
     }
 
     #[test]

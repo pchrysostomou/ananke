@@ -114,6 +114,15 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
                 assert!(!target.draining, "node {to} is to go");
                 assert_ne!(range.leader, Some(from), "{id}'s leader is moved");
                 assert_ne!(range.leader, None, "{id} has no leader to ask");
+                // What leaves a node that stays goes for the balance.
+                let goes = |node: &ServerId| {
+                    let node = view.nodes.get(node).copied().unwrap_or_default();
+                    (settings.drains && node.draining) || (settings.quarantine && node.reseeded)
+                };
+                assert!(
+                    goes(&from) || !range.voters.iter().any(goes),
+                    "{id} goes from node {from}, which stays, and has a replica to give away"
+                );
                 for node in range.leader.into_iter().chain([to]) {
                     let has = busy.entry(node).or_default();
                     *has += 1;
