@@ -5424,6 +5424,23 @@ impl Checker {
         self.lineage.without_a_voter().count()
     }
 
+    /// What a run that has come to rest is asked beside [`Checker::ended`]: that no split is left which only
+    /// nodes without a vote have applied ([`Checker::splits_without_a_voter`]). Checks 18 and 19 ask nothing
+    /// of the right half of such a split, so a run that is over in the middle of one may leave it.
+    ///
+    /// # Errors
+    ///
+    /// How many there are.
+    // D-NNN
+    pub fn at_rest(&self) -> Result<(), String> {
+        match self.splits_without_a_voter() {
+            0 => Ok(()),
+            left => Err(format!(
+                "at rest, and no voter has applied {left} of the splits"
+            )),
+        }
+    }
+
     /// The verdict of a whole run: [`Checker::verdict`], then what checks 9 and 10 still have
     /// waiting (D-224), check 16's clause for a run's end ([`MetaNeverGoesBack::ended`]), and
     /// what checks 18 and 19 still have waiting (D-224). Asked of a run that ended, never of a
@@ -5550,6 +5567,18 @@ pub fn all(records: &[TraceRecord]) -> Result<(), String> {
 // D-168
 pub fn all_for_moves(records: &[TraceRecord]) -> Result<(), String> {
     folded_for_moves(records).ended()
+}
+
+/// [`all_for_moves`] for a run that ends at rest ([`Checker::at_rest`]).
+///
+/// # Errors
+///
+/// The first violation, in check order, and that of the rest after them.
+// D-NNN
+pub fn all_at_rest(records: &[TraceRecord]) -> Result<(), String> {
+    let checker = folded_for_moves(records);
+    checker.ended()?;
+    checker.at_rest()
 }
 
 #[cfg(test)]

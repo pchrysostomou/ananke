@@ -55,6 +55,15 @@ fn a_split_that_no_voter_has_applied_is_counted_and_its_right_half_not_judged() 
 }
 
 #[test]
+fn a_run_at_rest_leaves_no_split_that_no_voter_has_applied() {
+    let left = folded(&applied_by(&[(4, false), (5, false)]));
+    let said = left.at_rest().expect_err("a run at rest may not");
+    assert_eq!(said, "at rest, and no voter has applied 1 of the splits");
+    let one_voter = folded(&applied_by(&[(4, false), (5, false), (1, true)]));
+    one_voter.at_rest().expect("a voter has applied it");
+}
+
+#[test]
 fn a_voter_that_applies_a_split_and_has_no_right_half_is_caught() {
     for others in [&[][..], &[(4, false)], &[(4, false), (5, false)]] {
         for voter in 1..=3 {

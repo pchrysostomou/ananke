@@ -2174,7 +2174,8 @@ only when its consequence lands.
     right and what was stated is traced, and is a violation where the whole run ends
     before that (D-224). The right half of a split that only nodes without a vote have
     applied is nowhere yet, as check 18 reads it: its span is no gap until a voter
-    applies the split (D-NNN). Incremental: an interval map.
+    applies the split. A run that ends at rest leaves no such split (D-NNN). Incremental:
+    an interval map.
 20. **A placeholder votes once** (a rule fold, Q22). Fold `RangeReplicaCreated`,
     `RangePromised`, `RangeCreated`, `RangesRestated`, `RangeRemoved`, `RaftRefused`,
     `RaftRecovered`, `RaftTerm` and `RaftVote`. Node `n` holds a replica of R from a

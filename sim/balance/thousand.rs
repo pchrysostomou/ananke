@@ -732,7 +732,7 @@ impl Thousand {
             })
         }),
         ("ranges", |run| {
-            invariants::all_for_moves(&run.records).map_err(|why| why.to_string())
+            invariants::all_at_rest(&run.records).map_err(|why| why.to_string())
         }),
         ("raft", |run| {
             let checked = raft_checks(&run.records);
@@ -847,9 +847,10 @@ impl Thousand {
                 .entry(frame.asked.unwrap_or("the ranges"))
                 .or_default() += 1;
         }
+        let without = invariants::folded_for_moves(&self.records).splits_without_a_voter();
         format!(
-            "K {} uniform {} records {} moves {}/{}/{} refused {:?} longest half {:?} client ops {} \
-             frames at rest {at_rest:?} | {}",
+            "K {} uniform {} records {} moves {}/{}/{} refused {:?} longest half {:?} splits without a voter {without} \
+             client ops {} frames at rest {at_rest:?} | {}",
             self.seed,
             self.uniform,
             self.records.len(),
