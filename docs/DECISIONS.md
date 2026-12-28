@@ -51755,7 +51755,9 @@ with rule 8 taken away nothing happened any more, and both tests were red on eve
 beside them, are of `AttemptTakenUpAtOnce` now: rule 8 is shown on that variant. The first of the two tests has a third
 run for each seed, of the nodes as they ship. They propose nothing either, and the merge wins. That run is judged by
 itself. A first form asked for the same schedule as the variant's, and one seed of 1,000 had another, since a leader
-that has no attempt in hand asks nobody (the red case of 52242564613). @SHAPE-E@
+that has no attempt in hand asks nobody (the red case of 52242564613). Now all twelve tests of
+`sim/tests/merge_shapes.rs` are green at 1,000 seeds
+([52245420240](https://github.com/pchrysostomou/ananke/actions/runs/52245420240)).
 
 **What it costs.** The tests of an attempt were run at 1,000 seeds before and after
 ([52238772953](https://github.com/pchrysostomou/ananke/actions/runs/52238772953),
