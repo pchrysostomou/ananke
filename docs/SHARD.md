@@ -1989,6 +1989,10 @@ only when its consequence lands.
    alone, and check 7 lets the statement wait, what the replica did stands by what it had
    stated (D-256). Elsewhere the statement only defers the verdict and
    is never the value, as in check 16 (D-224). Cheap, exact.
+   A node also serves nothing from a replica that it no longer has (D-NNN). A replica ends with its
+   `RangeRemoved`, with a start of its node that does not name it, and with the refusal of its node's
+   store. One begins with its `RangeCreated`, an install, its `RaftRecovered` and a start that names it. An apply
+   or a read of the range that was decided between an end and the next beginning is a violation.
 10. **Owners' generations rise.** Fold the first `RaftApply` of each (range, index) with
     effect `applied` and a key, with the generation of its range's descriptor in force
     before that index from check 7: a map from key to the (generation, range) that last

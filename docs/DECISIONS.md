@@ -52476,4 +52476,46 @@ more, and finds the other range.
 
 ---
 
+## D-NNN — A node serves nothing from a replica that it no longer has: a clause beside check 9 (SHARD.md §8, `crates/ananke-shard/src/invariants/after_removal.rs`, ananke#433; after D-047, D-224 and D-256; decided under the owner's delegation)
+
+Check 9 judges an apply and a read by the descriptor that the *range* had at that index. That descriptor outlives the
+replica. So a node that went on answering from a replica that it had deleted passed the check, on 40 of 40 lists
+written by hand ([52177388015](https://github.com/pchrysostomou/ananke/actions/runs/52177388015)). No run of whole
+nodes had done it.
+
+**What is decided.** From the end of its replica of a range until it has one again, a node traces no apply and no read
+of that range.
+- A replica **ends** with its `RangeRemoved`, whatever the cause; with a start of its node that names the others and not
+  this one, since a crash can cut the record of a deletion that is durable (D-167); and with the refusal of its node's
+  store, which ends all of them.
+- One **begins** with its `RangeCreated`, with an install, with its `RaftRecovered`, and with a start that names it, since a
+  crash can cut the record of its creation (D-187). A placeholder is none, and a crash alone ends none.
+- What counts is when the apply or the read was **decided** (D-047). An apply is traced once it is durable, and can
+  stand behind the removal. It is wrong if it was decided after the record of the end and before the decision of the
+  next beginning. In the instant of the end itself the order of the trace says which came first, for an event that
+  was traced as it was decided. Any other in that instant is let go.
+
+**A read needs no moment of its own.** A node waits for its disk between the version that it serves a read from and the
+record of it. No removal can come in between. The `raft` task serves the read, and the same task holds a range's core
+for whoever takes its replica away: a merge, a collection and an install behind a merge all wait for that hold. It
+takes none while it serves a read, and it serves none of a range that it holds (D-279).
+
+**What shows it.** Lists by hand have each way out against each way in, on both sides. The clause has a second form, which
+reads the whole trace for one replica at a time. The two agree on 4,000 drawn lists, and on whole nodes on a tenth of
+the sharded sweep's seeds (`sim/tests/first_copy.rs`: TO-FILL replicas gone, TO-FILL applies and reads judged). No correct
+run trips it at 1,000 seeds of merges, moves, collections, installs, balance and the sharded sweep (TO-FILL-RUN).
+
+**The pair is two breaks by patch.** No line of the server makes a node serve from such a replica. Its store leaves the
+tables with it, and a request for a range that the node has not got is refused (`refuse_unheld`). So a patch lets the
+node read the range's first key once more right after a collection, and another lets it apply the replica's last entry
+once more. The clause names both on every seed, and no other check does (TO-FILL-RUN).
+
+**What it costs.** A record costs the same steps at 10, 100 and 1,000 ranges (`sim/tests/steps.rs`). A start and a
+refusal cost as much as the node has replicas.
+
+**Not covered.** The clause asks nothing of what a leader says of its own descriptor (`RangeDescriptorRead`,
+`RangeCollectionAnswered`): neither is a read of a key.
+
+---
+
 _Next entry: D-282. Add one before implementing anything not covered above._
