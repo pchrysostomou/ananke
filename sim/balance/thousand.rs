@@ -99,6 +99,9 @@ const SLICE: Duration = Duration::from_millis(10);
 const PATIENCE: Duration = Duration::from_millis(500);
 /// How long it leaves a range alone whose split was refused or not answered.
 const PAUSE: Duration = Duration::from_millis(100);
+/// After how many requests for a split the run is given up: each has an address of its own, whose number has
+/// two bytes ([`admin_addr`]).
+const MOST_ASKED: u64 = 65_000;
 /// The number that the driver's splits go under as a client.
 const DRIVER: u64 = 82;
 /// What each replica may add to a node's inbox in a tick ([`crate::scale`]): a heartbeat and an answer,
@@ -307,10 +310,15 @@ impl View {
     }
 }
 
+/// How often each refusal of a split came, and how often no answer did, by the server that was asked.
+pub type Refusals = BTreeMap<(&'static str, u64), usize>;
+
 /// A split that the driver has asked for.
 struct Asked {
     /// The generation of the range when it was.
     generation: u64,
+    /// The server that it was asked of.
+    of: u64,
     since: Instant,
     answer: Arc<Mutex<Option<Reply>>>,
 }
@@ -324,10 +332,10 @@ struct Life<W> {
     read: usize,
     view: View,
     parts: Vec<Part>,
-    /// How often each refusal came, and how often no answer did.
-    refused: BTreeMap<&'static str, usize>,
-    /// The last of them: the range, its generation and the refusal.
-    last_refused: Option<(u64, u64, &'static str)>,
+    /// How often each refusal came of each server, and how often no answer did.
+    refused: Refusals,
+    /// The last of them: the range, its generation, the server and the refusal.
+    last_refused: Option<(u64, u64, u64, &'static str)>,
     stopped: Option<String>,
     caps: Caps,
     watch: W,
@@ -359,12 +367,17 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
         let (began, splits, asked) = (self.now(), self.view.ranges.len(), self.asked);
         while self.stopped.is_none() && !over(self) {
             self.go();
-            if self.stopped.is_none() && self.now() > began + WITHIN {
+            let long = self.now() > began + WITHIN;
+            if self.stopped.is_none() && (long || self.asked >= MOST_ASKED) {
                 let (replicas, led) = (self.view.replicas(), self.view.led());
+                let why = if long { "time" } else { "requests" };
                 self.stopped = Some(format!(
-                    "{name} was not over within {WITHIN:?}: {} ranges, splits refused {:?}, the last {:?}, replicas \
-                     {replicas:?}, leaders {led:?}, open {:?}, last moved {:?}",
+                    "{name} was not over within {WITHIN:?} and {MOST_ASKED} requests, and is out of {why} at {:?}: {} \
+                     ranges, splits asked for {}, refused {:?}, the last {:?}, replicas {replicas:?}, leaders {led:?}, \
+                     open {:?}, last moved {:?}",
+                    self.now(),
                     self.view.ranges.len(),
+                    self.asked,
                     self.refused,
                     self.last_refused,
                     self.view.open,
@@ -402,12 +415,14 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                     Some(Reply::Outcome(Outcome::Refused(reason))) => reason.name(),
                     // The word that it was done can come before the trace is read.
                     Some(Reply::Outcome(_)) if now < asked.since + PATIENCE => return true,
-                    Some(_) => "sent on",
+                    Some(Reply::Outcome(_)) => "done, and not seen",
+                    Some(Reply::NotLeader { .. }) => "not the leader",
+                    Some(Reply::RangeMismatch { .. }) => "mismatch",
                     None if now < asked.since + PATIENCE => return true,
                     None => "no answer",
                 };
-                *life.refused.entry(refusal).or_default() += 1;
-                life.last_refused = Some((*range, asked.generation, refusal));
+                *life.refused.entry((refusal, asked.of)).or_default() += 1;
+                life.last_refused = Some((*range, asked.generation, asked.of, refusal));
                 alone.insert(*range, now + PAUSE);
                 false
             });
@@ -433,6 +448,7 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                     let answer = life.ask_for_split(*range, *generation, *at, leader);
                     let asked = Asked {
                         generation: *generation,
+                        of: leader,
                         since: now,
                         answer,
                     };
@@ -531,8 +547,8 @@ pub struct Thousand {
     pub parts: Vec<Part>,
     /// The quiet window, from the first instant to the last.
     pub quiet: (Instant, Instant),
-    /// How often each refusal of a split came, and how often no answer did.
-    pub refused: BTreeMap<&'static str, usize>,
+    /// How often each refusal of a split came, and how often no answer did, by the server.
+    pub refused: Refusals,
     /// What the clients did.
     pub clients: ClientStats,
     /// Its trace.
