@@ -24,11 +24,20 @@
 //!   and its take is done as any other.
 //! - **`Record`** may. It writes the range's snapshot record at the applied index, as the take does,
 //!   and the take is then the later of the two: the record that stays names a checkpoint.
+//! - **`PastTheMerge`** may, and has to. It ends the time in which the entries of a replica that
+//!   stands still at a merge are dropped, and the entries behind it are named once only, by the core
+//!   that the install built (D-267). They pass the take, so the marker passes it before them: from
+//!   behind the take it would come after them, and they would be dropped. The take itself reads the
+//!   replica as the install left it, before the marker as after it.
 //! - **`Collect`** may not, for the takes of its own range. The `snapshot` task begins the deletion
 //!   as soon as it has the order. The take and the deletion exclude each other (D-220), so either
 //!   the deletion would be given up and asked for again, or this task would wait in the take until
 //!   the whole deletion is over, and every range with it. So it stays behind those takes. It waits
 //!   for no other, and what stands behind it passes: its core is held, so no job there needs it.
+//! - **`HeldForInstall`** may not either, for the same reason. It tells an install that the range
+//!   whose replica it ends is through (D-272). The install then takes the hold of that range until
+//!   its switch is over, and a take of the range would wait for it with this whole task. The core of
+//!   that range is held too. The entries that it named stand before this job and come before it.
 // D-NNN: a node does what waits between two takes.
 
 use std::collections::VecDeque;
@@ -53,8 +62,9 @@ const fn passes(work: &ApplyWork) -> Passes {
         ApplyWork::Entries(_)
         | ApplyWork::Merge { .. }
         | ApplyWork::AsksForRight { .. }
+        | ApplyWork::PastTheMerge
         | ApplyWork::Record => Passes::Every,
-        ApplyWork::Collect(_) => Passes::OfOtherRanges,
+        ApplyWork::Collect(_) | ApplyWork::HeldForInstall { .. } => Passes::OfOtherRanges,
         ApplyWork::Take => Passes::Nothing,
     }
 }

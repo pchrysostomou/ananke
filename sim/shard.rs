@@ -721,6 +721,7 @@ fn bootstrap_descriptor(generation: u64) -> RangeDescriptor {
         generation,
         voters: (1..=BOOTSTRAP).map(ServerId).collect(),
         state: RangeState::Live,
+        since: 0,
     }
 }
 
@@ -770,9 +771,11 @@ pub fn server_config(
         id_block: ID_BLOCK,
         refill_at: REFILL_AT,
         merge_wait: None,
+        merge_without: None,
         node,
         range_variants,
         rebalance: None,
+        trace_rounds: false,
     }
 }
 
@@ -2426,6 +2429,18 @@ fn run_watched(
     } {
         advance(&mut sim, SLICE, &mut watch);
     }
+    // D-268: the two seconds are too short where only a server with a slow clock can win.
+    let went_on = raft::slow_clock::go_on(
+        &mut sim,
+        &schedule.drifts,
+        watch.checks.stopped.is_some(),
+        |sim, records| raft::Report::so_far(sim, records, last_heal, first_range_of_key),
+        raft::Report::late_writes_by_final_range,
+        |sim, step| {
+            advance(sim, step, &mut watch);
+            watch.checks.stopped.is_none()
+        },
+    );
     let ended = sim.now();
     let (header, records) = sim.finish();
     let history = History::from_trace(&records);
@@ -2451,6 +2466,7 @@ fn run_watched(
     // The timer check reads each server's clock rate from the schedule.
     checked.schedule.drifts.clone_from(&schedule.drifts);
     checked.schedule.skews.clone_from(&schedule.skews);
+    checked.went_on = went_on;
     let driver = lock(&driver).clone();
     Report {
         seed,

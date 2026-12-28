@@ -3,7 +3,8 @@
 //!
 //! A job is written as a word: `t3` is a take of range 3, `e3.7` its entry 7, `r3` its compaction
 //! record, `c3` its collection, `a3<4` the question for the core of range 4 before range 3's merge,
-//! and `m3<4` that merge.
+//! and `m3<4` that merge. `p3` is the marker behind an install that brought range 3 past a merge, and
+//! `h4>3` the word that range 4 is through, for the install of range 3 that ends its replica.
 // D-NNN: a node does what waits between two takes.
 
 use std::collections::BTreeMap;
@@ -13,7 +14,7 @@ use std::task::{Context, Poll, Waker};
 
 use ananke_env::RangeState;
 use ananke_raft::queue::Queue;
-use ananke_raft::types::{Entry, Payload};
+use ananke_raft::types::{Entry, Payload, ServerId};
 use bytes::Bytes;
 
 use super::super::{Applier, ApplyJob, ApplyWork, Boxed, apply};
@@ -35,7 +36,7 @@ fn entry(index: u64) -> Entry {
 fn job(word: &str) -> ApplyJob {
     let number = |text: &str| -> u64 { text.parse().expect("a number") };
     let (kind, rest) = word.split_at(1);
-    let (range, more) = match rest.split_once(['.', '<']) {
+    let (range, more) = match rest.split_once(['.', '<', '>']) {
         Some((range, more)) => (number(range), Some(number(more))),
         None => (number(rest), None),
     };
@@ -53,6 +54,11 @@ fn job(word: &str) -> ApplyJob {
             right: RangeId(more()),
             held: true,
         },
+        "p" => ApplyWork::PastTheMerge,
+        "h" => ApplyWork::HeldForInstall {
+            range: RangeId(more()),
+            from: ServerId(1),
+        },
         "c" => ApplyWork::Collect(Box::new(Collection::Appended {
             descriptor: RangeDescriptor {
                 range: RangeId(range),
@@ -61,6 +67,7 @@ fn job(word: &str) -> ApplyJob {
                 generation: 1,
                 voters: Vec::new(),
                 state: RangeState::Live,
+                since: 0,
             },
             incarnation: 1,
         })),
@@ -82,6 +89,8 @@ fn word(job: &ApplyJob) -> String {
         ApplyWork::AsksForRight { right, .. } => format!("a{range}<{}", right.0),
         ApplyWork::Merge { right, .. } => format!("m{range}<{}", right.0),
         ApplyWork::Collect(_) => format!("c{range}"),
+        ApplyWork::PastTheMerge => format!("p{range}"),
+        ApplyWork::HeldForInstall { range: by, .. } => format!("h{range}>{}", by.0),
     }
 }
 
@@ -186,6 +195,31 @@ fn a_collection_stays_behind_the_takes_of_its_own_range_alone() {
     assert_eq!(
         order("t1 t2 t3 c3 e4.1 c1 t5 e5.1", &[]),
         "t1 e4.1 c1 e5.1 t2 t3 c3 t5"
+    );
+}
+
+/// The word that a range is through, for an install that ends its replica, does as that order: it
+/// stays behind the take of its own range, behind the entries that stood before it, and alone.
+#[test]
+fn the_word_that_a_range_is_through_stays_behind_the_takes_of_that_range_alone() {
+    assert_eq!(
+        order("t1 t2 t3 e3.7 h3>2 e4.1 h1>4 t5 e5.1", &[]),
+        "t1 e3.7 e4.1 h1>4 e5.1 t2 t3 h3>2 t5"
+    );
+}
+
+/// The marker behind an install that brought a replica past a merge passes the take of its own
+/// range, so it stays before the entries that the new core names behind it. The entries that the
+/// core before the install had named stay before it.
+#[test]
+fn the_marker_past_a_merge_passes_every_take_and_stays_before_the_entries_behind_it() {
+    assert_eq!(
+        order("t5 t1 e1.8 p1 e1.10 t2 e1.11", &[]),
+        "t5 e1.8 p1 e1.10 e1.11 t1 t2"
+    );
+    assert_eq!(
+        order("t5 t1 e2.1", &[("e2.1", "p1 e1.10"), ("t1", "e1.11")]),
+        "t5 e2.1 t1 p1 e1.10 e1.11"
     );
 }
 

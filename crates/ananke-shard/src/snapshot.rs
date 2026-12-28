@@ -244,12 +244,17 @@ pub async fn find_version<E: Environment>(
     Ok(None)
 }
 
-/// What a chunk names its stream by: the leader's term and the snapshot's last index
-/// and term, as [`ananke_raft::message::Message::InstallSnapshot`] carries them.
+/// What a chunk names its stream by, the snapshot's last index and term and its take, as
+/// [`ananke_raft::message::Message::InstallSnapshot`] carries them, and the leader's term
+/// beside it.
 ///
-/// The sender is not part of it, because the assembly is already keyed by sender: a
-/// chunk whose identity differs from the one its (range, sender) assembly holds is
+/// The term is no part of the name: it says who may send, and the same stream goes on in a
+/// later office of its sender ([`names`](Self::names)).
+///
+/// The sender is not part of it either, because the assembly is already keyed by sender: a
+/// chunk which names another stream than the one its (range, sender) assembly holds is
 /// that sender starting over, and starts the staging directory over with it.
+// D-270: a stream outlives the office that opened it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Identity {
     /// The sending leader's term.
@@ -265,6 +270,14 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Whether `other` names the same stream, in whatever term of its sender.
+    // D-270: a stream outlives the office that opened it.
+    #[must_use]
+    pub fn names(&self, other: &Self) -> bool {
+        let term = other.term;
+        Self { term, ..*self } == *other
+    }
+
     /// What an answer to this stream echoes of it.
     // D-226: a stream is known by its take as well.
     #[must_use]
@@ -990,11 +1003,13 @@ impl Snapshots {
         let installs_duplicates = self
             .variants
             .contains(NodeVariant::InstallsADuplicateLastChunk);
+        let variants = self.variants;
         let assembly = self.receiving.get_mut(&key).expect("admitted");
         assembly.term = Some(at.term);
         let fresh = assembly.at.is_none();
-        let restarted = !fresh && (assembly.from != Some(from) || assembly.at != Some(at));
-        if !restarted && assembly.complete == Some(at) && !installs_duplicates {
+        let restarted =
+            !fresh && (assembly.from != Some(from) || !goes_on(assembly.at, Some(at), variants));
+        if !restarted && goes_on(assembly.complete, Some(at), variants) && !installs_duplicates {
             // This stream's last chunk again, resent because its answer was lost
             // (RAFT.md:200-202). Nothing is staged and nothing is installed twice;
             // the node answers what it answered the first time.
@@ -1123,7 +1138,7 @@ impl Snapshots {
         let Some(assembly) = self.receiving.get_mut(&key) else {
             return;
         };
-        if assembly.of != assembly.at {
+        if !goes_on(assembly.of, assembly.at, self.variants) {
             assembly.of = assembly.at;
             assembly.furthest = held;
         } else if held > assembly.furthest {
@@ -1333,6 +1348,18 @@ impl Snapshots {
                 *range == key.0 && *from != key.1 && term.is_some_and(|held| held < at.term)
             })
             .map(|(held, _)| *held)
+    }
+}
+
+/// Whether `at` is of the stream that `held` is of. A stream goes on in a later office of its
+/// sender, and before D-270 it did not.
+// D-270: a stream outlives the office that opened it.
+fn goes_on(held: Option<Identity>, at: Option<Identity>, variants: NodeVariants) -> bool {
+    match (held, at) {
+        (Some(held), Some(at)) if !variants.contains(NodeVariant::StreamOfOneOffice) => {
+            held.names(&at)
+        }
+        _ => held == at,
     }
 }
 
@@ -2262,6 +2289,59 @@ mod tests {
         assert_eq!(buggy.meters().displaced, 0);
     }
 
+    /// A stream goes on in the assembly that it has when its sender leads again: the bytes of both
+    /// offices are of one snapshot, a late chunk of the earlier office costs nothing, and the
+    /// install is of the term of the last chunk. The last chunk again, in a later office still, is
+    /// answered as installed. The sender's next take is another stream, in whatever term.
+    ///
+    /// The node before took the next office's stream for another one, and emptied the directory.
+    // D-270: a stream outlives the office that opened it.
+    #[test]
+    fn a_chunk_of_its_senders_next_office_goes_on_in_the_same_assembly() {
+        let at = |term| Identity { term, ..AT };
+        let staged = |landing: Landing| match landing {
+            Landing::Staged { staged, .. } => staged,
+            other => panic!("{other:?}"),
+        };
+        let mut task = correct();
+        assert_eq!(staged(receive(&mut task, R1, S1, at(4))), 1_024);
+        assert_eq!(staged(receive(&mut task, R1, S1, at(6))), 2_048);
+        assert_eq!(staged(receive(&mut task, R1, S1, at(4))), 3_072);
+        assert!(!task.begins(R1, S1));
+        let last = task.on_chunk(R1, S1, at(7), 16, true, &ONCE);
+        assert!(
+            matches!(&last, Landing::Complete(install) if install.at == at(7)),
+            "{last:?}"
+        );
+        let again = task.on_chunk(R1, S1, at(9), 16, true, &ONCE);
+        assert_eq!(again, Landing::Installed { at: at(9) });
+        let anew = Identity { take: 1, ..at(9) };
+        let next = receive(&mut task, R1, S1, anew);
+        assert!(matches!(next, Landing::Restarted { .. }), "{next:?}");
+
+        let mut before = buggy(NodeVariant::StreamOfOneOffice);
+        assert_eq!(staged(receive(&mut before, R1, S1, at(4))), 1_024);
+        let next = receive(&mut before, R1, S1, at(6));
+        assert!(matches!(next, Landing::Restarted { .. }), "{next:?}");
+    }
+
+    /// A stream that goes on in a later office of its sender has got further, so its slot is not
+    /// one that stands still.
+    // D-270: a stream outlives the office that opened it.
+    #[test]
+    fn a_stream_gets_further_over_two_offices_of_its_sender() {
+        let mut task = both_slots_taken(NodeVariants::correct());
+        for range in [RangeId(1), RangeId(2)] {
+            task.holds(range, S1, 16, after(10).now);
+            let next = Identity { term: 6, ..AT };
+            let landing = task.on_chunk(range, S1, next, 16, false, &after(400));
+            assert!(matches!(landing, Landing::Staged { .. }), "{landing:?}");
+            task.holds(range, S1, 32, after(400).now);
+        }
+        assert_eq!(asks(&mut task, 3, &after(800)), (false, None));
+        assert_eq!(asks(&mut task, 3, &after(901)), (true, Some(RangeId(1))));
+    }
+
     /// A slot has the term of the last chunk that came for it, also where nothing of that chunk
     /// is staged. So a leader that leads again keeps its slot against a late chunk of the leader
     /// between its two terms, and gives it to the next one.
@@ -2272,7 +2352,8 @@ mod tests {
         let mut task = Snapshots::new("/n1", ME, 1, NodeVariants::correct());
         task.host(R1, spans(R1));
         task.on_chunk(R1, S1, at(4), 16, false, &ONCE);
-        let again = task.on_chunk(R1, S1, at(6), 16, false, &ONCE);
+        let anew = Identity { take: 1, ..at(6) };
+        let again = task.on_chunk(R1, S1, anew, 16, false, &ONCE);
         assert!(matches!(again, Landing::Restarted { .. }), "{again:?}");
         let late = task.on_chunk(R1, S2, at(5), 16, false, &ONCE);
         assert_eq!(late, Landing::Waiting { ahead: 0 });
@@ -2435,6 +2516,10 @@ mod tests {
             (
                 NodeVariant::InstallsADuplicateLastChunk,
                 "a_resent_last_chunk_installs_once",
+            ),
+            (
+                NodeVariant::StreamOfOneOffice,
+                "a_chunk_of_its_senders_next_office_goes_on_in_the_same_assembly",
             ),
         ];
         for (variant, _) in caught {

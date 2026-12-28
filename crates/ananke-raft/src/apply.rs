@@ -259,6 +259,17 @@ pub enum Command {
     /// with an `ananke_shard::summary::NodeSummary`, and a one-group server refuses it.
     // D-246
     NodeSummary,
+    /// A write with the generation of its range that the client went by: the form that a write has
+    /// in the log of a range which has taken another in (SHARD.md §3). The leader makes it, and no
+    /// client sends it. The log of a range that never merged has the bytes that it always had. A
+    /// write without a generation counts as named at 0.
+    // D-267
+    WriteAt {
+        /// The generation, and never 0, which has the form without one.
+        generation: u64,
+        /// A put, a delete or a compare-and-set, and no other command.
+        write: Box<Command>,
+    },
 }
 
 impl Command {
@@ -270,6 +281,7 @@ impl Command {
             | Command::Delete { key }
             | Command::Cas { key, .. }
             | Command::Get { key } => Some(key),
+            Command::WriteAt { write, .. } => write.key(),
             Command::Transfer { .. }
             | Command::Change { .. }
             | Command::MetaUpdate { .. }
@@ -290,6 +302,26 @@ impl Command {
             | Command::RequestMerge { .. }
             | Command::MergeStatus { .. }
             | Command::NodeSummary => None,
+        }
+    }
+
+    /// The command without the generation that it names, if it names one.
+    // D-267
+    #[must_use]
+    pub fn bare(&self) -> &Command {
+        match self {
+            Command::WriteAt { write, .. } => write,
+            other => other,
+        }
+    }
+
+    /// The generation that a write names, and 0 where it names none.
+    // D-267
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        match self {
+            Command::WriteAt { generation, .. } => *generation,
+            _ => 0,
         }
     }
 
@@ -602,6 +634,11 @@ impl Command {
                 out.put_u64_le(*begun);
             }
             Command::NodeSummary => out.put_u8(23),
+            Command::WriteAt { generation, write } => {
+                out.put_u8(24);
+                out.put_u64_le(*generation);
+                out.put_slice(&write.encode());
+            }
         }
         out.freeze()
     }
@@ -770,6 +807,17 @@ impl Command {
                 begun: get_u64(&mut bytes)?,
             },
             23 => Command::NodeSummary,
+            24 => {
+                let generation = get_u64(&mut bytes)?;
+                // Asked before the rest is parsed, so that no packet can nest the form.
+                if generation == 0 || !matches!(bytes.first().copied(), Some(0..=2)) {
+                    return Err(bad("command malformed"));
+                }
+                Command::WriteAt {
+                    generation,
+                    write: Box::new(Command::decode(std::mem::take(&mut bytes))?),
+                }
+            }
             _ => return Err(bad("command malformed")),
         };
         if !bytes.is_empty() {
@@ -793,7 +841,7 @@ pub async fn apply_command<E: Environment>(
     command: Option<&Command>,
 ) -> io::Result<Outcome> {
     let mut batch = WriteBatch::new();
-    let outcome = match command {
+    let outcome = match command.map(Command::bare) {
         None => Outcome::Done,
         Some(Command::Put { key, value }) => {
             batch.put(user_key(key), value.clone());
@@ -827,9 +875,11 @@ pub async fn apply_command<E: Environment>(
         | Some(Command::DescribeRange)
         | Some(Command::ProbeReplica)
         | Some(Command::NodeSummary)
+        // `bare` has taken the generation off, and the form does not nest.
+        | Some(Command::WriteAt { .. })
         | Some(Command::MoveReplica { .. })
-        // The range layer applies a merge's entries itself, and no server proposes `Merge` yet
-        // (D-240, D-259). This is the one-group server's, which refuses them all.
+        // The range layer applies a merge's entries itself (D-240, D-259). This is the one-group
+        // server's, which refuses them all.
         | Some(Command::MergeBegin { .. })
         | Some(Command::Subsume { .. })
         | Some(Command::Merge { .. })
@@ -845,6 +895,64 @@ pub async fn apply_command<E: Environment>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write that names a generation is the write as it was with nine bytes in front, and one that
+    /// names none has not changed. The form holds a write and nothing else. Its tag is the first
+    /// that a build without the fence has no command for, so such a build refuses the request that has
+    /// it, and it stands still at the `Merge` that comes before the first such entry.
+    // D-267
+    #[test]
+    fn a_write_names_its_generation_in_front_and_no_other_command_can() {
+        let (key, value) = (Bytes::from_static(b"k"), Bytes::from_static(b"v"));
+        let put = Command::Put {
+            key: key.clone(),
+            value: value.clone(),
+        };
+        let delete = Command::Delete { key: key.clone() };
+        let swap = Command::Cas {
+            key: key.clone(),
+            expect: None,
+            value,
+        };
+        let front: &[u8] = b"\x18\x07\0\0\0\0\0\0\0";
+        let zero: &[u8] = b"\x18\0\0\0\0\0\0\0\0";
+        let writes: [(Command, &[u8]); 3] = [
+            (put, b"\0\x01\0\0\0k\x01\0\0\0v"),
+            (delete, b"\x01\x01\0\0\0k"),
+            (swap, b"\x02\x01\0\0\0k\0\x01\0\0\0v"),
+        ];
+        for (write, bytes) in writes {
+            assert_eq!(write.encode(), bytes);
+            assert_eq!((write.generation(), write.bare()), (0, &write));
+            let named = Command::WriteAt {
+                generation: 7,
+                write: Box::new(write.clone()),
+            };
+            let whole = Bytes::from([front, bytes].concat());
+            assert_eq!(named.encode(), whole);
+            assert_eq!(Command::decode(whole.clone()).unwrap(), named);
+            assert_eq!((named.generation(), named.bare()), (7, &write));
+            assert_eq!(named.key(), Some(&key));
+            assert!(!named.is_read() && !named.is_merge());
+            for cut in 0..whole.len() {
+                assert!(Command::decode(whole.slice(..cut)).is_err(), "cut {cut}");
+            }
+            let trailing = [&whole[..], &[0]].concat();
+            let nested = [front, &whole[..]].concat();
+            let unnamed = [zero, bytes].concat();
+            for wrong in [trailing, nested, unnamed] {
+                assert!(Command::decode(Bytes::from(wrong)).is_err());
+            }
+        }
+        let split = Command::Split {
+            key: key.clone(),
+            right: 9,
+        };
+        for other in [Command::Get { key }, split, Command::NodeSummary] {
+            let wrapped = [front, &other.encode()[..]].concat();
+            assert!(Command::decode(Bytes::from(wrapped)).is_err(), "{other:?}");
+        }
+    }
 
     #[test]
     fn commands_round_trip_and_torn_ones_are_refused() {

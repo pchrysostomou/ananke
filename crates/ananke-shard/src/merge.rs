@@ -503,17 +503,27 @@ pub fn merge(
             None => MergeEffect::Nothing,
         };
     }
+    MergeEffect::Merges(merged(left, &entry.right, rules))
+}
+
+/// The descriptor of L once it has taken R in: both spans, live, at a generation above both. `left`
+/// is L's at the entry's index and `right` is R's at its freeze. Every replica of L computes the
+/// same one from what the entry and L's state say.
+#[must_use]
+pub fn merged(left: &RangeDescriptor, right: &RangeDescriptor, rules: Rules) -> RangeDescriptor {
     let above = if rules.hold(Rule::HigherGeneration) {
-        left.generation.max(entry.right.generation)
+        left.generation.max(right.generation)
     } else {
         left.generation
     };
-    MergeEffect::Merges(RangeDescriptor {
-        end: entry.right.end.clone(),
+    RangeDescriptor {
+        end: right.end.clone(),
         generation: above + 1,
         state: RangeState::Live,
+        // D-267
+        since: above + 1,
         ..left.clone()
-    })
+    }
 }
 
 /// The state of an R that is frozen at `index` for the attempt `begun` of `left`.
@@ -916,13 +926,7 @@ impl Coordinator {
     /// not count: whoever proposed the `Subsume` knew that the split had closed, and to close is for good.
     pub fn heard(&mut self, status: &Status, left: &RangeDescriptor, rules: Rules) {
         let right = &status.right;
-        let mut frozen_here = false;
-        if let RangeState::Subsumed { index, .. } = right.state
-            && right.state == frozen_for(left, self.begun, index)
-        {
-            self.index = Some(index);
-            frozen_here = true;
-        }
+        let frozen_here = self.finds_the_freeze(right, left);
         let as_named = right.range.get() == self.right
             && right.generation == self.right_generation
             && (!rules.hold(Rule::SameVoters) || same(&right.voters, &left.voters));
@@ -930,6 +934,29 @@ impl Coordinator {
             self.refused = true;
         } else if frozen_here && status.frozen && !status.changing {
             self.frozen = Some(right.clone());
+        }
+    }
+
+    /// Whether `right` is frozen for this attempt. Then the coordinator knows the freeze's index.
+    fn finds_the_freeze(&mut self, right: &RangeDescriptor, left: &RangeDescriptor) -> bool {
+        let RangeState::Subsumed { index, .. } = right.state else {
+            return false;
+        };
+        let frozen_here = right.state == frozen_for(left, self.begun, index);
+        if frozen_here {
+            self.index = Some(index);
+        }
+        frozen_here
+    }
+
+    /// The node's own replica of R, as its table has it. A coordinator that keeps
+    /// [`Rule::UnfreezeOnRecord`] never looks at it: it knows of the freeze what R's leader has said. One that
+    /// does not frees R by what it sees here, in the same round in which it proposes the abort, whether or
+    /// not it has heard from R's leader (SHARD.md §10, `UnfreezeBeforeAbortCommitted`).
+    // D-271
+    pub fn saw_own(&mut self, right: &RangeDescriptor, left: &RangeDescriptor, rules: Rules) {
+        if !rules.hold(Rule::UnfreezeOnRecord) {
+            self.finds_the_freeze(right, left);
         }
     }
 
@@ -956,7 +983,10 @@ impl Coordinator {
         }
         let gated = rules.hold(Rule::Gate);
         if self.abort_proposed || (self.merge_proposed && gated) {
-            return Vec::new();
+            // Without the rule it asks for the unfreeze from the abort's proposal on, and again until R's
+            // leader has answered, as a correct one does from the record on.
+            let early = self.abort_proposed && !rules.hold(Rule::UnfreezeOnRecord);
+            return unfreeze.filter(|_| early).into_iter().collect();
         }
         let may_propose = view.own_term_applied || !gated;
         let waited = match (view.bound, self.since) {
@@ -1118,7 +1148,9 @@ pub fn may_send(take: u64, merged: Option<u64>, rules: Rules) -> bool {
 
 /// Whether a server that a change adds to a range has come far enough for the joint entry, as far as
 /// merges go (D-208, point 6). `applied` is how far its replica has come, by the log or by a snapshot, and
-/// `merged` is as for [`may_send`]. A replica that is there from before the merge has no R for it: a change
+/// `merged` is the last merge that the leader has applied. Both are indexes of the log, or both are
+/// generations that a merge gave the range: a node asks a server for its descriptor, which has the second.
+/// A replica that is there from before the merge has no R for it: a change
 /// that was given up left it, or the node was a voter once.
 #[must_use]
 pub fn may_join(applied: u64, merged: Option<u64>, rules: Rules) -> bool {

@@ -18,14 +18,17 @@
 // D-259
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, ClientOp, Environment, Instant, NodeId, RangeState, TraceEvent};
 use ananke_raft::ServerId;
-use ananke_raft::apply::Command;
+use ananke_raft::apply::{Command, Outcome, SplitRefusal};
+use ananke_raft::client::Reply;
 use ananke_shard::client::Cache;
 use ananke_shard::descriptor::RangeDescriptor;
+use ananke_shard::invariants::Checker;
 use ananke_shard::invariants::merge::proposals::{Proposals, proposals};
 use ananke_shard::invariants::merge::{AfterHeal, Merges, merges};
 use ananke_shard::range::RangeId;
@@ -41,10 +44,28 @@ use crate::ranges::fixture::{self, Cluster};
 use crate::ranges::{FIRST_RANGE, NODES};
 use crate::split::watch;
 
+pub mod across;
+pub mod after;
+pub mod apart;
+pub mod behind;
+pub mod changed;
 pub mod coordinated;
 pub mod crash;
 pub mod fed;
+pub mod found;
+pub mod insists;
+pub mod late;
+pub mod moved;
+pub mod outside;
+mod placed;
+pub mod resplit;
+pub mod stalled;
 pub mod told;
+pub mod unapplied;
+pub mod unaware;
+pub mod unfed;
+pub mod unheard;
+pub mod whole;
 pub mod window;
 /// The range that would take its neighbour in.
 pub const LEFT: u64 = FIRST_RANGE;
@@ -67,12 +88,18 @@ const BY_HAND: RangeVariants = RangeVariants::of(&[RangeVariant::MergesByHand]);
 /// How often the driver looks at the trace.
 const SLICE: Duration = Duration::from_millis(1);
 
+/// Where the answer to an operator's request goes once it comes.
+type Answer = Arc<Mutex<Option<Reply>>>;
+
 /// The cluster, its clients and the driver of a merge.
 pub struct Pair {
     pub(crate) cluster: Cluster,
     stats: SharedStats,
     /// The entries that the driver has proposed, each with its range.
     proposed: Vec<(u64, Command)>,
+    /// What the leaders said to each request for a merge.
+    // D-267
+    requests: Vec<Answer>,
 }
 
 impl Pair {
@@ -116,6 +143,17 @@ impl Pair {
     /// The nodes on that network, each as `config` has it. Those that ship carry a merge on by
     /// themselves.
     fn on(seed: u64, faults: f64, config: impl Fn(u64) -> ServerConfig) -> Self {
+        Self::of(seed, faults, 1..=NODES, config)
+    }
+
+    /// The same with `servers`. The ranges are on the first three, whoever else there is.
+    // D-267
+    fn of(
+        seed: u64,
+        faults: f64,
+        servers: std::ops::RangeInclusive<u64>,
+        config: impl Fn(u64) -> ServerConfig,
+    ) -> Self {
         let mut sim = SimConfig::new(seed);
         sim.net.p_drop = faults;
         sim.net.p_duplicate = faults;
@@ -123,11 +161,12 @@ impl Pair {
         sim.net.delay_max = Duration::from_millis(10);
         sim.fs.latency_min = Duration::from_micros(100);
         sim.fs.latency_max = Duration::from_millis(2);
-        let nodes = (1..=NODES).map(config);
+        let nodes = servers.map(config);
         Self {
             cluster: Cluster::with_sim(sim, nodes, fixture::start),
             stats: SharedStats::default(),
             proposed: Vec::new(),
+            requests: Vec::new(),
         }
     }
 
@@ -235,18 +274,22 @@ impl Pair {
         }
     }
 
-    /// Asks the leader of `range` to take its last voter out.
-    pub fn ask_for_a_change(&mut self, range: u64) {
+    /// Asks the leader of `range` to take its last voter out. Returns where its answer goes.
+    pub fn ask_for_a_change(&mut self, range: u64) -> Answer {
         let mut voters: Vec<u64> = (1..=NODES).collect();
         voters.pop();
-        self.send(range, Command::Change { voters });
+        self.send(range, Command::Change { voters })
     }
 
-    /// Sends `command` to `range`'s leader and waits for nothing.
-    fn send(&mut self, range: u64, command: Command) {
+    /// Sends `command` to `range`'s leader and waits for nothing. Returns where its answer goes.
+    fn send(&mut self, range: u64, command: Command) -> Answer {
         let leader = raft::leader_of_range(&self.cluster.sim, range);
-        self.cluster
-            .send_at(range, command, raft::server_addr(leader));
+        let merges = matches!(command, Command::RequestMerge { .. });
+        let (_, answer) = (self.cluster).send_at(range, command, raft::server_addr(leader));
+        if merges {
+            self.requests.push(answer.clone());
+        }
+        answer
     }
 
     /// Ends a run in which a wait ran out. What the checks name comes first: it can be the reason. Then
@@ -287,7 +330,18 @@ impl Pair {
             seed: self.cluster.sim.seed(),
             records: self.cluster.sim.trace(),
             stats,
+            split_open: self.split_open(),
         }
+    }
+
+    /// How many requests for a merge were refused until now since a split was open.
+    // D-271
+    fn split_open(&self) -> usize {
+        let open = Reply::Outcome(Outcome::Refused(SplitRefusal::SplitOpen));
+        let answers = self.requests.iter();
+        answers
+            .filter(|answer| answer.lock().unwrap().as_ref() == Some(&open))
+            .count()
     }
 
     /// `range`'s newest descriptor in the trace.
@@ -309,6 +363,7 @@ impl Pair {
                 generation: *generation,
                 voters: voters.iter().copied().map(ServerId).collect(),
                 state: state.clone(),
+                since: 0,
             }),
             _ => None,
         });
@@ -399,6 +454,10 @@ pub struct Report {
     pub records: Vec<TraceRecord>,
     /// What its clients counted.
     pub stats: ClientStats,
+    /// How many of the operator's requests for a merge were refused since the left range or the right one
+    /// had an open split (SHARD.md §6).
+    // D-267
+    pub split_open: usize,
 }
 
 impl Report {
@@ -415,8 +474,28 @@ impl Report {
         merges.verdict().map_err(named)?;
         merges.change_verdict().map_err(named)?;
         self.proposals().verdict().map_err(named)?;
+        self.linearizable()
+    }
+
+    /// Every fold of the range layer over the whole run, each of which can be asked by itself.
+    // D-267
+    #[must_use]
+    pub fn folds(&self) -> Checker {
+        let mut checker = Checker::new(true);
+        for record in &self.records {
+            checker.push(record);
+        }
+        checker
+    }
+
+    /// Whether the clients' history alone can be put in one order, key by key.
+    ///
+    /// # Errors
+    ///
+    /// The violation, with the seed.
+    pub fn linearizable(&self) -> Result<(), String> {
         crate::lin::check(&crate::lin::History::from_trace(&self.records))
-            .map_err(|violation| named(violation.to_string()))
+            .map_err(|violation| format!("seed {}: {violation}", self.seed))
     }
 
     /// The merges and the freezes that the trace shows.

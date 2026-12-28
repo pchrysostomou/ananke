@@ -79,15 +79,17 @@
 //!   [`RangeVariant::SpanBeforeRecord`] the server's.
 //!   [`RangeVariant::RebalancerIgnoresTheCap`] counts nothing that is in flight, and is the
 //!   instrument of the check of the cap on moves (D-265).
+//!   Two spoil what a leader tells the rebalancer of its range, and the pinned seeds of its runs
+//!   are caught with them (D-269): [`RangeVariant::LeaderNamesNoGeneration`] and
+//!   [`RangeVariant::ChangeOverAtItsCommit`].
 //!   [`RangeVariant::TakesInARow`] has a node take its snapshots one straight after the other
 //!   (D-NNN).
 //!
-//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the
-//! twenty-eight instruments beside them are more than a `u32` has bits for, and the node's own set,
-//! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
-//! reach no wire frame and no trace event (D-045), so the numbering is free to change;
-//! and a variant past the sixty-fourth bit is an overflow in `RangeVariant::bit`'s
-//! match, which does not compile, so the width cannot be outgrown silently.
+//! The set is a `u128` since D-274, as the node's is. It was a `u64` from D-105 on, and §10's
+//! twenty-eight and the instruments beside them left it four bits, which are kept for pieces
+//! built beside this one. The bits reach no wire frame and no trace event (D-045), so the
+//! numbering is free to change; and a variant past the last bit is an overflow in
+//! `RangeVariant::bit`'s match, which does not compile, so the width cannot be outgrown silently.
 //!
 //! Until D-105 the five sat in [`NodeVariants`](crate::variant::NodeVariants) at bits 49
 //! to 53, and until D-108 the two instruments at bits 48 and 25. Neither move moved a
@@ -110,6 +112,12 @@
 // D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
 // D-261: `MergesByHand`, by which a run carries a merge out itself. It is no fault.
 // D-262: `OpenSplitsUnnamed`, a node as it was before it named a split whose right half has no entry.
+// D-271: `ServeAfterSubsume`, `UnfreezeBeforeAbortCommitted`, `MergeNotResumed` and `ChangeWhileFrozen`,
+// §10's last four variants for a merge.
+// D-267: `MergeWithoutTheFence`, by which a late copy gets into a range that has merged.
+// D-267: `RefusedEntryKeepsRecord`, by which a write that may go again hears nothing.
+// D-272: `EndedRangeStandsInTheWay`, a node that knows no proof that a range was merged away.
+// D-276: `JoinWithoutTheMerge`, by which a server votes that stands still at a merge.
 
 use std::fmt;
 
@@ -522,6 +530,68 @@ pub enum RangeVariant {
     /// moves as if none were under way. Outside §10's count.
     // D-265
     RebalancerIgnoresTheCap,
+    /// A node that merges ranges whose replicas differ: `Merge` asks for no voter set, neither of
+    /// L's configuration nor of R's (SHARD.md §6, §10).
+    // D-267: the node's half. The coordinator goes by the correct rule under it.
+    MergeDivergentReplicas,
+    /// A node that takes R in whatever its own R has applied (SHARD.md §6, §10).
+    // D-267: the node's half. The coordinator goes by the correct rule under it.
+    MergeBeforeRightApplied,
+    /// A merged range at one generation above L's, whatever R's is (SHARD.md §1, §6, §10).
+    // D-267
+    MergeTakesLeftGeneration,
+    /// A replica of a frozen range serves its keys as a live one does: it takes their reads and writes, answers
+    /// the reads and applies the writes, on every node alike (SHARD.md §6, §10). A write that applies after
+    /// the freeze is in no range once the left one has taken the right one in as it was frozen, and a leader
+    /// that does not know of the merge yet answers with what the left range has overwritten since.
+    // D-271
+    ServeAfterSubsume,
+    /// A coordinator that frees the right range as it proposes the abort, and does not wait until the abort has
+    /// taken effect (SHARD.md §6, §10). The proposal can be cut from the log, or stand behind a `Merge`.
+    // D-271
+    UnfreezeBeforeAbortCommitted,
+    /// A leader of the left range that finds an attempt which it did not begin leaves it as it is
+    /// (SHARD.md §6, §10). The left range merges and the right one is frozen for good.
+    // D-271
+    MergeNotResumed,
+    /// A leader takes a change of the voters of a range that merges or is frozen, whenever its core takes one
+    /// (SHARD.md §6, §10). It refuses a split and a hand-over there as a correct one does.
+    // D-271
+    ChangeWhileFrozen,
+    /// A range that has taken another in asks no write whether it is from before the merge, neither
+    /// when it receives one nor when an entry applies. A split sent the write's client to the other
+    /// range, and the client wrote again there. A late copy finds the key here again and takes effect
+    /// too (SHARD.md §3), as in the simulator's `merge::late`. An instrument outside §10's count.
+    // D-267
+    MergeWithoutTheFence,
+    /// The record of a write stands also where its entry applied with no effect and the refusal was
+    /// not final: in a frozen range, or behind a merge that the client knew of before the leader.
+    /// The client goes again under the same number, as it is told to, and hears nothing from that
+    /// server (SHARD.md §3). Nothing is written twice by it, and the write ends as pending. An
+    /// instrument outside §10's count.
+    // D-267
+    RefusedEntryKeepsRecord,
+    /// A server that a change adds counts as caught up once it has the log, as in a range that never
+    /// merged, and nobody asks whether it has applied the range's last merge (SHARD.md §7, step 2). One that kept a replica from
+    /// before that merge becomes a voter, comes to the merge without the range that was merged, and
+    /// stands still there. It grants no vote and commits nothing until a leader feeds it a snapshot.
+    /// Not a row of §10's table: it is there to show what the rule is for.
+    // D-276
+    JoinWithoutTheMerge,
+    /// To a node, no descriptor of another range proves that a range has ended by a merge (SHARD.md
+    /// §6, §7, Q27). A replica that such a merge left behind refuses every snapshot over its span, and
+    /// no collector lets it go. A server that slept through the merge is never fed again, and one that
+    /// had left before it keeps the replica for good. An instrument outside §10's count.
+    // D-272
+    EndedRangeStandsInTheWay,
+    /// In a node's answer to the rebalancer every replica has generation 0. Where meta is behind a
+    /// range's leader, the rebalancer then goes by meta. Outside §10's count.
+    // D-269
+    LeaderNamesNoGeneration,
+    /// In that answer a change of voters is over once its last configuration has committed, though
+    /// the leader has not applied it. Outside §10's count.
+    // D-269
+    ChangeOverAtItsCommit,
     /// The `apply` task does its jobs in the order in which they came, the takes of snapshots too, as
     /// before D-NNN: a node that is asked for snapshots of many ranges at once takes them one
     /// straight after the other, and applies nothing for any range until the last has ended. An
@@ -581,13 +651,26 @@ impl RangeVariant {
         RangeVariant::MergesByHand,
         RangeVariant::ReplicaInTheWayWaits,
         RangeVariant::OpenSplitsUnnamed,
+        RangeVariant::MergeDivergentReplicas,
+        RangeVariant::MergeBeforeRightApplied,
+        RangeVariant::MergeTakesLeftGeneration,
+        RangeVariant::ServeAfterSubsume,
+        RangeVariant::UnfreezeBeforeAbortCommitted,
+        RangeVariant::MergeNotResumed,
+        RangeVariant::ChangeWhileFrozen,
+        RangeVariant::MergeWithoutTheFence,
+        RangeVariant::RefusedEntryKeepsRecord,
+        RangeVariant::JoinWithoutTheMerge,
+        RangeVariant::EndedRangeStandsInTheWay,
+        RangeVariant::LeaderNamesNoGeneration,
+        RangeVariant::ChangeOverAtItsCommit,
         RangeVariant::TakesInARow,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
     /// purpose, so a new variant does not compile until it has a bit, and a bit past
-    /// the sixty-fourth is an overflow, which does not compile either.
-    const fn bit(self) -> u64 {
+    /// the last one is an overflow, which does not compile either.
+    const fn bit(self) -> u128 {
         match self {
             // D-097: §10's three routing variants.
             RangeVariant::TrustStaleDescriptor => 1,
@@ -677,8 +760,24 @@ impl RangeVariant {
             // D-255
             RangeVariant::ReplicaInTheWayWaits => 1 << 46,
             RangeVariant::RebalancerIgnoresTheCap => 1 << 47,
+            RangeVariant::MergeDivergentReplicas => 1 << 48,
+            RangeVariant::MergeBeforeRightApplied => 1 << 49,
+            RangeVariant::MergeTakesLeftGeneration => 1 << 50,
+            // D-267
+            RangeVariant::MergeWithoutTheFence => 1 << 51,
+            RangeVariant::RefusedEntryKeepsRecord => 1 << 52,
+            RangeVariant::ServeAfterSubsume => 1 << 53,
+            RangeVariant::UnfreezeBeforeAbortCommitted => 1 << 54,
+            RangeVariant::MergeNotResumed => 1 << 55,
+            RangeVariant::ChangeWhileFrozen => 1 << 56,
             // D-NNN
             RangeVariant::TakesInARow => 1 << 57,
+            // D-269: the bits between are kept for the pieces that are built beside this one.
+            // D-276
+            RangeVariant::JoinWithoutTheMerge => 1 << 60,
+            RangeVariant::EndedRangeStandsInTheWay => 1 << 61,
+            RangeVariant::LeaderNamesNoGeneration => 1 << 62,
+            RangeVariant::ChangeOverAtItsCommit => 1 << 63,
         }
     }
 
@@ -708,7 +807,14 @@ impl RangeVariant {
             | RangeVariant::SplitNotAtomicWithDescriptor
             | RangeVariant::SplitCreatesRightOnNonVoter
             | RangeVariant::MoveNeverRetried
-            | RangeVariant::RebalancerIgnoresLeaders => true,
+            | RangeVariant::RebalancerIgnoresLeaders
+            | RangeVariant::MergeDivergentReplicas
+            | RangeVariant::MergeBeforeRightApplied
+            | RangeVariant::MergeTakesLeftGeneration
+            | RangeVariant::ServeAfterSubsume
+            | RangeVariant::UnfreezeBeforeAbortCommitted
+            | RangeVariant::MergeNotResumed
+            | RangeVariant::ChangeWhileFrozen => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -736,6 +842,12 @@ impl RangeVariant {
             | RangeVariant::ReplicaInTheWayWaits
             | RangeVariant::OpenSplitsUnnamed
             | RangeVariant::RebalancerIgnoresTheCap
+            | RangeVariant::MergeWithoutTheFence
+            | RangeVariant::RefusedEntryKeepsRecord
+            | RangeVariant::JoinWithoutTheMerge
+            | RangeVariant::EndedRangeStandsInTheWay
+            | RangeVariant::LeaderNamesNoGeneration
+            | RangeVariant::ChangeOverAtItsCommit
             | RangeVariant::TakesInARow => false,
         }
     }
@@ -792,6 +904,19 @@ impl RangeVariant {
             RangeVariant::ReplicaInTheWayWaits => "ReplicaInTheWayWaits",
             RangeVariant::OpenSplitsUnnamed => "OpenSplitsUnnamed",
             RangeVariant::RebalancerIgnoresTheCap => "RebalancerIgnoresTheCap",
+            RangeVariant::MergeDivergentReplicas => "MergeDivergentReplicas",
+            RangeVariant::MergeBeforeRightApplied => "MergeBeforeRightApplied",
+            RangeVariant::MergeTakesLeftGeneration => "MergeTakesLeftGeneration",
+            RangeVariant::ServeAfterSubsume => "ServeAfterSubsume",
+            RangeVariant::UnfreezeBeforeAbortCommitted => "UnfreezeBeforeAbortCommitted",
+            RangeVariant::MergeNotResumed => "MergeNotResumed",
+            RangeVariant::ChangeWhileFrozen => "ChangeWhileFrozen",
+            RangeVariant::MergeWithoutTheFence => "MergeWithoutTheFence",
+            RangeVariant::RefusedEntryKeepsRecord => "RefusedEntryKeepsRecord",
+            RangeVariant::JoinWithoutTheMerge => "JoinWithoutTheMerge",
+            RangeVariant::EndedRangeStandsInTheWay => "EndedRangeStandsInTheWay",
+            RangeVariant::LeaderNamesNoGeneration => "LeaderNamesNoGeneration",
+            RangeVariant::ChangeOverAtItsCommit => "ChangeOverAtItsCommit",
             RangeVariant::TakesInARow => "TakesInARow",
         }
     }
@@ -808,7 +933,7 @@ impl fmt::Display for RangeVariant {
 /// so the three read alike where a scenario configures them. The empty set is the
 /// correct range layer (D-045), and a set turns off exactly its members' fixes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RangeVariants(u64);
+pub struct RangeVariants(u128);
 
 impl RangeVariants {
     /// Draw an incarnation at a split, a snapshot creation or a re-seed.
@@ -919,7 +1044,7 @@ mod tests {
 
     #[test]
     fn every_variant_takes_a_bit_of_its_own_and_says_whether_it_is_one_of_section_10s() {
-        let mut seen = 0u64;
+        let mut seen = 0u128;
         for variant in RangeVariant::BUGS {
             assert_eq!(seen & variant.bit(), 0, "{variant} shares a bit");
             seen |= variant.bit();
@@ -932,7 +1057,8 @@ mod tests {
         // and for how the node comes back, D-167's one for the deletion itself, D-181's one
         // for a split's batch, D-228's one for a split on a learner, D-229's one for a
         // deletion on an entry that has not committed, D-234's one for a move that came to
-        // nothing, and D-257's one for a rebalancer without leaders, all of them §10's; and
+        // nothing, D-257's one for a rebalancer without leaders, D-267's three and D-271's four
+        // for a merge, all of them §10's; and
         // the two instruments PROPOSED D-108 moved here from the node's set, D-113's one for D-092's
         // refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
@@ -942,10 +1068,14 @@ mod tests {
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, D-251's four for a placeholder's
         // vote, D-255's one for a replica in the way of a new one, D-262's one for the names of
-        // open splits, and D-265's one for a cap that counts nothing in flight, none of them §10's.
-        // Neither is D-261's one, by which a run carries a merge out by hand, nor D-NNN's one for
+        // open splits, D-265's one for a cap that counts nothing in flight, and D-269's two for
+        // what a leader tells the rebalancer, none of them §10's.
+        // Neither are D-261's one, by which a run carries a merge out by hand, D-267's two, by
+        // which a range does without the fence of a merge and a write that was refused for now keeps
+        // its record, D-272's one, by which no merge ends a range for a node that slept through it,
+        // D-276's one, by which a server joins a range without its last merge, and D-NNN's one for
         // takes in a row.
-        assert_eq!(RangeVariant::BUGS.len(), 49);
+        assert_eq!(RangeVariant::BUGS.len(), 62);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -957,8 +1087,7 @@ mod tests {
             .iter()
             .filter(|variant| variant.in_section_10())
             .count();
-        assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 21, "§10's twenty-one built so far");
+        assert_eq!(counted, SECTION_10.len(), "every variant of §10 is built");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
@@ -968,7 +1097,9 @@ mod tests {
         // D-209's, which keep the `meta` task and its commands as they were, D-223's
         // three for a voter's address, D-230's one for an answer without a route, D-251's
         // four for a placeholder's vote, D-255's one for a replica in the way of a new one,
-        // D-261's for a merge by hand, which breaks no rule, and D-NNN's for takes in a row.
+        // D-261's for a merge by hand, which breaks no rule, D-267's two for a merge without the
+        // fence and for the record of a refused write, D-269's two for what a leader tells the
+        // rebalancer, D-272's for a range that was merged away, and D-NNN's for takes in a row.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -1004,6 +1135,12 @@ mod tests {
                 "MergesByHand",
                 "ReplicaInTheWayWaits",
                 "OpenSplitsUnnamed",
+                "MergeWithoutTheFence",
+                "RefusedEntryKeepsRecord",
+                "JoinWithoutTheMerge",
+                "EndedRangeStandsInTheWay",
+                "LeaderNamesNoGeneration",
+                "ChangeOverAtItsCommit",
                 "TakesInARow",
             ],
             "the range layer's instruments outside §10's count"

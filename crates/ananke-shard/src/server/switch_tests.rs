@@ -169,6 +169,7 @@ async fn replica(
         generation: FIRST_GENERATION,
         voters: servers(&[1, 2, 3]),
         state: RangeState::Live,
+        since: 0,
     };
     let mut first = WriteBatch::new();
     first.put(store.prefix().descriptor_key(), held.encode());
@@ -635,6 +636,7 @@ fn a_meta_update_that_meets_an_install_of_range_1_does_not_take_a_record_back() 
             generation: index,
             voters: servers(&[1, 2, 3]),
             state: RangeState::Live,
+            since: 0,
         };
         Command::MetaUpdate {
             descriptors: vec![descriptor.encode()],

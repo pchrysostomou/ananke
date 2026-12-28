@@ -278,7 +278,10 @@ count for nothing until a round of replication to them takes less than an electi
 timeout, at which point the leader proposes the joint entry, if every fence that it raised
 (above) is committed. In a range the joint entry also waits until the leader knows where
 each server is that the change adds, or that nobody has a record of it. If it had to wait
-for that, each server that had caught up runs one round more (D-223). On accepting a
+for that, each server that had caught up runs one round more (D-223). In a range that has
+merged another one it waits in the same way until the host has said that each server which
+the change adds is past the last merge that the leader has applied (SHARD.md §7, D-276).
+That word counts for this change and for the store that the server has now. On accepting a
 change that adds servers the leader appends a no-op of its term, and the learners' first
 round runs to it: only an answer to an append sent
 after the acceptance acknowledges it, so an answer sent before, such as one a removed
@@ -293,6 +296,17 @@ office, starts with none. A leadership change before the joint entry exists ther
 abandons the change, and the operator asks again, which a request for the same voters
 makes harmless (D-029); from the joint entry on, the change is in the log and drives
 itself on whichever leader holds it. One change is in flight at a time.
+
+*A replica that stands still at a merge (D-276).* A host can come to an entry that its node
+cannot apply: a merge whose other range it does not hold (SHARD.md §6). It tells the core so
+(`Input::Stalled`). From then on the core rejects every append with a hint of 1 and
+incarnation 0, grants no vote and no pre-vote, and begins no election. The rejection has the
+refused mark too, so for the leader's check quorum it counts only while its snapshot stream
+moves (D-049). The leader forgets that follower's progress and feeds it a snapshot, wherever
+its own log begins. A leader that is told so itself hands over to the voter with the most of
+its log, and steps down after one minimum election timeout in any case. None of it is
+persisted: refusing is safe at any moment, and a start comes to the same entry again. The core
+that a snapshot's switch makes begins without it.
 
 *A new server that is silent (D-245).* Before the joint entry the leader waits for the
 servers that it adds, and until it has them it refuses every other change and every split.
@@ -403,7 +417,8 @@ to start over has the stream restarted from its first byte, twice, and at the th
 such ask the leader counts the checkpoint as unusable. A stream's identity is its
 sender, the leader's term, the snapshot's last index and term, and the number of the
 take. A change of any of them, a new leader's stream included, starts the receiver's
-staging over (D-030, D-226). The take belongs to it because two takes at one index and
+staging over (D-030, D-226). On a node of many ranges the leader's term is no part of it, and a
+stream goes on in its sender's next office (SHARD.md §4, D-270). The take belongs to it because two takes at one index and
 term can hold different files, and one name can stand for two contents. Each answer names
 the take of its chunk. The leader takes nothing from an answer to another take, but for
 `Installed`, which is true whichever take brought the state. A file of 2^40 bytes or more
@@ -770,7 +785,10 @@ checks, which with four ranges on a node is three ranges exempted by one refusal
 fault heals, a client write to **every key** of such a range completes within ten
 maximum election timeouts: a single minimum over every write is passed by a wedged
 range beside a live one, so the bound is asked of each key some client wrote to after
-the heal (PROPOSED D-071). And a
+the heal (PROPOSED D-071). These ten timeouts are 2 s of true time. Only while every server that
+can win the range has a slow clock, the time counts by the fastest of those clocks, and the run goes
+on until the write is there or that time is over. Where nobody can win it, true time counts (D-268).
+And a
 running replica that is not leading its range and not on a re-seeded store, and has gone two
 maximum election timeouts,
 scaled by its own node's clock rate, without a reset, has started an election (moirae rule

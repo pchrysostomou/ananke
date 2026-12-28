@@ -75,10 +75,21 @@ pub(super) async fn take<E: Environment>(
     dir: &str,
     take: u64,
 ) -> Vec<u64> {
-    let dir = Path::new(dir).join(crate::snapshot::version_name(R2, AT.0, take));
+    take_at(env, store, dir, AT, take).await
+}
+
+/// The same at `at`.
+pub(super) async fn take_at<E: Environment>(
+    env: &E,
+    store: &RaftStore<E>,
+    dir: &str,
+    at: (Index, Term),
+    take: u64,
+) -> Vec<u64> {
+    let dir = Path::new(dir).join(crate::snapshot::version_name(R2, at.0, take));
     let record = SnapshotRecord {
-        last_index: AT.0,
-        last_term: AT.1,
+        last_index: at.0,
+        last_term: at.1,
         config: Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]),
         dir: dir.display().to_string(),
         taken: true,
@@ -1581,4 +1592,5 @@ fn a_file_that_comes_ahead_does_not_keep_a_nodes_stream_from_its_end() {
     }
 }
 
+mod offices;
 mod slots;

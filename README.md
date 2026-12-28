@@ -54,12 +54,12 @@ real machines runs inside a deterministic simulator, which injects the faults un
 
 | | |
 |---|---|
-| **Code** | About 302 000 lines of Rust: 165 000 in the crates, 137 000 in the simulation and its checks |
+| **Code** | About 327 000 lines of Rust: 181 000 in the crates, 146 000 in the simulation and its checks |
 | **Released** | Phase 0 (the runtime and simulator), Phase 1 (the storage engine) and Phase 2 (Raft), tagged `v0.1.0` to `v0.3.0` |
 | **In progress** | Phase 3, multi-raft sharding. Stages A, B, C and D are done (tag `phase-3-stage-d`): descriptors, routing, the meta range, split, and moves by joint consensus with the collection of removed replicas among them. Stage E (merge and the rebalancer) is under way |
 | **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night, in parallel jobs divided by measured time (D-206). A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
-| **Known-buggy variants** | 41 in the Raft core, 63 in the node and 49 in the range layer, plus 5 in the WAL and 14 in the engine |
-| **Checks read off the trace** | 25 of the 26 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 10 and 12 to 26, the tiling check (19) among them since S7. Check 11 comes with the merge itself (Stage E) |
+| **Known-buggy variants** | 41 in the Raft core, 65 in the node and 62 in the range layer, plus 7 in the WAL and 15 in the engine |
+| **Checks read off the trace** | all 26 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 26, the tiling check (19) among them since S7 and check 11 since the merge itself (Stage E) |
 
 ---
 
@@ -241,7 +241,7 @@ flowchart LR
 | `ananke-raft` | **Done and tagged.** A pure protocol core with pre-vote, read-index and lease reads with a drift guard, check quorum, leadership transfer, joint-consensus membership with learners, and snapshots streamed as resumable chunks of an engine checkpoint; its state in the storage engine; the server as `raft`, `net`, `apply` and `snapshot` tasks; lost-state refusal and re-seeding (D-025 to D-049). It runs under the simulator; no binary runs it on real sockets yet | Tagged `v0.3.0`; **never published**, so `cargo add ananke-raft` finds nothing |
 | `ananke-shard` | **Phase 3, in progress (Stage E).** Many Raft groups per node over one socket, one ticker and one engine: range-tagged batch frames, the per-peer outbox, a bounded inbox; descriptors, the root and meta ranges, routing with a client cache; splits, with placeholders for right halves a replica has not made yet and range ids leased in blocks from the root; per-range snapshot streams and installs; lost-state refusal, re-seeding and quarantine across splits; moves of a replica by joint consensus, and the collection of a replica that its range has left out, on the random sharded sweep and in directed scenarios. Merge and the rebalancer are Stage E | Not released |
 | `ananke-server` | The node binary, Phase 0 protocol only: `ananke-server echo` runs the echo protocol on `RealEnv`, the same code the simulator runs | `publish = false` |
-| `ananke-sim` (`sim/`) | The scenarios (`echo`, `wal`, `engine`, `raft`, `membership`, `install`, `ranges`, `reseed`, `split`, `quorum`, `shard`, `move`, `left_out`, `cores`, `far_behind`, `reseed_cut_short`, `lease`, `collection`, `returning`, `takes`), the linearizability checker `lin.rs`, the trace folds and the parallel sweep driver | `publish = false` |
+| `ananke-sim` (`sim/`) | The scenarios (`echo`, `wal`, `engine`, `raft`, `membership`, `install`, `ranges`, `reseed`, `split`, `quorum`, `shard`, `move`, `left_out`, `cores`, `far_behind`, `reseed_cut_short`, `lease`, `collection`, `returning`, `balance`, `merge`, `scale`, `takes`), the linearizability checker `lin.rs`, the trace folds and the parallel sweep driver | `publish = false` |
 | `ananke` | A placeholder reserving the name | 0.1.0 and 0.2.0 on crates.io |
 | `ananke-txn`, `ananke-sql` | Planned for Phases 4 and 5. No code yet | None |
 
