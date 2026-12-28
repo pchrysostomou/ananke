@@ -19,7 +19,7 @@ use ananke_shard::server::ServerConfig;
 use bytes::Bytes;
 
 use super::coordinated::{STUCK, WAIT};
-use super::{AGAIN, FAULTS, LEFT, Pair, Report, SLICE};
+use super::{AGAIN, FAULTS, LEFT, Pair, RIGHT, Report, SLICE};
 use crate::raft::{self, Scripted};
 use crate::ranges::{NODES, fixture};
 use crate::split::watch;
@@ -57,11 +57,16 @@ pub fn behind(seed: u64, variants: RangeVariants) -> Behind {
     pair.run_for(Duration::from_millis(300));
     let server = pair.one_is_down();
     let key = || Bytes::from_static(KEY.as_bytes());
-    let put = ClientOp::Put {
-        key: key(),
-        value: Bytes::from_static(VALUE.as_bytes()),
+    // A client waits 60 ms for a write. One that asks the server that is cut off first, which knows no leader,
+    // mostly hears of its write too late, and ten in a row can. So the first send goes to the leader.
+    let put = Scripted {
+        op: ClientOp::Put {
+            key: key(),
+            value: Bytes::from_static(VALUE.as_bytes()),
+        },
+        first: Some(raft::leader_of_range(&pair.cluster.sim, RIGHT)),
     };
-    pair.scripted(WRITER, &Scripted::op(put));
+    pair.scripted(WRITER, &put);
     let from = pair.cluster.sim.trace_len();
     let begun = pair.asks();
     pair.freed(from, begun, 2);
@@ -98,9 +103,9 @@ pub fn behind(seed: u64, variants: RangeVariants) -> Behind {
 
 impl Pair {
     /// A client on a node of its own carries out one operation, and the run goes on until it has returned.
-    /// A client gives an operation up that was sent three times without an answer, and its script is over
-    /// then. So another one carries the same out after a second: the first is `n`, and each next one has a
-    /// number ten higher. Returns whose answer came.
+    /// A client gives an operation up that has no answer in time, and its script is over then. So another one
+    /// carries the same out after a second: the first is `n`, and each next one has a number ten higher.
+    /// Returns whose answer came.
     fn scripted(&mut self, n: u64, one: &Scripted) -> u64 {
         for client in (n..).step_by(10).take(10) {
             let at = self.cluster.sim.add_node();

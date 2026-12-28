@@ -50457,7 +50457,8 @@ breaks were red in runs 52101785687, 52104321282, 52105693239, 52106113489, 5213
   bound on every seed, check 10 on 288. Meta goes on naming R.
 - (b) `behind.rs`: one replica of R is cut off from before the freeze. The attempt is given up and R is freed.
   `MergeBeforeRightApplied`: check 11 and the clients' history, on every seed. The server that was behind leads L and answers a read
-  without a write that R had committed.
+  without a write that R had committed. That write's client asks R's leader first: where it drew its first server, ten clients in a row
+  waited for their answer in vain on 1 of 10,000 seeds (2663, run 52224589197).
 
 **Two directed runs** (`sim/merge/after.rs`), R named by the configuration, 1,000 seeds (run 52145787801).
 
