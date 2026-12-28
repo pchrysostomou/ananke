@@ -171,6 +171,7 @@ pub(super) async fn server_over(
         variants: applier.cores,
         node: applier.node_variants,
         range_variants: applier.range_variants,
+        confirmed_in: Mutex::default(),
         gaps: Mutex::new(Gaps::default()),
         descriptors: applier.descriptors.clone(),
         led: Mutex::new(BTreeMap::new()),

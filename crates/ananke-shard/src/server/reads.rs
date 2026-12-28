@@ -4,7 +4,7 @@
 //! A read that its core has confirmed stays registered until its turn in the loop, and does not
 //! count against the bound (D-279). The bound is there for a registration that nobody takes back
 //! (D-076, D-129). A confirmed read is answered before the loop takes another event, however many
-//! were confirmed by one.
+//! were confirmed by one, and the host fails its node if one is still registered then.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
@@ -54,6 +54,11 @@ impl Reads {
     /// How many reads the core has neither confirmed nor given up.
     pub(super) fn unconfirmed(&self) -> usize {
         self.registered.len() - self.confirmed.len()
+    }
+
+    /// How many reads the core has confirmed and nobody has taken out yet.
+    pub(super) fn confirmed(&self) -> usize {
+        self.confirmed.len()
     }
 }
 

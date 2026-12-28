@@ -188,6 +188,9 @@ fn reads_that_wait_for_their_turn_do_not_count_against_the_bound() {
             let mut leader = Leader::new(RangeVariants::correct(), cores);
             leader.asks(reads, true);
             leader.sim.run_for(Duration::from_millis(1500));
+            // One event more: the host says of its registrations then that none is left.
+            leader.write_is_applied();
+            leader.sim.run_for(Duration::from_millis(5));
             let answered: Vec<u64> = leader.answers().iter().map(|(seq, _)| *seq).collect();
             assert_eq!(answered, (1..=reads).collect::<Vec<_>>(), "each once");
             let mut most = 0;
@@ -205,6 +208,46 @@ fn reads_that_wait_for_their_turn_do_not_count_against_the_bound() {
             assert_eq!(most, 1, "{reads} reads, {cores:?}: so many counted at once");
         }
     }
+}
+
+/// A confirmed read that stays registered after its turn counts against no bound, and nothing takes
+/// it back. So the host looks for one whenever the loop takes an event behind a row, and fails its
+/// node if there is one. It names no read that was served, and none that is not confirmed yet.
+// D-279: the bound does not count a confirmed read, and this sees the one that is left behind.
+#[test]
+fn a_confirmed_read_that_outlasts_its_turn_fails_the_node() {
+    let (sim, host, _, own) = led_host();
+    let replica = host.replica(own.range).expect("it leads the range");
+    let [served, left, waits] = [0, 1, 2].map(|seq| {
+        let command = Command::Get {
+            key: Bytes::from_static(b"k1"),
+        };
+        let request = Request {
+            client: 1,
+            seq,
+            command,
+        };
+        lock(&replica).register_read(client_addr(), request, None)
+    });
+    let failed = || {
+        let reason = |record: &TraceRecord| match &record.event {
+            TraceEvent::RaftServerFailed { reason, .. } => Some(reason.clone()),
+            _ => None,
+        };
+        sim.trace().iter().filter_map(reason).collect::<Vec<_>>()
+    };
+    host.read_confirmed(own.range, served);
+    host.read_confirmed(own.range, left);
+    assert!(lock(&replica).reads.remove(served).is_some(), "served");
+    host.row_of_reads_ended();
+    let reason = "range 2 holds 1 registered reads that are confirmed and have had their turn: \
+                  nothing takes them back any more";
+    assert_eq!(failed(), [reason]);
+    assert!(lock(&replica).reads.remove(left).is_some(), "taken back");
+    host.read_confirmed(own.range, waits);
+    assert!(lock(&replica).reads.remove(waits).is_some(), "served");
+    host.row_of_reads_ended();
+    assert_eq!(failed(), [reason], "nothing is left behind the second row");
 }
 
 /// What counts is exact however a read ends: served or given up at its turn, or taken back by a

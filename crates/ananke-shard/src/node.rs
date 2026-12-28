@@ -147,6 +147,13 @@ pub trait Host {
     // D-279: a tick that is due goes before the next read.
     fn read_confirmed(&self, _range: RangeId, _id: u64) {}
 
+    /// The loop takes an event other than a tick, so every read that it has told this host of
+    /// ([`read_confirmed`](Self::read_confirmed)) has had its turn. A host that still has one of
+    /// them registered fails its node: nothing would take it back any more, and a bound that does
+    /// not count the confirmed reads does not see it.
+    // D-279: the bound on registered reads does not count those that are confirmed.
+    fn row_of_reads_ended(&self) {}
+
     /// A read the core confirmed: serve it from the state machine and trace it
     /// (SHARD.md §8, §11 raft 15).
     fn read_ready(
@@ -706,13 +713,17 @@ impl<E: Environment, H: Host> Node<E, H> {
                 event
             };
             // The bound on a range's registered reads rests on this: it does not count those that
-            // are confirmed (`READS_OUTSTANDING`).
+            // are confirmed (`READS_OUTSTANDING`). The loop asserts it of its row, and the host of
+            // its registrations.
             // D-279
-            debug_assert!(
-                matches!(event, Event::Tick) || self.confirmed.is_empty(),
-                "an event is taken while {} confirmed reads wait for their turn",
-                self.confirmed.len()
-            );
+            if !matches!(event, Event::Tick) {
+                debug_assert!(
+                    self.confirmed.is_empty(),
+                    "an event is taken while {} confirmed reads wait for their turn",
+                    self.confirmed.len()
+                );
+                self.host.row_of_reads_ended();
+            }
             let round = match event {
                 // A round is a tick's steps, ...
                 Event::Tick => {
@@ -2825,7 +2836,10 @@ mod tests {
     /// the second one that it owes then. No follower has answered in that window before, and one
     /// answer has come meanwhile. It counts before that tick, so the node keeps its office. The
     /// answer waits in the inbox, or in the round that the node has taken and that waits itself:
-    /// an append for a range that the node follows is in it.
+    /// an append for a range that the node follows is in it. Behind the answer the round has two
+    /// more for that range, each of a later term. They keep their order when the answer is taken
+    /// out from between them: with the last one first, the range would never be in the term of the
+    /// other.
     ///
     /// The pair: with `WaitingAnswersDoNotCount` the lot decides in the first case. In the second
     /// one the round waits for eleven ticks, and every office ends. Without an answer the office
@@ -2862,6 +2876,7 @@ mod tests {
                 (ms(142), arrival(R1, vote.clone())),
                 (ms(190), arrival(R1, answer.clone())),
             ];
+            let later: &[Term] = if waiting.len() > 1 { &[10, 11] } else { &[] };
             let waiting = waiting.iter().cloned();
             feed.extend(waiting.map(|(range, message)| (ms(405), arrival(range, message))));
             let run = run_with(Setup {
@@ -2870,15 +2885,33 @@ mod tests {
                 duration: ms(530),
                 still: Some((ms(401), ms(521))),
                 seed,
-                ..Setup::new(NodeVariants::correct(), &[])
+                ..Setup::new(NodeVariants::correct(), &[(R2, ms(1))])
             });
             let events = || run.trace.iter().map(|record| &record.event);
             let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
             assert!(events().any(leads), "seed {seed}: it is never elected");
+            let follows = events().filter_map(|event| match event {
+                TraceEvent::RaftTerm {
+                    range,
+                    term: term @ 10..,
+                    ..
+                } if *range == R2.get() => Some(*term),
+                _ => None,
+            });
+            assert_eq!(
+                follows.collect::<Vec<_>>(),
+                later,
+                "seed {seed}: the later terms of the range that the node follows, as they came"
+            );
             events().any(|event| matches!(event, TraceEvent::RaftQuorumLost { .. }))
         };
         let in_the_inbox = [(R1, answer.clone())];
-        let in_hand = [(R2, heartbeat(9)), (R1, answer.clone())];
+        let in_hand = [
+            (R2, heartbeat(9)),
+            (R1, answer.clone()),
+            (R2, heartbeat(10)),
+            (R2, heartbeat(11)),
+        ];
         let mut as_built = [0, 0];
         for seed in 0..20 {
             for (at, waiting) in [&in_the_inbox[..], &in_hand[..]].into_iter().enumerate() {

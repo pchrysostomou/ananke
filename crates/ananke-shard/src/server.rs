@@ -757,8 +757,9 @@ impl LeftRecords {
 ///
 /// A read that is confirmed stays registered until its turn, and does not count against the
 /// bound (D-279). Any number of them can wait, since one event can step all that came during a
-/// persist. But the loop answers each before it takes another event, and asserts that it has
-/// ([`Node::raft`]). So none of them is a registration that nobody takes back.
+/// persist. But the loop answers each before it takes another event. It asserts so of its row
+/// ([`Node::raft`]), and the host of its registrations ([`Host::row_of_reads_ended`]). So none of
+/// them is a registration that nobody takes back.
 // PROPOSED(D-076): a replica's outstanding read registrations are bounded, and the
 // node fails when they are not.
 // PROPOSED(D-086): re-measured with the stream arms on the node, by D-076's rule.
@@ -1114,6 +1115,10 @@ pub struct ServerHost<E: Environment> {
     /// The range layer's, for the receipt and serving checks.
     // D-105
     range_variants: RangeVariants,
+    /// The ranges that a read has been confirmed of since the loop last took an event
+    /// ([`Host::row_of_reads_ended`]).
+    // D-279
+    confirmed_in: Mutex<BTreeSet<RangeId>>,
     gaps: Mutex<Gaps>,
     /// Every hosted replica's descriptor as the store holds it (SHARD.md §1, §3):
     /// what the receipt check reads and what a `RangeMismatch` carries. Loaded from
@@ -3321,6 +3326,22 @@ impl<E: Environment> Host for ServerHost<E> {
     fn read_confirmed(&self, range: RangeId, id: u64) {
         if let Some(replica) = self.replica(range) {
             lock(&replica).reads.confirm(id);
+            lock(&self.confirmed_in).insert(range);
+        }
+    }
+
+    fn row_of_reads_ended(&self) {
+        let ranges = std::mem::take(&mut *lock(&self.confirmed_in));
+        for range in ranges {
+            let replica = self.replica(range);
+            let left = replica.map_or(0, |replica| lock(&replica).reads.confirmed());
+            if left > 0 {
+                self.failed(format!(
+                    "range {} holds {left} registered reads that are confirmed and have had their \
+                     turn: nothing takes them back any more",
+                    range.get()
+                ));
+            }
         }
     }
 
@@ -6402,6 +6423,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         variants,
         node: node_variants,
         range_variants,
+        confirmed_in: Mutex::default(),
         gaps: Mutex::new(Gaps::default()),
         descriptors: descriptors.clone(),
         led: Mutex::new(BTreeMap::new()),
@@ -8224,6 +8246,7 @@ mod tests {
             variants: Variants::default(),
             node: variants,
             range_variants: RangeVariants::correct(),
+            confirmed_in: Mutex::default(),
             gaps: Mutex::new(Gaps::default()),
             descriptors: Arc::new(Mutex::new([(R2, descriptor)].into())),
             led: Mutex::new(BTreeMap::new()),
@@ -10366,6 +10389,7 @@ mod tests {
             variants: Variants::default(),
             node: NodeVariants::correct(),
             range_variants: RangeVariants::correct(),
+            confirmed_in: Mutex::default(),
             gaps: Mutex::new(Gaps::default()),
             descriptors: Arc::new(Mutex::new([(R, right.clone())].into())),
             led: Mutex::new(BTreeMap::new()),
@@ -10596,6 +10620,7 @@ mod tests {
             variants: Variants::default(),
             node: NodeVariants::correct(),
             range_variants: RangeVariants::correct(),
+            confirmed_in: Mutex::default(),
             gaps: Mutex::new(Gaps::default()),
             descriptors: Arc::new(Mutex::new([(R2, descriptor)].into())),
             led: Mutex::new(BTreeMap::new()),
