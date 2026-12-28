@@ -650,19 +650,21 @@ pub struct Thousand {
     pub stopped: Option<String>,
 }
 
-/// What the trace of a run may take that goes on after the quiet window ([`run_changed`]). Not measured yet: the
-/// bytes are what a machine with 16 GB carries of one run at a time.
+/// What the trace of a run may take that goes on after the quiet window ([`run_changed`]). The records are a
+/// quarter more than the largest of two right runs with faults had, 43.6 million, polls counted. Its trace had
+/// 6.8 GB. The bytes are what a machine with 16 GB carries of one run at a time.
 pub const CAPS_OF_A_CHANGE: Caps = Caps {
-    records: 100_000_000,
+    records: 54_500_000,
     bytes: 4 * MOST_BYTES,
 };
 /// For how long after a phase of such a run began its faults may go on, how long the phase may last, and how
-/// long after its last fault. None of them is measured yet.
+/// long after its last fault. Each is a quarter more than the longest of two seeds: without faults a phase was
+/// at rest after 73.8 s, and with faults for two minutes after 170.7 s and 52.9 s after the last one.
 const CHANGE: cluster::Size = cluster::Size {
     newcomer: ALL + 1,
-    struck: Duration::from_secs(120),
-    within: Duration::from_secs(400),
-    calm: Duration::from_secs(280),
+    struck: Duration::from_secs(93),
+    within: Duration::from_secs(214),
+    calm: Duration::from_secs(67),
     over: |sim| over_the_caps(sim, CAPS_OF_A_CHANGE),
 };
 
@@ -731,12 +733,17 @@ pub fn run_changed(
 
 impl Changed {
     /// Each check of [`cluster::Run::verdicts`] by its name, that no split is left which no voter has applied,
-    /// and the rule on the frames of a tick in the quiet window, before anything changed.
+    /// that each phase had its last fault in time, and the rule on the frames of a tick in the quiet window,
+    /// before anything changed.
     #[must_use]
     pub fn verdicts(&self) -> Vec<(&'static str, Result<(), String>)> {
         let mut verdicts = self.run.verdicts();
         let folded = invariants::folded_for_moves(&self.run.records);
         verdicts.push(("no split is left", folded.at_rest()));
+        let mut phases = self.run.phases.iter();
+        let late = phases.find(|phase| phase.calm > phase.began + CHANGE.struck);
+        let late = late.map(|phase| format!("a phase had faults for too long: {phase:?}"));
+        verdicts.push(("faults", late.map_or(Ok(()), Err)));
         if self.run.uniform && self.run.stopped.is_none() {
             let mut frames = frames_in(&self.run.records, self.quiet);
             frames.retain(|frame| !frame.is_asked_at_rest());

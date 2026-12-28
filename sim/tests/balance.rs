@@ -934,3 +934,53 @@ fn a_thousand_ranges_made_by_splits_come_to_rest_on_ten_nodes() {
     });
     verdict(&runs).expect("a thousand ranges come to rest");
 }
+
+/// How long after the last fault, or after a node was added or taken out, the replicas of a thousand ranges are
+/// even. On two seeds without faults the longest of these phases had them in place after 72.1 s, and this is a
+/// quarter more.
+const CHANGED_BOUND: Duration = Duration::from_secs(91);
+
+/// A thousand ranges on ten nodes get an eleventh node and lose one that is no bootstrap node (SHARD.md §12),
+/// with `faults` or without. Each run is judged where it was made. A trace with faults takes more than half of a
+/// machine with 16 GB, so the seeds run one after another.
+fn a_thousand_ranges_get_a_node_and_lose_one(faults: bool) {
+    let judge = |seed| {
+        let afterwards = CHANGED_BOUND + REST;
+        let changed = lean(|| thousand::run_changed(seed, QUIET, faults, afterwards, |_, _| {}));
+        let run = &changed.run;
+        println!("{}", run.figures());
+        let red = |(name, said): (_, Result<(), String>)| Some((name, said.err()?));
+        let mut red: Vec<(&str, String)> = changed.verdicts().into_iter().filter_map(red).collect();
+        if run.uniform {
+            let unbalanced = run.balanced(CHANGED_BOUND).err();
+            red.extend(unbalanced.map(|why| ("balance", why)));
+        }
+        let mut struck = run.faults.iter();
+        if struck.any(|fault| fault.kind == cluster::Kind::Crash) != faults {
+            red.push(("crashes", format!("faults {faults}: {:?}", run.faults)));
+        }
+        for (name, why) in &red {
+            let why: String = why.chars().take(900).collect();
+            println!("R {seed} {name}: {why}");
+        }
+        let first = red.first();
+        first.map_or(Ok(()), |(name, why)| {
+            Err(format!("seed {seed}: {name}: {why}"))
+        })
+    };
+    let runs: Vec<Result<(), String>> = (0..seeds().min(1)).map(judge).collect();
+    verdict(&runs).expect("a thousand ranges get a node, lose one, and are balanced");
+}
+
+#[test]
+fn a_node_joins_a_thousand_ranges_and_one_goes() {
+    a_thousand_ranges_get_a_node_and_lose_one(false);
+}
+
+/// The same with the network's faults and with crashes and cuts in each phase. Every node that crashed starts
+/// again. All clocks run at one rate, for the rule on the frames of a tick needs that before the first change,
+/// and a slow clock is no fault of the network.
+#[test]
+fn a_node_joins_a_thousand_ranges_and_one_goes_under_faults() {
+    a_thousand_ranges_get_a_node_and_lose_one(true);
+}
