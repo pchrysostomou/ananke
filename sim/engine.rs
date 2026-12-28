@@ -2307,6 +2307,17 @@ fn check_state(
                 let Some((last, _)) = page.last() else {
                     break;
                 };
+                // A page that ends before the key that it was asked from is wrong, and the walk that
+                // goes on behind it comes by the same keys for ever.
+                // D-NNN
+                if *last < from {
+                    violations.push(format!(
+                        "after recovering through record {end}, a seek of three from {from:?} at version {} \
+                         went back to {last:?}",
+                        snapshot.version(),
+                    ));
+                    break;
+                }
                 let mut next = last.to_vec();
                 next.push(0);
                 from = Bytes::from(next);
