@@ -124,6 +124,7 @@ pub(super) async fn server_over(
         config: Configuration::of(&held.voters),
     };
     let applier = ServerApplier {
+        meta_records: Mutex::default(),
         last_begun: Arc::default(),
         env: env.clone(),
         id: ServerId(id),

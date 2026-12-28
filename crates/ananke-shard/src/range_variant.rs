@@ -617,6 +617,17 @@ pub enum RangeVariant {
     /// §10's count.
     // D-281
     AttemptTakenUpAtOnce,
+    /// The `apply` task reads every record of the meta range before each `MetaUpdate`, and the
+    /// node's walks enter every table of its engine
+    /// ([`WalkVariant::EntersEveryTable`](ananke_storage::engine::WalkVariant)): both as before
+    /// D-NNN, under one name. An instrument outside §10's count, for the runs that were found on it.
+    // D-NNN: an apply of meta costs what it changes.
+    MetaReadAtEachApply,
+    /// The `apply` task goes on with the records of the meta range that it keeps, although an
+    /// install has replaced the state that they were of. The replica then answers the next
+    /// `MetaUpdate` from older records than the others do. Outside §10's count.
+    // D-NNN: what is kept names the store and the index that it is of.
+    MetaRecordsOutliveInstall,
 }
 
 impl RangeVariant {
@@ -687,6 +698,8 @@ impl RangeVariant {
         RangeVariant::ChangeOverAtItsCommit,
         RangeVariant::TakesInARow,
         RangeVariant::AttemptTakenUpAtOnce,
+        RangeVariant::MetaReadAtEachApply,
+        RangeVariant::MetaRecordsOutliveInstall,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -803,6 +816,9 @@ impl RangeVariant {
             RangeVariant::LeaderNamesNoGeneration => 1 << 62,
             RangeVariant::ChangeOverAtItsCommit => 1 << 63,
             RangeVariant::AttemptTakenUpAtOnce => 1 << 64,
+            // D-NNN
+            RangeVariant::MetaReadAtEachApply => 1 << 65,
+            RangeVariant::MetaRecordsOutliveInstall => 1 << 66,
         }
     }
 
@@ -876,7 +892,9 @@ impl RangeVariant {
             | RangeVariant::LeaderNamesNoGeneration
             | RangeVariant::ChangeOverAtItsCommit
             | RangeVariant::TakesInARow
-            | RangeVariant::AttemptTakenUpAtOnce => false,
+            | RangeVariant::AttemptTakenUpAtOnce
+            | RangeVariant::MetaReadAtEachApply
+            | RangeVariant::MetaRecordsOutliveInstall => false,
         }
     }
 
@@ -949,6 +967,8 @@ impl RangeVariant {
             RangeVariant::ChangeOverAtItsCommit => "ChangeOverAtItsCommit",
             RangeVariant::TakesInARow => "TakesInARow",
             RangeVariant::AttemptTakenUpAtOnce => "AttemptTakenUpAtOnce",
+            RangeVariant::MetaReadAtEachApply => "MetaReadAtEachApply",
+            RangeVariant::MetaRecordsOutliveInstall => "MetaRecordsOutliveInstall",
         }
     }
 }
@@ -1177,6 +1197,8 @@ mod tests {
                 "ChangeOverAtItsCommit",
                 "TakesInARow",
                 "AttemptTakenUpAtOnce",
+                "MetaReadAtEachApply",
+                "MetaRecordsOutliveInstall",
             ],
             "the range layer's instruments outside §10's count"
         );

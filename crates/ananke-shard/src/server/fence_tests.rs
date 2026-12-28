@@ -74,6 +74,7 @@ fn asks(
 /// The `apply` task of the host's node, on the host's tables.
 pub(super) fn applier(host: &ServerHost<SimEnv>) -> ServerApplier<SimEnv> {
     ServerApplier {
+        meta_records: Mutex::default(),
         last_begun: host.last_begun.clone(),
         env: host.env.clone(),
         id: host.id,

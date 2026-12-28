@@ -216,6 +216,7 @@ async fn run(env: SimEnv, start: Start, payloads: Vec<Payload>) -> Left {
     };
     let replica = Arc::new(Mutex::new(Replica::new()));
     let applier = ServerApplier {
+        meta_records: Mutex::default(),
         last_begun: Arc::default(),
         env: env.clone(),
         id: ServerId(1),
