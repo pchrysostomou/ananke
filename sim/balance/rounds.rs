@@ -36,6 +36,9 @@ pub struct Round {
     pub by: u64,
     /// The ranges whose leaders were further than meta.
     pub ahead: BTreeMap<u64, Ahead>,
+    /// The ranges whose leaders said that no change of voters is under way, by when the rebalancer had
+    /// the answer.
+    pub quiet: BTreeMap<u64, Instant>,
     /// The ranges of the moves that it began in the round.
     pub began: BTreeSet<u64>,
 }
@@ -95,6 +98,8 @@ impl Round {
         let mut known = Known::default();
         // By the address that a rebalancer asks from: its last round, and what it had read of meta.
         let mut open = BTreeMap::new();
+        // By the answer that is on its way: its round, and the ranges that are quiet by it.
+        let mut answers: BTreeMap<_, (usize, Vec<u64>)> = BTreeMap::new();
         for record in records {
             let Some(node) = record.node.map(|node| u64::from(node.get())) else {
                 continue;
@@ -111,8 +116,18 @@ impl Round {
                         round.began.insert(*range);
                     }
                 }
+                TraceEvent::MessageDelivered { id, dup: false, .. } => {
+                    if let Some((of, quiet)) = answers.remove(id) {
+                        let told: &mut Self = &mut rounds[of];
+                        told.quiet
+                            .extend(quiet.into_iter().map(|range| (range, record.at)));
+                    }
+                }
                 TraceEvent::MessageSent {
-                    from, to, payload, ..
+                    id,
+                    from,
+                    to,
+                    payload,
                 } => {
                     let asked = RangedRequest::decode(payload.bytes().clone());
                     if asked.is_ok_and(|asked| asked.request.command == Command::NodeSummary) {
@@ -123,6 +138,7 @@ impl Round {
                                 at: record.at,
                                 by: node,
                                 ahead: BTreeMap::new(),
+                                quiet: BTreeMap::new(),
                                 began: BTreeSet::new(),
                             });
                         }
@@ -135,6 +151,10 @@ impl Round {
                     let Some(told) = summary(payload.bytes().clone()) else {
                         continue;
                     };
+                    let quiet = told.replicas.iter();
+                    let quiet = quiet.filter(|said| said.leads && !said.changing);
+                    let quiet = quiet.map(|said| said.range.get()).collect();
+                    answers.insert(*id, (*at, quiet));
                     for said in told.replicas.iter().filter(|said| said.leads) {
                         let range = said.range.get();
                         // Meta has no record of the two system ranges.

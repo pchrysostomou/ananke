@@ -11,6 +11,7 @@
 // D-265
 // D-277: an operator takes a node out, and nodes lose their stores.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -71,6 +72,9 @@ pub const fn ranges(shape: Shape) -> u64 {
 
 /// How many moves may be under way at once: what the rebalancers here are given (Q30).
 pub const AT_ONCE: usize = 4;
+
+/// In how many of them a node takes part at most: the default of the policy (Q42).
+const PER_NODE: usize = 2;
 
 /// How many moves to it are done before an operator takes a node out: half of its share. So it has
 /// replicas and leads ranges, and more are on their way to it.
@@ -1260,6 +1264,9 @@ impl Grown {
     ///   nothing to do for it first. Two rounds after the change was over, done or not, it waits again
     ///   if it still has such a replica. A change that the leader gave up is over, and one that is
     ///   never over fails [`Changes::verdict`].
+    /// - A range does not wait while its leader hangs: the rebalancer has given up two
+    ///   moves in which that node takes part, and no leader has told it yet that their changes are over.
+    ///   The node has no room for a third move then, and nobody knows for how long.
     /// - The range that moves is one of them as it was before the move. So a healthy replica of a range
     ///   that has a quarantined one does not go first either, also where no other range has one.
     /// - No user range names such a node at the end.
@@ -1338,8 +1345,11 @@ impl Grown {
         let mut held: BTreeMap<u64, (u64, BTreeSet<u64>)> = BTreeMap::new();
         let mut touched: BTreeMap<u64, Instant> = BTreeMap::new();
         let mut open = BTreeSet::new();
+        let mut hanging = Hanging::default();
+        let rounds = LazyCell::new(|| self.rounds());
         let mut last = back;
         for record in &self.records {
+            hanging.take(record);
             match &record.event {
                 TraceEvent::RangeCreated {
                     range,
@@ -1384,8 +1394,10 @@ impl Grown {
                             && !open.contains(*other)
                             && !in_flight.contains_key(*other)
                             && since.is_some_and(|since| record.at >= since + EVERY * 2)
+                            && record.at >= known
+                            && !hanging.hangs(**other, record.at, &rounds)
                     });
-                    if let Some((other, (_, voters))) = waits.filter(|_| record.at >= known) {
+                    if let Some((other, (_, voters))) = waits {
                         return Err(format!(
                             "range {range} goes from node {from} at {:?} and range {other} waits, on {voters:?}",
                             record.at
@@ -1470,6 +1482,80 @@ impl Grown {
     }
 }
 
+/// The moves that the office of now has given up, and whether a node hangs because of them.
+///
+/// A move that was given up can have a change that goes on. So it keeps its places, at the node that leads
+/// its range and at the one that gets the replica, until the range's leader has told the rebalancer that no
+/// change is under way. That can take long after the change is over: a leader says so once it has applied it.
+// D-277
+#[derive(Default)]
+struct Hanging {
+    /// The node whose rebalancer is in office.
+    by: Option<u64>,
+    /// Who leads each range.
+    leads: BTreeMap<u64, u64>,
+    /// By range, the node that the replica was to go to, and when the move was given up.
+    given_up: BTreeMap<u64, (u64, Instant)>,
+    /// When the office began a move last in which the node takes part.
+    room: BTreeMap<u64, Instant>,
+}
+
+impl Hanging {
+    fn take(&mut self, record: &TraceRecord) {
+        match &record.event {
+            TraceEvent::RaftLeader { server, range, .. } => {
+                self.leads.insert(*range, *server);
+            }
+            // The next office knows nothing of what this one gave up.
+            TraceEvent::RebalancerOffice { began: true, .. } => {
+                self.by = record.node.map(|node| u64::from(node.get()));
+                self.given_up.clear();
+                self.room.clear();
+            }
+            TraceEvent::RebalanceMove {
+                range, to, phase, ..
+            } => match phase {
+                RebalancePhase::Began => {
+                    self.given_up.remove(range);
+                    let leader = self.leads.get(range).copied();
+                    let both = leader.into_iter().chain([*to]);
+                    self.room.extend(both.map(|node| (node, record.at)));
+                }
+                RebalancePhase::Abandoned => {
+                    self.given_up.insert(*range, (*to, record.at));
+                }
+                RebalancePhase::Done => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Whether the leader of `range` hangs at `at`: it takes part in [`PER_NODE`] moves that were given up
+    /// and that the rebalancer has not heard the end of. Where the office has begun another move with that
+    /// node since the last of them was given up, it knew of an end, and the node does not hang.
+    fn hangs(&self, range: u64, at: Instant, rounds: &[Round]) -> bool {
+        let Some(node) = self.leads.get(&range) else {
+            return false;
+        };
+        let mine = |round: &&Round| self.by == Some(round.by);
+        // The round in which a move is given up says already whether its change is over.
+        let heard = |range: u64, since: Instant| {
+            let asked = rounds.iter().filter(mine).map(|round| round.at);
+            let asked = asked.filter(|asked| *asked <= since).max();
+            let mut later = rounds.iter().filter(mine);
+            later.any(|round| {
+                Some(round.at) >= asked && round.quiet.get(&range).is_some_and(|told| *told <= at)
+            })
+        };
+        let hung = self.given_up.iter().filter(|(range, (to, since))| {
+            let takes_part = to == node || self.leads.get(range) == Some(node);
+            takes_part && !heard(**range, *since)
+        });
+        let since: Vec<Instant> = hung.map(|(_, (_, since))| *since).collect();
+        since.len() >= PER_NODE && since.iter().max() > self.room.get(node)
+    }
+}
+
 /// How often each node of the run is among `nodes`.
 fn counted(nodes: impl Iterator<Item = u64>) -> BTreeMap<u64, usize> {
     let mut counted: BTreeMap<u64, usize> = (1..=ALL).map(|node| (node, 0)).collect();
@@ -1482,8 +1568,11 @@ fn counted(nodes: impl Iterator<Item = u64>) -> BTreeMap<u64, usize> {
 #[cfg(test)]
 mod tests {
     use ananke_env::{MessageId, NodeId, RangeState};
-    use ananke_raft::client::Request;
-    use ananke_shard::client::RangedRequest;
+    use ananke_raft::client::{Request, Response};
+    use ananke_raft::types::Term;
+    use ananke_shard::client::{RangedRequest, RangedResponse};
+    use ananke_shard::range::RangeId;
+    use ananke_shard::summary::{NodeSummary, ReplicaSummary};
 
     use super::*;
 
@@ -1828,6 +1917,168 @@ mod tests {
         for begins in [2_800, 8_999] {
             waits(with_a_lost_store(&[], begins), "no change was ever taken");
         }
+    }
+
+    /// The descriptor of `range` at `generation`.
+    fn names(range: u64, generation: u64, voters: [u64; 3]) -> TraceEvent {
+        TraceEvent::RangeDescriptor {
+            range,
+            index: generation,
+            applied: generation,
+            start: Bytes::new(),
+            end: Bytes::new(),
+            generation,
+            voters: voters.to_vec(),
+            state: RangeState::Live,
+        }
+    }
+
+    /// What a rebalancer says of its move of `range`.
+    fn says(range: u64, (from, to): (u64, u64), phase: RebalancePhase) -> TraceEvent {
+        TraceEvent::RebalanceMove {
+            range,
+            from,
+            to,
+            phase,
+        }
+    }
+
+    /// A range that had a replica on node 2 as that one lost its store, and who leads it.
+    fn had(range: u64, voters: [u64; 3], server: u64) -> [(u64, u64, TraceEvent); 3] {
+        let leads = TraceEvent::RaftLeader {
+            server,
+            range,
+            term: 1,
+            last_index: 1,
+        };
+        let refused = TraceEvent::RaftReplicaRefused { server: 2, range };
+        [
+            (0, 1, names(range, 1, voters)),
+            (0, server, leads),
+            (100, 2, refused),
+        ]
+    }
+
+    /// At `ms` node 1's rebalancer asks node 4, which leads the ranges 5 and 6, and has the answer 2 ms later.
+    /// There is still a change of the ranges `changing` under way by it.
+    fn told(ms: u64, changing: &[u64]) -> Vec<(u64, u64, TraceEvent)> {
+        let (client, seq) = (1, ms);
+        let request = Request {
+            client,
+            seq,
+            command: Command::NodeSummary,
+        };
+        let asked = RangedRequest {
+            range: ananke_shard::system::ROOT_RANGE,
+            generation: 0,
+            request,
+        };
+        let replicas = [5, 6].map(|range| ReplicaSummary {
+            range: RangeId(range),
+            term: Term(1),
+            generation: 1,
+            leads: true,
+            quarantined: false,
+            changing: changing.contains(&range),
+            swaps: None,
+            handing_over: false,
+            live: true,
+        });
+        let summary = NodeSummary {
+            reseeded: false,
+            replicas: replicas.to_vec(),
+        };
+        let reply = Reply::Outcome(Outcome::Value(summary.encode()));
+        let answer = RangedResponse {
+            range: ananke_shard::system::ROOT_RANGE,
+            response: Response { client, seq, reply },
+        };
+        let (one, four) = (server_addr(1), server_addr(4));
+        let id = MessageId::new(ms * 2 + 1);
+        let asks = TraceEvent::MessageSent {
+            id: MessageId::new(ms * 2),
+            from: one,
+            to: four,
+            payload: asked.encode().into(),
+        };
+        let answers = TraceEvent::MessageSent {
+            id,
+            from: four,
+            to: one,
+            payload: answer.encode().into(),
+        };
+        let has = TraceEvent::MessageDelivered {
+            id,
+            from: four,
+            to: one,
+            len: answer.encode().len(),
+            dup: false,
+        };
+        vec![(ms, 1, asks), (ms + 1, 4, answers), (ms + 2, 1, has)]
+    }
+
+    /// Node 4 leads the ranges 3, 5 and 6, which had a replica on the store that node 2 lost. The changes of
+    /// 5 and 6 are done at 2 s, and node 4 says until 2.8 s that they go on. So node 1's rebalancer gives
+    /// both moves up, at 2.6 and 2.7 s, and has no room at node 4 for range 3: that one does not wait, and
+    /// range 4 may go for the balance. It waits once the rebalancer knows of the end of one of the two.
+    // D-277
+    #[test]
+    fn a_range_does_not_wait_while_its_leader_hangs() {
+        let office = |term| TraceEvent::RebalancerOffice { term, began: true };
+        let run = |then: &[(u64, u64, TraceEvent)], ends: RebalancePhase, begins: u64| {
+            let mut events = vec![
+                (0, 1, office(1)),
+                (0, 1, names(4, 1, [1, 3, 4])),
+                (600, 1, says(5, (2, 1), RebalancePhase::Began)),
+                (700, 1, says(6, (2, 1), RebalancePhase::Began)),
+                (2_000, 4, names(5, 2, [1, 3, 4])),
+                (2_000, 4, names(6, 2, [1, 3, 4])),
+                (2_600, 1, says(5, (2, 1), RebalancePhase::Abandoned)),
+                (2_700, 1, says(6, (2, 1), ends)),
+                (begins, 1, says(4, (1, 5), RebalancePhase::Began)),
+                (9_000, 4, names(3, 9, [1, 3, 4])),
+            ];
+            events.extend([3, 5, 6].iter().flat_map(|range| had(*range, [2, 3, 4], 4)));
+            events.extend(
+                [2_590, 2_690, 2_790]
+                    .iter()
+                    .flat_map(|ms| told(*ms, &[5, 6])),
+            );
+            events.extend_from_slice(then);
+            events.sort_by_key(|(ms, _, _)| *ms);
+            let records = events.into_iter().map(|(ms, node, event)| TraceRecord {
+                at: Instant::ZERO + Duration::from_millis(ms),
+                decided: Instant::ZERO + Duration::from_millis(ms),
+                node: Some(NodeId::new(node.try_into().expect("small"))),
+                event,
+            });
+            let lost = Lost {
+                node: 2,
+                at: Instant::ZERO + Duration::from_millis(100),
+            };
+            let run = Grown {
+                shape: Shape::Store,
+                gone: None,
+                lost: vec![lost],
+                ..drained(lost.at, records.collect())
+            };
+            run.replaced().map(|_| ())
+        };
+        let given_up = RebalancePhase::Abandoned;
+        for begins in [2_701, 3_000, 8_999] {
+            assert_eq!(run(&[], given_up, begins), Ok(()), "at {begins} ms");
+        }
+        waits(run(&[], given_up, 2_699), "one was given up so far");
+        waits(run(&[], RebalancePhase::Done, 3_000), "the other was done");
+        let next = [(2_800, 3, office(2))];
+        waits(run(&next, given_up, 3_000), "another office gave them up");
+        let heard = told(2_890, &[5]);
+        assert_eq!(run(&heard, given_up, 2_891), Ok(()), "on its way");
+        waits(run(&heard, given_up, 2_893), "node 4 said that 6 is done");
+        let mut with_node_4 = had(7, [1, 2, 3], 1).to_vec();
+        with_node_4.push((2_900, 1, says(7, (2, 4), RebalancePhase::Began)));
+        with_node_4.push((9_000, 1, names(7, 2, [1, 3, 4])));
+        waits(run(&with_node_4, given_up, 3_000), "node 4 had room for 7");
     }
 
     /// An operator takes node 4 out. What the node was given goes anywhere from then on, also to where
