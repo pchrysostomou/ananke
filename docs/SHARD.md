@@ -4106,6 +4106,8 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
   premerge and the nightly on the counts its cost allows at each; the counts and the
   measured cost per seed are recorded in the rebalancer's entry beside the premerge
   figure. If its cost allows no seed in CI, that goes to the owner.
+  Measured: a seed under faults takes up to 8 minutes of one core and 9.52 GB, so CI has
+  one, a merge two, the night thirteen and the gate none, each alone on its machine (D-NNN).
 - Measured before asserted (Q39): the subsume bound; the balance bound, set from the
   worst gap measured on the correct system plus a margin (Q30); the move counts and
   convergence that fix Q42's parameters.

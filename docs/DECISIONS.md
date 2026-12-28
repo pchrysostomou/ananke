@@ -52570,4 +52570,126 @@ same phases. How many moves a cluster of another size should have at once.
 
 ---
 
+## D-NNN — A thousand ranges made by splits on ten nodes get an eleventh node and lose one, with and without faults (SPEC §4, SHARD.md §7, §8, §12, Q9, Q12, Q18, Q23, Q30, Q39; Stage E, X2; after D-242, D-248, D-265, D-269, D-273 and the entry of the 118 ranges; decided under the owner's delegation)
+
+**Question.** SPEC §4 wants a cluster of 1,000 ranges balanced within 10 % after a node is added and after one is removed.
+SHARD.md §12 makes that a run whose ranges come from splits, under the network's faults and with every crash restarted, and
+says that its tiers follow from what a seed costs. The largest run so far had 118 ranges, and they stood there from the start.
+
+**The run** (`sim/balance/thousand.rs`). Ten nodes. Nodes 1 to 3 hold ten user ranges and the two system ranges, three
+replicas each, and the others nothing. The rebalancers spread the ten; the driver splits each into ten, the rebalancers
+spread the hundred; each of those is split into ten, and the thousand are spread. Then come ten quiet seconds. The driver
+asks for a split as an operator does (Q18), at a key between two of the thousand pieces of the keyspace, ten splits at
+once. Three clients read and write a hundred keys from the first split on. After the quiet window the run may go on: the
+clients come back, node 11 joins, and when all is even again a node that is no bootstrap node goes (Q9), 4 to 11 by the
+seed. Both phases are those of the 118 ranges, by the same driver (`cluster::Life`), whose own runs stay as they were.
+- *Why in two steps.* The rebalancer counts the system ranges too, so ten user ranges come to lie three or four to a node
+  and one or two on nodes 1 to 3. Ninety-nine splits of each in place would leave nodes 1 to 3 short of 200 replicas, and
+  four moves at once would take two minutes to mend that. In two steps each spread has about forty moves.
+- *When a split is done.* When its answer or the range's own end says so, and the right half has a leader and a replica on
+  each of its voters. Counted by the first replica, the driver ran ahead of nodes 1 to 3, whose applies carry the meta
+  range as well: no node got new ids, and 42,884 of 43,596 requests were refused with `NoRangeId`. The applies have become
+  cheap since (the walks of the store, their own entry); the driver's rule stays.
+- *At rest* is: no move open, replicas and leaders even, every voter with a replica that has come to its range's newest
+  descriptor, no replica left on a node that is no voter of its range, and nothing moved for 1.5 s, where a replica that
+  is made or deleted and each word of a snapshot's stream count as a move. The first form had neither
+  the third nor the fourth of these. Three seeds showed what it lacked, each with something that still came in the quiet window:
+  - A voter that was behind when its range was split gets the right half by a snapshot, and node 2 still waited for one.
+  - A replica that a late split makes is at the newest descriptor from its first instant, while its log is empty. The
+    cluster was called at rest 3 ms after node 2 had made one (seed 5, range 1030). Its leader went on to
+    bring it up by a snapshot, and the install fell 3 ms into the window.
+  - A node that a move took out of a range keeps its replica until it is told, or until it asks, after ten election
+    timeouts (2 s) without a word. The window began 2.0 s after the last move, so the question of node 4 came in its first
+    millisecond (seed 12, range 3). The leader that is asked makes sure of its office by a round of heartbeats, and that is
+    a second frame to each follower within a tick. The node does what it should; the cluster was not at rest.
+  The rule on the frames is what it was, and so it still names a node that sends a snapshot, a vote or a second round of
+  heartbeats in the window. One that never ends such a thing no longer reaches the window: the driver gives the run up
+  after 57 s, and says which voter is behind, which replica is left and when something last moved.
+- *The faults.* Messages are lost and doubled (5 % each) and take 1 to 10 ms, and nodes crash and are cut off one after the
+  other, from the first instant of a phase until its replicas are in place, for 93 s at the most. All clocks run at one
+  rate: the rule on the frames of a tick is asked of the quiet window, and a slow clock is no fault of the network.
+
+**What it is asked.** Of the calm run: that no node says that something failed in it; every check of the range layer and of
+Raft but the timer check (Q39); that each key is linearizable; at most four moves at once; that each change of voters was
+asked for; a thousand ranges of a piece each on three voters, replicas and leaders even, none behind and none left; and in
+the quiet window no election, no hand-over, no move, no replica made and no snapshot installed, no message dropped at a full
+inbox and, on a uniform schedule, at most one frame a tick from one node to another (Q12). What the nodes' own tasks ask
+each other at rest, a summary of a node and a read of a silent replica, is no frame of a range. Of the longer run the same,
+but for the end, which is that of the 118 ranges, and on a uniform schedule the balance check with a bound of 92 s from the
+last fault, or from the change of the nodes.
+
+**What the run found.**
+- *Check 18 was wrong* where a node without a vote is the first to apply a split. It makes no right half (Q23), and the
+  check asked for one at the first apply of all. It is now asked at the first apply by a voter, and check 19 sees no gap
+  before that. A split that no voter has applied when the run ends is counted, and a run at rest has none (SHARD.md §8).
+- *The snapshots of small ranges are sent again and again while a cluster splits*: 91 % of 142,046 frames on ten seeds were
+  a chunk that the same stream had sent before. The receiver's cap on the streams that it takes in at once is why. Nothing is
+  lost, and it costs little; an issue has the numbers.
+- *A last chunk that comes again is taken for a whole snapshot.* A small range has four files of one chunk, so the last chunk
+  begins at byte 0, and the rule that no assembly begins in the middle of a stream (D-226) lets it pass. The store that it
+  makes alone can not be read, and the answer is `Unusable`: 884 times on ten seeds without a fault. 257 of them reached a
+  stream that was going, and 97 made it start anew from a fresh take. Nothing wrong is installed. It is left as it is here,
+  and ananke#444 has it. (Counted on cbd3624b, before the driver's rule for the rest had its last two clauses.)
+
+**Measured** on this tree, on every seed that a tier runs (1415e915, run 52339378725, the bounds out of the way):
+
+| seed | 900 splits; even again | longest half | node 11: even / at rest | a node goes: even / at rest | records; trace | real; peak | balanced from |
+|---|---|---|---|---|---|---|---|
+| 0 | 21.5; 16.9 | 8.2 | 48.6 / 54.5 | 15.9 / 34.1 | 47.0 M; 7.34 GB | 433; 8.91 | 50 |
+| 1 | 17.0; 21.9 | 4.8 | 54.7 / 56.4 | 16.8 / 46.7 | 45.2 M; 7.10 GB | 454; 8.71 | 50 |
+| 2 * | 26.6; 21.3 | 9.6 | 57.2 / 58.8 | 26.6 / 32.7 | 49.6 M; 7.73 GB | 461; 9.52 | 50 |
+| 3 * | 25.8; 18.2 | 13.9 | 53.0 / 56.8 | 7.8 / 39.3 | 46.8 M; 7.34 GB | 419; 9.12 | 55 |
+| 4 | 20.9; 14.7 | 7.7 | 39.1 / 42.0 | 10.3 / 41.6 | 45.5 M; 7.15 GB | 402; 8.73 | 35 |
+| 5 | 19.4; 18.8 | 7.5 | 60.4 / 62.1 | 29.9 / 42.5 | 45.5 M; 7.15 GB | 386; 8.76 | 55 |
+| 6 * | 17.1; 24.8 | 5.4 | 44.3 / 46.1 | 28.8 / 46.7 | 47.0 M; 7.37 GB | 414; 9.03 | 40 |
+| 7 * | 32.4; 13.1 | 19.9 | 59.5 / 61.2 | 36.4 / 44.2 | 47.0 M; 7.36 GB | 388; 9.20 | 50 |
+| 8 | 22.7; 15.9 | 8.8 | 39.9 / 52.5 | 38.9 / 41.1 | 45.1 M; 7.09 GB | 375; 8.69 | 45 |
+| 9 | 22.4; 14.4 | 9.1 | 63.6 / 65.5 | 15.6 / 37.6 | 45.0 M; 7.08 GB | 369; 8.69 | 55 |
+| 10 * | 24.9; 16.5 | 11.7 | 45.3 / 48.1 | 0.9 / 35.2 | 45.9 M; 7.21 GB | 385; 8.83 | 45 |
+| 11 * | 30.0; 12.4 | 16.0 | 63.4 / 65.3 | 9.4 / 47.2 | 45.3 M; 7.12 GB | 391; 8.86 | 55 |
+| 12 | 31.2; 14.9 | 22.3 | 50.3 / 52.2 | 30.8 / 37.5 | 46.3 M; 7.26 GB | 384; 8.87 | 45 |
+| 13 | 18.7; 24.3 | 6.4 | 54.0 / 56.1 | 27.0 / 45.4 | 46.4 M; 7.29 GB | 382; 9.04 | 50 |
+| 14 * | 17.9; 16.8 | 5.9 | 53.4 / 55.0 | 32.4 / 44.4 | 43.8 M; 6.91 GB | 368; 8.69 | 45 |
+| 0, no faults | 21.5; 16.9 | 8.2 | 69.5 / 71.0 | 45.3 / 47.4 | 26.5 M; 4.16 GB | 236; 6.26 | 65 |
+| 1, no faults | 17.0; 21.9 | 4.8 | 73.1 / 74.7 | 45.4 / 47.5 | 26.4 M; 4.14 GB | 234; 6.24 | 65 |
+
+**The bounds** are a quarter above the largest of these: the calm run 8.7 million records and 1.33 GB, the longer one
+62.1 million, a phase 197 s and 82 s after its last fault, even again 92 s after the last fault or the change. The
+longer run's cap on bytes is 9.6 GB, a little less, for the process is to stay below 12 GB. Those seeds are the ones
+that a tier runs. That says nothing of a changed server: it has other traces on the same seeds. The two limits at which
+the driver gives a run up unjudged are therefore by more seeds, 0 to 59 up to the end of the quiet window (run
+52339417670): the slowest right half took 33.1 s and the longest part of the driver 45.1 s, both on seed 47, and they
+may take 42 s and 57 s. A run that is red by a bound alone has to be measured again. For that each run prints what its
+bounds are set by. The longest wait for a right half counts one that is still waited for when the last range has been
+split: without that, seed 12 printed 19.2 s and had waited for more than 21.
+
+**Cost and tiers** (Q30's exception to the common rule, D-040). A seed with faults takes 368 to 461 s on one of GitHub's
+machines (four cores, 16 GB) with its checks, and its process 9.52 GB at the most; without faults 236 s. The time is a
+seed's own: it runs on one core. So the cost allows a seed in CI, and it decides the tiers: none at the gate; one with
+faults in CI, on a uniform schedule, so that the balance check is asked there; two before a merge; 13 in the night, as many
+as fit into 100 minutes by the slowest of these seeds, for the night's job ends at 150, one of GitHub's machines can be a
+third slower than another, and the build and the seed without faults come on top; and one without faults wherever there is
+one with them. The run is given up at 62.1 million records or 9.6 GB of trace, which keeps its process under 12 GB. A run
+needs its machine alone. Its three tests are a binary of their own, `sim/tests/thousand.rs`, and hold one lock, for a shard
+starts its binaries one after another and the tests of one binary at once. In the night they are a shard of their own, the
+25th, and `nightly.yml` starts one more job for it (CONTRIBUTING.md, "CI and workflow").
+
+**Broken on purpose.** A rebalancer that begins its rounds without a pause, and a node that ships each frame ten times: the
+cap on records stops both. A driver and an end of the trace that take a replica of any generation, a driver that does not
+wait for one, and an end without the clause: `a_cluster_with_a_voter_that_is_behind_is_not_at_rest` names each, from records
+written by hand. The words of a stream that are no move, a late replica that is none, and an install that the window lets
+pass: `a_cluster_with_a_snapshot_under_way_is_not_at_rest`. A driver, and an end, that leave the replica of a move:
+`a_cluster_with_a_replica_that_a_move_left_is_not_at_rest`. The other clauses of the end are asked there too. The balance
+check is red on every one of these seeds with a bound of 30 s.
+
+**Not chosen.** All seeds with the store in smaller pieces, to have the run at 5 GB: the trace is what takes the room, and
+every check reads it. A bound on the third step instead of one on each right half: a run that hangs would then say so
+minutes later, and not which range it was. Ten thousand ranges (Q12).
+
+**Not covered.** A slow clock at this size. A lost store, or two nodes away at once. Splits under faults: the thousand are
+made before the first one. A timer check (Q39). How many moves a cluster of this size should have at once: with four it takes
+74.7 s to fill a node.
+
+---
+
 _Next entry: D-282. Add one before implementing anything not covered above._
