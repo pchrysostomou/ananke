@@ -97,6 +97,8 @@ pub const CAPS: Caps = Caps {
 const SLICE: Duration = Duration::from_millis(10);
 /// How long the driver waits for the answer to a split before it asks again.
 const PATIENCE: Duration = Duration::from_millis(500);
+/// How long it leaves a range alone whose split was refused or not answered.
+const PAUSE: Duration = Duration::from_millis(100);
 /// The number that the driver's splits go under as a client.
 const DRIVER: u64 = 82;
 /// What each replica may add to a node's inbox in a tick ([`crate::scale`]): a heartbeat and an answer,
@@ -324,6 +326,8 @@ struct Life<W> {
     parts: Vec<Part>,
     /// How often each refusal came, and how often no answer did.
     refused: BTreeMap<&'static str, usize>,
+    /// The last of them: the range, its generation and the refusal.
+    last_refused: Option<(u64, u64, &'static str)>,
     stopped: Option<String>,
     caps: Caps,
     watch: W,
@@ -358,9 +362,11 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
             if self.stopped.is_none() && self.now() > began + WITHIN {
                 let (replicas, led) = (self.view.replicas(), self.view.led());
                 self.stopped = Some(format!(
-                    "{name} was not over within {WITHIN:?}: {} ranges, replicas {replicas:?}, leaders \
-                     {led:?}, open {:?}, last moved {:?}",
+                    "{name} was not over within {WITHIN:?}: {} ranges, splits refused {:?}, the last {:?}, replicas \
+                     {replicas:?}, leaders {led:?}, open {:?}, last moved {:?}",
                     self.view.ranges.len(),
+                    self.refused,
+                    self.last_refused,
                     self.view.open,
                     self.view.moved
                 ));
@@ -384,6 +390,8 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
     /// Has every user range split until none holds more than `most` pieces.
     fn split_down_to(&mut self, name: &'static str, most: u64) {
         let mut under_way: BTreeMap<u64, Asked> = BTreeMap::new();
+        // The ranges that are left alone, each with the instant until which it is.
+        let mut alone: BTreeMap<u64, Instant> = BTreeMap::new();
         self.part(name, |life| {
             let now = life.now();
             under_way.retain(|range, asked| {
@@ -399,6 +407,8 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                     None => "no answer",
                 };
                 *life.refused.entry(refusal).or_default() += 1;
+                life.last_refused = Some((*range, asked.generation, refusal));
+                alone.insert(*range, now + PAUSE);
                 false
             });
             let ranges = life.view.ranges.iter();
@@ -410,9 +420,13 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                     (*range, known.generation, at)
                 })
                 .collect();
+            alone.retain(|_, until| *until > now);
             for (range, generation, at) in &wide {
                 if under_way.len() >= AT_ONCE {
                     break;
+                }
+                if alone.contains_key(range) {
+                    continue;
                 }
                 let leader = life.view.leaders.get(range).map(|(leader, _)| *leader);
                 if let (Some(leader), false) = (leader, under_way.contains_key(range)) {
@@ -557,6 +571,7 @@ pub fn run_watched(
         view: View::new(),
         parts: Vec::new(),
         refused: BTreeMap::new(),
+        last_refused: None,
         stopped: None,
         caps,
         watch,
