@@ -18,7 +18,7 @@ use bytes::Bytes;
 
 use super::coordinated::WAIT;
 use super::{FAULTS, LEFT, Pair, RIGHT, Report};
-use crate::raft::Scripted;
+use crate::raft::{self, Scripted};
 use crate::ranges::{NODES, fixture};
 
 /// A key of each half, which one client writes while the server is away, and nobody else at any time.
@@ -154,13 +154,17 @@ impl Pair {
         });
         // The writer knows the ranges as they were before the merge. A write that a server without the right
         // range refuses is given up (SHARD.md §3), and a read goes on to the range that has the key. So the
-        // writer reads first.
+        // writer reads first. Its write is given up after 60 ms too, and one that asks the server that is cut
+        // off mostly hears of it too late. Up to eight writers in a row did. So the write goes to the leader.
         for (n, one) in (WRITER..).zip(KEYS) {
             let read = Scripted::op(ClientOp::Get { key: key(one) });
-            let write = Scripted::op(ClientOp::Put {
-                key: key(one),
-                value: Bytes::from_static(VALUE.as_bytes()),
-            });
+            let write = Scripted {
+                op: ClientOp::Put {
+                    key: key(one),
+                    value: Bytes::from_static(VALUE.as_bytes()),
+                },
+                first: Some(raft::leader_of_range(&self.cluster.sim, LEFT)),
+            };
             self.scripted(n, &[read, write]);
         }
         merge
