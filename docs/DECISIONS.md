@@ -50365,6 +50365,8 @@ The four new tests have their rows in the shard list. Each ran alone at 1,000 se
 - *A write of the log that fails* (#425) leaves a hole in its numbers, and the open after it takes that for damage. It needs a disk that
   refuses a write.
 
+---
+
 ## D-267 — The entry `Merge` makes one range of two on every node, and the coordinator on the left range's leader proposes it (SHARD.md §3, §6, §8, §10; Stage E, M7; after D-191, D-208, D-211, D-249, D-259 to D-262; decided under the owner's delegation)
 
 **Decided 2026-12-27** under the owner's delegation of 2026-12-10
@@ -50719,6 +50721,11 @@ waits its whole 4 s or a move of a frozen range (a unit test each), or two such 
 | §7, what it knows | the voters of each range from meta | from meta, and from the range's leader where that is at a later generation; a node says at which generation it holds a replica; a change is under way until it is applied, and the leader names both its ends |
 | Stage E's list | reading descriptors when it takes over; replica sets from meta | it hears a leader of every range before it begins anything; replica sets from meta, or from a range's leader that is further |
 | Q29 | reads descriptors and treats moves it did not start as in flight while the range's leader says so | begins nothing until it has heard from a leader of every range, or for 4 s; such moves are in flight until the leader says that no change is and gives its descriptor |
+
+**Amended by D-277 and D-278.** The seeds of `a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind` are others now: crash 4
+and calm 0 where no generation is told, and crash 5 where a change is over at its commit.
+
+---
 
 ## D-270 — A snapshot stream outlives the office of the leader that opened it (RAFT.md §1, SHARD.md §4, §5; #410; amends D-043, D-049, D-226, D-251 and D-262; after D-238; decided under the owner's delegation)
 
@@ -52274,7 +52281,8 @@ wrong clocks, and no range of it ever ended.
    still holds the key, so the write goes back to the same server under its number. And a server whose range has ended names the left one, at a
    higher generation, with the key: then the write takes a new number there.
 9. *A joiner that a bare change brought is explained by that change*, for no move of the driver names it, but not where the range
-   refused the change (`Asked::may_have_taken`). It did where the last answer is a refusal or a mismatch that names the range, every
+   refused the change (`Asked::may_have_taken`). The change stands in the run where its operator's clock, which may be a wrong one, showed the
+   time at which it went out. It did where the last answer is a refusal or a mismatch that names the range, every
    request before that one was answered, and the network brought no message of the two twice. No replica compares the generation of a
    change, so the second copy of a refused one can be taken when the range is free again.
 10. *Floors* (`merges_meet`): half of what 1,000 seeds gave at the most.
