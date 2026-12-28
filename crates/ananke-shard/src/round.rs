@@ -38,8 +38,9 @@ use std::net::SocketAddr;
 
 use ananke_env::{Clock, Decision, Environment};
 use ananke_raft::core::SnapshotAction;
+use ananke_raft::ticker::Ticker;
 use ananke_raft::types::Configuration;
-use ananke_raft::{Index, Input, Message, Output, Persist, Raft, ServerId};
+use ananke_raft::{Index, Input, Message, Output, Persist, Raft, ServerId, Term};
 
 use crate::RangeId;
 use crate::registry::{PeerLookup, Question};
@@ -671,8 +672,35 @@ impl Cores {
     /// once, so a core behind a slow sync collects one held tick per tick it missed
     /// and steps every one of them when its persist resolves.
     pub fn tick<E: Environment>(&mut self, env: &E) -> Round {
+        self.tick_behind(env, |_, _| None)
+    }
+
+    /// [`Cores::tick`], with the answers that wait for a range's leader stepped before a tick
+    /// that would end its office for want of them ([`ananke_raft::ticker`]). `waiting` takes the
+    /// oldest answer to the office of that range in that term out of what the node has not
+    /// stepped yet. It is asked again until the tick would not end the office, or until there is
+    /// none.
+    ///
+    /// Nothing is taken for a range that is held. Its inputs are held in the order in which they
+    /// came, ticks among them, and are stepped in that order. If the step of an answer asks for a
+    /// persist, the core cannot say any more what the tick will find. So the other answers that
+    /// wait are held behind that persist, and the tick behind them.
+    // D-NNN: the answers that wait count before an office ends.
+    pub(crate) fn tick_behind<E, W>(&mut self, env: &E, mut waiting: W) -> Round
+    where
+        E: Environment,
+        W: FnMut(RangeId, Term) -> Option<(Input, Receipt, usize)>,
+    {
         let mut round = Round::default();
         for range in self.slots.keys().copied().collect::<Vec<_>>() {
+            if !self.holds_back(range) {
+                while let Some(core) = self.core(range)
+                    && Ticker::answers_first(core)
+                    && let Some((input, receipt, bytes)) = waiting(range, core.term())
+                {
+                    self.drive(env, range, input, receipt, bytes, &mut round);
+                }
+            }
             self.drive(env, range, Input::Tick, Receipt::default(), 0, &mut round);
         }
         self.remember();
@@ -713,6 +741,13 @@ impl Cores {
         round
     }
 
+    /// Whether an input for `range` is held now and not stepped: its core's persist is
+    /// outstanding, or it stands still.
+    fn holds_back(&self, range: RangeId) -> bool {
+        let steps_on = self.variants.contains(NodeVariant::StepWhilePersisting);
+        (self.persisting(range) && !steps_on) || self.stands_still(range)
+    }
+
     /// One input for one core: stepped now, or held because that core's persist is
     /// outstanding.
     fn drive<E: Environment>(
@@ -725,16 +760,13 @@ impl Cores {
         round: &mut Round,
     ) {
         let variants = self.variants;
-        let hold = (self.persisting(range) && !variants.contains(NodeVariant::StepWhilePersisting))
-            || self.stands_still(range);
-        if !hold {
+        if !self.holds_back(range) {
             self.step(env, range, input, receipt, round);
             return;
         }
         let collapse =
             variants.contains(NodeVariant::CollapseHeldTicks) && matches!(input, Input::Tick);
-        // `hold` is `self.persisting(range)`, which is false for a range with no slot,
-        // so the slot is here. A message for a range the node does not hold takes the
+        // A range with no slot is never held back, so the slot is here. A message for a range the node does not hold takes the
         // other arm and is counted in `step`, which is the one path that can meet one.
         let slot = self
             .slots

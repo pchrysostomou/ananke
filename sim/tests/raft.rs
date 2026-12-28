@@ -105,7 +105,8 @@ fn run_scheduled_before_d_249(
             .with(Variant::TakesWhileItStreams)
             .with(Variant::WritesDuringAHandOver)
             .with(Variant::StreamBeginsAnywhere)
-            .with(Variant::ReadsBeforeADueTick),
+            .with(Variant::ReadsBeforeADueTick)
+            .with(Variant::WaitingAnswersDoNotCount),
         NodeVariants::correct(),
         RangeVariants::correct()
             .with(RangeVariant::ClientTakesAnyRefusal)
@@ -121,7 +122,8 @@ fn run_scheduled_before_d_249(
 // D-254, D-NNN
 fn run_before_d_254(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     let before = variants.into().with(Variant::StreamBeginsAnywhere);
-    raft::run(seed, before.with(Variant::ReadsBeforeADueTick))
+    let before = before.with(Variant::ReadsBeforeADueTick);
+    raft::run(seed, before.with(Variant::WaitingAnswersDoNotCount))
 }
 
 /// The cores' set of a run with rule 1 of D-231 off as well: the leader lets a read that a

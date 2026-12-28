@@ -51,12 +51,23 @@
 //! reads of a row. A tick that falls due after that reading waits for the next read's turn, so a
 //! read waits for ticks that were due and never for those that come: the reads go on also in a
 //! server whose ticks take it longer than a tick.
+//!
+//! **Before a tick ends an office for want of answers, the answers that wait count** (D-NNN). What
+//! is said above of a leader whose loop is late is true of every such tick: the answers of a
+//! majority can wait in the inbox behind it. So before the loop steps a tick, it asks the core
+//! whether that tick would end its office ([`Ticker::answers_first`]). If it would, the loop gives
+//! the core the answers to that office which wait ([`Ticker::answers`]), the oldest first, until
+//! the tick would not end it any more or none is left. Then it steps the tick. What counts is the
+//! core's own judgement: an answer of an earlier term keeps no office, nor does one of a follower
+//! that is in no majority. Only answers to an office are taken before their turn, never an append,
+//! so a follower's promise is counted as before. Where no office would end nothing is asked of the
+//! inbox, and the loop does what it did.
 
 use std::time::Duration;
 
 use ananke_env::Instant;
 
-use crate::core::{Variant, Variants};
+use crate::core::{Raft, Variant, Variants};
 use crate::message::Message;
 use crate::types::Term;
 
@@ -106,6 +117,26 @@ impl Ticker {
     #[must_use]
     pub fn waits(message: &Message, term: Term) -> bool {
         matches!(message, Message::AppendEntries { term: of, .. } if *of >= term)
+    }
+
+    /// Whether the answers that wait go before the next tick at `core`: whether that tick would
+    /// end its office for want of them ([`Raft::next_tick_ends_office`]). Never under
+    /// [`Variant::WaitingAnswersDoNotCount`].
+    // D-NNN: the answers that wait count before an office ends.
+    #[must_use]
+    pub fn answers_first(core: &Raft) -> bool {
+        let as_it_was = Variant::WaitingAnswersDoNotCount;
+        !core.config().variants.contains(as_it_was) && core.next_tick_ends_office()
+    }
+
+    /// Whether `message` answers a leader's office in `term`: what goes before a tick that would
+    /// end that office. An answer to an append of an earlier term does not, whatever term it names
+    /// ([`Message::answers_an_earlier_term`]).
+    // D-NNN: the answers that wait count before an office ends.
+    #[must_use]
+    pub fn answers(message: &Message, term: Term) -> bool {
+        matches!(message, Message::AppendEntriesResponse { term: of, .. } if *of == term)
+            && !message.answers_an_earlier_term()
     }
 
     /// The loop has taken an append that [waits](Self::waits) from its inbox, alone or with other
@@ -205,6 +236,41 @@ mod tests {
             at(30_000),
             "one that was due then is still owed"
         );
+    }
+
+    /// What goes before a tick that would end an office is an answer to that office, whether the
+    /// follower took the append or not. The core says itself which of them count.
+    #[test]
+    fn an_answer_is_to_the_office_of_its_own_term() {
+        let answer = |term, success, hint| Message::AppendEntriesResponse {
+            term,
+            success,
+            prev_index: 3,
+            match_index: 3,
+            hint,
+            echo: 1,
+            local: 1,
+            incarnation: 1,
+            refused: false,
+            reseeded: false,
+        };
+        assert!(Ticker::answers(&answer(5, true, 0), 5));
+        assert!(Ticker::answers(&answer(5, false, 1), 5));
+        assert!(
+            !Ticker::answers(&answer(4, true, 0), 5),
+            "an earlier office"
+        );
+        assert!(
+            !Ticker::answers(&answer(6, false, 1), 5),
+            "it ends this one"
+        );
+        assert!(
+            !Ticker::answers(&answer(5, false, 0), 5),
+            "to an append of an earlier term"
+        );
+        let granted = true;
+        let vote = Message::RequestVoteResponse { term: 5, granted };
+        assert!(!Ticker::answers(&vote, 5));
     }
 
     /// What waits is an append of the core's own term or of a later one, with an entry or without.

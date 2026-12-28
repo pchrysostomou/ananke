@@ -587,9 +587,10 @@ impl<E: Environment, H: Host> Node<E, H> {
     /// the ticks that were due when the task took them are stepped, all but one
     /// ([`ananke_raft::ticker`], D-215). They are at most what the inbox may hold, and they are not
     /// counted against its bound while they wait, as a round's messages are not while they are
-    /// stepped. The answers among them wait with the append, so of the ranges that the node leads
-    /// one or another can lose its leader to check quorum where the lot might have kept it. D-215
-    /// says how many.
+    /// stepped.
+    ///
+    /// Before a tick ends an office of this node for want of answers, those that wait count: the
+    /// answers to that office among the messages in hand, and then those in the inbox (D-NNN).
     ///
     /// The task serves every read itself, one at a time. The reads that an event confirms are
     /// served before the next event is taken, and each waits for the ticks that were due when its
@@ -668,7 +669,23 @@ impl<E: Environment, H: Host> Node<E, H> {
                 // A round is a tick's steps, ...
                 Event::Tick => {
                     self.host.ticked(&self.cores);
-                    self.cores.tick(&self.env)
+                    // D-NNN: before a tick ends an office for want of answers, those that wait
+                    // count: of the messages in hand first, which came before what is queued.
+                    let env = &self.env;
+                    self.cores.tick_behind(env, |range, term| {
+                        let wanted = |one: &Received| {
+                            one.range == range && Ticker::answers(&one.message, term)
+                        };
+                        let in_hand = match &mut taken {
+                            Some(Event::Messages(drained)) => {
+                                drained.iter().position(wanted).map(|at| drained.remove(at))
+                            }
+                            _ => None,
+                        };
+                        let answer = in_hand.or_else(|| inbox.remove_first(wanted))?;
+                        let (_, input, receipt, bytes) = received(env, answer);
+                        Some((input, receipt, bytes))
+                    })
                 }
                 // ... or the messages drained since the last round.
                 Event::Messages(drained) => {
@@ -2711,6 +2728,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A node that leads stands still for 120 ms, and the last tick of a window of check quorum is
+    /// the second one that it owes then. No follower has answered in that window before, and one
+    /// answer has come meanwhile. It counts before that tick, so the node keeps its office. The
+    /// answer waits in the inbox, or in the round that the node has taken and that waits itself:
+    /// an append for a range that the node follows is in it.
+    ///
+    /// The pair: with `WaitingAnswersDoNotCount` the lot decides in the first case. In the second
+    /// one the round waits for eleven ticks, and every office ends. Without an answer the office
+    /// ends at that tick, with the variant and without.
+    // D-NNN: the answers that wait count before an office ends.
+    #[test]
+    fn a_node_that_stood_still_counts_an_answer_before_the_tick_that_ends_its_office() {
+        let ms = Duration::from_millis;
+        let granted = true;
+        let (pre_vote, vote) = (
+            Message::PreVoteResponse { term: 5, granted },
+            Message::RequestVoteResponse { term: 5, granted },
+        );
+        let answer = Message::AppendEntriesResponse {
+            term: 5,
+            success: true,
+            prev_index: 0,
+            match_index: 1,
+            hint: 0,
+            echo: 1,
+            local: 1,
+            incarnation: 1,
+            refused: false,
+            reseeded: false,
+        };
+        let lost = |seed, waiting: &[(RangeId, Message)], old: bool| {
+            let cores: fn() -> Vec<(RangeId, Raft)> = if old {
+                || leads_from_142_ms(Variant::WaitingAnswersDoNotCount.into())
+            } else {
+                || leads_from_142_ms(Variants::correct())
+            };
+            let mut feed = vec![
+                (ms(141), arrival(R1, pre_vote.clone())),
+                (ms(142), arrival(R1, vote.clone())),
+                (ms(190), arrival(R1, answer.clone())),
+            ];
+            let waiting = waiting.iter().cloned();
+            feed.extend(waiting.map(|(range, message)| (ms(405), arrival(range, message))));
+            let run = run_with(Setup {
+                cores,
+                feed: &feed,
+                duration: ms(530),
+                still: Some((ms(401), ms(521))),
+                seed,
+                ..Setup::new(NodeVariants::correct(), &[])
+            });
+            let events = || run.trace.iter().map(|record| &record.event);
+            let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
+            assert!(events().any(leads), "seed {seed}: it is never elected");
+            events().any(|event| matches!(event, TraceEvent::RaftQuorumLost { .. }))
+        };
+        let in_the_inbox = [(R1, answer.clone())];
+        let in_hand = [(R2, heartbeat(9)), (R1, answer.clone())];
+        let mut as_built = [0, 0];
+        for seed in 0..20 {
+            for (at, waiting) in [&in_the_inbox[..], &in_hand[..]].into_iter().enumerate() {
+                assert!(
+                    !lost(seed, waiting, false),
+                    "seed {seed}, case {at}: it gives up its office with an answer there"
+                );
+                as_built[at] += usize::from(lost(seed, waiting, true));
+            }
+            for old in [false, true] {
+                assert!(lost(seed, &[], old), "seed {seed}: nobody answers");
+            }
+        }
+        println!("as built {as_built:?} of 20 nodes give up with an answer there");
+        assert!(as_built[0] > 0, "the lot never gives it to the tick");
+        assert_eq!(
+            as_built[1], 20,
+            "a round that waits has its answers behind the ticks"
+        );
+    }
+
+    /// The node stands for R1 at 140 ms, and its windows of check quorum are 140 ms long. It
+    /// follows in R2, in term 9.
+    fn leads_from_142_ms(variants: Variants) -> Vec<(RangeId, Raft)> {
+        let config = RaftConfig {
+            election_ticks: (14, 15),
+            variants,
+            ..RaftConfig::default()
+        };
+        let other = core_in_term(R2, 9, RaftConfig::default());
+        vec![(R1, core_in_term(R1, 4, config)), (R2, other)]
     }
 
     /// A node-local input for a core whose persist is outstanding is **held**, and

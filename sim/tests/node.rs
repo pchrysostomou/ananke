@@ -164,6 +164,7 @@ fn before_d231(cores: impl Into<Variants>) -> Variants {
         Variant::JointEntryBesideAnOpenFence,
         Variant::LostStoreEndsTheOpenRound,
         Variant::ReadsBeforeADueTick,
+        Variant::WaitingAnswersDoNotCount,
     ]
     .iter()
     .fold(cores.into(), |set, variant| set.with(*variant))
@@ -178,6 +179,7 @@ fn before_d250(cores: impl Into<Variants>) -> Variants {
         Variant::TakesWhileItStreams,
         Variant::WritesDuringAHandOver,
         Variant::ReadsBeforeADueTick,
+        Variant::WaitingAnswersDoNotCount,
     ]
     .iter()
     .fold(cores.into(), |set, variant| set.with(*variant))

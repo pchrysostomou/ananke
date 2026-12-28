@@ -3032,6 +3032,7 @@ fn before_d249() -> Sets {
         Variant::WritesDuringAHandOver,
         // D-NNN
         Variant::ReadsBeforeADueTick,
+        Variant::WaitingAnswersDoNotCount,
     ];
     let range = [
         // D-249

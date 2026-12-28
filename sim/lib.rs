@@ -196,6 +196,7 @@ pub const RAFT_AS_FOUND: &[Variant] = &[
     Variant::StreamBeginsAnywhere,
     // D-NNN
     Variant::ReadsBeforeADueTick,
+    Variant::WaitingAnswersDoNotCount,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as

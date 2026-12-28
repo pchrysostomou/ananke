@@ -1134,6 +1134,25 @@ async fn incarnation<E: Environment>(
                     // on the inbox, so the step carries no receipt.
                     node.execute(&core, outputs, decided, None).await?;
                 }
+                // D-NNN: before the tick ends the office for want of answers, those that wait in
+                // the inbox count, the oldest first. The event in hand is none of them, for a tick
+                // goes before that only if it is an append.
+                while Ticker::answers_first(&core)
+                    && let Some(Event::Message {
+                        from,
+                        message,
+                        received,
+                    }) = inbox.remove_first(|event| {
+                        matches!(event, Event::Message { message, .. }
+                            if Ticker::answers(message, core.term()))
+                    })
+                {
+                    let decided = env.decision();
+                    let now = now_nanos(env);
+                    let outputs = core.step(Input::Message { from, message, now });
+                    node.execute(&core, outputs, decided, Some(received))
+                        .await?;
+                }
                 (Input::Tick, None, None, None)
             }
             Some(Event::Message {

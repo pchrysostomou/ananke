@@ -1596,6 +1596,110 @@ fn quorum_lost(cluster: &Cluster) -> Option<Vec<u64>> {
     })
 }
 
+/// What a core says of its next tick is what that tick does. A leader of three voters, of five or of
+/// two sets at once goes through windows in which nobody answers, one server does, or all may, with
+/// answers of its own term and of an earlier one, of followers that hold the log, that are refused
+/// or that run on a re-seeded store. It gives its office up at those ticks alone of which it said
+/// so before, and each time for want of answers.
+// D-NNN: the answers that wait count before an office ends.
+#[test]
+fn a_core_says_before_a_tick_whether_it_ends_the_office() {
+    let mut ended = 0;
+    for seed in 0..60_u64 {
+        let mut state = seed + 1;
+        let mut draw = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let of = |servers: std::ops::RangeInclusive<u64>| servers.map(s).collect::<Vec<_>>();
+        let (voters, new_voters) = match seed % 3 {
+            0 => (of(1..=3), None),
+            1 => (of(1..=5), None),
+            _ => (of(1..=3), Some([1, 4, 5].map(s).to_vec())),
+        };
+        let membership = Configuration {
+            voters,
+            new_voters,
+            ..Configuration::default()
+        };
+        let peers: Vec<ServerId> = membership
+            .members()
+            .into_iter()
+            .filter(|&of| of != s(1))
+            .collect();
+        let config = config(Variant::Correct);
+        let mut core = Raft::restore(s(1), membership, config, seed + 7, 1, None, Vec::new());
+        let mut talk = 2;
+        for step in 0..3_000_u64 {
+            while core.role() != Role::Leader {
+                core.step(Input::Tick);
+                let (term, granted) = (core.term(), true);
+                for &from in &peers {
+                    for message in [
+                        Message::PreVoteResponse {
+                            term: term + 1,
+                            granted,
+                        },
+                        Message::RequestVoteResponse {
+                            term: core.term(),
+                            granted,
+                        },
+                    ] {
+                        core.step(Input::Message {
+                            from,
+                            message,
+                            now: step,
+                        });
+                    }
+                }
+            }
+            let from = peers[usize::try_from(draw(peers.len() as u64)).unwrap()];
+            if draw(20) == 0 {
+                talk = draw(3);
+            }
+            if draw(2) == 0 {
+                let says = core.next_tick_ends_office();
+                let out = core.step(Input::Tick);
+                let lost = |output: &Output| {
+                    matches!(output, Output::Trace(TraceEvent::RaftQuorumLost { .. }))
+                };
+                let lost = out.iter().any(lost);
+                assert_eq!(says, lost, "seed {seed}, step {step}: the core said {says}");
+                assert_eq!(
+                    lost,
+                    core.role() != Role::Leader,
+                    "seed {seed}, step {step}"
+                );
+                ended += u64::from(lost);
+            } else if draw(8) == 0 {
+                core.step(Input::SnapshotAcked { to: from });
+            } else if talk == 2 || (talk == 1 && from == peers[0]) {
+                let kind = draw(6);
+                let message = Message::AppendEntriesResponse {
+                    term: core.term() - u64::from(kind == 0),
+                    success: kind < 3,
+                    prev_index: core.last_index(),
+                    match_index: if kind < 3 { core.last_index() } else { 0 },
+                    hint: u64::from(kind != 3),
+                    echo: 1,
+                    local: 1,
+                    incarnation: 1 + u64::from(kind == 5),
+                    refused: kind == 4,
+                    reseeded: kind == 5,
+                };
+                core.step(Input::Message {
+                    from,
+                    message,
+                    now: step,
+                });
+            }
+        }
+    }
+    assert!(ended > 100, "only {ended} offices ended");
+}
+
 /// Check quorum beside a refused follower (RAFT.md §1 and §3, D-049): a refused
 /// follower's rejection counts only in a window in which the leader's re-seed
 /// stream to it had a chunk acknowledged. With the other follower away, a leader

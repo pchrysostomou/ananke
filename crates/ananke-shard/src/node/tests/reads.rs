@@ -403,6 +403,40 @@ fn a_read_whose_turn_comes_after_the_office_ended_is_given_up() {
     }
 }
 
+/// Sixty reads of 4 ms last longer than two windows of check quorum. The answers of the peers wait
+/// behind them, and one is taken from there before each tick that would end the office. So the node
+/// leads on and serves them all. `WaitingAnswersDoNotCount` is the node that does not: its office
+/// ends within the row that one event confirms, on every seed.
+// D-NNN: the answers that wait count before an office ends.
+#[test]
+fn a_long_row_of_reads_does_not_end_the_office() {
+    for at_once in [true, false] {
+        let row = Row {
+            reads: 60,
+            read: Duration::from_millis(4),
+            at_once,
+            deaf: false,
+            removed: false,
+        };
+        let mut as_built = 0;
+        for seed in 0..SEEDS {
+            let ran = run(seed, row, Variant::Correct);
+            assert_eq!(
+                ran.deposed, None,
+                "seed {seed}, at once {at_once}: the office"
+            );
+            assert_eq!(ran.served().len(), 60, "seed {seed}, at once {at_once}");
+            assert_eq!(ran.before_a_due_tick(), 0, "seed {seed}, at once {at_once}");
+            let old = run(seed, row, Variant::WaitingAnswersDoNotCount);
+            as_built += u64::from(old.deposed.is_some());
+        }
+        println!("at once {at_once}: the row ended the office as built on {as_built} seeds");
+        if at_once {
+            assert_eq!(as_built, SEEDS, "as built");
+        }
+    }
+}
+
 /// The range is held for its removal in the event that confirmed the reads, behind them. When
 /// their turn comes another task may have taken its keys away, so none is served. The node as
 /// built served them before it came to the hold.
