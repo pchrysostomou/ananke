@@ -754,6 +754,12 @@ fn print_merges(seen: &[Seen]) {
         on(&beside),
         on(&drawn),
     );
+    // Only the mover beside a merge can be in a drawn one's way: a move that has ended gives its range back.
+    let own = on(&|s| drawn(s) && s.attempts.is_empty());
+    assert!(
+        own.is_empty(),
+        "a drawn move was in its own way on the seeds {own:?}"
+    );
     let left_out = |why: merges::Lost| -> Vec<u64> {
         let named = |s: &&Seen| s.left_out.iter().any(|(_, lost)| *lost == why);
         seen.iter().filter(named).map(|s| s.seed).collect()
@@ -1938,6 +1944,28 @@ fn a_leader_that_leaves_an_attempt_alone_is_caught_by_the_bound_on_a_freeze_on_t
         RangeVariant::MergeNotResumed,
         "the bound on a freeze",
         words,
+    );
+}
+
+/// A freeze has its time under every policy, so a run goes on for one under every policy too. Seed 411 has a policy
+/// that is not the uniform one. Its run would end 60 ms before the time of a freeze that a leader left alone, and
+/// nobody would ask for that freeze's end.
+// D-NNN
+#[test]
+fn seed_411_a_run_goes_on_for_a_freeze_whatever_its_policy_is() {
+    let (raft, node) = (Variants::default(), NodeVariants::correct());
+    let variants = RangeVariants::of(&[RangeVariant::MergeNotResumed]);
+    let report = shard::run_with(411, shard::Schedule::draw(411), raft, node, variants);
+    assert!(!report.checked.uniform(), "seed 411 has another policy");
+    let went_on = report.checked.went_on;
+    assert!(
+        !went_on.is_zero(),
+        "the run ended before the freeze's time was over"
+    );
+    let why = report.check().expect_err("the freeze never ends");
+    assert!(
+        why.contains("a freeze ends 2.26s after that at the latest"),
+        "{why}"
     );
 }
 

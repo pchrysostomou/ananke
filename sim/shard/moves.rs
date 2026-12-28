@@ -25,7 +25,7 @@ use std::io;
 
 use ananke_env::RebalancePhase;
 use ananke_shard::invariants::MOVE_BOUND;
-use ananke_shard::movement::{MoveDriver, MoveStart, PATIENCE};
+use ananke_shard::movement::{MoveAttempt, MoveDriver, MoveStart, PATIENCE};
 
 use super::*;
 use crate::raft::Unheld;
@@ -455,7 +455,7 @@ async fn bound<E: Environment>(
 /// node for one operator (`ananke_shard::invariants::Moves`). That is what an operator is: one hand that knows
 /// what it has begun. So the two share [`DriverStats::moving`]. The look and the entry there are one step
 /// before the first read, so of two that would begin at the same time one finds the range taken. A move that
-/// did not begin gives it back here, and one that did gives it back once its end is said.
+/// did not begin gives it back here, and one that did gives it back with its end ([`look`]).
 // D-NNN
 pub(super) async fn begin_alone<E: Environment>(
     driver: &mut MoveDriver<E>,
@@ -472,6 +472,22 @@ pub(super) async fn begin_alone<E: Environment>(
         lock(stats).moving.remove(&range);
     }
     start.map(Some)
+}
+
+/// How the operator's move `attempt` of the range that `of` says stands ([`MoveDriver::poll`]). Once its end is
+/// said the operator can begin another one of that range.
+// D-NNN
+pub(super) async fn look<E: Environment>(
+    driver: &mut MoveDriver<E>,
+    attempt: &mut MoveAttempt,
+    of: &RangeDescriptor,
+    stats: &Driver,
+) -> io::Result<RebalancePhase> {
+    let phase = driver.poll(attempt).await?;
+    if phase != RebalancePhase::Began {
+        lock(stats).moving.remove(&of.range.get());
+    }
+    Ok(phase)
 }
 
 /// Makes the move of `fate`: the drawn one, or the second of a [`Kind::Back`], which `back` names
@@ -546,7 +562,7 @@ async fn carry_out<E: Environment>(
                     ended: None,
                 });
                 let phase = loop {
-                    match driver.poll(&mut attempt).await? {
+                    match look(driver, &mut attempt, &descriptor, stats).await? {
                         RebalancePhase::Began if env.clock().now() >= until => {
                             return Ok(Last::Open);
                         }
@@ -554,7 +570,6 @@ async fn carry_out<E: Environment>(
                         phase => break phase,
                     }
                 };
-                lock(stats).moving.remove(&descriptor.range.get());
                 if let Some(attempt) = fate.attempts.last_mut() {
                     attempt.ended = Some((env.clock().now(), phase));
                 }

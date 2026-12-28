@@ -51709,10 +51709,14 @@ wrong clocks, and no range of it ever ended.
    asks the left one's leader, asks again under the same number while nobody answers, and hears how it ended. Its last request goes out four
    seconds before the last heal at the latest (`OVER_WITHIN`). The longest attempt of 1,000 seeds took 2.08 s from its first entry to the end
    of the freeze; a quarter more and the time that a request waits make 3 s.
-2. *Something goes on beside it on half of those seeds:* a split of one of the two, or a change of voters. A live range gets the change as a
-   move by the operator's driver. A range that merges or is frozen gets the bare `Command::Change`, one voter for another. The driver reads the
+2. *Something goes on beside it on half of those seeds:* a split of one of the two, or a change of voters. A live range gets the change as a move
+   by the operator's driver. A range that merges or is frozen gets the bare `Command::Change`, one voter for another. The driver reads the
    descriptor first and asks nothing of a range that is not live, but an operator's look and the arrival of its request lie apart, so a request
-   to a frozen range is a real one. Without it no run could show a leader that takes one (`ChangeWhileFrozen`).
+   to a frozen range is a real one. Without it no run could show a leader that takes one (`ChangeWhileFrozen`). The drawn move's operator and the
+   driver beside a merge live on one node, so they are one operator, who knows what it has begun: it begins no move of a range on which it has
+   one open, and says so in words of its own and not as a refusal (`begin_alone`, `sim/shard/moves.rs`). Two such moves had made the bound on a
+   move red on a correct run, on seeds 57, 156, 179, 258, 873 and 929 of point 4's instrument and on none of the sweep's; two operators of
+   different nodes, the rebalancer and this one, still meet on a range.
 3. *What a merge owes is asked of every such run:* check 12, check 22's clause on a merge, the rule on who may end an attempt, and the run's
    half of the order of the bounds (point 4).
 4. *A freeze ends 2.26 s after the last heal at the latest* (`FREE_WITHIN`, `over_after_the_heal`). Nobody can write to a frozen range, so a
@@ -51788,10 +51792,9 @@ On 1,000 seeds 27 changes went to a range that merged or was frozen: 22 were ref
 request without an answer. No refused one is followed by a node that only it explains. Under a leader that refuses a change and takes it all the
 same 14 of 21 are, and point 9 finds 11 of them; in the other three a message came twice. Check 22 finds all 21.
 `ChangeWhileFrozen` is caught by check 22 on 23 of 1,000 seeds, and by nothing else. `MergeNotResumed` is caught by point 4's bound on 11, and by
-nothing else. `MetaOverwritesByArrival` is caught by check 16 on 155 of the 435
-seeds that ask for a merge. On seven of these the late record is of a range that a merge had ended: the merged range's record begins before it
-and has a higher generation, and the old one is stored over it. A split cannot bring that about, for it moves no range's start. So the variant
-has a second way to be caught, with a test of its own.
+nothing else. `MetaOverwritesByArrival` is caught by check 16 on 155 of the 435 seeds that ask for a merge. On seven of these the late record is
+of a range that a merge had ended: the merged range's record begins before it and has a higher generation, and the old one is stored over it. A
+split cannot bring that about, for it moves no range's start. So the variant has a second way to be caught, with a test of its own.
 A range that has merged is moved like any other (`a_range_that_has_merged_is_moved_like_any_other`), in 2.70 s at most. An operator that names no
 generation at which the range gained its keys is refused on each of 20 seeds.
 Each of the runs that ask until the ranges are one (`Pair::merges_at_last`, three tries) got there with its first attempt on 1,000 seeds, in 156 ms

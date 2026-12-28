@@ -747,16 +747,11 @@ pub(super) async fn moved<E: Environment>(
         Some(MoveStart::Unavailable) => return Ok("unavailable"),
     };
     while env.clock().now() < until {
-        let ended = match driver.poll(&mut attempt).await? {
-            RebalancePhase::Began => {
-                env.clock().sleep(LOOKS).await;
-                continue;
-            }
-            RebalancePhase::Done => "moved",
-            _ => "abandoned",
-        };
-        lock(stats).moving.remove(&own.range.get());
-        return Ok(ended);
+        match moves::look(&mut driver, &mut attempt, own, stats).await? {
+            RebalancePhase::Began => env.clock().sleep(LOOKS).await,
+            RebalancePhase::Done => return Ok("moved"),
+            _ => return Ok("abandoned"),
+        }
     }
     Ok(OPEN)
 }
