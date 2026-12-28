@@ -2172,7 +2172,9 @@ only when its consequence lands.
     gap that descriptors stated past the latest values hold wholly waits, and so does an
     overlap with a range that was stated clear of it. Either is over once the spans are
     right and what was stated is traced, and is a violation where the whole run ends
-    before that (D-224). Incremental: an interval map.
+    before that (D-224). The right half of a split that only nodes without a vote have
+    applied is nowhere yet, as check 18 reads it: its span is no gap until a voter
+    applies the split (D-NNN). Incremental: an interval map.
 20. **A placeholder votes once** (a rule fold, Q22). Fold `RangeReplicaCreated`,
     `RangePromised`, `RangeCreated`, `RangesRestated`, `RangeRemoved`, `RaftRefused`,
     `RaftRecovered`, `RaftTerm` and `RaftVote`. Node `n` holds a replica of R from a

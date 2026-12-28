@@ -1,7 +1,7 @@
-//! What check 18 asks of the right half of a split where a node without a vote is the first to
-//! apply it (D-NNN), on traces written by hand. Range 2 is `[a, z)` on nodes 1, 2 and 3. Its split
-//! at index 9 leaves it `[a, m)` and makes range 6 `[m, z)`. Nodes 4 and 5 have no vote in it: they
-//! apply the split and make nothing.
+//! What checks 18 and 19 ask of the right half of a split where a node without a vote is the first
+//! to apply it (D-NNN), on traces written by hand. Range 2 is `[a, z)` on nodes 1, 2 and 3. Its
+//! split at index 9 leaves it `[a, m)` and makes range 6 `[m, z)`. Nodes 4 and 5 have no vote in
+//! it: they apply the split and make nothing.
 
 use super::lineage::{ends, lineage};
 use super::nonvoter::appended;
@@ -79,4 +79,48 @@ fn a_voter_without_a_right_half_is_not_forgotten_while_the_split_waits() {
     records.extend(a_split_on(2, true));
     lineage(&records, None);
     ends(&records, Err(NOTHING_MADE));
+}
+
+/// What check 19 says of each prefix of `records` and of a run that ends there: nothing up to the
+/// last one, and of the whole of them that it is a gap, if `gap`.
+#[track_caller]
+fn tiles(records: &[TraceRecord], gap: Option<&str>) {
+    for end in 1..=records.len() {
+        let checker = folded(&records[..end]);
+        for verdict in [
+            checker.verdict_of(Fold::Tiling),
+            checker.ended_of(Fold::Tiling),
+        ] {
+            match gap.filter(|_| end == records.len()) {
+                None => assert_eq!(verdict, Ok(()), "at record {end}"),
+                Some(words) => {
+                    let said = verdict.expect_err(words);
+                    assert!(said.starts_with(words), "{said}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_right_half_that_no_voter_has_come_to_make_leaves_no_gap() {
+    let without = applied_by(&[(4, false), (5, false)]);
+    tiles(&without, None);
+    assert_eq!(folded(&without).ended(), Ok(()));
+    tiles(&[&without[..], &a_split_on(1, true)].concat(), None);
+    // Once a voter has applied the split, its span is one.
+    let words = "ranges tile the keyspace: after node Some(1)'s apply of range 2's index 9";
+    tiles(&[&without[..], &a_split_on(1, false)].concat(), Some(words));
+}
+
+#[test]
+fn a_gap_beside_a_right_half_that_is_still_to_be_made_is_caught() {
+    // The split leaves range 2 less than up to its key.
+    let mut records = applied_by(&[(4, false)]);
+    let own = records.len() - 2;
+    if let TraceEvent::RangeDescriptor { end, .. } = &mut records[own].event {
+        *end = user_key(b"l");
+    }
+    let words = "ranges tile the keyspace: after node Some(4)'s apply of range 2's index 9";
+    tiles(&records, Some(words));
 }

@@ -3252,13 +3252,25 @@ impl SplitLineage {
             .is_some_and(|(held, nodes)| nodes.iter().any(|node| held.has_voter(*node)))
     }
 
-    /// How many splits only nodes without a vote have applied.
+    /// The splits, (parent, index), that only nodes without a vote have applied.
     // D-NNN
-    fn without_a_voter(&self) -> usize {
+    fn without_a_voter(&self) -> impl Iterator<Item = &(u64, u64)> {
         let splits = self.appliers.keys();
-        splits
-            .filter(|(parent, index)| !self.a_voter_applied(*parent, *index))
-            .count()
+        splits.filter(|(parent, index)| !self.a_voter_applied(*parent, *index))
+    }
+
+    /// The spans of the right halves that these splits leave, in order. No node has any of them
+    /// yet, and check 19 reads them as no gap.
+    // D-NNN
+    fn still_to_be_made(&self, descriptors: &Descriptors) -> Vec<(Bytes, Bytes)> {
+        let span = |split: &(u64, u64)| {
+            let (_, key) = self.splits.get(split)?;
+            let before = descriptors.before(split.0, split.1)?;
+            Some((key.clone(), before.end.clone()))
+        };
+        let mut spans: Vec<_> = self.without_a_voter().filter_map(span).collect();
+        spans.sort();
+        spans
     }
 
     /// Judges a change whose start the trace says. The one thing that can still be unknown is the
@@ -4249,10 +4261,9 @@ impl ClientRefreshes {
 /// never sees R beside the parent it came from, and the gap clause, asked at the apply,
 /// never sees P shrunk without R. A replica that is not such a voter traces P's shrunk
 /// descriptor and the `RaftApply` with no creation of R (`ServerApplier::split`), and
-/// where it applies the split before any voter has traced R, the gap clause sees R's
-/// span as a gap there on the correct system. Only a learner replaying the split takes
-/// that path (D-107), and no scenario of Stage C drives splits with learners; how
-/// Stage D's non-voters are read is a question for the owner (PROPOSED D-140).
+/// where it applies the split before any voter does, no node has R yet. Only a learner
+/// replaying the split takes that path (D-107). So R's span is no gap until a voter applies the
+/// split (D-NNN), and then it is one if that voter has traced no creation of R.
 /// Incremental: the latest spans by range, recomputed against the keyspace only where
 /// one changes.
 ///
@@ -4266,6 +4277,7 @@ impl ClientRefreshes {
 /// violation ([`Tiling::ended`]).
 // PROPOSED(D-140): check 19 (the owner's ruling on D-093).
 // D-224: what waits for a value that is only stated.
+// D-NNN: a right half that no voter has come to make.
 #[derive(Clone, Debug, Default)]
 pub struct Tiling {
     /// The keyspace, as disjoint and non-adjacent intervals keyed by start.
@@ -4340,7 +4352,12 @@ struct Overlapped {
 
 impl Tiling {
     /// Folds one record against check 7's map as it stands.
-    pub fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors) {
+    pub fn push(
+        &mut self,
+        record: &TraceRecord,
+        descriptors: &Descriptors,
+        lineage: &SplitLineage,
+    ) {
         if self.violation.is_some() {
             return;
         }
@@ -4397,6 +4414,13 @@ impl Tiling {
                     self.bare.clear();
                     return;
                 }
+                // D-NNN
+                let to_be_made = lineage.still_to_be_made(descriptors);
+                let to_be_made: Vec<_> =
+                    to_be_made.iter().map(|(start, end)| (start, end)).collect();
+                let gaps = (gaps.iter())
+                    .flat_map(|(start, end)| uncovered(start, end, &to_be_made))
+                    .collect::<Vec<_>>();
                 let stated: Vec<_> = descriptors.stated_past_the_latest().collect();
                 let spans = in_order(stated.iter().map(|(_, statement)| &statement.held));
                 for (start, end) in gaps {
@@ -5165,7 +5189,7 @@ impl Checker {
         self.lineage.push(record, &self.descriptors, &self.ids);
         self.nonvoters.push(record, &self.lineage.history);
         self.placeholders.push(record);
-        self.tiling.push(record, &self.descriptors);
+        self.tiling.push(record, &self.descriptors, &self.lineage);
         self.changes.push(record);
         self.evidence.push(record, &self.descriptors);
         self.returning.push(record);
@@ -5397,7 +5421,7 @@ impl Checker {
     // D-NNN
     #[must_use]
     pub fn splits_without_a_voter(&self) -> usize {
-        self.lineage.without_a_voter()
+        self.lineage.without_a_voter().count()
     }
 
     /// The verdict of a whole run: [`Checker::verdict`], then what checks 9 and 10 still have
