@@ -582,7 +582,7 @@
 23	raft	0.2	seed_1885_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation	1
 23	echo	0.1	same_seed_gives_byte_identical_trace	4
 23	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 24: 13805.1 cpu s
+# shard 24: 13881.8 cpu s
 24	raft	2662.1	a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes	4
 24	split	2594.0	a_placeholder_votes_once_in_a_term_over_a_restart_and_over_the_split	6
 24	split	1934.1	a_range_with_one_store_lost_and_another_node_behind_was_lost_without_a_placeholders_vote	6
@@ -597,6 +597,7 @@
 24	node	145.4	a_server_that_applies_before_commit_is_caught_on_the_node	3
 24	left_out	124.1	a_left_out_server_that_counts_its_own_vote_breaks_election_safety	6
 24	ranges	77.0	a_change_waits_for_nothing_where_the_leader_trusts_its_own_file	4
+24	merge_coordinated	76.7	a_leader_that_takes_an_attempt_up_at_once_freezes_the_right_range_again	3
 24	collection	51.7	a_leader_that_an_install_took_past_a_removal_answers_the_node_it_dropped	5
 24	node	29.8	the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_snapshot_overlaps_replica	6
 24	raft	18.1	the_reseed_episode_record_is_identical_with_one_worker_and_four	3

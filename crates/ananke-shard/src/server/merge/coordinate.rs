@@ -3,8 +3,10 @@
 //!
 //! **By level and not by event.** Nothing starts a [`Coordinator`] when an entry applies or when a
 //! leader takes office. The tick makes one for every range that this node leads and whose descriptor
-//! says `Merging`. So it finds an attempt too that applies long after its leader took office. It
-//! drops it with the office, or once the attempt has ended and nothing is left to do for it.
+//! says `Merging`, once an entry of the leader's own term has applied: until then the end of the
+//! attempt can stand in its log (D-NNN). So it finds an attempt too that applies long after its
+//! leader took office. It drops it with the office, or once the attempt has ended and nothing is
+//! left to do for it.
 //!
 //! **Who does what.** The tick reads what the node knows ([`View`]), asks the rules what comes next,
 //! and waits for nothing. What L has to do goes into L's log as any request of this node does. What R

@@ -49875,6 +49875,9 @@ record of a proposed end. §8, check 12: the two new clauses, and the two on a p
 **Amended by D-262.** A request is refused with `split-open` where L or R has an open split. A coordinator gives its
 attempt up where R's leader has one and R is not frozen for the attempt.
 
+**Amended by D-NNN.** Rules 1 and 2: a leader takes an attempt up, and begins to count its wait, once it has applied an
+entry of its own term. Before that it can have the end of the attempt in its log.
+
 ---
 
 ## D-262 — A split is named until its right half has an entry of its own (RAFT.md §1, SHARD.md §5, §7; #406; decided under the owner's delegation)
@@ -51694,6 +51697,48 @@ last chunk and the answer left out what the node knows to be closed.
 
 The night's table has rows for the five runs of a stall (52183021427, 52227670710), and all its rows are divided again
 (D-206).
+
+---
+
+## D-NNN — A leader goes on with a merge that it finds only once it has applied an entry of its own term, so that no range is frozen again for an attempt that is over (SHARD.md §6, §10; Stage E; after D-208, D-261, D-267; closes ananke#436)
+
+**Decided 2026-12-28** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Before.** A merge makes one range of two neighbours, L and R. L's leader carries the attempt: it has R frozen by
+`Subsume`, and ends the attempt by `Merge` or by `MergeAbort` in L's log. After an abort it has R freed. The next leader
+of L goes on with an attempt that it finds, and it looked for one in what its node had *applied*. A leader that has just
+been elected can have the abort in its log and not have applied it. So it took the attempt up, and asked for the freeze
+of a range that had been freed a moment before. R was frozen once more. This leader then applied the abort and dropped
+the attempt, and nobody had R in hand until R's own leader had waited its 100 ticks and asked. Until then R served
+nobody.
+
+No write is lost by it. A leader ends an attempt only once it has applied an entry of its own term (D-261, rule 8), and
+a `Merge` of an attempt that is over does nothing where it applies. So no check named it. It was seen as clients that
+got no answer: in the runs of `sim/merge/behind.rs` ten of them read a key of R, one a second, and on 215 of 1,000 seeds
+the first had none ([52237240267](https://github.com/pchrysostomou/ananke/actions/runs/52237240267) shows the cause on
+60 seeds).
+
+**What is decided.** A leader takes an attempt up once it has applied an entry of its own term. By then it has applied
+everything that its log held when it was elected. If L is still in the attempt then, no end of it stood there. Its wait
+counts from there too. This is mostly one round to the followers later than before: a leader appends an entry of its own
+as it takes office. A leader that cannot commit that entry has no majority, and could end no attempt either. One that
+began the attempt itself has applied such an entry, since it accepts no `MergeBegin` before.
+
+D-261's rule 8 stays, though a leader now has no attempt in hand for which it could matter. It is what keeps the data
+safe, and it stands where the entry is proposed.
+
+**What is left.** The network can bring an earlier `Subsume` late or twice, and such a copy freezes R again as before
+(SHARD.md §6, Q24). R's leader ends that.
+
+**What shows it.** `a_right_replica_that_is_behind_ends_the_attempt` moves the lead of L right after the abort. After
+the abort has taken effect anywhere, nobody sends a request for that attempt's freeze: @CORRECT@. The variant
+`AttemptTakenUpAtOnce` is the leader as it was: @VARIANT@. With the rule taken out, the first test fails on @BREAK@
+(@RUN@). A test of the host has the same for one leader without a cluster.
+
+@TIMES@
+
+SHARD.md §6 has the rule, and §10 the variant. The night's table has one row more, for the variant, @WEIGHED@.
 
 ---
 

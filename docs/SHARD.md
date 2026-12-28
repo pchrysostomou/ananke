@@ -1402,8 +1402,11 @@ effect once the abort record of L and `h` is written, anyone who has read that r
 from a replica's applied state may propose the unfreeze. Check 12 of §8 folds the order.
 
 A new leader of L resumes an attempt that it finds, whether L is `Merging` when it takes
-office or `MergeBegin` applies only later. It asks R's leader, and completes or aborts
-once it may propose. A leader of R whose range has stayed subsumed longer than a bound
+office or `MergeBegin` applies only later. It does so once it has applied an entry of its
+own term, and not before (D-NNN). Until then its log can hold the abort of that attempt,
+and R may have been freed on it: a request for the freeze would take R from its clients
+once more, until R's leader has waited and asked. From then on it asks R's leader, and
+completes or aborts. A leader of R whose range has stayed subsumed longer than a bound
 asks L's leader whether there is an abort record of L and `h`, by the same read, which
 any replica of L may answer from its applied state. An answer tells of an abort only
 once that node has applied the abort and traced it: else a crash could keep it out of
@@ -2835,6 +2838,11 @@ Beside the table, as a test instrument: `RebalancerIgnoresTheCap` (D-265). §7 h
 moves in flight across the cluster and two per node. For the variant nothing in flight counts, so
 every round fills every slot. The check of the cap in `sim/balance.rs` names the first moment at
 which one rebalancer has a fifth move under way.
+
+`AttemptTakenUpAtOnce` (D-NNN) is an instrument for a merge. A leader takes an attempt up in its
+first tick, before it knows whether the attempt is over (§6). R is then frozen for an attempt that
+has ended by an abort. No check of a trace names it, since no write is lost. The runs of
+`sim/merge/behind.rs` count the requests that go out after the abort.
 
 Two more spoil what a leader tells the rebalancer of its range (D-269), and three pinned runs of
 `sim/balance.rs` fail with them. `LeaderNamesNoGeneration`: no answer says at which generation a

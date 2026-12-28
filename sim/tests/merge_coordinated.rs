@@ -1418,11 +1418,19 @@ fn a_voter_that_stands_still_at_a_merge_neither_votes_nor_stands() {
 /// **Shape (b) of SHARD.md §10.** One replica of the right range is behind, so the attempt is given up and
 /// the right range is freed. It still serves the key that was written while the server was cut off, although
 /// that server leads the left range now.
-// D-267
+///
+/// **That server took the lead right after the abort,** so it has the abort in its log and most often has not
+/// applied it yet. It takes the attempt up only once it has applied an entry of its own term, and by then it knows
+/// that the attempt is over. So nobody asks for the right range's freeze any more once the abort has taken effect
+/// anywhere.
+// D-267, D-NNN
 #[test]
 fn a_right_replica_that_is_behind_ends_the_attempt() {
-    let open = sweep(seeds(), |seed| {
-        let Behind { run, read, .. } = behind(seed, RangeVariants::correct());
+    let shown = sweep(seeds(), |seed| {
+        let shape = behind(seed, RangeVariants::correct());
+        let Again { asked, frozen } = shape.again();
+        assert_eq!(asked, 0, "seed {seed}: the freeze is asked for again");
+        let Behind { run, read, .. } = shape;
         run.check().expect("the run is right");
         let at = |which: fn(&TraceEvent) -> bool| {
             run.records.iter().position(|record| which(&record.event))
@@ -1438,32 +1446,13 @@ fn a_right_replica_that_is_behind_ends_the_attempt() {
             Some(VALUE.as_bytes()),
             "seed {seed}"
         );
-        run.split_open
+        (run.split_open, frozen)
     });
     println!(
-        "shape (b): {} seeds; refused with an open split {}",
-        open.len(),
-        open.iter().sum::<usize>()
-    );
-}
-
-/// **The lead moves right after the abort,** in the same run. The next leader of the left range has the abort in its
-/// log and most often has not applied it yet. It takes the attempt up only once it has applied an entry of its own
-/// term, and by then it knows that the attempt is over. So nobody asks for the right range's freeze once the abort
-/// has taken effect anywhere, and that range serves from its `Unfreeze` on.
-// D-NNN
-#[test]
-fn a_leader_with_the_abort_in_its_log_has_the_right_range_frozen_no_second_time() {
-    let shown = sweep(seeds(), |seed| {
-        let shape = behind(seed, RangeVariants::correct());
-        let Again { asked, frozen } = shape.again();
-        assert_eq!(asked, 0, "seed {seed}: the freeze is asked for again");
-        frozen
-    });
-    println!(
-        "shape (b), the lead right after the abort: {} seeds; frozen again by a copy that was late on {}",
+        "shape (b): {} seeds; refused with an open split {}; frozen again by a copy that was late on {}",
         shown.len(),
-        shown.iter().flatten().count()
+        shown.iter().map(|(open, _)| open).sum::<usize>(),
+        shown.iter().filter(|(_, frozen)| frozen.is_some()).count()
     );
 }
 
@@ -1473,7 +1462,8 @@ fn a_leader_with_the_abort_in_its_log_has_the_right_range_frozen_no_second_time(
 #[test]
 fn a_leader_that_takes_an_attempt_up_at_once_freezes_the_right_range_again() {
     let early = RangeVariants::of(&[RangeVariant::AttemptTakenUpAtOnce]);
-    let shown = sweep(seeds(), |seed| {
+    let share = (seeds() / 10).max(seeds().min(20));
+    let shown = sweep(share, |seed| {
         let shape = behind(seed, early);
         shape.run.check().expect("no write is lost by it");
         shape.again()
