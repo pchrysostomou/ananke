@@ -206,7 +206,8 @@ pub enum Variant {
 // D-NNN: a read enters only the tables that can hold its keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WalkVariant {
-    /// Those whose first and last keys leave room for a key that is asked for.
+    /// Those whose first and last keys leave room for a key that is asked for, and a walk enters
+    /// each of them when it comes to the table's first key: one that ends before reads nothing there.
     #[default]
     Correct,
     /// Every table in service, and for one key every table of level 0, as before D-NNN. A walk pays
@@ -218,6 +219,9 @@ pub enum WalkVariant {
     LeavesOutLastKey,
     /// The same bug in the read of one key: a table of level 0 whose last key it is is left out.
     GetLeavesOutLastKey,
+    /// The bug: a table that a walk has not come to waits for its last key in the place of its first,
+    /// so what it holds before that comes too late or not at all.
+    EntersAtLastKey,
 }
 
 /// How to open an [`Engine`].
@@ -641,7 +645,9 @@ impl<E: Environment> Tables<E> {
         // D-NNN: the filter of a table lets one in about a hundred keys through that the table
         // does not hold, and each of those costs a block.
         let meets = |table: &SstMeta| match variant {
-            WalkVariant::Correct | WalkVariant::LeavesOutLastKey => table.contains(key),
+            WalkVariant::Correct | WalkVariant::LeavesOutLastKey | WalkVariant::EntersAtLastKey => {
+                table.contains(key)
+            }
             WalkVariant::EntersEveryTable => true,
             // The bug: the key is the table's last.
             WalkVariant::GetLeavesOutLastKey => table.contains(key) && table.last_key[..] != *key,
@@ -2191,15 +2197,16 @@ impl<E: Environment> Shared<E> {
     /// service right now those that can hold a key of it.
     ///
     /// A table is entered with the read of a block whatever keys it holds, and there is no cache of
-    /// blocks. Its first and last key are those of the file: the writer's own, or compared with the
+    /// blocks. So one that begins behind the start of the range is entered only when the walk comes to
+    /// its first key. Its first and last key are those of the file: the writer's own, or compared with the
     /// file at the open (D-233).
     // D-NNN
     fn merge_over(&self, range: &Range<&[u8]>) -> MergeIter<FileOf<E>> {
         let meets = |table: &SstMeta| {
             let behind = match self.config.walk_variant {
-                WalkVariant::Correct | WalkVariant::GetLeavesOutLastKey => {
-                    table.last_key[..] < *range.start
-                }
+                WalkVariant::Correct
+                | WalkVariant::GetLeavesOutLastKey
+                | WalkVariant::EntersAtLastKey => table.last_key[..] < *range.start,
                 WalkVariant::EntersEveryTable => return true,
                 // The bug: its last key is the first that is asked for.
                 WalkVariant::LeavesOutLastKey => table.last_key[..] <= *range.start,
@@ -2210,7 +2217,18 @@ impl<E: Environment> Shared<E> {
         let mut sources = vec![Source::memtable(tables.active.clone())];
         sources.extend(tables.immutable.iter().cloned().map(Source::memtable));
         let met = tables.ssts.iter().filter(|(table, _)| meets(table));
-        sources.extend(met.map(|(_, r)| Source::Sst(r.iter())));
+        sources.extend(met.map(|(table, reader)| {
+            let iter = reader.iter();
+            let first = match self.config.walk_variant {
+                WalkVariant::EntersEveryTable => None,
+                WalkVariant::EntersAtLastKey => Some(ikey::lower_bound(&table.last_key)),
+                _ => reader.first_key().cloned(),
+            };
+            match first {
+                Some(first) => Source::Late { iter, first },
+                None => Source::Sst(iter),
+            }
+        }));
         MergeIter::new(sources)
     }
 

@@ -25,6 +25,33 @@ pub enum Source<F: File> {
     },
     /// A table on disk.
     Sst(SstIter<F>),
+    /// A table that a walk enters only when it comes to the table's first entry. Until then the
+    /// source stands in the merge under that entry's key, which the block index holds in memory, and
+    /// no block of it is read: a walk that ends before costs nothing there.
+    // D-NNN
+    Late {
+        /// The table.
+        iter: SstIter<F>,
+        /// The internal key of its first entry.
+        first: Bytes,
+    },
+}
+
+/// What a source gives next.
+enum Head {
+    /// Its entry.
+    Entry((Bytes, Value)),
+    /// The key of its entry, which is read once no source has a smaller one.
+    // D-NNN
+    Key(Bytes),
+}
+
+impl Head {
+    fn key(&self) -> &Bytes {
+        match self {
+            Head::Entry((key, _)) | Head::Key(key) => key,
+        }
+    }
 }
 
 impl<F: File> Source<F> {
@@ -43,7 +70,7 @@ impl<F: File> Source<F> {
                 *cursor = Bound::Included(Bytes::copy_from_slice(target));
                 Ok(())
             }
-            Source::Sst(iter) => iter.seek(target).await,
+            Source::Sst(iter) | Source::Late { iter, .. } => iter.seek(target).await,
         }
     }
 
@@ -61,7 +88,7 @@ impl<F: File> Source<F> {
                 }
                 Ok(entry)
             }
-            Source::Sst(iter) => iter.next().await,
+            Source::Sst(iter) | Source::Late { iter, .. } => iter.next().await,
         }
     }
 }
@@ -70,7 +97,7 @@ impl<F: File> Source<F> {
 pub struct MergeIter<F: File> {
     sources: Vec<Source<F>>,
     /// Each source's next entry, once loaded.
-    heads: Vec<Option<(Bytes, Value)>>,
+    heads: Vec<Option<Head>>,
     loaded: bool,
 }
 
@@ -92,8 +119,15 @@ impl<F: File> MergeIter<F> {
     ///
     /// A table read's error.
     pub async fn seek(&mut self, target: &[u8]) -> io::Result<()> {
-        for source in &mut self.sources {
-            source.seek(target).await?;
+        for (source, head) in self.sources.iter_mut().zip(&mut self.heads) {
+            *head = None;
+            match source {
+                Source::Late { iter, first } if *target <= first[..] => {
+                    iter.rewind();
+                    *head = Some(Head::Key(first.clone()));
+                }
+                source => source.seek(target).await?,
+            }
         }
         self.loaded = false;
         Ok(())
@@ -106,23 +140,31 @@ impl<F: File> MergeIter<F> {
     /// A table read's error.
     pub async fn next(&mut self) -> io::Result<Option<(Bytes, Value)>> {
         if !self.loaded {
-            for (i, source) in self.sources.iter_mut().enumerate() {
-                self.heads[i] = source.next().await?;
+            for (source, head) in self.sources.iter_mut().zip(&mut self.heads) {
+                if head.is_none() {
+                    *head = source.next().await?.map(Head::Entry);
+                }
             }
             self.loaded = true;
         }
-        let smallest = self
-            .heads
-            .iter()
-            .enumerate()
-            .filter_map(|(i, head)| head.as_ref().map(|(key, _)| (i, key)))
-            .min_by(|(_, a), (_, b)| a.cmp(b))
-            .map(|(i, _)| i);
-        let Some(i) = smallest else {
-            return Ok(None);
-        };
-        let entry = self.heads[i].take();
-        self.heads[i] = self.sources[i].next().await?;
-        Ok(entry)
+        loop {
+            let smallest = self
+                .heads
+                .iter()
+                .enumerate()
+                .filter_map(|(i, head)| head.as_ref().map(|head| (i, head.key())))
+                .min_by(|(_, a), (_, b)| a.cmp(b))
+                .map(|(i, _)| i);
+            let Some(i) = smallest else {
+                return Ok(None);
+            };
+            let head = self.heads[i].take();
+            self.heads[i] = self.sources[i].next().await?.map(Head::Entry);
+            // The walk has come to a table that it had not entered: its entry stands now where its
+            // key stood, and is the smallest still.
+            if let Some(Head::Entry(entry)) = head {
+                return Ok(Some(entry));
+            }
+        }
     }
 }

@@ -1902,19 +1902,21 @@ fn an_install_is_refused_when_it_cannot_be_made() {
 }
 
 /// Ranges to walk over a store with three tables of one block each, which hold the keys `a0` and
-/// `a9`, `b0` and `b9`, `c0` and `c9`, and how many of the tables can hold a key of each.
+/// `a9`, `b0` and `b9`, `c0` and `c9`. With each go the blocks that a walk over it reads, which is
+/// how many of the tables can hold a key of it, and those of a walk that ends with its first key.
 // D-NNN
-const RANGES: [(&str, &str, u64); 6] = [
+const RANGES: [(&str, &str, u64, u64); 6] = [
     // It ends where the third table begins, and holds no key of that.
-    ("b0", "c0", 1),
+    ("b0", "c0", 1, 1),
     // It begins with the last key of the second.
-    ("b9", "c", 1),
+    ("b9", "c", 1, 1),
     // Between the keys of the second: only a read can say that there is none.
-    ("b1", "b9", 1),
-    ("a9", "b00", 2),
+    ("b1", "b9", 1, 1),
+    ("a9", "b00", 2, 1),
     // Past every table.
-    ("c91", "d", 0),
-    ("a", "d", 3),
+    ("c91", "d", 0, 0),
+    // The tables lie behind one another, and the first key is of the first.
+    ("a", "d", 3, 1),
 ];
 
 const MILLISECOND: Duration = Duration::from_millis(1);
@@ -1958,7 +1960,7 @@ fn disk_reads(walk_variant: WalkVariant) -> (Vec<(Vec<Bytes>, u64, u64)>, u64) {
             assert_eq!((db.ssts(), db.immutable_memtables()), (3, 0));
             let snapshot = db.snapshot();
             let mut walked = Vec::new();
-            for (from, to, _) in RANGES {
+            for (from, to, ..) in RANGES {
                 let (from, to) = (from.as_bytes(), to.as_bytes());
                 let (found, scan) = timed(&env, db.scan(from..to, &snapshot)).await;
                 let (first, seek) = timed(&env, db.seek(from..to, 1, &snapshot)).await;
@@ -1976,7 +1978,7 @@ fn disk_reads(walk_variant: WalkVariant) -> (Vec<(Vec<Bytes>, u64, u64)>, u64) {
 }
 
 /// A walk over a range enters only the tables whose first and last keys leave room for a key of
-/// it, and reads no block of the others. There is no cache of blocks, so a store with fifty tables
+/// it, each when it comes to its first key, and reads no block of the others. There is no cache of blocks, so a store with fifty tables
 /// paid fifty reads for one record. Before D-NNN every walk entered every table: the same answers,
 /// and a read for each table.
 // D-NNN
@@ -1984,9 +1986,9 @@ fn disk_reads(walk_variant: WalkVariant) -> (Vec<(Vec<Bytes>, u64, u64)>, u64) {
 fn a_walk_reads_no_block_of_a_table_outside_its_range() {
     let (now, taken_now) = disk_reads(WalkVariant::Correct);
     let (before, taken_before) = disk_reads(WalkVariant::EntersEveryTable);
-    for ((from, to, tables), (now, before)) in RANGES.iter().zip(now.iter().zip(&before)) {
+    for ((from, to, scan, seek), (now, before)) in RANGES.iter().zip(now.iter().zip(&before)) {
         assert_eq!(now.0, before.0, "the keys from {from} to {to}");
-        assert_eq!((now.1, now.2), (*tables, *tables), "from {from} to {to}");
+        assert_eq!((now.1, now.2), (*scan, *seek), "from {from} to {to}");
         assert_eq!((before.1, before.2), (3, 3), "from {from} to {to}, before");
     }
     let keys: Vec<usize> = now.iter().map(|(keys, ..)| keys.len()).collect();
