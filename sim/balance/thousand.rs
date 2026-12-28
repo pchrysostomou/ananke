@@ -49,6 +49,7 @@ use moirae_sched::Policy;
 
 use super::changes::asked_for;
 use super::{EVERY, capped, even, lead};
+use crate::lean::{Caps, MOST_BYTES, over_the_caps};
 use crate::r#move::raft_checks;
 use crate::raft::{self, ClientKeys, ClientStats, TICK, admin_addr, server_addr};
 use crate::ranges::fixture::{Cluster, add, start};
@@ -85,6 +86,12 @@ pub const AT_ONCE: usize = 10;
 pub const DRAIN: Duration = Duration::from_millis(500);
 /// The moves that the rebalancers may have in flight at once, which is their default (Q30).
 const MOVES: usize = 4;
+
+/// What a run may take. The records are twice those of a right run with ten quiet seconds, polls counted.
+pub const CAPS: Caps = Caps {
+    records: 12_000_000,
+    bytes: MOST_BYTES,
+};
 
 /// How often the driver reads the trace.
 const SLICE: Duration = Duration::from_millis(10);
@@ -312,6 +319,7 @@ struct Life<W> {
     /// How often each refusal came, and how often no answer did.
     refused: BTreeMap<&'static str, usize>,
     stopped: Option<String>,
+    caps: Caps,
     watch: W,
 }
 
@@ -328,6 +336,9 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
         for record in &new {
             self.view.take(record);
         }
+        if self.stopped.is_none() {
+            self.stopped = over_the_caps(&self.cluster.sim, self.caps);
+        }
     }
 
     /// Lets the run go on until `over`, in a part called `name`, unless that takes too long.
@@ -336,9 +347,9 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
             return;
         }
         let (began, splits, asked) = (self.now(), self.view.ranges.len(), self.asked);
-        while !over(self) {
+        while self.stopped.is_none() && !over(self) {
             self.go();
-            if self.now() > began + WITHIN {
+            if self.stopped.is_none() && self.now() > began + WITHIN {
                 let (replicas, led) = (self.view.replicas(), self.view.led());
                 self.stopped = Some(format!(
                     "{name} was not over within {WITHIN:?}: {} ranges, replicas {replicas:?}, leaders \
@@ -347,7 +358,6 @@ impl<W: FnMut(&'static str, &Sim)> Life<W> {
                     self.view.open,
                     self.view.moved
                 ));
-                break;
             }
         }
         self.parts.push(Part {
@@ -515,7 +525,7 @@ pub struct Thousand {
 #[must_use]
 pub fn run(seed: u64, quiet: Duration) -> Thousand {
     let (ranges, node) = (RangeVariants::correct(), NodeVariants::correct());
-    run_watched(seed, quiet, ranges, node, |_, _| {})
+    run_watched(seed, quiet, ranges, node, CAPS, |_, _| {})
 }
 
 /// The run of `seed`. `watch` is called with the name of each part and the simulation as the part ends. The
@@ -525,6 +535,7 @@ pub fn run_watched(
     quiet: Duration,
     variants: RangeVariants,
     node: NodeVariants,
+    caps: Caps,
     watch: impl FnMut(&'static str, &Sim),
 ) -> Thousand {
     let configs = (1..=ALL).map(|id| config(id, variants, node));
@@ -541,6 +552,7 @@ pub fn run_watched(
         parts: Vec::new(),
         refused: BTreeMap::new(),
         stopped: None,
+        caps,
         watch,
     };
     life.register_the_others();
