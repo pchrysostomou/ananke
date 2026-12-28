@@ -38,7 +38,9 @@ use std::time::Duration;
 
 use ananke_env::moirae::{Export, bytes_decoder};
 use ananke_env::sim::{Sim, SimConfig, SimEnv, TraceRecord};
-use ananke_env::{Clock, Environment, File, FileSystem, NodeId, OpenOptions, Rng, TraceEvent};
+use ananke_env::{
+    Clock, DirEntryOp, Environment, File, FileSystem, NodeId, OpenOptions, Rng, TraceEvent,
+};
 use ananke_storage::engine;
 use ananke_storage::manifest;
 use ananke_storage::sst::SstWriter;
@@ -1071,6 +1073,32 @@ pub fn config(seed: u64, schedule: &Schedule) -> SimConfig {
     config
 }
 
+/// Whether the file that an open finds under the manifest number `m` was written to the end and
+/// synced. `all` is what the run traced before that open, and `last_epoch` where the open before it
+/// began, so what the last crash did lies behind `last_epoch`.
+///
+/// A number is written again once its first file is gone, so only a write after that counts. An open
+/// removes the manifests that a fallback abandoned, as orphans. And a crash can take the entry of a
+/// manifest that nothing named yet: the open after it finds no such file, and the engine uses the
+/// number again (D-NNN). What the last crash took excuses nothing, since that file is not there: an
+/// engine that names a manifest whose entry it has not synced is still seen.
+fn whole_on_disk(all: &[&TraceEvent], last_epoch: usize, dir: &Path, m: u64) -> bool {
+    let path = manifest::manifest_path(dir, m);
+    let gone = all.iter().enumerate().rposition(|(at, event)| match event {
+        TraceEvent::OrphanRemoved { path: removed } => *removed == path,
+        TraceEvent::DirectoryEntryLost {
+            entry,
+            op: DirEntryOp::Link,
+            ..
+        } => at < last_epoch && *entry == path,
+        _ => false,
+    });
+    let written = all.iter().rposition(
+        |event| matches!(event, TraceEvent::ManifestWritten { number, .. } if *number == m),
+    );
+    written.is_some_and(|written| gone.is_none_or(|gone| written > gone))
+}
+
 /// Runs the scenario for `seed` with the default [`Schedule`].
 #[must_use]
 pub fn run(seed: u64, variant: Variant) -> Report {
@@ -1297,24 +1325,7 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
                 .copied()
                 .or_else(|| previous_manifest.map(|(n, _)| n))
                 .unwrap_or(0);
-            // Whether the file now on disk under manifest number `m` was written to
-            // the end and synced: a number is written again after a fallback
-            // abandoned its first life and the open removed that file as an orphan,
-            // so only a write after the last removal counts.
-            let written = |m: u64| {
-                let path = manifest::manifest_path(dir, m);
-                let last_removed = all.iter().rposition(
-                    |e| matches!(e, TraceEvent::OrphanRemoved { path: p } if *p == path),
-                );
-                let last_written = all.iter().rposition(
-                    |e| matches!(e, TraceEvent::ManifestWritten { number, .. } if *number == m),
-                );
-                match (last_written, last_removed) {
-                    (Some(w), Some(r)) => w > r,
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                }
-            };
+            let written = |m: u64| whole_on_disk(&all, epoch_start, dir, m);
             let manifest_fault = |m: u64| -> Option<Excuse> {
                 if !written(m) || all_synced.manifest_betrayed.contains(&m) {
                     Some(Excuse::LostFsync)
@@ -3400,4 +3411,53 @@ fn holds(
     };
     let model = SharedModel::default();
     check_state(sim, node, db, expected, held, false, &model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A manifest number has a second file once a crash or an open has taken the first, and what was
+    /// written then says nothing of what is on disk now.
+    // D-NNN: on seed 843 of the seeks' sweep a crash took the entry of manifest 9, and the next one
+    // caught the engine in the write of another manifest 9.
+    #[test]
+    fn a_manifest_is_whole_by_the_last_write_of_the_file_that_is_there() {
+        let dir = Path::new(DIR);
+        let path = manifest::manifest_path(dir, 9);
+        let written = TraceEvent::ManifestWritten {
+            number: 9,
+            flushed_seq: 153,
+            tables: vec![6, 7, 8],
+        };
+        let other = TraceEvent::CurrentSwitched { manifest: 8 };
+        let removed = TraceEvent::OrphanRemoved { path: path.clone() };
+        let lost = |op| TraceEvent::DirectoryEntryLost {
+            dir: dir.to_owned(),
+            entry: path.clone(),
+            op,
+        };
+        let (link, unlink) = (lost(DirEntryOp::Link), lost(DirEntryOp::Unlink));
+        // The events before the open, where the last epoch began, and what is on disk.
+        for (events, last_epoch, whole) in [
+            (vec![&other], 0, false),
+            (vec![&written], 0, true),
+            (vec![&written, &removed], 2, false),
+            (vec![&written, &removed, &written], 2, true),
+            // The crash before the last one took it: a file that is there is another one.
+            (vec![&written, &link, &other], 2, false),
+            (vec![&written, &link, &written], 2, true),
+            // The last crash took it: nothing excuses that it is missed.
+            (vec![&written, &link], 1, true),
+            (vec![&written, &link, &written, &link], 2, true),
+            // A removal that a crash undid leaves the file.
+            (vec![&written, &unlink, &other], 2, true),
+        ] {
+            assert_eq!(
+                whole_on_disk(&events, last_epoch, dir, 9),
+                whole,
+                "{events:?}, the last epoch from {last_epoch}"
+            );
+        }
+    }
 }
