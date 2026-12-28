@@ -34,6 +34,7 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
 use ananke_sim::raft::slow_clock::few_went_on;
+use ananke_sim::shard::merges;
 use ananke_sim::shard::moves::Kind;
 use ananke_sim::shard::reached::{Phase, Reached};
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
@@ -50,6 +51,10 @@ struct Seen {
     /// How much longer the run went on (`raft::Report::went_on`).
     // D-268
     went_on: Duration,
+    /// Each attempt at a merge that the trace has, and when the last fault healed.
+    // D-NNN
+    attempts: Vec<merges::Attempted>,
+    healed: Instant,
     /// What the run's moves came to, and what their operators saw.
     // D-239
     moves: shard::moves::Figures,
@@ -533,6 +538,8 @@ fn seen_of(seed: u64) -> Seen {
         new_voters,
         excused: checked.ranges_excused(),
         seed,
+        attempts: merges::attempts_of(&checked.records),
+        healed: report.last_fault_healed,
         verdict,
     }
 }
@@ -555,6 +562,77 @@ fn few_moves_are_let_go(system: &str, seeds: usize, let_go: &[u64]) {
         "{system}: a move is let go on {} of {seeds} seeds only because a voter without a replica \
          votes for nobody, and {most} may have one: {let_go:?}",
         let_go.len()
+    );
+}
+
+/// Prints of each seed that draws a merge what was drawn and how it ended, on the operator's word and in
+/// the trace, and then how many came to what.
+// D-NNN
+fn print_merges(seen: &[Seen]) {
+    let mut ends: BTreeMap<String, usize> = BTreeMap::new();
+    let mut spans: Vec<Duration> = Vec::new();
+    let (mut merged, mut given_up, mut open, mut late) = (0, 0, 0, 0);
+    let mut drew = 0;
+    for s in seen {
+        let begun = s.attempts.len();
+        for merge in &s.driver.merges {
+            drew += 1;
+            let kind = format!("{:?}", merge.last);
+            let kind = kind.split('(').next().unwrap_or_default().to_owned();
+            *ends.entry(kind).or_default() += 1;
+            println!(
+                "shard: merge: seed {}: at {:?}, last request by {:?}, {:?}: ranges {:?}, {} requests, {} of \
+                 them again, refused {:?}, {:?} after {} attempts heard and {begun} in the trace{}",
+                s.seed,
+                merge.drawn.at,
+                merge.drawn.last,
+                merge.drawn.beside,
+                merge.pair,
+                merge.requests,
+                merge.repeated,
+                merge.refused,
+                merge.last,
+                merge.attempts.len(),
+                if s.verdict.is_err() { "; RED" } else { "" },
+            );
+        }
+        for asked in &s.driver.beside_merges {
+            println!(
+                "shard: beside: seed {}: {:?} to range {}: {}",
+                s.seed, asked.drawn, asked.range, asked.answer
+            );
+        }
+        for one in &s.attempts {
+            let since = |to: Option<Instant>| to.map(|to| to.duration_since(one.at));
+            match one.ended {
+                Some((_, true)) => merged += 1,
+                Some((_, false)) => given_up += 1,
+                None => open += 1,
+            }
+            let over = one.free.or(one.ended.map(|(at, _)| at));
+            spans.extend(since(over));
+            late += usize::from(over.is_none_or(|over| over > s.healed));
+            println!(
+                "shard: attempt: seed {}: {:?} began {:?} before the last heal, frozen after {:?}, ended {:?} \
+                 after {:?}, free after {:?}",
+                s.seed,
+                one.name,
+                s.healed.checked_duration_since(one.at),
+                since(one.frozen),
+                one.ended.map(|(_, merged)| merged),
+                since(one.ended.map(|(at, _)| at)),
+                since(one.free),
+            );
+        }
+    }
+    spans.sort_unstable();
+    println!(
+        "shard: merges: {drew} of {} seeds asked for one: {ends:?}; {merged} attempts merged, {given_up} were \
+         given up, {open} have no end, {late} were not over at the last heal; from the first entry to the end \
+         of the freeze {:?} in the median, {:?} at most",
+        seen.len(),
+        spans.get(spans.len() / 2),
+        spans.last(),
     );
 }
 
@@ -896,6 +974,7 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     let went_on = seen.iter().filter(|s| !s.went_on.is_zero());
     let went_on = went_on.map(|s| (s.seed, s.went_on)).collect();
     few_went_on("shard", seeds(), &went_on);
+    print_merges(&seen);
     print_moves(&seen);
     print_reached(&seen);
     let count = seen.len();
@@ -1804,7 +1883,9 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
             "seed {seed} trips the write bound again: re-audit the pin (CONTRIBUTING.md)"
         );
     }
-    let found = sweep(run, |seed| bound(seed, shard::Schedule::draw(seed)));
+    let found = sweep(run, |seed| {
+        bound(seed, shard::Schedule::without_merges(seed))
+    });
     let uniform = found.iter().filter(|f| f.0).count();
     let caught: Vec<&String> = found.iter().filter_map(|f| f.1.as_ref()).collect();
     let by = |words: &str| caught.iter().filter(|why| why.contains(words)).count();
@@ -2703,7 +2784,7 @@ fn clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_
     let held = raft::election_max() * raft::LIVENESS_TIMEOUTS + Duration::from_millis(50);
     let run = share();
     let found = sweep(run, |seed| {
-        let mut schedule = shard::Schedule::draw(seed);
+        let mut schedule = shard::Schedule::without_merges(seed);
         schedule.clients_held_off = Some(held);
         let report = shard::run_with(
             seed,
