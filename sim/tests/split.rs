@@ -3417,6 +3417,29 @@ fn a_range_with_one_copy_on_a_slow_disk_comes_back_over_however_many_offices() {
     }
 }
 
+/// Seed 1457 of the same: the node that is left takes the snapshots of six ranges one after the other,
+/// and R's is the last. Meanwhile range 2 has more to apply than the disk takes. While the whole line of
+/// a range went before the next take, R's own take waited for that line for 6 s. So R had no second copy
+/// for 14 s, and in 35 s it answered no write. Now a range has four of its jobs before the next take, and
+/// R has the copy within 12 s.
+// D-278
+#[test]
+fn a_range_with_one_copy_does_not_wait_for_the_whole_line_of_a_busy_one() {
+    let (disk, within) = SLOW_DISKS[2];
+    let run = run_slow_disk(1457, NodeVariants::correct(), disk, within);
+    run.check().expect("the run is right");
+    run.is_behind().expect("R's other voters have no copy");
+    let (copied, served) = (run.copied(), run.served());
+    println!(
+        "seed 1457: the second copy was there after {copied:?}, the first write answered after {served:?}"
+    );
+    assert!(
+        copied.is_some_and(|after| after < Duration::from_secs(12)),
+        "{copied:?}"
+    );
+    assert!(served.is_some(), "no write was answered within {within:?}");
+}
+
 /// The same under `StreamOfOneOffice`, the node before D-270, at the slowest of [`SLOW_DISKS`]: every
 /// office opens the stream anew, and few see it through. On no more than a quarter of the seeds does
 /// R answer a write in the time in which it always does now.

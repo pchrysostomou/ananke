@@ -160,6 +160,64 @@ fn what_waits_comes_between_two_takes() {
     );
 }
 
+/// A range has four of the jobs that wait done before the next take. Its others keep their places. What
+/// stands before that take goes before it, behind what the other ranges have waiting, and what stands
+/// behind it has its turn after it. So the long line of one range lets every take through.
+#[test]
+fn a_range_has_four_of_its_jobs_done_before_the_next_take() {
+    assert_eq!(
+        order("t1 t2 e5.1 e5.2 e5.3 e5.4 e5.5 e5.6 e6.1 t3 e5.7", &[]),
+        "t1 e5.1 e5.2 e5.3 e5.4 e6.1 t2 e5.5 e5.6 e5.7 t3"
+    );
+    assert_eq!(
+        order("t1 e5.1 e5.2 e5.3 e5.4 e5.5 t2 e5.6 e6.1", &[]),
+        "t1 e5.1 e5.2 e5.3 e5.4 e6.1 e5.5 t2 e5.6"
+    );
+    let line = |from: u64, to: u64| {
+        let words: Vec<String> = (from..=to).map(|index| format!("e5.{index}")).collect();
+        words.join(" ")
+    };
+    assert_eq!(
+        order(&format!("t1 t2 t3 t4 {}", line(1, 40)), &[]),
+        format!(
+            "t1 {} t2 {} t3 {} t4 {}",
+            line(1, 4),
+            line(5, 8),
+            line(9, 12),
+            line(13, 40)
+        )
+    );
+}
+
+/// The jobs of a range keep their order also where it has had its four: the marker behind an install
+/// comes before the entries that the new core names, and the word that a range is through behind the
+/// entries that stood before it.
+#[test]
+fn the_jobs_of_a_range_keep_their_order_over_the_limit() {
+    assert_eq!(
+        order("t5 t1 e1.1 e1.2 e1.3 e1.4 p1 e1.9", &[]),
+        "t5 e1.1 e1.2 e1.3 e1.4 t1 p1 e1.9"
+    );
+    assert_eq!(
+        order("t5 t1 e1.1 e1.2 e1.3 e1.4 e1.5 h1>6 e6.1", &[]),
+        "t5 e1.1 e1.2 e1.3 e1.4 e6.1 t1 e1.5 h1>6"
+    );
+}
+
+/// A merge passes no job of the range that it takes in but its takes. So where that range has had its
+/// four and others wait, the merge stays behind them, and the entries behind it stay with it.
+#[test]
+fn a_merge_stays_behind_the_jobs_of_the_range_that_it_takes_in() {
+    assert_eq!(
+        order("t5 e2.1 e2.2 e2.3 e2.4 e2.5 m1<2 e1.10 e6.1", &[]),
+        "t5 e2.1 e2.2 e2.3 e2.4 e6.1 e2.5 m1<2 e1.10"
+    );
+    assert_eq!(
+        order("t5 e2.1 e2.2 e2.3 e2.4 e2.5 t6 e1.8 m1<2 e1.10 t7", &[]),
+        "t5 e2.1 e2.2 e2.3 e2.4 e1.8 e2.5 t6 m1<2 e1.10 t7"
+    );
+}
+
 /// The node as it was takes the seven one straight after the other (`TakesInARow`).
 #[test]
 fn takes_in_a_row_keep_the_order_in_which_the_jobs_came() {

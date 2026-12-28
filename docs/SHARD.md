@@ -589,12 +589,13 @@ groups (Q2, Q14):
   D-036 a take is a job between two applies and "applies wait behind the take"
   (RAFT.md:177-181), so one range's take stalls every range's applies on the node. So does a
   job that waits for an install of its range (§5, D-220). Takes do not stall it in a row: after a
-  take the task does every other job that waits then, of any range, before it begins the next one.
-  A job may so be done before a take of its own range that was asked for sooner, and the take is of
-  a newer index. Two orders stay behind the takes of their own range: the deletion of a replica, and
-  the word that a replica stands still for the install that ends it. What comes while those jobs are
-  done waits behind the next take. So no take waits for ever, and no other job waits for more than one
-  take, but for those two orders (D-278). One
+  take each range has up to four of its jobs that wait then done before the next one begins. A job
+  may so be done before a take of its own range that was asked for sooner, and the take is of a newer
+  index. Two orders stay behind the takes of their own range: the deletion of a replica, and the
+  word that a replica stands still for the install that ends it. A merge stays behind the jobs of the
+  range that it takes in, but for its takes. What comes while those jobs are done waits behind the
+  next take. So no take waits for ever, or for the whole line of one busy range, and the first four
+  jobs of a range wait for no more than one take, but for those two orders and such a merge (D-278). One
   `snapshot` task whose streams are keyed by range and follower, with per-node caps on
   the streams received and assembled, one assembly per (range, sender), and no per-node
   cap on streams sent that would stop a leader feeding all of a range's designated

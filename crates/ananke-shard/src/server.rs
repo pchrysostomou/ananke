@@ -4672,8 +4672,8 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 // applies, which is what makes the record exact and what makes D-036's
                 // consequence hold: one range's take stalls every range's applies on
                 // the node, because there is one `apply` task and it takes one job at
-                // a time (Q14). What waits then comes before the next take (`node::apply`,
-                // D-278).
+                // a time (Q14). Each range that waits then has a turn before the next take
+                // (`node::apply`, D-278).
                 // PROPOSED(D-083): the take and the record are the `apply` task's.
                 (Some(store), ApplyWork::Take) => return self.take(range, &store, true).await,
                 (Some(store), ApplyWork::Record) => return self.take(range, &store, false).await,

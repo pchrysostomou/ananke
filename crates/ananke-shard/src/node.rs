@@ -1617,8 +1617,9 @@ fn now_nanos<E: Environment>(env: &E) -> u64 {
 
 /// The `apply` task (SHARD.md §4, Q14): every range's jobs, one at a time.
 ///
-/// They run in the order in which they came, but that after a take every other job that waits then
-/// comes before the next one (`turns`). [`RangeVariant::TakesInARow`] keeps the order as it was.
+/// They run in the order in which they came, but that after a take up to four jobs of each range that
+/// wait then come before the next one (`turns`). [`RangeVariant::TakesInARow`] keeps the order as it
+/// was.
 ///
 /// One task per node, and no more: if applying is too slow, several ranges' ready
 /// applies are grouped into one synced batch *inside* this task, never into more
@@ -1636,7 +1637,7 @@ pub async fn apply<A: Applier>(
     }
     let mut turns = Turns::new(ranges.contains(RangeVariant::TakesInARow));
     while let Some((at, job)) = jobs.pop_at(|waiting| turns.next(waiting)).await {
-        turns.left(at);
+        turns.left(at, job.range);
         let took = matches!(job.work, ApplyWork::Take);
         applier.run(job).await;
         if took {
