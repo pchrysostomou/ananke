@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ananke_env::sim::Sim;
 use ananke_env::{Instant, RebalancePhase, TraceEvent};
 use ananke_shard::movement::PATIENCE;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
@@ -923,11 +924,23 @@ fn a_rebalancer_that_ignores_leaders_or_drains_leaves_the_cluster_uneven() {
 /// How long the thousand ranges are watched once they are at rest.
 const QUIET: Duration = Duration::from_secs(10);
 
+/// How many seeds with faults a thousand ranges have: none at the gate, one in CI, two before a merge, and in the
+/// night as many as two hours of one machine hold. One takes eight minutes and 9 GB (D-040). A run without faults
+/// has one seed wherever there is one with faults.
+fn thousand_share() -> u64 {
+    match seeds() {
+        0..=49 => 0,
+        50..=999 => 1,
+        1_000..=9_999 => 2,
+        _ => 14,
+    }
+}
+
 /// Ten ranges on three nodes become a thousand on ten, by splits and by the rebalancers' moves, and come to
 /// rest there. Each run is judged where it was made, and only its verdict is kept.
 #[test]
 fn a_thousand_ranges_made_by_splits_come_to_rest_on_ten_nodes() {
-    let runs = sweep(seeds().min(1), |seed| {
+    let runs = sweep(thousand_share().min(1), |seed| {
         let run = lean(|| thousand::run(seed, QUIET));
         println!("{}", run.figures());
         run.check()
@@ -943,12 +956,19 @@ const CHANGED_BOUND: Duration = Duration::from_secs(91);
 /// A thousand ranges on ten nodes get an eleventh node and lose one that is no bootstrap node (SHARD.md §12),
 /// with `faults` or without. Each run is judged where it was made. A trace with faults takes more than half of a
 /// machine with 16 GB, so the seeds run one after another.
-fn a_thousand_ranges_get_a_node_and_lose_one(faults: bool) {
+fn a_thousand_ranges_get_a_node_and_lose_one(faults: bool, count: u64) {
     let judge = |seed| {
         let afterwards = CHANGED_BOUND + REST;
-        let changed = lean(|| thousand::run_changed(seed, QUIET, faults, afterwards, |_, _| {}));
+        let told = |part: &str, sim: &Sim| {
+            let (records, bytes) = (sim.whole_trace_len(), sim.trace_bytes());
+            println!(
+                "P {seed} {part}: over at {:?}, {records} records with polls, {bytes} bytes",
+                sim.now()
+            );
+        };
+        let changed = lean(|| thousand::run_changed(seed, QUIET, faults, afterwards, told));
         let run = &changed.run;
-        println!("{}", run.figures());
+        println!("{}, longest half {:?}", run.figures(), changed.longest_half);
         let red = |(name, said): (_, Result<(), String>)| Some((name, said.err()?));
         let mut red: Vec<(&str, String)> = changed.verdicts().into_iter().filter_map(red).collect();
         if run.uniform {
@@ -968,13 +988,13 @@ fn a_thousand_ranges_get_a_node_and_lose_one(faults: bool) {
             Err(format!("seed {seed}: {name}: {why}"))
         })
     };
-    let runs: Vec<Result<(), String>> = (0..seeds().min(1)).map(judge).collect();
+    let runs: Vec<Result<(), String>> = (0..count).map(judge).collect();
     verdict(&runs).expect("a thousand ranges get a node, lose one, and are balanced");
 }
 
 #[test]
 fn a_node_joins_a_thousand_ranges_and_one_goes() {
-    a_thousand_ranges_get_a_node_and_lose_one(false);
+    a_thousand_ranges_get_a_node_and_lose_one(false, thousand_share().min(1));
 }
 
 /// The same with the network's faults and with crashes and cuts in each phase. Every node that crashed starts
@@ -982,5 +1002,5 @@ fn a_node_joins_a_thousand_ranges_and_one_goes() {
 /// and a slow clock is no fault of the network.
 #[test]
 fn a_node_joins_a_thousand_ranges_and_one_goes_under_faults() {
-    a_thousand_ranges_get_a_node_and_lose_one(true);
+    a_thousand_ranges_get_a_node_and_lose_one(true, thousand_share());
 }

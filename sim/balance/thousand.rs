@@ -704,6 +704,8 @@ pub struct Changed {
     pub parts: Vec<Part>,
     /// The quiet window, from the first instant to the last.
     pub quiet: (Instant, Instant),
+    /// The longest time from the request for a split until its right half had come.
+    pub longest_half: Duration,
     /// The rest of it, with the trace of the whole.
     pub run: cluster::Run,
 }
@@ -756,6 +758,7 @@ pub fn run_changed(
     Changed {
         parts: grown.life.parts,
         quiet: grown.quiet,
+        longest_half: grown.life.longest_half,
         run,
     }
 }
