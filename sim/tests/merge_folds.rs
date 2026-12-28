@@ -227,13 +227,14 @@ fn check_12_reads_alike_where_a_right_range_is_freed_before_the_abort() {
     );
 }
 
-/// Check 12's clause on what a leader proposes, where the rule that holds it back is lifted.
+/// Check 12's clause on what a leader proposes, where both rules that hold it back are lifted. A leader takes no
+/// attempt up before it has applied an entry of its own term, and it proposes nothing before that either.
 #[test]
 fn check_12_reads_alike_where_a_leader_ends_an_attempt_too_early() {
     let seeds = compared();
+    let at_once = RangeVariants::of(&[RangeVariant::AttemptTakenUpAtOnce]);
     let spoke = agree("an abort above the merge", seeds, |seed| {
-        let shape = unapplied(seed, RangeVariants::correct(), Some(Rule::Gate));
-        Some(shape.run.records)
+        Some(unapplied(seed, at_once, Some(Rule::Gate)).run.records)
     });
     let on = spoke.get(&Fold::AttemptEnds).copied().unwrap_or(0);
     assert_eq!(on as u64, seeds, "check 12's second clause on every seed");
