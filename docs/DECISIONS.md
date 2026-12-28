@@ -50467,6 +50467,7 @@ D-266's test `a_sync_that_fails_covers_no_record` held the old rule, that the ne
 **Not covered**
 - A server whose apply failed goes on leading and applies nothing until its next append (#432). That is older than this entry.
 - A crash in the middle of a server's first mark leaves a marker that reads as a lost store (#431).
+- A start that sweeps the rest of an install which never finished ignores a failed sync of its directory (#435). That is older too.
 - The simulator's directories are durable at once, so no run shows the loss of a new directory's name. The test counts syncs.
 - No real disk was made to fail. That a failed sync can leave a page out of the next one is taken from how operating systems behave.
 - The simulator's disk refuses four things, one at a time: the creation of a file, a write, the sync of a file and the sync of a directory. No
