@@ -110,7 +110,7 @@ pub enum Shape {
     Crash,
     /// The same, but the node is back within half a second ([`away`]), and may lead range 0 again.
     Back,
-    /// The same as [`Shape::Crash`], and from the strike on nodes 4 and 5 stand still for [`STILL`]. So
+    /// The same as [`Shape::Crash`], and from the strike on nodes 4 and 5 stand still for `STILL`. So
     /// the changes that were in flight outlast the takeover, and the next rebalancer finds them all.
     // D-NNN
     CrashAndStill,
