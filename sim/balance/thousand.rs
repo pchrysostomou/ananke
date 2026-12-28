@@ -681,12 +681,20 @@ pub fn run_watched(
 pub type Check = (&'static str, fn(&Thousand) -> Result<(), String>);
 
 impl Thousand {
-    /// What is asked of every run, each check by its name: that the driver did not give the run up; the
-    /// checks of the range layer, Raft's, that no replica settles twice and none votes after it lost its
+    /// What is asked of every run, each check by its name: that the driver did not give the run up; that no
+    /// node says that something failed in it; the checks of the range layer, Raft's, that no replica settles twice and none votes after it lost its
     /// store; that each key is linearizable; the cap on moves; that each change of voters was asked for;
     /// and that the cluster has come to its rest and keeps it.
-    pub const CHECKS: [Check; 9] = [
+    pub const CHECKS: [Check; 10] = [
         ("driver", |run| run.stopped.clone().map_or(Ok(()), Err)),
+        ("nothing failed", |run| {
+            let failed =
+                |record: &&TraceRecord| matches!(record.event, TraceEvent::RaftServerFailed { .. });
+            let mut all = run.records.iter().filter(failed);
+            all.next().map_or(Ok(()), |first| {
+                Err(format!("{first:?}, and {} more", all.count()))
+            })
+        }),
         ("ranges", |run| {
             invariants::all_for_moves(&run.records).map_err(|why| why.to_string())
         }),
