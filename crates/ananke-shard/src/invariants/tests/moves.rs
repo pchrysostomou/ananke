@@ -736,6 +736,30 @@ fn a_request_that_a_crash_left_on_its_way_is_judged_once_it_is_taken() {
     assert_eq!(found_out(&events), IN_TIME);
 }
 
+/// A later office of the same node ends aloud, and is asked for no word on what the crash left behind. A
+/// request that no leader took is over, and a change is judged by its own end as before.
+// D-NNN
+#[test]
+fn a_later_office_of_the_node_is_not_asked_about_what_a_crash_left_behind() {
+    let again = [
+        TraceEvent::NodeRestarted {
+            node: node(OPERATOR),
+        },
+        office(true),
+        office(false),
+    ];
+    let again = again.map(|event| (0, OPERATOR, event));
+    let mut on_its_way = left_behind();
+    on_its_way.remove(2);
+    on_its_way.extend(again.clone());
+    assert_eq!(found_out(&on_its_way), None);
+    let mut taken = left_behind();
+    taken.extend(again);
+    assert_eq!(found_out(&taken), IN_TIME);
+    let said = said_of(&taken);
+    assert!(said.contains("the change is still in flight"), "{said}");
+}
+
 /// An office that ends aloud says how its moves ended. Of one that it leaves out it is asked for a
 /// word, also if its node crashes later, and whatever became of the change. So is an operator that is
 /// no rebalancer.

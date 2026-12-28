@@ -188,9 +188,12 @@ impl MoveBound {
         if let TraceEvent::RebalancerOffice { began, .. } = record.event {
             self.offices.get_or_insert_with(|| Cap::new(usize::MAX));
             // An office that ends aloud says how each of its moves ended. One that it left out is
-            // asked for a word, also if its node crashes later.
+            // asked for a word, also if its node crashes later. What a crash left behind was begun by an
+            // earlier office: this one knows nothing of it, and it is judged by its change as before.
+            // D-NNN
             let node = record.node.map(id);
-            let left_out = self.open.iter_mut().filter(|one| one.operator == node);
+            let own = |one: &&mut Open| one.operator == node && !one.forgotten;
+            let left_out = self.open.iter_mut().filter(own);
             left_out.for_each(|one| one.office &= began);
         }
         let Some(mut offices) = self.offices.take() else {
