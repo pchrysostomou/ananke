@@ -81,6 +81,17 @@ fn the_correct_engine_passes_every_seed() {
     coverage.assert_complete();
 }
 
+/// `schedule` on the engine that the pinned seeds were found on, whose walks enter every table. A
+/// walk that reads less takes less time, so without this a pin is another run and does not come to
+/// the situation that it is kept for.
+// D-NNN
+fn as_found(schedule: engine::Schedule) -> engine::Schedule {
+    engine::Schedule {
+        walk_variant: WalkVariant::EntersEveryTable,
+        ..schedule
+    }
+}
+
 /// The first nightly sweep failed here: a live read of k46 returned a value two
 /// writes old. Two writes to one key acknowledged in the same group were applied by
 /// their callers newer-first, the memtable rotated in between, and the older write
@@ -93,7 +104,7 @@ fn the_correct_engine_passes_every_seed() {
 // PROPOSED(D-055): the pins keep the schedule they were found on.
 #[test]
 fn seed_420_which_the_first_nightly_found_stays_green() {
-    engine::run_with(420, engine::Schedule::phase_1(), Variant::Correct)
+    engine::run_with(420, as_found(engine::Schedule::phase_1()), Variant::Correct)
         .check()
         .unwrap();
 }
@@ -117,7 +128,7 @@ fn seed_44_never_opens_empty_in_either_mode() {
     // PROPOSED(D-055): the pins keep the schedule they were found on.
     let schedule = engine::Schedule {
         level_base_bytes: 8192,
-        ..engine::Schedule::phase_1()
+        ..as_found(engine::Schedule::phase_1())
     };
     let allowed = engine::run_with(44, schedule, Variant::Correct);
     allowed.check().unwrap();
@@ -186,7 +197,7 @@ fn seed_44_never_opens_empty_in_either_mode() {
 // PROPOSED(D-062): the WAL's supersede rule.
 #[test]
 fn seed_3123_which_the_nightly_found_supersedes_a_resurrected_segment() {
-    let schedule = engine::Schedule::seek();
+    let schedule = as_found(engine::Schedule::seek());
     let report = engine::run_with(3123, schedule, Variant::Correct);
     report.check().unwrap();
     let events: Vec<&TraceEvent> = report.records.iter().map(|r| &r.event).collect();
@@ -629,7 +640,12 @@ fn a_walk_over_a_range_is_that_part_of_the_whole_walk() {
             panic!("{violation}");
         }
         coverage.assert_complete();
-        assert!(outside > walks, "the walks had hardly a table to leave out");
+        // The tables of this small key space reach over most of it. Over 1,000 seeds one walk in ten
+        // had a table to leave out.
+        assert!(
+            outside * 20 > walks,
+            "{outside} tables lay outside the range of one of {walks} walks"
+        );
     }
 }
 
