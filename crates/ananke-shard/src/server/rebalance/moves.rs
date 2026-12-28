@@ -25,7 +25,10 @@
 //! A change that the task did not ask for counts as a move of its own would, at both its ends, from
 //! the leader's first word of it until a leader has said that none is in flight, and which voters the
 //! range has now. While the range has no leader it goes on counting, since the next one may go on
-//! with it. The task asks for nothing in such a range, and never says how the change ended.
+//! with it. One that is not over [`PATIENCE`] after the task first heard of it is given up as a move
+//! of its own is, also where a leader still calls it under way: nobody knows then when the node that
+//! the replica goes to has room again ([`View::given_up`]). The task asks for nothing in such a range,
+//! and never says how the change ended, or that it was given up.
 //!
 //! Meta hears of a move after the range's own replicas. So the task keeps the descriptor that a
 //! leader gave it for as long as meta's record is behind it. And each leader says at which
@@ -95,13 +98,24 @@ pub(super) enum Next {
     },
 }
 
+/// A change in flight that a leader named and that the task did not ask for: what an office before
+/// this one began, or an operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Found {
+    /// What it counts as.
+    change: Pending,
+    /// Its two ends as the leader named them. A leader that names others is in another change.
+    ends: Option<(ServerId, ServerId)>,
+    /// When the task first heard of it in its office.
+    since: Instant,
+}
+
 /// The moves that the task asked for in its office.
 #[derive(Debug, Default)]
 pub(super) struct Moves {
     asked: BTreeMap<RangeId, Move>,
-    /// The changes in flight that a leader named and that the task did not ask for: what an office
-    /// before this one began, or an operator.
-    found: BTreeMap<RangeId, Pending>,
+    /// The changes that it did not ask for.
+    found: BTreeMap<RangeId, Found>,
     /// The descriptors that leaders gave and that meta does not have yet.
     later: BTreeMap<RangeId, RangeDescriptor>,
 }
@@ -270,7 +284,7 @@ impl Moves {
                 }
             }
         });
-        self.find(view, answers, described);
+        self.find(view, answers, described, now);
         for id in behind {
             // No change is in flight, so the range takes up no slot.
             if let Some(range) = view.ranges.get_mut(id) {
@@ -281,36 +295,54 @@ impl Moves {
     }
 
     /// Counts the changes in flight that the task did not ask for. One that has ended counts until its
-    /// leader has given the range's descriptor too, since meta can still have the voters before it.
+    /// leader has given the range's descriptor too, since meta can still have the voters before it. One
+    /// that takes longer than [`PATIENCE`] is given up, until a leader says that none is in flight.
     fn find(
         &mut self,
         view: &mut View,
         answers: &BTreeMap<ServerId, NodeSummary>,
         described: &BTreeMap<RangeId, RangeDescriptor>,
+        now: Instant,
     ) {
         let before = std::mem::take(&mut self.found);
         for (id, range) in &mut view.ranges {
             if self.asked.contains_key(id) {
                 continue;
             }
-            let known = before.get(id).map(|found| match *found {
+            let said = led_by(answers, *id).map(|(_, said)| said);
+            let changing = said.filter(|said| said.changing);
+            let known = before.get(id).map(|found| match found.change {
                 Pending::Move { from, to } => range.swapping(from, to),
                 other => other,
             });
-            let found = match led_by(answers, *id) {
+            let change = match (said, changing) {
                 // A leader names both ends of a change of one voter for another until it has applied
                 // it. Of any other change it names none.
-                Some((_, said)) if said.changing => match range.pending {
+                (_, Some(_)) => match range.pending {
                     Some(Pending::Move { from, to }) => Some(Pending::Move { from, to }),
                     _ => known.or(Some(Pending::Change)),
                 },
-                Some(_) => known.filter(|_| !described.contains_key(id)),
-                None => known,
+                (Some(_), None) => known.filter(|_| !described.contains_key(id)),
+                (None, None) => known,
             };
-            if let Some(found) = found {
-                range.pending = Some(found);
-                self.found.insert(*id, found);
+            let Some(change) = change else {
+                continue;
+            };
+            range.pending = Some(change);
+            let same = before.get(id).filter(|found| {
+                let ends = changing.map(|said| said.swaps);
+                ends.is_none_or(|ends| ends == found.ends)
+            });
+            let found = Found {
+                change,
+                ends: changing.map_or_else(|| same.and_then(|found| found.ends), |said| said.swaps),
+                since: same.map_or(now, |found| found.since),
+            };
+            let quiet = said.is_some() && changing.is_none();
+            if !quiet && now >= found.since + PATIENCE {
+                view.given_up.insert(*id);
             }
+            self.found.insert(*id, found);
         }
     }
 }

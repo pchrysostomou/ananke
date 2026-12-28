@@ -134,7 +134,8 @@ pub struct View {
     /// are never moved and never handed over (Q9).
     pub ranges: BTreeMap<RangeId, RangeView>,
     /// The ranges whose move was given up and whose leader has not said since that no change is in
-    /// flight. Such a move has its place still, and nobody knows for how long.
+    /// flight. Such a move has its place still, and nobody knows for how long. A change that the task
+    /// found and that takes longer than its patience is one of them.
     // PROPOSED(D-NNN)
     pub given_up: BTreeSet<RangeId>,
     /// The ranges that the task leaves alone for some rounds more, after a move or a hand-over of
@@ -463,10 +464,10 @@ impl<'a> Plan<'a> {
     /// It goes to the emptiest node. Where that one is full the range waits for it, since another one
     /// would only have to give the replica away again: with a thousand ranges, a node that is to go
     /// cost up to six moves more than it had replicas where nothing waited. The wait has an end,
-    /// because each move is done or given up within the task's patience. It has none at a node that is
-    /// full with given-up moves alone, for as long as their leaders do not speak. That one is passed
-    /// over ([`Self::hangs`]): the replica cannot come back to the node that it leaves, and costs one
-    /// move of the balance more at most.
+    /// because each move is done or given up within the task's patience, also one that the task found.
+    /// It has none at a node that is full with given-up moves alone, for as long as their leaders do not
+    /// speak. That one is passed over ([`Self::hangs`]): the replica cannot come back to the node that it
+    /// leaves, and costs one move of the balance more at most.
     // PROPOSED(D-NNN)
     fn clear(&mut self, least: usize, leaves: impl Fn(&NodeView) -> bool) -> bool {
         let on_one = |node: &ServerId| self.view.nodes.get(node).is_some_and(&leaves);

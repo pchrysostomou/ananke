@@ -88,6 +88,12 @@ impl Round {
     /// How the view has the range after this round, if it does, whether the leader was asked for its
     /// descriptor, and what the task has to do.
     fn seen(self, moves: &mut Moves) -> (Option<RangeView>, bool, Vec<Next>) {
+        let (mut view, asked, next) = self.view(moves);
+        (view.ranges.remove(&RANGE), asked, next)
+    }
+
+    /// The same with the whole view.
+    fn view(self, moves: &mut Moves) -> (View, bool, Vec<Next>) {
         let held_at = self.held.as_ref().map_or(5, |held| held.generation);
         let mut answers = BTreeMap::new();
         for node in 1..=5 {
@@ -138,11 +144,14 @@ impl Round {
         let now = Instant::ZERO + Duration::from_millis(self.now);
         let next = moves.settle(&mut view, &answers, known, now, self.never_retried);
         let given_up = moves.asked.get(&RANGE).map(|moved| moved.stands) == Some(Stands::GivenUp);
-        assert_eq!(
-            view.given_up.contains(&RANGE),
-            given_up && view.ranges.contains_key(&RANGE),
-            "the policy hears which places are kept for a move that was given up"
-        );
+        // One that the task did not ask for has a test of its own.
+        if !moves.found.contains_key(&RANGE) {
+            assert_eq!(
+                view.given_up.contains(&RANGE),
+                given_up && view.ranges.contains_key(&RANGE),
+                "the policy hears which places are kept for a move that was given up"
+            );
+        }
         let stands = moves.asked.get(&RANGE).map(|moved| moved.stands);
         let left_alone = matches!(stands, Some(Stands::LeftAlone(_)));
         let under_way = view.ranges.get(&RANGE).map(|seen| changes(seen.pending));
@@ -151,7 +160,7 @@ impl Round {
             left_alone && under_way == Some(false),
             "and which ranges are left alone after one"
         );
-        (view.ranges.remove(&RANGE), asked, next)
+        (view, asked, next)
     }
 }
 
@@ -560,6 +569,91 @@ fn a_change_that_the_task_did_not_ask_for_counts_until_a_leader_says_that_it_is_
     // Meta is behind, so the task goes on with what the leader gave.
     let later = moves.later.get(&RANGE).map(voters);
     assert_eq!(later, Some(BTreeSet::from([2, 3, 4].map(ServerId))));
+}
+
+/// A change that the task did not ask for is given up once the patience has ended since the task first
+/// heard of it, whether the range has no leader or one that calls it under way. It goes on counting at
+/// both its ends, and nothing is said of it. It is given up no longer once a leader says that none is in
+/// flight. A change with other ends is another one, for which the time begins anew.
+// PROPOSED(D-NNN)
+#[test]
+fn a_change_that_the_task_did_not_ask_for_is_given_up_after_the_patience() {
+    let first = (FROM, TO);
+    let second = (ServerId(2), ServerId(5));
+    let mut moves = Moves::default();
+    let named = |ends| (Some(3), true, Some(ends));
+    let (gone, quiet) = ((None, false, None), (Some(3), false, None));
+    for (now, (leader, changing, swaps), counts, given_up, why) in [
+        (100, named(first), first, false, "it is new"),
+        (99 + LIMIT, gone, first, false, "the patience has not ended"),
+        (100 + LIMIT, gone, first, true, "nobody leads the range"),
+        (
+            200 + LIMIT,
+            named(first),
+            first,
+            true,
+            "its leader calls it under way",
+        ),
+        (
+            300 + LIMIT,
+            named(second),
+            second,
+            false,
+            "it is another one",
+        ),
+        (
+            299 + 2 * LIMIT,
+            named(second),
+            second,
+            false,
+            "that one has its own patience",
+        ),
+        (
+            300 + 2 * LIMIT,
+            named(second),
+            second,
+            true,
+            "which has ended",
+        ),
+        (
+            400 + 2 * LIMIT,
+            quiet,
+            second,
+            false,
+            "it is over, and the voters are not known yet",
+        ),
+        (
+            500 + 2 * LIMIT,
+            gone,
+            second,
+            true,
+            "and nobody is there to give them",
+        ),
+    ] {
+        let round = Round {
+            leader: leader.map(|leader| (leader, 7)),
+            changing,
+            swaps,
+            held: None,
+            ..Round::new(now)
+        };
+        let (view, _, next) = round.view(&mut moves);
+        let (from, to) = counts;
+        let pending = Some(Pending::Move { from, to });
+        assert_eq!(view.ranges[&RANGE].pending, pending, "at {now} ms: {why}");
+        assert_eq!(
+            view.given_up.contains(&RANGE),
+            given_up,
+            "at {now} ms: {why}"
+        );
+        assert_eq!(next, [], "at {now} ms: {why}");
+    }
+    let (view, _, next) = Round::new(600 + 2 * LIMIT).view(&mut moves);
+    assert_eq!((view.ranges[&RANGE].pending, next), (None, vec![]));
+    assert!(
+        view.given_up.is_empty() && moves.found.is_empty(),
+        "it is over"
+    );
 }
 
 /// A change whose ends no leader has named takes up a slot, and no more is known of it. One that
