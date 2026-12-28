@@ -1173,13 +1173,16 @@ fn a_merge_that_nobody_has_taken_at_the_bound_gives_way_to_the_abort() {
 /// **An end that an earlier leader left in the log.** The next one has not applied it, and does not know of it.
 /// Until an entry of its own term has applied it proposes neither end, though it knows that every replica of
 /// R is frozen, and though its wait passes. Once that entry has applied, so has everything below it. If L is
-/// still in the attempt then, no end of it stood there, and the leader proposes one.
+/// still in the attempt then, no end of it stood there, and the leader proposes one. A leader takes an attempt up
+/// only from that entry on (D-NNN), so the coordinator's own look is shown on one that takes it up in its
+/// first tick.
 // D-267
 #[test]
 fn a_leader_waits_for_what_an_earlier_one_left_in_the_log() {
     for ended in [true, false] {
         for wait in [WAIT, 1] {
             let mut led = led(wait);
+            led.host.range_variants = RangeVariants::of(&[RangeVariant::AttemptTakenUpAtOnce]);
             let applied = std::mem::replace(&mut led.core, just_elected());
             led.merges(9);
             led.tick();
@@ -1423,6 +1426,45 @@ fn just_elected() -> Raft {
     core.step(Input::Campaign);
     assert!(core.role() == Role::Leader && !core.applied_own_term());
     core
+}
+
+/// **An attempt whose end can be in the log.** A leader that has applied no entry of its own term asks nobody
+/// for the freeze: the right range can be free again, on an abort that this leader has not applied. Once it
+/// has applied one it takes the attempt up, and its wait counts from there. The variant asks in its first tick.
+// D-NNN
+#[test]
+fn a_leader_takes_an_attempt_up_once_it_has_applied_an_entry_of_its_own_term() {
+    for variants in [
+        RangeVariants::correct(),
+        RangeVariants::of(&[RangeVariant::AttemptTakenUpAtOnce]),
+    ] {
+        let early = variants != RangeVariants::correct();
+        let mut led = led(WAIT);
+        led.host.range_variants = variants;
+        led.merges(9);
+        let later = std::mem::replace(&mut led.core, just_elected());
+        assert_eq!(led.core.term(), later.term());
+        let asks = |led: &Led, millis| {
+            let sent = led.sent(millis);
+            (sent.iter()).any(|(.., command)| matches!(command, Command::Subsume { .. }))
+        };
+        for tick in 0..WAIT / 2 {
+            led.tick();
+            assert_eq!(asks(&led, tick * 100), early, "tick {tick}");
+        }
+        led.core = later;
+        if early {
+            continue;
+        }
+        led.tick();
+        assert!(asks(&led, 100_000), "it takes the attempt up");
+        for tick in 1..WAIT {
+            assert!(led.proposal().is_none(), "tick {tick}");
+            led.tick();
+        }
+        led.tick();
+        assert!(led.proposal().is_some(), "the abort, after the wait");
+    }
 }
 
 /// Every end of an attempt that the host proposes is in its trace: which attempt it is, where the

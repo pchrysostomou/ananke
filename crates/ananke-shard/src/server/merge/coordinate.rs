@@ -896,7 +896,14 @@ impl<E: Environment> ServerHost<E> {
             if let (Some(core), Some(own)) = (led(range), own(range)) {
                 match own.state {
                     RangeState::Merging { .. } => {
-                        state.take_up(&own, core, rules_under(self.range_variants));
+                        // Before it has applied an entry of its own term, a leader can have the abort in
+                        // its log and not know it. The right range may be free on that abort, and to ask
+                        // for its freeze would take it from the clients for one more wait.
+                        // D-NNN
+                        let early = RangeVariant::AttemptTakenUpAtOnce;
+                        if core.applied_own_term() || self.range_variants.contains(early) {
+                            state.take_up(&own, core, rules_under(self.range_variants));
+                        }
                     }
                     RangeState::Subsumed { .. } => self.thaw(state, &own, core),
                     _ => {}

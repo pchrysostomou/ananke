@@ -846,8 +846,9 @@ pub struct View<'a> {
 }
 
 /// One attempt in the hands of L's leader. It lives in memory alone, and for one term. A node makes one
-/// for every range that it leads and whose applied descriptor is `Merging`: it asks for it at each tick
-/// and not at an event, since a leader can take office before `MergeBegin` has applied on it.
+/// for every range that it leads and whose applied descriptor is `Merging`, once it has applied an entry
+/// of its own term: before that it can have the end of the attempt in its log. It asks for it at each
+/// tick and not at an event, since a leader can take office before `MergeBegin` has applied on it.
 ///
 /// It keeps it until the attempt has ended and [`Coordinator::next`] has given the `Unfreeze` that follows an
 /// abort. L is no longer `Merging` then. With the office it drops it, and makes a new one if it leads L
@@ -871,9 +872,9 @@ pub struct Coordinator {
 
 impl Coordinator {
     /// The coordinator of the attempt that `left` is in, if it is in one. `found` says that this
-    /// leader did not begin the attempt in its own term. Its wait runs from `now`: from its taking
-    /// office, or from its apply of `MergeBegin` where that comes later. The wait of a leader that
-    /// began the attempt runs from its first ask.
+    /// leader did not begin the attempt in its own term. Its wait runs from `now`: from its first apply
+    /// of an entry of its own term, or from its apply of `MergeBegin` where that comes later. The wait of
+    /// a leader that began the attempt runs from its first ask.
     #[must_use]
     pub fn of(left: &RangeDescriptor, found: bool, now: u64, rules: Rules) -> Option<Self> {
         let RangeState::Merging {
