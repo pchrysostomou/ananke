@@ -1926,11 +1926,23 @@ fn a_client_that_keeps_its_number_past_a_pending_send_is_caught_by_the_k3_check_
 /// has to meet the attempt, so that is rare: 23 of seeds 0 to 999, on 435 of which somebody asks for a merge. The
 /// catch is asserted from a thousand seeds on, at the premerge and the nightly tier (D-061). Below that the test
 /// runs the share, and asks that no other check finds anything.
+///
+/// One other may speak first. Where the change goes through before the merge takes the frozen range in, the range
+/// goes at a generation that the freeze did not leave, and check 8's clause on that comes before check 22. So
+/// check 22 is asked of its own there, and has to name the run too.
 // D-280
 #[test]
 fn a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharded_sweep() {
     let words = "membership change on a merging or frozen range";
-    caught_beside_a_merge(RangeVariant::ChangeWhileFrozen, "check 22", words);
+    let named = |report: &shard::Report, why: &str| {
+        why.contains(words)
+            || why.contains("removal proof: ")
+                && why.contains("and its replica was at generation ")
+                && invariants::folded(report.records())
+                    .verdict_of(Fold::ChangeWhileMerging)
+                    .is_err_and(|own| own.contains(words))
+    };
+    caught_beside_a_merge(RangeVariant::ChangeWhileFrozen, "check 22", named);
 }
 
 /// §10's `MergeNotResumed`: a leader of the left range that finds an attempt leaves it alone, so the right range
@@ -1940,11 +1952,10 @@ fn a_leader_that_takes_a_change_while_frozen_is_caught_by_check_22_on_the_sharde
 // D-280
 #[test]
 fn a_leader_that_leaves_an_attempt_alone_is_caught_by_the_bound_on_a_freeze_on_the_sharded_sweep() {
-    let words = "a freeze ends 2.82s after that at the latest";
     caught_beside_a_merge(
         RangeVariant::MergeNotResumed,
         "the bound on a freeze",
-        words,
+        |_, why| why.contains("a freeze ends 2.82s after that at the latest"),
     );
 }
 
@@ -1978,10 +1989,14 @@ fn seed_411_a_run_goes_on_for_a_freeze_whatever_its_policy_is() {
     );
 }
 
-/// Runs `variant` on the sweep's seeds that ask for a merge. What a run's checks find has to have `words`, those of
-/// `check`, and from a thousand seeds on they have to find something.
+/// Runs `variant` on the sweep's seeds that ask for a merge. What a run's checks find has to be what `named` takes
+/// for a finding of `check`, and from a thousand seeds on they have to find something.
 // D-280
-fn caught_beside_a_merge(variant: RangeVariant, check: &str, words: &str) {
+fn caught_beside_a_merge(
+    variant: RangeVariant,
+    check: &str,
+    named: impl Fn(&shard::Report, &str) -> bool + Sync,
+) {
     let run = if seeds() >= 1000 {
         share().max(1000)
     } else {
@@ -1993,12 +2008,13 @@ fn caught_beside_a_merge(variant: RangeVariant, check: &str, words: &str) {
             let (raft, node) = (Variants::default(), NodeVariants::correct());
             let variants = RangeVariants::of(&[variant]);
             let report = shard::run_with(seed, schedule, raft, node, variants);
-            report.check().err().map(|why| (seed, why))
+            let why = report.check().err()?;
+            Some((seed, named(&report, &why), why))
         })
     });
     let asked = found.iter().flatten().count();
-    let caught: Vec<&(u64, String)> = found.iter().flatten().flatten().collect();
-    let seeds: Vec<u64> = caught.iter().map(|(seed, _)| *seed).collect();
+    let caught: Vec<&(u64, bool, String)> = found.iter().flatten().flatten().collect();
+    let seeds: Vec<u64> = caught.iter().map(|(seed, ..)| *seed).collect();
     println!(
         "shard: {}: {check} on {} of {asked} seeds that ask for a merge, of {run}: {seeds:?}, first {:?}",
         variant.name(),
@@ -2006,7 +2022,7 @@ fn caught_beside_a_merge(variant: RangeVariant, check: &str, words: &str) {
         caught.first()
     );
     assert!(
-        caught.iter().all(|(_, why)| why.contains(words)),
+        caught.iter().all(|(_, named, _)| *named),
         "something else was found: {caught:?}"
     );
     assert!(

@@ -4345,7 +4345,7 @@ every later range's election timeouts, against D-017's purpose (DECISIONS.md:336
 
 **Q14. Tasks, inbox and streams on a node.** _Load-bearing._ One apply task per node,
 applying every range's entries, snapshot takes and structural batches one at a time. After
-a take it does every other job that waits, of any range, before the next take (D-278). If
+a take each range has up to four of its waiting jobs done before the next take (D-278). If
 too slow: several ranges' ready applies grouped into one synced batch inside that task,
 never more tasks. Tunable: one inbox per node bounded in bytes with constant- or
 log-time admission; per-node caps on streams received and assembled (one assembly per

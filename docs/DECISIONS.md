@@ -51909,8 +51909,9 @@ asked for a snapshot of each at about the same time. In a run of the rebalancer 
 in a row, about half a second each, and applied an entry 3.7 s after it had committed it (run 52133651619). A write is answered at
 its apply. So a node that was up, and had its majorities, answered nobody on its ranges. Nothing was lost or served stale.
 
-**The rule.** After a take the task does every other job that waits then, of any range, before it begins the next take (`Turns`,
-`crates/ananke-shard/src/node/turns.rs`). The takes keep their order among each other, and so do the other jobs.
+**The rule.** After a take each range has up to four of its jobs that wait then done before the next take begins (`Turns`,
+`crates/ananke-shard/src/node/turns.rs`). The takes keep their order among each other, and so do the jobs of a range. Where a
+range has more of them, the others keep their old places, before the takes that were asked for later than they.
 - *A job may be done before a take of its own range that was asked for sooner.* The take is of the applied index at the time when
   it runs, which is what the core asks for (RAFT.md §1), and it is of a newer one then. The module says of each kind of job
   why it may pass. A new kind does not compile until the same is said of it.
@@ -51923,12 +51924,36 @@ its apply. So a node that was up, and had its majorities, answered nobody on its
   the hold of that range until its switch is over, and a take of the range would wait for it in the same way.
 - *A job that stays behind the takes of its own range is passed by what stands behind it.* So only a job whose core is held from
   the moment it is queued may stay behind them. Both of these are.
-- *No take starves.* Only the jobs that waited when the last take ended go before the next one. What comes while they are done
-  waits behind it. So the next take has a fixed number of jobs before it, also where entries never end. And no job but a take, or
-  one that stays behind the takes of its own range, waits for more than one take: for the rest of the one that is on, or for the
-  whole of the next.
+- *A merge stays behind the jobs of the range that it takes in*, but for its takes. One of them can be the entry by which that
+  range stands still, and a merge that comes before it takes nothing in and leaves the left range standing there (SHARD.md §6).
+- *No take starves.* Only jobs that waited when the last take ended go before the next one, and four of a range. What comes while
+  they are done waits behind it. So the next take has a fixed number of jobs before it, also where entries never end. And the
+  first four of a range, but for a take, for a job that stays behind the takes of its own range and for such a merge, wait for no
+  more than one take: for the rest of the one that is on, or for the whole of the next.
 - *Two waiting takes of one range are not made one.* A core asks again only when it was answered. A leader with a short log takes
   the same snapshot twice when two followers need it. That is ananke#430, and this rule makes it neither better nor worse.
+
+**Why four of a range, and not all that waits.** The first form of the rule had every waiting job go before the next take. The
+night before this entry landed ended red on one seed of 10,000 (1457, run 52297376996): a range whose two other copies were
+lost, on a disk of 20 ms an operation, answered no write in the 35 s that it has. Nothing hung. The node that was left had the
+snapshots of six ranges to take, and one of these, range 2, had more to apply than such a disk takes: twelve entries a second
+were done, and 21 came. Its whole line went before each of the takes. So the last take, which the range waited for, ended 13.3 s
+after the crash, where takes in a row have it after 4.8 s. A limit for each range mends that. It was chosen by two runs: the slow
+disk's, on 334 seeds (those of 0 to 999 that have 20 ms, and 1457), and the directed one below, on 1,000 (run 52348132213):
+
+| jobs of a range before the next take | the second copy, median and longest | the first write, median and longest | the longest wait of a client, directed run |
+|---|---|---|---|
+| none, takes in a row | 5.8 s, 7.1 s | 11.7 s, 19.7 s | 611 ms, of 100 seeds |
+| one | 6.1 s, 10.5 s | 11.2 s, 16.2 s | 267 ms |
+| two | 6.7 s, 11.4 s | 11.6 s, 28.4 s | 203 ms |
+| **four** | 7.2 s, 12.7 s | 12.7 s, 20.0 s | 134 ms |
+| eight | 7.2 s, 14.2 s | 12.6 s, 22.8 s | 134 ms |
+| all that wait | 7.2 s, 19.9 s | 12.7 s, none in 35 s on one seed | 134 ms |
+
+Four is the least of these with which every client has its 200 ms, and the slow disk's longest time is then that of takes in a
+row. A share of the time in place of a number of jobs left a second copy of 12 to 19 s, and was not taken. Nor was a queue in
+which the ranges take turns at all times. It is the best for the slow disk (9.1 s and 13.8 s at the most), but in the directed
+run a client waited 827 ms (60 seeds), and what a merge relies on in the order of the jobs would have to be shown anew.
 
 **What it changes.** `sim/takes.rs` has one node lead twelve ranges, with a client on each that writes all the time. All twelve
 get a voter on node 4 at once, so the node is asked for twelve snapshots. No node crashes and no link fails: what a client waits
@@ -51943,18 +51968,19 @@ for is this one task. Over 1,000 seeds, with the rule and with the node as it wa
 The bounds are 120 ms without an apply and 200 ms for a client, 30 % and 46 % above the longest with the rule. With takes in a row
 every seed is beyond the second. 966 are beyond the first, 19 of the gate's 20, and the pair asks for three quarters (D-061).
 With the rules of D-279 beside this one the picture is the same (run 52243678199, 1,000 seeds of each): 47 to 89 ms and 85 to
-134 ms with the rule, 91 to 500 ms and 507 to 630 ms with takes in a row, the same medians within 5 ms, and no check red.
+134 ms with the rule, 91 to 500 ms and 507 to 630 ms with takes in a row, the same medians within 5 ms, and no check red. That
+was with the first form of the rule, and the limit of four leaves these figures as they are (run 52348132213).
 
-The sharded sweep, 1,000 seeds of each (run 52186381909):
+The sharded sweep, 1,000 seeds of each (run 52348132213):
 
 | | with the rule | takes in a row |
 |---|---|---|
-| the usual wait of a write after the last heal (median) | 30.4 ms | 30.4 ms |
-| the longest one, which has 2 s | 650 ms | 806 ms |
-| the longest wait of a write in the whole run, faults and all | 1.8 s | 2.5 s |
-| the longest time of a node without an apply while a committed entry waited | 178 ms | 464 ms |
-| seeds with 100 ms or more of it | 128 | 224 |
-| entries applied 100 ms or more after their commit, of 1.3 million | 2,182 | 3,721 |
+| the usual wait of a write after the last heal (median) | 30.4 ms | 30.3 ms |
+| the longest one, which has 2 s | 189 ms | 916 ms |
+| the longest wait of a write in the whole run, faults and all | 1.8 s | 1.7 s |
+| the longest time of a node without an apply while a committed entry waited | 190 ms | 496 ms |
+| seeds with 100 ms or more of it | 132 | 221 |
+| entries applied 100 ms or more after their commit, of 1.3 million | 2,539 | 3,638 |
 
 On no seed of either did a node go a second without an apply. A node of this sweep is seldom asked for many snapshots at once.
 
@@ -51970,9 +51996,10 @@ waits 2 s for a move (`PATIENCE`). The changes end by themselves, and node 4 hol
 
 **What was compared.** With `TakesInARow`, and with D-279's two switches, a run is the one of the tree before both entries,
 record for record: 38,200 runs, 200 seeds of each of 191 families, all 35 shapes of a collection among them (runs
-52247614103, 52250648031, 52250685515, 52250723816 and 52262915344, and 52253256154 of that tree). This rule alone moves 69
-of the families, none with one group, no lease and no merge. The two entries together move 130, in 13,729 runs. The variant
-is outside §10's count and belongs to `RANGES_AS_FOUND`.
+52247614103, 52250648031, 52250685515, 52250723816 and 52262915344, and 52253256154 of that tree). In its first form this rule
+alone moved 69 of the families, none with one group, no lease and no merge, and the two entries together 130, in 13,729 runs.
+A run in which no range has more than four jobs waiting at the end of a take, and no merge stays, is the same with the limit as
+without it. The variant is outside §10's count and belongs to `RANGES_AS_FOUND`.
 
 **What moved beside it.** The jobs of a node with many ranges come in another order now, so the runs of pinned seeds part from
 their old ones, and the tick that goes before a read (D-279) does the same. With both rules `node.rs` and `shard.rs` were run
@@ -52039,6 +52066,12 @@ What follows was measured with this rule alone, on the tree before D-279 (runs 5
 - *No take starves*: T `a_take_waits_for_no_job_that_came_after_the_last_one_ended`. The break lets every waiting job go before
   the next take. It is red there (run 52183800278), and in the directed run no snapshot is taken at all, on 20 of 20 (run
   52186993647).
+- *Four of a range, and its order over the limit*: T `a_range_has_four_of_its_jobs_done_before_the_next_take` and
+  `the_jobs_of_a_range_keep_their_order_over_the_limit`. Breaks: no limit, a count that goes on over the next take, a place that
+  is not looked from anew (run 52348132213). In `sim/tests/split.rs` seed 1457 is pinned: the second copy is there within 12 s,
+  and without the limit it is not (the same run).
+- *A merge behind the range that it takes in*: T `a_merge_stays_behind_the_jobs_of_the_range_that_it_takes_in`. Breaks: a merge
+  that passes them, and entries that pass such a merge (the same run).
 - *The queue wakes a task that chooses its job*: two tests of `ananke-raft`'s `queue.rs`, with one break (run 52183498849).
 - *Both bounds*: `sim/tests/takes.rs`. With the break that takes in a row, the rule's test names the node's time without an apply,
   the wait of the client and the takes in a row, on 20 of 20 seeds (run 52186993647).
@@ -52332,7 +52365,9 @@ merge brought is explained by the move of the range that took it in; each has a 
 On 1,000 seeds 27 changes went to a range that merged or was frozen: 22 were refused, two were taken once the merge was over, and three had a
 request without an answer. No refused one is followed by a node that only it explains. Under a leader that refuses a change and takes it all the
 same 14 of 21 are, and point 9 finds 11 of them; in the other three a message came twice. Check 22 finds all 21.
-`ChangeWhileFrozen` is caught by check 22 on 23 of 1,000 seeds, and by nothing else. `MergeNotResumed` is caught by point 4's bound on 11, and by
+`ChangeWhileFrozen` is caught by check 22 on 23 of 1,000 seeds, and by nothing else. On another tree (run 52342019279) check 8's clause on a
+merged range spoke first on one seed of 20: the change had gone through before the merge took the range in. Check 22 names that run too, and
+the test asks it there. `MergeNotResumed` is caught by point 4's bound on 11, and by
 nothing else. `MetaOverwritesByArrival` is caught by check 16 on 155 of the 435 seeds that ask for a merge. On seven of these the late record is
 of a range that a merge had ended: the merged range's record begins before it and has a higher generation, and the old one is stored over it. A
 split cannot bring that about, for it moves no range's start. So the variant has a second way to be caught, with a test of its own.
