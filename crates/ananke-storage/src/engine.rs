@@ -265,8 +265,10 @@ pub struct EngineConfig {
     /// the memtables itself and puts its own tables into level 0, and only a flush of the flusher's
     /// own asks for a round by [`l0_trigger`](Self::l0_trigger), so a store that takes one install
     /// after another would keep every table. It is the larger number, since a round merges all of
-    /// level 0 with what it overlaps below, and the next install waits for it. `None` asks for no
-    /// round after an install, as before D-NNN.
+    /// level 0 with what it overlaps below, and the next install waits for it. It asks for a round and
+    /// is no bound: a round takes the level that is furthest over its limit, so level 0 grows past this
+    /// number while a deeper level is further over its own. `None` asks for no round after an install,
+    /// as before D-NNN.
     // D-NNN
     pub l0_after_installs: Option<usize>,
     /// Level 1 is compacted once it holds more than this many bytes; each deeper

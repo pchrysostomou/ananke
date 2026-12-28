@@ -3609,7 +3609,8 @@ fn only_what_a_first_open_leaves_begins_again_without_a_current() {
 
 /// What level 0 of a store has under one install after another, with too few writes between them to fill
 /// a memtable: the most tables there as an install resolves, which is when it has the most, those there
-/// some seconds after the last, and the rounds that the engine made.
+/// some seconds after the last, and the rounds that the engine made. The levels below it stay under
+/// their limits.
 // D-NNN
 fn level_0_under_installs(l0_after_installs: Option<usize>) -> (usize, usize, usize) {
     let mut sim = Sim::new(SimConfig::new(7));
@@ -3620,6 +3621,8 @@ fn level_0_under_installs(l0_after_installs: Option<usize>) -> (usize, usize, us
         let config = EngineConfig {
             background_compaction: true,
             l0_after_installs,
+            level_base_bytes: 1 << 20,
+            sst_bytes: 64 << 10,
             ..config(16 * 1024)
         };
         let (db, _) = Engine::open(env.clone(), config).await.unwrap();
@@ -3661,6 +3664,10 @@ fn level_0_under_installs(l0_after_installs: Option<usize>) -> (usize, usize, us
 /// A store that is filled by installs merges its level 0, though its flusher flushes nothing: each
 /// install puts two tables there, the memtable that it flushed and its own. The level is never longer
 /// than the number that asks for a round and what one install adds. Without the number it keeps them all.
+///
+/// That holds where no deeper level is over its limit, as here. A round takes the level that is furthest
+/// over its own, so level 0 waits while a deeper one is further over: with the 8 KiB of [`config`] for
+/// level 1, which this store exceeds a dozen times, level 0 grew to 20 tables where 8 ask for a round.
 // D-NNN
 #[test]
 fn level_0_is_merged_after_installs_too() {

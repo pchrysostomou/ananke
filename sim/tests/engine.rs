@@ -704,17 +704,18 @@ fn a_walk_over_a_range_is_that_part_of_the_whole_walk() {
 const ORDER: &str = "SSTable writes must be added in internal-key order";
 
 /// Three wrong bounds beside it. A walk that leaves out a table whose last key is the first that it
-/// asks for misses that key, and one that enters a table at its last key gives what the table holds
-/// before that too late: the walks of a recovery say so in their own words. The read of one
-/// key that leaves out the table of level 0 whose last key it is answers with an older write or
-/// with none: the reads beside the writers hear of it, and so does the read of every key after a
-/// recovery.
+/// asks for misses that key: the walks of a recovery say so in their own words. One that enters a
+/// table at its last key gives what the table holds before that too late. A copy of a span is such a
+/// walk, and the table writer refuses what comes out of order, on every seed of this test before a
+/// recovery's walk could say it. The read of one key that leaves out the table of level 0 whose last
+/// key it is answers with an older write or with none: the reads beside the writers hear of it, and
+/// so does the read of every key after a recovery.
 // D-NNN
 #[test]
 fn a_read_with_a_wrong_bound_of_a_table_is_caught() {
     for (walk_variant, words) in [
         (WalkVariant::LeavesOutLastKey, ["a walk from "].as_slice()),
-        (WalkVariant::EntersAtLastKey, &["a walk from "]),
+        (WalkVariant::EntersAtLastKey, &["a walk from ", ORDER]),
         (
             WalkVariant::GetLeavesOutLastKey,
             &["live read of ", ", key "],
