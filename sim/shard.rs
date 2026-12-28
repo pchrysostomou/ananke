@@ -414,6 +414,11 @@ pub struct Schedule {
     /// (D-113 §5). `None` in every schedule [`Schedule::draw`] draws, so no run of the sweep
     /// has one; a test sets it.
     pub clients_held_off: Option<Duration>,
+    /// Whether an operator adds the node that a move brings as it did before D-277: it does not read the
+    /// node's record first, and its command names no count. False in every schedule that is drawn. A pin
+    /// whose seed was found before then sets it.
+    // D-277
+    pub registers_uncounted: bool,
 }
 
 impl Schedule {
@@ -626,6 +631,7 @@ impl Schedule {
             drifts,
             skews,
             clients_held_off: None,
+            registers_uncounted: false,
         }
     }
 
@@ -2288,7 +2294,7 @@ fn run_watched(
                     moves::operate(
                         inner,
                         i as u64,
-                        schedule.moves[i],
+                        (schedule.moves[i], schedule.registers_uncounted),
                         range_variants,
                         until,
                         heal,

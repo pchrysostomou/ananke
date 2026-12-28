@@ -30,6 +30,10 @@ use ananke_shard::movement::{MoveDriver, MoveStart, PATIENCE};
 use super::*;
 use crate::raft::Unheld;
 
+mod uncounted;
+
+use uncounted::Connection;
+
 /// The admin number that drawn move `i` binds, `MOVE_ADMIN + i`: past every action's number, and
 /// short of the restart arm's.
 const MOVE_ADMIN: u64 = 50;
@@ -261,11 +265,12 @@ impl Fate {
 }
 
 /// The operator of drawn move `i`. It stops at `until`, the end of the driver's time on its clock,
-/// on which the last fault heals at `heal`.
+/// on which the last fault heals at `heal`. `uncounted` says that it adds a node as before D-277
+/// ([`Schedule::registers_uncounted`]).
 pub(super) async fn operate<E: Environment>(
     env: E,
     i: u64,
-    drawn: Move,
+    (drawn, uncounted): (Move, bool),
     variants: RangeVariants,
     until: Instant,
     heal: Instant,
@@ -273,7 +278,7 @@ pub(super) async fn operate<E: Environment>(
 ) {
     let mut fate = Fate::of(drawn, false);
     let mut looked = drawn.key;
-    let mut driver = match bound(&env, i, variants).await {
+    let mut driver = match Connection::open(&env, i, variants, uncounted).await {
         Ok(driver) => driver,
         Err(why) => {
             fate.last = Last::Failed(why.to_string());
@@ -346,7 +351,7 @@ struct LeftHalf {
 async fn split_first<E: Environment>(
     env: &E,
     i: u64,
-    driver: &mut MoveDriver<E>,
+    driver: &mut Connection<E>,
     (drawn, pick): (&Move, u64),
     (until, heal): (Instant, Instant),
     looked: &mut u64,
@@ -418,33 +423,13 @@ async fn split_first<E: Environment>(
     }))
 }
 
-/// The connection of drawn move `i`'s operator.
-async fn bound<E: Environment>(
-    env: &E,
-    i: u64,
-    variants: RangeVariants,
-) -> io::Result<MoveDriver<E>> {
-    let roots = (1..=BOOTSTRAP)
-        .map(|id| (ServerId(id), server_addr(id)))
-        .collect();
-    let driver = MoveDriver::bind(
-        env.clone(),
-        admin_addr(MOVE_ADMIN + i),
-        OPERATOR | (i + 1),
-        roots,
-        ANSWER,
-    )
-    .await?;
-    Ok(driver.with_variants(variants))
-}
-
 /// Makes the move of `fate`: the drawn one, or the second of a [`Kind::Back`], which `back` names
 /// by the draw of the voter that goes and the node that comes. `looked` is a key of the range, and
 /// `left` is that range once a split that was asked for has taken effect. The node that comes to
 /// `left` is registered already.
 async fn carry_out<E: Environment>(
     env: &E,
-    driver: &mut MoveDriver<E>,
+    driver: &mut Connection<E>,
     until: Instant,
     stats: &Driver,
     looked: &mut u64,
