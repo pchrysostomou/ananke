@@ -52435,7 +52435,7 @@ times what it did, for three runs a seed in the place of two. All rows are divid
 
 ---
 
-## D-NNN — The checks on a merge are read a second time, check 15 is asked of the runs of splits and merges, and the runs of merges join the determinism test (SHARD.md §8, §10, §12, RAFT.md §5; Stage E; after D-046, D-106, D-168, D-244, D-256, D-261, D-271, D-272 and D-276)
+## D-NNN — The checks on a merge are read a second time, check 15 is asked of the runs of splits and merges, and the runs of merges join the determinism test (SHARD.md §8, §10, §12, RAFT.md §5; Stage E; after D-046, D-106, D-158, D-168, D-244, D-256, D-261, D-271, D-272 and D-276)
 
 **Decided 2026-12-28** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
@@ -52500,8 +52500,8 @@ every seed, so the test prints its count and asserts that the two forms agree.
 **Check 22's clause on a leader's first entry.** §10 and §12 said that `ChangeWhileFrozen` trips both clauses of
 check 22. It cannot. It lifts the range layer's refusal on a range that merges or is frozen. The refusal before a leader
 has applied an entry of its own term stands in the core, for every caller, and nothing lifted it. So no run of any stage
-had tripped the clause. `ChangeBeforeFirstApply` is a variant of the core that lifts this and nothing else. No build ever
-did so.
+had tripped the clause. `ChangeBeforeFirstApply` is a variant of the core that lifts this and nothing else. The core was
+so before D-158, which had one directed test of it and no variant.
 
 In `merge/early.rs` an operator asks a server for a change of voters as soon as it is elected, while nothing of its term
 can commit. In one shape the range is a plain one. In the other it has been frozen, and the new leader has the freeze in

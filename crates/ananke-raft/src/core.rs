@@ -346,9 +346,9 @@ pub enum Variant {
     // D-279: the answers that wait count before an office ends.
     WaitingAnswersDoNotCount,
     /// A leader takes a change of voters before it has applied an entry of its own term. Its log can
-    /// hold what it does not know of yet, as the freeze of its range for a merge (SHARD.md §6). No
-    /// build did so: the fault is there for the check that names it.
-    // D-NNN: a change waits for the first entry of the leader's own term.
+    /// hold what it does not know of yet, as the freeze of its range for a merge (SHARD.md §6). The
+    /// core was so before D-158.
+    // D-158: a change waits for the first entry of the leader's own term. D-NNN: the variant.
     ChangeBeforeFirstApply,
 }
 
