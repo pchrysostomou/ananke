@@ -961,7 +961,7 @@ fn a_leader_whose_apply_or_flusher_fails_stops_and_another_leads() {
         (LeaderRefused::ApplyReads, Some("the disk refused the read")),
     ] {
         let applies = matches!(what, LeaderRefused::ApplyWrites | LeaderRefused::ApplyReads);
-        let (mut longest, mut asked) = (Duration::ZERO, 0);
+        let (mut longest, mut asked, mut unanswered) = (Duration::ZERO, 0, 0);
         for seed in 0..20 {
             let of = format!("seed {seed}, {what:?}");
             let right = leader_refused(seed, what, false);
@@ -990,10 +990,16 @@ fn a_leader_whose_apply_or_flusher_fails_stops_and_another_leads() {
             let later = usize::from(what == LeaderRefused::ApplyWrites);
             assert_eq!(old.errors.len(), later, "{of}");
             // The engine without a flusher still takes writes, and the server that applies nothing
-            // answers nobody.
-            assert_eq!(old.left > 0, applies, "{of}");
+            // answers nobody. Where a command has ended that server, the others do, and how many
+            // answers come before the run ends is the seed's.
+            let reads = what == LeaderRefused::ApplyReads;
+            assert!(later > 0 || (old.left > 0) == reads, "{of}: {}", old.left);
+            unanswered += usize::from(old.left > 0);
         }
-        println!("{what:?}: another server led after {longest:?} at the latest, {asked} commands");
+        println!(
+            "{what:?}: another server led after {longest:?} at the latest, {asked} commands; the \
+             server as it was left commands without an answer on {unanswered} of 20 seeds"
+        );
     }
 }
 
