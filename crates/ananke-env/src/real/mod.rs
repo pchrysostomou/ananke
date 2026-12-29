@@ -15,6 +15,7 @@ mod clock;
 mod fs;
 mod net;
 mod rng;
+mod watch;
 
 use std::future::Future;
 use std::io::Write;
@@ -30,6 +31,8 @@ pub use self::clock::RealClock;
 pub use self::fs::{RealFile, RealFs};
 pub use self::net::{RealNet, RealSocket, SEND_QUEUE_LEN};
 pub use self::rng::RealRng;
+pub use self::watch::Watch;
+use self::watch::{Runs, Watcher, measured, watched};
 use crate::task::TaskControl;
 use crate::{Clock, Decision, Environment, TaskHandle, TaskId, TraceEvent};
 
@@ -44,7 +47,7 @@ pub struct RealEnv {
 }
 
 struct Inner {
-    handle: Handle,
+    runs: Runs,
     clock: RealClock,
     fs: RealFs,
     net: RealNet,
@@ -56,7 +59,7 @@ impl RealEnv {
     /// Builds a multi-threaded tokio runtime, runs `f` on it to completion, then shuts
     /// the runtime down. Tasks still running at that point are cancelled.
     ///
-    /// This is how `ananke-server` starts. A panic escaping an environment task
+    /// This is how `ananke-server echo` starts. A panic escaping an environment task
     /// aborts the process, including if its destructor panics during shutdown.
     ///
     /// # Panics
@@ -75,16 +78,60 @@ impl RealEnv {
         runtime.block_on(f(env))
     }
 
+    /// Runs `f` and every task of the environment on the calling thread, and returns when `f` has ended.
+    /// This is how a node runs. Its tasks count on an order of events that the simulator can draw, and
+    /// the simulator lets one task run at a time (D-110, D-114, D-251, D-261, D-298).
+    ///
+    /// A second thread watches, and does nothing else. It ends the process, with the exit code of `watch`
+    /// and a line on the standard error output, where a call to the disk has not returned in time. A step
+    /// that holds the one thread for long is traced ([`TraceEvent::LongStep`]).
+    ///
+    /// Tasks that still run when `f` has ended are cancelled. Calls to the disk that are open then are not
+    /// waited for, as they are by [`run`](Self::run): one that hangs would keep the program for good. What
+    /// they were to write is written or not, as after a kill.
+    ///
+    /// # Panics
+    ///
+    /// If called from inside a tokio runtime, or if the runtime or the second thread cannot be started.
+    // D-298
+    pub fn run_on_one_thread<F, Fut>(watch: Watch, f: F) -> Fut::Output
+    where
+        F: FnOnce(RealEnv) -> Fut,
+        Fut: Future,
+    {
+        // Before the runtime, so that it is dropped after it: a panic in `f` drops the runtime, which waits
+        // for the open calls, and then the watch has to go on.
+        let (watcher, _over) = Watcher::start(watch);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime");
+        let env = RealEnv::on(Runs {
+            handle: runtime.handle().clone(),
+            watcher: Some(watcher.clone()),
+        });
+        let output = runtime.block_on(watched(Some(watcher), "main", f(env)));
+        runtime.shutdown_background();
+        output
+    }
+
     /// Wraps an existing runtime handle. The runtime must have its time driver enabled.
     /// The clock's epoch is the moment of this call. A panic escaping a task spawned
     /// through this environment aborts the embedding process as well.
     #[must_use]
     pub fn from_handle(handle: Handle) -> RealEnv {
+        RealEnv::on(Runs {
+            handle,
+            watcher: None,
+        })
+    }
+
+    fn on(runs: Runs) -> RealEnv {
         RealEnv {
             inner: Arc::new(Inner {
-                fs: RealFs::new(handle.clone()),
-                net: RealNet::new(handle.clone()),
-                handle,
+                fs: RealFs::new(runs.clone()),
+                net: RealNet::new(runs.clone()),
+                runs,
                 clock: RealClock::new(),
                 rng: RealRng,
                 next_task: AtomicU64::new(1),
@@ -142,10 +189,11 @@ impl Environment for RealEnv {
             f.await;
             env.trace(TraceEvent::TaskCompleted { task: id });
         };
-        let join = self.inner.handle.spawn(RealTaskBody {
+        let join = self.inner.runs.handle.spawn(RealTaskBody {
             id,
             name,
             future: Some(Box::pin(body)),
+            watcher: self.inner.runs.watcher.clone(),
         });
         TaskHandle::new(id, name, Box::new(RealTask(join)))
     }
@@ -178,14 +226,18 @@ struct RealTaskBody<F> {
     id: TaskId,
     name: &'static str,
     future: Option<Pin<Box<F>>>,
+    watcher: Option<Arc<Watcher>>,
 }
 
 impl<F: Future<Output = ()>> Future for RealTaskBody<F> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        at_task_boundary(self.id, self.name, || {
-            self.future.as_mut().expect("a live task").as_mut().poll(cx)
+        let task = &mut *self;
+        at_task_boundary(task.id, task.name, || {
+            measured(task.watcher.as_deref(), task.name, || {
+                task.future.as_mut().expect("a live task").as_mut().poll(cx)
+            })
         })
     }
 }

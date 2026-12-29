@@ -19,11 +19,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use super::emit;
+use super::watch::Runs;
 use crate::{DropReason, MAX_FRAME_LEN, MessageId, Network, Socket, TraceEvent};
 
 /// Frames queued per destination before the oldest is dropped.
@@ -37,15 +37,15 @@ const RECONNECT_MAX: Duration = Duration::from_secs(2);
 /// Real sockets over TCP.
 #[derive(Clone, Debug)]
 pub struct RealNet {
-    handle: Handle,
+    runs: Runs,
     /// Message ids, unique within this environment across every socket.
     next_message: Arc<AtomicU64>,
 }
 
 impl RealNet {
-    pub(super) fn new(handle: Handle) -> Self {
+    pub(super) fn new(runs: Runs) -> Self {
         Self {
-            handle,
+            runs,
             next_message: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -55,16 +55,16 @@ impl Network for RealNet {
     type Socket = RealSocket;
 
     fn bind(&self, addr: SocketAddr) -> impl Future<Output = io::Result<RealSocket>> + Send {
-        let handle = self.handle.clone();
+        let runs = self.runs.clone();
         let next_message = self.next_message.clone();
         async move {
             let listener = TcpListener::bind(addr).await?;
             let local = listener.local_addr()?;
             let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE_LEN);
-            let accept = handle.spawn(accept_loop(listener, local, inbound_tx, handle.clone()));
+            let accept = runs.spawn(accept_loop(listener, local, inbound_tx, runs.clone()));
             Ok(RealSocket {
                 inner: Arc::new(SocketInner {
-                    handle,
+                    runs,
                     local,
                     next_message,
                     inbound: tokio::sync::Mutex::new(inbound_rx),
@@ -84,7 +84,7 @@ pub struct RealSocket {
 }
 
 struct SocketInner {
-    handle: Handle,
+    runs: Runs,
     local: SocketAddr,
     next_message: Arc<AtomicU64>,
     inbound: tokio::sync::Mutex<mpsc::Receiver<(SocketAddr, Bytes)>>,
@@ -189,7 +189,7 @@ impl SocketInner {
             let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
             let peer = peers.entry(to).or_insert_with(|| {
                 let queue = Arc::new(SendQueue::default());
-                let task = self.handle.spawn(peer_loop(self.local, to, queue.clone()));
+                let task = self.runs.spawn(peer_loop(self.local, to, queue.clone()));
                 Peer { queue, task }
             });
             peer.queue.clone()
@@ -250,12 +250,12 @@ async fn accept_loop(
     listener: TcpListener,
     local: SocketAddr,
     inbound: mpsc::Sender<(SocketAddr, Bytes)>,
-    handle: Handle,
+    runs: Runs,
 ) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                handle.spawn(reader_loop(stream, local, inbound.clone()));
+                runs.spawn(reader_loop(stream, local, inbound.clone()));
             }
             // Transient failures such as running out of descriptors: back off briefly.
             Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
