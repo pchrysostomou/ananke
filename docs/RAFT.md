@@ -1138,10 +1138,10 @@ waits in the inbox for the next:
   D-076). What the node cannot serve fails it rather than being counted and dropped: a
   snapshot action a core asks for while the `snapshot` task keyed by range and follower
   is another slice's, and a client request for a range this node does not host, are each
-  traced as a failure of the server, and a replica's registered reads are bounded, so a
-  read the step refuses cannot leave its client's address behind and a leader cannot go
-  on holding reads it can never confirm
-  (`READS_OUTSTANDING`; PROPOSED D-076, D-129). How many a node allows is a setting of its own,
+  traced as a failure of the server. So are more registered reads on a replica than its
+  bound, and no sweep passes where a read that the step refused left its client's address
+  behind, or where a leader holds reads that it can never confirm. The node itself goes on
+  (`READS_OUTSTANDING`; PROPOSED D-076, D-129, D-291). How many a node allows is a setting of its own,
   since the load decides it (D-289). A read that is confirmed stays registered until
   its turn, and does not count against the bound (D-279). The node's bound covers what it holds because
   the task drains its queue to empty on every wake, so a bound that asked only about

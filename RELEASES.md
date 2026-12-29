@@ -81,9 +81,10 @@ These can give wrong data, each in a rare case:
 - A leader whose machine was suspended can answer a read by a lease that ran out meanwhile, and so give an old value
   ([#356](https://github.com/pchrysostomou/ananke/issues/356)). Do not suspend the machine of a running node, and do not
   pause it or take a snapshot of it where it is a virtual one.
-- A server of `ananke-raft` alone ignores one failed sync at its start, and an old copy of the data could then come back
-  over newer writes ([#435](https://github.com/pchrysostomou/ananke/issues/435)). It takes a kill between two steps, that
-  failed sync, and a loss of power, one after the other.
+- A server of `ananke-raft` alone passes over two errors of its disk at a start, and an old copy of the data can then
+  come back over newer writes ([#435](https://github.com/pchrysostomou/ananke/issues/435)). One is a failed sync, after
+  a kill between two steps and before a loss of power. The other takes less: a snapshot that has arrived whole cannot be
+  listed once, the server goes on with its older store, and a later start puts the snapshot over what was written since.
 - `ananke-storage`, on a disk that says that it has synced and has not: a loss of power can take an acknowledged write, and
   the open does not report it ([#61](https://github.com/pchrysostomou/ananke/issues/61)). It was seen once, in 30,000 runs
   of September.
@@ -91,15 +92,16 @@ These can give wrong data, each in a rare case:
 These can keep a range, or a server, from answering. None of them deletes what was written. But where two of three stores
 are lost, a write that only those two had is gone with them, so keep the damaged disks:
 
-- A server whose apply fails stays leader and applies nothing
-  ([#432](https://github.com/pchrysostomou/ananke/issues/432)).
+- A server goes on leading after an apply that fails, and answers no more. On a node with ranges this holds for that one
+  range ([#432](https://github.com/pchrysostomou/ananke/issues/432)).
 - A leader whose only follower that could confirm a read is down answers no read until that one is back, and keeps those
   that come, however many they are. Once more of one range wait than your program's setting `reads_outstanding` allows,
   its server says in its trace that it has failed, and goes on all the same
   ([#448](https://github.com/pchrysostomou/ananke/issues/448)).
-- A store that was lost and filled again never votes again
+- A store that its server finds damaged at a start is filled again from the others, and never votes again
   ([#457](https://github.com/pchrysostomou/ananke/issues/457)). In a cluster of three nodes each range then needs both
-  others: while one of them is away, it has no leader or answers no read.
+  others: while one of them is away, it has no leader or answers no read. A server on an empty disk is not this case: it
+  does vote (#43, above).
 - With the stores of two of the first three nodes lost, no client can look up a range
   ([#426](https://github.com/pchrysostomou/ananke/issues/426)).
 - A range with no leader, two of whose three replicas have lost their data, cannot be moved or repaired

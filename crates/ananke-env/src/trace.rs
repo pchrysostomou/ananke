@@ -907,8 +907,10 @@ pub enum TraceEvent {
         /// The range this refused replica holds.
         range: u64,
     },
-    /// A Raft server stopped on an I/O error after starting. The simulator raises no
-    /// I/O error of its own, so under simulation this is an engine bug.
+    /// A Raft server says that it has failed after its start. After an append that fails it
+    /// stops. After an apply that fails (ananke#432), and above its bound on the reads that wait
+    /// (D-291), it goes on. The simulator raises an I/O error only where a test asks its disk to
+    /// refuse an operation.
     RaftServerFailed {
         /// The server.
         server: u64,

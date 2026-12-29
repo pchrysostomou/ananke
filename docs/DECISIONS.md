@@ -53482,16 +53482,17 @@ D-129). The run that ananke#448 cites shows it as well. With the follower down f
 
 **What is so.** A leader whose only follower that could confirm a read is down answers no read until that one is back,
 and keeps those that come, without a bound. The notes, the issue and the documentation of
-`ServerConfig::reads_outstanding` say it now. Where a comment in the simulator has a node that stops itself at too many
-reads, this event is meant.
+`ServerConfig::reads_outstanding` and of the event say it now. Where a comment in the simulator has a node that stops
+itself at too many reads, this event is meant.
 
 **What else changes in the notes.** Two faults turned up after they had been approved, by reading for a program that
 runs real nodes, and one was told too widely.
-- A store that was lost and filled again never votes again (D-035). What this costs a cluster of three nodes stood in no
-  list (ananke#457).
+- A store that its server found damaged and that was filled again never votes again (D-035). What this costs a cluster
+  of three nodes stood in no list (ananke#457).
 - The engine's queue of full memtables has no bound (ananke#456).
 - The sync that a start ignores (ananke#435) is one of `install/`, where a server of `ananke-raft` alone stages a
-  snapshot. A node with ranges stages elsewhere and does not have this fault.
+  snapshot. A node with ranges stages elsewhere and does not have this fault. The same start takes a failed listing of
+  `install/` for an empty one, with the same harm. The notes name both.
 
 **No behaviour changes, and no test.** What a server should do at that bound is the matter of ananke#448.
 
