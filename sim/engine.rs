@@ -3508,6 +3508,65 @@ mod tests {
         }
     }
 
+    /// Seed 4318 of the seeks' sweep. An open falls back to manifest 1, which lists no table. The rest of
+    /// the log starts with segment 10, whose first record is rotted: the open cuts it there and begins
+    /// again at record 1 in segment 13. The cut's sync is lost. So the next crash brings segment 10
+    /// back, the log stops at its first record once more, and records 1 to 21 behind it are gone.
+    ///
+    /// The check looked for them from the number on that segment 10 had begun with, and called the
+    /// loss a fault of the engine.
+    // D-282
+    #[test]
+    fn seed_4318_a_cut_that_a_crash_undoes_explains_the_records_written_since() {
+        let report = run_with(4318, Schedule::seek(), Variant::Correct);
+        let events: Vec<&TraceEvent> = report.records.iter().map(|record| &record.event).collect();
+        let cuts: Vec<usize> = (0..events.len())
+            .filter(|&at| {
+                matches!(
+                    events[at],
+                    TraceEvent::WalTruncated {
+                        segment: 10,
+                        len: 0
+                    }
+                )
+            })
+            .collect();
+        let &[first, second, ..] = cuts.as_slice() else {
+            panic!(
+                "segment 10 is cut at its start {} times: re-audit the pin",
+                cuts.len()
+            );
+        };
+        let path = wal::segment_path(Path::new(DIR), 10);
+        let lost = matches!(events[first - 1], TraceEvent::FsyncLost { path: of } if *of == path);
+        let between = &events[first..second];
+        let begun = between.iter().any(|event| {
+            matches!(
+                event,
+                TraceEvent::WalSegmentOpened {
+                    segment: 13,
+                    first: 1
+                }
+            )
+        });
+        let synced = between.iter().any(|event| {
+            matches!(
+                event,
+                TraceEvent::WalSynced {
+                    segment: 13,
+                    first: 1,
+                    up_to: 21
+                }
+            )
+        });
+        assert!(
+            lost && begun && synced,
+            "the first cut's sync lost: {lost}, the log begun again at 1: {begun}, synced through 21: \
+             {synced}. Re-audit the pin (CONTRIBUTING.md)"
+        );
+        report.check().unwrap_or_else(|why| panic!("{why}"));
+    }
+
     /// Seed 4832 of the walks over ranges. A crash comes between the last write of manifest 22 and the
     /// event that reports it, and `CURRENT` rots in it. The open finds 22 whole and uses it, as it
     /// should. In the next crash 22 rots too, and the open falls back to 21. Table 29 stood in 22 alone
