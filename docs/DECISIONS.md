@@ -53548,6 +53548,66 @@ the bridge. The digests of the sweeps' traces are the same before and after, 1,8
 ([52583578930](https://github.com/pchrysostomou/ananke/actions/runs/52583578930) and
 [52583614322](https://github.com/pchrysostomou/ananke/actions/runs/52583614322)).
 
+## D-299 — `ananke-server node` runs a node from a file, and each way in which it ends has an exit code of its own (`crates/ananke-server`; follows D-292 and D-298)
+
+**Decided 2026-12-29.**
+
+**What was missing.** `ananke_shard::server::run` was called by the simulator alone. Nothing read a configuration, looked at
+the data directory, wrote a log or said why it ended.
+
+**Decision.** `ananke-server node --config FILE`. `crates/ananke-server/node.toml` is the sample: each key with what it is for
+and its default, and the exit codes. A test reads it.
+- *The settings.* `Settings::server_config` makes the `ServerConfig`, and the sweeps can call it too. Nine numbers can be
+  changed, each with bounds and the reason for its default. An election waits for one to two seconds, ten times as long as in
+  the simulator, since a table is made in one step and nobody hears from a leader meanwhile. The memtable has 4 MiB instead of
+  64 for the same reason. The other times keep their proportion to the election.
+- *An error names the line and the key.* A key that nobody knows is one, since a misspelt one would leave a default in force
+  and say nothing.
+- *The data directory has to exist.* A disk that is not mounted looks like a directory that is missing, so the node does not
+  make it. In it are a lock, the engine in `engine/`, and the ballast: 512 MiB that hold nothing, for an operator to delete when
+  the disk is full. A compaction writes its result before it deletes what it has read, up to 256 MiB of the engine's first
+  level and more, and the ballast is twice that. Where there is no room for it the node goes on without.
+- *The store and the file have to agree.* The founding writes a digest of the nodes, their addresses and the three founders.
+  Each later start compares it with the file and ends where they differ. *A store that a re-seed made is not compared:* it has
+  no digest until range 0 is back. That ends when a node knows who it is (step 4 of D-292).
+- *A call to the disk may take 20 s,* then D-298's watch ends the process. CockroachDB does the same by default
+  ([`storage.max_sync_duration`](https://www.cockroachlabs.com/docs/stable/cluster-settings), 20 s, and its switch for the end).
+- *Local addresses only,* unless the file says `insecure_network = true`. Then each start says what that means.
+- *A key has up to 4 KiB and a value up to 128 KiB* (ananke#454). An append has up to 64 entries and nothing cuts it by its
+  bytes, and a message above 16 MiB is never sent. 64 of the largest writes are 8.3 MiB. In a compare-and-set both values count
+  together, since with 128 KiB each they would be 16.3 MiB. The node refuses a larger write before any replica sees it, with
+  `TooLarge`. That answer is final: every node gives it. Both are constants and no settings, since an append that one node
+  sends has to fit at every other.
+- *The log* has a line for each event that an operator needs, on the standard error output. A failure of the server or of the
+  flusher is an error in it. A line that cannot be written is lost, and the node goes on.
+- *Exit codes.* 10 to 14 need somebody: the file, no data directory, one in use, a full disk, another cluster. After 20 to 23 a
+  new start can help: the address, an error of the disk, a disk that hangs, anything else.
+
+**New dependencies.** `toml` with `parse` and `std` alone: it gives each key its place in the text, and brings
+`toml_parser`, `toml_datetime`, `serde_spanned` and `winnow`, and no `serde`. `rustix`, which `tempfile` had already brought into Cargo.lock:
+its `statvfs` tells the free space, and std has nothing that does.
+
+**Rejected.**
+- *`tracing-subscriber` for the log.* It keeps a registry of spans, and the program has none. Sixty lines do what is needed.
+- *To make the data directory,* or to go on without a lock.
+- *A bound on a value as a setting,* for the reason above.
+
+**How it was tested.** `tests/node.rs` starts the built program as a process and looks at its exit code and its last line, eight
+tests. The control passes, 151 tests of `ananke-server` and `ananke-env`
+([52586545517](https://github.com/pchrysostomou/ananke/actions/runs/52586545517)). Then each check was taken out or bent, and
+each test failed for that (the same run and [52587910608](https://github.com/pchrysostomou/ananke/actions/runs/52587910608)):
+- *The store is not compared, or every store is refused:* the node goes on where it has to end with 14, and one with its own
+  file does not open its store within a minute.
+- *The lock is given to everybody:* the second process ends with 20, since the address is taken, and not with 12.
+- *No look at the free space, no word on a key that nobody knows, any address taken:* the node runs where it has to end.
+- *Two exit codes exchanged,* for the watch, the address and the missing directory: 23, 21 and 21 in place of 22, 20 and 11.
+- *A value that is too large is let through:* `NotLeader` in place of `TooLarge`. *The two values of a compare-and-set are not
+  counted together:* the test of the bounds fails.
+- *A short ballast,* 1.5 MiB in place of 2; *a line counted from 0;* a failure of the flusher at the level of a detail; a sample
+  file with another default than the program's.
+- Three of these runs were ended by hand. The tests had ended, but a node that they had left behind held the run open. They kill
+  every node that they start now.
+
 ---
 
-_Next entry: D-299. Add one before implementing anything not covered above._
+_Next entry: D-300. Add one before implementing anything not covered above._
