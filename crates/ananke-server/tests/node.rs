@@ -114,12 +114,12 @@ fn end(child: &mut Running) -> Option<i32> {
     code.and_then(|code| code.code())
 }
 
-fn size(path: &Path) -> u64 {
+/// The size of the file at `path`, if there is one.
+fn size(path: &Path) -> Option<u64> {
     RealEnv::run(|env| async move {
-        let file = env.fs().open(path, OpenOptions::new().read(true)).await?;
-        file.size().await
+        let file = env.fs().open(path, OpenOptions::new().read(true)).await;
+        Some(file.ok()?.size().await.expect("a size"))
     })
-    .expect("a size")
 }
 
 /// The node says it before it looks at its store.
@@ -177,14 +177,13 @@ fn a_store_that_another_cluster_founded_is_refused() {
     node.run_until(OPENED);
 }
 
-/// Where there is no room for a ballast the node goes on without one, since its operator may have just
-/// deleted it to get the room.
+/// Where there is no room for a ballast the node goes on with what is there.
 #[test]
 fn a_ballast_is_made_where_there_is_room_for_it() {
     let mut node = Node::new();
     node.file("ballast_mib = 2", &node.ports);
     node.run_until(OPENED);
-    assert_eq!(size(&node.at("data/ballast")), 2 << 20);
+    assert_eq!(size(&node.at("data/ballast")), Some(2 << 20));
     node.kill();
     // Twice what is free above min_free_mib, so that it does not matter what else writes meanwhile.
     let data = node.at("data");
@@ -197,7 +196,28 @@ fn a_ballast_is_made_where_there_is_room_for_it() {
     wait("the node goes on", || {
         node.log().matches(OPENED).count() == 2
     });
-    assert_eq!(size(&node.at("data/ballast")), 2 << 20);
+    assert_eq!(size(&node.at("data/ballast")), Some(2 << 20));
+}
+
+/// Its operator has deleted it to get the room, so the next start must not take the room again.
+#[test]
+fn a_ballast_that_was_deleted_comes_back_only_when_somebody_asks_for_it() {
+    let mut node = Node::new();
+    let ballast = node.at("data/ballast");
+    node.file("ballast_mib = 2", &node.ports);
+    node.run_until(OPENED);
+    assert_eq!(size(&ballast), Some(2 << 20));
+    node.kill();
+    RealEnv::run(|env| async move { env.fs().remove_file(&ballast).await }).expect("deleted");
+    node.run_until(OPENED);
+    let ballast = node.at("data/ballast");
+    assert_eq!(size(&ballast), None);
+    let log = node.log();
+    assert!(log.contains("make an empty file named ballast"), "{log}");
+    node.kill();
+    write(&ballast, String::new());
+    node.run_until(OPENED);
+    assert_eq!(size(&ballast), Some(2 << 20));
 }
 
 #[test]

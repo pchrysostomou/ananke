@@ -51,7 +51,9 @@ data = "data-1"
 #snapshot_cap = 2
 
 # The size of the file "ballast" in the data directory, in MiB. It holds nothing. Delete it when the disk is
-# full, and start the node again. The node makes it at a start where there is room. 0 makes none.
+# full, and start the node again. The node makes it at its first start and not again by itself, so that the
+# room stays free. To have one again, make an empty file with that name and start the node: it fills a file
+# that is there, once there is room. 0 makes none.
 #ballast_mib = 512
 
 # How much has to be free on the disk for the node to start, in MiB.

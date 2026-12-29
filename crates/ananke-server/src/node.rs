@@ -150,18 +150,18 @@ async fn take(env: &RealEnv, file: &NodeFile) -> Result<Lock, Ended> {
             format!("the data directory {at} cannot be used: {error}"),
         ),
     };
-    if let Err(error) = env.fs().read_dir(data).await {
-        return Err(match error.kind() {
-            ErrorKind::NotFound => {
-                let reason = format!(
-                    "the data directory {at} is not there. Is its disk mounted? For a new node make the \
-                     directory by hand"
-                );
-                (Exit::NoData, reason)
-            }
-            _ => unusable(error),
-        });
-    }
+    let held = env.fs().read_dir(data).await;
+    let held = held.map_err(|error| match error.kind() {
+        ErrorKind::NotFound => {
+            let reason = format!(
+                "the data directory {at} is not there. Is its disk mounted? For a new node make the \
+                 directory by hand"
+            );
+            (Exit::NoData, reason)
+        }
+        _ => unusable(error),
+    })?;
+    let holds = |path: &Path| held.iter().any(|held| held.file_name() == path.file_name());
     let lock = env.fs().lock(&data.join("LOCK")).await.map_err(unusable)?;
     let Some(lock) = lock else {
         return Err((
@@ -180,23 +180,35 @@ async fn take(env: &RealEnv, file: &NodeFile) -> Result<Lock, Ended> {
         );
         return Err((Exit::DiskFull, reason));
     }
-    ballast(env, data, file.ballast_mib << 20, free - least)
-        .await
-        .map_err(unusable)?;
+    let path = data.join("ballast");
+    let size = file.ballast_mib << 20;
+    // Whoever has deleted it needs the room for longer than until the next start. An empty file asks for it
+    // again, and so does one that was not finished.
+    if holds(&file.settings.engine_dir()) && !holds(&path) {
+        if size > 0 {
+            let text = format!(
+                "there is no ballast, and the node makes none again by itself. To have one, make an empty \
+                 file named ballast in {at} and start the node again"
+            );
+            say(Level::WARN, &text);
+        }
+    } else {
+        let made = ballast(env, &path, size, free - least).await;
+        made.map_err(unusable)?;
+    }
     Ok(lock)
 }
 
-/// Makes the ballast `size` bytes long, if `room` is enough for what is missing of it. An operator who has
-/// just deleted it needs the room, and then the node goes on without one.
+/// Makes the ballast at `path` `size` bytes long, if `room` is enough for what is missing of it. Else the
+/// node goes on with what is there.
 ///
 /// Its bytes are random, since a file system may keep a file of zeros in no room at all.
-async fn ballast(env: &RealEnv, data: &Path, size: u64, room: u64) -> io::Result<()> {
+async fn ballast(env: &RealEnv, path: &Path, size: u64, room: u64) -> io::Result<()> {
     if size == 0 {
         return Ok(());
     }
-    let path = data.join("ballast");
     let options = OpenOptions::new().write(true).create(true);
-    let file = env.fs().open(&path, options).await?;
+    let file = env.fs().open(path, options).await?;
     let mut held = file.size().await?;
     if size.saturating_sub(held) > room {
         let mib = size >> 20;
@@ -217,7 +229,7 @@ async fn ballast(env: &RealEnv, data: &Path, size: u64, room: u64) -> io::Result
         file.sync().await?;
         held += next;
     }
-    env.fs().sync_dir(data).await
+    env.fs().sync_dir(path.parent().unwrap_or(path)).await
 }
 
 #[cfg(test)]
