@@ -20,13 +20,15 @@ as many leaders as the others.
 SHARD.md is the design. It was written before the code, reviewed, and changed wherever a
 run showed that it was wrong. The deliverable is the sweep again: whole clusters in the
 simulator, under lost, doubled and late messages, cuts, crashes, damaged disks and
-clocks that run wrong. 26 numbered checks read what the nodes say they did, beside Phase
-2's. The code has 198 faults that can be switched on, and tests that say how each is seen.
+clocks that run wrong. 26 numbered checks read what the nodes say they did. The first
+six are those of Phase 2, asked of each range. The code has 198 faults that can be
+switched on, and tests that say how each is seen.
 
 This post is about what that sweep found. The main lines: a write that took effect
-twice, in three different ways; a merge, which has nobody to ask when things go wrong; a
-few seeds that showed what thousands before them had not; checks that were wrong
-themselves; and what it takes to run a thousand ranges in a simulator at all.
+twice, in two different ways, and a check that saw a third where there was none; a
+merge, which has nobody to ask when things go wrong; a few seeds that showed what
+thousands before them had not; checks that were wrong themselves; and what it takes to
+run a thousand ranges in a simulator at all.
 
 ## A write that took effect twice
 
@@ -146,9 +148,10 @@ The best tool against both is a second reading. For the checks on a merge there 
 plain form beside the fast one. It was written from the sentences of the design before
 the fast form's code was read, it lays the whole run out and asks the question directly,
 and both have to name the same record. They did so on 1,000 of 1,000 seeds for each of
-ten folds, after three corrections: two in the plain form, and one in the check that had
-been running all along. That one judged writes by the generation that a merge *should*
-give and not by the one that the range had (D-285).
+nine pairs of a check and a fault; the tenth can be read one way only. It took three
+corrections: two in the plain form, and one in the check that had been running all
+along. That one judged writes by the generation that a merge *should* give and not by
+the one that the range had (D-285).
 
 ## What a thousand ranges cost
 
@@ -188,12 +191,13 @@ while a node crashes or is cut off every 0.5 to 2.5 s. On a thousand seeds it co
 rest within 13.4 s of the last fault, with 72 replicas on each of five nodes and 60 on
 each of six (D-283).
 
-The run that the criterion asks for has a thousand. Ten nodes start with ten ranges, splits
-make a thousand of them, an eleventh node joins, and then one goes, under the same faults.
-Counted from the last fault, the replicas are even again after 39 to 64 s when the node has
-joined, and after 1 to 39 s when one has gone. Every node is then within 10 % of its share,
-of replicas and of leaders. One such run writes 44 to 50 million records and takes six to
-eight minutes, so CI has one and the night has 13 (D-284).
+The run that the criterion asks for has a thousand. Ten nodes start with ten ranges, and
+splits make a thousand of them. Then the faults begin: an eleventh node joins, and after
+that one goes. No clock runs wrong in this run. Counted from the last fault, the
+replicas are even again after 39 to 64 s when the node has joined, and after 1 to 39 s
+when one has gone. Every node is then within 10 % of its share, of replicas and of
+leaders. One such run writes 44 to 50 million records and takes six to eight minutes, so
+CI has one and the night has 13 (D-284).
 
 It found two things that a smaller run does not meet. A node without a vote can be the
 first to apply a split. It makes no right half, as it should, and a check asked it for one.
@@ -219,14 +223,15 @@ version comes without one (D-288).
 
 - 20 seeds of every scenario at the gate, 100 in CI, 1,000 before a merge, 10,000 in the
   night, in 28 jobs side by side.
-- The 1,000 seeds take 17 minutes on the slowest of these machines, and the 10,000 up to an
-  hour and three quarters more.
+- The 1,000 seeds take 17 minutes on the slowest of these machines but one, and the
+  thousand ranges, on a machine of their own, 20. The 10,000 take up to an hour and
+  three quarters more.
 - Two scenarios have counts of their own, set by what a seed costs: the clusters that
   the rebalancer works on, and the nodes with a thousand ranges.
 - A table compares two nights, fault by fault, since a green night says that a fault was
-  caught and not how often. Between the end of Stage D and the night of #443,
-  three of 139 shares fell by more than a fifth, and for each an entry names the change that
-  did it.
+  caught and not how often. Between the end of Stage D and the night of #443, three of
+  139 shares fell by more than a fifth, and for each an entry names the change that did
+  it.
 
 ## Phase 3 exit criteria
 

@@ -226,7 +226,7 @@ fn a_frozen_replica_that_serves_is_seen() {
         (shape.late, wrong, fault, shape.answered)
     });
     let wrong = shown.iter().filter(|(_, wrong, ..)| *wrong).count();
-    // On 914 of 1,000 seeds, where such a read fell into what was left of the lease.
+    // On some 910 of 1,000 seeds, where such a read fell into what was left of the lease.
     assert!(wrong > 0, "no client was told an overwritten value");
     println!(
         "shape (c), served all the same: {} seeds; no read that node 2 answered after node 1 had merged on {}; after \
