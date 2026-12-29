@@ -107,7 +107,7 @@ merge come the tag `v0.4.0` and `cargo publish --workspace`.
 
 **2026-12-29, the program that runs real nodes is begun (D-292).** Its plan and where it stands
 are in #459, together with the repairs of #43, #356, #435 and #457. What a release needs from
-0.5.0 on is in docs/RELEASE_CHECKLIST.md. Phase 4 (SPEC §5) comes after it.
+0.5.0 on is in docs/RELEASE_CHECKLIST.md. Phase 4 (SPEC §5) comes after the program.
 
 **2026-12-29, Phase 3 is done, and its tag and its release are the maintainer's.** D-289 goes
 through what Stage E and the phase had to show, clause by clause, and
