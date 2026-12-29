@@ -666,10 +666,14 @@
 26	shard	0.5	seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_applied_twice	4
 26	returning	0.2	a_server_that_holds_the_entry_revives_nothing	4
 26	ranges	0.1	a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_again	2
-# shard 27: 5288.8 cpu s
+# shard 27: 6788.0 cpu s
 27	thousand	3818.4	a_node_joins_a_thousand_ranges_and_one_goes_under_faults	1
 27	lease	963.5	a_leader_that_reads_by_its_lease_after_its_clock_stood_still_is_caught_on_the_node	6
+27	lease	673.3	a_read_confirmed_by_a_heartbeat_from_before_a_standstill_is_caught_on_the_node	5
+27	lease	614.7	a_read_that_misses_its_own_round_is_caught_on_the_node	6
 27	thousand	179.8	a_node_joins_a_thousand_ranges_and_one_goes	1
 27	lease	167.9	a_leader_that_reads_by_its_lease_after_its_clock_stood_still_is_caught	5
 27	cores	126.4	a_read_that_takes_the_round_under_way_is_caught	5
+27	lease	108.7	a_read_confirmed_by_a_heartbeat_from_before_a_standstill_is_caught	5
+27	lease	102.5	a_read_that_misses_its_own_round_is_caught	5
 27	thousand	32.8	a_thousand_ranges_made_by_splits_come_to_rest_on_ten_nodes	1
