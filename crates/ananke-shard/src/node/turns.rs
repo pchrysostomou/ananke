@@ -9,9 +9,10 @@
 //! So **after a take each range has up to four of its jobs that wait then done before the next
 //! take** ([`OF_A_RANGE`]). The jobs of a range keep their order among each other, and so do the
 //! takes. What comes while those jobs are done waits behind the take that stands before it, so no
-//! take waits for ever. And the first four of a range, but for a take and a job that stays behind
-//! the takes of its own range, wait for no more than one take: for the rest of the one that is on,
-//! or for the whole of the next.
+//! take waits for ever. And the first four of a range wait for no more than one take: for the rest
+//! of the one that is on, or for the whole of the next. That does not hold for a take, nor for a
+//! job that stays behind the takes of its own range, nor for a merge that stays behind the jobs of
+//! the range that it takes in, with what stands behind it in its own.
 //!
 //! Where a range has more of them, the others keep their old places: they are done before the takes
 //! that were asked for later than they. Without that limit one busy range holds up the takes of all
@@ -28,7 +29,10 @@
 //!
 //! - **`Entries`** may pass: the snapshot has them.
 //! - **`AsksForRight`** may. It says that every entry of its range before it has applied. Those
-//!   passed the take as well, before it, and a take applies nothing.
+//!   passed the take as well, before it, and a take applies nothing. It may pass the question that
+//!   the range on the right asks for a merge of its own. That merge is parked then and in no queue,
+//!   so ours cannot see it, finds the right range without its freeze and leaves the left one waiting
+//!   for a snapshot. Only a node that the coordinator's wait leaves out comes there (SHARD.md §6).
 //! - **`Merge`** may, as an entry of the left range. It may pass a take of the range on the right
 //!   too. Where the merge takes that range in, its store leaves the host's table and its core goes,
 //!   so the take finds nothing to do and nobody waits for it. Where it does not, the range is let go

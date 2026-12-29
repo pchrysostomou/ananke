@@ -52085,6 +52085,9 @@ What follows was measured with this rule alone, on the tree before D-279 (runs 5
 *Cost.* The rule's test weighs 4,073 CPU seconds in a night and its pair 416 (run 52267198481). The heaviest shard of a night
 has 14,269, 59 minutes on four cores, where it had 13,806.
 
+**Amended by D-289.** What stands behind such a merge in its own range waits with it, for as many takes. And the question of
+one range may pass that of the range on its right.
+
 ---
 
 ## D-279 — A tick that is due goes before the next read, and the answers that wait count before an office ends (RAFT.md §1 and §3, SHARD.md §4, issues #379 and #380; after D-215 and D-028)

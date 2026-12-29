@@ -607,7 +607,8 @@ groups (Q2, Q14):
   word that a replica stands still for the install that ends it. A merge stays behind the jobs of the
   range that it takes in, but for its takes. What comes while those jobs are done waits behind the
   next take. So no take waits for ever, or for the whole line of one busy range, and the first four
-  jobs of a range wait for no more than one take, but for those two orders and such a merge (D-278). One
+  jobs of a range wait for no more than one take, but for those two orders, and but for such a merge
+  with what stands behind it in its own range (D-278). One
   `snapshot` task whose streams are keyed by range and follower, with per-node caps on
   the streams received and assembled, one assembly per (range, sender), and no per-node
   cap on streams sent that would stop a leader feeding all of a range's designated
