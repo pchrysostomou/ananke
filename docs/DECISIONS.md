@@ -52621,6 +52621,24 @@ write counts for the file that is there now, and what the last crash took still 
 orders, and seed 843 is green ([52357492624](https://github.com/pchrysostomou/ananke/actions/runs/52357492624)). The check was
 so before this entry, which only moved a run onto it.
 
+**Two losses that the check could not explain.** The first night of the joined tree was red on two seeds, each of them
+one of ten thousand ([52418267681](https://github.com/pchrysostomou/ananke/actions/runs/52418267681)). In both the disk
+had failed more than once, and what the engine lost it may lose then. The check did not see why:
+- *Seed 4832 of the walks over ranges.* A crash came between the last write of manifest 22 and the event that reports
+  it, and `CURRENT` rotted. The open found 22 whole and used it. The next crash rotted 22 as well, and the open behind
+  it fell back to 21. A table that stood in 22 alone went as an orphan, and record 294 with it. The check knew what a
+  manifest lists from its event alone. Where there is none, it takes the list from the open that used the file now. From
+  then on only a fault on that file excuses an open that cannot read it.
+- *Seed 4318 of the seeks' sweep.* An open fell back to manifest 1, which lists no table. It cut the log at the start of
+  segment 10, whose first record had rotted, and began again at record 1 in another segment. The sync of the cut was
+  lost. The next crash brought segment 10 back, the log stopped there again, and records 1 to 21 behind it were gone.
+  The check looked for them from the number on that segment 10 had begun with. It takes the number that the log went on
+  with after the cut now, and only where the cut's sync was lost.
+
+Both gaps are older than this entry, which only moved runs onto them. Both seeds are pinned with what happens in them,
+and each of four breaks of the mends turns a test red
+([52430081403](https://github.com/pchrysostomou/ananke/actions/runs/52430081403)).
+
 **A check that did not end.** Under `EntersAtLastKey` a seek can answer with keys that lie before the one it was asked from.
 After a recovery the harness walks over all keys by seeks of three, each from behind the last key of the one before. On
 seed 150 that walk came by the same keys for ever and filled the machine's memory. It ends now where a seek goes back, and
