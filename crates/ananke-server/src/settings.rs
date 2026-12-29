@@ -353,6 +353,9 @@ mod tests {
     use ananke_shard::server::initial_state;
     use ananke_shard::system;
 
+    /// Where a knob's value stands.
+    type Field = fn(&mut Settings) -> &mut u64;
+
     fn addr(id: u64) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], 7_100 + u16::try_from(id).expect("small")))
     }
@@ -455,7 +458,7 @@ mod tests {
             refused(&|s| s.cluster.bootstrap[2] = ServerId(4)),
             bootstrap
         );
-        let set: [(Knob, fn(&mut Settings) -> &mut u64); 5] = [
+        let set: [(Knob, Field); 5] = [
             (ELECTION_TIMEOUT_MS, |s| &mut s.election_timeout_ms),
             (SNAPSHOT_THRESHOLD, |s| &mut s.snapshot_threshold),
             (MEMTABLE_MIB, |s| &mut s.memtable_mib),
