@@ -199,6 +199,32 @@ fn a_ballast_is_made_where_there_is_room_for_it() {
     assert_eq!(size(&node.at("data/ballast")), Some(2 << 20));
 }
 
+/// A disk that is not mounted leaves an empty directory where the data was, and the node cannot tell it from
+/// that of a new node.
+#[test]
+fn a_node_warns_each_time_that_it_founds_a_store() {
+    let mut node = Node::new();
+    let mut told = |times: usize| {
+        node.run_until(OPENED);
+        node.kill();
+        let log = node.log();
+        let warns =
+            |line: &&str| line.contains(" WARN ") && line.contains("founds a new one there");
+        assert_eq!(log.lines().filter(warns).count(), times, "{log}");
+    };
+    told(1);
+    told(1);
+    let (data, kept) = (node.at("data"), node.at("kept"));
+    RealEnv::run(|env| async move {
+        env.fs().rename(&data, &kept).await?;
+        env.fs().create_dir_all(&data).await
+    })
+    .expect("moved away");
+    node.run_until(OPENED);
+    let log = node.log();
+    assert_eq!(log.matches("founds a new one there").count(), 2, "{log}");
+}
+
 /// Its operator has deleted it to get the room, so the next start must not take the room again.
 #[test]
 fn a_ballast_that_was_deleted_comes_back_only_when_somebody_asks_for_it() {

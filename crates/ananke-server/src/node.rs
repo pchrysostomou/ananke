@@ -95,8 +95,8 @@ async fn read(env: RealEnv, path: PathBuf) -> io::Result<String> {
 
 async fn node(env: RealEnv, file: NodeFile) -> Ended {
     // Until the process ends.
-    let _lock = match take(&env, &file).await {
-        Ok(lock) => lock,
+    let (_lock, founds) = match take(&env, &file).await {
+        Ok(taken) => taken,
         Err(ended) => return ended,
     };
     let settings = &file.settings;
@@ -114,6 +114,17 @@ async fn node(env: RealEnv, file: NodeFile) -> Ended {
         Level::INFO,
         &format!("node {id} starts on {listen} with the data directory {data}"),
     );
+    // A disk that is not mounted, or that somebody has emptied, looks like this too, and nothing tells the two
+    // apart before a node knows who it is (#43). Until then its operator has to.
+    if founds {
+        let text = format!(
+            "there is no store in {data}, so node {id} founds a new one there. IF IT HAS RUN BEFORE, STOP IT \
+             NOW: its disk is not mounted, or was emptied. Such a node votes as if it had never seen \
+             anything, and writes that were done can be lost. Delete what it has just made in {data}, mount \
+             its disk and start it again"
+        );
+        say(Level::WARN, &text);
+    }
     match server::run(env, config).await {
         Ok(()) => (Exit::Other, "its socket was closed".to_owned()),
         Err(error) => (exit_of(&error), error.to_string()),
@@ -139,8 +150,9 @@ fn exit_of(error: &io::Error) -> Exit {
 }
 
 /// Takes the data directory: it is there, no other process has it, the disk has room, and the ballast is in
-/// it. The rest of the directory belongs to the engine, in a directory of its own.
-async fn take(env: &RealEnv, file: &NodeFile) -> Result<Lock, Ended> {
+/// it. The rest of the directory belongs to the engine, in a directory of its own. Beside the lock it gives
+/// whether there is none yet, so that this start founds a store.
+async fn take(env: &RealEnv, file: &NodeFile) -> Result<(Lock, bool), Ended> {
     let data = &file.settings.data;
     let at = data.display();
     let unusable = |error: io::Error| match exit_of(&error) {
@@ -180,11 +192,12 @@ async fn take(env: &RealEnv, file: &NodeFile) -> Result<Lock, Ended> {
         );
         return Err((Exit::DiskFull, reason));
     }
+    let founds = !holds(&file.settings.engine_dir());
     let path = data.join("ballast");
     let size = file.ballast_mib << 20;
     // Whoever has deleted it needs the room for longer than until the next start. An empty file asks for it
     // again, and so does one that was not finished.
-    if holds(&file.settings.engine_dir()) && !holds(&path) {
+    if !founds && !holds(&path) {
         if size > 0 {
             let text = format!(
                 "there is no ballast, and the node makes none again by itself. To have one, make an empty \
@@ -196,7 +209,7 @@ async fn take(env: &RealEnv, file: &NodeFile) -> Result<Lock, Ended> {
         let made = ballast(env, &path, size, free - least).await;
         made.map_err(unusable)?;
     }
-    Ok(lock)
+    Ok((lock, founds))
 }
 
 /// Makes the ballast at `path` `size` bytes long, if `room` is enough for what is missing of it. Else the

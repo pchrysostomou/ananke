@@ -21,8 +21,13 @@
 # The number of this node, 1 to 65535. No two nodes of a cluster have the same.
 id = 1
 
-# The directory that holds all that the node keeps. It has to exist: the node does not make it, since a disk
-# that is not mounted looks like a directory that is missing. Give each node one of its own.
+# The directory that holds all that the node keeps. It has to exist, and the node does not make it. Where the
+# data has a disk of its own, name a directory below the place where that is mounted: /disk/ananke and not
+# /disk. While the disk is not mounted the first is missing, and the node ends with 11 and says so. The second
+# is there and empty, and the node founds a new store in it, as a new node does. It cannot tell the two apart
+# yet, so it warns in its log each time that it founds a store.
+# Give each node a directory of its own, and never the one of another node. Nothing compares the number above
+# with the store yet, and a node with the memory of another one can vote twice.
 data = "data-1"
 
 # The address that the node listens on. Without it, the one that [cluster.nodes] has for this node.
@@ -33,7 +38,9 @@ data = "data-1"
 #insecure_network = false
 
 # How long a range waits for a word from its leader before it elects another one, in milliseconds. The wait
-# is drawn between this and twice as much. Every node of a cluster should have the same.
+# is drawn between this and twice as much. Give every node of a cluster the same. Where they differ, the one
+# with the smallest stands for election first. No read depends on it: the lease of a leader, for which all of
+# them would have to be the same, is off in this program.
 #election_timeout_ms = 1000
 
 # How many writes a range keeps in memory and in its log before it takes a snapshot. Each snapshot copies
@@ -68,8 +75,9 @@ data = "data-1"
 # What the log shows: error, warn, info or debug. debug shows each event of the node.
 #log = "info"
 
-# From here on the file is the same on every node of the cluster, and stays as it is. A node whose file says
-# something else than at its first start ends with 14.
+# From here on the file is the same on every node of the cluster, and stays as it is. One of the three nodes
+# that found the cluster ends with 14 where its file says something else than at its first start. On any other
+# node nothing compares it yet.
 [cluster]
 # The three nodes that found the cluster. With three nodes in all it can be left out.
 bootstrap = [1, 2, 3]
