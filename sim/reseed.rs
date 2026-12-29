@@ -92,7 +92,7 @@ use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::invariants::{Held, installs_compared};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::{READS_OUTSTANDING, ServerConfig};
+use ananke_shard::server::ServerConfig;
 use ananke_shard::snapshot::parse_version;
 use ananke_shard::variant::NodeVariants;
 use ananke_shard::{generation_dir, generation_of};
@@ -1215,7 +1215,8 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         refill_at: crate::ranges::REFILL_AT,
         merge_wait: None,
         merge_without: None,
-        reads_outstanding: READS_OUTSTANDING,
+        // D-295: the number is the scenario's to judge.
+        reads_outstanding: crate::reads::NO_BOUND,
         node,
         // D-105: no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),
@@ -1817,6 +1818,11 @@ pub(crate) fn spawn(
     node: NodeVariants,
     lose_the_store: bool,
 ) {
+    spawn_as(sim, at, server_config(id, variants, node), lose_the_store);
+}
+
+/// [`spawn`] of a server that is configured so.
+fn spawn_as(sim: &Sim, at: NodeId, config: ServerConfig, lose_the_store: bool) {
     let env = sim.env(at);
     let inner = env.clone();
     env.spawn("node", async move {
@@ -1831,7 +1837,7 @@ pub(crate) fn spawn(
                 return;
             }
         }
-        let _ = ananke_shard::server::run(inner, server_config(id, variants, node)).await;
+        let _ = ananke_shard::server::run(inner, config).await;
     });
 }
 
@@ -2270,10 +2276,9 @@ impl AfterSplit {
     // D-212
     pub fn sound(&self) -> Result<(), String> {
         let seed = self.seed;
-        if let Some((server, reason)) = self.records.iter().find_map(|record| match &record.event {
-            TraceEvent::RaftServerFailed { server, reason } => Some((*server, reason.clone())),
-            _ => None,
-        }) {
+        // D-295
+        let judged = |record: &TraceRecord| crate::reads::failed(&record.event);
+        if let Some((server, reason)) = self.records.iter().find_map(judged) {
             return Err(format!("seed {seed}: server {server} stopped: {reason}"));
         }
         if let Err(violation) = crate::raft_checks(&self.records, SERVERS, Variants::default()) {
@@ -3369,6 +3374,18 @@ pub struct ReadersHeard {
     pub unanswered: u64,
 }
 
+/// How a run of [`UnconfirmableReads`] stood at one moment.
+// D-295
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Silence {
+    /// How many records the trace had.
+    pub traced: usize,
+    /// What the readers had heard.
+    pub heard: ReadersHeard,
+    /// How many writes had been answered.
+    pub committed: u64,
+}
+
 /// One run of the leader held with both followers re-seeded and its clients reading
 /// ([`run_unconfirmable_reads`]).
 // D-129
@@ -3395,6 +3412,9 @@ pub struct UnconfirmableReads {
     pub readers: ReadersHeard,
     /// Writes the writer saw committed, at the hold's start and at the run's end.
     pub committed: (u64, u64),
+    /// The run as its second follower went, and as it was started again.
+    // D-295
+    pub silence: [Silence; 2],
     /// What the run could not build, if anything.
     pub unbuilt: Option<String>,
 }
@@ -3487,15 +3507,12 @@ impl UnconfirmableReads {
 
     /// The first failure the bound reported of the leader's replica, if it did.
     #[must_use]
-    pub fn over_the_bound(&self) -> Option<&str> {
-        let named = format!("range {READS_RANGE} holds");
+    pub fn over_the_bound(&self) -> Option<String> {
         self.records.iter().find_map(|record| match &record.event {
-            TraceEvent::RaftServerFailed { server, reason }
-                if *server == self.leader
-                    && reason.contains(&named)
-                    && reason.contains("registered reads") =>
+            TraceEvent::RaftReadsOutstanding { server, range, .. }
+                if (*server, *range) == (self.leader, READS_RANGE) =>
             {
-                Some(reason.as_str())
+                crate::reads::failed(&record.event).map(|(_, reason)| reason)
             }
             _ => None,
         })
@@ -3509,10 +3526,9 @@ impl UnconfirmableReads {
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
         let seed = self.seed;
-        if let Some((server, reason)) = self.records.iter().find_map(|record| match &record.event {
-            TraceEvent::RaftServerFailed { server, reason } => Some((*server, reason.clone())),
-            _ => None,
-        }) {
+        // D-295
+        let judged = |record: &TraceRecord| crate::reads::failed(&record.event);
+        if let Some((server, reason)) = self.records.iter().find_map(judged) {
             return Err(format!("seed {seed}: server {server} stopped: {reason}"));
         }
         if let Err(violation) = crate::raft_checks(&self.records, SERVERS, self.variants) {
@@ -3772,7 +3788,11 @@ fn until_traced(
 // D-129: a refused follower's echo of 0 counts as a quarantined one's.
 #[must_use]
 pub fn run_unconfirmable_reads_stalled(seed: u64) -> UnconfirmableReads {
-    unconfirmable_reads(seed, Variants::default(), true)
+    let asked = Asked {
+        stall: true,
+        ..Asked::plainly()
+    };
+    unconfirmable_reads(seed, Variants::default(), asked)
 }
 
 /// Holds a leader with both its followers re-seeded and its clients reading, for `seed`.
@@ -3796,11 +3816,64 @@ pub fn run_unconfirmable_reads_stalled(seed: u64) -> UnconfirmableReads {
 // D-129: a leader refuses a read it can never confirm.
 #[must_use]
 pub fn run_unconfirmable_reads(seed: u64, variants: impl Into<Variants>) -> UnconfirmableReads {
-    unconfirmable_reads(seed, variants.into(), false)
+    unconfirmable_reads(seed, variants.into(), Asked::plainly())
 }
 
-fn unconfirmable_reads(seed: u64, variants: Variants, stall: bool) -> UnconfirmableReads {
-    let node_variants = NodeVariants::correct();
+/// How long the second follower is gone in [`run_reads_above_a_setting`]: long enough for the readers, who ask again
+/// after 80 ms, to leave many more reads with the leader than it is allowed there.
+pub const READS_AWAY: Duration = Duration::from_secs(4);
+
+/// [`run_unconfirmable_reads`] with the second follower gone for [`READS_AWAY`], and servers that let no more than
+/// `setting` reads of a range wait (issue #448). The first follower is quarantined and confirms nothing. The second
+/// says nothing and counts as one that may only be slow, so every read waits for it. The leader stays in office, and
+/// writes go on.
+// D-295
+#[must_use]
+pub fn run_reads_above_a_setting(
+    seed: u64,
+    node: NodeVariants,
+    setting: usize,
+) -> UnconfirmableReads {
+    let asked = Asked {
+        away: READS_AWAY,
+        setting,
+        node,
+        ..Asked::plainly()
+    };
+    unconfirmable_reads(seed, Variants::default(), asked)
+}
+
+/// What a run asks for beside the state itself.
+// D-295
+#[derive(Clone, Copy)]
+struct Asked {
+    /// Whether the second follower's re-seed is stalled for good.
+    stall: bool,
+    /// How long the second follower is gone.
+    away: Duration,
+    /// How many reads of a range the servers let wait.
+    setting: usize,
+    node: NodeVariants,
+}
+
+impl Asked {
+    fn plainly() -> Self {
+        Self {
+            stall: false,
+            away: READS_DOWN,
+            setting: crate::reads::NO_BOUND,
+            node: NodeVariants::correct(),
+        }
+    }
+}
+
+fn unconfirmable_reads(seed: u64, variants: Variants, asked: Asked) -> UnconfirmableReads {
+    let stall = asked.stall;
+    let start = |sim: &Sim, at: NodeId, id: u64, lose_the_store: bool| {
+        let mut config = server_config(id, variants, asked.node);
+        config.reads_outstanding = asked.setting;
+        spawn_as(sim, at, config, lose_the_store);
+    };
     let mut config = config(seed);
     config.net.p_drop = 0.0;
     let mut sim = Sim::with_panic_decoder(config, &ananke_shard::frame::studio);
@@ -3808,14 +3881,7 @@ fn unconfirmable_reads(seed: u64, variants: Variants, stall: bool) -> Unconfirma
     let client = sim.add_node();
     let committed: Arc<Mutex<u64>> = Arc::default();
     for id in 1..=SERVERS {
-        spawn(
-            &sim,
-            nodes[id as usize - 1],
-            id,
-            variants,
-            node_variants,
-            false,
-        );
+        start(&sim, nodes[id as usize - 1], id, false);
     }
     {
         let env = sim.env(client);
@@ -3850,6 +3916,7 @@ fn unconfirmable_reads(seed: u64, variants: Variants, stall: bool) -> Unconfirma
         hold_at: None,
         readers: ReadersHeard::default(),
         committed: (0, 0),
+        silence: [Silence::default(); 2],
         unbuilt: None,
     };
     let unbuilt = |mut report: UnconfirmableReads, sim: &Sim, why: String| {
@@ -3871,7 +3938,7 @@ fn unconfirmable_reads(seed: u64, variants: Variants, stall: bool) -> Unconfirma
         return unbuilt(report, &sim, why);
     }
     sim.restart(at);
-    spawn(&sim, at, first, variants, node_variants, true);
+    start(&sim, at, first, true);
     let counted = |follower: u64| {
         move |record: &TraceRecord| {
             matches!(record.event, TraceEvent::RaftMatchStarted { follower: f, range, .. }
@@ -3903,13 +3970,20 @@ fn unconfirmable_reads(seed: u64, variants: Variants, stall: bool) -> Unconfirma
 
     // The second: the state's way in, through a silence D-076's bound covers.
     let at = nodes[second as usize - 1];
+    let now = |sim: &Sim| Silence {
+        traced: sim.trace_len(),
+        heard: *heard.lock().expect("the readers' tally"),
+        committed: *committed.lock().expect("the counter"),
+    };
+    let begins = now(&sim);
     sim.crash(at);
-    sim.run_for(READS_DOWN);
+    sim.run_for(asked.away);
+    report.silence = [begins, now(&sim)];
     if stall {
         sim.limit_frames(nodes[leader as usize - 1], at, READS_STALL_FRAME);
     }
     sim.restart(at);
-    spawn(&sim, at, second, variants, node_variants, true);
+    start(&sim, at, second, true);
     let second_counted = counted(second);
     let shown = |record: &TraceRecord| matches!(record.event, TraceEvent::RaftRefused { server, .. } if server == second);
     let hold_begins = if stall {

@@ -40,7 +40,7 @@
 //! | `RaftTerm` / `RaftVote` / `RaftLeader` / `RaftAppend` / `RaftTruncate` / `RaftCommit` / `RaftApply` | `log` `ananke.raft.term` / `.vote` / `.leader` / `.append` / `.truncate` / `.commit` / `.apply` |
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
-//! | `RaftReadsOutstanding`                     | `log` `ananke.raft.reads-outstanding`           |
+//! | `RaftReadsOutstanding` / `RaftReadsFull` | `log` `ananke.raft.reads-outstanding` / `.reads-full` |
 //! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
 //! | `RaftHandOver` / `RaftHandOverEnded` | `log` `ananke.raft.hand-over` / `.hand-over-ended` |
@@ -1170,6 +1170,19 @@ fn convert(
                 ("server", int(*server)),
                 ("range", int(*range)),
                 ("outstanding", int(*outstanding)),
+            ])),
+        ),
+        // D-295: a server above its setting refuses a read and goes on.
+        TraceEvent::RaftReadsFull {
+            server,
+            range,
+            waiting,
+        } => log(
+            "ananke.raft.reads-full",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("waiting", int(*waiting)),
             ])),
         ),
         // D-129: a leader refuses a read it can never confirm.

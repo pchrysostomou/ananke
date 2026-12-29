@@ -321,10 +321,9 @@ fn a_node_configured_with_other_than_three_bootstrap_nodes_stops_and_says_why() 
         let trace = sim.trace();
         let failed: Vec<String> = trace
             .iter()
-            .filter_map(|record| match &record.event {
-                TraceEvent::RaftServerFailed { reason, .. } => Some(reason.clone()),
-                _ => None,
-            })
+            // D-295
+            .filter_map(|record| ananke_sim::reads::failed(&record.event))
+            .map(|(_, reason)| reason)
             .collect();
         let any = |what: &dyn Fn(&TraceEvent) -> bool| trace.iter().any(|r| what(&r.event));
         let sent = any(&|event| matches!(event, TraceEvent::MessageSent { .. }));

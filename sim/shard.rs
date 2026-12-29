@@ -446,7 +446,7 @@ impl Schedule {
         schedule
     }
 
-    /// How many reads of one range may wait on a server of this run ([`ServerConfig::reads_outstanding`]):
+    /// How many reads of one range may wait on a server of this run before [`Report::check`] names it:
     /// as many as D-076 measured for the clients, and every read of a burst beside them
     /// ([`Load::ReadBurst`]), which sends each once. A leader keeps them all while the link to the only
     /// follower that could confirm one is cut (D-129). Where more wait than the clients can have in flight,
@@ -836,7 +836,8 @@ pub fn server_config(
         refill_at: REFILL_AT,
         merge_wait: None,
         merge_without: None,
-        reads_outstanding: READS_OUTSTANDING,
+        // D-295: the number is the run's to judge.
+        reads_outstanding: crate::reads::NO_BOUND,
         node,
         range_variants,
         rebalance: None,
@@ -2068,7 +2069,7 @@ pub fn run_to_the_end(
     )
 }
 
-/// [`run`] with servers that are held to `reads` waiting reads of a range, whatever the schedule's
+/// [`run`], judged as if no more than `reads` reads of a range may wait on a server, whatever the schedule's
 /// bursts send ([`Schedule::reads_outstanding`]): how the sweep ran before it allowed them.
 // D-289
 #[must_use]
@@ -2145,8 +2146,6 @@ fn run_watched(
         let mut config = server_config(id, variants, node_variants, range_variants);
         // D-280: a node begins a merge only if it was told how long a coordinator waits.
         config.merge_wait = (!schedule.merges.is_empty()).then_some(WAIT);
-        // D-289: the bursts' reads wait beside the clients'.
-        config.reads_outstanding = reads;
         if schedule.moves.is_empty() {
             config
         } else {
@@ -2624,6 +2623,8 @@ fn run_watched(
     });
     // The timer check reads each server's clock rate from the schedule.
     checked.schedule.drifts.clone_from(&schedule.drifts);
+    // D-289: the bursts' reads wait beside the clients'.
+    checked.reads_allowed = reads;
     checked.schedule.skews.clone_from(&schedule.skews);
     checked.went_on = went_on;
     let driver = lock(&driver).clone();

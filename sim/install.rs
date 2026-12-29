@@ -72,7 +72,7 @@ use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::invariants::{Installed, installs_compared};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::{READS_OUTSTANDING, ServerConfig};
+use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
@@ -322,12 +322,9 @@ impl Report {
     pub fn failures(&self) -> Vec<String> {
         self.records
             .iter()
-            .filter_map(|record| match &record.event {
-                TraceEvent::RaftServerFailed { server, reason } => {
-                    Some(format!("server {server}: {reason}"))
-                }
-                _ => None,
-            })
+            // D-295
+            .filter_map(|record| crate::reads::failed(&record.event))
+            .map(|(server, reason)| format!("server {server}: {reason}"))
             .collect()
     }
 
@@ -582,7 +579,8 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         refill_at: crate::ranges::REFILL_AT,
         merge_wait: None,
         merge_without: None,
-        reads_outstanding: READS_OUTSTANDING,
+        // D-295: the number is the scenario's to judge.
+        reads_outstanding: crate::reads::NO_BOUND,
         node,
         // D-105: no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),
@@ -1021,10 +1019,9 @@ impl JoinerReseed {
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
         let seed = self.seed;
-        if let Some((server, reason)) = self.records.iter().find_map(|record| match &record.event {
-            TraceEvent::RaftServerFailed { server, reason } => Some((*server, reason.clone())),
-            _ => None,
-        }) {
+        // D-295
+        let judged = |record: &TraceRecord| crate::reads::failed(&record.event);
+        if let Some((server, reason)) = self.records.iter().find_map(judged) {
             return Err(format!("seed {seed}: server {server} stopped: {reason}"));
         }
         // D-212: the commit majority too, because the joiner loses its store.

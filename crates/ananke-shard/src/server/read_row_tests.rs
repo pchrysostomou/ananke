@@ -6,7 +6,7 @@
 use ananke_env::sim::{Sim, SimEnv, TraceRecord};
 use ananke_raft::core::Variant;
 
-use super::tests::{client_addr, led_host};
+use super::tests::{asked_of, client_addr, led_host};
 use super::*;
 use crate::node::NodeConfig;
 
@@ -210,33 +210,63 @@ fn reads_that_wait_for_their_turn_do_not_count_against_the_bound() {
     }
 }
 
-/// A node takes itself for failed at the first read above the number that it was configured with,
-/// and names that number.
-// D-289
+/// A node takes no more reads of a range than its setting allows to wait. The client of the next one
+/// hears at once that it may ask again, and the core hears nothing of that read. Once one of those
+/// that wait is gone, or is confirmed and waits for its turn alone, the next read is taken. The node
+/// never takes itself for failed.
+///
+/// `ReadsWaitWithoutABound`, the node before D-295, takes each read and tells nobody anything, and
+/// says for each that it has failed.
+// D-289, D-295
 #[test]
-fn the_bound_on_the_reads_that_wait_is_the_one_the_node_was_given() {
-    let (sim, mut host, _, own) = led_host();
-    host.reads_outstanding = 3;
-    let failed = || {
-        let reason = |record: &TraceRecord| match &record.event {
-            TraceEvent::RaftServerFailed { reason, .. } => Some(reason.clone()),
-            _ => None,
+fn a_read_above_the_nodes_setting_is_refused_and_the_node_goes_on() {
+    for bounded in [true, false] {
+        let (sim, mut host, core, own) = led_host();
+        host.reads_outstanding = 3;
+        if !bounded {
+            host.node = NodeVariants::of(&[NodeVariant::ReadsWaitWithoutABound]);
+        }
+        let ask = |seq| {
+            let key = Bytes::from_static(b"k1");
+            asked_of(&host, &core, own.range, seq, Command::Get { key })
         };
-        sim.trace().iter().filter_map(reason).collect::<Vec<_>>()
-    };
-    for outstanding in 0..=3 {
-        host.reads_are_bounded(own.range, outstanding, None);
+        let taken = (true, None);
+        let refused = (false, Some(Reply::NotLeader { leader: None }));
+        let above = if bounded { &refused } else { &taken };
+        for seq in 0..3 {
+            assert_eq!(ask(seq), taken, "read {seq}, {bounded}");
+        }
+        for seq in 3..5 {
+            assert_eq!(&ask(seq), above, "read {seq}, {bounded}");
+        }
+        let replica = host.replica(own.range).expect("it leads the range");
+        // The id is the read's place among those that were taken.
+        lock(&replica).reads.remove(0).expect("it waits");
+        assert_eq!(ask(5), taken, "one is gone, {bounded}");
+        assert_eq!(&ask(6), above, "as many wait as before, {bounded}");
+        lock(&replica).reads.confirm(1);
+        assert_eq!(ask(7), taken, "one is confirmed, {bounded}");
+        let mut told = (0, 0);
+        let mut most = 0;
+        for record in sim.trace() {
+            match &record.event {
+                TraceEvent::RaftServerFailed { reason, .. } => {
+                    assert!(reason.contains("registered reads, over the 3"), "{reason}");
+                    told.0 += 1;
+                }
+                TraceEvent::RaftReadsFull { range, waiting, .. } => {
+                    assert_eq!((*range, *waiting), (own.range.get(), 3));
+                    told.1 += 1;
+                }
+                TraceEvent::RaftReadsOutstanding { outstanding, .. } => most = *outstanding,
+                _ => {}
+            }
+        }
+        // Before D-295 five of the eight came to a node that had three already. Now three were
+        // refused, and no more than three waited at any time.
+        let expected = if bounded { ((0, 3), 3) } else { ((5, 0), 6) };
+        assert_eq!((told, most), expected, "{bounded}");
     }
-    assert_eq!(failed(), Vec::<String>::new());
-    host.reads_are_bounded(own.range, 4, None);
-    let said = failed();
-    assert!(
-        said.len() == 1
-            && said[0].starts_with(
-                "range 2 holds 4 registered reads, over the 3 its clients can have in flight"
-            ),
-        "{said:?}"
-    );
 }
 
 /// A confirmed read that stays registered after its turn counts against no bound, and nothing takes

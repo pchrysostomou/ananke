@@ -117,7 +117,7 @@ use ananke_shard::invariants::{Checker, Fold};
 use ananke_shard::once;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::{READS_OUTSTANDING, ServerConfig};
+use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
@@ -314,7 +314,8 @@ pub fn server_config_with(
         refill_at: REFILL_AT,
         merge_wait: None,
         merge_without: None,
-        reads_outstanding: READS_OUTSTANDING,
+        // D-295: the number is the scenario's to judge.
+        reads_outstanding: crate::reads::NO_BOUND,
         node,
         range_variants,
         rebalance: None,
@@ -812,12 +813,9 @@ impl Report {
 fn failures_of(records: &[TraceRecord]) -> Vec<String> {
     records
         .iter()
-        .filter_map(|record| match &record.event {
-            TraceEvent::RaftServerFailed { server, reason } => {
-                Some(format!("server {server}: {reason}"))
-            }
-            _ => None,
-        })
+        // D-295
+        .filter_map(|record| crate::reads::failed(&record.event))
+        .map(|(server, reason)| format!("server {server}: {reason}"))
         .collect()
 }
 
