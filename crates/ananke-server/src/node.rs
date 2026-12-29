@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use ananke_env::{Environment, File, FileSystem, Lock, OpenOptions, RealEnv, Rng, Watch};
 use ananke_env::{say, start_log};
-use ananke_shard::server::{self, AnotherCluster};
+use ananke_shard::server::{self, AnotherCluster, NoAddress};
 use bytes::Bytes;
 use tracing::Level;
 
@@ -122,16 +122,17 @@ async fn node(env: RealEnv, file: NodeFile) -> Ended {
 
 /// The exit code for an error that ended the server.
 fn exit_of(error: &io::Error) -> Exit {
-    if error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<AnotherCluster>())
-    {
-        return Exit::AnotherCluster;
+    if let Some(inner) = error.get_ref() {
+        if inner.is::<AnotherCluster>() {
+            return Exit::AnotherCluster;
+        }
+        if inner.is::<NoAddress>() {
+            return Exit::Address;
+        }
     }
     match error.kind() {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Exit::DiskFull,
-        ErrorKind::AddrInUse | ErrorKind::AddrNotAvailable => Exit::Address,
-        // The system gave it, and the server hands on no error of its connections.
+        // The system gave it, and the server hands on no error of its connections but the one above.
         _ if error.raw_os_error().is_some() => Exit::Disk,
         _ => Exit::Other,
     }
@@ -221,16 +222,18 @@ async fn ballast(env: &RealEnv, data: &Path, size: u64, room: u64) -> io::Result
 
 #[cfg(test)]
 mod tests {
+    use ananke_env::copy_of;
+
     use super::*;
 
     #[test]
     fn an_error_of_the_server_has_the_exit_code_that_the_sample_gives_it() {
-        let system = io::Error::from_raw_os_error;
         let another = io::Error::new(ErrorKind::InvalidInput, AnotherCluster);
-        // 5 is EIO.
         assert_eq!(exit_of(&ErrorKind::StorageFull.into()), Exit::DiskFull);
-        assert_eq!(exit_of(&ErrorKind::AddrInUse.into()), Exit::Address);
-        assert_eq!(exit_of(&system(5)), Exit::Disk);
+        // 5 is EIO.
+        let disk = io::Error::from_raw_os_error(5);
+        assert_eq!(exit_of(&disk), Exit::Disk);
+        assert_eq!(exit_of(&copy_of(&disk)), Exit::Disk);
         assert_eq!(exit_of(&another), Exit::AnotherCluster);
         assert_eq!(exit_of(&io::Error::other("a hole")), Exit::Other);
         let sample = include_str!("../node.toml");

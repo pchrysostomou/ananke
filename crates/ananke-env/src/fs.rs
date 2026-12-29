@@ -12,6 +12,18 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 
+/// `error` once more, for one more of those who asked for what it refused: an [`io::Error`] has no clone.
+///
+/// Where the system gave it, its number stays with it. The program tells an error of the disk by that number
+/// from all others (D-299), and a copy of the text alone has none.
+#[must_use]
+pub fn copy_of(error: &io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(number) => io::Error::from_raw_os_error(number),
+        None => io::Error::new(error.kind(), error.to_string()),
+    }
+}
+
 /// How to open a file. The subset of `std::fs::OpenOptions` ananke uses.
 ///
 /// `create`, `create_new` and `truncate` require `write`, as in `std`.

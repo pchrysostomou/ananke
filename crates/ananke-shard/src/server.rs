@@ -52,7 +52,7 @@ use ananke_env::{
     RecoveredAs,
 };
 use ananke_env::{
-    Clock, Decision, Either, Environment, Instant, Network, Rng, Socket, TraceEvent, race,
+    Clock, Decision, Either, Environment, Instant, Network, Rng, Socket, TraceEvent, copy_of, race,
 };
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
@@ -427,6 +427,23 @@ impl std::fmt::Display for AnotherCluster {
 }
 
 impl std::error::Error for AnotherCluster {}
+
+/// The address that a node cannot listen on, with the reason: [`run`]'s error holds it.
+// D-299
+#[derive(Debug)]
+pub struct NoAddress {
+    listen: SocketAddr,
+    error: io::Error,
+}
+
+impl std::fmt::Display for NoAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { listen, error } = self;
+        write!(f, "the node cannot listen on {listen}: {error}")
+    }
+}
+
+impl std::error::Error for NoAddress {}
 
 /// Range 1's state at index 0 (SHARD.md §1, §2): a record per user range keyed by its
 /// end key. Returns what `MetaApplied { index: 0 }` names.
@@ -3068,9 +3085,7 @@ impl<E: Environment> Host for ServerHost<E> {
         if let Some((range, result, reason)) = ended {
             let removed = match result {
                 Ok(removed) => *removed,
-                Err(error) => {
-                    return CoreWork::Failed(io::Error::new(error.kind(), error.to_string()));
-                }
+                Err(error) => return CoreWork::Failed(copy_of(error)),
             };
             if removed {
                 if let Some(replica) = lock(&self.replicas).remove(range) {
@@ -5956,7 +5971,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             .filter(|_| !range_variants.contains(RangeVariant::MetaReadAtEachApply)),
         ..engine
     };
-    let sock = Arc::new(env.net().bind(listen).await?);
+    let sock = env.net().bind(listen).await;
+    let sock = sock.map_err(|error| io::Error::new(error.kind(), NoAddress { listen, error }));
+    let sock = Arc::new(sock?);
     // The run's nonce (SHARD.md §5, Q17): drawn at every start from the node's own
     // generator, as a re-seed draws a store incarnation, and carried by every refill
     // this run sends, so that a grant to an earlier run is never adopted.

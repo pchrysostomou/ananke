@@ -66,6 +66,7 @@ use std::time::Duration;
 
 use ananke_env::{
     Clock, Environment, File, FileSystem, Instant, OpenOptions, TraceEvent, WalStop, WalStopReason,
+    copy_of,
 };
 use bytes::Bytes;
 
@@ -565,19 +566,15 @@ struct State {
 
 /// An [`io::Error`] that everybody gets who asked for what it refused.
 #[derive(Clone)]
-struct Failure {
-    kind: io::ErrorKind,
-    text: String,
-}
+struct Failure(Arc<io::Error>);
 
 impl Failure {
     fn of(error: &io::Error) -> Self {
-        let (kind, text) = (error.kind(), error.to_string());
-        Self { kind, text }
+        Self(Arc::new(copy_of(error)))
     }
 
     fn error(&self) -> io::Error {
-        io::Error::new(self.kind, self.text.clone())
+        copy_of(&self.0)
     }
 
     fn tell(&self, group: &[Queued], waiting: &[Waiting]) {

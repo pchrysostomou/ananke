@@ -219,7 +219,28 @@ fn an_address_that_is_taken_is_told() {
     first.run_until(OPENED);
     let second = Node::new();
     second.file("", &first.ports);
-    second.has_to_end_with(20, &["this node ends with exit code 20"]);
+    let listen = format!("cannot listen on {}: ", first.ports[0]);
+    second.has_to_end_with(20, &["this node ends with exit code 20", &listen]);
+}
+
+/// Port 1 is for the system's own services.
+#[test]
+fn an_address_that_the_node_may_not_use_is_told() {
+    let node = Node::new();
+    let mut ports = node.ports.clone();
+    ports[0].set_port(1);
+    node.file("", &ports);
+    node.has_to_end_with(20, &["cannot listen on 127.0.0.1:1: "]);
+}
+
+/// No file of the node may have more than 512 bytes. The log goes to a pipe, since it would be one too.
+#[test]
+fn an_error_of_the_disk_is_told_as_one() {
+    let node = Node::new();
+    let line = "trap '' XFSZ; ulimit -f 1; exec \"$0\" node --config \"$1\"";
+    let (code, said) = node.runs(line);
+    assert_eq!(code, Some(21), "{said}");
+    assert!(said.contains("File too large"), "{said}");
 }
 
 /// A pipe that nobody reads from stands for a disk that hangs: opening it to write does not return.
