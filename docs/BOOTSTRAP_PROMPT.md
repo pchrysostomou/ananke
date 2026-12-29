@@ -103,9 +103,11 @@ _Update this section at the end of every session._
 **2026-12-29, release 0.4.0 is prepared, and its tag and its publishing are the maintainer's
 (D-290).** The workspace is at 0.4.0, RELEASES.md has the notes, and the tests of
 `ananke-storage` have the store that this release wrote. D-291 corrects the notes. On its
-merge come the tag `v0.4.0` and `cargo publish --workspace`. Next is a program that runs real
-nodes, together with the repairs of #43, #356 and #435. It begins with a plan, and no code of
-it is written. Phase 4 (SPEC §5) comes after it.
+merge come the tag `v0.4.0` and `cargo publish --workspace`.
+
+**2026-12-29, the program that runs real nodes is begun (D-292).** Its plan and where it stands
+are in #459, together with the repairs of #43, #356, #435 and #457. What a release needs from
+0.5.0 on is in docs/RELEASE_CHECKLIST.md. Phase 4 (SPEC §5) comes after the program.
 
 **2026-12-29, Phase 3 is done, and its tag and its release are the maintainer's.** D-289 goes
 through what Stage E and the phase had to show, clause by clause, and
