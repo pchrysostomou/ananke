@@ -1,17 +1,23 @@
 # ananke-shard
 
 The range layer of [ananke](https://github.com/pchrysostomou/ananke): the layer that
-makes a *node*, not a Raft group, the unit of the system (`docs/SHARD.md` §4). Many
-ranges share one socket, one ticker and one engine, so everything a node sends and
-receives is tagged with the range it belongs to.
+makes a *node*, not a Raft group, the unit of the system. The keyspace is cut into ranges, each
+with a Raft group of its own from `ananke-raft`. A node holds many of them on one socket, one
+ticker and one storage engine.
 
-What is here today is the wire: the batch frame, which carries several messages each
-tagged with its 8-byte range id and wraps `ananke-raft`'s message codec without
-changing it; the per-peer outbox, which cuts a flush's sends into frames under the
-socket's `MAX_FRAME_LEN`; the node's inbox, one per node, bounded in bytes and admitting
-in constant time; and the studio decoder, so a frame of six messages reads in the moirae
-studio as six messages and not as one.
+- **On the wire** every message says which range it is of, and one frame carries many.
+- **Descriptors** say where each range lies. They are kept in a range as well, and clients
+  read them there and remember them.
+- **A range can split**, move a replica to another node, and merge with its neighbour, on
+  request. A client's write takes effect once, also around a split and a merge.
+- **A rebalancer** evens out replicas and leaders, empties a node that is to go, and replaces
+  what a lost store held, if your program asks for it.
 
-`ananke-raft` does not depend on this crate and names no range: the core, the codec, the
-store, snapshots, refusal and adoption stay there (`docs/SHARD.md` §13, Q40). Licensed
-under MIT or Apache-2.0, at your option.
+**No program starts such a node yet.** It has run in the simulator only, up to a thousand ranges
+on ten nodes, and some faults are known and open:
+[RELEASES.md](https://github.com/pchrysostomou/ananke/blob/main/RELEASES.md) lists them. The
+design is [SHARD.md](https://github.com/pchrysostomou/ananke/blob/main/docs/SHARD.md).
+
+`ananke-raft` does not depend on this crate and knows no range but as a number.
+
+Licensed under MIT or Apache-2.0, at your option.

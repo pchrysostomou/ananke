@@ -21,7 +21,8 @@ cp -R <scratch>/v0.2.0-store crates/ananke-storage/tests/fixtures/
 git worktree remove --force <scratch>/v020
 ```
 
-The program was run 26 times with each of the two releases, and all runs of a release gave the same bytes.
+The program was run 26 times with each of the two releases, and all runs of a release gave the same bytes. The store of
+0.4.0 was written the same way, 26 times over, by the build of the commit that set the version.
 
 **At a release**, run it on the release's commit (its first lines say how), and add the folder here and its line in
 `tests/releases.rs`. That test is red from the change of the version on until the new release has its store.
@@ -40,7 +41,8 @@ key, and a delete.
 | `in the table` | `written first, into the table` |
 | `replaced` | `written later` |
 
-The two releases differ in one file, the log: a record of 0.3.0 has four bytes more, the checksum of its header (D-027).
+0.2.0 and 0.3.0 differ in one file, the log: a record of 0.3.0 has four bytes more, the checksum of its header (D-027).
+The store of 0.4.0 has the very bytes of 0.3.0's.
 
 ## Files
 
@@ -56,3 +58,8 @@ The two releases differ in one file, the log: a record of 0.3.0 has four bytes m
 | `b61e294a287ae059e5e4125c542baf3de26998d670ef8341237cde3eaf0269c2` | 25 | `v0.3.0-store/CURRENT` |
 | `a7f9876bab5715f08e6217b948aba459b3079ed444e06fe214dd64603bda0420` | 44 | `v0.3.0-store/MANIFEST-000001` |
 | `8a66fa87f3c50ee70e84e1df7f303262062afea5d54f7848aafbe77f74efe10c` | 104 | `v0.3.0-store/MANIFEST-000002` |
+| `5d699fbc8ec15f0c3d5f3339885f2486f9c7873a8d82bf3379b635f6c1206bd7` | 334 | `v0.4.0-store/000001.sst` |
+| `901de0a1cc68d07a98b4e4685f685617f804af114692c1c751c6edd0d812b9a4` | 380 | `v0.4.0-store/000001.wal` |
+| `b61e294a287ae059e5e4125c542baf3de26998d670ef8341237cde3eaf0269c2` | 25 | `v0.4.0-store/CURRENT` |
+| `a7f9876bab5715f08e6217b948aba459b3079ed444e06fe214dd64603bda0420` | 44 | `v0.4.0-store/MANIFEST-000001` |
+| `8a66fa87f3c50ee70e84e1df7f303262062afea5d54f7848aafbe77f74efe10c` | 104 | `v0.4.0-store/MANIFEST-000002` |

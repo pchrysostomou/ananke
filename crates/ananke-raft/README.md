@@ -5,9 +5,16 @@ protocol core stepped by inputs and producing ordered outputs, with no I/O in it
 persistent state under a reserved tenant of the ananke storage engine, one key interval
 per Raft group and its on-disk format recorded beside it, where an entry's
 writes and the applied index land in one batch; and the server that runs a core under
-the ananke `Environment`, so that the code that runs on real sockets and disks is the
-code the simulator partitions, delays, duplicates and crashes.
+the ananke `Environment`. The simulator partitions, delays, duplicates and crashes that very
+server. It has pre-vote, check quorum, read-index and lease reads, leadership transfer,
+changes of voters by joint consensus, and snapshots.
 
-The design is `docs/RAFT.md` in the repository: the variant with its sources, the
-invariants the crash sweep folds from the trace, and the known-buggy variants the sweep
-must catch. Licensed under MIT or Apache-2.0, at your option.
+**No program runs it on real sockets yet.** It has run in the simulator only, and some faults
+are known and open. A store of 0.3.0 does not open with 0.4.0.
+[RELEASES.md](https://github.com/pchrysostomou/ananke/blob/main/RELEASES.md) has both.
+
+The design is [RAFT.md](https://github.com/pchrysostomou/ananke/blob/main/docs/RAFT.md) in the
+repository: the variant with its sources, the invariants the crash sweep folds from the trace,
+and the known-buggy variants the sweep must catch.
+
+Licensed under MIT or Apache-2.0, at your option.

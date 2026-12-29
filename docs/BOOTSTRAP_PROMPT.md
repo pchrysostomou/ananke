@@ -100,6 +100,13 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-29, release 0.4.0 is prepared, and its tag and its publishing are the maintainer's
+(D-290).** The workspace is at 0.4.0, RELEASES.md has the notes, and the tests of
+`ananke-storage` have the store that this release wrote. On the merge of that change come the
+tag `v0.4.0` and `cargo publish --workspace`. Next is a program that runs real nodes,
+together with the repairs of #43, #356 and #435. It begins with a plan, and no code of it is
+written. Phase 4 (SPEC §5) comes after it.
+
 **2026-12-29, Phase 3 is done, and its tag and its release are the maintainer's.** D-289 goes
 through what Stage E and the phase had to show, clause by clause, and
 docs/devlog/03-phase-3.md tells the story. Since the end of Stage D (tag
