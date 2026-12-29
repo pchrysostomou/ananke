@@ -16,6 +16,7 @@
 #   23  anything else
 # After 10 to 14 a new start changes nothing until somebody has done something. After 20 to 23 whatever
 # watches over the node may start it again.
+# Any other code, or a signal that nobody sent, is a fault of the program.
 
 # The number of this node, 1 to 65535. No two nodes of a cluster have the same.
 id = 1

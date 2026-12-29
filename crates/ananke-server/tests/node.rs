@@ -140,7 +140,11 @@ async fn text(env: &RealEnv, path: &Path) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// The node says it before it looks at its store.
 const RUNS: &str = "node 1 starts on";
+
+/// The node traces it once at each start. By then it listens, and its store has been compared with its file.
+const OPENED: &str = "RangesRestated";
 
 #[test]
 fn a_file_that_is_not_right_is_named_with_its_line() {
@@ -176,28 +180,29 @@ fn a_data_directory_that_is_missing_or_taken_or_full_is_told() {
     node.has_to_end_with(11, &["is not there. Is its disk mounted?"]);
 }
 
-/// The first start founds the cluster alone. The second one has another address for node 3.
+/// The first start founds the cluster alone. The second one has another address for node 3, and the third
+/// one has the first file again.
 #[test]
 fn a_store_that_another_cluster_founded_is_refused() {
     let mut node = Node::new();
-    node.run_until("RangeReplicaCreated");
+    node.run_until(OPENED);
     node.kill();
     let mut moved = node.ports.clone();
     moved[2].set_port(1);
     node.file("", &moved);
     node.has_to_end_with(14, &["founded with another configuration"]);
     node.file("", &node.ports);
-    let before = node.log().matches(RUNS).count();
+    assert_eq!(node.log().matches(OPENED).count(), 1, "{}", node.log());
     node.child = Some(node.start());
     wait("a start with the first file", || {
-        node.log().matches(RUNS).count() > before
+        node.log().matches(OPENED).count() == 2
     });
 }
 
 #[test]
 fn an_address_that_is_taken_is_told() {
     let mut first = Node::new();
-    first.run_until(RUNS);
+    first.run_until(OPENED);
     let second = Node::new();
     second.file("", &first.ports);
     second.has_to_end_with(20, &["this node ends with exit code 20"]);
@@ -218,7 +223,7 @@ fn a_disk_that_hangs_ends_the_node() {
 #[test]
 fn a_node_refuses_a_value_that_is_too_large() {
     let mut node = Node::new();
-    node.run_until(RUNS);
+    node.run_until(OPENED);
     let to = node.ports[0];
     let answer = |len: usize| {
         RealEnv::run(|env| async move {

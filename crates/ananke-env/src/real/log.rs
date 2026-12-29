@@ -27,7 +27,8 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         | TraceEvent::SstDropped { .. } => Level::WARN,
         TraceEvent::RaftLeader { .. }
         | TraceEvent::RaftReseedSettled { .. }
-        | TraceEvent::RangeReplicaCreated { .. }
+        | TraceEvent::RangesRestated { .. }
+        | TraceEvent::RangeCreated { .. }
         | TraceEvent::RangeSplit { .. }
         | TraceEvent::RangeMerged { .. }
         | TraceEvent::RangeRemoved { .. }
