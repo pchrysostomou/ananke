@@ -1,8 +1,8 @@
 //! The range layer of ananke (SHARD.md §4, §13 Q40): the node, where many Raft groups
 //! share one socket, one ticker and one engine.
 //!
-//! Today's unit is a group: one server is one Raft group with a socket and a set of
-//! tasks of its own (SHARD.md §4). The unit becomes a *node*, and everything a node
+//! In `ananke-raft` the unit is a group: one server is one Raft group with a socket and a
+//! set of tasks of its own (SHARD.md §4). Here the unit is a *node*, and everything a node
 //! sends or receives has to say which range it is about. This crate is that layer;
 //! [`ananke_raft`] keeps the core, the codec, the store, snapshots, refusal and
 //! adoption, and does not depend on this crate. Q40's line is that it carries **no
@@ -12,7 +12,7 @@
 //! range's bounds, its splits and its placement live is this crate's side of the
 //! boundary.
 //!
-//! This slice is the wire, and only the wire:
+//! The wire:
 //!
 //! - [`RangeId`], the 8 bytes every message on the wire carries (Q10).
 //! - [`mod@frame`], the batch frame: one frame, several messages, each tagged with its
@@ -72,9 +72,9 @@
 //!
 //! What the node holds a range by is in modules that say so themselves: [`mod@descriptor`],
 //! [`mod@meta`], [`mod@ids`], [`mod@registry`], [`mod@movement`] and [`mod@system`]. A split
-//! is applied in [`mod@server`]. [`mod@rebalance`] decides what the rebalancer does next, and
-//! [`invariants::balance`] is the check of what it is for. The task that carries it out, and
-//! merge, are each a later slice's.
+//! is applied in [`mod@server`], and so is a merge, by the rules of [`mod@merge`].
+//! [`mod@rebalance`] decides what the rebalancer does next, a task of [`mod@server`] carries it
+//! out, and [`invariants::balance`] is the check of what it is for.
 
 pub mod client;
 pub mod collection;

@@ -23,9 +23,9 @@ ananke is built so that every such failure can be replayed, understood and kept 
 test.
 
 > **Not ready for real data.** ananke is still being built. The database runs in the
-> simulator only: no program runs it on real machines yet, the layer that splits data
-> into ranges is not released, and transactions, SQL and security are still to come.
-> [Status](#status) says what is there.
+> simulator only: no program runs it on real machines yet, and transactions, SQL and
+> security are still to come. [Status](#status) says what is there, and
+> [RELEASES.md](RELEASES.md) which faults are known.
 
 Every source of non-determinism the code touches goes through one `Environment` trait:
 disk, network, clock, randomness and task scheduling. The same code that is to run on
@@ -42,7 +42,7 @@ real machines runs inside a deterministic simulator, which injects the faults un
 - **Every bug class comes as a pair.** For each failure mode there is a deliberately
   broken variant the sweep must catch, and the correct code it must pass, on the same
   seeds.
-- **Every decision is written down.** `docs/DECISIONS.md` holds about 200 entries, and
+- **Every decision is written down.** `docs/DECISIONS.md` holds nearly 300 entries, and
   none is ever deleted.
 
 > In Greek myth Ananke is necessity, and the Fates, the Moirai, are her daughters. The
@@ -54,9 +54,8 @@ real machines runs inside a deterministic simulator, which injects the faults un
 
 | | |
 |---|---|
-| **Code** | About 348 000 lines of Rust: 188 000 in the crates, 160 000 in the simulation and its checks |
-| **Released** | Phase 0 (the runtime and simulator), Phase 1 (the storage engine) and Phase 2 (Raft), tagged `v0.1.0` to `v0.3.0` |
-| **Done, not yet tagged** | Phase 3, multi-raft sharding: many Raft groups on a node, descriptors, routing and the meta range, splits, moves by joint consensus with the collection of removed replicas, merges, and a rebalancer of replicas and leaders. D-289 goes through its exit criteria, clause by clause |
+| **Code** | About 349 000 lines of Rust: 188 000 in the crates, 161 000 in the simulation and its checks |
+| **Done** | Phase 0, the runtime and simulator (version 0.1.0); Phase 1, the storage engine (0.2.0); Phase 2, Raft (0.3.0); and Phase 3, multi-raft sharding (0.4.0): many Raft groups on a node, descriptors, routing and the meta range, splits, moves by joint consensus with the collection of removed replicas, merges, and a rebalancer of replicas and leaders. D-289 goes through Phase 3's exit criteria, clause by clause |
 | **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night, in parallel jobs divided by measured time (D-206). A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
 | **Known-buggy variants** | 44 in the Raft core, 65 in the node and 68 in the range layer, plus 7 in the WAL and 15 in the engine |
 | **Checks read off the trace** | all 26 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 26, the tiling check (19) among them since S7 and check 11 since the merge itself (Stage E) |
@@ -234,16 +233,19 @@ flowchart LR
 
 ### Components
 
-| Crate | State today | Published |
+| Crate | State today | Version |
 |---|---|---|
-| `ananke-env` | **Released.** The `Environment` trait (`Clock`, `FileSystem` with explicit `sync` and `sync_dir`, a message-oriented `Network`, `Rng`, `spawn`); `RealEnv` on tokio; `Sim` / `SimEnv` with the disk and network fault models, per-node clock skew and drift, and a poll budget; the moirae format v2 export | 0.2.0 on crates.io; 0.3.0 tagged here, not yet published |
-| `ananke-storage` | **Released.** WAL, memtable, SSTables under a manifest, log truncation, versions, snapshots, scans, leveled compaction, write batches and checkpoints (D-018 to D-024, D-027, D-044) | 0.2.0 on crates.io; 0.3.0 tagged here, not yet published |
-| `ananke-raft` | **Done and tagged.** A pure protocol core with pre-vote, read-index and lease reads with a drift guard, check quorum, leadership transfer, joint-consensus membership with learners, and snapshots streamed as resumable chunks of an engine checkpoint; its state in the storage engine; the server as `raft`, `net`, `apply` and `snapshot` tasks; lost-state refusal and re-seeding (D-025 to D-049). It runs under the simulator; no binary runs it on real sockets yet | Tagged `v0.3.0`; **never published**, so `cargo add ananke-raft` finds nothing |
-| `ananke-shard` | **Phase 3, done.** Many Raft groups per node over one socket, one ticker and one engine: range-tagged batch frames, the per-peer outbox, a bounded inbox; descriptors, the root and meta ranges, routing with a client cache; splits, with placeholders for right halves a replica has not made yet and range ids leased in blocks from the root; per-range snapshot streams and installs; lost-state refusal, re-seeding and quarantine across splits; moves of a replica by joint consensus, and the collection of a replica that its range has left out, on the random sharded sweep and in directed scenarios; merges of two neighbouring ranges that an operator asks for; and a rebalancer that spreads replicas and leaders, empties a node that is to go and replaces what a lost store held. Such a node has run in the simulator only: no program starts one yet | Not released |
-| `ananke-server` | The node binary, Phase 0 protocol only: `ananke-server echo` runs the echo protocol on `RealEnv`, the same code the simulator runs | `publish = false` |
-| `ananke-sim` (`sim/`) | The scenarios (`echo`, `wal`, `engine`, `raft`, `membership`, `install`, `ranges`, `reseed`, `split`, `quorum`, `shard`, `move`, `left_out`, `cores`, `far_behind`, `reseed_cut_short`, `lease`, `collection`, `returning`, `balance`, `merge`, `scale`), the linearizability checker `lin.rs`, the trace folds and the parallel sweep driver | `publish = false` |
-| `ananke` | A placeholder reserving the name | 0.1.0 and 0.2.0 on crates.io |
+| `ananke-env` | **Released.** The `Environment` trait (`Clock`, `FileSystem` with explicit `sync` and `sync_dir`, a message-oriented `Network`, `Rng`, `spawn`); `RealEnv` on tokio; `Sim` / `SimEnv` with the disk and network fault models, per-node clock skew and drift, and a poll budget; the moirae format v2 export | 0.4.0 |
+| `ananke-storage` | **Released.** WAL, memtable, SSTables under a manifest, log truncation, versions, snapshots, scans, leveled compaction, write batches and checkpoints (D-018 to D-024, D-027, D-044) | 0.4.0 |
+| `ananke-raft` | **Done.** A pure protocol core with pre-vote, read-index and lease reads with a drift guard, check quorum, leadership transfer, joint-consensus membership with learners, and snapshots streamed as resumable chunks of an engine checkpoint; its state in the storage engine; the server as `raft`, `net`, `apply` and `snapshot` tasks; lost-state refusal and re-seeding (D-025 to D-049). It runs under the simulator; no binary runs it on real sockets yet | 0.4.0 |
+| `ananke-shard` | **Phase 3, done.** Many Raft groups per node over one socket, one ticker and one engine: range-tagged batch frames, the per-peer outbox, a bounded inbox; descriptors, the root and meta ranges, routing with a client cache; splits, with placeholders for right halves a replica has not made yet and range ids leased in blocks from the root; per-range snapshot streams and installs; lost-state refusal, re-seeding and quarantine across splits; moves of a replica by joint consensus, and the collection of a replica that its range has left out, on the random sharded sweep and in directed scenarios; merges of two neighbouring ranges that an operator asks for; and a rebalancer that spreads replicas and leaders, empties a node that is to go and replaces what a lost store held. Such a node has run in the simulator only: no program starts one yet | 0.4.0, its first |
+| `ananke-server` | The node binary, Phase 0 protocol only: `ananke-server echo` runs the echo protocol on `RealEnv`, the same code the simulator runs | not published |
+| `ananke-sim` (`sim/`) | The scenarios (`echo`, `wal`, `engine`, `raft`, `membership`, `install`, `ranges`, `reseed`, `split`, `quorum`, `shard`, `move`, `left_out`, `cores`, `far_behind`, `reseed_cut_short`, `lease`, `collection`, `returning`, `balance`, `merge`, `scale`), the linearizability checker `lin.rs`, the trace folds and the parallel sweep driver | not published |
+| `ananke` | A placeholder reserving the name | 0.4.0 |
 | `ananke-txn`, `ananke-sql` | Planned for Phases 4 and 5. No code yet | None |
+
+The versions are those of this tree. [crates.io](https://crates.io/search?q=ananke) shows which of them are
+published, and [RELEASES.md](RELEASES.md) says what a release changes and what is known to be open.
 
 ### Phases
 
@@ -252,7 +254,7 @@ flowchart LR
 | 0 | Deterministic runtime (§1) | The echo protocol under partitions with its trace open in the studio; byte-identical traces for one seed, checked in CI; clippy's `disallowed-methods` for all direct I/O | ✅ `v0.1.0` · [devlog](docs/devlog/00-phase-0.md) |
 | 1 | Storage engine (§2) | Random operations and crash points recover to the model's state; 10 000 seeds green nightly; over 200 000 writes/s single-threaded as a sanity number | ✅ `v0.2.0` · 299 169 writes/s in unsynced batches of a hundred · [devlog](docs/devlog/01-phase-1.md) |
 | 2 | Raft (§3) | The five invariants across 10 000 seeds under the network and disk fault model; 3 → 5 → 3 under partition completes both ways with no gap in completed client operations over ten maximum election timeouts | ✅ `v0.3.0` · worst membership gap 549 ms against the 2 s bound · [devlog](docs/devlog/02-phase-2.md) |
-| 3 | Multi-raft sharding (§4) | Linearizability across split, merge and rebalance under faults; a 1 000-range cluster stays balanced within 10 % after a node is added and removed | ✅ to be tagged · a thousand ranges on ten nodes get a node and lose one under faults, and each node is within 10 % again (D-284) · [devlog](docs/devlog/03-phase-3.md) |
+| 3 | Multi-raft sharding (§4) | Linearizability across split, merge and rebalance under faults; a 1 000-range cluster stays balanced within 10 % after a node is added and removed | ✅ version 0.4.0 · a thousand ranges on ten nodes get a node and lose one under faults, and each node is within 10 % again (D-284) · [devlog](docs/devlog/03-phase-3.md) |
 | 4 | Transactions (§5) | elle reports no snapshot-isolation anomalies over simulation traces; an injected bug is caught within 100 seeds | Planned |
 | 5 | SQL (§6) | A sqllogictest subset passes; `psql` connects and runs the demo schema | Planned |
 | 6 | Security (§7) | A STRIDE-reviewed threat model; no plaintext user data recoverable from a dumped disk; a tamper-evident audit chain | Planned |
@@ -432,6 +434,7 @@ scripts/             gate.sh, premerge.sh, nightly.sh, the nightly's shard table
 | [docs/SPEC.md](docs/SPEC.md) | What each phase builds and how, and its exit criteria |
 | [docs/RAFT.md](docs/RAFT.md) | The Raft variant, its invariants, how the trace checks each, and the known-buggy variants |
 | [docs/SHARD.md](docs/SHARD.md) | Ranges, the meta range, routing, multi-raft, split, merge, rebalancing, the invariants and the stages |
+| [RELEASES.md](RELEASES.md) | What each release changes for its users, and the faults that are known and open |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Why this over that: one entry per decision, never deleted |
 | [docs/devlog/](docs/devlog/) | One post per phase, with the bugs and their traces |
 | [docs/BACKLOG.md](docs/BACKLOG.md) | Where deferred ideas go: the issue tracker, by phase |

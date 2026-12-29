@@ -1,0 +1,101 @@
+# Releases
+
+What each release changes for whoever uses it. Why it was built so is in [docs/DECISIONS.md](docs/DECISIONS.md), and the
+story of each phase in its [devlog](docs/devlog).
+
+## 0.4.0: many ranges on one cluster
+
+This release ends Phase 3. Up to 0.3.0 the key-value store was one Raft group. Now the keyspace is cut into ranges, each
+with a Raft group of its own, and a node holds many of them on one socket, one ticker and one storage engine. It is a
+library: no program in it starts such a node yet, and such a node has run in the simulator only.
+
+The crates are `ananke-env`, `ananke-storage`, `ananke-raft`, `ananke-shard` (its first version) and `ananke`, which
+holds the name and has no code. They depend on each other at 0.4.
+
+### Before you update
+
+**A Raft store of 0.3.0 does not open.** The layout of the keys has changed: a range's Raft state has a table of its own,
+and user data has moved from tenant 1 to tenant 2. The format has the number 2 now, in a file `RAFT-FORMAT`, which 0.3.0
+did not write. A server of this release that finds a store without it refuses to open it, names both formats, and changes
+nothing in it (D-059). There is no migration, and an older server must not be started on a new store. What is in a 0.3.0
+store can be read with 0.3.0 only: read it there, and write it to a new cluster.
+
+**A store of `ananke-storage` alone**, from 0.2.0 or 0.3.0, opens as it is. Do not open it with the older release again
+afterwards: 0.2.0 loses the log of any later release without an error. If your program sets `refuse_log_damage`, one
+case needs a step of yours. The log of 0.2.0 cannot tell a damaged length from a write that a crash cut short, so the
+open refuses a store that ends in such a write. Copy the store, and open it once without that option. That open cuts the
+log where reading stops and deletes what stands behind it (D-288).
+
+**0.3.0 has a fault here, which this release mends** ([#445](https://github.com/pchrysostomou/ananke/issues/445)). It
+loses the log of a store that 0.2.0 wrote, and with it every write that is in no table yet, without an error. Whoever has
+such a store goes from 0.2.0 to this release, not by way of 0.3.0. Where it has to be 0.3.0, open the store with 0.2.0,
+make a checkpoint, and open that. What 0.3.0 has already cut off is gone; this release does not bring it back.
+
+**Every node has this release before the first merge is asked for.** The same holds before the first command that takes a
+node out or takes it back in, and before the first client that names a range's generation in its writes. An entry of the
+log that a node's build cannot read is skipped on that node without an error, and its data then differs from the others'
+([#409](https://github.com/pchrysostomou/ananke/issues/409); D-240, D-259, D-277). This matters to whoever ran a build
+from between the releases, since no 0.3.0 server can join a cluster of this release. Do not mix builds in one cluster.
+
+### What is new
+
+- **Ranges.** The descriptors of all ranges lie in a range of their own, which is replicated as well. Clients keep what
+  they have read there, and ask again when a server tells them that it has the range no more.
+- **Split.** A range is cut in two at a key, on request.
+- **Move.** A replica goes from one node to another by joint consensus: the new server catches up first, and only then
+  does the old one leave. A move that comes to nothing is given up within a bound and can be asked for again.
+- **Merge.** Two neighbours with the same voters become one range, on request. The right one takes no reads and no
+  writes while the merge is under way.
+- **A rebalancer** on the node that leads the first range evens out replicas and leaders, empties a node that an
+  operator takes out, and replaces the replicas of a store that was lost. It runs only if your program sets `rebalance`,
+  on every node.
+- **Writes take effect once, also around a split and a merge.** A client that hears that its server has the range no
+  more may take a new number for its write only where the refusal is final (D-249, D-267).
+- **A loss of power costs no store.** An open no longer goes by what a crash can still take, and does not take a torn
+  record that was never synced for a damaged disk (D-266, D-275).
+
+All of it is tested in the simulator, under lost, doubled and late messages, cuts, crashes, damaged disks and wrong
+clocks. A cluster of 1,000 ranges on ten nodes gets an eleventh and then loses one while the network fails and nodes crash,
+and each time every node is back within 10 % of its share of replicas and leaders (D-284).
+
+### Known, and open
+
+These can give wrong data, each in a rare case:
+
+- A bootstrap node whose disk was replaced looks like a new one, and can vote twice
+  ([#43](https://github.com/pchrysostomou/ananke/issues/43)). Do not give one of the first nodes an empty disk under its
+  old name.
+- A leader whose machine was suspended can answer a read by a lease that ran out meanwhile, and so give an old value
+  ([#356](https://github.com/pchrysostomou/ananke/issues/356)). Do not suspend or snapshot the machine of a running node.
+- A start ignores one failed sync, and an old copy of a range could then come back over newer writes
+  ([#435](https://github.com/pchrysostomou/ananke/issues/435)). It takes a kill between two steps, that failed sync, and a
+  loss of power, one after the other.
+
+These can keep a range, or a server, from answering. Nothing that was written is lost:
+
+- A server whose apply fails stays leader and applies nothing
+  ([#432](https://github.com/pchrysostomou/ananke/issues/432)).
+- A leader whose only follower that could confirm a read is down keeps the reads that come. Once more than 38 of one range
+  wait, its server stops ([#448](https://github.com/pchrysostomou/ananke/issues/448)).
+- With the stores of two of the first three nodes lost, no client can look up a range
+  ([#426](https://github.com/pchrysostomou/ananke/issues/426)).
+- A range with no leader, two of whose three replicas have lost their data, cannot be moved or repaired
+  ([#44](https://github.com/pchrysostomou/ananke/issues/44)).
+- After two lost stores, a move that an operator asks for can leave a range without a leader for good
+  ([#369](https://github.com/pchrysostomou/ananke/issues/369)). Let the rebalancer replace the lost replicas first.
+- One node applies one entry at a time, for all its ranges, so a start with a thousand ranges keeps clients waiting
+  ([#427](https://github.com/pchrysostomou/ananke/issues/427)).
+
+And these are limits:
+
+- A node that was called empty can still get a replica that was asked for before
+  ([#446](https://github.com/pchrysostomou/ananke/issues/446)). Look again before you stop it.
+- Nothing asks for a split or a merge by itself: an operator or a program has to.
+- Ten thousand ranges on one cluster are no aim of this release.
+- No program in this release starts a node with ranges. Such a node has run in the simulator only, and in no production.
+  On real files the tests run the storage engine and the stores of older releases.
+
+## Before 0.4.0
+
+There were no notes. The tags `v0.1.0`, `v0.2.0` and `v0.3.0` say what each brought: the runtime and the simulator, the
+storage engine, and Raft.

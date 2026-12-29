@@ -1,6 +1,7 @@
-//! The ananke storage engine (SPEC.md §2): a write-ahead log, versioned memtables and
-//! SSTables under a manifest, an LSM tree as Phase 1 proceeds. Everything is generic over [`ananke_env::Environment`], so the
-//! code that runs on a real disk is the code the simulator crashes ten thousand times.
+//! The ananke storage engine (SPEC.md §2): a write-ahead log, versioned memtables, and
+//! SSTables under a manifest with leveled compaction. Everything is generic over
+//! [`ananke_env::Environment`], so the code that runs on a real disk is the code the
+//! simulator crashes ten thousand times.
 //!
 //! This is the one crate the workspace permits `unsafe` in (BOOTSTRAP_PROMPT.md,
 //! principle 3). Nothing here uses it yet, so the crate carries no `allow` and the

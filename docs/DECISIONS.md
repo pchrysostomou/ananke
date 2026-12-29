@@ -53429,4 +53429,42 @@ owner has tagged and published it. The release notes name the change of the stor
 
 ---
 
-_Next entry: D-290. Add one before implementing anything not covered above._
+## D-290 — Release 0.4.0: its number, its crates, its store and its notes, and what of it is the owner's (D-011, SHARD.md §12; follows D-288 and D-289; asked for by the owner)
+
+**Decided 2026-12-29.** The owner asked on that day for the release to be prepared and not published. The number and the
+crates are proposed here, and stand unless the owner says otherwise before the tag.
+
+**Question.** Phase 3 has ended (D-289). What is its release called, which crates does it have, and what does it have to
+bring along?
+
+**1. The number is 0.4.0, for the whole workspace.** The format of a Raft store has changed since 0.3.0, and no store of
+0.3.0 opens (D-059, D-060). Public items of `ananke-raft` have changed too. Below 1.0 Cargo takes a new second number for a
+change that can break a program, and a new third number for one that cannot.
+
+**2. Five crates:** `ananke-env`, `ananke-storage`, `ananke-raft`, `ananke-shard` for the first time, and `ananke`, which
+holds the name and has no code. `ananke-server` and `ananke-sim` stay out, as before. The pages of the crates say what is
+there today. Three of them still described the phase in which they had been begun.
+
+**3. Its store** (D-288, point 3) was written by the build of the commit that set the version, 26 times over, and all runs
+gave the same bytes. They are the bytes of 0.3.0's store: what this small store holds is laid out as before.
+`the_release_of_this_build_has_a_store` had been red from the change of the version until the store was there.
+
+**4. Its notes are in RELEASES.md,** a new file. It has what SHARD.md §12 (Q5's third condition) and D-288 ask for: that no
+Raft store of 0.3.0 opens, and that 0.3.0 loses the log of a store that 0.2.0 wrote. It also lists the faults that are known
+and open, and first the three that can give wrong data (ananke#43, ananke#356, ananke#435).
+
+**5. The owner's part** is the tag `v0.4.0` on the merge of this change, and the publishing (D-011). Until then the README
+gives the versions of the tree, and sends the reader to crates.io for what is published. The documents do not agree on
+whether 0.3.0 ever was. Where it is not, it should stay out: 0.4.0 has all that it has, without its fault.
+
+**Rejected.**
+- *0.3.1.* It would tell a program on 0.3.0 that it can take the new one as it is, and its Raft store would not open.
+- *A 0.3.1 of `ananke-storage` alone, made from the old tag, with the repair of the log.* A program that asks for 0.3 would
+  get it without a change of its own. It needs a branch from the old tag and a night of its own, for a release of which no
+  user is known. It can still be made if one turns up.
+- *Leaving `ananke-shard` out, since no program starts a node with ranges.* `ananke-raft` is in the same state. Its page
+  says that it has run in the simulator only.
+
+---
+
+_Next entry: D-291. Add one before implementing anything not covered above._

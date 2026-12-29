@@ -1,6 +1,6 @@
 # Phase 3: a thousand ranges
 
-_December 2026. The close of Phase 3._
+_December 2026. The close of Phase 3, version 0.4.0._
 
 ## What Phase 3 built
 
