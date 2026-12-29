@@ -236,11 +236,12 @@ pub struct ServerConfig {
     /// absence. A node that ships has `None`.
     // D-271
     pub merge_without: Option<crate::merge::Rule>,
-    /// How many reads of one range may wait on this node for their confirmation before it takes
-    /// itself for failed ([`READS_OUTSTANDING`]). It has to be more than the clients of a range can
-    /// have in flight with it. With too low a number a node stops under an honest load, and with
-    /// too high a one it says nothing of a read that nobody will ever answer.
-    // D-289
+    /// How many reads of one range may wait on this node for their confirmation before it traces
+    /// that it has failed ([`READS_OUTSTANDING`]). It goes on all the same. The number has to be
+    /// more than the clients of a range can have in flight with it. With too low a one a node says
+    /// so under an honest load, and with too high a one it says nothing of a read that nobody will
+    /// ever answer.
+    // D-289, D-291
     pub reads_outstanding: usize,
     /// The node's known-buggy variants (the round's and the wire's).
     pub node: NodeVariants,
@@ -1476,9 +1477,9 @@ impl<E: Environment> ServerHost<E> {
         self.answer_later(range, to, request.client, request.seq, reply);
     }
 
-    /// Fails the node when a replica holds more registered reads, not counting those that
-    /// are confirmed, than its clients can have in flight with it
-    /// ([`ServerConfig::reads_outstanding`]).
+    /// Traces the node as failed when a replica holds more registered reads, not counting those
+    /// that are confirmed, than its clients can have in flight with it
+    /// ([`ServerConfig::reads_outstanding`]). It stops nothing (D-291).
     ///
     /// Every scenario that runs this node runs this, on every seed: a registration
     /// nothing will ever take back is a leak whatever answers it was waiting for,
