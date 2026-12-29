@@ -54,7 +54,7 @@ real machines runs inside a deterministic simulator, which injects the faults un
 
 | | |
 |---|---|
-| **Code** | About 347 000 lines of Rust: 188 000 in the crates, 160 000 in the simulation and its checks |
+| **Code** | About 348 000 lines of Rust: 188 000 in the crates, 160 000 in the simulation and its checks |
 | **Released** | Phase 0 (the runtime and simulator), Phase 1 (the storage engine) and Phase 2 (Raft), tagged `v0.1.0` to `v0.3.0` |
 | **Done, not yet tagged** | Phase 3, multi-raft sharding: many Raft groups on a node, descriptors, routing and the meta range, splits, moves by joint consensus with the collection of removed replicas, merges, and a rebalancer of replicas and leaders. D-289 goes through its exit criteria, clause by clause |
 | **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night, in parallel jobs divided by measured time (D-206). A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |

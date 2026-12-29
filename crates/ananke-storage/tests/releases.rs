@@ -73,7 +73,9 @@ fn disk_with(files: Files) -> (Sim, NodeId) {
 }
 
 /// What an open of the store found, and all that it holds then. Afterwards `key` is written.
-/// `strict` opens it as a server under Raft does, which refuses a damaged log.
+/// `strict` opens it as a server under Raft does, which refuses a damaged log. Each key is also
+/// read by itself, and the part from it to the next one. Such a read takes only the tables whose
+/// bounds, as the old manifest has them, let the keys in (D-282).
 fn open_and_write(
     sim: &mut Sim,
     node: NodeId,
@@ -87,6 +89,13 @@ fn open_and_write(
         config.refuse_log_damage = strict;
         let (db, recovery) = Engine::open(env, config).await.expect("the store opens");
         let all = db.scan(&b""[..]..&b"~"[..], &db.snapshot()).await.unwrap();
+        for (at, (key, value)) in all.iter().enumerate() {
+            assert_eq!(db.get(key).await.unwrap().as_ref(), Some(value));
+            let next = all.get(at + 1).map_or(&b"~"[..], |(next, _)| &next[..]);
+            let part = db.scan(&key[..]..next, &db.snapshot()).await.unwrap();
+            assert_eq!(part, all[at..=at]);
+        }
+        assert_eq!(db.get(b"in the middle").await.unwrap(), None);
         db.put(
             Bytes::from_static(key.as_bytes()),
             Bytes::from_static(b"today"),

@@ -187,8 +187,8 @@ fn before_d250(cores: impl Into<Variants>) -> Variants {
 }
 
 /// The range set of a pin's run whose seed was found after D-231 and before D-249: what D-249, D-251,
-/// D-262 and D-278 changed is off, and nothing else.
-// D-252, D-262, D-278
+/// D-262, D-278 and D-282 changed is off, and nothing else.
+// D-252, D-262, D-278, D-282
 fn ranges_before_d249(range: RangeVariants) -> RangeVariants {
     [
         // D-249

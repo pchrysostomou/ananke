@@ -34116,7 +34116,8 @@ the mean machine, so none of them decides the longest job.
 - Whether 25 jobs at once get slower machines than 16. The premerge run's were 5 % slower than the
   mean one, and the last run's 10 %. Two runs do not tell that from chance.
 
-**Amended by D-289.** Item 7: the gate's tests without optimization are seven jobs, divided as CI divides its own.
+**Amended by D-284 and D-289.** Items 2 and 3: the nightly has 27 shards and `rest`, so one CI run and one nightly hold
+36 jobs together. Item 7: the gate's tests without optimization are seven jobs, divided as CI divides its own.
 
 ---
 
@@ -52886,10 +52887,9 @@ keeps a process with this run alone under 12 GB. The process of a tier has the r
 alone. Its three tests are a binary of their own, `sim/tests/thousand.rs`, and hold one lock, for a shard starts its
 binaries one after another and the tests of one binary at once. In the night they are a shard of their own, the 27th.
 All other rows are divided over 26 shards now and not 24, for the runs with 118 ranges (D-283) weigh 20,526.8 together,
-and so a shard takes as long as before. `nightly.yml` starts three more jobs, and one merge needs 36 of the 40 that may
-run at once (CONTRIBUTING.md, "CI and workflow"; D-206). The run's beginning, 1.5 million records up to the splits of
-the hundred, is in the determinism test (`sim/tests/parallel.rs`), where the form with few ranges stands for what comes
-after the quiet window.
+and so a shard takes about as long as before. `nightly.yml` starts three more jobs, and one merge needs 36 of the 40
+that may run at once (D-206). The run's beginning, 1.5 million records up to the splits of the hundred, is in the
+determinism test (`sim/tests/parallel.rs`), where the form with few ranges stands for what comes after the quiet window.
 
 **Broken on purpose.** A rebalancer that begins its rounds without a pause, and a node that ships each frame ten times: the
 cap on records stops both. A driver and an end of the trace that take a replica of any generation, a driver that does not
@@ -53300,7 +53300,8 @@ a second for each of the ninety pairs (52348761553; D-284).
    ([52302442554](https://github.com/pchrysostomou/ananke/actions/runs/52302442554)). No test had failed, but the
    rebalancer's tests alone had taken 53 minutes, and what comes after the node's was not run. It is seven jobs now: six
    that divide the tests of the simulation as CI does, and one with all others (`.github/workflows/nightly-dev.yml`,
-   `scripts/nightly.sh --dev`). On this tree the longest took {DEV_LONGEST} minutes
+   `scripts/nightly.sh --dev`). `scripts/check-nightly-shards.sh` holds them to CI's groups. On the joined tree, before
+   its last small commits, the longest took 39.3 minutes
    ([52415648905](https://github.com/pchrysostomou/ananke/actions/runs/52415648905)).
 10. *The words of D-278 left something out.* What stands behind a merge that waits for the jobs of the range on its
    right waits with it. And the question that a range asks of the one on its right may pass the question that this one
