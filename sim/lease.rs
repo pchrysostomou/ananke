@@ -852,6 +852,11 @@ pub fn late_first_append(
     Some(stage.end())
 }
 
+/// For how long the process of shape 7 stands still at the most while its clock runs: well within
+/// the two election timeouts after which a silent replica owes its election.
+// D-296
+const PAUSED: Duration = Duration::from_millis(300);
+
 /// How the leader of shape 7 stands still.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Still {
@@ -868,6 +873,10 @@ pub enum Still {
 /// successor before it takes the read. The client there gives up before the cut ends. Once it has
 /// ended, a client reads at the successor, which answers by its lease or by a round.
 ///
+/// Where its clock runs, the leader goes on after 300 ms at the latest, elected successor or not:
+/// its other replicas owe an election by that clock, and the check of the timers asks for it. The
+/// client reads there after the successor's write all the same.
+///
 /// # Panics
 ///
 /// If a step of the shape does not happen. The message names the seed.
@@ -881,7 +890,19 @@ pub fn stood_still(cluster: Cluster, seed: u64, still: Still, lease_reads: bool)
         Still::ClockStops => stage.sim.suspend(old),
         Still::ClockRuns => stage.sim.pause(old),
     }
-    let new = stage.next_leader();
+    let (deposed, range) = (stage.old, stage.range);
+    let elected = stage.within(PAUSED, |event| {
+        matches!(event, TraceEvent::RaftLeader { server, range: of, .. }
+            if *server != deposed && *of == range)
+    });
+    let new = if let Some(TraceEvent::RaftLeader { server, .. }) = elected {
+        server
+    } else {
+        if still == Still::ClockRuns {
+            stage.sim.resume(old);
+        }
+        stage.next_leader()
+    };
     stage.write(stage.away, new, "b");
     stage.sim.resume(old);
     stage.read();
