@@ -405,6 +405,10 @@ pub enum SplitRefusal {
     /// a range, on either side.
     // D-262
     SplitOpen,
+    /// The key or the value of a write is larger than a node takes. The node refused it before it
+    /// proposed it, and so does every other node, so the write never takes effect.
+    // D-299
+    TooLarge,
 }
 
 impl SplitRefusal {
@@ -419,6 +423,7 @@ impl SplitRefusal {
             SplitRefusal::SystemRange => 5,
             SplitRefusal::NoMergeWait => 6,
             SplitRefusal::SplitOpen => 7,
+            SplitRefusal::TooLarge => 8,
         }
     }
 
@@ -433,6 +438,7 @@ impl SplitRefusal {
             5 => Some(SplitRefusal::SystemRange),
             6 => Some(SplitRefusal::NoMergeWait),
             7 => Some(SplitRefusal::SplitOpen),
+            8 => Some(SplitRefusal::TooLarge),
             _ => None,
         }
     }
@@ -448,6 +454,7 @@ impl SplitRefusal {
             SplitRefusal::SystemRange => "system-range",
             SplitRefusal::NoMergeWait => "no-merge-wait",
             SplitRefusal::SplitOpen => "split-open",
+            SplitRefusal::TooLarge => "too-large",
         }
     }
 }

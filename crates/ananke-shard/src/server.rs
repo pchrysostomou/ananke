@@ -75,7 +75,7 @@ use bytes::Bytes;
 use self::merge::coordinate::Merges;
 pub use self::merge::coordinate::{merge_client, merge_tick_client};
 pub(crate) use self::merge::joins::JoinLookup;
-use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
+use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged, is_too_large};
 use crate::collection::{
     ASKS_AFTER, Candidate as RemovalCandidate, Collection, Mark, Marks, Observed, Queries,
     QuietRanges, RemovalProof, refusal,
@@ -392,18 +392,41 @@ pub fn root_state_into(
             );
         }
     }
-    let spans: Vec<(RangeId, Bytes, Bytes)> = hosted
+    batch.put(system::digest_key(), digest_of(bootstrap, servers, hosted));
+}
+
+/// The digest of the bootstrap configuration as range 0 keeps it, over the `configured` ranges.
+fn digest_of(
+    bootstrap: &[ServerId],
+    servers: &[(ServerId, SocketAddr)],
+    configured: &[Range],
+) -> Bytes {
+    let spans: Vec<(RangeId, Bytes, Bytes)> = configured
         .iter()
         .map(|range| {
             let span = range.span();
             (range.id, span.start, span.end)
         })
         .collect();
-    batch.put(
-        system::digest_key(),
-        system::encode_digest(system::digest(bootstrap, servers, &spans)),
-    );
+    system::encode_digest(system::digest(bootstrap, servers, &spans))
 }
+
+/// Why a node does not start on a store that another configuration has founded: [`run`]'s error holds
+/// it.
+// D-299
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnotherCluster;
+
+impl std::fmt::Display for AnotherCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the store was founded with another configuration of the cluster: its nodes, their \
+             addresses and the three that found it stay as they were at the first start",
+        )
+    }
+}
+
+impl std::error::Error for AnotherCluster {}
 
 /// Range 1's state at index 0 (SHARD.md §1, §2): a record per user range keyed by its
 /// end key. Returns what `MetaApplied { index: 0 }` names.
@@ -5988,6 +6011,18 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 if is_ranged(&bytes) {
                     if let Ok(ranged) = RangedRequest::decode(bytes.clone()) {
                         let (range, request) = (ranged.range, ranged.request);
+                        // Before anything else of the node sees it, so no replica has a record of it.
+                        // D-299
+                        if is_too_large(&request.command) {
+                            let response = Response {
+                                client: request.client,
+                                seq: request.seq,
+                                reply: Reply::Outcome(Outcome::Refused(SplitRefusal::TooLarge)),
+                            };
+                            let refusal = RangedResponse { range, response };
+                            let _ = sock.send(from, refusal.encode()).await;
+                            continue;
+                        }
                         // D-267
                         local.push(if once::is_write(&request.command) {
                             Local::Write {
@@ -6323,10 +6358,26 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // D-096: the initial state, one batch, before the tasks, in the
     // configured directory alone.
     let engine_of_node = anchor.engine().clone();
-    let bootstrapped_now = is_bootstrap
-        && !reseeded_now
-        && engine.dir == base_dir
-        && engine_of_node.get(&system::digest_key()).await?.is_none();
+    let founds = is_bootstrap && !reseeded_now && engine.dir == base_dir;
+    let founded_with = if founds {
+        engine_of_node.get(&system::digest_key()).await?
+    } else {
+        None
+    };
+    // Three files that differ found three clusters, each on its own node, and an address that was
+    // changed in one of them later is one that range 0 does not have. A digest says only that they
+    // differ. A store that a re-seed made is not asked: it has none until range 0's stream is in.
+    // D-299
+    if let Some(digest) = &founded_with
+        && *digest != digest_of(&bootstrap, &servers, &bootstrap_ranges)
+    {
+        env.trace(TraceEvent::RaftServerFailed {
+            server,
+            reason: AnotherCluster.to_string(),
+        });
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, AnotherCluster));
+    }
+    let bootstrapped_now = founds && founded_with.is_none();
     // Its `MetaApplied { index: 0 }` is traced after the replicas' creations below,
     // so that check 16 finds every descriptor it names already in check 7's map
     // (SHARD.md §8; D-098).
