@@ -53498,6 +53498,56 @@ runs real nodes, and one was told too widely.
 
 **The tag** `v0.4.0` goes on the merge of this change, and no longer on the one before it (D-290, point 5).
 
+## D-298 — A program can run on one thread, and a second one watches its disk and its steps (`crates/ananke-env/src/real/watch.rs`; follows D-200 and D-292)
+
+**Decided 2026-12-29.**
+
+**What was missing.** `RealEnv::run` builds a runtime with as many threads as the machine has cores. A node's code counts on
+an order of events in which one task runs at a time, since the simulator draws no other (D-110, D-114, D-251, D-261). And an
+error of the disk comes back to the task that made the call, but a disk that hangs gives none. The node's loop does not wait
+for its disk between two rounds (`crates/ananke-shard/src/node.rs`), so such a node would lead its ranges and store nothing.
+Its program could not end either: a runtime that is dropped waits for its open calls without a bound.
+
+**Decision.** `RealEnv::run_on_one_thread` runs everything on the thread that calls it. `RealEnv::run` stays as it is, and
+`ananke-server echo` with it.
+- *A second thread watches.* It wakes at half of `Watch::step`, or at a tenth of `Watch::disk_call` if that is shorter. Every
+  call of `RealFs` and `RealFile` is noted from the moment it is handed over until it has returned, also where nobody waits
+  for it any more. If the oldest has been open for longer than `Watch::disk_call`, the watch writes a line with the call and
+  its path, traces `DiskCallHangs` and ends the process with `Watch::exit_code`. The log can stand on the disk that hangs, so
+  another thread writes the line, and the watch waits a second for it.
+- *A call's age is counted in time that the watch has seen pass.* What lies between two looks counts as two pauses at most.
+  A process that was stopped for a minute, or a machine that slept, does not take a healthy call for one that hangs.
+- *A step of a task that holds the thread for longer than `Watch::step`* is traced as `LongStep`, with the task's name and the
+  length, once it is over. One that goes on for twenty times as long is traced meanwhile, once.
+- *The end does not wait for a call that hangs.* What it was to write is written or not, as after a kill.
+
+**What it does not do.** Where the kernel holds a thread in a call that nothing can interrupt, it keeps the process and its
+sockets until the call returns, also after a SIGKILL (from the kernel's design; not tried here). No other thread of it runs.
+
+**Rejected.**
+- *One thread for `RealEnv::run` too.* The echo runs have nothing to gain, and their tests would have to be read again.
+- *A beat that a task gives and the watch misses.* It needs a hundred wake-ups a second and cannot name the task.
+- *To end the process also where the one thread stands still.* A long step is a matter of speed until a run shows more.
+
+**How it was tested.** `crates/ananke-env/tests/real_watch.rs` starts itself again as a process for each case. A named pipe
+that nobody opens for writing plays the disk that hangs.
+- *The control* passes its five tests, and so do all 137 of `ananke-env` and `ananke-server`, the three processes of the echo
+  among them ([52581006903](https://github.com/pchrysostomou/ananke/actions/runs/52581006903)).
+- *No call is seen as hanging, the end waits for the open calls, no long step is told:* in the same run two children "have not
+  ended after 90 s", and the trace has one line of the long step in place of two.
+- *The watch counts by the clock, and does not tell of a step while it goes on:* a process that was stopped for six seconds is
+  ended after "7005 ms" with the watch's exit code, and again a line of the long step is missing.
+- *A call may take a twentieth of its bound, and the runtime has many threads:* the slow call ends its process after "200 ms",
+  and a task runs on another thread than the one that called. These two plants and the control on the final code are in
+  [52586545517](https://github.com/pchrysostomou/ananke/actions/runs/52586545517).
+- The last two stood still in the first run, for as long as it lasted. The tests let a call return by opening its pipe for
+  writing. That waits for a reader, and the plants had ended theirs. They open it for both ways now and fail within seconds.
+
+**No seed moves.** The change is in `ananke-env`'s `real` module, in two trace events that only it emits, and in their lines of
+the bridge. The digests of the sweeps' traces are the same before and after, 1,850 lines of 185 families
+([52583578930](https://github.com/pchrysostomou/ananke/actions/runs/52583578930) and
+[52583614322](https://github.com/pchrysostomou/ananke/actions/runs/52583614322)).
+
 ---
 
-_Next entry: D-292. Add one before implementing anything not covered above._
+_Next entry: D-299. Add one before implementing anything not covered above._
