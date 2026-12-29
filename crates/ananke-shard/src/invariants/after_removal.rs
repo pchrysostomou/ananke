@@ -7,9 +7,10 @@
 //!
 //! **A replica ends** with
 //! - its `RangeRemoved`, whatever the cause;
-//! - a start of its node that neither recovers it nor names it. A crash can cut the record of a
-//!   deletion that is durable (D-167). A start recovers a replica without naming it where that has no
-//!   descriptor yet (D-107): its store was given up, it came back empty, and its leader feeds it;
+//! - a start of its node that does not name it, unless that start recovers it as one whose store was
+//!   given up. A crash can cut the record of a deletion that is durable (D-167). A replica whose store
+//!   was given up comes back empty and has no descriptor until its leader has fed it (D-107), so its
+//!   start recovers it and does not name it. Any other that a start recovers it names too;
 //! - the refusal of its node's store, which ends every replica there.
 //!
 //! **One begins** with
@@ -30,7 +31,7 @@
 // D-NNN
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, TraceEvent};
+use ananke_env::{Instant, RecoveredAs, TraceEvent};
 use ananke_raft::steps::{Map, Set};
 
 mod plain;
@@ -61,7 +62,8 @@ impl Gap {
 pub struct AfterRemoval {
     /// The ranges of which each node has a replica.
     held: Map<u64, Set<u64>>,
-    /// Those that each node has recovered since it last crashed or its store was refused.
+    /// Those that each node has recovered since it last crashed or its store was refused, of the ones
+    /// whose store was given up.
     recovered: Map<u64, Set<u64>>,
     /// By node and range, each time without a replica since the first one went. An apply can be as old as
     /// an earlier one.
@@ -86,9 +88,11 @@ impl AfterRemoval {
                     self.begins(node, *range, record.decided);
                 }
             }
-            TraceEvent::RaftRecovered { range, .. } => {
+            TraceEvent::RaftRecovered { range, state, .. } => {
                 let Some(node) = node else { return };
-                self.recovered.entry(node).or_default().insert(*range);
+                if !matches!(state, RecoveredAs::Neither) {
+                    self.recovered.entry(node).or_default().insert(*range);
+                }
                 self.begins(node, *range, record.decided);
             }
             TraceEvent::NodeCrashed { node } => {

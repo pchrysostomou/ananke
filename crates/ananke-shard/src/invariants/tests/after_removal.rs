@@ -2,7 +2,7 @@
 //! written by hand and on drawn ones. Each verdict is compared with that of the plain form.
 // D-NNN
 
-use ananke_env::RangeRemovedCause;
+use ananke_env::{RangeRemovedCause, RecoveredAs};
 
 use super::*;
 
@@ -110,33 +110,62 @@ fn a_node_does_nothing_for_a_range_between_two_replicas_of_it() {
     }
 }
 
+/// A replica that a start recovers as `state` says.
+fn recovered_as(node: u64, range: u64, state: RecoveredAs) -> TraceRecord {
+    let mut record = recovered(node, range, 0);
+    if let TraceEvent::RaftRecovered { state: own, .. } = &mut record.event {
+        *own = state;
+    }
+    record
+}
+
 fn crashed(node: u64) -> TraceRecord {
     let own = NodeId::new(u32::try_from(node).expect("small"));
     record(node, TraceEvent::NodeCrashed { node: own })
 }
 
-/// A start that recovers a replica and does not name it has it all the same: one without a descriptor. What the
-/// node recovered before it crashed, or before its store was refused, does not count, nor does what another node
-/// recovers, or this one of another range.
+/// A start that recovers a replica whose store was given up has it, though it does not name it: that one has no
+/// descriptor. What the node recovered before it crashed, or before its store was refused, does not count, nor
+/// does what another node recovers, or this one of another range. An ordinary replica does not count either.
 #[test]
-fn a_start_has_what_it_recovers_and_does_not_name() {
+fn a_start_has_a_replica_given_up_that_it_recovers_and_does_not_name() {
+    use RecoveredAs::{Neither, Quarantined, Refused};
     for did in served() {
         for before in [crashed(1), refused(1)] {
-            let start = [recovered(1, 5, 0), restated(1, &[6]), did.clone()];
-            let right = [&[made(1, 5), before.clone()], &start[..]].concat();
-            assert_eq!(verdict(&in_order(&right)), Ok(()));
-            for not_this in [recovered(2, 5, 0), recovered(1, 6, 0)] {
+            for state in [Refused, Quarantined] {
+                let start = [recovered_as(1, 5, state), restated(1, &[6]), did.clone()];
+                let right = [&[made(1, 5), before.clone()], &start[..]].concat();
+                assert_eq!(verdict(&in_order(&right)), Ok(()));
+            }
+            for (node, range, state) in [(2, 5, Refused), (1, 6, Refused), (1, 5, Neither)] {
                 let wrong = [
                     made(1, 5),
-                    recovered(1, 5, 7),
+                    recovered_as(1, 5, Refused),
                     before.clone(),
-                    not_this,
+                    recovered_as(node, range, state),
                     restated(1, &[6]),
                     did.clone(),
                 ];
                 verdict(&in_order(&wrong)).expect_err("this start has none");
             }
         }
+    }
+}
+
+/// A replica that was removed and is there again after a crash: the start recovers it as an ordinary one, and does
+/// not name it. What the node does with it is wrong.
+#[test]
+fn a_removed_replica_that_a_start_brings_back_serves_nothing() {
+    for did in served() {
+        let back = [
+            made(1, 5),
+            removed(1, 5),
+            crashed(1),
+            recovered(1, 5, 7),
+            restated(1, &[6]),
+            did.clone(),
+        ];
+        verdict(&in_order(&back)).expect_err("it had gone");
     }
 }
 
@@ -192,7 +221,8 @@ fn both_forms_of_the_clause_agree_on_drawn_lists() {
             records.push(match draw(10) {
                 0 => made(node, range),
                 1 => installed(node, range, false),
-                2 => recovered(node, range, 7),
+                2 if draw(2) == 0 => recovered(node, range, 7),
+                2 => recovered_as(node, range, RecoveredAs::Refused),
                 3 => restated(node, &[range]),
                 4 => refused(node),
                 5 | 6 => removed(node, range),

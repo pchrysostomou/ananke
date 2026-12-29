@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, TraceEvent};
+use ananke_env::{Instant, RecoveredAs, TraceEvent};
 
 /// What one record says of a node's replica of a range.
 struct Word {
@@ -20,12 +20,14 @@ struct Word {
 fn words(records: &[TraceRecord], node: u64, range: u64) -> Vec<Word> {
     let mut words = Vec::new();
     let mut had = false;
-    // Whether this start of the node has recovered it.
+    // Whether this start of the node has recovered it as one whose store was given up.
     let mut recovered = false;
     for (place, record) in records.iter().enumerate() {
         let here = record.node.is_some_and(|own| u64::from(own.get()) == node);
         recovered = match &record.event {
-            TraceEvent::RaftRecovered { range: of, .. } if here && *of == range => true,
+            TraceEvent::RaftRecovered {
+                range: of, state, ..
+            } if here && *of == range => !matches!(state, RecoveredAs::Neither),
             TraceEvent::NodeCrashed { node: of } if u64::from(of.get()) == node => false,
             TraceEvent::RaftRefused { server, .. } if *server == node => false,
             _ => recovered,
@@ -40,7 +42,7 @@ fn words(records: &[TraceRecord], node: u64, range: u64) -> Vec<Word> {
             } if here && *of == range => true,
             TraceEvent::RangeRemoved { range: of, .. } if here && *of == range => false,
             // A start speaks of the ranges it states, and of the ones that the node had before and that it did
-            // not recover.
+            // not recover as given up.
             TraceEvent::RangesRestated { ranges, .. } if here => match ranges.contains(&range) {
                 false if !had || recovered => continue,
                 stated => stated,
