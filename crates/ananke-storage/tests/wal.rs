@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use ananke_env::sim::{Refused, Sim, SimConfig};
 use ananke_env::{Environment, File, FileSystem, OpenOptions, TraceEvent, WalStop, WalStopReason};
+use ananke_storage::crc32c::crc32c;
 use ananke_storage::wal::{HEADER_LEN, LogDamaged, encode_record, segment_path};
 use ananke_storage::{CoveredStop, HeadGap, HeadGapPolicy, Recovery, Variant, Wal, WalConfig};
 use bytes::Bytes;
@@ -1212,5 +1213,148 @@ fn a_loss_of_power_inside_an_open_costs_no_record() {
             held == 2,
             "{refused:?}: {uncut}, {cut}"
         );
+    }
+}
+
+/// [`records`] as release 0.2.0 wrote them: `len | crc32c | seq | payload`.
+fn records_of_0_2(first: u64, payloads: &[&[u8]]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for (seq, payload) in (first..).zip(payloads) {
+        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
+        let seq = seq.to_le_bytes();
+        let sum = crc32c(&[&len[..], &seq, payload].concat()).to_le_bytes();
+        buf.extend([&len[..], &sum, &seq, payload].concat());
+    }
+    buf
+}
+
+/// What a recovery reads of one segment that holds `bytes`, and where it stops.
+fn read_segment(bytes: Vec<u8>) -> (Vec<Bytes>, Option<(u64, WalStopReason)>) {
+    let mut sim = Sim::new(SimConfig::new(3));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    env.clone().spawn("setup", async move {
+        write_segment(&env, 1, bytes).await;
+    });
+    sim.run_for(Duration::from_millis(1));
+    let (recovery, _) = recover(&mut sim, node, Variant::Correct);
+    let stop = recovery.stop.map(|stop| (stop.offset, stop.reason));
+    (recovery.records, stop)
+}
+
+// D-288
+#[test]
+fn a_log_of_release_0_2_is_read_beside_the_segments_of_today() {
+    let mut sim = Sim::new(SimConfig::new(3));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    env.clone().spawn("setup", async move {
+        write_segment(&env, 1, records_of_0_2(1, &[b"one", b""])).await;
+        write_segment(&env, 2, Vec::new()).await;
+        write_segment(&env, 3, records_of_0_2(3, &[b"three"])).await;
+        write_segment(&env, 4, records(4, &[b"four", b"five"])).await;
+    });
+    sim.run_for(Duration::from_millis(1));
+    let (recovery, names) = recover(&mut sim, node, Variant::Correct);
+    assert_eq!(recovery.stop, None);
+    assert_eq!(recovery.records, ["one", "", "three", "four", "five"]);
+    assert_eq!((recovery.first_seq, recovery.next_seq), (1, 6));
+    assert_eq!(
+        names.len(),
+        5,
+        "nothing is cut, and a new one is begun: {names:?}"
+    );
+}
+
+/// Every bit of the second record flipped, and every length that a crash can leave: what
+/// stands before the damage is read and nothing else.
+// D-288
+#[test]
+fn damage_in_a_segment_of_release_0_2_stops_the_log_where_it_is() {
+    let whole = records_of_0_2(1, &[b"alpha", b"beta", b"gamma"]);
+    let ends = [0, 21, 41, 62];
+    assert_eq!(whole.len(), ends[3]);
+    let kept = |n: usize| ["alpha", "beta", "gamma"][..n].to_vec();
+
+    for bit in ends[1] * 8..ends[2] * 8 {
+        let mut bytes = whole.clone();
+        bytes[bit / 8] ^= 1 << (bit % 8);
+        let (records, stop) = read_segment(bytes);
+        assert_eq!(records, kept(1), "bit {bit}");
+        let (offset, _) = stop.expect("a stop");
+        assert_eq!(offset, 21, "bit {bit}");
+    }
+    for len in 0..=whole.len() {
+        let (records, stop) = read_segment(whole[..len].to_vec());
+        let n = ends.iter().rposition(|end| *end <= len).unwrap();
+        assert_eq!(records, kept(n), "cut to {len}");
+        let at = (ends[n] != len).then_some(ends[n] as u64);
+        assert_eq!(stop.map(|(offset, _)| offset), at, "cut to {len}");
+        if n > 0 && at.is_some() {
+            let torn = Some(WalStopReason::TornRecord);
+            assert_eq!(stop.map(|(_, reason)| reason), torn, "cut to {len}");
+        }
+    }
+}
+
+/// A flipped bit in the length of an old record can look like a write that a crash cut short, and
+/// whole records can stand behind it. So an open that refuses damage refuses an old segment
+/// wherever reading stops in it, also at a write that was cut short, and touches nothing. Any
+/// other open cuts the log there, as release 0.2.0 did.
+// D-288
+#[test]
+fn an_open_that_refuses_damage_refuses_any_stop_in_a_segment_of_release_0_2() {
+    let first = records_of_0_2(36, &[b"one", b"two", b"three"]);
+    let mut longer = first.clone();
+    // The length of the second record.
+    longer[19 + 2] ^= 1;
+    let behind = records_of_0_2(39, &[b"four", b"five"]);
+    let short = first[..first.len() - 1].to_vec();
+    let cases = [
+        ("a damaged length", vec![longer, behind], 19, vec!["one"]),
+        ("a write cut short", vec![short], 38, vec!["one", "two"]),
+    ];
+    for (name, segments, offset, kept) in cases {
+        let mut sim = Sim::new(SimConfig::new(3));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let (e, all) = (env.clone(), segments.clone());
+        env.spawn("setup", async move {
+            for (n, bytes) in (1..).zip(all) {
+                write_segment(&e, n, bytes).await;
+            }
+        });
+        sim.run_for(Duration::from_millis(1));
+
+        let stop = Some(WalStop {
+            segment: 1,
+            offset,
+            reason: WalStopReason::TornRecord,
+        });
+        let (refused, names) = open_once(&mut sim, &env, Variant::Correct, true);
+        let damage = refused.expect_err(name);
+        assert_eq!((damage.stop, damage.covered), (stop, vec![]), "{name}");
+        assert_eq!(names.len(), segments.len(), "{name}: {names:?}");
+
+        // It is there as it was: the next open comes to the same place.
+        let (opened, _) = open_once(&mut sim, &env, Variant::Correct, false);
+        let recovery = opened.expect(name);
+        assert_eq!(recovery.stop, stop, "{name}");
+        assert_eq!(recovery.records, kept, "{name}");
+    }
+}
+
+/// A segment of today whose first record is damaged, in any one bit, is not taken for one of
+/// release 0.2.0.
+// D-288
+#[test]
+fn a_damaged_segment_of_today_is_not_read_as_an_old_one() {
+    let whole = records(1, &[b"alpha", b"beta"]);
+    for bit in 0..(HEADER_LEN + 5) * 8 {
+        let mut bytes = whole.clone();
+        bytes[bit / 8] ^= 1 << (bit % 8);
+        let (records, stop) = read_segment(bytes);
+        assert_eq!(records, [""; 0], "bit {bit}");
+        assert_eq!(stop, Some((0, WalStopReason::BadChecksum)), "bit {bit}");
     }
 }

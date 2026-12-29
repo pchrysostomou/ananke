@@ -76,8 +76,13 @@ use crate::crc32c;
 pub type Seq = u64;
 
 /// The bytes before the payload: `len: u32 LE | header crc32c: u32 LE | crc32c: u32
-/// LE | seq: u64 LE`.
+/// LE | seq: u64 LE`. A log says nowhere how its records are laid out: whoever changes
+/// this has to see that a log of each release before is still read (`tests/releases.rs`).
 pub const HEADER_LEN: usize = 20;
+
+/// The same in a log that release 0.2.0 wrote: `len | crc32c | seq`, without a checksum of
+/// the header (D-027).
+const HEADER_LEN_0_2: usize = 16;
 
 /// The log to run: the correct one, or one of the known bugs the crash sweep must
 /// catch. The sweep passing the correct log and failing each buggy one is what shows
@@ -206,13 +211,19 @@ pub struct WalConfig {
     /// gone, and a caller that promised them cannot go on (D-027). Off, the log is
     /// cut at the stop as the SPEC says. A torn record is cut either way: only a
     /// write in flight at a crash leaves one, and it was never acknowledged.
+    ///
+    /// A segment that release 0.2.0 wrote is refused wherever reading stops in it. A
+    /// damaged length looks like a torn record there, and whole records can stand
+    /// behind it. So a store of that release whose last write a crash cut short has to
+    /// be opened once without this (D-288).
     pub refuse_damage: bool,
 }
 
 /// The error [`Wal::open`] fails with under [`WalConfig::refuse_damage`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogDamaged {
-    /// Where reading stopped, at a bad checksum or a gap.
+    /// Where reading stopped, at a bad checksum or a gap, or anywhere in a segment of
+    /// release 0.2.0.
     pub stop: Option<WalStop>,
     /// Corrupt records skipped in segments below the expected head.
     pub covered: Vec<WalStop>,
@@ -337,7 +348,8 @@ struct Superseded {
 }
 
 /// Parses one segment's bytes, expecting the records to continue the numbering from
-/// `first_seq + records.len()`; the log's first record sets `first_seq`. A jump
+/// `first_seq + records.len()`; the log's first record sets `first_seq`. A segment of
+/// release 0.2.0 is read by that release's layout ([`of_release_0_2`]). A jump
 /// forward that lands at or below `expected_head` skips only records held elsewhere,
 /// so the records before it are dropped and the numbering restarts there rather than
 /// stopping. A jump *backwards* at a segment's first record supersedes instead, and
@@ -353,36 +365,24 @@ fn parse_segment(
     records: &mut Vec<Bytes>,
     superseded: &mut Option<Superseded>,
 ) -> Result<(), (u64, WalStopReason, Option<Seq>)> {
+    let old = verify && of_release_0_2(bytes);
+    let header_len = if old { HEADER_LEN_0_2 } else { HEADER_LEN };
     let mut offset = 0usize;
     while offset < bytes.len() {
         let rest = &bytes[offset..];
         let at = offset as u64;
-        if rest.len() < HEADER_LEN {
+        let Some(header) = Header::read(rest, header_len) else {
             return Err((at, WalStopReason::TornRecord, None));
+        };
+        if verify && !old && !header.is_whole() {
+            return Err((at, WalStopReason::BadChecksum, None));
         }
-        let len = u32::from_le_bytes(rest[..4].try_into().expect("4 bytes")) as usize;
-        let header_crc = u32::from_le_bytes(rest[4..8].try_into().expect("4 bytes"));
-        let crc = u32::from_le_bytes(rest[8..12].try_into().expect("4 bytes"));
-        let seq = u64::from_le_bytes(rest[12..20].try_into().expect("8 bytes"));
-        if verify {
-            let mut header = crc32c::Hasher::new();
-            header.update(&rest[..4]);
-            header.update(&rest[12..20]);
-            if header.finish() != header_crc {
-                return Err((at, WalStopReason::BadChecksum, None));
-            }
-        }
-        let Some(payload) = rest.get(HEADER_LEN..HEADER_LEN + len) else {
+        let (len, seq) = (header.len as usize, header.seq);
+        let Some(payload) = rest.get(header_len..header_len + len) else {
             return Err((at, WalStopReason::TornRecord, Some(seq)));
         };
-        if verify {
-            let mut hasher = crc32c::Hasher::new();
-            hasher.update(&rest[..4]);
-            hasher.update(&rest[12..20]);
-            hasher.update(payload);
-            if hasher.finish() != crc {
-                return Err((at, WalStopReason::BadChecksum, None));
-            }
+        if verify && !header.is_of(payload) {
+            return Err((at, WalStopReason::BadChecksum, None));
         }
         match *first_seq {
             None => *first_seq = Some(seq),
@@ -429,9 +429,73 @@ fn parse_segment(
             }
         }
         records.push(Bytes::copy_from_slice(payload));
-        offset += HEADER_LEN + len;
+        offset += header_len + len;
     }
     Ok(())
+}
+
+/// What stands before a record's payload, in either layout.
+struct Header {
+    len: u32,
+    /// The checksum of `len` and `seq`. Release 0.2.0 wrote none.
+    own: Option<u32>,
+    /// The checksum of `len`, `seq` and the payload.
+    crc: u32,
+    seq: Seq,
+}
+
+impl Header {
+    /// The header that `rest` begins with, if it is all there. `header_len` is
+    /// [`HEADER_LEN`] or [`HEADER_LEN_0_2`]: both end with the checksum of the whole and the
+    /// number.
+    fn read(rest: &[u8], header_len: usize) -> Option<Self> {
+        let word = |at: usize| Some(u32::from_le_bytes(rest.get(at..at + 4)?.try_into().ok()?));
+        let seq = rest.get(header_len - 8..header_len)?;
+        Some(Self {
+            len: word(0)?,
+            own: word(4).filter(|_| header_len == HEADER_LEN),
+            crc: word(header_len - 12)?,
+            seq: Seq::from_le_bytes(seq.try_into().ok()?),
+        })
+    }
+
+    /// The checksum of `len` and `seq`, which that of the whole goes on from.
+    fn sum(&self) -> crc32c::Hasher {
+        let mut sum = crc32c::Hasher::new();
+        sum.update(&self.len.to_le_bytes());
+        sum.update(&self.seq.to_le_bytes());
+        sum
+    }
+
+    /// Whether the header is as it was written, by its own checksum.
+    fn is_whole(&self) -> bool {
+        self.own == Some(self.sum().finish())
+    }
+
+    /// Whether `payload` is what was written with this header.
+    fn is_of(&self, payload: &[u8]) -> bool {
+        let mut sum = self.sum();
+        sum.update(payload);
+        sum.finish() == self.crc
+    }
+}
+
+/// Whether release 0.2.0 wrote the segment `bytes`: its first record is whole by that
+/// release's layout, and its header is not by today's. One segment has one layout, since an
+/// open never appends to a segment that it finds. A segment of today with a damaged first
+/// header is taken for an old one once in 2^32: what the old layout reads as the checksum of
+/// the whole is there the header's own. An old segment whose first record is damaged stops at
+/// its beginning, as it did in its own release.
+// D-288
+fn of_release_0_2(bytes: &[u8]) -> bool {
+    if Header::read(bytes, HEADER_LEN).is_some_and(|header| header.is_whole()) {
+        return false;
+    }
+    let Some(header) = Header::read(bytes, HEADER_LEN_0_2) else {
+        return false;
+    };
+    let payload = bytes.get(HEADER_LEN_0_2..HEADER_LEN_0_2 + header.len as usize);
+    payload.is_some_and(|payload| header.is_of(payload))
 }
 
 /// A record the writer has not taken yet.
@@ -582,6 +646,8 @@ impl<E: Environment> Wal<E> {
         let mut first_seq = None;
         let mut firsts: BTreeMap<u64, Seq> = BTreeMap::new();
         let mut stop = None;
+        // Whether that is in a segment of release 0.2.0.
+        let mut old_stop = false;
         let mut last_good = 0;
         // A stop at a record the caller holds elsewhere (numbered below the expected
         // head) loses nothing: the rest of that segment is skipped and reading goes on
@@ -677,6 +743,7 @@ impl<E: Environment> Wal<E> {
                     offset,
                     reason,
                 });
+                old_stop = verify && of_release_0_2(&bytes);
                 break;
             }
             last_good = segment;
@@ -712,13 +779,16 @@ impl<E: Environment> Wal<E> {
 
         // Damage the caller will not live with: refused before anything is cut, so
         // the next open sees the same damage and refuses again, rather than a log
-        // that was quietly shortened once (D-027).
+        // that was quietly shortened once (D-027). The layout of 0.2.0 cannot tell a
+        // damaged length from a write that a crash cut short, so any stop is damage there
+        // (D-288).
         if config.refuse_damage {
             let damaged_stop = stop.filter(|s| {
-                matches!(
-                    s.reason,
-                    WalStopReason::BadChecksum | WalStopReason::Gap { .. }
-                )
+                old_stop
+                    || matches!(
+                        s.reason,
+                        WalStopReason::BadChecksum | WalStopReason::Gap { .. }
+                    )
             });
             if damaged_stop.is_some() || !covered_stops.is_empty() {
                 return Err(io::Error::new(

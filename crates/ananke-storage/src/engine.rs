@@ -257,7 +257,9 @@ pub struct EngineConfig {
     /// a bad checksum, a gap, or a corrupt record skipped in a segment the tables
     /// cover (`wal::LogDamaged`, D-027). Off, the log is cut at the damage and the
     /// open reports it. A store under Raft sets this: a log shortened once would
-    /// read as whole at the next open.
+    /// read as whole at the next open. In a log that release 0.2.0 wrote a torn tail
+    /// is refused too, for it can be a damaged length: open such a store once without
+    /// this (D-288).
     pub refuse_log_damage: bool,
     /// Level 0 is compacted once it holds this many tables.
     pub l0_trigger: usize,
