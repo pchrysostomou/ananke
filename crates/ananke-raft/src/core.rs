@@ -366,8 +366,8 @@ pub enum Variant {
     /// Where reads share rounds, an append carries what the clock reads when it leaves, and not what
     /// the core gave the latest read: the core puts nothing there, or a server puts its clock over
     /// it. The round that begins for a read leaves at the very reading at which the read came, so
-    /// its answers do not confirm it. The read waits for the next heartbeat, and a clock that stands
-    /// still sends none. No answer is wrong.
+    /// its answers do not confirm it. The read waits for the next heartbeat, and while the clock
+    /// stands still none leaves. No answer is wrong.
     // D-297: every append says what the core gave the latest read.
     ReadMissesItsOwnRound,
 }

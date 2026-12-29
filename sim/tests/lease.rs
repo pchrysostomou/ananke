@@ -475,26 +475,25 @@ fn a_read_confirmed_by_a_heartbeat_from_before_a_standstill_is_caught_on_the_nod
 /// Nothing goes wrong, and no lease answers reads. A client reads at the leader, and the round that
 /// begins for the read leaves at the reading at which the read came. What its appends carry says all
 /// the same that they left after the read, so their answers confirm it. If they carried the clock's
-/// reading alone, the read would wait for the next heartbeat. It would get the right answer, so no
-/// other check says a word.
+/// reading alone, the read would wait for the next heartbeat. It would get the right answer, so the
+/// checks of the sweep say nothing.
 fn read_at_a_leader_without_a_lease(cluster: Cluster) {
     let judged = Mutex::new(Judged::default());
     let runs = sweep(seeds(), |seed| {
         let run = |variant| lease::read_by_its_round(cluster, seed, variant);
         let correct = run(Variant::Correct);
         let late = run(Variant::ReadMissesItsOwnRound);
+        let passed = checked("read-by-its-round", &correct, &judged)
+            .and_then(|()| correct.reads_by_their_rounds())
+            .and_then(|()| late.check());
         (
-            [
-                checked("read-by-its-round", &correct, &judged),
-                correct.reads_by_their_rounds(),
-                late.check(),
-            ],
+            passed,
             VariantOutcome::reported(late.reads_by_their_rounds()),
         )
     });
     print_judged("read-by-its-round", cluster, judged);
     let (correct, caught): (Vec<_>, Vec<_>) = runs.into_iter().unzip();
-    verdict(&correct.concat()).unwrap();
+    verdict(&correct).unwrap();
     let of = caught.len();
     let caught = violations(&caught);
     say("a read misses its own round", cluster, &caught, of);

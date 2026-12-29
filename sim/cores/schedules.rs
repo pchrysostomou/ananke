@@ -102,7 +102,8 @@ pub const WORLDS: [World; 6] = [
 
 /// The worlds in which no lease answers a read, and the reads share their rounds. A round is right
 /// after a restart and after a hand-over too, so these have both. They are for the correct core
-/// alone: a leader that lets a read take the round under way is not caught in them ([`LATE`]).
+/// alone. A leader that lets a read take the round under way is not caught in them, and neither is
+/// one that takes a heartbeat from before the read for a round ([`LATE`]).
 // D-297
 pub const SHARED: [World; 3] = [
     World {

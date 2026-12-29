@@ -213,8 +213,9 @@ impl Report {
     }
 
     /// Whether each read that the old leader served by a round since the shape began was confirmed
-    /// by the round that had begun for it: it is served within the time that two messages take. The
-    /// next heartbeat leaves later than that.
+    /// by the round that had begun for it: it is served within the time that two messages take, ten
+    /// milliseconds at most. The next heartbeat leaves at the second tick from there, which is ten
+    /// milliseconds later at least, and its answer takes two messages more.
     ///
     /// # Errors
     ///
