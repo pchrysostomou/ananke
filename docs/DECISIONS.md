@@ -53595,10 +53595,9 @@ install then and flushed nothing. An apply that failed ended its task or job, an
 
 **What it does not cover.** A call to the disk that never returns gives no error; the program's watcher takes that one.
 Where a new replica's store does not open after its install, the node serves that range from its next start. After `run`
-has returned its other tasks live on, so a program has to end its process. *A disk that stays full* ends each start again,
-at its open, its next write of the log or its next flush, and until then it can lead. The others go on while they are a
-majority, and elect anew each time that it led. Nothing here makes room: an operator does, or takes the server out. That
-is read from the code; no run has such a disk.
+has returned its other tasks live on, so a program has to end its process. *A disk that stays full* ends each start
+again, at its open, its next write of the log or its next flush. Until then it can lead, and the others elect anew each
+time that it led. An operator makes room or takes the server out. That is read from the code; no run has such a disk.
 
 **How it is tested.** Each test runs the code as it was beside the right one on the same seeds: `ApplyFailsAlone` and
 `SocketEndsUnsaid` for each server, `FlusherEndsAlone` for the engine, `MetaEndsAtAFailedSend` for that task.
@@ -53607,8 +53606,9 @@ is read from the code; no run has such a disk.
 - One group, 20 seeds, and a node with ranges, 8: the leader's disk refuses a write or read at each place. Others led
   after 178 ms at most and on the node after 193; after a loss of power 178 and 179 (52590613095), after an error of the
   socket 187 and 178 (52596206740). Each command had its answer, and the first server had it at its next start.
-- The server as it was goes on at each place but the socket's. A refused read of an apply leaves commands without an
-  answer on every seed; after a refused write the next command stops it.
+- The server as it was goes on at each place but the socket's, and after a refused read it leaves commands unanswered.
+- A test each for the word that comes as an install is decided or skipped, from a store that is replaced, or while a
+  range stands still, and for `on_failure` after the engine has ended (52617751516, 52620161526).
 - Plants, each output read: 52580803598, 52592663468, 52591356010, 52594410113, 52597884586, 52598140631, 52605684553.
 
 **Five older broken nodes end now where they went on.** `JobsRunInsideTheSwitch` applies an entry that an install has
