@@ -60,6 +60,29 @@ All of it is tested in the simulator, under lost, doubled and late messages, cut
 clocks. A cluster of 1,000 ranges on ten nodes gets an eleventh and then loses one while the network fails and nodes crash,
 and each time every node is back within 10 % of its share of replicas and leaders (D-284).
 
+### What is mended
+
+- **A leader whose machine had been suspended could give an old value**
+  ([#356](https://github.com/pchrysostomou/ananke/issues/356)). It answered reads by a lease that had run out meanwhile.
+  A server answers by a lease now only where your program says so: `lease_reads` in the configuration of a server and of
+  a node has no default. Set it to `false` wherever a machine can be suspended or paused while the node runs. A read
+  then costs a round of heartbeats, which the reads that come together share.
+- **A follower that had just got a snapshot could lose it again**
+  ([#463](https://github.com/pchrysostomou/ananke/issues/463)). On a server of `ananke-raft` alone nobody stopped the
+  storage engine of the store that the snapshot replaced. If that was writing or merging tables just then, it went on in
+  the directory of the new store. So the server could find the new copy damaged and ask for it once more, or end
+  although its disk was sound. Where one operation of the disk took long, it could also lose writes that it had
+  acknowledged since, or go on with the store from before the snapshot, and nothing said so. The old engine ends its
+  work first now.
+- **An old copy could come back over newer writes** ([#435](https://github.com/pchrysostomou/ananke/issues/435)). A
+  server of `ananke-raft` alone passed over two errors of its disk at a start. Such a start ends with the error now.
+- **A server went on leading after an apply that failed, and answered no more**
+  ([#432](https://github.com/pchrysostomou/ananke/issues/432)). `run` returns the error now, and another server leads.
+  End the process when `run` returns: other tasks of the server still live then.
+- **After a failed write of a table the storage engine went on taking writes, while its log and its memory grew**
+  ([#55](https://github.com/pchrysostomou/ananke/issues/55)). Each later write gets the error now, a program that uses
+  the engine alone hears of it through `Engine::on_failure`, and a server ends with it.
+
 ### Known, and open
 
 These can give wrong data, each in a rare case:
@@ -78,13 +101,6 @@ These can give wrong data, each in a rare case:
   memory alone which writes it has taken. So a copy that comes late, after a restart or at another server, can be taken for
   a new write, or be refused although the write was done. A client that hears nothing of a write must not send it again,
   under any number: it may have taken effect, or may do so yet.
-- A leader whose machine was suspended can answer a read by a lease that ran out meanwhile, and so give an old value
-  ([#356](https://github.com/pchrysostomou/ananke/issues/356)). Do not suspend the machine of a running node, and do not
-  pause it or take a snapshot of it where it is a virtual one.
-- A server of `ananke-raft` alone passes over two errors of its disk at a start, and an old copy of the data can then
-  come back over newer writes ([#435](https://github.com/pchrysostomou/ananke/issues/435)). One is a failed sync, after
-  a kill between two steps and before a loss of power. The other takes less: a snapshot that has arrived whole cannot be
-  listed once, the server goes on with its older store, and a later start puts the snapshot over what was written since.
 - `ananke-storage`, on a disk that says that it has synced and has not: a loss of power can take an acknowledged write, and
   the open does not report it ([#61](https://github.com/pchrysostomou/ananke/issues/61)). It was seen once, in 30,000 runs
   of September.
@@ -92,8 +108,6 @@ These can give wrong data, each in a rare case:
 These can keep a range, or a server, from answering. None of them deletes what was written. But where two of three stores
 are lost, a write that only those two had is gone with them, so keep the damaged disks:
 
-- A server goes on leading after an apply that fails, and answers no more. On a node with ranges this holds for that one
-  range ([#432](https://github.com/pchrysostomou/ananke/issues/432)).
 - A leader whose only follower that could confirm a read is down answers no read until that one is back, and keeps those
   that come, however many they are. Once more of one range wait than your program's setting `reads_outstanding` allows,
   its server says in its trace that it has failed, and goes on all the same
@@ -114,9 +128,8 @@ are lost, a write that only those two had is gone with them, so keep the damaged
   for a snapshot ([#431](https://github.com/pchrysostomou/ananke/issues/431)). If this happens to two of three servers, the
   new cluster never comes up. Only if it has never answered a client: delete the directories of all its servers, and
   start again.
-- `ananke-storage`: after a failed write in a flush or a compaction the engine flushes no more until it is opened again. It
-  still takes writes, and its log and its memory grow ([#55](https://github.com/pchrysostomou/ananke/issues/55)). A server
-  on top of it does not notice ([#455](https://github.com/pchrysostomou/ananke/issues/455)).
+- A call to the disk that never returns gives no error, so a server on such a disk stays up and does nothing
+  ([#455](https://github.com/pchrysostomou/ananke/issues/455)). Your program has to watch for that, and end the process.
 - `ananke-storage`: a memtable that is full waits in a queue until it is written to the disk, and the queue has no bound.
   Where writes come faster than the disk takes them, for long enough, memory grows until the process ends
   ([#456](https://github.com/pchrysostomou/ananke/issues/456)). The log has what was acknowledged.
