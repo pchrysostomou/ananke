@@ -36,6 +36,9 @@
 //! - a leader with both followers re-seeded refuses the reads it can never confirm and goes
 //!   on committing, and the leader as it was is caught by the read bound
 //!   (`reseed::run_unconfirmable_reads`, D-129);
+//! - a leader refuses the reads above its node's setting while the one follower that could
+//!   confirm them is silent, and goes on. The node that took them all is caught
+//!   (`reseed::run_reads_above_a_setting`, D-295);
 //! - issue #113's recipe, the shape with a second restart over the replicas its installs
 //!   filled, holds on the issue's seed 26 with no late job, and `RestartAppliesFromZero` is
 //!   caught there by its gap (`reseed::run_restarted_again`, PROPOSED D-126);
@@ -1300,7 +1303,8 @@ fn a_leader_after_a_restart_waits_where_nobody_could_settle_the_loss() {
 
 /// A leader that holds as many reads as its setting allows refuses the next one, and its client hears that it may ask
 /// again (issue #448). One follower is quarantined and confirms no read, the other is gone for 4 s and counts as one
-/// that may only be slow, so every read waits for it. Writes go on all that time, and no server says that it failed.
+/// that may only be slow, so every read waits for it. Writes go on all that time, no server says that it failed, and
+/// no more reads than the setting are left without an answer.
 ///
 /// `ReadsWaitWithoutABound`, the node before D-295, keeps every read that comes, tells nobody anything, and traces
 /// for each above its setting that it has failed, while it leads on.
@@ -1335,21 +1339,14 @@ fn a_leader_refuses_the_reads_above_its_setting_and_goes_on() {
             let said = silent.iter().filter_map(|record| of(&record.event));
             let (refused, failed) = said.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
             let told = ends.heard.not_leader - begins.heard.not_leader;
-            let unanswered = ends.heard.unanswered - begins.heard.unanswered;
+            let left = report.left_unanswered();
             let committed = ends.committed - begins.committed;
-            let figures = (
-                report.outstanding(),
-                refused,
-                failed,
-                told,
-                unanswered,
-                committed,
-            );
+            let figures = (report.outstanding(), refused, failed, told, left, committed);
             let most = SETTING as u64;
             let holds = if bounded {
-                figures.0 == most && refused > 0 && failed == 0 && told > 0 && unanswered <= most
+                figures.0 == most && refused > 0 && failed == 0 && told > 0 && left <= most
             } else {
-                figures.0 > most && refused == 0 && failed > 0 && told == 0 && unanswered > most
+                figures.0 > most && refused == 0 && failed > 0 && told == 0 && left > most
             };
             let judged = report.reached().and_then(|()| match report.check() {
                 Ok(()) if holds && bounded && committed > 0 => Ok(()),
@@ -1364,7 +1361,7 @@ fn a_leader_refuses_the_reads_above_its_setting_and_goes_on() {
         });
         for (seed, (_, figures)) in results.iter().enumerate().take(5) {
             println!(
-                "bounded {bounded}, result {seed}: most waited, refused, failed, told, unanswered, \
+                "bounded {bounded}, result {seed}: most waited, refused, failed, told, left, \
                  committed: {figures:?}"
             );
         }

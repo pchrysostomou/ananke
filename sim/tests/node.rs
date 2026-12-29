@@ -6224,7 +6224,7 @@ fn by_the_read_bound(violation: &str) -> bool {
 ///
 /// The difference matters since the merge with `main`. A wedged range's clients retry
 /// their reads, each retry is registered again (issue #125), and `READS_OUTSTANDING` —
-/// sized on the correct node, which never wedges — fails the node before `check()`
+/// sized on the correct node, which never wedges — fails the run before `check()`
 /// reaches its liveness clause, or on a schedule `check()` never asks liveness of
 /// (D-016 asks it of uniform schedules only). Either way a run the wedge caught would
 /// read as the node's own failure, which is how `main`'s nightly on c178682 read one

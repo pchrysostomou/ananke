@@ -3378,6 +3378,8 @@ pub struct ReadersHeard {
 // D-295
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Silence {
+    /// The time.
+    pub at: Instant,
     /// How many records the trace had.
     pub traced: usize,
     /// What the readers had heard.
@@ -3503,6 +3505,39 @@ impl UnconfirmableReads {
                     } if server == self.leader && range == READS_RANGE)
             })
             .count()
+    }
+
+    /// How many reads the leader left without an answer while the second follower was gone: the readers asked them and
+    /// gave them up before that time ended, and by its end the leader had sent nothing for them. Read off the wire.
+    ///
+    /// What a reader gave up on is more than that. The leader still answered the last reads that were confirmed, with
+    /// the value and up to 151 ms after they were asked, and a reader waits for 80 ms (`READ_WAIT`). There were up to
+    /// four of those on a seed, with the bound and without it.
+    // D-295
+    #[must_use]
+    pub fn left_unanswered(&self) -> u64 {
+        let [_, ends] = self.silence;
+        let leader = server_addr(self.leader);
+        let readers: Vec<_> = (0..READERS).map(|n| client_addr(2 + n)).collect();
+        let mut waits = BTreeMap::new();
+        for record in &self.records[..ends.traced.min(self.records.len())] {
+            let TraceEvent::MessageSent {
+                from, to, payload, ..
+            } = &record.event
+            else {
+                continue;
+            };
+            let bytes = || payload.bytes().clone();
+            if readers.contains(from) && *to == leader {
+                let asked = RangedRequest::decode(bytes()).expect("a reader's request");
+                waits.insert((asked.request.client, asked.request.seq), record.at);
+            } else if *from == leader && readers.contains(to) {
+                let told = RangedResponse::decode(bytes()).expect("an answer to a reader");
+                waits.remove(&(told.response.client, told.response.seq));
+            }
+        }
+        let given_up = |asked: &&Instant| **asked + READ_WAIT <= ends.at;
+        waits.values().filter(given_up).count() as u64
     }
 
     /// The first failure the bound reported of the leader's replica, if it did.
@@ -3971,6 +4006,7 @@ fn unconfirmable_reads(seed: u64, variants: Variants, asked: Asked) -> Unconfirm
     // The second: the state's way in, through a silence D-076's bound covers.
     let at = nodes[second as usize - 1];
     let now = |sim: &Sim| Silence {
+        at: sim.now(),
         traced: sim.trace_len(),
         heard: *heard.lock().expect("the readers' tally"),
         committed: *committed.lock().expect("the counter"),
