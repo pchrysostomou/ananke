@@ -91,19 +91,16 @@ impl Node {
         (code, said)
     }
 
-    /// Starts the node, which has to end: its exit code and the last line of the log.
-    fn ends(&self) -> (Option<i32>, String) {
-        let code = end(&mut start(self.dir.path()));
-        let last = self.log().lines().last().unwrap_or_default().to_owned();
-        (code, last)
-    }
-
-    fn has_to_end_with(&self, code: i32, says: &[&str]) {
-        let (ended, last) = self.ends();
+    /// Starts the node, which has to end with `code` and to say why in its last line: all that it said. That
+    /// goes into a pipe of its own, since another node can be writing into the log.
+    fn has_to_end_with(&self, code: i32, says: &[&str]) -> String {
+        let (ended, said) = self.runs("exec \"$0\" node --config \"$1\"");
+        let last = said.lines().last().unwrap_or_default();
         assert_eq!(ended, Some(code), "{last}");
         for part in says {
             assert!(last.contains(part), "{part:?} is not in {last:?}");
         }
+        said
     }
 }
 
@@ -152,7 +149,8 @@ fn a_data_directory_that_is_missing_or_taken_or_full_is_told() {
     let mut node = Node::new();
     node.file("min_free_mib = 1099511627776", &node.ports);
     node.has_to_end_with(13, &["MiB are free", "min_free_mib"]);
-    node.file("", &node.ports);
+    // It writes all the time, and the second one still has to say its own last line.
+    node.file("log = \"debug\"", &node.ports);
     node.run_until(RUNS);
     node.has_to_end_with(12, &["another process has the data directory"]);
     node.kill();
@@ -171,12 +169,11 @@ fn a_store_that_another_cluster_founded_is_refused() {
     let mut moved = node.ports.clone();
     moved[2].set_port(1);
     node.file("", &moved);
-    node.has_to_end_with(14, &["founded with another configuration"]);
-    node.file("", &node.ports);
-    let log = node.log();
+    let said = node.has_to_end_with(14, &["founded with another configuration"]);
     let failed = |line: &str| line.contains(" ERROR ") && line.contains("RaftServerFailed");
-    assert!(log.lines().any(failed), "{log}");
-    assert_eq!(log.matches(OPENED).count(), 1, "{log}");
+    assert!(said.lines().any(failed), "{said}");
+    assert!(!said.contains(OPENED), "{said}");
+    node.file("", &node.ports);
     node.run_until(OPENED);
 }
 
