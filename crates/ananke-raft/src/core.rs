@@ -375,6 +375,12 @@ pub enum Variant {
     /// and nothing says why (`node.rs`). The core ignores it.
     // D-294
     SocketEndsUnsaid,
+    /// An install puts its store into the directory of the old one while the engine of that is at
+    /// work there: the server of one group before D-303 (#463). A flush or a compaction that was
+    /// under way goes on writing manifests, switching `CURRENT` and deleting segments of the log
+    /// by their numbers. That is the server's business (`node.rs`), and the core ignores it.
+    // D-303: the engine that an install replaces.
+    ReplacedEngineWorksOn,
 }
 
 impl Variant {
@@ -432,6 +438,7 @@ impl Variant {
         Variant::OldLogRemovalErrorIgnored,
         Variant::ApplyFailsAlone,
         Variant::SocketEndsUnsaid,
+        Variant::ReplacedEngineWorksOn,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -490,6 +497,7 @@ impl Variant {
             Variant::OldLogRemovalErrorIgnored => 1 << 46,
             Variant::ApplyFailsAlone => 1 << 47,
             Variant::SocketEndsUnsaid => 1 << 48,
+            Variant::ReplacedEngineWorksOn => 1 << 49,
         }
     }
 }

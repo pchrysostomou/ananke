@@ -530,6 +530,15 @@ before the removal of that `CURRENT` was synced, so the sync that ends the sweep
 succeed. And a segment of the old log that is not removed would be replayed over the
 installed tables.
 
+The engine of the old store has ended its work before that start (D-303). When the install is made
+its flusher can be in a flush or a compaction, and each of these ends with a manifest, a switch
+of `CURRENT` and the removal of old files, segments of the log among them by their numbers. All of
+that would go on in the directory that now belongs to the installed store. So the server retires
+that engine as its incarnation ends: it begins nothing more, what it had begun goes to its end or
+ends at an error of the disk, and its log takes no write from then on. An engine that has nothing
+to do is not waited for. The engine of a store that was refused is retired in the same way, before
+the install that feeds the server again is adopted.
+
 **On the node, none of the two paragraphs above happens.** An install there is Stage A's
 live install into the running engine (D-066), because ending an incarnation and
 reopening the engine would restart every range on it: the completed stream's staged
@@ -1389,6 +1398,7 @@ no known-buggy variant: its crash test,
 | `OldLogRemovalErrorIgnored` | §1: an adoption ends the start where it cannot remove a file of the old store (D-293); the variant's goes on, as the server did before. The core ignores the variant | directed runs of the start, `crates/ananke-raft/tests/snapshot.rs`: the installed store opens with the term and the vote of the old one | an old store whose log goes on past the number that the installed tables end with, and one refused removal of a segment |
 | `ApplyFailsAlone` | an apply that fails ends the server with that error, by a word to the `raft` task (D-294); the variant traces it, ends the `apply` task alone and goes on, as the server did before. It is a rule of the loop, and the core ignores the variant. A node with ranges has the same rule under `NodeVariant::ApplyFailsAlone` | directed runs, `crates/ananke-raft/tests/node.rs` and `crates/ananke-shard/src/server/stop_tests.rs`: the server leads on and nobody else does, and after a refused read of an apply commands are without an answer on every seed | one refused write or read of an apply on the leader's disk |
 | `SocketEndsUnsaid` | an error of the socket ends the server with that error (D-294); the variant's `run` returns `Ok(())`, as though somebody had asked it to end, as both servers did before. The core ignores the variant | the same runs: `run` returns no error on every seed | a leader whose socket ends |
+| `ReplacedEngineWorksOn` | the engine of a store that an install replaces ends its work before the adoption (§1, D-303, #463); the variant lets it go on in the directory of the new store, as the server of one group did before. It is a rule of the loop, and the core ignores the variant. A node with ranges installs into the engine that it has, and replaces none | directed runs, `crates/ananke-raft/tests/retaken.rs`: the next open refuses the installed store, or `run` ends on a sound disk; and where one operation of the old engine takes long, the installed store lacks what was acknowledged behind it, or the store from before the install is in force, and nothing says so. The engine of a refused store does the same harm. No sweep sees the variant: in none of them is an engine at work at an install (D-303) | a follower whose engine flushes or merges tables when its install is made; for the two silent cases one operation of the disk that takes longer than the others; for a refused store one that the open has written to before it refuses |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

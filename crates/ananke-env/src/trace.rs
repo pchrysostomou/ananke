@@ -368,6 +368,15 @@ pub enum TraceEvent {
         /// Why it was quiesced.
         reason: &'static str,
     },
+    /// Another store takes the place of this engine's, while a flush or a compaction of it was under
+    /// way or a memtable waited for one. The engine begins nothing more, and the owner waits for
+    /// the end of what was under way before it touches the directory. An engine that had nothing to
+    /// do is replaced without this.
+    // D-303: the engine that an install replaces.
+    EngineRetired {
+        /// The store directory.
+        dir: PathBuf,
+    },
     /// Recovery could not read the manifest `CURRENT` names, or `CURRENT` itself, and
     /// used an older manifest whose every table is intact; everything flushed after
     /// it is lost.

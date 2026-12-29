@@ -95,7 +95,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 use ananke_env::{Environment, File, FileSystem, OpenOptions, TraceEvent, WalStopReason};
@@ -721,6 +721,9 @@ pub(crate) struct Shared<E: Environment> {
     /// deleted, from the next step on. It is never unset.
     // D-044: a durable refusal, and a refused engine that does no work.
     quiesced: AtomicBool,
+    /// Set once another store takes the place of this one ([`Engine::retire`]). It is never unset.
+    // D-303: the engine that an install replaces.
+    retired: AtomicBool,
     /// One flush or compaction at a time (D-023).
     turnstile: Turnstile,
     /// The number the next table gets.
@@ -1327,6 +1330,7 @@ impl<E: Environment> Engine<E> {
                 tell: None,
             }),
             quiesced: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             turnstile: Turnstile::default(),
             next_sst: AtomicU64::new(next_sst),
             compact_pointer: Mutex::new(vec![None; LEVELS]),
@@ -1548,6 +1552,10 @@ impl<E: Environment> Engine<E> {
             return Ok(None);
         }
         let _turn = self.shared.turnstile.acquire().await;
+        // D-303: nor does an engine whose store is replaced.
+        if self.shared.retired.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         self.shared.compact().await
     }
 
@@ -1600,6 +1608,31 @@ impl<E: Environment> Engine<E> {
     #[must_use]
     pub fn quiesced(&self) -> bool {
         self.shared.quiesced.load(Ordering::SeqCst)
+    }
+
+    /// Ends this engine's work for an owner that puts another store into its directory. No flush
+    /// and no compaction begins from here on. One that is under way goes to its end first, and once
+    /// this has returned the engine touches the directory no more: its flusher has ended or finds
+    /// nothing to do, and its log takes no write, each gets an error. The caller has the answer to
+    /// every write, take and install that it asked for before it calls this.
+    ///
+    /// Where the disk fails under what is under way, that ends as a crash there would leave it, and
+    /// this returns; the engine tells its owner as ever ([`on_failure`](Self::on_failure)). A call
+    /// to the disk that never returns holds this up for good.
+    ///
+    /// It is traced as `EngineRetired`, before the wait, where a flush or a compaction was under way
+    /// or a memtable waited for one. An engine with nothing to do ends without a word, and nothing
+    /// is waited for. Reads go on from what is in memory and from the tables that are open.
+    // D-303: the engine that an install replaces.
+    pub async fn retire(&self) {
+        self.shared.retire().await;
+    }
+
+    /// What is left of this engine once it is dropped at work.
+    // D-303
+    #[must_use]
+    pub fn remains(&self) -> Remains<E> {
+        Remains(Arc::downgrade(&self.shared))
     }
 
     /// Writes the state as of the newest write applied into `dir`, which must not
@@ -2196,6 +2229,21 @@ impl<E: Environment> Engine<E> {
     }
 }
 
+/// What an engine leaves behind that is dropped at work: its flusher, which ends what it has begun.
+/// It keeps nothing of the engine alive.
+// D-303: the engine that an install replaces.
+pub struct Remains<E: Environment>(Weak<Shared<E>>);
+
+impl<E: Environment> Remains<E> {
+    /// [`Engine::retire`] for an engine that is dropped. Where nothing of it is left, there is
+    /// nothing to do.
+    pub async fn retire(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.retire().await;
+        }
+    }
+}
+
 impl<E: Environment> Drop for Engine<E> {
     fn drop(&mut self) {
         let waker = {
@@ -2242,6 +2290,26 @@ impl<E: Environment> Shared<E> {
         if let Some(waker) = waker {
             waker.wake();
         }
+    }
+
+    /// See [`Engine::retire`].
+    // D-303: the engine that an install replaces.
+    async fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        if self.turnstile.is_held() || !lock(&self.tables).immutable.is_empty() {
+            self.env.trace(TraceEvent::EngineRetired {
+                dir: self.config.dir.clone(),
+            });
+        }
+        let _turn = self.turnstile.acquire().await;
+        // Not before: a flush asks the log for a sync on its way.
+        let replaced = io::Error::other("another store takes the place of this one");
+        self.wal.end(&Failure::of(&replaced));
+    }
+
+    /// Whether the engine begins no work any more.
+    fn stopped(&self) -> bool {
+        self.quiesced.load(Ordering::SeqCst) || self.retired.load(Ordering::SeqCst)
     }
 
     /// The newest write of `key` at or below `snapshot`: the active memtable first,
@@ -3436,13 +3504,18 @@ async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
         // loss away — a manifest without the dropped table, and the log
         // segments that held the records deleted — so the task stops here and
         // leaves the disk as recovery found it.
-        if shared.quiesced.load(Ordering::SeqCst) {
+        // D-303: nor does one whose store is replaced.
+        if shared.stopped() {
             return;
         }
         let done = async {
             let flushed = match &work {
                 Work::Flush(memtable) => {
                     let _turn = shared.turnstile.acquire().await;
+                    // D-303: the engine can have been retired while this waited for its turn.
+                    if shared.retired.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
                     // PROPOSED(D-054): an install flushes the memtables at or below its
                     // number itself, under the turnstile; one this task was handed
                     // before that is gone from the queue's head by the time it gets in.
@@ -3462,7 +3535,7 @@ async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
                 loop {
                     let _turn = shared.turnstile.acquire().await;
                     // D-044: an install that this task waited for has quiesced the engine.
-                    if shared.quiesced.load(Ordering::SeqCst) {
+                    if shared.stopped() {
                         break;
                     }
                     if shared.compact().await?.is_none() {
