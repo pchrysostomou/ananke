@@ -13,6 +13,7 @@
 
 mod clock;
 mod fs;
+mod log;
 mod net;
 mod rng;
 mod watch;
@@ -28,13 +29,26 @@ use std::task::{Context, Poll};
 use tokio::runtime::Handle;
 
 pub use self::clock::RealClock;
-pub use self::fs::{RealFile, RealFs};
+pub use self::fs::{Lock, RealFile, RealFs};
+pub use self::log::{say, start_log};
 pub use self::net::{RealNet, RealSocket, SEND_QUEUE_LEN};
 pub use self::rng::RealRng;
 pub use self::watch::Watch;
 use self::watch::{Runs, Watcher, measured, watched};
 use crate::task::TaskControl;
 use crate::{Clock, Decision, Environment, TaskHandle, TaskId, TraceEvent};
+
+/// `tracing` wants the level of an event when it is compiled.
+macro_rules! at_its_level {
+    ($event:ident, $($what:tt)*) => {
+        match log::level(&$event) {
+            tracing::Level::ERROR => tracing::error!($($what)*),
+            tracing::Level::WARN => tracing::warn!($($what)*),
+            tracing::Level::INFO => tracing::info!($($what)*),
+            _ => tracing::debug!($($what)*),
+        }
+    };
+}
 
 /// The production [`Environment`]: a tokio runtime, the real disk, OS entropy and the
 /// system clock.
@@ -210,14 +224,15 @@ impl Environment for RealEnv {
     // D-047: the log line carries the decision beside the event.
     fn trace_decided(&self, decided: Decision, event: TraceEvent) {
         let decided_ns = decided.instant().as_nanos();
-        tracing::debug!(target: "ananke::trace", decided_ns, ?event);
+        at_its_level!(event, target: "ananke::trace", decided_ns, ?event);
     }
 }
 
-/// Where real-environment trace events go: the `ananke::trace` tracing target at debug
-/// level. The moirae studio path is the simulator's; this is for logs.
+/// Where real-environment trace events go: the `ananke::trace` tracing target, those that an
+/// operator needs above the debug level (D-299). The moirae studio path is the simulator's; this is
+/// for logs.
 pub(super) fn emit(event: TraceEvent) {
-    tracing::debug!(target: "ananke::trace", ?event);
+    at_its_level!(event, target: "ananke::trace", ?event);
 }
 
 /// Tokio catches an unwind and stores it in the join handle, which may be

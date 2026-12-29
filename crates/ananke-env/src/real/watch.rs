@@ -15,7 +15,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
-use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -24,7 +23,9 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use super::emit;
+use tracing::Level;
+
+use super::{emit, say};
 use crate::TraceEvent;
 
 /// How long the watch waits for its last line to be written. The log can stand on the disk that hangs.
@@ -193,10 +194,12 @@ impl Watcher {
         let (written, waits) = mpsc::channel();
         let path = path.display().to_string();
         std::thread::spawn(move || {
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "a call to the disk has not returned for {} ms: {what} of {path}. This process ends.",
-                open.as_millis()
+            let ms = open.as_millis();
+            say(
+                Level::ERROR,
+                &format!(
+                    "a call to the disk has not returned for {ms} ms: {what} of {path}. This process ends."
+                ),
             );
             emit(TraceEvent::DiskCallHangs {
                 call: what,

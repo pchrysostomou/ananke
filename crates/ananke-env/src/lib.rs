@@ -47,7 +47,7 @@ pub use future::{Either, Race, race};
 pub use lean::{Payload, REFUSED, Said, Summary};
 pub use net::{MAX_FRAME_LEN, Network, Socket};
 pub use node::NodeId;
-pub use real::{RealEnv, Watch};
+pub use real::{Lock, RealEnv, Watch, say, start_log};
 pub use rng::Rng;
 pub use task::{TaskHandle, TaskId};
 pub use time::{Instant, WallTime, WallTimeOutOfRange};

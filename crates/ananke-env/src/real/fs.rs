@@ -22,6 +22,55 @@ impl RealFs {
     }
 }
 
+/// A lock that this process has on a file. It ends when this is dropped, and with the process, however that
+/// ends.
+#[derive(Debug)]
+pub struct Lock {
+    _file: std::fs::File,
+}
+
+/// What only a real disk has, so the [`FileSystem`] trait does not (D-299).
+impl RealFs {
+    /// Takes the lock on the file at `path`, which is made if it is missing. `None` where another process
+    /// has it.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be opened, or its file system has no locks.
+    pub async fn lock(&self, path: &Path) -> io::Result<Option<Lock>> {
+        let path: Arc<Path> = path.into();
+        let at = path.clone();
+        let take = move || {
+            let file = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(at)?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(Lock { _file: file })),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(e)) => Err(e),
+            }
+        };
+        self.runs.blocking("lock", &path, take).await
+    }
+
+    /// How many bytes this process can still write to the disk that holds `path`.
+    ///
+    /// # Errors
+    ///
+    /// The system does not say.
+    pub async fn free(&self, path: &Path) -> io::Result<u64> {
+        let path: Arc<Path> = path.into();
+        let at = path.clone();
+        let ask = move || {
+            let disk = rustix::fs::statvfs(&*at)?;
+            Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+        };
+        self.runs.blocking("free space", &path, ask).await
+    }
+}
+
 fn std_options(options: OpenOptions) -> std::fs::OpenOptions {
     let mut std = std::fs::OpenOptions::new();
     std.read(options.is_read())

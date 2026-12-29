@@ -1,0 +1,78 @@
+# The file of one ananke node: ananke-server node --config node.toml
+#
+# A line that begins with # and a key shows what holds without it. A key that nobody knows is an error.
+# Until a later release says otherwise nothing here is for real data.
+#
+# The node ends with an exit code that says why, and its last line on the standard error output says it in
+# words.
+#   10  this file is not right, or cannot be read
+#   11  the data directory is not there, or cannot be used
+#   12  another process has the data directory
+#   13  the disk is full, or has less than min_free_mib free
+#   14  the data directory belongs to a cluster with another [cluster]
+#   20  the address cannot be used
+#   21  the disk gave an error
+#   22  a call to the disk did not return in time
+#   23  anything else
+# After 10 to 14 a new start changes nothing until somebody has done something. After 20 to 23 whatever
+# watches over the node may start it again.
+
+# The number of this node, 1 to 65535. No two nodes of a cluster have the same.
+id = 1
+
+# The directory that holds all that the node keeps. It has to exist: the node does not make it, since a disk
+# that is not mounted looks like a directory that is missing. Give each node one of its own.
+data = "data-1"
+
+# The address that the node listens on. Without it, the one that [cluster.nodes] has for this node.
+#listen = "127.0.0.1:7101"
+
+# Nothing between the nodes is encrypted and nobody has to log in. So a node takes local addresses only,
+# unless this is true.
+#insecure_network = false
+
+# How long a range waits for a word from its leader before it elects another one, in milliseconds. The wait
+# is drawn between this and twice as much. Every node of a cluster should have the same.
+#election_timeout_ms = 1000
+
+# How many writes a range keeps in memory and in its log before it takes a snapshot. Each snapshot copies
+# the whole range, and the node applies nothing meanwhile. So a large range with small values wants more.
+#snapshot_threshold = 1024
+
+# How much the node collects in memory before it writes a table, in MiB. Everything else waits while the
+# table is made.
+#memtable_mib = 4
+
+# How much may wait at the node before it throws messages away, in MiB. Their senders send them again.
+#inbox_mib = 16
+
+# How many ranges the node takes a snapshot for at a time.
+#snapshot_cap = 2
+
+# The size of the file "ballast" in the data directory, in MiB. It holds nothing. Delete it when the disk is
+# full, and start the node again. The node makes it at a start where there is room. 0 makes none.
+#ballast_mib = 512
+
+# How much has to be free on the disk for the node to start, in MiB.
+#min_free_mib = 128
+
+# How long a call to the disk may take before the node ends, in seconds.
+#disk_call_s = 20
+
+# How long a single step may hold up the node before the log says so, in milliseconds.
+#long_step_ms = 50
+
+# What the log shows: error, warn, info or debug. debug shows each event of the node.
+#log = "info"
+
+# From here on the file is the same on every node of the cluster, and stays as it is. A node whose file says
+# something else than at its first start ends with 14.
+[cluster]
+# The three nodes that found the cluster. With three nodes in all it can be left out.
+bootstrap = [1, 2, 3]
+
+# Every node by its number, with the address that the others reach it by.
+[cluster.nodes]
+1 = "127.0.0.1:7101"
+2 = "127.0.0.1:7102"
+3 = "127.0.0.1:7103"

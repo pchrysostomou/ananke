@@ -1,0 +1,245 @@
+//! `ananke-server node`: a node with ranges as a process (D-299).
+//!
+//! [`run`] reads the file, takes the data directory, and runs [`ananke_shard::server::run`] on one thread
+//! until it ends. A node never ends by itself, so every end has a reason: the last line of the log says it,
+//! and the exit code is [`Exit`]'s.
+
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use ananke_env::{Environment, File, FileSystem, Lock, OpenOptions, RealEnv, Rng, Watch};
+use ananke_env::{say, start_log};
+use ananke_shard::server::{self, AnotherCluster};
+use bytes::Bytes;
+use tracing::Level;
+
+use crate::file::{self, DISK_CALL_S, LONG_STEP_MS, NodeFile};
+
+/// Why a node ended, as its exit code. `node.toml` lists them for an operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Exit {
+    /// Its file is not right, or cannot be read.
+    File = 10,
+    /// The data directory is not there, or cannot be used.
+    NoData = 11,
+    /// Another process has the data directory.
+    InUse = 12,
+    /// The disk is full, or nearly.
+    DiskFull = 13,
+    /// The store was founded with another part `[cluster]`.
+    AnotherCluster = 14,
+    /// The address cannot be used.
+    Address = 20,
+    /// The disk gave an error.
+    Disk = 21,
+    /// A call to the disk did not return in time. The watch ends the process with it.
+    DiskHangs = 22,
+    /// Anything else.
+    Other = 23,
+}
+
+/// An end with its reason.
+type Ended = (Exit, String);
+
+/// The piece in which the ballast is written, so that no call to the disk is long.
+const PIECE: u64 = 1 << 20;
+
+/// Runs the node that the file at `path` describes, until it cannot go on.
+#[must_use]
+pub fn run(path: &Path) -> ExitCode {
+    let watch = |disk_call_s, long_step_ms| Watch {
+        disk_call: Duration::from_secs(disk_call_s),
+        step: Duration::from_millis(long_step_ms),
+        exit_code: i32::from(Exit::DiskHangs as u8),
+    };
+    // The file says how long a call may take, but not of the call that reads it.
+    let first = watch(DISK_CALL_S.default, LONG_STEP_MS.default);
+    let text = RealEnv::run_on_one_thread(first, |env| read(env, path.to_path_buf()));
+    let in_file = |what: String| (Exit::File, format!("{}: {what}", path.display()));
+    let file = text
+        .map_err(|error| in_file(error.to_string()))
+        .and_then(|text| file::read(&text).map_err(|wrong| in_file(wrong.to_string())));
+    let (exit, reason) = match file {
+        Err(ended) => ended,
+        Ok(file) => {
+            start_log(file.log);
+            let watch = watch(file.disk_call_s, file.long_step_ms);
+            RealEnv::run_on_one_thread(watch, |env| node(env, file))
+        }
+    };
+    let code = exit as u8;
+    say(
+        Level::ERROR,
+        &format!("this node ends with exit code {code}: {reason}"),
+    );
+    ExitCode::from(code)
+}
+
+/// The text of the file at `path`.
+async fn read(env: RealEnv, path: PathBuf) -> io::Result<String> {
+    let file = env.fs().open(&path, OpenOptions::new().read(true)).await?;
+    let size = usize::try_from(file.size().await?).unwrap_or(usize::MAX);
+    let bytes = file.read_at(0, size).await?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| io::Error::other("it is no text in UTF-8"))
+}
+
+async fn node(env: RealEnv, file: NodeFile) -> Ended {
+    // Until the process ends.
+    let _lock = match take(&env, &file).await {
+        Ok(lock) => lock,
+        Err(ended) => return ended,
+    };
+    let settings = &file.settings;
+    let config = match settings.server_config() {
+        Ok(config) => config,
+        Err(refused) => return (Exit::File, refused.to_string()),
+    };
+    if file.insecure_network {
+        let text = "insecure_network is on: whoever reaches this node's address can read, write and \
+                    remove everything, and nothing on the way is encrypted";
+        say(Level::WARN, text);
+    }
+    let (id, listen, data) = (settings.id.0, settings.listen, settings.data.display());
+    say(
+        Level::INFO,
+        &format!("node {id} starts on {listen} with the data directory {data}"),
+    );
+    match server::run(env, config).await {
+        Ok(()) => (Exit::Other, "its socket was closed".to_owned()),
+        Err(error) => (exit_of(&error), error.to_string()),
+    }
+}
+
+/// The exit code for an error that ended the server.
+fn exit_of(error: &io::Error) -> Exit {
+    if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<AnotherCluster>())
+    {
+        return Exit::AnotherCluster;
+    }
+    match error.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Exit::DiskFull,
+        ErrorKind::AddrInUse | ErrorKind::AddrNotAvailable => Exit::Address,
+        // The system gave it, and the server hands on no error of its connections.
+        _ if error.raw_os_error().is_some() => Exit::Disk,
+        _ => Exit::Other,
+    }
+}
+
+/// Takes the data directory: it is there, no other process has it, the disk has room, and the ballast is in
+/// it. The rest of the directory belongs to the engine, in a directory of its own.
+async fn take(env: &RealEnv, file: &NodeFile) -> Result<Lock, Ended> {
+    let data = &file.settings.data;
+    let at = data.display();
+    let unusable = |error: io::Error| match exit_of(&error) {
+        Exit::DiskFull => (Exit::DiskFull, format!("{at}: {error}")),
+        _ => (
+            Exit::NoData,
+            format!("the data directory {at} cannot be used: {error}"),
+        ),
+    };
+    if let Err(error) = env.fs().read_dir(data).await {
+        return Err(match error.kind() {
+            ErrorKind::NotFound => {
+                let reason = format!(
+                    "the data directory {at} is not there. Is its disk mounted? For a new node make the \
+                     directory by hand"
+                );
+                (Exit::NoData, reason)
+            }
+            _ => unusable(error),
+        });
+    }
+    let lock = env.fs().lock(&data.join("LOCK")).await.map_err(unusable)?;
+    let Some(lock) = lock else {
+        return Err((
+            Exit::InUse,
+            format!("another process has the data directory {at}"),
+        ));
+    };
+    let free = env.fs().free(data).await.map_err(unusable)?;
+    let least = file.min_free_mib << 20;
+    if free < least {
+        let reason = format!(
+            "only {} MiB are free for {at}, and min_free_mib asks for {}. If there is a file named ballast \
+             in it, delete that one and no other",
+            free >> 20,
+            file.min_free_mib
+        );
+        return Err((Exit::DiskFull, reason));
+    }
+    ballast(env, data, file.ballast_mib << 20, free - least)
+        .await
+        .map_err(unusable)?;
+    Ok(lock)
+}
+
+/// Makes the ballast `size` bytes long, if `room` is enough for what is missing of it. An operator who has
+/// just deleted it needs the room, and then the node goes on without one.
+///
+/// Its bytes are random, since a file system may keep a file of zeros in no room at all.
+async fn ballast(env: &RealEnv, data: &Path, size: u64, room: u64) -> io::Result<()> {
+    if size == 0 {
+        return Ok(());
+    }
+    let path = data.join("ballast");
+    let options = OpenOptions::new().write(true).create(true);
+    let file = env.fs().open(&path, options).await?;
+    let mut held = file.size().await?;
+    if size.saturating_sub(held) > room {
+        let mib = size >> 20;
+        let text = format!("there is no room for a ballast of {mib} MiB beside min_free_mib");
+        say(Level::WARN, &text);
+        return Ok(());
+    }
+    if held >= size {
+        return Ok(());
+    }
+    let mut piece = vec![0; usize::try_from(PIECE).expect("a MiB fits")];
+    env.rng().fill_bytes(&mut piece);
+    let piece = Bytes::from(piece);
+    while held < size {
+        let next = PIECE.min(size - held);
+        let bytes = piece.slice(..usize::try_from(next).expect("a piece"));
+        file.write_at(held, bytes).await?;
+        file.sync().await?;
+        held += next;
+    }
+    env.fs().sync_dir(data).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_of_the_server_has_the_exit_code_that_the_sample_gives_it() {
+        let system = io::Error::from_raw_os_error;
+        let another = io::Error::new(ErrorKind::InvalidInput, AnotherCluster);
+        // 5 is EIO.
+        assert_eq!(exit_of(&ErrorKind::StorageFull.into()), Exit::DiskFull);
+        assert_eq!(exit_of(&ErrorKind::AddrInUse.into()), Exit::Address);
+        assert_eq!(exit_of(&system(5)), Exit::Disk);
+        assert_eq!(exit_of(&another), Exit::AnotherCluster);
+        assert_eq!(exit_of(&io::Error::other("a hole")), Exit::Other);
+        let sample = include_str!("../node.toml");
+        for exit in [
+            Exit::File,
+            Exit::NoData,
+            Exit::InUse,
+            Exit::DiskFull,
+            Exit::AnotherCluster,
+            Exit::Address,
+            Exit::Disk,
+            Exit::DiskHangs,
+            Exit::Other,
+        ] {
+            let line = format!("\n#   {}  ", exit as u8);
+            assert_eq!(sample.matches(&line).count(), 1, "{exit:?}");
+        }
+    }
+}
