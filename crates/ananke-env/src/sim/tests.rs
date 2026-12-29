@@ -1522,6 +1522,48 @@ fn a_sync_of_what_nobody_left_takes_no_time_and_draws_nothing() {
     assert_eq!(sim.durable_contents(node, Path::new(LEFT)), before);
 }
 
+/// The disk refuses one listing or one removal, on a path that is meant, and does the next one. The
+/// file whose removal it refused is there until then, also after a loss of power.
+// D-293
+#[test]
+fn a_disk_refuses_a_listing_or_a_removal_once() {
+    const FILE: &str = "/dir/file";
+    for refused in [Refused::ReadDir, Refused::Remove] {
+        let mut sim = Sim::new(SimConfig::new(11));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("asker", async move {
+            let (fs, dir) = (env.fs(), Path::new("/dir"));
+            fs.create_dir_all(dir).await.unwrap();
+            let created = OpenOptions::new().write(true).create_new(true);
+            for name in [FILE, "/dir/other"] {
+                fs.open(Path::new(name), created).await.unwrap();
+            }
+            fs.sync_dir(dir).await.unwrap();
+            fs.refuse_next(refused, |path| {
+                path == Path::new(FILE) || path == Path::new("/dir")
+            });
+            fs.read_dir(Path::new("/")).await.unwrap();
+            fs.remove_file(Path::new("/dir/other")).await.unwrap();
+            assert!(fs.refusal_is_due(), "no path of these is meant");
+            let error = if refused == Refused::ReadDir {
+                fs.read_dir(dir).await.map(drop)
+            } else {
+                fs.remove_file(Path::new(FILE)).await
+            };
+            let error = error.expect_err("the disk refuses it").to_string();
+            assert!(error.starts_with("the disk refused the "), "{error}");
+            assert!(!fs.refusal_is_due());
+            assert_eq!(fs.read_dir(dir).await.unwrap(), [Path::new("file")]);
+            fs.sync_dir(dir).await.unwrap();
+            fs.remove_file(Path::new(FILE)).await.unwrap();
+            assert_eq!(fs.read_dir(dir).await.unwrap().len(), 0);
+        });
+        sim.run_for(ms(1));
+        assert_eq!(sim.durable_names(node, Path::new("/dir")).len(), 1);
+    }
+}
+
 /// The disk refuses one operation of the kind that it was told, on a path that is meant, and does
 /// the next one. A write leaves as much in the file as it was told to, and a sync that is refused
 /// gives up the rest: that is read, no later sync covers it, and a loss of power takes it. Where a

@@ -67,6 +67,12 @@ pub enum Refused {
     },
     /// A sync of a directory. Its names stay as they were, for a later sync or a loss of power.
     SyncDir,
+    /// A listing of a directory. Whoever asked learns none of its names.
+    // D-293
+    ReadDir,
+    /// The removal of a file. It stays, under its name.
+    // D-293
+    Remove,
 }
 
 /// Whether a refusal means the path ([`SimFs::refuse_next`]).
@@ -280,9 +286,12 @@ impl NodeFs {
         Ok(())
     }
 
-    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+    fn read_dir(&mut self, path: &Path) -> io::Result<Vec<PathBuf>> {
         if !self.dirs.contains(path) {
             return Err(not_found());
+        }
+        if self.refuses_now(Refused::ReadDir, path) {
+            return Err(refused("listing"));
         }
         let children = self.entries.keys().chain(self.dirs.iter());
         let mut names: Vec<PathBuf> = children
@@ -328,7 +337,13 @@ impl NodeFs {
                 "is a directory",
             ));
         }
-        self.entries.remove(path).ok_or_else(not_found)?;
+        if !self.entries.contains_key(path) {
+            return Err(not_found());
+        }
+        if self.refuses_now(Refused::Remove, path) {
+            return Err(refused("removal"));
+        }
+        self.entries.remove(path);
         self.pending_dirs
             .entry(parent_of(path))
             .or_default()
