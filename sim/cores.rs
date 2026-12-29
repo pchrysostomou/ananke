@@ -112,6 +112,10 @@ struct Waiting {
 /// The servers of one group and what is under way between them.
 struct Group {
     variants: Variants,
+    /// Whether no lease answers a read and reads share their rounds (D-297). The clock then moves
+    /// with every message and every read, as a real one does: it is what tells an append that
+    /// left before a read came from one that left after it.
+    shares: bool,
     /// How many voters the group starts with: servers 1 to this.
     voters: usize,
     cores: BTreeMap<u64, Raft>,
@@ -154,9 +158,16 @@ struct Group {
 impl Group {
     /// A group of voters 1 to n on fresh stores, and `spares`, which run and belong to no
     /// configuration yet. The election timeouts follow from `numbers`.
-    fn numbered(voters: &[u64], spares: &[u64], variants: Variants, numbers: u64) -> Self {
+    fn numbered(
+        voters: &[u64],
+        spares: &[u64],
+        variants: Variants,
+        shares: bool,
+        numbers: u64,
+    ) -> Self {
         let mut group = Self {
             variants,
+            shares,
             voters: voters.len(),
             cores: BTreeMap::new(),
             stores: BTreeMap::new(),
@@ -195,12 +206,15 @@ impl Group {
     // D-237
     fn start(&mut self, id: u64) {
         let store = self.stores[&id].clone();
+        // A new process serves no read that the last one was asked for.
+        self.waiting.retain(|waiting| waiting.server != id);
         self.numbers += 1;
         let mut core = Raft::restore_compacted(
             ServerId(id),
             Configuration::of(&ids(&store.initial)),
             RaftConfig {
                 variants: self.variants,
+                reads_share_rounds: self.shares,
                 ..RaftConfig::default()
             },
             id * 7919 + self.numbers,
@@ -523,6 +537,7 @@ impl Group {
         let read = self.asked.len() as u64;
         self.asked
             .push(self.committed.keys().next_back().copied().unwrap_or(0));
+        self.clock += u64::from(self.shares);
         let now = self.clock;
         if self.leads(id) {
             self.waiting.push(Waiting {
@@ -538,7 +553,7 @@ impl Group {
             Input::Read {
                 id: read,
                 now,
-                by_lease: true,
+                by_lease: !self.shares,
             },
         );
     }

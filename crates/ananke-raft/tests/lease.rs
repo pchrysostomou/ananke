@@ -429,18 +429,46 @@ impl Group {
     }
 
     /// A client asks `at` for a read a millisecond from now. What is served in that step is
-    /// served by the lease.
+    /// served by the lease. Where reads share rounds no lease answers one, as in both servers.
     fn read(&mut self, at: u64, read: u64) {
         self.clock += TICK / 10;
+        self.read_now(at, read);
+    }
+
+    /// The same, before the clock has moved.
+    fn read_now(&mut self, at: u64, read: u64) {
         let now = self.clock_of(at);
+        let by_lease = !self.config.reads_share_rounds;
         self.step(
             at,
             Input::Read {
                 id: read,
                 now,
-                by_lease: true,
+                by_lease,
             },
         );
+    }
+
+    /// The reads that were served, and how many reads each round that began was for.
+    fn served_and_rounds(&self) -> (Vec<u64>, Vec<u64>) {
+        let rounds = self.events.iter().filter_map(|event| match event {
+            TraceEvent::RaftReadRound { reads, .. } => Some(*reads),
+            _ => None,
+        });
+        let served = self.served.iter().map(|served| served.read);
+        (served.collect(), rounds.collect())
+    }
+
+    /// Every message arrives, in the order in which they left. How many of them were appends.
+    fn appends_until_quiet(&mut self) -> usize {
+        let mut appends = 0;
+        while !self.wire.is_empty() {
+            for (from, to, message) in std::mem::take(&mut self.wire) {
+                appends += usize::from(is_append(&message));
+                self.deliver(from, to, message);
+            }
+        }
+        appends
     }
 
     /// Whether the lease held somewhere against a commit, whether a leader wanted a snapshot, and
@@ -2015,4 +2043,178 @@ fn no_random_schedule_finds_a_broken_promise_or_a_stale_lease() {
         );
         assert!(!wrong.is_empty(), "{variant:?}");
     }
+}
+
+/// A group that server 1 leads and whose reads share rounds, or do not. No lease answers one.
+fn led_by_one_that_asks(voters: &[u64], shares: bool, variants: impl Into<Variants>) -> Group {
+    let config = RaftConfig {
+        election_ticks: (PROMISE, 2 * PROMISE),
+        tick_nanos: TICK,
+        variants: variants.into(),
+        reads_share_rounds: shares,
+        ..RaftConfig::default()
+    };
+    let mut group = Group::with(config, voters, &[]);
+    group.elect(1, voters);
+    group.write(1, voters);
+    group
+}
+
+/// The first of a hundred reads begins a round, and the others begin one together when a majority
+/// has answered it. A round is an append to each of the two followers. Without the setting each
+/// read sends its own two.
+// D-297: reads share a round.
+#[test]
+fn a_hundred_reads_that_come_together_take_two_rounds() {
+    let all: Vec<u64> = (1..=100).collect();
+    let mut group = led_by_one_that_asks(&[1, 2, 3], true, Variant::Correct);
+    for &read in &all {
+        group.read(1, read);
+    }
+    assert_eq!(group.appends_until_quiet(), 4);
+    assert_eq!(group.served_and_rounds(), (all.clone(), vec![1, 99]));
+    assert!(group.served.iter().all(|served| !served.lease));
+
+    let mut group = led_by_one_that_asks(&[1, 2, 3], false, Variant::Correct);
+    for &read in &all {
+        let now = group.clock_of(1);
+        let by_lease = false;
+        group.step(
+            1,
+            Input::Read {
+                id: read,
+                now,
+                by_lease,
+            },
+        );
+    }
+    assert_eq!(group.appends_until_quiet(), 200);
+    assert_eq!(group.served_and_rounds(), (all, Vec::new()));
+}
+
+/// A read's round reaches server 2, whose answer stays under way. Server 3 is elected and commits a
+/// write. Then a second read comes to server 1, and the answer after it. Gives the group and the
+/// index of that write.
+fn a_read_beside_an_answer_under_way(variants: impl Into<Variants>) -> (Group, Index) {
+    let mut group = led_by_one_that_asks(&[1, 2, 3], true, variants);
+    group.read(1, 1);
+    for (from, to, message) in group.take(|_, _, message| is_append(message)) {
+        if to == 2 {
+            group.deliver(from, to, message);
+        }
+    }
+    let answer = group.take(|from, to, _| (from, to) == (2, 1));
+    assert_eq!(answer.len(), 1);
+    group.elect(3, &[2, 3]);
+    group.write(3, &[2, 3]);
+    let written = group.core(3).commit();
+    assert!(group.leads(1), "server 1 has heard nothing of it");
+    group.read(1, 2);
+    for (from, to, message) in answer {
+        group.deliver(from, to, message);
+    }
+    (group, written)
+}
+
+/// The answer to a round says nothing about a read that came after the round had left: another
+/// leader can have been elected since. That read waits for the next round, which finds server 1
+/// deposed. The leader that lets it take the round under way answers it without the write.
+// D-297: a read waits for a round that begins after it came.
+#[test]
+fn a_read_never_takes_the_answer_to_a_round_that_left_before_it_came() {
+    let (mut group, _) = a_read_beside_an_answer_under_way(Variant::Correct);
+    assert_eq!(group.served_and_rounds(), (vec![1], vec![1, 1]));
+    group.appends_until_quiet();
+    assert_eq!(group.served_and_rounds(), (vec![1], vec![1, 1]));
+    assert!(!group.leads(1), "the next round found another leader");
+
+    let (group, written) = a_read_beside_an_answer_under_way(Variant::ReadTakesTheRoundUnderWay);
+    let (served, _) = group.served_and_rounds();
+    assert_eq!(served, vec![1, 2]);
+    let stale = group.served[1].index;
+    assert!(
+        stale < written,
+        "read at {stale}, and {written} was answered"
+    );
+}
+
+/// The clock can read the same when a round leaves and when the next read comes. That read waits
+/// for the next round all the same.
+// D-297
+#[test]
+fn a_read_at_the_very_reading_at_which_a_round_left_waits_for_the_next() {
+    let mut group = led_by_one_that_asks(&[1, 2, 3], true, Variant::Correct);
+    group.read(1, 1);
+    group.read_now(1, 2);
+    for (from, to, message) in group.take(|_, _, message| is_append(message)) {
+        group.deliver(from, to, message);
+    }
+    group.clock += TICK / 10;
+    for (from, to, message) in group.take(|_, to, _| to == 1) {
+        group.deliver(from, to, message);
+    }
+    assert_eq!(group.served_and_rounds(), (vec![1], vec![1, 1]));
+    group.appends_until_quiet();
+    assert_eq!(group.served_and_rounds(), (vec![1, 2], vec![1, 1]));
+}
+
+/// A round whose appends are lost is over at the next heartbeat, whose answers confirm the reads
+/// that waited behind it as well.
+// D-297
+#[test]
+fn a_lost_round_is_over_at_the_next_heartbeat() {
+    let mut group = led_by_one_that_asks(&[1, 2, 3], true, Variant::Correct);
+    group.read(1, 1);
+    group.lose_all();
+    group.read(1, 2);
+    assert!(group.wire.is_empty(), "one round is under way at a time");
+    group.pass(&[1, 2, 3], &[], 1);
+    assert_eq!(group.served_and_rounds(), (vec![], vec![1]));
+    group.pass(&[1, 2, 3], &[], 1);
+    assert_eq!(group.served_and_rounds(), (vec![1, 2], vec![1]));
+}
+
+/// A leader that loses its office in the middle of a round drops the reads, and the round with
+/// them. In its next office the first read begins a round at once.
+// D-297
+#[test]
+fn a_round_ends_with_the_office_of_its_leader() {
+    let mut group = led_by_one_that_asks(&[1, 2, 3], true, Variant::Correct);
+    group.read(1, 1);
+    group.read(1, 2);
+    group.lose_all();
+    group.pass(&[], &[1], 2 * PROMISE);
+    assert!(!group.leads(1), "it hears nobody for two election timeouts");
+    group.lose_all();
+    group.elect(1, &[1, 2, 3]);
+    group.read(1, 3);
+    assert_eq!(group.appends_until_quiet(), 2);
+    assert_eq!(group.served_and_rounds(), (vec![3], vec![1, 1]));
+}
+
+/// Two of five voters leave in the middle of a round that one of the others has answered. The
+/// reads are served, and the next one begins a round at once.
+// D-297
+#[test]
+fn a_change_of_the_voters_leaves_no_read_behind() {
+    let mut group = led_by_one_that_asks(&[1, 2, 3, 4, 5], true, Variant::Correct);
+    group.read(1, 1);
+    group.read(1, 2);
+    for (from, to, message) in group.take(|_, _, message| is_append(message)) {
+        if to == 2 {
+            group.deliver(from, to, message);
+        }
+    }
+    group.settle_among(&[1, 2]);
+    assert_eq!(group.served_and_rounds(), (vec![], vec![1]));
+    group.clock += TICK / 10;
+    group.step(1, Input::Change(ids(&[1, 2, 3])));
+    group.pass(&[1, 2, 3], &[], 2);
+    assert_eq!(group.core(1).membership().voters, ids(&[1, 2, 3]));
+    assert!(!group.core(1).changing(), "the change is through");
+    assert_eq!(group.served_and_rounds().0, vec![1, 2]);
+    group.lose_all();
+    group.read(1, 3);
+    assert_eq!(group.appends_until_quiet(), 2);
+    assert_eq!(group.served_and_rounds().0, vec![1, 2, 3]);
 }

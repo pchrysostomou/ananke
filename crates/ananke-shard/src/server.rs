@@ -5876,6 +5876,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     raft.joint_before_caught_up |= range_variants.contains(RangeVariant::JointBeforeCaughtUp);
     // D-223: a configuration carries its voters' addresses, and the joint entry waits for them.
     raft.host_tells_addresses = !range_variants.contains(RangeVariant::EntryLeavesOutAddresses);
+    // D-297: where no lease answers a read, each one needs a round, and they share them.
+    raft.reads_share_rounds = !lease_reads;
     let server = id.0;
     let variants = raft.variants;
     // SHARD.md §2: exactly three bootstrap nodes, the replication factor (Q7, Q32). A

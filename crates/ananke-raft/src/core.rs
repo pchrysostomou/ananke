@@ -350,6 +350,12 @@ pub enum Variant {
     /// core was so before D-158.
     // D-158: a change waits for the first entry of the leader's own term. D-285: the variant.
     ChangeBeforeFirstApply,
+    /// A read that comes while a round for other reads is under way takes that round for its own,
+    /// where reads share rounds ([`RaftConfig::reads_share_rounds`]). The round's appends left
+    /// before the read came. A majority can have answered them, elected another leader and
+    /// committed a write since, so the read can miss that write.
+    // D-297: a read waits for a round that begins after it came.
+    ReadTakesTheRoundUnderWay,
 }
 
 impl Variant {
@@ -402,6 +408,7 @@ impl Variant {
         Variant::ReadsBeforeADueTick,
         Variant::WaitingAnswersDoNotCount,
         Variant::ChangeBeforeFirstApply,
+        Variant::ReadTakesTheRoundUnderWay,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -455,6 +462,7 @@ impl Variant {
             Variant::ReadsBeforeADueTick => 1 << 39,
             Variant::WaitingAnswersDoNotCount => 1 << 42,
             Variant::ChangeBeforeFirstApply => 1 << 43,
+            Variant::ReadTakesTheRoundUnderWay => 1 << 44,
         }
     }
 }
@@ -669,6 +677,13 @@ pub struct RaftConfig {
     /// for the server to catch up. Off where the servers know each other from the start.
     // D-223: a configuration carries its voters' addresses.
     pub host_tells_addresses: bool,
+    /// Whether reads share the rounds that confirm them (RAFT.md §1). One round for reads is
+    /// under way at a time then. The reads that come meanwhile wait, and one round for all of them
+    /// begins when a majority has answered the one before. Off, each read that no lease answers
+    /// begins a round of its own. Both servers set it where no lease answers reads, since every
+    /// read needs a round there.
+    // D-297
+    pub reads_share_rounds: bool,
 }
 
 impl Default for RaftConfig {
@@ -689,6 +704,7 @@ impl Default for RaftConfig {
             joint_before_caught_up: false,
             round_before_the_noop: false,
             host_tells_addresses: false,
+            reads_share_rounds: false,
         }
     }
 }
@@ -992,8 +1008,12 @@ struct PendingRead {
     /// The read index.
     index: Index,
     /// When it arrived, by the leader's clock: only acknowledgements of requests
-    /// sent at or after this confirm it.
+    /// sent at or after this confirm it. Where it came while a round was under way, one later:
+    /// the clock can still read what it read when that round left.
     at: u64,
+    /// Whether a heartbeat to every peer has left since it came. Such a read that no majority has
+    /// acknowledged is a round under way ([`Raft::share_a_round`]).
+    asked: bool,
     /// Followers whose acknowledgement confirmed it.
     acks: Vec<ServerId>,
     /// Confirmed by a lease or by a majority of acknowledgements.
@@ -1947,6 +1967,7 @@ impl Raft {
             Input::Stalled { index } => self.on_stalled(index),
             Input::Message { from, message, now } => self.on_message(from, message, now),
         }
+        self.share_a_round();
         self.finish()
     }
 
@@ -2050,11 +2071,31 @@ impl Raft {
             self.outputs.push(Output::Rejected { leader: None });
             return;
         }
+        // D-297: the appends of a round under way left before this read came.
+        let shares = self.config.reads_share_rounds;
+        let under_way = if shares && !lease {
+            self.round_under_way()
+        } else {
+            None
+        };
+        let (at, acks) = match under_way {
+            None => (now, Vec::new()),
+            Some(of)
+                if self
+                    .config
+                    .variants
+                    .contains(Variant::ReadTakesTheRoundUnderWay) =>
+            {
+                (of.at, of.acks.clone())
+            }
+            Some(_) => (now + 1, Vec::new()),
+        };
         self.reads.push(PendingRead {
             id,
             index,
-            at: now,
-            acks: Vec::new(),
+            at,
+            asked: false,
+            acks,
             confirmed: lease,
             lease,
         });
@@ -2064,17 +2105,90 @@ impl Raft {
             // the engine version the value comes from (SHARD.md §8).
             self.serve_reads();
         } else {
-            // The round: a heartbeat to everyone, sent after the read arrived.
-            self.heartbeat_elapsed = 0;
-            for peer in self.replication_peers() {
-                self.replicate(peer, true);
+            // The round: a heartbeat to everyone, sent after the read arrived. Where reads share
+            // rounds the step ends with it, if none is under way ([`Raft::share_a_round`]).
+            if !shares {
+                self.heartbeat_to_all();
             }
-            if !by_lease {
+            if !by_lease || shares {
                 // A leader that is a majority by itself hears no acknowledgement: its
                 // lease never ends, so no other read comes here on such a server.
                 self.serve_reads();
             }
         }
+    }
+
+    /// A heartbeat to every peer. It is a round for every read that waits: it leaves after they
+    /// came.
+    fn heartbeat_to_all(&mut self) {
+        self.heartbeat_elapsed = 0;
+        for read in &mut self.reads {
+            read.asked = true;
+        }
+        for peer in self.replication_peers() {
+            self.replicate(peer, true);
+        }
+    }
+
+    /// Whether a majority of every voter set in force has acknowledged `read`, this server
+    /// counted.
+    fn acknowledged(&self, read: &PendingRead) -> bool {
+        if read.confirmed {
+            return true;
+        }
+        let mut on = read.acks.clone();
+        on.push(self.id);
+        self.membership.has_majority(&on)
+    }
+
+    /// The round for reads that is under way: the oldest read for which a heartbeat has left and
+    /// which no majority has acknowledged.
+    fn round_under_way(&self) -> Option<&PendingRead> {
+        self.reads
+            .iter()
+            .find(|read| read.asked && !self.acknowledged(read))
+    }
+
+    /// Where reads share rounds, begins one if a read waits and none is under way. Every step ends
+    /// with this, so it begins one for a read that has just come, and one for all that waited as
+    /// soon as the round before has its majority.
+    ///
+    /// *Why no read is answered on a round that left before it came.* An acknowledgement carries
+    /// what this server's clock read when the append left (`echo`), and confirms a read only from
+    /// the read's `at` on. That is what the clock read when the read came, and one more where a
+    /// round was under way, so the answers to that round never count for it. Whoever acknowledged
+    /// a later append was still in this term after the read came. A majority of such servers
+    /// leaves no other leader that can have committed anything before then, so this leader's
+    /// commit index had every write that was answered by then (thesis §6.4). A heartbeat that no
+    /// read waited for can have left at the very reading at which a read came. Its answers count,
+    /// and were given after it had crossed the network, so after the read came.
+    ///
+    /// *Why no read waits behind a round that is gone.* A round has no state of its own. It is
+    /// under way while a read that it was sent for waits for its majority, and that is asked
+    /// against the configuration in force. When this server leaves its office the reads go, and
+    /// the round with them. A round whose appends were lost ends with the answers to the next
+    /// heartbeat, which left later than all of them and so confirms them all. The heartbeat is a
+    /// round for the reads that waited then as well.
+    // D-297: reads share a round.
+    fn share_a_round(&mut self) {
+        if !self.config.reads_share_rounds
+            || self.role != Role::Leader
+            || self.round_under_way().is_some()
+        {
+            return;
+        }
+        let waits = |read: &&PendingRead| !self.acknowledged(read);
+        let reads = self.reads.iter().filter(waits).count() as u64;
+        if reads == 0 {
+            return;
+        }
+        self.trace(TraceEvent::RaftReadRound {
+            server: self.id.0,
+            range: self.config.range,
+            term: self.term,
+            reads,
+        });
+        self.heartbeat_to_all();
     }
 
     /// Whether a read with these acknowledgements can still be confirmed: whether they,
@@ -2158,13 +2272,9 @@ impl Raft {
         let mut ready = Vec::new();
         let mut kept = Vec::new();
         for mut read in std::mem::take(&mut self.reads) {
-            if !read.confirmed {
-                let mut on = read.acks.clone();
-                on.push(self.id);
-                if self.membership.has_majority(&on) && self.commit >= self.first_of_term {
-                    read.confirmed = true;
-                    read.index = read.index.max(self.first_of_term);
-                }
+            if !read.confirmed && self.acknowledged(&read) && self.commit >= self.first_of_term {
+                read.confirmed = true;
+                read.index = read.index.max(self.first_of_term);
             }
             if read.confirmed && self.applied >= read.index {
                 ready.push(read);
@@ -2546,10 +2656,7 @@ impl Raft {
                     return;
                 }
                 if self.heartbeat_elapsed >= self.config.heartbeat_ticks {
-                    self.heartbeat_elapsed = 0;
-                    for peer in self.replication_peers() {
-                        self.replicate(peer, true);
-                    }
+                    self.heartbeat_to_all();
                 }
                 // A snapshot when the log has outgrown the last one (RAFT.md §1).
                 // A fresh leader holds off for two minimum election timeouts: its

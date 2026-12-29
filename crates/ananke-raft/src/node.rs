@@ -686,11 +686,13 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
         listen,
         servers,
         initial_voters,
-        raft,
+        mut raft,
         engine,
         inbox_capacity,
         lease_reads,
     } = config;
+    // D-297: where no lease answers a read, each one needs a round, and they share them.
+    raft.reads_share_rounds = !lease_reads;
     let server = id.0;
     // D-041: the as-built adoption is the server before the store
     // marker existed: it neither checks nor writes one, lost mark included, so

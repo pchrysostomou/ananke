@@ -157,6 +157,15 @@ fence (above), which is what keeps such a leader in office, and nothing but a ch
 membership gets it out of this state: an operator replaces such a follower by a server with
 a new id (§3).
 
+*Reads share a round (D-297).* Where no lease may answer a client's read, every read needs a
+round, and one round for reads is under way at a time. A read that comes meanwhile waits, and when
+a majority has answered that round one round begins for all that wait. An answer counts for a read
+only if its append left after the read came. A majority can have answered an earlier append and
+elected another leader since, and that one can have answered a write. Such a read is confirmed by
+any later append, a heartbeat or one with entries too, so a round that is lost holds nobody longer
+than until the next heartbeat. The round has no state of its own: it is under way while a read that
+it was sent for has no majority of the voter sets in force. It ends with its leader's office.
+
 *Lease reads* skip the heartbeat round while a lease holds, where the server's
 configuration lets them (`lease_reads`, below). The lease is granted by
 followers, not assumed from the clock alone: every `AppendEntries` response says "I
@@ -1394,6 +1403,7 @@ no known-buggy variant: its crash test,
 | `ReadsBeforeADueTick` | §3: a tick that is due goes before the next read (D-279); the variant's loop serves every read that an event confirms before it steps a tick, as both servers did before | directed runs of both loops: `crates/ananke-raft/tests/node.rs`, `crates/ananke-shard/src/node/tests/reads.rs`. No check of a sweep names it: no answer is wrong, a node's timers are only late | a row of reads that lasts longer than a tick |
 | `WaitingAnswersDoNotCount` | §1: before a tick ends an office for want of answers, the answers to that office which wait in the inbox are stepped (D-279); the variant's loop steps the tick whatever waits, as both servers did before. It is a rule of the two loops, and the core ignores the variant | directed runs of both loops: `crates/ananke-raft/tests/node.rs`, `crates/ananke-shard/src/node.rs` and `crates/ananke-shard/src/node/tests/reads.rs`. No check of a sweep names it: no answer is wrong, the range only has no leader for a while | a leader whose loop is late by a window of check quorum: a long row of reads, or a process that stood still |
 | `ChangeBeforeFirstApply` | §1: a leader takes a change of voters only once it has applied an entry of its own term (Q23); the variant takes one at once, the core as built before D-158 | check 22's clause on a leader's first entry (SHARD.md §8), on every seed of the directed runs of `sim/merge/early.rs`. In one of them the range is frozen for a merge and its new leader has yet to learn it: no other rule holds the change back there | a change that an operator asks of a server which has just been elected |
+| `ReadTakesTheRoundUnderWay` | §1: where reads share rounds, a read that comes while one is under way waits for the next (D-297); the variant lets it take the one under way, whose appends left before the read came | a directed schedule in `crates/ananke-raft/tests/lease.rs` and the random schedules of the cores (`sim/tests/cores.rs`): a stale read | a read that comes between a follower's answer and its arrival, while the others have elected a leader that has committed a write |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

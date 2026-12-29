@@ -42,6 +42,8 @@ pub struct World {
     restarts: bool,
     transfers: bool,
     reads: bool,
+    /// Whether no lease answers a read and reads share their rounds (D-297).
+    shares: bool,
 }
 
 const THREE: World = World {
@@ -52,6 +54,7 @@ const THREE: World = World {
     restarts: true,
     transfers: true,
     reads: false,
+    shares: false,
 };
 const FIVE: World = World {
     name: "five voters",
@@ -86,6 +89,31 @@ pub const WORLDS: [World; 6] = [
         restarts: false,
         transfers: false,
         reads: true,
+        ..FIVE
+    },
+];
+
+/// The worlds in which no lease answers a read, and the reads share their rounds. A round is right
+/// after a restart and after a hand-over too, so these have both.
+// D-297
+pub const SHARED: [World; 3] = [
+    World {
+        name: "three voters that share rounds",
+        reads: true,
+        shares: true,
+        ..THREE
+    },
+    World {
+        name: "three voters that change and share rounds",
+        spares: &[4, 5],
+        reads: true,
+        shares: true,
+        ..THREE
+    },
+    World {
+        name: "five voters that share rounds",
+        reads: true,
+        shares: true,
         ..FIVE
     },
 ];
@@ -201,6 +229,7 @@ impl Group {
                 if dice.one_in(40) {
                     self.wire.push((from, to, message.clone()));
                 }
+                self.clock += u64::from(self.shares);
                 self.deliver(from, to, message);
             }
         }
@@ -291,7 +320,7 @@ fn schedule(
     let mut dice = Dice(number);
     let all: Vec<u64> = world.voters.iter().chain(world.spares).copied().collect();
     let numbers = dice.below(1 << 40);
-    let mut group = Group::numbered(world.voters, world.spares, variants, numbers);
+    let mut group = Group::numbered(world.voters, world.spares, variants, world.shares, numbers);
     group.pass_at_random(&all, CALM, &mut dice);
     let mut losses = 0;
     let mut before = None;
@@ -337,8 +366,11 @@ fn schedule(
                 format!("server {leader} is asked to hand over to {any}")
             }
             (18..=19, Some(leader)) if world.reads => {
-                group.read(leader);
-                format!("server {leader} is asked for a read")
+                let together = if world.shares { 1 + dice.below(3) } else { 1 };
+                for _ in 0..together {
+                    group.read(leader);
+                }
+                format!("server {leader} is asked for {together} reads")
             }
             _ => continue,
         };
