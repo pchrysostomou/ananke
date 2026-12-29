@@ -3568,9 +3568,11 @@ mod tests {
     }
 
     /// Seed 4832 of the walks over ranges. A crash comes between the last write of manifest 22 and the
-    /// event that reports it, and `CURRENT` rots in it. The open finds 22 whole and uses it, as it
-    /// should. In the next crash 22 rots too, and the open falls back to 21. Table 29 stood in 22 alone
-    /// and goes as an orphan. So record 294 is lost, by two faults of the disk and by nothing else.
+    /// event that reports it, and `CURRENT` rots in it. So does segment 16, and the log is thrown away
+    /// for the gap that this leaves, as D-022 has it. The open finds 22 whole and uses it, as it should.
+    /// In the next crash 22 rots too, and the open falls back to 21. Table 29 stood in 22 alone and goes
+    /// as an orphan. So record 294 is lost with the table and the log's copy, by faults of the disk and by
+    /// nothing else.
     ///
     /// The harness knew the lists of the manifests by their events alone, and called that loss a fault
     /// of the engine.

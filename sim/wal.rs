@@ -823,8 +823,8 @@ mod tests {
             acked: vec![true, true],
             ..Model::default()
         };
-        let segment_first = BTreeMap::from([(10, 164), (13, 1)]);
-        let recovered = Recovered {
+        let segment_first = BTreeMap::from([(10, 164)]);
+        let recovered = |covered_through| Recovered {
             first_seq: 1,
             records: &[],
             stop: Some(WalStop {
@@ -835,11 +835,11 @@ mod tests {
             head_gap: None,
             covered_stops: &[],
             segment_first: &segment_first,
-            covered_through: 0,
+            covered_through,
             excused: BTreeMap::new(),
         };
         let judged =
-            |events: &[&TraceEvent]| check_epoch(&model, 0, &recovered, &[&synced], events, dir);
+            |events: &[&TraceEvent]| check_epoch(&model, 0, &recovered(0), &[&synced], events, dir);
         assert_eq!(
             judged(&[&old, &lost, &cut, &new, &synced]),
             (Ok(()), Some(Excuse::BetrayedCut))
@@ -853,5 +853,18 @@ mod tests {
             let why = verdict.expect_err("no fault explains the loss");
             assert!(why.contains("the log stopped at nothing near it"), "{why}");
         }
+        // Now the log goes on at record 2, and record 1 was on disk at the last open. The lost cut explains
+        // why 2 is gone. It says nothing of 1, which is owed unless a table holds it.
+        let new = opened(13, 2);
+        let synced = TraceEvent::WalSynced {
+            segment: 13,
+            first: 2,
+            up_to: 2,
+        };
+        let events = [&old, &lost, &cut, &new, &synced];
+        let judged = |tables| check_epoch(&model, 1, &recovered(tables), &[&synced], &events, dir);
+        assert_eq!(judged(1), (Ok(()), Some(Excuse::BetrayedCut)));
+        let why = judged(0).0.expect_err("no fault explains the loss of 1");
+        assert!(why.starts_with("record 1 is gone"), "{why}");
     }
 }
