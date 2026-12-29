@@ -100,26 +100,32 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-28, Stage D is done, and of Stage E the merge of two ranges is in.** Replicas
-move between nodes (tag `phase-3-stage-d`; D-258 goes through the stage's exit clause by
-clause). Of Stage E these pieces are in:
+**2026-12-29, Phase 3 is done, and its tag and its release are the maintainer's.** D-289 goes
+through what Stage E and the phase had to show, clause by clause, and
+docs/devlog/03-phase-3.md tells the story. Since the end of Stage D (tag
+`phase-3-stage-d`, D-258):
 
 - Two neighbouring ranges become one when an operator asks for it (D-256, D-259 to D-261,
   D-267). Every replica of the right one has to be frozen first. If one stays away, the
   attempt is given up and has to be asked for again. If a leader fails, the next one
-  carries the attempt on or gives it up. A server that sleeps through the merge itself or
-  loses its store is brought on afterwards (D-271, D-272, D-276).
+  carries the attempt on or gives it up, once it has applied an entry of its own term
+  (D-281). A server that sleeps through the merge itself or loses its store is brought on
+  afterwards (D-271, D-272, D-276).
 - A new range stands on a majority before anything can take its split away (D-262, #406).
 - A rebalancer spreads the leaders and the replicas over the nodes, and one that takes
-  over begins nothing blind (D-257, D-265, D-269).
-- A snapshot stream goes on under its leader's next office (D-270).
-- A start goes by nothing that a loss of power can still take (D-275).
-- A trace can be kept lean, and the first run of a node with a thousand ranges exists, at
-  rest (D-264, D-273, D-274).
+  over begins nothing blind (D-257, D-265, D-269). It empties a node that is to go and
+  replaces what a lost store held (D-277).
+- A snapshot stream goes on under its leader's next office (D-270). A node does what waits
+  between two takes of snapshots, and a tick that is due goes before the next read
+  (D-278, D-279).
+- A start goes by nothing that a loss of power can still take (D-275), and the log of a
+  store that release 0.2.0 wrote is read (D-288).
+- Clusters of 118 and of a thousand ranges get a node and lose one under faults, and are
+  even again each time (D-282 to D-284). The sharded sweep draws merges too (D-280).
 
 All nodes have to run a build with these before the first merge is asked for (#409).
-Nothing in the tree asks for one by itself, and no program starts the rebalancer. #162
-lists what is to come.
+Nothing in the tree asks for one by itself, and no program starts the rebalancer. What
+stays open is at the end of D-289. The next phase (SPEC §5) has not begun.
 
 **2026-12-24, Stage D, the promise behind a lease (D-215).** A leader that hands over
 has no lease for the rest of its term, unless it is the only voter, and the mark on a

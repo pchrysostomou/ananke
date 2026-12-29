@@ -7,7 +7,8 @@ lands, numbered from the footer's next free entry then; no entry is written by t
 approval itself. §12's stages were approved by the owner on 2026-09-15 as drafted, with
 two additions: a green ten-thousand-seed nightly on a stage's branch before the stage is
 tagged, and Stage A's decision and test on a v0.3.0 store. The choices listed at the end
-of §13 were answered by the owner on 2026-09-15 and are recorded there._
+of §13 were answered by the owner on 2026-09-15 and are recorded there. The last stage is in
+since 2026-12-29, and D-289 answers its list in §12 clause by clause._
 
 **A stated assumption.** Phase 3 has no transactions: Percolator is Phase 4 (D-006, SPEC
 §5). Every "atomic" below is one engine `WriteBatch` on one node (D-024), written by the
@@ -39,7 +40,7 @@ repository root; `core.rs`, `node.rs`, `store.rs`, `apply.rs`, `client.rs`,
 Sources of truth, in order: SPEC §4, which fixes the outline; RAFT.md and the entries it
 names, for everything inside one Raft group, which this document changes only where it
 says so; the paper and the thesis as RAFT.md cites them. SPEC §4 names "the
-Spanner/CockroachDB pattern" (SPEC.md:287-288); for mechanisms it does not spell out,
+Spanner/CockroachDB pattern" (SPEC §4); for mechanisms it does not spell out,
 CockroachDB's range design is the reference — descriptors with a generation, meta
 records keyed by a range's end key, a subsume that freezes the right-hand range before a
 merge, replicas that exist before they hold data, a snapshot refused when it overlaps
@@ -52,7 +53,7 @@ half's "term 1" stands as SPEC says it (Q20).
 ## 1. Ranges, descriptors and the meta range
 
 **Ranges and keys (SPEC §0, §2.6).** A range is a contiguous interval `[start, end)` of
-the engine's key order over encoded keys, `tenant | table | user_key` (SPEC.md:196-201).
+the engine's key order over encoded keys, `tenant | table | user_key` (SPEC §2.6).
 Ranges tile the addressable keyspace: every key outside tenant 0 belongs to exactly one
 range at any applied state of that range. Tenant 0 holds each replica's own Raft state
 (RAFT.md §3) and belongs to no range. A split key falls between user keys. In Phase 3 no
@@ -65,7 +66,7 @@ key never straddle two ranges.
 table id has today (`0 / 0 / hard`, `0 / 1 / <index>`, `0 / 3 / snapshot`,
 store.rs:65-127), so a replica's whole Raft state, its descriptor beside it, is the one
 key interval under `0 / <range>`. Tenant 1 is the system tenant: it holds the root's and
-the meta range's records, and later Phase 5's catalog (SPEC.md:346). User tenants start
+the meta range's records, and later Phase 5's catalog (SPEC §6). User tenants start
 at 2; today's user data, tenant 1 (apply.rs:23-24), moves to tenant 2. A range may span
 tenants for now. This breaks 0.3.0's on-disk format, on three conditions: the on-disk
 format version is bumped; a store in the old format is refused at open with an error naming
@@ -163,7 +164,7 @@ client routed by it is answered `RangeMismatch` with better descriptors (§3). C
 folds the meta range.
 
 **Addressing (SPEC §4).** SPEC says range 0 is found through configuration and the meta
-range through range 0 (SPEC.md:287-288). There are two groups (Q4): range 0, the root,
+range through range 0 (SPEC §4). There are two groups (Q4): range 0, the root,
 holds the meta range's descriptor, the range-id counter and each node's lease of a block
 of ids (§5, Q17) and the node records (§2, Q8); range 1 is the meta range and holds the
 records of every other range; neither splits nor merges in Phase 3. Both spans lie in
@@ -624,7 +625,7 @@ groups (Q2, Q14):
   through a new `Environment` method, decided before the stage that first pins Phase 3
   seeds (Q13).
 
-**Heartbeats (SPEC.md:289-295).** SPEC asked that ten thousand ranges not mean ten
+**Heartbeats (SPEC §4).** SPEC asked that ten thousand ranges not mean ten
 thousand heartbeat streams; as amended with this approval it keeps the shared ticker and
 the batcher per peer pair and makes 10 000 ranges a non-goal of Phase 3 (Q12). There are
 three ways to share heartbeats, not exclusive, and Phase 3 builds only the first:
@@ -798,7 +799,7 @@ Phase 3 (Q12):
 - In-memory logs: about 594 MiB per node for its leader replicas at the snapshot
   threshold (four times as much for each that streams its last snapshot meanwhile, D-250), and its 2 000 follower replicas' logs unbounded under writes.
 - The simulator: 2.7 GB of payload per run. SPEC asks the simulator for 1 000 ranges
-  (SPEC.md:308); no scenario runs 10 000 (Q12).
+  (SPEC §4); no scenario runs 10 000 (Q12).
 
 ## 5. Split
 
@@ -928,7 +929,7 @@ either (§6).
 **How the new group starts.** On each replica at its own apply of `s`, with no message
 between replicas. Every replica of R starts from the same state, since each applied the
 same entry at the same index. SPEC says the new group "starts at term 1 with the
-parent's applied index recorded as its snapshot" (SPEC.md:296-298). Each replica's
+parent's applied index recorded as its snapshot" (SPEC §4). Each replica's
 applied index when it applies the split is `s` itself, so "the parent's applied index"
 is unambiguous. "Term 1" is not: a snapshot records an index and the term of the entry
 there (RAFT.md §1; the record under `0 / 3 / snapshot`, RAFT.md §3), the split entry's
@@ -1567,7 +1568,7 @@ that the policy chooses anew.
 "within 10%": each node's replica count and leader count, separately, within 10 % of
 their means over the nodes that §8's balance check counts, asserted after a bound from an
 add or a remove (Q30, D-242). How a step chooses its move is not settled by SPEC,
-which names only what is balanced (SPEC.md:301-302). Phase 3 starts with the policy
+which names only what is balanced (SPEC §4). Phase 3 starts with the policy
 below (D-241), each choice in it open until `sim/balance.rs` has measured move counts
 and convergence (Q42; D-283 has the figures of 118 ranges). It is a function of what the
 rebalancer knows, and draws nothing: among equals the lowest id comes first. It counts what is
@@ -1801,7 +1802,7 @@ function of the trace. Today no event names a group: every `Raft*` event names a
 (trace.rs:70-75). The moirae export's `convert` is an exhaustive match
 (crates/ananke-env/src/moirae.rs:277-988), so a new event does not compile without its
 export line, and SPEC §1.5 already reserves a `range` field in `msg`, `log.data` and
-`state.patch` "so a filter can carve a per-range trace" (SPEC.md:117-124).
+`state.patch` "so a filter can carve a per-range trace" (SPEC §1.5).
 
 Changes to existing events, each recorded with its node and two times as today (D-047):
 
@@ -2502,7 +2503,7 @@ own events on screen.
 ## 9. The linearizability checker across split, merge and rebalance
 
 SPEC's first exit criterion is "Linearizability holds across split/merge/rebalance under
-faults" (SPEC.md:307). The checker is `sim/lin.rs` as RAFT.md §4 describes it and as
+faults" (SPEC §4). The checker is `sim/lin.rs` as RAFT.md §4 describes it and as
 built: a Wing-Gong search with Lowe's partitioning and memoisation, per key. What
 sharding changes is how the history is closed, and nothing about how it is searched.
 
@@ -2562,7 +2563,7 @@ and a key of the second before its read, and RAFT.md §4's scan check — a sing
 in the scan's window at which every key's value matches its timeline — would report
 that. Without transactions (D-006) a cross-range scan cannot be promised linearizable,
 so `Scan` stays out of Phase 3 and SPEC's distributed scans with Phase 5
-(SPEC.md:351-352), and Q1's correction removes `Scan` and its check from RAFT.md §4 with
+(SPEC §6), and Q1's correction removes `Scan` and its check from RAFT.md §4 with
 a pointer to SPEC §6 (Q35).
 
 *Meta lookups.* A lookup is a read of range 0 or range 1. Lookups stay out of the
@@ -2960,7 +2961,7 @@ calls a change of voters over before it has applied it.
 The checks about time in §8 are bounds, not properties: chosen so the correct system
 never trips them over ten thousand seeds, as RAFT.md §5 chooses its own. A bound the
 correct system trips is a model error to fix, not a bound to widen (D-030, D-039;
-SPEC.md:270-280). Every bound this document names is measured on the correct system
+SPEC §3). Every bound this document names is measured on the correct system
 before it is asserted (Q39).
 
 ## 11. What the layers below must provide
@@ -3265,7 +3266,8 @@ the stage that first pins Phase 3 seeds (Q13).
   D-039; §10).
 - `scripts/premerge.sh` stays near fifteen minutes (Q39), the quarter of an hour D-040 set
   (DECISIONS.md:1735-1738). The stage records its measured premerge beside the last one
-  measured, 374.64 s on 1ef6d7e (PROPOSED D-052, DECISIONS.md:4033-4035), and sizes its
+  measured, 374.64 s on 1ef6d7e (PROPOSED D-052, DECISIONS.md:4033-4035; Stage D's is
+  in D-258 and Stage E's in D-289), and sizes its
   new scenarios' seed shares to stay there, as the adoption storm's share was cut when it
   took the premerge from about thirteen minutes to forty (DECISIONS.md:1896-1913).
 - A pinned trace hash moves only in the commit that moves it, with the reason in that
@@ -4105,7 +4107,7 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
   seed of every tier that runs `sim/merge.rs`. If it does not, shape (d) is reworked to
   catch `MergeNotResumed` and (f) is dropped, with the reason in the merge's entry.
 - SPEC §4's first exit criterion, "Linearizability holds across split/merge/rebalance
-  under faults" (SPEC.md:307): every key linearizable on every seed of `sim/shard.rs` with
+  under faults" (SPEC §4): every key linearizable on every seed of `sim/shard.rs` with
   splits, merges and moves, of `sim/balance.rs` at its tiers, and of `sim/split.rs`,
   `sim/merge.rs` and `sim/move.rs`; on each, every check it runs holds. `sim/shard.rs`,
   `sim/split.rs`, `sim/merge.rs` and `sim/move.rs` run checks 1 to 4 and 6 to 26 and the
@@ -4122,7 +4124,7 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
     draw a re-add, and there the assertion has something to find. This reading of Q26 is
     settled (D-208).
 - SPEC §4's second, a 1 000-range cluster in simulation balanced within 10 % after node add
-  and remove (SPEC.md:308): `sim/balance.rs`, a thousand ranges made by driver splits
+  and remove (SPEC §4): `sim/balance.rs`, a thousand ranges made by driver splits
   (Q18) on ten nodes, an eleventh added and a non-bootstrap node removed (Q9), under
   Phase 2's network faults with every crash restarted, passes the checks above, without the
   timer check (Q39), on every seed of every tier that runs it, and the balance check on every
@@ -4289,7 +4291,7 @@ client a round trip, never a wrong answer (§3).
 **Q4. Addressing levels.** _Tunable._ Range 0 the root and range 1 the meta range,
 neither splitting in Phase 3; meta records keyed by end key; a partly overwritten record
 cut in the same batch. Reason: SPEC's "range 0 is found via config, then meta range via
-range 0" implies two groups (SPEC.md:287-288), and one meta range holds every record
+range 0" implies two groups (SPEC §4), and one meta range holds every record
 Phase 3 makes (§1).
 
 **Q5. The key layout.** _Load-bearing._ The new key layout, breaking 0.3.0's on-disk
@@ -4330,7 +4332,7 @@ the proposal left unchecked, into range 0's state (§2).
 records in range 0 carrying node id and address; a node removed by draining (moving its
 replicas off) before it stops, and the rebalancer says when it is empty (§7, D-277); no automatic
 failure detection in Phase 3. Reason: SPEC's
-exit criterion says "after node add/remove" (SPEC.md:308) and not how; liveness records
+exit criterion says "after node add/remove" (SPEC §4) and not how; liveness records
 would bring failure detection into Phase 3 (§7).
 
 **Q9. Placement of ranges 0 and 1.** _Tunable._ Ranges 0 and 1 fixed on the bootstrap
@@ -4461,7 +4463,7 @@ whose meta record and whose client caches stay right.
 current term 1, no vote, floor `(s, 1)` — keeping SPEC's "term 1" with no superseding
 entry (differs from the draft's (a), which took both from the split entry's term).
 Reason: a floor at `(s, t_s)` under current term 1 is a state no Raft server reaches,
-while `(s, 1)` under term 1 is one, and it keeps SPEC.md:296-298's words without the
+while `(s, 1)` under term 1 is one, and it keeps SPEC §4's words without the
 floor of term 0 above index 0 that no code path has been read for (§5).
 
 **Q21. The right half's first election.** _Tunable._ The replica of R on the node whose
@@ -4573,7 +4575,7 @@ each a bound after the later of that change and the end of the last fault (§8, 
 bound set from the worst gap measured on the correct system plus margin; ten nodes, adding an eleventh and
 removing a non-bootstrap node; Phase 2's network faults with every crash restarted; at
 most four moves across the cluster, two per node (D-265) and one per range at once; tier chosen
-by measured cost within D-040's budget. Reason: SPEC.md:308 gives the number and nothing else, and a
+by measured cost within D-040's budget. Reason: SPEC §4 gives the number and nothing else, and a
 bound the correct system has not been measured against checks nothing (D-039).
 
 **Q31. What the rebalancer reads.** _Tunable._ The voters of each range from meta; which
@@ -4605,7 +4607,7 @@ it shows inside sharding (§7).
 **Q35. `Scan` in Phase 3.** _Tunable._ No scan in Phase 3; `Scan` and its check removed
 from RAFT.md §4 in Q1's correction, pointing at SPEC §6. Reason: a cross-range scan has
 no linearizable form without transactions (§9), and SPEC puts distributed scans in
-Phase 5 (SPEC.md:351-352).
+Phase 5 (SPEC §6).
 
 **Q36. Meta lookups in the history.** _Tunable._ Meta lookups stay out of the
 linearizability history. Reason: the meta range's state machine is a maximum by
@@ -4666,7 +4668,7 @@ equals, one leader transfer in the same step, quarantine moves and then drains f
 random tie-break, D-241; a leader through other nodes where none goes straight, D-265), each
 choice open until `sim/balance.rs` has measured move counts
 and convergence. Reason: SPEC names what is balanced, range count
-and leader count (SPEC.md:301-302), and not how, and the greedy pairing is one policy
+and leader count (SPEC §4), and not how, and the greedy pairing is one policy
 among several whose move counts and convergence times nobody has measured (§7). The first
 figures, of 118 ranges on six nodes, stand in D-283, with what is still a guess.
 

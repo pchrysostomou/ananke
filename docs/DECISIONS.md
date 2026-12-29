@@ -34116,6 +34116,8 @@ the mean machine, so none of them decides the longest job.
 - Whether 25 jobs at once get slower machines than 16. The premerge run's were 5 % slower than the
   mean one, and the last run's 10 %. Two runs do not tell that from chance.
 
+**Amended by D-289.** Item 7: the gate's tests without optimization are seven jobs, divided as CI divides its own.
+
 ---
 
 ## D-180 — A placeholder's rejection goes back to the sender of the append where its node has no route to the leader, and a stream the node cannot answer takes no receive slot (SHARD.md §5, Q22; amends D-159; decided under the owner's delegation)
@@ -53185,4 +53187,158 @@ SPEC §2.2 names the old layout, and D-027 has a note.
 
 ---
 
-_Next entry: D-289. Add one before implementing anything not covered above._
+## D-289 — Stage E's exit, and Phase 3's, clause by clause: which test holds each, what the list lacked, and what stays open (SPEC §4, SHARD.md §8, §12; Stage E; follows D-258; amends D-206 and D-278; decided under the owner's delegation)
+
+**Decided 2026-12-29** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+SPEC §4 closes Phase 3 on two things: operations stay linearizable while ranges are split, merged and moved under
+faults, and a cluster of 1,000 ranges stays balanced within 10 % after a node is added and after one is removed.
+SHARD.md §12 turns these into the clauses of Stage E, beside those that every stage has. As in D-258, each clause was
+read against the test that is said to hold it. Where this entry says *every seed*, it is the 20 of the gate, the 100 of
+CI, the 1,000 before a merge and the 10,000 of the night. The night of ananke#443 ([52365548685](https://github.com/pchrysostomou/ananke/actions/runs/52365548685), all 25 jobs green) is the last
+one before this entry, and its figures stand here. The night of this tree is named in the text of the pull request that
+brings the entry, as with D-258.
+
+### The clauses of Stage E
+
+| clause of §12 | held by | figure |
+|---|---|---|
+| `sim/merge.rs` (a): the first merge refused, the second complete | `ranges_whose_voters_are_apart_merge_once_they_are_brought_together` (D-267) | every seed |
+| (b): the attempt given up, and the right range freed later | `a_right_replica_that_is_behind_ends_the_attempt` (D-261, D-267) | every seed |
+| (c): a request reaches a frozen replica | `a_frozen_replica_serves_nothing_while_the_left_range_has_its_keys` (D-271) | every seed |
+| (d): the leader that proposed the abort loses its office first | `a_right_range_stays_frozen_until_an_abort_takes_effect` (D-271) | every seed |
+| (e): a leader takes office with the merge not applied, three runs | `a_new_leader_proposes_nothing_above_a_merge_that_it_has_not_applied`, `a_right_range_that_is_freed_above_a_merge_is_seen` (D-271, D-281) | every seed |
+| (f): a leader finds an attempt that it did not begin, and its timing | `a_leader_ends_the_attempt_that_it_finds` (D-261) | every seed, so the shape stays and (d) need not take its place |
+| SPEC §4, first: linearizable with splits, merges and moves | `every_seed_passes_on_the_correct_sharded_sweep` (D-280), and the tests of `sim/split.rs`, `sim/merge.rs`, `sim/move.rs` and `sim/balance.rs` | on 10,000 seeds 4,268 ask for a merge, 2,807 attempts merge and 142 are given up, and 8,498 moves are done |
+| SPEC §4, second: 1,000 ranges on ten nodes, one added, one removed | `a_node_joins_a_thousand_ranges_and_one_goes_under_faults` and the same without faults, `sim/tests/thousand.rs` (D-284); at 118 ranges on five nodes `a_cluster_gets_a_node_and_loses_one_under_faults` (D-283) | see below |
+| bounds measured before they are asserted | D-261, D-280, D-283, D-284 | see below |
+| one frame a tick for a pair of nodes, and the cost of a step (Q12) | `sim/scale.rs` on three nodes (D-273, D-274); the quiet window of the thousand ranges on ten (D-284) | see below |
+| each fold against the variant that trips it | `sim/tests/merge_folds.rs` (D-285); the balance check in `sim/balance/reread.rs` (D-283) | 1,000 of 1,000 for each pair |
+| older variants still caught to their standard | the night, and a table of the shares of two nights | of 139 shares in the night of Stage D's end and in that of ananke#443 three are below 0.8 of what they were: `ApplyBeforeCommit` on the node, 902 to 715 of 1,000, where check 26 speaks first since D-262; `ApplyIgnoresSpan` alone, 36 to 23 of 1,000, and `CountOlderTermForCommit`, 4,827 to 3,230 of 10,000 (D-279). Each is caught still |
+| the devlog | docs/devlog/03-phase-3.md | |
+
+**The cluster of a thousand ranges.** Ten nodes start with ten ranges. Splits make a thousand of them, the rebalancers
+spread these, an eleventh node joins, and then a node that is no bootstrap node goes, under the network's faults and with
+every crash restarted. Fifteen seeds with faults and two without were measured (D-284). Counted from the last fault, the
+replicas are even again after 39 to 64 s when the node has joined, and after 1 to 39 s when one has gone. Without faults it
+is 73 and 45 s at the most, counted from the change. The balance check then finds each node within 10 % of its share, of
+replicas and of leaders. A seed takes six to eight minutes and up to 9.52 GB, so there are none at the gate, one in CI, two
+before a merge and 13 in the night with faults, and one without wherever there is one with them. At 118 ranges a thousand
+seeds with faults and 200 without are measured, and each comes to rest with every node even, at 72 replicas on five nodes and
+60 on six. The two windows of the balance check have to open on every seed with a uniform schedule (D-242).
+
+**The bounds.**
+
+| bound | longest measured | asserted | entry |
+|---|---|---|---|
+| a freeze, where a leader is lost | 2.77 s, and 2.63 s since D-281 | 4 s | D-261 |
+| a freeze after the last heal, in the sharded sweep | 2.25 s | 2.82 s | D-280 |
+| balance after a change or a fault, 118 ranges | 15.2 s | 19 s | D-283 |
+| balance after a change or a fault, 1,000 ranges | 73.1 s | 92 s | D-284 |
+
+Q42's figures stay as they were chosen. Two moves at once for a node is measured against no limit (D-265). Four in the
+cluster, the patience of 2 s and one hand-over in a step are shown to work, and nobody has shown that they are the best
+(D-283).
+
+**Q12.** With a thousand ranges at rest on three nodes, one node sends another 200 frames a second, which are one of
+heartbeats and one of answers in each tick, of 11,946 bytes in the mean. The cluster carries 14.3 MB/s, where SHARD.md §4
+had computed 13.5. A step takes 0.1 to 0.45 µs, and an idle tick allows 20 (D-273). A round that writes makes at most one
+frame more for each of its persists (D-274). On ten nodes the ten quiet seconds of seed 0 have 145,000 frames of ranges, 161
+a second for each of the ninety pairs (52348761553; D-284).
+
+### The clauses of every stage
+
+| clause | where it stands |
+|---|---|
+| CI green on every merged head | ananke#408, #414, #418, #419, #422, #434, #437, #443 and the one that brings this entry. The text of each links its runs |
+| the night at 10,000 seeds on the stage's branch | that of ananke#443: all 25 jobs green, the longest took 121 minutes; that of this tree is in the text of the pull request |
+| a premerge near fifteen minutes | 25 jobs, the longest step 1,001 s, 18,067 s in all, on the night of ananke#443. D-258 had 779 s and 11,297 s; the runs of merges, of the rebalancer and of many ranges have come since. The thousand ranges take 1,229 s on a machine of their own (D-284), by Q30's exception |
+| pinned runs move with the commit that moves them | D-262 (twenty tests), D-270 (nineteen), D-278. No pin runs a schedule with merges, so D-280 moved none |
+| new scenarios in the determinism test | `a_seed_of_a_directed_merge_inside_the_driver_gives_the_sequential_trace` (D-285), a form of the cluster with 28 ranges (D-283), and the splitting of a hundred ranges on ten nodes (D-284): `a_seed_of_a_cluster_that_gets_a_node_inside_the_driver_gives_the_sequential_trace`, `a_seed_of_a_cluster_that_splits_its_ranges_inside_the_driver_gives_the_sequential_trace` |
+
+### The eight variants of the stage
+
+| variant | the test that catches it | how often |
+|---|---|---|
+| `MergeDivergentReplicas` | `a_merge_of_ranges_whose_voters_are_apart_is_seen` | every seed |
+| `MergeBeforeRightApplied` | `a_merge_before_every_right_replica_has_come_to_the_freeze_is_seen` | every seed |
+| `MergeTakesLeftGeneration` | `a_merged_range_below_the_one_that_it_took_in_is_seen` | every seed |
+| `ServeAfterSubsume` | `a_frozen_replica_that_serves_is_seen` | every seed; by linearizability on 914 of 1,000 |
+| `UnfreezeBeforeAbortCommitted` | `a_right_range_that_is_freed_before_the_abort_is_seen`, `a_right_range_that_is_freed_above_a_merge_is_seen` | every seed |
+| `MergeNotResumed` | `an_attempt_that_the_next_leader_leaves_alone_is_seen` | every seed; on the sharded sweep 11 of 1,000 |
+| `ChangeWhileFrozen` | `a_change_of_voters_that_is_taken_during_an_attempt_is_seen` | every seed; on the sharded sweep 23 of 1,000 |
+| `RebalancerIgnoresLeaders` | `a_rebalancer_that_ignores_leaders_leaves_them_on_one_node`, and at 118 ranges (D-283) | the balance check on every uniform seed that runs it |
+
+### What was missing, and how it was mended
+
+1. *No comparison of the checks had seen two ranges merge, and none compared a check with anything but itself.* A second,
+   plain reading of a whole run now stands beside ten folds, and both name the same record. One of the folds was wrong: it
+   judged the writes behind a merge by the generation that the merge ought to give (D-285).
+2. *Check 15 was asked of no run of splits and merges.* It is now. Five tests tripped it at first, on every seed. Their
+   operator leaves a range with two voters on purpose, so each run names that change and nothing else (D-285).
+3. *No run that merges was in the determinism test* (D-285).
+4. *Nothing tripped check 22's clause on a leader's first entry.* §12 named `ChangeWhileFrozen` for both of its clauses,
+   and that fault cannot come to this one. `ChangeBeforeFirstApply` does, on every seed (D-285).
+5. *An operator whose range was merged away waited for ever* (ananke#411). It gives the move up now (D-286).
+6. *No check said that a node must not serve from a replica that it no longer has* (ananke#433). A clause beside check 9
+   does, and no correct run trips it at 1,000 seeds (D-287).
+7. *The larger form of the second criterion had no run.* It has one (D-284).
+8. *Nobody had opened a store of `ananke-storage` that an older release wrote.* 0.3.0 and every build since lost the log of one
+   of 0.2.0, without an error (ananke#445). It is read now, and the tests hold a store of each release (D-288).
+9. *The unoptimized night no longer came to its end* (D-206, item 7). Once a day it runs the gate's 20 seeds as a plain
+   `cargo test` builds them. It was one job of at most 90 minutes, and on 28 December it was cut off there
+   ([52302442554](https://github.com/pchrysostomou/ananke/actions/runs/52302442554)). No test had failed, but the
+   rebalancer's tests alone had taken 53 minutes, and what comes after the node's was not run. It is seven jobs now: six
+   that divide the tests of the simulation as CI does, and one with all others (`.github/workflows/nightly-dev.yml`,
+   `scripts/nightly.sh --dev`). On this tree the longest took {DEV_LONGEST} minutes
+   ([52415648905](https://github.com/pchrysostomou/ananke/actions/runs/52415648905)).
+10. *The words of D-278 left something out.* What stands behind a merge that waits for the jobs of the range on its right waits
+   with it. And the question that a range asks of the one on its right may pass the question that this one asks for a merge of
+   its own. On a node that the coordinator's wait leaves out, the left range then stands still at its merge until a snapshot
+   brings it on, as D-276 has it. Nothing is lost by it, and by reading the order before D-278 had it too.
+
+### What §12 no longer asks, or asks in other words
+
+- `ChangeWhileFrozen` against both clauses of check 22: see 4.
+- The rule of shape (e) is shown on `AttemptTakenUpAtOnce`. A leader as it ships has no attempt in hand there (D-281).
+- The frames of a round are asked on ranges that stand still, where one with persists may make one more for each (D-274).
+- The balance check is asked on uniform schedules alone, as every check about time is (D-242).
+- The clause beside check 9 (D-287) has no variant that trips it. No line of the server makes a node serve from a replica
+  that it has deleted, so a variant would be code that does nothing else. Two patches trip it on each of 20 seeds, and lists
+  written by hand. §12 calls a fold without a variant a question to the owner. It is answered here under the owner's
+  delegation: "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero".
+- The thousand ranges run at the counts that their cost allows: none at the gate, one in CI, two before a merge, 13 in the
+  night. The common rule's *every tier* does not hold for them.
+
+### What stays open
+
+None of these makes a clause untrue.
+
+- A server whose apply fails goes on leading and applies nothing (ananke#432). A start that ignores a failed sync
+  (ananke#435), and a loss of power in a store's first marking (ananke#431), are the other two that D-275 names.
+- An entry that a node's build cannot read applies as nothing (ananke#409). So every node has the new release before the
+  first merge is asked for.
+- With the stores of two of the first three nodes lost, no client can look up a range (ananke#426). A range with two
+  quarantined replicas and no leader cannot be moved (ananke#44).
+- A leader takes a change of voters without asking how many of the new ones may vote. After two lost stores a change can leave
+  a range that nobody can lead, although no server is down (ananke#369, D-213). The rebalancer replaces lost replicas before
+  it moves any other (D-277), but nothing holds such a request of an operator back.
+- A node applies one entry at a time (ananke#427), and a snapshot waits for a whole install at both ends (ananke#428). Both
+  cost time and lose nothing.
+- Two checks can fail a correct run in rare orders (ananke#391, ananke#392; D-224).
+- A lease goes by a clock that need not count the time for which a machine is suspended. So a leader that wakes up can answer
+  a read by a lease that ran out while it slept (ananke#356). It was found by reading; the simulator suspends no machine.
+- A node does not look at the format record at the head of a snapshot's stream (ananke#400). Every build writes one format
+  today. It has to look before the format changes again.
+- On the one-group server a checkpoint can hold a configuration that names nobody (ananke#371). No harm has been shown, and a
+  node takes the voters from the range's descriptor.
+- #21, #43, #45 and #47 are carried on as SHARD.md §12 has it. The rest is in the issues with the label `phase:3`.
+- A merge has to be asked for by an operator, for two neighbours with the same voters. Nothing in the system asks by itself.
+
+**Stage E ends here, and Phase 3's work with it.** Every clause of its exit holds on this tree. By D-011 the phase is done once the
+owner has tagged and published it. The release notes name the change of the store's format, and what 0.3.0 does to a store of 0.2.0.
+
+---
+
+_Next entry: D-290. Add one before implementing anything not covered above._
