@@ -1564,6 +1564,30 @@ fn a_disk_refuses_a_listing_or_a_removal_once() {
     }
 }
 
+/// A disk refuses one read of the file that is meant, and gives its bytes to the next one.
+// D-294
+#[test]
+fn a_disk_refuses_a_read_once() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    env.clone().spawn("reads", async move {
+        let fs = env.fs();
+        let created = OpenOptions::new().read(true).write(true).create_new(true);
+        let file = fs.open(Path::new("/file"), created).await.unwrap();
+        let other = fs.open(Path::new("/other"), created).await.unwrap();
+        file.write_at(0, Bytes::from_static(b"held")).await.unwrap();
+        fs.refuse_next(Refused::Read, |path| path == Path::new("/file"));
+        other.read_at(0, 4).await.unwrap();
+        file.write_at(4, Bytes::from_static(b" on")).await.unwrap();
+        assert!(fs.refusal_is_due(), "no read of the file has come");
+        let error = file.read_at(0, 9).await.expect_err("the disk refuses it");
+        assert_eq!(error.to_string(), "the disk refused the read");
+        assert_eq!(&file.read_at(0, 9).await.unwrap()[..], b"held on");
+    });
+    sim.run_for(ms(1));
+}
+
 /// The disk refuses one operation of the kind that it was told, on a path that is meant, and does
 /// the next one. A write leaves as much in the file as it was told to, and a sync that is refused
 /// gives up the rest: that is read, no later sync covers it, and a loss of power takes it. Where a

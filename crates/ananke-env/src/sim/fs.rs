@@ -73,6 +73,9 @@ pub enum Refused {
     /// The removal of a file. It stays, under its name.
     // D-293
     Remove,
+    /// A read of a file. Whoever asked gets none of its bytes.
+    // D-294
+    Read,
 }
 
 /// Whether a refusal means the path ([`SimFs::refuse_next`]).
@@ -747,12 +750,18 @@ impl SimFile {
 impl File for SimFile {
     fn read_at(&self, offset: u64, len: usize) -> impl Future<Output = io::Result<Bytes>> + Send {
         let readable = self.readable;
-        let read = self.with(move |inode| {
+        let inode = self.inode;
+        let read = self.with_disk(move |fs| {
+            let asked = |next| (next == Refused::Read).then_some(0);
+            if fs.refused_of(inode, asked).is_some() {
+                return Err(refused("read"));
+            }
+            let inode = fs.inode_mut(inode)?;
             let start = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
                 .min(inode.visible.len());
             let end = start.saturating_add(len).min(inode.visible.len());
-            Bytes::copy_from_slice(&inode.visible[start..end])
+            Ok(Bytes::copy_from_slice(&inode.visible[start..end]))
         });
         async move {
             if !readable {
