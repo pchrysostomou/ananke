@@ -46,12 +46,12 @@ pub fn start(dir: &Path) -> Running {
 /// and at 49152 on macOS. From among those, the port of a node that was killed could go to somebody else
 /// before the node is back.
 pub fn addresses() -> (Vec<SocketAddr>, Lock) {
-    let dir = std::env::temp_dir().join("ananke-test-ports");
+    let dir = std::env::temp_dir();
     RealEnv::run(|env| async move {
-        env.fs().create_dir_all(&dir).await.expect("a directory");
         for first in (13_000..19_000).step_by(3) {
             // The file of another user cannot be opened, and then the ports are his.
-            let Ok(Some(lock)) = env.fs().lock(&dir.join(first.to_string())).await else {
+            let file = dir.join(format!("ananke-test-ports-{first}"));
+            let Ok(Some(lock)) = env.fs().lock(&file).await else {
                 continue;
             };
             let mut held = Vec::new();

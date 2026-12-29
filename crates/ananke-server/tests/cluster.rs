@@ -105,6 +105,13 @@ impl Cluster {
         })
     }
 
+    /// How often a node has begun to lead the keys, by the logs of all three.
+    fn led(&self) -> usize {
+        let begins = |line: &&str| line.contains("RaftLeader {") && line.contains(" range: 2,");
+        let of = |node: &Node| node.log().lines().filter(begins).count();
+        self.nodes.iter().map(of).sum()
+    }
+
     /// Asks for the lead of both ranges that a read goes to for node `to`. The one who leads brings that node
     /// up to date before it hands over.
     fn hand_over(&self, to: usize) {
@@ -232,8 +239,9 @@ fn end(mut client: Running) -> (i32, String) {
 fn a_cluster_loses_the_node_that_leads(first: &str, meanwhile: usize) -> (Cluster, usize) {
     let mut cluster = Cluster::new(first);
     cluster.put("before", 4);
-    let mut leads = None;
+    let (mut led, mut leads) = (0, None);
     wait("a node leads", || {
+        led = cluster.led();
         leads = cluster.leader(KEYS);
         leads.is_some()
     });
@@ -252,6 +260,11 @@ fn a_cluster_loses_the_node_that_leads(first: &str, meanwhile: usize) -> (Cluste
         cluster.ended(key, "at", code);
     }
     cluster.read_all(&[1, 2, 3]);
+    // Another node has begun to lead, so the one that was killed had the lead.
+    assert!(
+        cluster.led() > led,
+        "nobody took the lead from node {leads}"
+    );
 
     cluster.put("after", meanwhile);
     let node = &mut cluster.nodes[leads - 1];

@@ -1,6 +1,7 @@
 # Three nodes by hand
 
-A first look on one machine, and not for real data. All commands go into one shell, from the root of the repository.
+A first look on one machine, and not for real data. It needs Rust. All commands go into one shell, from the root of the
+repository, where no directory `three-nodes` may be yet: the commands after `mkdir` would run in the wrong place.
 `crates/ananke-server/node.toml` is the sample file and says what each key is for.
 
 ```sh
