@@ -5660,9 +5660,12 @@ fn gets_its_right_half_through_its_placeholder(
 ///
 /// **D-270 moved those two, and D-278 and D-279 moved seed 345**, which had the first order after D-270. The
 /// three run as they were found. A node does what waits between two takes of snapshots, so a split's apply
-/// waits less and an install seldom comes before it. No seed of the first thousand has the first order as
-/// things stand. Seed 31 has the second, where node 2 refuses range 46's install after its split's apply. It
-/// is the only one of them.
+/// waits less and an install seldom comes before it. No seed of the first thousand had the first order then.
+/// Seed 31 had the second, where node 2 refuses range 46's install after its split's apply, the only one of
+/// them.
+///
+/// **D-282 moved seed 31**, which runs as it was found. Seed 245 has the second order as things stand, on node
+/// 2 with range 22, the only one of the first thousand, and none has the first.
 /// On the node as it stands every seed of a directed run meets the refusal
 /// (`every_seed_of_the_overlap_shape_passes_on_the_correct_node`, `sim/tests/split.rs`).
 // D-116
@@ -5676,6 +5679,7 @@ fn gets_its_right_half_through_its_placeholder(
 // D-252: seeds 955 and 229 in theirs, since D-249, D-250 and D-251.
 // D-262: the two run as found, and seeds 58 and 865 beside them.
 // D-278, D-279: seed 345 as found, and seed 31.
+// D-282: seed 31 as found, and seed 245.
 #[test]
 fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second() {
     let (seed, node, index, right) = (522u64, 1u32, 50u64, 14u64);
@@ -5897,20 +5901,23 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
         refuses_none(&format!("seed {seed}, {quiet:?}"), &now);
     }
     // D-231, D-262: and from the seeds that had one of the two orders before it.
-    for seed in [47, 8, 568, 1889, 3, 955, 229, 58, 865, 345, 200] {
+    for seed in [47, 8, 568, 1889, 3, 955, 229, 58, 865, 345, 31] {
         refuses_none(&format!("seed {seed}"), &correct(seed));
     }
     // D-221: each order on the drawn schedule.
     // D-262, D-270: the two before it as found, and the two that D-262 left, on the node of their time.
-    // D-278, D-279: seed 345 as found. The second order as things stand is seed 31's alone, and no seed
-    // has the first (52350866408, 1,000 seeds).
+    // D-278, D-279: seed 345 as found. The second order was seed 31's alone, and no seed had the first
+    // (52350866408, 1,000 seeds).
+    // D-282: seed 31 as found. As things stand seed 245 alone has the second, and no seed has the first
+    // (52359619565, 1,000 seeds).
     for (report, node, right, after) in [
         (correct_before_offices(955), 3, 46, false),
         (correct_before_offices(229), 3, 14, true),
         (correct_with_names(58), 1, 14, false),
         (correct_with_names(865), 2, 22, true),
         (correct_before_takes(345), 3, 70, false),
-        (correct(31), 2, 46, true),
+        (correct_before_walks(31), 2, 46, true),
+        (correct(245), 2, 22, true),
     ] {
         let seed = report.seed;
         let (refused, at) = made_once_beside_a_refusal(&report, node, right, after);
@@ -8877,6 +8884,12 @@ fn seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes() {
 /// the other seeds that had a shape before, two leave keys pending so and have none. On seed 17 the read
 /// bound reports another range than the one that was split, and on seed 52 the liveness clause reports a
 /// range that no split cut. The rest leave no such key.
+///
+/// **D-282 moved seed 4**, which runs as it was found: the variant leaves no key with only pending writes
+/// there as things stand. Seed 80 keeps the first shape, and seed 25 is the lowest with it, of 22: range 2's
+/// `k0` and `k1`. The second is back on seed 8, the lowest of 17, on range 3 split at `k3` with its left half
+/// wedged on `k2`, and on seed 232, on range 4 split at `k5` with its left half wedged on `k4`. Seeds 12, 17
+/// and 76 leave keys so beside a wedge that no true end would excuse.
 // PROPOSED(D-102): the exemption keeps the wedges the true end alone would excuse.
 // D-109: the split range's shape moved from seed 8 to seed 76.
 // PROPOSED(D-127): re-pinned from seeds 12 and 76, whose schedules D-127 moved.
@@ -8886,6 +8899,7 @@ fn seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes() {
 // D-252: seeds 17 and 77 in theirs, since D-249, D-250 and D-251.
 // D-262: those two as found, and seeds 232 and 61.
 // D-278, D-279: those two as found, and seeds 80 and 4.
+// D-282: seed 4 as found, and seeds 25, 8 and 232.
 #[test]
 fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse() {
     let as_found = |seed| {
@@ -8894,40 +8908,54 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
     };
     // Each shape as it was found, and on the node as it stands.
     // D-262: seeds 17 and 77 as found.
-    // D-278, D-279: seeds 61 and 232 as found, and seeds 80 and 4 on the node as it stands
-    // (52350866408, 1,000 seeds).
+    // D-278, D-279: seeds 61 and 232 as found, and seeds 80 and 4 (52350866408, 1,000 seeds).
+    // D-282: seed 4 as found, and seeds 80, 25, 8 and 232 on the node as it stands (52359619565, 1,000
+    // seeds).
     let shared = Variant::SharedSnapshotDir;
     let twelve = [
         as_found(204),
         buggy_before_offices(17, shared),
         buggy_before_takes(232, shared),
         buggy(80, shared),
+        buggy(25, shared),
     ];
     let seventy_six = [
         as_found(8),
         buggy_before_names(77, shared),
         buggy_before_takes(61, shared),
-        buggy(4, shared),
+        buggy_before_walks(4, shared),
+        buggy(8, shared),
+        buggy(232, shared),
     ];
     for (report, keys, range) in [
         (&twelve[0], &["k0", "k1"][..], 2u64),
         (&twelve[1], &["k4", "k5"][..], 4),
         (&twelve[2], &["k0", "k1"][..], 2),
         (&twelve[3], &["k6"][..], 5),
+        (&twelve[4], &["k0", "k1"][..], 2),
         (&seventy_six[0], &["k2"][..], 3),
         (&seventy_six[1], &["k0"][..], 2),
         (&seventy_six[2], &["k2"][..], 3),
         (&seventy_six[3], &["k2"][..], 3),
+        (&seventy_six[4], &["k2"][..], 3),
+        (&seventy_six[5], &["k4"][..], 4),
     ] {
         is_a_wedge_the_true_end_alone_would_excuse(report, keys, range);
     }
     // The first shape: the read bound reports first, and the attribution reads the wedge. No split
     // cut the range.
-    for (report, range) in twelve.iter().zip([2u64, 4, 2, 5]) {
+    for (report, range) in twelve.iter().zip([2u64, 4, 2, 5, 2]) {
         the_read_bound_reports_the_wedge_of_a_whole_range(report, range);
     }
     // The second: the split, and the sibling that the starting map would have counted.
-    let splits = [(3u64, "k3"), (2, "k1"), (3, "k3"), (3, "k3")];
+    let splits = [
+        (3u64, "k3"),
+        (2, "k1"),
+        (3, "k3"),
+        (3, "k3"),
+        (3, "k3"),
+        (4, "k5"),
+    ];
     for (report, (range, at)) in seventy_six.iter().zip(splits) {
         a_live_sibling_would_have_excused_the_wedge(report, range, at);
     }
@@ -8945,7 +8973,7 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
     );
     // D-262: with the names it leaves keys of ranges 2 and 5 so, which no split cut. The liveness clause
     // reports k0's wedge, and not the read bound, so it is not the first shape either.
-    // D-278, D-279: that is before both. As things stand it has the second shape again, above.
+    // D-278, D-279: that is before both. They gave it the second shape again, above, and D-282 took it.
     let four = buggy_before_takes(4, shared);
     assert_eq!(keys_with_only_a_tail(&four), ["k0", "k1", "k7"], "seed 4");
     for range in [2, 5] {
@@ -8953,9 +8981,10 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
     }
     let reported = four.check().expect_err("the variant wedges seed 4");
     assert_eq!(mechanism(&reported), "liveness", "seed 4: {reported}");
-    // D-278, D-279: as things stand two of the others leave keys so, and neither has a shape. On seed 17
-    // range 2 was split, and the read bound reports range 5 first. On seed 52 no split cut range 5, and the
-    // liveness clause reports it, not the read bound.
+    // D-278, D-279: after them two of the others left keys so, and neither had a shape. On seed 17 range 2
+    // was split, and the read bound reports range 5 first. On seed 52 no split cut range 5, and the liveness
+    // clause reports it, not the read bound.
+    // D-282: as they were found.
     for (seed, keys, range, splits, reports, words) in [
         (
             17,
@@ -8974,20 +9003,36 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
             "no client write to k6 completed",
         ),
     ] {
-        let now = buggy(seed, shared);
-        assert_eq!(keys_with_only_a_tail(&now), keys, "seed {seed}");
-        assert_eq!(splits_of(&now, range), splits, "seed {seed}");
-        let reported = now.check().expect_err("the variant wedges the seed");
+        let found = buggy_before_walks(seed, shared);
+        assert_eq!(keys_with_only_a_tail(&found), keys, "seed {seed}");
+        assert_eq!(splits_of(&found, range), splits, "seed {seed}");
+        let reported = found.check().expect_err("the variant wedges the seed");
         assert!(
             mechanism(&reported) == reports && reported.contains(words),
             "seed {seed} is reported by something else, so its shape may be back: re-audit the pin \
              (CONTRIBUTING.md): {reported}"
         );
     }
+    // D-282: as things stand three of the seeds that had a shape leave keys so, and neither shape. The
+    // liveness clause names a key that has more than a tail, whose wedge no true end would excuse.
+    for (seed, tail, words) in [
+        (12, &["k6"][..], "no client write to k2 completed"),
+        (17, &["k2", "k6"][..], "no client write to k0 completed"),
+        (76, &["k5"][..], "no client write to k4 completed"),
+    ] {
+        let now = buggy(seed, shared);
+        assert_eq!(keys_with_only_a_tail(&now), tail, "seed {seed}");
+        let reported = now.liveness().expect_err("the variant wedges the seed");
+        assert!(
+            reported.contains(words),
+            "seed {seed} reports another wedge, so its shape may be back: re-audit the pin \
+             (CONTRIBUTING.md): {reported}"
+        );
+    }
     // The other seeds that carried a shape until a decision moved their schedules: the variant leaves
     // no key with only a tail there, and so no wedge that the true end alone would excuse.
-    // PROPOSED(D-127), D-221, D-226, D-231, D-262, D-278
-    for seed in [12, 76, 8, 204, 20, 32, 77, 232, 61] {
+    // PROPOSED(D-127), D-221, D-226, D-231, D-262, D-278, D-282
+    for seed in [204, 20, 52, 32, 77, 4, 61] {
         let tails = keys_with_only_a_tail(&buggy(seed, Variant::SharedSnapshotDir));
         assert!(
             tails.is_empty(),
@@ -9175,13 +9220,13 @@ fn a_split_leaves_a_wedged_half_beside_its_live_sibling(
 /// half wedged beside its live sibling there, which is asserted. Seed 48 stands beside it, the lowest of 30
 /// in the first thousand: range 2, whose right half is range 30.
 ///
-/// **D-282 moved seed 48 off it**, which runs as it was found too. As things stand seed 4 is the lowest of 27:
-/// range 3, whose right half is range 38.
+/// **D-282 moved seed 48 off it**, which runs as it was found too. As things stand seed 8 is the lowest of 26
+/// in the first thousand: range 3, whose right half is range 30.
 // PROPOSED(D-121): the per-range readings key a write by the range serving its key.
 // D-195: run as found, until D-221.
 // D-221: on the node as it stands.
 // D-278, D-279: run as found, and seed 48 on the node as it stands.
-// D-282: seed 48 as found, and seed 4.
+// D-282: seed 48 as found, and seed 8.
 #[test]
 fn seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_its_live_sibling() {
     let shared = Variant::SharedSnapshotDir;
@@ -9194,8 +9239,8 @@ fn seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_i
         &buggy_before_walks(48, shared),
         &correct_before_walks(48),
     );
-    // D-282: the lowest seed on the node as it stands.
-    reads_the_wedged_half_as_wedged_beside_its_live_sibling(&buggy(4, shared), &correct(4));
+    // D-282: the lowest seed on the node as it stands (52359619565, 1,000 seeds).
+    reads_the_wedged_half_as_wedged_beside_its_live_sibling(&buggy(8, shared), &correct(8));
     for seed in [137, 48] {
         assert_eq!(
             a_split_leaves_a_wedged_half_beside_its_live_sibling(&buggy(seed, shared)),
@@ -9601,6 +9646,9 @@ fn check_24_names_an_older_table(
 /// snapshot at 38 seventy times into the one directory, and node 2 installs the table of the one at
 /// 27. No node fails on the read bound there, so without the one record the run passes every check,
 /// as seed 3478's did. The others are 1368, 1977 and 3622, with ten takes or more each; none has two.
+///
+/// **D-282 moved seed 3478**: without D-231's rules it has no install to compare as things stand, which is
+/// asserted. So that run stands on the store before D-282. With them it has three, and check 24 names none.
 // D-216
 // D-221: from seed 3478, on the node as it stood.
 // D-226: run as found; the situation asserted absent from the node as it stands.
@@ -9743,14 +9791,19 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
 
     // On the node as it stands, these seeds, and the one that was the pin before them: installs to
     // compare, and none that check 24 names. D-231 left seed 3478 none to compare, so it runs
-    // without D-231's rules as well. Since D-252 it has one to compare with them too.
-    for (seed, cores) in [
-        (SEED, shared),
-        (BESIDE, shared),
-        (3478, before_d231(shared)),
-        (3478, shared),
+    // without D-231's rules as well. Since D-252 it has some to compare with them too.
+    // D-282: and without them it has none on the store as it stands, so it runs as it was there.
+    let without = buggy(3478, before_d231(shared));
+    assert!(
+        invariants::installs_compared(&without.records).is_empty(),
+        "seed 3478 has an install to compare again: run it as things stand (CONTRIBUTING.md)"
+    );
+    for (seed, moved) in [
+        (SEED, buggy(SEED, shared)),
+        (BESIDE, buggy(BESIDE, shared)),
+        (3478, buggy_before_walks(3478, before_d231(shared))),
+        (3478, buggy(3478, shared)),
     ] {
-        let moved = buggy(seed, cores);
         let compared = invariants::installs_compared(&moved.records).len();
         assert!(compared > 0, "seed {seed} has no install to compare");
         assert!(older_table(&moved).is_none(), "seed {seed} has the shape");
@@ -9815,6 +9868,11 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
 /// lowest of four in the first thousand; the others are 409, 776 and 929. Seed 780 stands for one with one
 /// write lost first, range 4, the lower of two, with 989. Its half was asked for that write longer than the
 /// bound before it answered, as seed 300's was, and the reads that it served meanwhile show it live.
+///
+/// **D-282 moved seeds 280 and 780**, which run as they were found. Seed 164 stands for a half without a lost
+/// write as things stand, range 54, the lowest of six in the first thousand. Seeds 149 and 776 have one with
+/// one write lost first, ranges 4 and 5, and no other seed has. The second's half was asked for that write
+/// longer than the bound before it answered.
 // PROPOSED(D-121): a half's recovery is read from its first post-heal write.
 // D-221: seed 32 as found, and one seed on the node as it stands.
 // D-226: that one is seed 612, which was seed 468.
@@ -9822,6 +9880,7 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
 // D-252: that one is seed 316, which was seed 44, since D-249, D-250 and D-251.
 // D-262: seeds 216 and 309, which were seeds 316 and 468. Those two run as found.
 // D-278, D-279: seeds 280 and 780, which were seeds 229 and 309.
+// D-282: seeds 164, 149 and 776, which were seeds 280 and 780.
 #[test]
 fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is() {
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
@@ -9842,16 +9901,21 @@ fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_
         // D-270: the lowest seed before D-278 and D-279, on the node of its time. None of the first
         // thousand had the other shape there, whose first write no leader proposes.
         (22, 0, false, correct_before_takes(229)),
-        // D-278, D-279: the lowest seed of each on the node as it stands (52350866408, 1,000 seeds).
-        (2, 0, false, correct(280)),
-        (4, 1, true, correct(780)),
+        // D-278, D-279: the lowest seed of each before D-282, on the node of its time (52350866408, 1,000
+        // seeds).
+        (2, 0, false, correct_before_walks(280)),
+        (4, 1, true, correct_before_walks(780)),
+        // D-282: the lowest seed of each on the node as it stands (52359619565, 1,000 seeds).
+        (54, 0, false, correct(164)),
+        (4, 1, false, correct(149)),
+        (5, 1, true, correct(776)),
     ] {
         is_a_half_past_the_bound_of_the_heal(&report, range, lost, asked_late);
     }
     // Seed 300's shape, and seed 105's, absent from the seeds that had one before: no range a split
     // cut serves one key written after the heal and returns its first post-heal write past the bound
     // of the heal.
-    for report in [32, 300, 612, 44, 316, 468, 216, 309, 229, 280, 477].map(correct) {
+    for report in [32, 300, 612, 44, 316, 468, 216, 309, 229, 280, 780].map(correct) {
         let seed = report.seed;
         report
             .check()
