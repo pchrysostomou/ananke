@@ -53609,6 +53609,58 @@ each test failed for that (the same run and [52587910608](https://github.com/pch
 **No seed moves.** The digests of the sweeps' traces are the same before and after, 1,850 lines of 185 families ([52583578930](https://github.com/pchrysostomou/ananke/actions/runs/52583578930),
 [52589494317](https://github.com/pchrysostomou/ananke/actions/runs/52589494317)): the store's digest was read before too, and no sweep writes above the bounds.
 
+
+## D-300 — A client as a library and a small program, which never sends a write again after a silence (`crates/ananke-client`; follows D-249 and D-299)
+
+**Decided 2026-12-29.**
+
+**What was missing.** Only the simulator's scenarios had a client. Nobody could write a key to a node that `ananke-server node`
+runs.
+
+**Decision.** `Client` has `get`, `put` and `delete`, and is generic over the environment, so the simulator runs the same code.
+`ananke-client --nodes 1=ADDRESS,2=ADDRESS,... put KEY VALUE`, or `get KEY`, or `delete KEY`, is the program.
+- *A write is never sent again after a silence.* Its request can have arrived and only the answer be lost, and no node can tell
+  a second request from the first once another server leads (ananke#21). It ends as *unknown*, with an exit code of its own and
+  a sentence that says what that means: it can have happened, it can still happen, and a second one can happen after it, also
+  over a value that somebody else wrote meanwhile. A read changes nothing and goes on to the next server after 500 ms.
+- *Nothing is sent to a server that may be dead.* A server gets an operation only if it has answered as the leader of the range
+  within the last second. Otherwise the client asks first who leads (`DescribeRange`). Every replica answers that at once, where
+  a follower lets a read go by without a word. So a write that comes while a leader is missing has not been sent, and ends as
+  *not done*. Without the question, a program that starts with an empty cache would send every third write to a dead node of
+  three, and could say no more than *unknown* of it.
+- *Where the key is* the client asks the meta range, and again when a server refuses what it was told.
+- *Which answers count, and when a write may take a new number,* are the rules of D-249 and D-267. The client takes the careful
+  side: after a refusal that is not final it sends nothing more and waits for the outcome. That is so for a range that is frozen
+  for a merge, where D-259's client goes back. The nodes of the program merge no ranges.
+- *After "not the leader" the write stays open.* It keeps its number and goes to the next leader. If none is found in time it is
+  *unknown* and not *not done*, since a network that doubles a message could still bring the first one.
+- *Exit codes:* 0 done, 1 no such key, 2 a wrong call, 3 not done, 4 unknown. The standard output has one line, for `get` the
+  value alone.
+
+**Rejected.**
+- *To send a write again under the same number.* A node remembers which writes it has proposed, but the next leader does not
+  know them. A record that travels with the range would close that (ananke#21).
+- *To read the key after a silence and tell the caller what it has.* The write can still come after the read.
+- *The nodes from the file of a node.* The client would need a file that belongs to a machine it may not be on.
+
+**How it was tested.** `tests/rules.rs` plays two servers for the client, and `tests/program.rs` one for the program. `sim/client.rs` runs
+the client against three nodes with the program's settings: the answer to its put is lost, another client reads the value and
+writes over it, and reads the key again once the first one has ended.
+- *The controls* pass: the crate's 12 tests ([52593745086](https://github.com/pchrysostomou/ananke/actions/runs/52593745086)), and the two
+  sweeps on 1,000 seeds ([52592733942](https://github.com/pchrysostomou/ananke/actions/runs/52592733942)).
+- *The known-buggy client* writes again under a new number after a silence. It puts the old value over the new one on each of
+  the 1,000 seeds, and the right client on none. In the same run: made right, it fails its sweep ("the put took effect once"),
+  and a right client that sends again under the same number fails the other (18 sends on seed 0, where one is expected).
+- *Nobody is asked who leads:* the write goes out although nobody leads. *A refusal that is not final counts as final:* the
+  write is sent a second time. Both are in the run of the control.
+- *A new number after "not the leader", the old one after a final refusal, no look at the size, a read that waits for good:*
+  four tests fail, each for its own reason ([52594160093](https://github.com/pchrysostomou/ananke/actions/runs/52594160093)).
+- *Two exit codes exchanged, a missing key that ends well, a write that says nothing:* the program's four tests fail.
+- In the first trial three tests of the control failed, and the fault was the test's: the meta range that it played had the
+  users' keys, so the client sent its put there. A real one has none of them.
+
+**No seed moves.** No code of the nodes or of the simulator changes, and no scenario that was there before runs the new crate.
+
 ---
 
-_Next entry: D-300. Add one before implementing anything not covered above._
+_Next entry: D-301. Add one before implementing anything not covered above._
