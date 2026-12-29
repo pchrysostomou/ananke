@@ -53604,9 +53604,10 @@ each test failed for that (the same run and [52587910608](https://github.com/pch
   counted together:* the test of the bounds fails.
 - *A short ballast,* 1.5 MiB in place of 2; *a line counted from 0;* a failure of the flusher at the level of a detail; a sample
   file with another default than the program's.
-- Three of these cases were ended by hand: a node that their tests had left behind held the job open. The tests kill every node
-  that they start now, and the first of the three ends after a minute, red for the same four reasons, beside a green control
-  ([52589879634](https://github.com/pchrysostomou/ananke/actions/runs/52589879634)).
+- Three cases were ended by hand, held open by a node that a test had left behind. The tests kill every node now ([52589879634](https://github.com/pchrysostomou/ananke/actions/runs/52589879634)).
+
+**No seed moves.** The digests of the sweeps' traces are the same before and after, 1,850 lines of 185 families ([52583578930](https://github.com/pchrysostomou/ananke/actions/runs/52583578930),
+[52589494317](https://github.com/pchrysostomou/ananke/actions/runs/52589494317)): the store's digest was read before too, and no sweep writes above the bounds.
 
 ---
 
