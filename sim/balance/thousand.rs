@@ -715,8 +715,9 @@ pub struct Thousand {
 
 /// What the trace of a run may take that goes on after the quiet window ([`run_changed`]): in records a
 /// quarter more than the largest of the seeds that a tier runs, 49.61 million, polls counted. That one had
-/// 7.732 GB, and a quarter more would let the process pass 12 GB, which needs a quarter more than its
-/// trace. So the cap on bytes is a little lower. A machine with 16 GB carries one run at a time.
+/// 7.732 GB, and a quarter more would let a process with this run alone pass 12 GB, which needs a quarter more
+/// than its trace. So the cap on bytes is a little lower. The process of a tier has the runs without faults
+/// too and took up to 3.7 GB more than its largest trace. A machine with 16 GB carries one run at a time.
 pub const CAPS_OF_A_CHANGE: Caps = Caps {
     records: 62_100_000,
     bytes: 9_600_000_000,
@@ -1477,17 +1478,33 @@ mod tests {
         assert_eq!(handed.len(), 2);
         red([right.clone(), handed].concat(), 1, "not even");
 
-        let mut dropped = by(
-            4,
+        let range = range_of(0);
+        let in_the_window = [
             TraceEvent::RaftInboxDropped {
                 server: 4,
-                range: range_of(0),
+                range,
                 kind: "append-entries",
             },
-        );
-        dropped.at = MADE + SLICE;
-        let mut records = right;
-        records.push(dropped);
-        red(records, 1, "not quiet");
+            leads(placed[0][0], 0, 2).event,
+            TraceEvent::LeaderTransferDecided {
+                range,
+                from,
+                to,
+                term: 1,
+            },
+            TraceEvent::RebalanceMove {
+                range,
+                from,
+                to: 4,
+                phase: RebalancePhase::Began,
+            },
+        ];
+        for event in in_the_window {
+            let mut record = by(4, event);
+            record.at = MADE + SLICE;
+            let mut records = right.clone();
+            records.push(record);
+            red(records, 1, "not quiet");
+        }
     }
 }

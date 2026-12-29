@@ -52616,7 +52616,7 @@ seed. Both phases are those of the 118 ranges, by the same driver (`cluster::Lif
 **What it is asked.** Of the calm run: that no node says that something failed in it; every check of the range layer and of
 Raft but the timer check (Q39); that each key is linearizable; at most four moves at once; that each change of voters was
 asked for; a thousand ranges of a piece each on three voters, replicas and leaders even, none behind and none left; and in
-the quiet window no election, no hand-over, no move, no replica made and no snapshot installed, no message dropped at a full
+the quiet window no new leader, no hand-over, no move, no replica made and no snapshot installed, no message dropped at a full
 inbox and, on a uniform schedule, at most one frame a tick from one node to another (Q12). What the nodes' own tasks ask
 each other at rest, a summary of a node and a read of a silent replica, is no frame of a range. Of the longer run the same,
 but for the end, which is that of the 118 ranges, and on a uniform schedule the balance check with a bound of 92 s from the
@@ -52672,17 +52672,19 @@ split: without that, seed 12 printed 19.2 s and had waited for more than 21.
 
 **Cost and tiers** (Q30's exception to the common rule, D-040). A seed with faults takes 368 to 461 s on one of GitHub's
 machines (four cores, 16 GB) with its checks, and its process 9.52 GB at the most; without faults 236 s. The time is a
-seed's own: it runs on one core. The runs of a tier go one after another in one process: in CI 13 minutes and 10.7 GB,
-before a merge 20 minutes and 10.2 GB (run 52348761553). So the cost allows a seed in CI, and it decides the tiers: none
+seed's own: it runs on one core. The runs of a tier go one after another in one process: in CI 13 minutes and 11.0 GB,
+before a merge 20 minutes and 10.5 GB (run 52348761553). So the cost allows a seed in CI, and it decides the tiers: none
 at the gate; one with faults in CI, on a uniform schedule, so that the balance check is asked there; two before a merge;
 13 in the night, as many as fit into 100 minutes by the slowest of these seeds, for the night's job ends at 150, one of
 GitHub's machines can be a third slower than another, and the build and the seed without faults come on top; and one
-without faults wherever there is one with them. The run is given up at 62.1 million records or 9.6 GB of trace, which
-keeps its process under 12 GB. A run needs its machine alone. Its three tests are a binary of their own,
-`sim/tests/thousand.rs`, and hold one lock, for a shard starts its binaries one after another and the tests of one
-binary at once. In the night they are a shard of their own, the 25th, and `nightly.yml` starts one more job for it
-(CONTRIBUTING.md, "CI and workflow"). The run's beginning, 1.5 million records up to the splits of the hundred, is in the
-determinism test (`sim/tests/parallel.rs`), where the form with few ranges stands for what comes after the quiet window.
+without faults wherever there is one with them. The run is given up at 62.1 million records or 9.6 GB of trace. That
+keeps a process with this run alone under 12 GB. The process of a tier has the runs without faults too and took up to 3.7
+GB more than its largest trace, so at the cap it can come to 13.3 GB of the machine's 16. A run needs its machine alone.
+Its three tests are a binary of their own, `sim/tests/thousand.rs`, and hold one lock, for a shard starts its binaries
+one after another and the tests of one binary at once. In the night they are a shard of their own, the 25th, and
+`nightly.yml` starts one more job for it (CONTRIBUTING.md, "CI and workflow"). The run's beginning, 1.5 million records
+up to the splits of the hundred, is in the determinism test (`sim/tests/parallel.rs`), where the form with few ranges
+stands for what comes after the quiet window.
 
 **Broken on purpose.** A rebalancer that begins its rounds without a pause, and a node that ships each frame ten times: the
 cap on records stops both. A driver and an end of the trace that take a replica of any generation, a driver that does not
