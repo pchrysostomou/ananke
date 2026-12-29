@@ -2388,20 +2388,35 @@ fn a_dropped_install_or_range_delete_still_runs_to_its_switch() {
 
 /// An install whose switch of `CURRENT` fails after its manifest is written leaves
 /// a manifest file under the next number and does not know whether `CURRENT` names
-/// it (D-054). The engine quiesces, traced, so no flush writes under that number;
-/// writes are still taken, and nothing fails later. The install is a range delete with an
-/// event of its caller's (D-167). It is not traced, since nobody knows whether the span is
+/// it (D-054). The engine quiesces, traced, so no flush writes under that number. Its owner
+/// hears of it, and each later write gets the error (D-294). The install is a range delete with
+/// an event of its caller's (D-167). It is not traced, since nobody knows whether the span is
 /// gone, and neither is that of the delete that is refused after it.
+///
+/// The pair is `FlusherEndsAlone`, the engine before D-294: it tells nobody but the caller and
+/// takes every later write, and none of them is flushed any more.
 // PROPOSED(D-054): an error writing or switching to the install's manifest
 // quiesces the engine.
 #[test]
 fn an_install_whose_switch_fails_quiesces_the_engine() {
+    an_install_whose_switch_fails(Variant::Correct);
+    an_install_whose_switch_fails(Variant::FlusherEndsAlone);
+}
+
+fn an_install_whose_switch_fails(variant: Variant) {
     use ananke_storage::{InstallRefused, SpanSource};
     let mut sim = Sim::new(SimConfig::new(53));
     let node = sim.add_node();
     on_node_for(&mut sim, node, Duration::from_millis(50), |env| {
         Box::pin(async move {
-            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            let config = EngineConfig {
+                variant,
+                ..config(400)
+            };
+            let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let tell = told.clone();
+            db.on_failure(move |error| tell.lock().unwrap().push(error.to_string()));
             fill(&db, 0..90, 20).await;
             env.clock().sleep(Duration::from_millis(1)).await;
             // An install first, so every memtable is flushed and the next install
@@ -2433,16 +2448,27 @@ fn an_install_whose_switch_fails_quiesces_the_engine() {
                 manifests.contains(&(before + 1)),
                 "the install's manifest file holds the next number: {manifests:?}"
             );
-            // Writes are taken; no flush runs, so none collides with that file.
-            let later = db.put(b("k007"), b("after")).await.unwrap();
-            for i in 0..20 {
-                db.put(Bytes::from(format!("z{i:02}")), Bytes::from(vec![b'x'; 40]))
-                    .await
-                    .unwrap();
+            // No flush runs, so none collides with that file.
+            if variant == Variant::Correct {
+                // D-294
+                let error = failed.unwrap_err().to_string();
+                assert_eq!(*told.lock().unwrap(), [error.as_str()]);
+                let held = db.get(b"k007").await.unwrap();
+                let later = db.put(b("k007"), b("after")).await.unwrap_err();
+                assert_eq!(later.to_string(), error);
+                assert_eq!(db.get(b"k007").await.unwrap(), held);
+            } else {
+                assert!(told.lock().unwrap().is_empty());
+                let later = db.put(b("k007"), b("after")).await.unwrap();
+                for i in 0..20 {
+                    db.put(Bytes::from(format!("z{i:02}")), Bytes::from(vec![b'x'; 40]))
+                        .await
+                        .unwrap();
+                }
+                env.clock().sleep(Duration::from_millis(5)).await;
+                assert!(db.manifest().flushed_seq < later);
+                assert_eq!(db.get(b"k007").await.unwrap(), Some(b("after")));
             }
-            env.clock().sleep(Duration::from_millis(5)).await;
-            assert!(db.manifest().flushed_seq < later);
-            assert_eq!(db.get(b"k007").await.unwrap(), Some(b("after")));
             let refusal = db
                 .delete_ranges_traced(vec![b("k010")..b("k011")], gone(10))
                 .await
@@ -3966,4 +3992,37 @@ fn an_error_of_the_flusher_ends_the_engine_and_the_next_open_goes_on() {
     }
     println!("{named_and_not_synced} opens went by a manifest whose switch had failed");
     assert!(named_and_not_synced > 0, "no error came during a switch");
+}
+
+/// An install flushes the memtable below it by itself. Where the disk refuses the switch of that
+/// flush, whoever asked for the install gets the error, and the memtable stays for the flusher. The
+/// flusher finds a manifest under the number that it would take (#55), so it ends, and the engine
+/// with it.
+// D-294: an error of the flusher ends the engine.
+#[test]
+fn an_install_whose_own_flush_fails_ends_the_engine() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let node = sim.add_node();
+        on_node_for(&mut sim, node, Duration::from_millis(200), move |env| {
+            Box::pin(async move {
+                let config = config(16 * 1024);
+                let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+                let told = Arc::new(Mutex::new(Vec::new()));
+                let tell = told.clone();
+                db.on_failure(move |error| tell.lock().unwrap().push(error.kind()));
+                for n in 0..4 {
+                    write_one(&db, &format!("k{n}"), 40, true).await;
+                }
+                let switch = |path: &Path| path.ends_with("CURRENT.tmp");
+                env.fs().refuse_next(Refused::Create, switch);
+                let error = db.delete_range(b("k1")..b("k2")).await.unwrap_err();
+                assert_eq!(error.to_string(), "the disk refused the creation");
+                env.clock().sleep(Duration::from_millis(100)).await;
+                assert_eq!(*told.lock().unwrap(), [std::io::ErrorKind::AlreadyExists]);
+                db.put(b("k9"), b("after")).await.unwrap_err();
+                assert!(db.quiesced());
+            })
+        });
+    }
 }

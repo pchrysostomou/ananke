@@ -7525,6 +7525,9 @@ mod read_row_tests;
 mod split_first_tests;
 
 #[cfg(test)]
+mod stop_tests;
+
+#[cfg(test)]
 mod switch_tests;
 
 #[cfg(test)]

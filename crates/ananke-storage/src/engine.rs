@@ -199,7 +199,8 @@ pub enum Variant {
     OpenTrustsItsDirectory,
     /// The flusher that meets an error of the disk traces it and ends, and nobody else hears of it.
     /// The engine goes on taking writes: they stand in the log and in memory, no table is made any
-    /// more, and both grow (#455).
+    /// more, and both grow (#455). An install whose switch fails quiesces the engine, tells only
+    /// whoever asked for it, and leaves the same behind.
     // D-294: an error of the flusher ends the engine.
     FlusherEndsAlone,
 }
@@ -1570,13 +1571,14 @@ impl<E: Environment> Engine<E> {
     }
 
     /// Has `tell` called once, with the error, when this engine cannot go on: its one flusher has
-    /// met an error of the disk, in a flush or in a compaction, and has ended. The engine is quiesced
-    /// then, and takes no write any more: each one gets that error, as after a failed write of the
-    /// log. Everything that was acknowledged is in the tables and the log, and the next open goes on
-    /// from there. Where it has happened already, `tell` is called at once. A second call takes the
-    /// place of the first.
+    /// met an error of the disk, in a flush or in a compaction, and has ended, or the manifest of an
+    /// install or the switch to it has failed ([`install_span`](Self::install_span)). The engine is
+    /// quiesced then, and takes no write any more: each one gets that error, as after a failed write
+    /// of the log. Everything that was acknowledged is in the tables and the log, and the next open
+    /// goes on from there. Where it has happened already, `tell` is called at once. A second call
+    /// takes the place of the first.
     ///
-    /// The flusher calls `tell`, so that should pass the word on and do nothing else.
+    /// The flusher or the install calls `tell`, so that should pass the word on and do nothing else.
     // D-294: an error of the flusher ends the engine.
     pub fn on_failure(&self, tell: impl FnOnce(io::Error) + Send + 'static) {
         let failed = {
@@ -1938,7 +1940,9 @@ impl<E: Environment> Engine<E> {
     ///   `CURRENT` names it is not known, and a manifest file may hold the next
     ///   number. The engine quiesces (D-044, traced as `EngineQuiesced`), so no
     ///   flush or compaction tries to write a manifest under that number, and the
-    ///   next open finds the span as it was or as installed.
+    ///   next open finds the span as it was or as installed. Until then the engine
+    ///   takes no write, and its owner hears of it
+    ///   ([`on_failure`](Self::on_failure), D-294).
     /// - After the switch: the install is in force and resolves `Ok`. An error
     ///   deleting the tables it took out or the log segments at or below its number
     ///   is traced as `InstallCleanupFailed`; the tables left are orphans the next
@@ -2205,12 +2209,12 @@ impl<E: Environment> Drop for Engine<E> {
 }
 
 impl<E: Environment> Shared<E> {
-    /// The flusher ends at `error`, and the engine with it: nothing is flushed or compacted, no
-    /// write is taken, and the owner hears of it ([`Engine::on_failure`]).
+    /// The engine ends at `error`, for `reason`: nothing is flushed or compacted, no write is
+    /// taken, and the owner hears of it ([`Engine::on_failure`]).
     // D-294: an error of the flusher ends the engine.
-    fn fail(&self, error: &io::Error) {
+    fn fail(&self, error: &io::Error, reason: &'static str) {
         let failure = Failure::of(error);
-        self.quiesce("a flush or a compaction failed");
+        self.quiesce(reason);
         self.wal.end(&failure);
         let tell = {
             let mut flusher = lock(&self.flusher);
@@ -2762,7 +2766,14 @@ impl<E: Environment> Shared<E> {
                     // compaction writing under it would fail for good, or write over
                     // the install. The engine does no more work, and the next open
                     // finds the spans as they were or as installed.
-                    self.quiesce("an install's manifest or its switch failed");
+                    // D-294: so it takes no write either, and its owner hears of it. Else
+                    // every later write would stay in memory and in the log.
+                    let reason = "an install's manifest or its switch failed";
+                    if self.config.variant == Variant::FlusherEndsAlone {
+                        self.quiesce(reason);
+                    } else {
+                        self.fail(&error, reason);
+                    }
                     return Err(error);
                 }
                 self.install(next, &removed, part.put_in());
@@ -3465,7 +3476,7 @@ async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
                 error: error.to_string(),
             });
             if shared.config.variant != Variant::FlusherEndsAlone {
-                shared.fail(&error);
+                shared.fail(&error, "a flush or a compaction failed");
             }
             return;
         }
