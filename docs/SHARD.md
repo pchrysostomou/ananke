@@ -2870,16 +2870,16 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   without payloads or polls, raises its record cap, and runs the balance check of §8,
   checks 7 to 26, linearizability and the re-add window assertion (D-208), but not the
   timer check (Q39). Three tests run it (D-284). Nothing is in the way of the splits. One test
-  ends once the thousand ranges are at rest. In the two others a node joins then and one goes,
-  with faults in one of them and without in the other. In D-283's run 118 ranges stand on five
-  nodes, two of them empty at first, a sixth joins and is filled, and one is taken out. Faults
-  come in each of these three phases until its replicas are in place, for 90 s at the most, and
-  its trace is a lean one. The other shapes have sixty ranges on three nodes. In D-257's shapes
-  their leaders alone are spread out. In D-265's two empty nodes join and replicas move too,
-  with nothing in the way, or while a leader, a destination or the rebalancer's node goes away.
-  In D-277's an operator takes one of those two out again, with nothing in the way, while a
-  leader crashes, or while the rebalancer changes its node, or one first node loses its store,
-  or two do, or one does while the other node is taken out.
+  ends ten quiet seconds after the thousand ranges have come to rest. In the two others a node
+  joins then and one goes, with faults in one of them and without in the other. In D-283's run
+  118 ranges stand on five nodes, two of them empty at first, a sixth joins and is filled, and
+  one is taken out. Faults come in each of these three phases until its replicas are in place,
+  for 90 s at the most, and its trace is a lean one. The other shapes have sixty ranges on three
+  nodes. In D-257's shapes their leaders alone are spread out. In D-265's two empty nodes join
+  and replicas move too, with nothing in the way, or while a leader, a destination or the
+  rebalancer's node goes away. In D-277's an operator takes one of those two out again, with
+  nothing in the way, while a leader crashes, or while the rebalancer changes its node, or one
+  first node loses its store, or two do, or one does while the other node is taken out.
   Each of these keeps a whole trace. A lean one (D-264) keeps a summary in the place of each payload,
   so the timer check can be asked of it.
 

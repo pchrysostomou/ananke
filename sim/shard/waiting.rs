@@ -16,13 +16,15 @@
 //!
 //! No record says which read an answer is for. So an answer to a read that came later stands in for one that is
 //! owed. And the question of a node that asks whether it is out of the range counts twice where a change of voters
-//! takes it back and the leader then gives up what waits. That hides little: within [`TOGETHER`] a range gave 16
-//! answers at the most on the median of the runs that the two times below were measured on, and more than 38 on one
-//! of the thousand.
+//! takes it back and the leader then gives up the reads that it can no longer confirm. That hides little: within
+//! [`TOGETHER`] a range gave 16 answers at the most on the median of the runs that the two times below were measured
+//! on, and more than 38 on one of the thousand.
 //!
-//! Two answers have no record at all: the one to a question on a merge, and the refusal of a confirmed read whose
-//! range stands still by then. Where one of these waits among so many reads, this asks for an answer too many. On
-//! those runs nothing was named, although the same was asked wherever more than 2 reads waited.
+//! Three kinds of read can make this ask for an answer too many. Two of them get an answer that has no record at
+//! all: the question on a merge, and the confirmed read whose range stands still when its turn comes, which is
+//! refused. The third comes to a leader that can confirm no read, and is refused at once. The server has counted it
+//! by then, and the record of that refusal is not counted here. On those runs nothing was named, although the same
+//! was asked wherever more than 2 reads waited.
 // D-289
 
 use std::collections::VecDeque;
