@@ -2890,7 +2890,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `ServeAfterSubsume` | §6: a subsumed range serves nothing and applies nothing from `f`; the variant's R keeps serving reads and applying writes | check 9 at the first read or write on a subsumed descriptor; linearizability: a read through R returns a value L has overwritten | `sim/merge.rs` (c) |
 | `UnfreezeBeforeAbortCommitted` | §6: `Unfreeze` is proposed only once the abort has taken effect on the proposer's node, or its record has been read; the variant proposes `Unfreeze` in the round it appends `MergeAbort` | in `sim/merge.rs` (d), check 12's first clause, at the unfreeze's apply, before any abort of the attempt took effect; in (e)'s third run, where the merge wins, the same clause at an unfreeze on node 2 or 3 while node 1 leads L. Check 12's second clause at node 1's apply of `m` is measured there, and asserted only if it holds on every seed (D-191); so is what follows on the seeds where both R, unfrozen on nodes 2 and 3, and the merged L then take writes to the right span: check 10 and linearizability. Check 19 sees (e) only if R traces a value after the merge, since R's unfreeze is traced before the merge that drops R from its fold | `sim/merge.rs` (d) and (e) |
 | `MergeNotResumed` | §6: a new leader of L that finds an attempt asks R and completes or aborts; the variant's new leader does nothing | the bound of §8 on a subsumed range being merged or unfrozen: no entry of the attempt follows `MergeBegin` in L's log, so no ask of R's leader finds an abort record in L, and nothing ends the freeze | `sim/merge.rs` (f); `sim/shard.rs`, by the bound on a freeze (D-280) |
-| `ChangeWhileFrozen` | §6: a node refuses `Change` for a range that is merging or subsumed, and a leader accepts none before it has applied its term's first entry; the variant accepts one whenever its core has none in flight, as today | check 22 at the acceptance | `sim/merge/changed.rs`, for L and for R; `sim/shard.rs`, whose operator sends a `Change` to a range that merges or is frozen (D-280) |
+| `ChangeWhileFrozen` | §6: a node refuses `Change` for a range that is merging or subsumed, and a leader accepts none before it has applied its term's first entry; the variant accepts one on such a range, whenever its core takes one; the core refuses one before that first entry, and only a variant of the core lifts that, `ChangeBeforeFirstApply` (RAFT.md §5, D-285) | check 22's first clause at the acceptance | `sim/merge/changed.rs`, for L and for R; `sim/shard.rs`, whose operator sends a `Change` to a range that merges or is frozen (D-280) |
 | `RemoveBeforeCaughtUp` | §7 and D-029: a move is one change whose joint entry waits for the incoming replica's catch-up; the variant's rebalancer removes the outgoing replica and then adds the incoming one | check 15 at the removal's configuration; the hold check of §8: the correct move commits through the other stayer and the caught-up node 4, and the variant, on nodes 1 and 2 with one crashed, commits nothing until the crashed one restarts | `sim/move.rs` (a) |
 | `JointBeforeCaughtUp` | D-029, RAFT.md §1: learners first, the joint entry once a round to each is shorter than a minimum election timeout; the variant proposes the joint entry at once | check 13; the hold check of §8: node 4 holds nothing when the stayer crashes and its snapshot is held, so the range commits nothing where the correct move's node 4 already holds the log | `sim/move.rs` (a) |
 | `GcBeforeRemovalCommitted` | §7 and D-033: a removed replica is collected only once a descriptor that excludes it is applied, one at a higher generation than its own or its own (D-166), since until then it can be the server that has to finish the change (D-213), and a truncation reverting `C_new` makes it a voter again; the variant collects when the replica has made `C_new` durable | check 14 at the removal, and check 23's second clause, since what the node keeps is no answer's | `sim/move.rs` (b) |
@@ -3931,8 +3931,9 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   violation; the bound on a move against `MoveNeverRetried`, in the move begun again, where
   it is the only fold in violation; the re-add window assertion against
   the variant question 1 approves. Check 22 runs under the test over the correct system and this
-  stage's variants; no variant of this stage trips its first-entry clause, and it is
-  asserted against `ChangeWhileFrozen` in Stage E, which builds that variant.
+  stage's variants; no variant of this stage trips its first-entry clause, since the core
+  holds that rule, so Stage E compares it against a variant of the core,
+  `ChangeBeforeFirstApply` (D-285).
 
 **Commits that move pinned hashes or schedules.** Each in its own commit, with its reason
 and a re-audit: Q23's guard on accepting a change, which moves `sim/membership.rs`'s
@@ -4099,8 +4100,9 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
   under faults" (SPEC.md:307): every key linearizable on every seed of `sim/shard.rs` with
   splits, merges and moves, of `sim/balance.rs` at its tiers, and of `sim/split.rs`,
   `sim/merge.rs` and `sim/move.rs`; on each, every check it runs holds. `sim/shard.rs`,
-  `sim/split.rs`, `sim/merge.rs` and `sim/move.rs` run checks 1 to 4 and 6 to 25 and the
-  re-add window assertion. `sim/balance.rs` runs what Q39 listed — the balance check,
+  `sim/split.rs`, `sim/merge.rs` and `sim/move.rs` run checks 1 to 4 and 6 to 26 and the
+  re-add window assertion. Where a run leaves a range with two voters on purpose, check 15
+  has to name that change (D-285). `sim/balance.rs` runs what Q39 listed — the balance check,
   checks 7 to 26 and linearizability, not the timer check — and two things more:
   - the state of checks 1 to 4 that checks 11, 13 and 18 fold — check 1's map, check 2's
     replayed logs, check 3's configurations and check 4's applied index
@@ -4146,9 +4148,18 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
 - The equivalence test, each fold against the variant of this stage that trips it:
   check 11 against `MergeDivergentReplicas` and `MergeBeforeRightApplied`; check 12
   against `UnfreezeBeforeAbortCommitted`; check 18's merge clause against
-  `MergeTakesLeftGeneration`; check 22, both clauses, against `ChangeWhileFrozen`; the
-  balance check against `RebalancerIgnoresLeaders` (D-242); and check 19 as Stage C's
-  question 2 settles.
+  `MergeTakesLeftGeneration`; check 22's clause on a range that merges or is frozen against
+  `ChangeWhileFrozen`, and its first-entry clause against the core's
+  `ChangeBeforeFirstApply`; check 13's question for a range that has merged against
+  `JoinWithoutTheMerge`; check 9's on the fence of a merge against `MergeWithoutTheFence`;
+  the bound on a stall against `EndedRangeStandsInTheWay`; the balance check against
+  `RebalancerIgnoresLeaders` (D-242); and check 19 as Stage C's question 2 settles. Of
+  these, the folds on a merge are each held against a plain reading of their check over
+  the whole run, which shares no code with them, and both have to break at the same
+  record. The bound on a stall is read one way: the reading shows that the fold does not
+  speak too early (D-285). Check 26 and the balance check have a second reading of their
+  own. All other folds are compared with themselves over prefixes, and the bound on a
+  frozen range has one reading.
 - Every variant of Stages C and D still caught to its standard, and Phase 2's to Stage B's.
 - The devlog written.
 
@@ -4181,10 +4192,13 @@ says so and re-audits theirs.
   are measured there (D-191); `sim/merge.rs` (d) and (e); *every seed*.
 - `MergeNotResumed` — breaks §6's rule that a new leader of L finding L `Merging` completes
   or aborts; caught by the subsume bound (§8); `sim/merge.rs` (f); *every seed*.
-- `ChangeWhileFrozen` — breaks §6's and Q23's refusal of `Change` for a range merging or
-  subsumed, and before a leader's first entry of its term; caught by check 22 at the
-  acceptance; the sharded sweep's `Change` to a range it is merging; *rate*. Check 22's
-  first-entry clause exists from Stage D, but the variant's named scenario is built here.
+- `ChangeWhileFrozen` — breaks §6's refusal of `Change` for a range merging or subsumed;
+  caught by check 22's clause on that at the acceptance; `sim/merge/changed.rs`, *every
+  seed*, and the sharded sweep's `Change` to a range it is merging, *rate*. Q23's refusal
+  before a leader's first entry of its term is the core's, and a variant of the core lifts
+  it, `ChangeBeforeFirstApply` (RAFT.md §5, D-285): caught by check 22's clause on that at the
+  acceptance; `sim/merge/early.rs`, on a plain range and on one that is frozen while its new
+  leader has yet to learn it, where no other rule holds the change back; *every seed*.
 - `RebalancerIgnoresLeaders` — breaks SPEC §4's balance of range count and leader count;
   caught by the balance check (§8); `sim/balance.rs`; *rate*: the scenario does not
   assert per seed that leaders were left gathered where splits put them (Q21), so the

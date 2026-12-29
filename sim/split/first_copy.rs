@@ -101,6 +101,8 @@ pub struct FirstCopyLost {
     /// What the node that led P last answered to the change of P's voters before it was taken, in a
     /// run by a deletion.
     pub refused: Vec<Reply>,
+    /// P, where the change left it with two voters.
+    pub shrunk: Option<u64>,
     /// The place of the first record after the loss.
     pub loss: usize,
     /// What a read of each of [`RIGHT_KEYS`] was answered by some node at the end, if by any.
@@ -124,7 +126,7 @@ impl FirstCopyLost {
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
-        checked(self.seed, &self.records)
+        checked(self.seed, &self.records, self.shrunk)
     }
 
     /// The nodes that had made a replica of R by the loss.
@@ -332,6 +334,7 @@ impl Begun {
             split,
             right,
             refused: Vec::new(),
+            shrunk: None,
             loss,
             read: read.to_vec(),
             records: cluster.sim.trace(),
@@ -412,6 +415,7 @@ pub fn run_by_a_deletion(seed: u64, variants: RangeVariants) -> FirstCopyLost {
     answers.pop();
     FirstCopyLost {
         refused: answers,
+        shrunk: Some(PARENT),
         ..run.lose_the_first()
     }
 }

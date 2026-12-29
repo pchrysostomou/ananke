@@ -129,7 +129,7 @@ impl Stood {
     /// The first violation, with the seed.
     // D-266: a crash alone never costs a store.
     pub fn check(&self) -> Result<(), String> {
-        checked(self.seed, &self.records)?;
+        checked(self.seed, &self.records, None)?;
         for record in &self.records {
             if let TraceEvent::RaftRefused { server, reason } = &record.event
                 && !(self.taken && *server == self.crashed)

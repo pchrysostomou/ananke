@@ -143,7 +143,12 @@ impl Fence {
             && held.end > below.end
             && held.generation > below.generation
         {
-            let gave = below.generation.max(right) + 1;
+            // The generation that the range shows: its clients name that one, and its servers compare
+            // with it. But a crash can take the merge's own record, and a later one can show more. The
+            // merge's is one above both ranges then (SHARD.md §6), which is the smaller of the two.
+            // Whether a merge gave the right one is check 18's question.
+            // D-285
+            let gave = held.generation.min(below.generation.max(right) + 1);
             (self.merged.entry(range).or_default())
                 .entry(applied)
                 .or_insert(gave);
@@ -470,6 +475,37 @@ mod tests {
             ];
             let expected: &[FenceClause] = if fault { &[TakesNoEffect] } else { &[] };
             assert_eq!(broken(&records), expected, "{effect:?}");
+        }
+    }
+
+    /// The merge's generation is the one that the range shows, also where the merge gave too low a one. Where
+    /// the merge's own record is missing and a later change shows a higher one, it is one above both ranges.
+    // D-285
+    #[test]
+    fn a_write_is_judged_by_the_generation_that_the_merged_range_shows() {
+        for (shown, at, gave) in [
+            (GAVE, MERGE, GAVE),
+            (GAVE - 2, MERGE, GAVE - 2),
+            (GAVE + 1, MERGE + 1, GAVE),
+        ] {
+            let merged = descriptor(1, (LEFT, at), b"z", (shown, RangeState::Live));
+            for (named, effect, fault) in [
+                (gave, APPLIED, None),
+                (gave - 1, APPLIED, Some(TakesNoEffect)),
+                (gave, FENCED, Some(FromBefore)),
+                (gave - 1, FENCED, None),
+            ] {
+                let records = [
+                    merging(1),
+                    merged.clone(),
+                    sends(LEFT, named),
+                    proposes(LEFT, at + 1),
+                    applies(1, (LEFT, at + 1), effect),
+                ];
+                let expected: Vec<FenceClause> = fault.into_iter().collect();
+                let what = format!("shown at {shown}, named at {named}, {effect:?}");
+                assert_eq!(broken(&records), expected, "{what}");
+            }
         }
     }
 

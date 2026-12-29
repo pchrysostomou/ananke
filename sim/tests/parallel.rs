@@ -14,7 +14,7 @@ use ananke_env::sim::{TraceRecord, catch_sim_panic};
 use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
-use ananke_sim::balance::{self, cluster, five, thousand};
+use ananke_sim::balance::{self, cluster, five, grown, thousand};
 use ananke_sim::cores::schedules;
 use ananke_sim::far_behind::{self, Order};
 use ananke_sim::lean::{Caps, lean};
@@ -36,8 +36,8 @@ use ananke_sim::split::placeholder::{
 };
 use ananke_sim::split::twice::{self, Refuser};
 use ananke_sim::{
-    collection, echo, engine, install, lease, left_out, membership, r#move, quorum, raft, ranges,
-    reseed, reseed_cut_short, shard, split, sweep, wal,
+    collection, echo, engine, install, lease, left_out, membership, merge, r#move, quorum, raft,
+    ranges, reseed, reseed_cut_short, shard, split, sweep, takes, wal,
 };
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
@@ -647,6 +647,61 @@ fn a_seed_of_a_cluster_that_gets_a_node_inside_the_driver_gives_the_sequential_t
                 .any(|fault| fault.kind == cluster::Kind::Crash)
         );
         run.records.to_vec()
+    });
+}
+
+/// A run of a merge with its name.
+type Merge<'a> = (&'a str, &'a (dyn Fn(u64) -> merge::Report + Sync));
+
+/// The runs of a merge, one for each way in which `sim/merge/` starts its cluster, and more where runs
+/// that start alike draw in another way; then one of `sim/balance/grown.rs` and that of `sim/takes.rs`.
+/// Which run stands for which others is in D-285.
+// SHARD.md §11, env 7; §12, what every stage's exit asks.
+#[test]
+fn a_seed_of_a_directed_merge_inside_the_driver_gives_the_sequential_trace() {
+    let correct = RangeVariants::correct();
+    let freeze = merge::crash::Entry::Freeze;
+    let merges: [Merge; 10] = [
+        ("a freeze and an unfreeze, twice", &|seed| {
+            merge::frozen_and_freed_twice(seed, Duration::from_secs(1))
+        }),
+        ("a crash at a freeze", &|seed| {
+            merge::crash::crash_at(seed, freeze).run
+        }),
+        ("a coordinator's merge", &|seed| {
+            merge::coordinated::first_merge(seed).run
+        }),
+        ("a crash at the merge", &|seed| {
+            merge::after::crash_at_the_merge(seed).run
+        }),
+        ("a merge of ranges that are apart", &|seed| {
+            merge::apart::apart(seed, correct).run
+        }),
+        ("a replica that stands still", &|seed| {
+            merge::stalled::stalled(seed, true).run
+        }),
+        ("an abort that is not heard", &|seed| {
+            merge::unheard::unheard(seed, correct).run
+        }),
+        ("an office below the merge", &|seed| {
+            merge::unapplied::unapplied(seed, correct, None).run
+        }),
+        ("a question as the attempt aborts", &|seed| {
+            merge::told::asked_as_it_aborts(seed).run
+        }),
+        ("a late copy", &|seed| {
+            merge::late::late_copy(seed, correct).run
+        }),
+    ];
+    for (name, run) in merges {
+        same_records_inside_the_driver(name, |seed| run(seed).records);
+    }
+    same_records_inside_the_driver("the rebalancer on a grown cluster", |seed| {
+        let shape = grown::Shape::Leader;
+        grown::run(seed, shape, correct, Duration::from_secs(1)).records
+    });
+    same_records_inside_the_driver("one take at a time", |seed| {
+        takes::run(seed, correct).records
     });
 }
 

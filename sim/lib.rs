@@ -48,6 +48,7 @@ pub mod membership;
 pub mod merge;
 pub mod r#move;
 pub mod parallel;
+pub mod plain;
 #[cfg(test)]
 mod profile;
 pub mod quorum;
