@@ -13,7 +13,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -40,6 +40,7 @@ pub struct RealNet {
     runs: Runs,
     /// Message ids, unique within this environment across every socket.
     next_message: Arc<AtomicU64>,
+    nodes: Arc<OnceLock<BTreeMap<SocketAddr, u64>>>,
 }
 
 impl RealNet {
@@ -47,7 +48,16 @@ impl RealNet {
         Self {
             runs,
             next_message: Arc::new(AtomicU64::new(0)),
+            nodes: Arc::default(),
         }
+    }
+
+    /// Names the nodes of the cluster by their addresses. From now on the trace says of each of them when it
+    /// cannot be reached ([`TraceEvent::PeerUnreachable`]). A client that is gone before its answer is none
+    /// of them, and nothing is said. Only the first call counts.
+    // D-299
+    pub fn name(&self, nodes: BTreeMap<SocketAddr, u64>) {
+        let _ = self.nodes.set(nodes);
     }
 }
 
@@ -57,6 +67,7 @@ impl Network for RealNet {
     fn bind(&self, addr: SocketAddr) -> impl Future<Output = io::Result<RealSocket>> + Send {
         let runs = self.runs.clone();
         let next_message = self.next_message.clone();
+        let nodes = self.nodes.clone();
         async move {
             let listener = TcpListener::bind(addr).await?;
             let local = listener.local_addr()?;
@@ -67,6 +78,7 @@ impl Network for RealNet {
                     runs,
                     local,
                     next_message,
+                    nodes,
                     inbound: tokio::sync::Mutex::new(inbound_rx),
                     peers: Mutex::new(BTreeMap::new()),
                     accept,
@@ -87,6 +99,7 @@ struct SocketInner {
     runs: Runs,
     local: SocketAddr,
     next_message: Arc<AtomicU64>,
+    nodes: Arc<OnceLock<BTreeMap<SocketAddr, u64>>>,
     inbound: tokio::sync::Mutex<mpsc::Receiver<(SocketAddr, Bytes)>>,
     peers: Mutex<BTreeMap<SocketAddr, Peer>>,
     accept: JoinHandle<()>,
@@ -200,7 +213,9 @@ impl SocketInner {
             let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
             let peer = peers.entry(to).or_insert_with(|| {
                 let queue = Arc::new(SendQueue::default());
-                let task = self.runs.spawn(peer_loop(self.local, to, queue.clone()));
+                let node = self.nodes.get().and_then(|nodes| nodes.get(&to)).copied();
+                let task = peer_loop(self.local, to, node, queue.clone());
+                let task = self.runs.spawn(task);
                 Peer { queue, task }
             });
             peer.queue.clone()
@@ -228,19 +243,32 @@ impl SocketInner {
 /// A connection that the other side has closed is closed here too, and there is another one when there is
 /// something to send. A node answers each client at an address of its own, so without this it would keep one
 /// open file for every client that ever asked it something, until it has no more files (D-302).
-async fn peer_loop(local: SocketAddr, peer: SocketAddr, queue: Arc<SendQueue>) {
+///
+/// If the peer is a `node` of the cluster, the first try that fails is traced and the ones after it are not,
+/// until there is a connection again.
+async fn peer_loop(local: SocketAddr, peer: SocketAddr, node: Option<u64>, queue: Arc<SendQueue>) {
     let mut backoff = RECONNECT_MIN;
+    let mut lost = false;
     loop {
         queue.filled().await;
         let mut stream = match connect(peer, local).await {
             Ok(stream) => stream,
-            Err(_) => {
+            Err(error) => {
+                if let Some(node) = node.filter(|_| !lost) {
+                    let (addr, error) = (peer, error.to_string());
+                    emit(TraceEvent::PeerUnreachable { node, addr, error });
+                }
+                lost = true;
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(RECONNECT_MAX);
                 continue;
             }
         };
         backoff = RECONNECT_MIN;
+        if let Some(node) = node.filter(|_| lost) {
+            emit(TraceEvent::PeerReached { node, addr: peer });
+        }
+        lost = false;
         loop {
             let (id, frame) = tokio::select! {
                 frame = queue.pop() => frame,

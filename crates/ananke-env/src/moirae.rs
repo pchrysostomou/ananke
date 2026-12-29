@@ -29,6 +29,7 @@
 //! | `HeadGap`                                | `log` `ananke.wal.head-gap`                   |
 //! | `MemtableRotated` / `MemtableFlushed`    | `log` `ananke.memtable.rotated` / `.flushed`  |
 //! | `LongStep` / `DiskCallHangs`             | `log` `ananke.task.long-step` / `ananke.fs.call-hangs` |
+//! | `PeerUnreachable` / `PeerReached`        | `log` `ananke.net.peer-unreachable` / `.peer-reached` |
 //! | `FlusherFailed`                          | `log` `ananke.engine.flusher-failed`          |
 //! | `CheckpointWritten`                      | `log` `ananke.engine.checkpoint-written`      |
 //! | `SstWritten` / `SstDropped` / `SstDeleted` | `log` `ananke.sst.written` / `.dropped` / `.deleted` |
@@ -2164,6 +2165,21 @@ fn convert(
                 ("call", Json::str(call)),
                 ("path", Json::str(path)),
                 ("nanos", int(*nanos)),
+            ])),
+        ),
+        TraceEvent::PeerUnreachable { node, addr, error } => log(
+            "ananke.net.peer-unreachable",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("addr", Json::str(&addr.to_string())),
+                ("error", Json::str(error)),
+            ])),
+        ),
+        TraceEvent::PeerReached { node, addr } => log(
+            "ananke.net.peer-reached",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("addr", Json::str(&addr.to_string())),
             ])),
         ),
         TraceEvent::FlusherFailed { error } => log(

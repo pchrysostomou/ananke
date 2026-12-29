@@ -6,8 +6,9 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use ananke_env::{Environment, File, FileSystem, Lock, OpenOptions, RealEnv};
+use ananke_env::{Clock, Environment, File, FileSystem, Lock, OpenOptions, RealEnv};
 use ananke_raft::apply::{Command as Asked, Outcome, SplitRefusal};
 use ananke_raft::client::Reply;
 use ananke_shard::client::MAX_VALUE_LEN;
@@ -294,6 +295,32 @@ fn a_disk_that_hangs_ends_the_node() {
     assert!(pipe.expect("mkfifo").success());
     node.file("disk_call_s = 1", &node.ports);
     node.has_to_end_with(22, &["ERROR", "has not returned for", "data/LOCK"]);
+}
+
+/// Nodes 2 and 3 are not there, and node 1 tries again and again. Then node 2 comes and goes.
+#[test]
+fn a_node_that_cannot_be_reached_is_told_once_each_time() {
+    let mut node = Node::new();
+    node.run_until(OPENED);
+    let told = |what: &str, id: u64| {
+        let of = format!("{what} {{ node: {id},");
+        node.log().matches(&of).count()
+    };
+    for id in [2, 3] {
+        wait("a node is not there", || told("PeerUnreachable", id) == 1);
+    }
+    // The pauses between two tries grow from 50 ms to two seconds.
+    RealEnv::run(|env| async move { env.clock().sleep(Duration::from_secs(4)).await });
+    let mut second = Node::new();
+    second.file("", &node.ports);
+    let file = second.at("node.toml");
+    write(&file, read(&file).replace("id = 1\n", "id = 2\n"));
+    second.run_until(OPENED);
+    wait("node 2 is there", || told("PeerReached", 2) == 1);
+    assert_eq!(told("PeerUnreachable", 2), 1, "{}", node.log());
+    second.kill();
+    wait("node 2 is gone", || told("PeerUnreachable", 2) == 2);
+    assert_eq!((told("PeerUnreachable", 3), told("PeerReached", 3)), (1, 0));
 }
 
 /// The process may have one thread, which it has.

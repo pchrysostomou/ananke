@@ -429,6 +429,25 @@ pub enum TraceEvent {
         /// How long the call has been open.
         nanos: u64,
     },
+    /// A node of the cluster cannot be reached. The real transport tries again and again, and says this once,
+    /// until [`PeerReached`](TraceEvent::PeerReached) ends it. Never in the simulator.
+    // D-299
+    PeerUnreachable {
+        /// The node that cannot be reached.
+        node: u64,
+        /// Its address.
+        addr: SocketAddr,
+        /// Why not.
+        error: String,
+    },
+    /// A node that could not be reached is there again. Never in the simulator.
+    // D-299
+    PeerReached {
+        /// The node that is there.
+        node: u64,
+        /// Its address.
+        addr: SocketAddr,
+    },
     /// The engine's flusher task stopped on an I/O error: nothing is flushed from
     /// here on, and the log grows until the engine is reopened. Never expected of a
     /// correct engine in the simulator, where the only I/O errors are its own.

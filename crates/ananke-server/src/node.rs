@@ -125,6 +125,9 @@ async fn node(env: RealEnv, file: NodeFile) -> Ended {
         );
         say(Level::WARN, &text);
     }
+    let nodes = settings.cluster.nodes.iter();
+    env.net()
+        .name(nodes.map(|(id, addr)| (*addr, id.0)).collect());
     match server::run(env, config).await {
         Ok(()) => (Exit::Other, "its socket was closed".to_owned()),
         Err(error) => (exit_of(&error), error.to_string()),

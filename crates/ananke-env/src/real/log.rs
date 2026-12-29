@@ -22,6 +22,7 @@ pub(super) fn level(event: &TraceEvent) -> Level {
     match event {
         TraceEvent::RaftServerFailed { .. } | TraceEvent::FlusherFailed { .. } => Level::ERROR,
         TraceEvent::LongStep { .. }
+        | TraceEvent::PeerUnreachable { .. }
         | TraceEvent::RaftQuorumLost { .. }
         | TraceEvent::RaftReplicaRefused { .. }
         | TraceEvent::RaftReseeded { .. }
@@ -30,6 +31,7 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         | TraceEvent::SstDropped { .. } => Level::WARN,
         // A copy of a whole range came from its leader, since this node was away for long.
         TraceEvent::RaftSnapshot { taken: false, .. }
+        | TraceEvent::PeerReached { .. }
         | TraceEvent::RaftLeader { .. }
         | TraceEvent::RaftReseedSettled { .. }
         | TraceEvent::RangesRestated { .. }
