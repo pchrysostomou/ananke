@@ -154,6 +154,17 @@ impl SendQueue {
             }
         }
     }
+
+    /// Waits until there is a frame, and leaves it where it is.
+    async fn filled(&self) {
+        let empty = || {
+            let frames = self.frames.lock();
+            frames.unwrap_or_else(PoisonError::into_inner).is_empty()
+        };
+        while empty() {
+            self.notify.notified().await;
+        }
+    }
 }
 
 impl Socket for RealSocket {
@@ -213,9 +224,14 @@ impl SocketInner {
 }
 
 /// Drains one destination's queue over a connection that is rebuilt whenever it breaks.
+///
+/// A connection that the other side has closed is closed here too, and there is another one when there is
+/// something to send. A node answers each client at an address of its own, so without this it would keep one
+/// open file for every client that ever asked it something, until it has no more files (D-302).
 async fn peer_loop(local: SocketAddr, peer: SocketAddr, queue: Arc<SendQueue>) {
     let mut backoff = RECONNECT_MIN;
     loop {
+        queue.filled().await;
         let mut stream = match connect(peer, local).await {
             Ok(stream) => stream,
             Err(_) => {
@@ -226,7 +242,11 @@ async fn peer_loop(local: SocketAddr, peer: SocketAddr, queue: Arc<SendQueue>) {
         };
         backoff = RECONNECT_MIN;
         loop {
-            let (id, frame) = queue.pop().await;
+            let (id, frame) = tokio::select! {
+                frame = queue.pop() => frame,
+                // Nothing comes on this connection, so a read ends only once the other side is gone.
+                _ = stream.read_u8() => break,
+            };
             // A failed write loses this frame; nothing is retried (D-015).
             if write_frame(&mut stream, id, &frame).await.is_err() {
                 break;
@@ -318,4 +338,31 @@ async fn write_frame(stream: &mut TcpStream, id: MessageId, frame: &[u8]) -> io:
     stream.write_u32(len).await?;
     stream.write_u64(id.get()).await?;
     stream.write_all(frame).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Environment, RealEnv};
+
+    #[test]
+    fn a_connection_that_the_other_side_has_closed_is_closed_here_too() {
+        RealEnv::run(|env| async move {
+            let any: SocketAddr = "127.0.0.1:0".parse().expect("an address");
+            let other = TcpListener::bind(any).await.expect("a listener");
+            let to = other.local_addr().expect("an address");
+            let sock = env.net().bind(any).await.expect("a socket");
+            for sent in ["one", "two"] {
+                sock.send(to, sent.into()).await.expect("sent");
+                let (mut stream, _) = other.accept().await.expect("a connection");
+                read_frame(&mut stream).await.expect("the hello");
+                let (_, frame) = read_frame(&mut stream).await.expect("a frame");
+                assert_eq!(frame, sent);
+                // This side says that it is done. A read ends once the socket has closed the other one.
+                stream.shutdown().await.expect("shut down");
+                let end = tokio::time::timeout(Duration::from_secs(10), stream.read_u8()).await;
+                assert!(end.expect("still open after ten seconds").is_err());
+            }
+        });
+    }
 }
