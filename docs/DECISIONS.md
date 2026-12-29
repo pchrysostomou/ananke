@@ -53451,7 +53451,7 @@ gave the same bytes. They are the bytes of 0.3.0's store: what this small store 
 
 **4. Its notes are in RELEASES.md,** a new file. It has what SHARD.md §12 (Q5's third condition) and D-288 ask for: that no
 Raft store of 0.3.0 opens, and that 0.3.0 loses the log of a store that 0.2.0 wrote. It also lists the faults that are known
-and open, and first the three that can give wrong data (ananke#43, ananke#356, ananke#435).
+and open, and first those that can give wrong data (ananke#43, ananke#356, ananke#435, ananke#61).
 
 **5. The owner's part** is the tag `v0.4.0` on the merge of this change, and the publishing (D-011). Until then the README
 gives the versions of the tree, and sends the reader to crates.io for what is published. The documents do not agree on

@@ -11,7 +11,8 @@ production is known. `examples/bench.rs` measures it on your disk.
 
 **A store of 0.2.0 or 0.3.0 opens as it is.** Do not go from 0.2.0 to 0.3.0, though: 0.3.0
 loses the log of a store that 0.2.0 wrote, without an error. 0.4.0 reads it.
-[RELEASES.md](https://github.com/pchrysostomou/ananke/blob/main/RELEASES.md) has the details.
+[RELEASES.md](https://github.com/pchrysostomou/ananke/blob/main/RELEASES.md) has the details, and
+the faults that are open.
 
 Read the repository's
 [SPEC.md](https://github.com/pchrysostomou/ananke/blob/main/docs/SPEC.md) §2 for the contract,
