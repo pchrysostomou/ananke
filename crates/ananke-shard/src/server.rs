@@ -68,6 +68,7 @@ use ananke_raft::store::{
 };
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use ananke_raft::{Input, Message, Output, Persist, Raft};
+use ananke_storage::engine::WalkVariant;
 use ananke_storage::{EngineConfig, WriteBatch};
 use bytes::Bytes;
 
@@ -3774,6 +3775,9 @@ struct ServerApplier<E: Environment> {
     /// to the entry once more.
     // D-267: the entry applies.
     last_begun: merge::LastBeguns<E>,
+    /// The meta range's records, from one entry of that range to the next. No other task has them.
+    // D-282
+    meta_records: Mutex<Option<meta::Kept<E>>>,
     /// Where the marks of the ranges that this node has left are written.
     // D-267: a merge raises R's.
     base_dir: PathBuf,
@@ -3843,6 +3847,39 @@ impl<E: Environment> ServerApplier<E> {
         lock(&self.descriptors)
             .get(&range)
             .map(|descriptor| descriptor.start.clone()..descriptor.end.clone())
+    }
+
+    /// Applies a `MetaUpdate` of `descriptors` to the meta range's replica on `store`, as the entry
+    /// `index`, which is the next one there, and returns what `MetaApplied` says of it.
+    ///
+    /// The records are those that this task has kept, where they are of the state before the entry
+    /// ([`meta::Kept`]), and are read from the store otherwise. They are kept again once the batch
+    /// is durable and not before, so a write that failed leaves none behind.
+    // D-282
+    async fn apply_meta(
+        &self,
+        store: &Arc<RaftStore<E>>,
+        index: Index,
+        descriptors: &[RangeDescriptor],
+    ) -> io::Result<Vec<MetaDescriptor>> {
+        // D-105: `MetaOverwritesByArrival` read from the range layer's set.
+        let variants = self.range_variants;
+        let as_arrived = variants.contains(RangeVariant::MetaOverwritesByArrival);
+        let kept = lock(&self.meta_records).take();
+        let mut records = match kept.and_then(|kept| kept.of(store, index - 1, variants)) {
+            Some(records) => records,
+            None => {
+                let now = store.engine().snapshot();
+                meta::records(store.engine(), &now).await?
+            }
+        };
+        let update = meta::update(&records, descriptors, as_arrived);
+        store.apply(index, update.batch).await?;
+        if !variants.contains(RangeVariant::MetaReadAtEachApply) {
+            update.change.settle(&mut records);
+            *lock(&self.meta_records) = Some(meta::Kept::new(store, index, records));
+        }
+        Ok(update.applied)
     }
 
     /// Q6 changes the descriptor at the final plain configuration's apply.
@@ -5016,28 +5053,19 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     }
                 } else if let Some(descriptors) = &meta_update {
                     let result = if range == META_RANGE {
-                        // D-105: `MetaOverwritesByArrival` read from the
-                        // range layer's set.
-                        let as_arrived = self
-                            .range_variants
-                            .contains(RangeVariant::MetaOverwritesByArrival);
-                        match meta::apply_update(store.engine(), descriptors, as_arrived).await {
-                            Ok((batch, applied)) => {
-                                let took_effect = applied.iter().any(|d| !d.won.is_empty());
-                                store.apply(entry.index, batch).await.map(|()| {
-                                    self.env.trace(TraceEvent::MetaApplied {
-                                        index: entry.index,
-                                        descriptors: applied,
-                                    });
-                                    if took_effect {
-                                        ApplyEffect::Took
-                                    } else {
-                                        ApplyEffect::None
-                                    }
-                                })
+                        let applied = self.apply_meta(&store, entry.index, descriptors).await;
+                        applied.map(|descriptors| {
+                            let took_effect = descriptors.iter().any(|d| !d.won.is_empty());
+                            self.env.trace(TraceEvent::MetaApplied {
+                                index: entry.index,
+                                descriptors,
+                            });
+                            if took_effect {
+                                ApplyEffect::Took
+                            } else {
+                                ApplyEffect::None
                             }
-                            Err(error) => Err(error),
-                        }
+                        })
                     } else {
                         apply_command(&store, entry.index, None)
                             .await
@@ -5080,6 +5108,13 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     if let Payload::Config(config) = &entry.payload {
                         state.config = config.clone();
                     }
+                }
+                // Every other entry of the meta range leaves its records as they are.
+                // D-282
+                if range == META_RANGE
+                    && let Some(kept) = lock(&self.meta_records).as_mut()
+                {
+                    kept.passes(entry.index);
                 }
                 // PROPOSED(D-069): `key` and `effect` (SHARD.md §8).
                 // D-097: `out_of_span` for a keyed command the apply check
@@ -5869,6 +5904,15 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         allow_head_gap: false,
         refuse_log_damage: true,
         quiesce_on_loss: !variants.contains(Variant::RefusalNotDurable),
+        // D-282: the runs of before had all three, and one name brings all three back.
+        walk_variant: if range_variants.contains(RangeVariant::MetaReadAtEachApply) {
+            WalkVariant::EntersEveryTable
+        } else {
+            engine.walk_variant
+        },
+        l0_after_installs: engine
+            .l0_after_installs
+            .filter(|_| !range_variants.contains(RangeVariant::MetaReadAtEachApply)),
         ..engine
     };
     let sock = Arc::new(env.net().bind(listen).await?);
@@ -6603,6 +6647,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let jobs = host.jobs.clone();
     env.spawn("apply", {
         let applier = ServerApplier {
+            meta_records: Mutex::default(),
             last_begun: host.last_begun.clone(),
             base_dir: base_dir.clone(),
             placeholders: placeholders.clone(),
@@ -7337,6 +7382,7 @@ pub(crate) async fn split_tried<E: Environment>(
         .expect("a bind");
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
+        meta_records: Mutex::default(),
         last_begun: Arc::default(),
         base_dir: PathBuf::from("/n1"),
         placeholders: Arc::default(),
@@ -7402,6 +7448,7 @@ pub(crate) async fn take_made<E: Environment>(
 ) {
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
+        meta_records: Mutex::default(),
         last_begun: Arc::default(),
         base_dir: PathBuf::from("/n1"),
         placeholders: Arc::default(),
@@ -7709,6 +7756,7 @@ mod tests {
                     .expect("a bind");
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
+                    meta_records: Mutex::default(),
                     last_begun: Arc::default(),
                     base_dir: PathBuf::from("/n1"),
                     placeholders: Arc::default(),
@@ -11193,6 +11241,7 @@ mod tests {
                     .expect("a bind");
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
+                    meta_records: Mutex::default(),
                     last_begun: Arc::default(),
                     base_dir: PathBuf::from("/n1"),
                     placeholders: Arc::default(),
@@ -11563,6 +11612,7 @@ mod tests {
                     .await
                     .expect("a bind");
                 let applier = ServerApplier {
+                    meta_records: Mutex::default(),
                     last_begun: Arc::default(),
                     base_dir: PathBuf::from("/n1"),
                     placeholders: Arc::default(),

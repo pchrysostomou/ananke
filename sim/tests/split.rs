@@ -3553,14 +3553,25 @@ fn a_placeholder_votes_once_in_a_term_over_a_restart_and_over_the_split() {
 /// its trace: the end of a split had no sync, the flush synced the log through it before the manifest
 /// named it, and the crash came before another sync. The node keeps its store. None of seeds 0 to
 /// 999 meets that moment, so where the schedule moves off it, look for others among more.
+///
+/// **D-282 moved both off it.** They run on the store of their time. As things stand neither meets the
+/// moment, which is asserted, and none of seeds 0 to 999 does.
 // D-266: the log is synced through what a manifest names as flushed.
+// D-282: run as found.
 #[test]
 fn a_crash_behind_the_flush_of_a_splits_end_costs_no_store() {
+    let before = RangeVariants::of(&[RangeVariant::MetaReadAtEachApply]);
     for seed in [2635, 3497] {
-        let run = run_two_candidates(seed, RangeVariants::correct(), Between::TheSplit);
-        run.check().unwrap_or_else(|why| panic!("{why}"));
-        let end = run.flushed_the_end_of_a_split();
-        assert!(end.is_some(), "seed {seed}: the crash met another moment");
+        for (ranges, meets) in [(before, true), (RangeVariants::correct(), false)] {
+            let run = run_two_candidates(seed, ranges, Between::TheSplit);
+            run.check().unwrap_or_else(|why| panic!("{why}"));
+            assert_eq!(
+                run.flushed_the_end_of_a_split().is_some(),
+                meets,
+                "seed {seed}: whether the crash meets the moment, on the store before D-282 {meets}: \
+                 where it does as things stand, run the pin there (CONTRIBUTING.md)"
+            );
+        }
     }
 }
 

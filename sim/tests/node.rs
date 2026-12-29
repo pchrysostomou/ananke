@@ -200,6 +200,8 @@ fn ranges_before_d249(range: RangeVariants) -> RangeVariants {
         RangeVariant::OpenSplitsUnnamed,
         // D-278
         RangeVariant::TakesInARow,
+        // D-282
+        RangeVariant::MetaReadAtEachApply,
     ]
     .iter()
     .fold(range, |set, variant| set.with(*variant))
@@ -218,13 +220,12 @@ fn found_before_d249(
     raft::run_on_the_node(seed, before_d250(cores), node, ranges_before_d249(range))
 }
 
-/// The range set of a pin's run whose seed was found after D-252 and before D-262: what D-262 and
-/// D-278 changed is off, and nothing else. The cores of such a run are [`before_due_ticks`]'s.
-// D-262, D-278, D-279
+/// The range set of a pin's run whose seed was found after D-252 and before D-262: what D-262,
+/// D-278 and D-282 changed is off, and nothing else. The cores of such a run are
+/// [`before_due_ticks`]'s.
+// D-262, D-278, D-279, D-282
 fn ranges_before_names(range: RangeVariants) -> RangeVariants {
-    [RangeVariant::OpenSplitsUnnamed, RangeVariant::TakesInARow]
-        .iter()
-        .fold(range, |set, variant| set.with(*variant))
+    ranges_before_takes(range).with(RangeVariant::OpenSplitsUnnamed)
 }
 
 /// [`buggy`] as a seed of it was found before D-262 ([`ranges_before_names`]).
@@ -238,12 +239,14 @@ fn buggy_before_names(seed: u64, variants: impl Into<Variants>) -> raft::Report 
     )
 }
 
-/// The range set of a pin's run whose seed was found after D-262 and before D-278: what D-278 changed
-/// is off, and nothing else. The cores of such a run are [`before_due_ticks`]'s, for D-279 came with
-/// D-278.
-// D-278, D-279
+/// The range set of a pin's run whose seed was found after D-262 and before D-278: what D-278 and
+/// D-282 changed is off, and nothing else. The cores of such a run are [`before_due_ticks`]'s, for
+/// D-279 came with D-278.
+// D-278, D-279, D-282
 fn ranges_before_takes(range: RangeVariants) -> RangeVariants {
-    range.with(RangeVariant::TakesInARow)
+    range
+        .with(RangeVariant::TakesInARow)
+        .with(RangeVariant::MetaReadAtEachApply)
 }
 
 /// [`correct`] as a seed of it was found before D-278 and D-279 ([`ranges_before_takes`]).
@@ -261,6 +264,27 @@ fn buggy_before_takes(seed: u64, variants: impl Into<Variants>) -> raft::Report 
         NodeVariants::correct(),
         ranges_before_takes(RangeVariants::correct()),
     )
+}
+
+/// The range set of a pin's run whose seed was found after D-278 and D-279 and before D-282: the node
+/// reads the records of meta at each apply, its walks enter every table and no install asks for a round
+/// of merges, and nothing else is changed.
+// D-282
+fn ranges_before_walks(range: RangeVariants) -> RangeVariants {
+    range.with(RangeVariant::MetaReadAtEachApply)
+}
+
+/// [`correct`] as a seed of it was found before D-282 ([`ranges_before_walks`]).
+// D-282
+fn correct_before_walks(seed: u64) -> raft::Report {
+    buggy_before_walks(seed, Variants::default())
+}
+
+/// [`buggy`] as a seed of it was found before D-282 ([`ranges_before_walks`]).
+// D-282
+fn buggy_before_walks(seed: u64, variants: impl Into<Variants>) -> raft::Report {
+    let ranges = ranges_before_walks(RangeVariants::correct());
+    raft::run_on_the_node(seed, variants, NodeVariants::correct(), ranges)
 }
 
 /// The node on which a pin's seed was found, where a later rule for the stream of a snapshot took the
@@ -4189,7 +4213,12 @@ const META_REORDER_FOUND: [u64; 2] = [12, 30];
 // D-262: moved from seeds 159 and 195.
 // D-270: moved from seeds 20 and 146.
 // D-278, D-279: moved from seeds 69 and 142.
-const META_REORDER_PINNED: [u64; 2] = [99, 284];
+const META_REORDER_PINNED: [u64; 2] = [73, 120];
+
+/// The two seeds before [`META_REORDER_PINNED`]'s, which D-282 moved off the shape, on the node of their
+/// time.
+// D-282
+const META_REORDER_BEFORE_WALKS: [u64; 2] = [99, 284];
 
 /// The two that stood there until D-278 and D-279, on the node before them.
 // D-278, D-279
@@ -4274,7 +4303,8 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
     );
     // D-231, D-252, D-262: and they move the seeds pinned before them off the shape.
     // D-278, D-279: seeds 69 and 142 too.
-    for seed in [15, 327, 53, 238, 159, 195, 20, 146, 69, 142] {
+    // D-282: and seeds 99 and 284.
+    for seed in [15, 327, 53, 238, 159, 195, 20, 146, 69, 142, 99, 284] {
         let moved = node_records(seed, &[RangeVariant::MetaOverwritesByArrival]);
         let words = invariants::folded(&moved).verdict_of(Fold::MetaNeverGoesBack);
         assert_eq!(
@@ -4286,12 +4316,14 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
     // D-221: the seeds as they were found, and the node as it stands.
     // D-262: and as found after D-252.
     // D-270: and as found after D-262.
+    // D-282: and as found after D-279.
     #[derive(Clone, Copy, PartialEq)]
     enum When {
         Found,
         BeforeNames,
         BeforeOffices,
         BeforeTakes,
+        BeforeWalks,
         Now,
     }
     let pins = [
@@ -4299,11 +4331,12 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
         META_REORDER_BEFORE_NAMES.map(|seed| (seed, When::BeforeNames)),
         META_REORDER_BEFORE_OFFICES.map(|seed| (seed, When::BeforeOffices)),
         META_REORDER_BEFORE_TAKES.map(|seed| (seed, When::BeforeTakes)),
+        META_REORDER_BEFORE_WALKS.map(|seed| (seed, When::BeforeWalks)),
         META_REORDER_PINNED.map(|seed| (seed, When::Now)),
     ]
     .concat();
     let pinned: Vec<(u64, Option<String>)> = sweep(pins.len() as u64, |at| {
-        let (seed, when) = pins[usize::try_from(at).expect("ten pins")];
+        let (seed, when) = pins[usize::try_from(at).expect("twelve pins")];
         let taken = [RangeVariant::MetaOverwritesByArrival];
         let compared = found
             .get(usize::try_from(seed).expect("a small seed"))
@@ -4334,6 +4367,11 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
                         let cores = before_due_ticks(Variants::default());
                         let node = NodeVariants::correct();
                         raft::run_on_the_node(seed, cores, node, ranges).records
+                    }
+                    When::BeforeWalks => {
+                        let ranges = ranges_before_walks(RangeVariants::of(&taken));
+                        let node = NodeVariants::correct();
+                        raft::run_on_the_node(seed, Variants::default(), node, ranges).records
                     }
                     When::Now => node_records(seed, &taken),
                 },
@@ -5859,7 +5897,7 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
         refuses_none(&format!("seed {seed}, {quiet:?}"), &now);
     }
     // D-231, D-262: and from the seeds that had one of the two orders before it.
-    for seed in [47, 8, 568, 1889, 3, 955, 229, 58, 865, 345] {
+    for seed in [47, 8, 568, 1889, 3, 955, 229, 58, 865, 345, 200] {
         refuses_none(&format!("seed {seed}"), &correct(seed));
     }
     // D-221: each order on the drawn schedule.
@@ -7702,6 +7740,11 @@ fn a_server_that_installs_without_current_last_is_caught_on_the_node() {
 /// caught on it as things stand, which is asserted. Seed 509 stands beside it, the lower of two in the first
 /// thousand, with 828: node 2 crashes at 21.043 s with range 22's switch to index 208 durable and untraced.
 ///
+/// **D-282 moved seed 509 off it**, which runs as it was found, and the variant is not caught on it as things
+/// stand. 16 seeds of the first thousand are. On three of them, 308, 381 and 684, the aimed crash has reached
+/// the final chunk, and seed 308 stands beside it: node 1 crashes at 12.251 s with range 4's switch to index
+/// 43 durable and untraced.
+///
 /// Seed 233 under the variant is no catch of it: a crash tears node 1's log, and the node is
 /// refused whole ([`a_torn_log_refuses_node_1_whole`]).
 // PROPOSED(D-118): the restatement restates each record's `taken`.
@@ -7710,6 +7753,7 @@ fn a_server_that_installs_without_current_last_is_caught_on_the_node() {
 // D-252: there on seed 720, and seed 233 beside it.
 // D-262: there on seeds 695 and 720.
 // D-278, D-279: seed 12 as found, and there on seed 509.
+// D-282: seed 509 as found, and there on seed 308.
 #[test]
 fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it()
 {
@@ -7799,11 +7843,13 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
             others: &[(1, (40, false)), (3, (47, true))],
         },
     );
-    // D-278, D-279: the lowest seed on the node as it stands.
+    // D-278, D-279: the lowest seed before D-282, on the node of its time.
+    checked(&buggy(509, Variant::SnapshotWithoutCurrentLast))
+        .expect("seed 509 is a catch again: run the pin there (CONTRIBUTING.md)");
     restarts_onto_a_switch_without_its_repair(
-        &buggy(509, Variant::SnapshotWithoutCurrentLast),
+        &buggy_before_walks(509, Variant::SnapshotWithoutCurrentLast),
         SwitchWithoutRepair {
-            how: "as it stands",
+            how: "as found before D-282",
             server: 2,
             range: 22,
             crashed: 21_043_000_000,
@@ -7813,9 +7859,23 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
             others: &[(1, (57, false)), (2, (61, true))],
         },
     );
+    // D-282: the lowest seed on the node as it stands.
+    restarts_onto_a_switch_without_its_repair(
+        &buggy(308, Variant::SnapshotWithoutCurrentLast),
+        SwitchWithoutRepair {
+            how: "as it stands",
+            server: 1,
+            range: 4,
+            crashed: 12_251_000_000,
+            before: (41, 41),
+            after: (43, 43),
+            unheld: 42,
+            others: &[(1, (39, true)), (2, (54, false))],
+        },
+    );
 
     // The pair.
-    for seed in [SEED, 509] {
+    for seed in [SEED, 509, 308] {
         checked(&correct(seed)).expect("the correct node passes the seed the variant is caught on");
     }
 }
@@ -9114,10 +9174,14 @@ fn a_split_leaves_a_wedged_half_beside_its_live_sibling(
 /// **D-278 and D-279 moved it off again.** The seed runs as it was found. As things stand no split leaves a
 /// half wedged beside its live sibling there, which is asserted. Seed 48 stands beside it, the lowest of 30
 /// in the first thousand: range 2, whose right half is range 30.
+///
+/// **D-282 moved seed 48 off it**, which runs as it was found too. As things stand seed 4 is the lowest of 27:
+/// range 3, whose right half is range 38.
 // PROPOSED(D-121): the per-range readings key a write by the range serving its key.
 // D-195: run as found, until D-221.
 // D-221: on the node as it stands.
 // D-278, D-279: run as found, and seed 48 on the node as it stands.
+// D-282: seed 48 as found, and seed 4.
 #[test]
 fn seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_its_live_sibling() {
     let shared = Variant::SharedSnapshotDir;
@@ -9125,14 +9189,21 @@ fn seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_i
         &buggy_before_takes(137, shared),
         &correct_before_takes(137),
     );
-    // D-278, D-279: the lowest seed on the node as it stands.
-    reads_the_wedged_half_as_wedged_beside_its_live_sibling(&buggy(48, shared), &correct(48));
-    assert_eq!(
-        a_split_leaves_a_wedged_half_beside_its_live_sibling(&buggy(137, shared)),
-        None,
-        "seed 137 leaves a half wedged beside its live sibling again: run the pin there \
-         (CONTRIBUTING.md)"
+    // D-278, D-279: the lowest seed before D-282, on the node of its time.
+    reads_the_wedged_half_as_wedged_beside_its_live_sibling(
+        &buggy_before_walks(48, shared),
+        &correct_before_walks(48),
     );
+    // D-282: the lowest seed on the node as it stands.
+    reads_the_wedged_half_as_wedged_beside_its_live_sibling(&buggy(4, shared), &correct(4));
+    for seed in [137, 48] {
+        assert_eq!(
+            a_split_leaves_a_wedged_half_beside_its_live_sibling(&buggy(seed, shared)),
+            None,
+            "seed {seed} leaves a half wedged beside its live sibling again: run the pin there \
+             (CONTRIBUTING.md)"
+        );
+    }
 }
 
 /// The mechanism of seed 137's pin on `report`, a run under `SharedSnapshotDir`, and its pair: the
@@ -9780,7 +9851,7 @@ fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_
     // Seed 300's shape, and seed 105's, absent from the seeds that had one before: no range a split
     // cut serves one key written after the heal and returns its first post-heal write past the bound
     // of the heal.
-    for report in [32, 300, 612, 44, 316, 468, 216, 309, 229].map(correct) {
+    for report in [32, 300, 612, 44, 316, 468, 216, 309, 229, 280, 477].map(correct) {
         let seed = report.seed;
         report
             .check()
@@ -10003,6 +10074,7 @@ fn is_a_half_past_the_bound_of_the_heal(
 // D-262: seed 504 as found, and seed 121.
 // D-270: seed 121 as found, and seed 613.
 // D-278, D-279: seed 369.
+// D-282: seed 369 as found, and seed 793.
 #[test]
 fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_excuse() {
     let variant = NodeVariants::correct().with(NodeVariant::ApplyWaitsForEveryRange);
@@ -10026,10 +10098,18 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
     );
     // D-270: seed 613 was the lowest as things stood, of three in the first thousand.
     // D-278, D-279: seed 369 is now, of five. The others are 613, 778, 878 and 948.
-    is_a_stall_of_k1_that_older_evidence_would_excuse(369, cores, variant, ranges);
+    is_a_stall_of_k1_that_older_evidence_would_excuse(
+        369,
+        cores,
+        variant,
+        ranges_before_walks(ranges),
+    );
+    // D-282: seed 793 is the lowest as things stand, of two. The other is 948.
+    is_a_stall_of_k1_that_older_evidence_would_excuse(793, cores, variant, ranges);
     // D-252: seed 9 leaves k1 so still, but D-249 has a split cut its range.
-    // D-262, D-270: and k5 beside it with the names. Both on the node of their time, and the second as
-    // things stand too.
+    // D-262, D-270: and k5 beside it with the names. Both on the node of their time.
+    // D-282: and k5 alone after D-278. As things stand no split cuts range 2 there, and k1 is not
+    // left so, below.
     for (how, cores, node, ranges, keys) in [
         (
             "as found before the names",
@@ -10045,7 +10125,13 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
             ranges_before_takes(ranges),
             &["k1", "k5"],
         ),
-        ("as it stands", cores, variant, ranges, &["k5"]),
+        (
+            "as found before D-282",
+            cores,
+            variant,
+            ranges_before_walks(ranges),
+            &["k5"],
+        ),
     ] {
         let nine = raft::run_on_the_node(9, cores, node, ranges);
         assert_eq!(excused_by_older_evidence(&nine), keys, "seed 9, {how}");
@@ -10056,12 +10142,15 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
     }
     // D-262: and seed 504 leaves two other keys so.
     // D-270: on the node of its time, and one of the two on the node that D-270 left.
-    // D-278, D-279: both before them. As things stand it leaves none, and seed 145 leaves k7.
+    // D-278, D-279: both before them. They left it none, and seed 145 k7.
+    // D-282: as things stand seed 504 leaves k6 so, seed 9 k5 and k7, seed 369 k0, and seed 145 none.
     let before_takes = (found_cores, ranges_before_takes(ranges));
     let now = (cores, ranges);
     for (how, seed, node, (cores, ranges), keys) in [
-        ("as it stands", 145, variant, now, &["k7"][..]),
+        ("as it stands", 145, variant, now, &[][..]),
         ("as it stands", 121, variant, now, &[]),
+        ("as it stands", 9, variant, now, &["k5", "k7"]),
+        ("as it stands", 369, variant, now, &["k0"]),
         (
             "as found before D-270",
             504,
@@ -10070,7 +10159,7 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
             &["k3", "k4"],
         ),
         ("as found before D-278", 504, variant, before_takes, &["k3"]),
-        ("as it stands", 504, variant, now, &[]),
+        ("as it stands", 504, variant, now, &["k6"]),
     ] {
         let now = raft::run_on_the_node(seed, cores, node, ranges);
         assert_eq!(
@@ -11593,6 +11682,7 @@ fn seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
 // D-252: that one is seed 755, which was seed 1320: D-249, D-250 and D-251 moved it.
 // D-262: seed 755 runs as found, and seed 246 stands beside it.
 // D-270: seeds 755 and 246 run as found, and seed 16 stands beside them.
+// D-282: seed 95 runs as found. Seed 1320 has it, and none of the first thousand.
 #[test]
 fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
     let (cores, node, ranges) = (
@@ -11618,8 +11708,15 @@ fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
         // D-270: the guard asks every install of these seeds.
         let (_, filled, late) = live_installs_are_restated_next(seed, &now);
         assert!(filled.is_empty(), "seed {seed}: {filled:?}");
-        // D-279: on seed 394 alone the `raft` task is in a read of another range at one switch.
-        assert_eq!(late, usize::from(seed == 394), "seed {seed}");
+        assert_eq!(late, 0, "seed {seed}");
+    }
+    // D-279: on seed 394 the `raft` task is in a read of another range at one switch.
+    // D-282: as it was found. As things stand seed 42 has such a switch, the lowest of 16.
+    for report in [correct_before_walks(394), correct(42)] {
+        let seed = report.seed;
+        let (_, filled, late) = live_installs_are_restated_next(seed, &report);
+        assert!(filled.is_empty(), "seed {seed}: {filled:?}");
+        assert_eq!(late, 1, "seed {seed}");
     }
     // D-262: the one install that it does not ask fills server 2's placeholder of range 46.
     let (_, filled, late) = live_installs_are_restated_next(604, &correct_with_names(604));

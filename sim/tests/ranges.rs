@@ -1861,6 +1861,7 @@ fn before_d_214() -> RangeVariants {
         RangeVariant::PlaceholderNeverVotes,
         RangeVariant::OpenSplitsUnnamed,
         RangeVariant::TakesInARow,
+        RangeVariant::MetaReadAtEachApply,
     ])
 }
 

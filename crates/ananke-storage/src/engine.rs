@@ -199,6 +199,31 @@ pub enum Variant {
     OpenTrustsItsDirectory,
 }
 
+/// Which tables a read enters: a walk over a range of keys, which is [`Engine::scan`],
+/// [`Engine::scan_numbered`], [`Engine::seek`] and the copy of each span of a
+/// [checkpoint](Engine::checkpoint_spans), and at level 0 the read of one key ([`Engine::get`],
+/// [`Engine::get_at`]). It is not one of [`Variant`]'s, so that a run can have one of those as well.
+// D-282: a read enters only the tables that can hold its keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalkVariant {
+    /// Those whose first and last keys leave room for a key that is asked for, and a walk enters
+    /// each of them when it comes to the table's first key: one that ends before reads nothing there.
+    #[default]
+    Correct,
+    /// Every table in service, and for one key every table of level 0, as before D-282. A walk pays
+    /// the read of a block for each, also for one whose keys all lie outside its range. The read of
+    /// one key pays only where a table's filter errs, about once in a hundred tables.
+    EntersEveryTable,
+    /// The bug: a walk leaves out a table whose last key is the first that its range asks for, and
+    /// that key is missed or read as an older table has it.
+    LeavesOutLastKey,
+    /// The same bug in the read of one key: a table of level 0 whose last key it is is left out.
+    GetLeavesOutLastKey,
+    /// The bug: a table that a walk has not come to waits for its last key in the place of its first,
+    /// so what it holds before that comes too late or not at all.
+    EntersAtLastKey,
+}
+
 /// How to open an [`Engine`].
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -212,6 +237,9 @@ pub struct EngineConfig {
     pub variant: Variant,
     /// Which log to run underneath; `wal::Variant::Correct` outside a sweep.
     pub wal_variant: wal::Variant,
+    /// Which tables a read enters; [`WalkVariant::Correct`] outside a sweep.
+    // D-282
+    pub walk_variant: WalkVariant,
     /// Whether to open when `CURRENT` or the manifest it names cannot be read. Off,
     /// `open` fails with an error carrying an [`OpenRefused`]; on, recovery uses the
     /// newest older manifest whose every table is on disk and passes its checks,
@@ -233,13 +261,24 @@ pub struct EngineConfig {
     pub refuse_log_damage: bool,
     /// Level 0 is compacted once it holds this many tables.
     pub l0_trigger: usize,
+    /// Level 0 is compacted after an install too, once it holds this many tables. An install flushes
+    /// the memtables itself and puts its own tables into level 0, and only a flush of the flusher's
+    /// own asks for a round by [`l0_trigger`](Self::l0_trigger), so a store that takes one install
+    /// after another would keep every table. It is the larger number, since a round merges all of
+    /// level 0 with what it overlaps below, and the next install waits for it. It asks for a round and
+    /// is no bound: a round takes the level that is furthest over its limit, so level 0 grows past this
+    /// number while a deeper level is further over its own. `None` asks for no round after an install,
+    /// as before D-282.
+    // D-282
+    pub l0_after_installs: Option<usize>,
     /// Level 1 is compacted once it holds more than this many bytes; each deeper
     /// level, ten times more (SPEC §2.5).
     pub level_base_bytes: u64,
     /// A compaction seals an output table once it reaches this size.
     pub sst_bytes: u64,
     /// Whether the flusher runs compaction rounds after each flush until no level is
-    /// over its limit. Off, [`Engine::compact_once`] is the only trigger, for tests.
+    /// over its limit, and after an install as [`l0_after_installs`](Self::l0_after_installs)
+    /// says. Off, [`Engine::compact_once`] is the only trigger, for tests.
     pub background_compaction: bool,
     /// Whether an open whose recovery lost writes in the middle of the state
     /// ([`EngineRecovery::lost_writes`]) starts quiesced: no flusher, so no
@@ -269,10 +308,12 @@ impl EngineConfig {
             segment_bytes: 16 << 20,
             variant: Variant::Correct,
             wal_variant: wal::Variant::Correct,
+            walk_variant: WalkVariant::Correct,
             allow_manifest_fallback: false,
             allow_head_gap: false,
             refuse_log_damage: false,
             l0_trigger: 4,
+            l0_after_installs: Some(16),
             level_base_bytes: 256 << 20,
             sst_bytes: 64 << 20,
             background_compaction: true,
@@ -603,17 +644,28 @@ pub(crate) struct Tables<E: Environment> {
 }
 
 impl<E: Environment> Tables<E> {
-    /// The readers a lookup of `key` consults after the memtables: level 0 newest
-    /// first, then the one table per deeper level whose range holds the key.
+    /// The readers a lookup of `key` consults after the memtables: of level 0 the
+    /// tables whose range holds the key, newest first, then the one such table per
+    /// deeper level.
     ///
     /// Newest at level 0 is by the highest sequence number a table holds, then by
     /// number. For flushed tables the two orders are one, since their sequence
     /// ranges are disjoint and numbered in order; a table an install rewrote keeps
     /// its writes' numbers under a new file number, which only the first order
     /// still places right (D-054).
-    fn readers_for(&self, key: &[u8]) -> Vec<Arc<SstReader<FileOf<E>>>> {
-        let mut l0: Vec<&(SstMeta, Arc<SstReader<FileOf<E>>>)> =
-            self.ssts.iter().filter(|(m, _)| m.level == 0).collect();
+    fn readers_for(&self, key: &[u8], variant: WalkVariant) -> Vec<Arc<SstReader<FileOf<E>>>> {
+        // D-282: the filter of a table lets one in about a hundred keys through that the table
+        // does not hold, and each of those costs a block.
+        let meets = |table: &SstMeta| match variant {
+            WalkVariant::Correct | WalkVariant::LeavesOutLastKey | WalkVariant::EntersAtLastKey => {
+                table.contains(key)
+            }
+            WalkVariant::EntersEveryTable => true,
+            // The bug: the key is the table's last.
+            WalkVariant::GetLeavesOutLastKey => table.contains(key) && table.last_key[..] != *key,
+        };
+        let l0 = self.ssts.iter().filter(|(m, _)| m.level == 0 && meets(m));
+        let mut l0: Vec<&(SstMeta, Arc<SstReader<FileOf<E>>>)> = l0.collect();
         // PROPOSED(D-054): level 0 is read newest sequence number first.
         l0.sort_by_key(|(m, _)| std::cmp::Reverse((m.max_seq, m.number)));
         let mut readers: Vec<Arc<SstReader<FileOf<E>>>> =
@@ -634,6 +686,9 @@ impl<E: Environment> Tables<E> {
 struct Flusher {
     waker: Option<Waker>,
     closed: bool,
+    /// An install has put its tables in service, and the flusher has not looked at level 0 since.
+    // D-282
+    looks: bool,
 }
 
 pub(crate) struct Shared<E: Environment> {
@@ -1249,6 +1304,7 @@ impl<E: Environment> Engine<E> {
             flusher: Mutex::new(Flusher {
                 waker: None,
                 closed: false,
+                looks: false,
             }),
             quiesced: AtomicBool::new(false),
             turnstile: Turnstile::default(),
@@ -1388,10 +1444,11 @@ impl<E: Environment> Engine<E> {
     }
 
     /// Every present key in `range` as of `snapshot`, in key order, with its value:
-    /// one merge over every memtable and table, taking the newest write per key at
-    /// or below the snapshot. A scan reads the tables in service when it starts to
-    /// the end; one that starts after an install or a range delete switched reads
-    /// the replaced span as [`Snapshot`] says (D-054).
+    /// one merge over every memtable and each table that can hold a key of `range`
+    /// (D-282), taking the newest write per key at or below the snapshot. A scan
+    /// reads the tables in service when it starts to the end; one that starts after
+    /// an install or a range delete switched reads the replaced span as [`Snapshot`]
+    /// says (D-054).
     ///
     /// # Errors
     ///
@@ -1418,7 +1475,7 @@ impl<E: Environment> Engine<E> {
         range: Range<&[u8]>,
         snapshot: &Snapshot<E>,
     ) -> io::Result<Vec<(Bytes, Seq, Bytes)>> {
-        let mut merge = self.shared.merge_all();
+        let mut merge = self.shared.merge_over(&range);
         merge.seek(&ikey::lower_bound(range.start)).await?;
         let mut out = Vec::new();
         let mut last_user: Option<Bytes> = None;
@@ -1659,7 +1716,7 @@ impl<E: Environment> Engine<E> {
                 // The bug: each span at the version applied when its copy begins.
                 version = shared.visible.load(Ordering::Acquire);
             }
-            let mut merge = shared.merge_all();
+            let mut merge = shared.merge_over(range);
             merge.seek(&ikey::lower_bound(range.start)).await?;
             let mut last_user: Option<Bytes> = None;
             while let Some((key, value)) = merge.next().await? {
@@ -1766,7 +1823,7 @@ impl<E: Environment> Engine<E> {
         if limit == 0 {
             return Ok(out);
         }
-        let mut merge = self.shared.merge_all();
+        let mut merge = self.shared.merge_over(&range);
         merge.seek(&ikey::lower_bound(range.start)).await?;
         let mut last_user: Option<Bytes> = None;
         let mut counted = 0;
@@ -2124,16 +2181,16 @@ impl<E: Environment> Shared<E> {
     }
 
     /// The newest write of `key` at or below `snapshot`: the active memtable first,
-    /// then the immutable ones newest first, then level 0 newest first, then one
-    /// table per deeper level. Each holds newer writes of a key than the next, so the
-    /// first that has one has the newest.
+    /// then the immutable ones newest first, then those tables of level 0 that can
+    /// hold the key (D-282), newest first, then one table per deeper level. Each holds
+    /// newer writes of a key than the next, so the first that has one has the newest.
     async fn read(&self, key: &[u8], snapshot: Seq) -> io::Result<Option<Bytes>> {
         let (active, immutable, readers) = {
             let tables = lock(&self.tables);
             (
                 tables.active.clone(),
                 tables.immutable.clone(),
-                tables.readers_for(key),
+                tables.readers_for(key, self.config.walk_variant),
             )
         };
         if let Some((_, value)) = active.get(key, snapshot) {
@@ -2152,12 +2209,42 @@ impl<E: Environment> Shared<E> {
         Ok(None)
     }
 
-    /// One merge over every memtable and table in service right now.
-    fn merge_all(&self) -> MergeIter<FileOf<E>> {
+    /// One merge for a walk over `range`, which is half open: every memtable, and of the tables in
+    /// service right now those that can hold a key of it.
+    ///
+    /// A table is entered with the read of a block whatever keys it holds, and there is no cache of
+    /// blocks. So one that begins behind the start of the range is entered only when the walk comes to
+    /// its first key. Its first and last key are those of the file: the writer's own, or compared with the
+    /// file at the open (D-233).
+    // D-282
+    fn merge_over(&self, range: &Range<&[u8]>) -> MergeIter<FileOf<E>> {
+        let meets = |table: &SstMeta| {
+            let behind = match self.config.walk_variant {
+                WalkVariant::Correct
+                | WalkVariant::GetLeavesOutLastKey
+                | WalkVariant::EntersAtLastKey => table.last_key[..] < *range.start,
+                WalkVariant::EntersEveryTable => return true,
+                // The bug: its last key is the first that is asked for.
+                WalkVariant::LeavesOutLastKey => table.last_key[..] <= *range.start,
+            };
+            table.entries > 0 && !behind && table.first_key[..] < *range.end
+        };
         let tables = lock(&self.tables);
         let mut sources = vec![Source::memtable(tables.active.clone())];
         sources.extend(tables.immutable.iter().cloned().map(Source::memtable));
-        sources.extend(tables.ssts.iter().map(|(_, r)| Source::Sst(r.iter())));
+        let met = tables.ssts.iter().filter(|(table, _)| meets(table));
+        sources.extend(met.map(|(table, reader)| {
+            let iter = reader.iter();
+            let first = match self.config.walk_variant {
+                WalkVariant::EntersEveryTable => None,
+                WalkVariant::EntersAtLastKey => Some(ikey::lower_bound(&table.last_key)),
+                _ => reader.first_key().cloned(),
+            };
+            match first {
+                Some(first) => Source::Late { iter, first },
+                None => Source::Sst(iter),
+            }
+        }));
         MergeIter::new(sources)
     }
 
@@ -2238,6 +2325,15 @@ impl<E: Environment> Shared<E> {
         if let Some(waker) = waker {
             waker.wake();
         }
+    }
+
+    /// Whether level 0 holds as many tables as ask for a round after an install.
+    // D-282
+    fn installs_left_many(&self) -> bool {
+        let tables = lock(&self.tables);
+        let at_level_0 = tables.ssts.iter().filter(|(table, _)| table.level == 0);
+        let many = self.config.l0_after_installs;
+        many.is_some_and(|many| at_level_0.count() >= many)
     }
 
     /// Releases `memtable` from the immutable queue, if it is still its head.
@@ -2775,6 +2871,12 @@ impl<E: Environment> Shared<E> {
         if let Some(event) = at_the_switch {
             self.env.trace(event);
         }
+        // The flusher looks at level 0. The install's hold wakes it as its task ends, and the
+        // install does not wait for the rounds.
+        // D-282
+        if self.config.l0_after_installs.is_some() {
+            lock(&self.flusher).looks = true;
+        }
         let top = repair_seq.unwrap_or(seq);
         let manifest = lock(&self.tables).manifest.number;
         // PROPOSED(D-054): the switch is durable, so the install is in force and
@@ -3205,26 +3307,38 @@ impl<E: Environment> Future for Write<E> {
     }
 }
 
-/// Resolves with the oldest immutable memtable, or with nothing once the engine is
-/// closed and none are left.
-struct NextImmutable<'a, E: Environment>(&'a Shared<E>);
+/// What the flusher does next.
+enum Work {
+    /// It flushes this memtable, the oldest immutable one.
+    Flush(Arc<Memtable>),
+    /// It looks at level 0, into which an install has put tables.
+    // D-282
+    Look,
+}
 
-impl<E: Environment> Future for NextImmutable<'_, E> {
-    type Output = Option<Arc<Memtable>>;
+/// Resolves with the flusher's next work, a memtable before a look, or with nothing once the
+/// engine is closed and no memtable is left.
+struct NextWork<'a, E: Environment>(&'a Shared<E>);
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Arc<Memtable>>> {
+impl<E: Environment> Future for NextWork<'_, E> {
+    type Output = Option<Work>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Work>> {
         if let Some(memtable) = lock(&self.0.tables).immutable.front().cloned() {
             // PROPOSED(D-054): a memtable past an install in progress waits for its
             // switch, so no table holding a write newer than the install is written
             // before the installed tables are.
             let held = lock(&self.0.install).is_some_and(|seq| memtable.min_seq() > seq);
             if !held {
-                return Poll::Ready(Some(memtable));
+                return Poll::Ready(Some(Work::Flush(memtable)));
             }
         }
         let mut flusher = lock(&self.0.flusher);
         if flusher.closed {
             return Poll::Ready(None);
+        }
+        if std::mem::take(&mut flusher.looks) {
+            return Poll::Ready(Some(Work::Look));
         }
         flusher.waker = Some(cx.waker().clone());
         Poll::Pending
@@ -3237,8 +3351,13 @@ impl<E: Environment> Future for NextImmutable<'_, E> {
 /// compaction in the background. Each step holds the turnstile. On an I/O error it
 /// reports `FlusherFailed` and stops; reads keep working from the memtables it left,
 /// and the log grows.
+///
+/// An install flushes memtables and puts tables into level 0 without this task. So it looks at
+/// level 0 after each, and makes the same rounds where the level holds
+/// [`l0_after_installs`](EngineConfig::l0_after_installs) tables.
+// D-282: the look.
 async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
-    while let Some(memtable) = NextImmutable(&shared).await {
+    while let Some(work) = NextWork(&shared).await {
         // D-044: a quiesced engine does no work. The flush that
         // follows a recovery which lost state is the one that launders the
         // loss away — a manifest without the dropped table, and the log
@@ -3247,24 +3366,32 @@ async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
         if shared.quiesced.load(Ordering::SeqCst) {
             return;
         }
-        let flushed = async {
-            {
-                let _turn = shared.turnstile.acquire().await;
-                // PROPOSED(D-054): an install flushes the memtables at or below its
-                // number itself, under the turnstile; one this task was handed
-                // before that is gone from the queue's head by the time it gets in.
-                let still_head = lock(&shared.tables)
-                    .immutable
-                    .front()
-                    .is_some_and(|front| Arc::ptr_eq(front, &memtable));
-                if !still_head {
-                    return Ok(());
+        let done = async {
+            let flushed = match &work {
+                Work::Flush(memtable) => {
+                    let _turn = shared.turnstile.acquire().await;
+                    // PROPOSED(D-054): an install flushes the memtables at or below its
+                    // number itself, under the turnstile; one this task was handed
+                    // before that is gone from the queue's head by the time it gets in.
+                    let still_head = lock(&shared.tables)
+                        .immutable
+                        .front()
+                        .is_some_and(|front| Arc::ptr_eq(front, memtable));
+                    if still_head {
+                        shared.flush(memtable).await?;
+                    }
+                    still_head
                 }
-                shared.flush(&memtable).await?;
-            }
-            if shared.config.background_compaction {
+                Work::Look => false,
+            };
+            // D-282: where an install made the flush, the rule for the time after installs holds.
+            if shared.config.background_compaction && (flushed || shared.installs_left_many()) {
                 loop {
                     let _turn = shared.turnstile.acquire().await;
+                    // D-044: an install that this task waited for has quiesced the engine.
+                    if shared.quiesced.load(Ordering::SeqCst) {
+                        break;
+                    }
                     if shared.compact().await?.is_none() {
                         break;
                     }
@@ -3272,7 +3399,7 @@ async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
             }
             Ok::<(), io::Error>(())
         };
-        if let Err(error) = flushed.await {
+        if let Err(error) = done.await {
             shared.env.trace(TraceEvent::FlusherFailed {
                 error: error.to_string(),
             });

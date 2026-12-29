@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use ananke_env::TraceEvent;
-use ananke_sim::engine::{self, Variant};
+use ananke_sim::engine::{self, Variant, WalkVariant};
 use ananke_sim::wal::syncs;
 use ananke_sim::{released_seeds, seeds, sweep, tally, verdict, write_trace};
 use ananke_storage::wal;
@@ -81,6 +81,52 @@ fn the_correct_engine_passes_every_seed() {
     coverage.assert_complete();
 }
 
+/// `schedule` on the engine that the pinned seeds were found on, whose walks enter every table and
+/// whose installs ask for no round. A walk that reads less takes less time, so without this a pin is
+/// another run and does not come to the situation that it is kept for.
+// D-282
+fn as_found(schedule: engine::Schedule) -> engine::Schedule {
+    engine::Schedule {
+        walk_variant: WalkVariant::EntersEveryTable,
+        l0_after_installs: None,
+        ..schedule
+    }
+}
+
+/// `schedule` for the run of `seed`: on one seed in four an install asks for a round as soon as level 0
+/// is over its own limit. So a crash comes on such a round, too, for which the number that a store has
+/// by default is too large in a run as short as these.
+// D-282
+fn with_rounds_after_installs(seed: u64, schedule: engine::Schedule) -> engine::Schedule {
+    if seed % 4 != 3 {
+        return schedule;
+    }
+    engine::Schedule {
+        l0_after_installs: Some(schedule.l0_trigger),
+        ..schedule
+    }
+}
+
+/// The rounds over level 0 that an install asked for: nothing but an install had put tables there
+/// since the round or the flush before. And how many of them a crash or the end of the run cut off is
+/// not said here, for a round is in the trace once it has written its manifest.
+// D-282
+fn rounds_after_installs(report: &engine::Report) -> u64 {
+    let (mut rounds, mut by_install) = (0, false);
+    for record in &report.records {
+        match record.event {
+            TraceEvent::SpanInstalled { .. } => by_install = true,
+            TraceEvent::MemtableFlushed { .. } => by_install = false,
+            TraceEvent::CompactionWritten { level: 0, .. } => {
+                rounds += u64::from(by_install);
+                by_install = false;
+            }
+            _ => {}
+        }
+    }
+    rounds
+}
+
 /// The first nightly sweep failed here: a live read of k46 returned a value two
 /// writes old. Two writes to one key acknowledged in the same group were applied by
 /// their callers newer-first, the memtable rotated in between, and the older write
@@ -93,7 +139,7 @@ fn the_correct_engine_passes_every_seed() {
 // PROPOSED(D-055): the pins keep the schedule they were found on.
 #[test]
 fn seed_420_which_the_first_nightly_found_stays_green() {
-    engine::run_with(420, engine::Schedule::phase_1(), Variant::Correct)
+    engine::run_with(420, as_found(engine::Schedule::phase_1()), Variant::Correct)
         .check()
         .unwrap();
 }
@@ -117,7 +163,7 @@ fn seed_44_never_opens_empty_in_either_mode() {
     // PROPOSED(D-055): the pins keep the schedule they were found on.
     let schedule = engine::Schedule {
         level_base_bytes: 8192,
-        ..engine::Schedule::phase_1()
+        ..as_found(engine::Schedule::phase_1())
     };
     let allowed = engine::run_with(44, schedule, Variant::Correct);
     allowed.check().unwrap();
@@ -186,7 +232,7 @@ fn seed_44_never_opens_empty_in_either_mode() {
 // PROPOSED(D-062): the WAL's supersede rule.
 #[test]
 fn seed_3123_which_the_nightly_found_supersedes_a_resurrected_segment() {
-    let schedule = engine::Schedule::seek();
+    let schedule = as_found(engine::Schedule::seek());
     let report = engine::run_with(3123, schedule, Variant::Correct);
     report.check().unwrap();
     let events: Vec<&TraceEvent> = report.records.iter().map(|r| &r.event).collect();
@@ -319,6 +365,7 @@ fn the_correct_engine_passes_every_seed_with_deep_levels() {
 // PROPOSED(D-068): over several spans, with a repair.
 #[test]
 fn the_live_install_crash_test_passes_every_seed() {
+    let with_rounds = Mutex::new(0u64);
     let totals = Mutex::new((
         [engine::InstallOutcomes::default(); 2],
         0u64,
@@ -328,7 +375,11 @@ fn the_live_install_crash_test_passes_every_seed() {
         0u64,
     ));
     let verdicts = sweep(seeds(), |seed| {
-        let report = engine::run_with(seed, engine::Schedule::install(), Variant::Correct);
+        let schedule = with_rounds_after_installs(seed, engine::Schedule::install());
+        let report = engine::run_with(seed, schedule, Variant::Correct);
+        if seed % 4 == 3 && rounds_after_installs(&report) > 0 {
+            *tally(&with_rounds) += 1;
+        }
         {
             let mut t = tally(&totals);
             add_outcomes(&mut t.0, report.install_outcomes);
@@ -345,6 +396,9 @@ fn the_live_install_crash_test_passes_every_seed() {
     });
     let ([outcomes, seeds_with], started, completed, reads_over, verified, unjudged) =
         totals.into_inner().unwrap();
+    let with_rounds = with_rounds.into_inner().unwrap();
+    eprintln!("an install asked for a round on {with_rounds} seeds");
+    assert!(with_rounds > 0, "no round came after an install");
     eprintln!(
         "live install, Correct: {started} installs asked for, {completed} resolved, {reads_over} live reads over an install, {verified} span checkpoints verified, {unjudged} reads left unjudged while an install ran; after the crashes: {outcomes:?}; seeds with one or more of each: {seeds_with:?}"
     );
@@ -467,9 +521,14 @@ fn an_install_in_two_switches_is_caught() {
 // PROPOSED(D-055): the range delete's crash test.
 #[test]
 fn the_range_delete_crash_test_passes_every_seed() {
+    let with_rounds = Mutex::new(0u64);
     let totals = Mutex::new(([engine::InstallOutcomes::default(); 2], 0u64, 0u64, 0u64));
     let verdicts = sweep(seeds(), |seed| {
-        let report = engine::run_with(seed, engine::Schedule::range_delete(), Variant::Correct);
+        let schedule = with_rounds_after_installs(seed, engine::Schedule::range_delete());
+        let report = engine::run_with(seed, schedule, Variant::Correct);
+        if seed % 4 == 3 && rounds_after_installs(&report) > 0 {
+            *tally(&with_rounds) += 1;
+        }
         {
             let mut t = tally(&totals);
             add_outcomes(&mut t.0, report.install_outcomes);
@@ -483,6 +542,9 @@ fn the_range_delete_crash_test_passes_every_seed() {
         })
     });
     let ([outcomes, seeds_with], started, completed, unjudged) = totals.into_inner().unwrap();
+    let with_rounds = with_rounds.into_inner().unwrap();
+    eprintln!("a range delete asked for a round on {with_rounds} seeds");
+    assert!(with_rounds > 0, "no round came after a range delete");
     eprintln!(
         "range delete, Correct: {started} deletes asked for, {completed} resolved, {unjudged} reads left unjudged while a delete ran; after the crashes: {outcomes:?}; seeds with one or more of each: {seeds_with:?}"
     );
@@ -592,6 +654,101 @@ fn a_seek_that_counts_tombstones_is_caught() {
     assert!(!caught.is_empty(), "SeekCountsTombstones was never caught");
 }
 
+/// The default schedule, and each recovery walked over 240 ranges of keys as well.
+fn walked(walk_variant: WalkVariant) -> engine::Schedule {
+    engine::Schedule {
+        ranges: true,
+        walk_variant,
+        ..engine::Schedule::default()
+    }
+}
+
+/// A walk over a range answers with that part of the whole walk, value for value and number for
+/// number, after every recovery of a run with deletes, installs, range deletes and compactions.
+/// So it does where it leaves out the tables that lie outside the range, and where it enters
+/// every table, as before D-282.
+// D-282
+#[test]
+fn a_walk_over_a_range_is_that_part_of_the_whole_walk() {
+    for walk_variant in [WalkVariant::Correct, WalkVariant::EntersEveryTable] {
+        let totals = Mutex::new((Coverage::default(), 0, 0));
+        let verdicts = sweep(seeds(), |seed| {
+            let report = engine::run_with(seed, walked(walk_variant), Variant::Correct);
+            {
+                let mut t = tally(&totals);
+                t.0.add(&report);
+                t.1 += report.range_walks.0;
+                t.2 += report.range_walks.1;
+            }
+            report.check().map_err(|violation| {
+                write_trace(&format!("engine-ranges-{seed}"), &report.jsonl);
+                format!("{walk_variant:?}, seed {seed}: {violation}")
+            })
+        });
+        let (coverage, walks, outside) = totals.into_inner().unwrap();
+        eprintln!("{walk_variant:?}: {walks} walks over a range, {outside} tables outside one");
+        if let Err(violation) = verdict(&verdicts) {
+            panic!("{violation}");
+        }
+        coverage.assert_complete();
+        // The tables of this small key space reach over most of it. Over 1,000 seeds one walk in ten
+        // had a table to leave out.
+        assert!(
+            outside * 20 > walks,
+            "{outside} tables lay outside the range of one of {walks} walks"
+        );
+    }
+}
+
+/// The table writer's assertion (`SstWriter::add`), which a kept number trips, and a walk out of order.
+const ORDER: &str = "SSTable writes must be added in internal-key order";
+
+/// Three wrong bounds beside it. A walk that leaves out a table whose last key is the first that it
+/// asks for misses that key: the walks of a recovery say so in their own words. One that enters a
+/// table at its last key gives what the table holds before that too late. A copy of a span is such a
+/// walk, and the table writer refuses what comes out of order, on most seeds before a recovery's walk
+/// could say it. The read of one key that leaves out the table of level 0 whose last key it is answers
+/// with an older write or with none: the reads beside the writers hear of it, and so does the read of
+/// every key after a recovery.
+// D-282
+#[test]
+fn a_read_with_a_wrong_bound_of_a_table_is_caught() {
+    for (walk_variant, words) in [
+        (WalkVariant::LeavesOutLastKey, ["a walk from "].as_slice()),
+        (WalkVariant::EntersAtLastKey, &["a walk from ", ORDER]),
+        (
+            WalkVariant::GetLeavesOutLastKey,
+            &["live read of ", ", key "],
+        ),
+    ] {
+        let caught: Vec<String> = sweep(high_rate_share(), |seed| {
+            let run = || engine::run_with(seed, walked(walk_variant), Variant::Correct);
+            match std::panic::catch_unwind(|| run().check().err()) {
+                Ok(violation) => violation,
+                // A copy of a span writes what its walk gives, and the writer refuses it out of order.
+                Err(payload) if payload.downcast_ref::<&str>() == Some(&ORDER) => {
+                    Some(ORDER.into())
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        let by_its_read = caught
+            .iter()
+            .filter(|why| words.iter().any(|words| why.contains(words)))
+            .count();
+        eprintln!(
+            "{walk_variant:?}: caught on {} of {} seeds, {by_its_read} of them by such a read, first: {}",
+            caught.len(),
+            high_rate_share(),
+            caught.first().map_or("", String::as_str)
+        );
+        assert!(by_its_read > 0, "{walk_variant:?}: no such read was wrong");
+    }
+}
+
 /// The install that keeps its source's sequence numbers beside the same crash test
 /// (D-054): half the installs take their source from a store further along than
 /// the live engine, so a kept number hides the writes that follow the install, and
@@ -616,8 +773,6 @@ fn a_seek_that_counts_tombstones_is_caught() {
 // PROPOSED(D-054): the installed sequence numbers are the install's.
 #[test]
 fn an_install_that_keeps_its_sources_numbers_is_caught() {
-    /// The table writer's assertion a kept number trips (`SstWriter::add`).
-    const ORDER: &str = "SSTable writes must be added in internal-key order";
     enum Catch {
         Oracle(String),
         Order,

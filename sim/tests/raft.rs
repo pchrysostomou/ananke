@@ -87,10 +87,10 @@ fn the_seed_42_trace_is_written_for_the_studio() {
 /// The run of `seed` as it was before D-249 and D-250: the client takes any refusal for an answer
 /// and carries no record of what it sent, and a leader takes a snapshot while it streams one and
 /// takes writes while it hands over. Any file begins a snapshot's stream at its receiver as well,
-/// and a row of reads goes before the ticks that are due, for D-254 and D-279 came later still. It
-/// is for the pins that were settled on those runs, after the other decisions of
-/// [`raft::run_as_found`], which takes those out as well.
-// D-249, D-250, D-254, D-279
+/// and a row of reads goes before the ticks that are due, for D-254 and D-279 came later still. The
+/// store is that of before D-282 ([`the_store_before`]). It is for the pins that were settled on
+/// those runs, after the other decisions of [`raft::run_as_found`], which takes those out as well.
+// D-249, D-250, D-254, D-279, D-282
 fn run_before_d_249(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     run_scheduled_before_d_249(seed, raft::Schedule::draw(seed), variants)
 }
@@ -114,30 +114,52 @@ fn run_scheduled_before_d_249(
             .with(Variant::ReadsBeforeADueTick)
             .with(Variant::WaitingAnswersDoNotCount),
         NodeVariants::correct(),
-        RangeVariants::correct()
+        the_store_before()
             .with(RangeVariant::ClientTakesAnyRefusal)
             .with(RangeVariant::SpanBeforeRecord),
     )
 }
 
 /// The run of `seed` as it was before D-254: any file begins a snapshot's stream at its receiver,
-/// a row of reads goes before the ticks that are due, for D-279 came later still, and nothing else
-/// is changed. It is for the pins that were settled on the runs that D-249 and D-250 left: D-254
-/// moves about half of the sweep's runs, and each of these pins holds the run it was settled on and
-/// asserts there what it asserted before.
-// D-254, D-279
+/// a row of reads goes before the ticks that are due, for D-279 came later still, the store is that
+/// of before D-282, and nothing else is changed. It is for the pins that were settled on the runs
+/// that D-249 and D-250 left: D-254 moves about half of the sweep's runs, and each of these pins
+/// holds the run it was settled on and asserts there what it asserted before.
+// D-254, D-279, D-282
 fn run_before_d_254(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     let before = variants.into().with(Variant::StreamBeginsAnywhere);
     let before = before.with(Variant::ReadsBeforeADueTick);
-    raft::run(seed, before.with(Variant::WaitingAnswersDoNotCount))
+    run_on_the_store_before(seed, before.with(Variant::WaitingAnswersDoNotCount))
 }
 
 /// The run of `seed` as it was before D-279: a row of reads goes before the ticks that are due, and
-/// the answers that wait do not count before an office ends. Nothing else is changed. It is for the
-/// pins that D-279 moved. Each runs as it was found and asserts there what it asserted before.
-// D-279
+/// the answers that wait do not count before an office ends. The store is that of before D-282, and
+/// nothing else is changed. It is for the pins that D-279 moved. Each runs as it was found and asserts
+/// there what it asserted before.
+// D-279, D-282
 fn run_before_d_279(seed: u64, variants: impl Into<Variants>) -> raft::Report {
-    raft::run(seed, before_due_ticks(variants))
+    run_on_the_store_before(seed, before_due_ticks(variants))
+}
+
+/// The range set that gives a server of one group the store of before D-282
+/// ([`ananke_sim::store_of`]): its walks enter every table, and no install asks for a round of merges.
+// D-282
+fn the_store_before() -> RangeVariants {
+    RangeVariants::of(&[RangeVariant::MetaReadAtEachApply])
+}
+
+/// The run of `seed` as it was before D-282: on the store of that time, and nothing else is changed.
+/// It is for the pins that D-282 moved.
+// D-282
+fn run_on_the_store_before(seed: u64, variants: impl Into<Variants>) -> raft::Report {
+    raft::run_on(
+        raft::Cluster::OneGroup,
+        seed,
+        raft::Schedule::draw(seed),
+        variants.into(),
+        NodeVariants::correct(),
+        the_store_before(),
+    )
 }
 
 /// The cores' set of a run with rule 1 of D-231 off as well: the leader lets a read that a
@@ -3509,10 +3531,16 @@ fn a_server_that_applies_before_commit_compacts_past_its_commit_index() {
 ///
 /// Seed 320 held it from D-249 and D-250 to D-254. Under D-254's rule two of the first thousand
 /// seeds pass the bound, 480 with 833 entries and 893 with 828.
+///
+/// D-282 moved seed 480, and seed 421 has the longest log of the 32 that pass the bound: 1,150 entries.
 // PROPOSED(D-078): Stage B's exit measures the largest in-memory log of any
 // follower replica.
 // D-221: seed 324 on the server as it stands. D-231: seed 1596. D-249, D-250: seed 320. D-254: 480.
-const FOLLOWER_LOG_SEED: u64 = 480;
+// D-282: 421.
+const FOLLOWER_LOG_SEED: u64 = 421;
+/// The seed that stood there until D-282, on the store before it ([`run_on_the_store_before`]).
+// D-282
+const FOLLOWER_LOG_SEED_BEFORE_THE_WALKS: u64 = 480;
 /// The seed that stood there until D-254, on the runs before it ([`run_before_d_254`]).
 const FOLLOWER_LOG_SEED_BEFORE_D_254: u64 = 320;
 /// The seed that stood there until D-249 and D-250, on the runs before them.
@@ -3561,18 +3589,24 @@ type Run = fn(u64, Variant) -> raft::Report;
 /// **With D-279 the shape is common.** 33 of seeds 0..1000 pass the bound as things stand, where two did,
 /// and the longest log is seed 421's, of 1,150 entries. Seed 480 holds 1,087, and seed 512, which moved
 /// off the bound with D-231, passes it again, with 860.
+///
+/// **D-282 moved seed 480**, whose longest log is 329 entries now, so it runs on the store before that entry
+/// ([`run_on_the_store_before`]). 32 of seeds 0..1000 pass the bound as things stand. It is asserted on seed
+/// 421, whose server 2 holds 1,150 entries, the widest margin of them. Seed 512 holds 899.
 // PROPOSED(D-078): Stage B's exit measures the largest in-memory log of any
 // follower replica.
 // D-249, D-250: seed 320, and seed 1596 as it was. D-254: seed 480, and seed 320 as it was.
 // D-279: seed 512 again.
+// D-282: seed 421, and seed 480 as it was.
 #[test]
 fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
     let bound = raft::FOLLOWER_LOG_BOUND;
 
-    // D-279: 33 of seeds 0..1000 pass the bound as things stand, where two did, and seed 512 again.
+    // D-279, D-282: 32 of seeds 0..1000 pass the bound as things stand, and seed 512 again.
     for seed in [
         FOLLOWER_LOG_SEED_BEFORE_D_249,
         FOLLOWER_LOG_SEED_BEFORE_D_254,
+        FOLLOWER_LOG_SEED_BEFORE_THE_WALKS,
     ] {
         let now = raft::run(seed, Variant::FollowerNeverCompacts);
         assert_eq!(
@@ -3581,8 +3615,9 @@ fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
             "seed {seed} outgrows the bound again on the server as it stands: run the pin there"
         );
     }
-    let runs: [(u64, Run); 5] = [
+    let runs: [(u64, Run); 6] = [
         (FOLLOWER_LOG_SEED, raft::run),
+        (FOLLOWER_LOG_SEED_BEFORE_THE_WALKS, run_on_the_store_before),
         (FOLLOWER_LOG_SEED_AS_FOUND, raft::run),
         (FOLLOWER_LOG_SEED_BEFORE_D_254, run_before_d_254),
         (FOLLOWER_LOG_SEED_BEFORE_D_249, run_before_d_249),
@@ -4062,12 +4097,21 @@ fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it()
     );
     // D-279: the pair on seed 76 as things stand, with server 1. The variant opens a store that lost
     // state on none of seeds 0..1000 there, and not on the two that had it.
+    // D-282: nor as things stand. Seed 900 is caught by check 13, whose lost store gives its pre-vote.
+    let built = run_on_the_store_before(76, Variant::RefusalNotDurable);
+    assert_eq!(built.check().err(), None, "seed 76 as built is caught");
+    laundering_begins(&built, 1);
+    let correct = run_on_the_store_before(76, Variant::Correct);
+    correct.check().unwrap();
+    let mark = "the engine's recovery lost state: dropped tables [35]";
+    refused_on_its_marker_after_a_loss(&correct, 1, mark);
+    // D-282: that is on the store before this entry. As things stand the table that is lost is another.
     let built = raft::run(76, Variant::RefusalNotDurable);
     assert_eq!(built.check().err(), None, "seed 76 as built is caught");
     laundering_begins(&built, 1);
     let correct = raft::run(76, Variant::Correct);
     correct.check().unwrap();
-    let mark = "the engine's recovery lost state: dropped tables [35]";
+    let mark = "the engine's recovery lost state: dropped tables [42]";
     refused_on_its_marker_after_a_loss(&correct, 1, mark);
     for seed in [574, 3905] {
         let built = raft::run(seed, Variant::RefusalNotDurable);
@@ -6294,7 +6338,8 @@ fn on_the_stream(report: &raft::Report, leader: u64, follower: u64) -> Vec<(Inst
 /// stream from its start, and installs.
 ///
 /// **D-279 moved seed 1268**, whose correct run is the one before that rule. Seed 27 stands beside it as
-/// things stand, with the same steps between the same two servers: the lowest of 5 in the first thousand.
+/// things stand, with the same steps between the same two servers: the lowest of 5 in the first thousand,
+/// and of 3 since D-282.
 // D-254
 // D-279: the correct run as it was, and seed 27.
 #[test]
@@ -6326,7 +6371,7 @@ fn seed_1268_a_late_chunk_begins_a_stream_that_no_answer_ends_as_built() {
     );
     let now = run_before_d_279(1268, Variant::Correct);
     assert_eq!(now.check(), Ok(()), "seed 1268 before D-279");
-    // D-279: the lowest of 5 in the first thousand as things stand, between the same two servers.
+    // D-279, D-282: the lowest of 3 in the first thousand as things stand, between the same two servers.
     let another = raft::run(27, Variant::Correct);
     assert_eq!(
         another.check(),

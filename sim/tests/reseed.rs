@@ -1102,15 +1102,16 @@ fn no_millisecond_of_a_reseed_is_a_bad_moment_to_crash() {
 /// finished one, so the start that finds it alone refuses the node, by what that marker says and
 /// not as an unfinished re-seed: a different sentence from the one of a crash before that write.
 ///
-/// Seed 0 at 45 ms is the lowest seed and moment with it. Over the first hundred seeds and the
-/// milliseconds 20 to 64 it is 73 of 4,500 runs, 71 of them in the four milliseconds before the
-/// first at which the directory is whole (52280202849). The sweep's moments fell on it, on seed 99, when the
+/// Seed 0 at 41 ms is the lowest seed and moment with it. Over the first hundred seeds and the
+/// milliseconds 20 to 64 it is 75 of 4,500 runs, 71 of them in the four milliseconds before the
+/// first at which the directory is whole (52307193946). The sweep's moments fell on it, on seed 99, when the
 /// re-seed of two replicas had become shorter than that of six (D-225).
 // D-225, D-278
+// D-282: at 45 ms before it.
 #[test]
 fn seed_0_a_crash_inside_the_write_that_ends_a_reseed_refuses_the_node_by_its_marker() {
     let crash = Crash {
-        after: Duration::from_millis(45),
+        after: Duration::from_millis(41),
         cleared: true,
     };
     let run = reseed_cut_short::run(0, crash, NodeVariants::correct());
