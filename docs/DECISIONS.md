@@ -53500,4 +53500,67 @@ runs real nodes, and one was told too widely.
 
 ---
 
-_Next entry: D-292. Add one before implementing anything not covered above._
+## D-296 — The lease answers reads only where a server's configuration says so, and the simulator can stop a node's clock with its machine (RAFT.md §1; ananke#356; after D-028, D-166, D-211 and D-215)
+
+**Decided 2026-12-29** as step 2 of the program that runs real nodes (D-292).
+
+**What was wrong.** A leader answers a read by its lease and asks nobody. The lease ends by the leader's own clock. The clock
+of a machine that sleeps stops with it, and so does that of a virtual machine that its host has paused. Such a leader wakes
+with a lease that still holds, while the others have elected a leader that has answered writes. A client that reads there gets
+an old value. No clock inside a paused virtual machine can notice it, since everything there stands still.
+
+**Decision.**
+- *A setting.* `lease_reads` is a field of both servers' configurations and says whether the lease may answer a client's read.
+  It has no default, as `merge_wait` has none (D-261), since a wrong one would be invisible. The simulator says "on" in every
+  run of before, so none changes. Its text says where it stays off: on every machine that can be put to sleep, paused, moved
+  or restored.
+- *Where it sits.* At the `by_lease` of `Input::Read`, where a server builds the input, and nowhere else. So a leader that is
+  the only voter still answers at once where the lease may not (D-211).
+- *What it does not touch.* A follower's promise (D-215). Where one server reads by its lease and another does not, the first
+  counts on the second one's promise. The collector's question took the round already.
+- *The simulator.* `Sim::pause` stops a node's tasks and lets its clock run. `Sim::suspend` stops both, the wall clock too,
+  until `Sim::resume` or a crash. A timer that was set before asks the node's clock again when it fires, and waits on if it
+  has to. A run without a standstill pays a comparison for each timer that fires, and draws nothing. The trace says
+  `ClockStopped` and then the `NodePaused` of today.
+- *The check of the timers* leaves out the time from a `ClockStopped` to the node's resume or crash, on that node alone: its
+  bound was always one by the node's clock. A process that stands still while its clock runs is judged as before. Without this
+  the check named a follower on the node that stood, though no timer there could fall due (run 52582730393).
+
+**The shape** (`sim/lease.rs`, `stood_still`), on one group and on the node. The leader is cut off with a client before it
+stands still. The others elect a leader, which answers a write. Then the old one goes on, and the client reads there. Three
+arms run on each seed. With the lease on and the clock stopped, the check of the history finds the old value on 998 of 1,000
+seeds on one group and on 999 on the node. With the lease on and the clock running, and with the lease off and the clock
+stopped, every check passes on all of them (run 52587682853). No promise is broken in any arm: the promises run out, and the
+leader does not know. Without the cut none of 200 seeds finds the old value on one group (run 52589825747): what the others
+sent waits at the leader's socket, and it can learn of its successor before it takes the read.
+
+**A limit of the arm whose clock runs.** There the process goes on after 300 ms if nobody has been elected by then. Its other
+replicas owe an election by that clock. On seed 631 of the node the others needed 431 ms, and the check of the timers named
+one of those replicas, as it should. It is slow by two split votes in a row: twice both followers stood within 1 ms of each
+other. The code before this piece elects at the same nanosecond, there and on the slowest eight of 1,000 seeds on both
+clusters (runs 52589132954 and 52589138096). One split vote comes on 39 of them on one group and on 49 on the node, and two in
+a row on one of each.
+
+**No seed moves.** The digests of the 185 families of sweeps are the same before and after this piece and D-297 together:
+1,850 lines (runs 52584148622 and 52591767486).
+
+**Rejected.**
+- *The switch in `lease_holds` or `lease_end`.* A leader that is the only voter would answer no read for ever, since nobody
+  acknowledges its rounds. Planted, its read had no answer within a simulated minute (run 52590540101).
+- *A clock that counts the sleep, instead of a setting.* It would help a machine that suspends itself, and not a paused
+  virtual machine. The timers of the real runtime would have to change with it. A laptop with the lease on needs that first.
+- *Dropping the promises where the lease is off.* A server that reads by its lease would then count on one that nobody keeps.
+
+**Not done here.** A machine that is set back to an earlier state has lost a part of its log, and no rule about reads helps
+there. The check of the timers still measures a hold and a stall as if the clock ran: no run stops a clock in one.
+
+**Tested.** Unit tests of the simulator's clock, of the check's measure of a silence and of each server's input; the lone
+voter with the lease on and off; every test of the raft crate (run 52590518625), of the lease shapes, and of the libraries of
+env, shard and sim (run 52590818219). `on_node` of the raft crate's tests has a limit of a simulated minute now: without it a
+read with no answer ran until the runner was stopped. Each assertion has a plant that makes it fail for its own reason (runs
+52587181907, 52589222630, 52589825747 and 52590540101). The check of the timers still names a node that campaigns too late
+once its clock goes on: planted, every timer there waits four standstills too long (run 52590661290).
+
+---
+
+_Next entry: D-297. Add one before implementing anything not covered above._
