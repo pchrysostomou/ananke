@@ -72,7 +72,7 @@ use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::invariants::{Installed, installs_compared};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::ServerConfig;
+use ananke_shard::server::{READS_OUTSTANDING, ServerConfig};
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
@@ -582,6 +582,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         refill_at: crate::ranges::REFILL_AT,
         merge_wait: None,
         merge_without: None,
+        reads_outstanding: READS_OUTSTANDING,
         node,
         // D-105: no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),

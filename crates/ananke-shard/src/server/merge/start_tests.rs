@@ -69,6 +69,7 @@ fn starts_under(
             refill_at: 2,
             merge_wait: None,
             merge_without: None,
+            reads_outstanding: READS_OUTSTANDING,
             node: NodeVariants::correct(),
             range_variants,
             rebalance: None,

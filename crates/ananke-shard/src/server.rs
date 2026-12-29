@@ -236,6 +236,12 @@ pub struct ServerConfig {
     /// absence. A node that ships has `None`.
     // D-271
     pub merge_without: Option<crate::merge::Rule>,
+    /// How many reads of one range may wait on this node for their confirmation before it takes
+    /// itself for failed ([`READS_OUTSTANDING`]). It has to be more than the clients of a range can
+    /// have in flight with it. With too low a number a node stops under an honest load, and with
+    /// too high a one it says nothing of a read that nobody will ever answer.
+    // D-289
+    pub reads_outstanding: usize,
     /// The node's known-buggy variants (the round's and the wire's).
     pub node: NodeVariants,
     /// The range layer's known-buggy variants (SHARD.md §10, Q37), carried beside
@@ -732,7 +738,9 @@ impl LeftRecords {
     }
 }
 
-/// How many reads one replica may have registered and not yet answered or refused.
+/// How many reads one replica may have registered and not yet answered or refused, where the load
+/// is clients like the simulator's. A node is given its number:
+/// [`ServerConfig::reads_outstanding`].
 ///
 /// A registration lives from the step that hands the read to the core until that
 /// core answers it (`read_ready`, `read_dropped`) or refuses it at the step, so what
@@ -749,6 +757,9 @@ impl LeftRecords {
 ///   onto the node, over 1000 seeds of every sweep that runs the node, in release:
 ///   `sim/ranges.rs` 4, `sim/membership.rs` 4, `sim/raft.rs`'s arms on the node
 ///   **16** (seed 644), the sharded `sim/quorum.rs` **19**, giving the bound of **38**.
+///
+/// The sharded sweep has had bursts of reads since D-131, which that measurement had not. Its runs
+/// allow them beside the clients' (D-289), so the number here stays the clients' own.
 ///
 /// D-129 later measured **20** over 1000 seeds of `raft::run_on_the_node`.
 /// On `4df3698` the same sweep peaked at **21** over 1000 seeds (seed 673)
@@ -778,7 +789,7 @@ impl LeftRecords {
 // PROPOSED(D-086): re-measured with the stream arms on the node, by D-076's rule.
 // D-129: the bound stays; the leader refuses what it could never answer.
 // D-279: a confirmed read that waits for its turn does not count.
-const READS_OUTSTANDING: usize = 38;
+pub const READS_OUTSTANDING: usize = 38;
 
 /// What the host hands the node's `meta` task: a descriptor to tell the meta range
 /// (SHARD.md §1, Q3).
@@ -1102,6 +1113,8 @@ pub struct ServerHost<E: Environment> {
     /// ([`Replica::proposed`]). In memory only, as the record itself.
     // D-249
     left_records: Mutex<LeftRecords>,
+    /// See [`ServerConfig::reads_outstanding`].
+    reads_outstanding: usize,
     /// What waits for the core of the range on the right, by the range on the left. The `raft` task
     /// alone looks here.
     // D-260: a merge gets the core of R from the `raft` task.
@@ -1463,7 +1476,8 @@ impl<E: Environment> ServerHost<E> {
     }
 
     /// Fails the node when a replica holds more registered reads, not counting those that
-    /// are confirmed, than its clients can have in flight with it ([`READS_OUTSTANDING`]).
+    /// are confirmed, than its clients can have in flight with it
+    /// ([`ServerConfig::reads_outstanding`]).
     ///
     /// Every scenario that runs this node runs this, on every seed: a registration
     /// nothing will ever take back is a leak whatever answers it was waiting for,
@@ -1479,13 +1493,14 @@ impl<E: Environment> ServerHost<E> {
                 outstanding: high_water as u64,
             });
         }
-        if outstanding > READS_OUTSTANDING {
+        if outstanding > self.reads_outstanding {
             self.failed(format!(
-                "range {} holds {outstanding} registered reads, over the {READS_OUTSTANDING} \
+                "range {} holds {outstanding} registered reads, over the {} \
                  its clients can have in flight with it: nothing is answering or refusing them, \
                  whether a registration was left behind or the core is holding reads it cannot \
                  confirm",
-                range.get()
+                range.get(),
+                self.reads_outstanding
             ));
         }
     }
@@ -5829,6 +5844,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         refill_at,
         merge_wait,
         merge_without,
+        reads_outstanding,
         node: node_variants,
         range_variants,
         rebalance,
@@ -6537,6 +6553,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         local: local.clone(),
         stores: stores.clone(),
         left_records: Mutex::default(),
+        reads_outstanding,
         parked: Mutex::default(),
         last_begun: Arc::default(),
         replicas: replicas.clone(),
@@ -8368,6 +8385,7 @@ mod tests {
             local: Queue::new(),
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             left_records: Mutex::default(),
+            reads_outstanding: READS_OUTSTANDING,
             parked: Mutex::default(),
             last_begun: Arc::default(),
             replicas: Arc::default(),
@@ -9998,6 +10016,7 @@ mod tests {
                         refill_at: 2,
                         merge_wait: None,
                         merge_without: None,
+                        reads_outstanding: READS_OUTSTANDING,
                         node: NodeVariants::correct(),
                         range_variants: RangeVariants::correct(),
                         rebalance: None,
@@ -10133,6 +10152,7 @@ mod tests {
                 refill_at: 2,
                 merge_wait: None,
                 merge_without: None,
+                reads_outstanding: READS_OUTSTANDING,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
                 rebalance: None,
@@ -10511,6 +10531,7 @@ mod tests {
             local: Queue::new(),
             stores: Arc::default(),
             left_records: Mutex::default(),
+            reads_outstanding: READS_OUTSTANDING,
             parked: Mutex::default(),
             last_begun: Arc::default(),
             replicas: Arc::default(),
@@ -10740,6 +10761,7 @@ mod tests {
             local: Queue::new(),
             stores: Arc::default(),
             left_records: Mutex::default(),
+            reads_outstanding: READS_OUTSTANDING,
             parked: Mutex::default(),
             last_begun: Arc::default(),
             replicas: Arc::new(Mutex::new(

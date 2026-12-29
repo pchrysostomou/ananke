@@ -117,7 +117,7 @@ use ananke_shard::invariants::{Checker, Fold};
 use ananke_shard::once;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::ServerConfig;
+use ananke_shard::server::{READS_OUTSTANDING, ServerConfig};
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
@@ -314,6 +314,7 @@ pub fn server_config_with(
         refill_at: REFILL_AT,
         merge_wait: None,
         merge_without: None,
+        reads_outstanding: READS_OUTSTANDING,
         node,
         range_variants,
         rebalance: None,

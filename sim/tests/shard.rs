@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, NodeId, RangeCause, RecoveredAs, StartOver, TraceEvent};
+use ananke_env::{Instant, MismatchAt, NodeId, RangeCause, RecoveredAs, StartOver, TraceEvent};
 use ananke_raft::apply::{Command, Outcome, SplitRefusal};
 use ananke_raft::client::Reply;
 use ananke_raft::core::{Variant, Variants};
@@ -31,6 +31,7 @@ use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_shard::server::READS_OUTSTANDING;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
@@ -85,6 +86,11 @@ struct Seen {
     judged: Judged,
     uniform: bool,
     drift_exceeded: bool,
+    /// The most reads of a range that waited on one server at once, with the server and the range, and
+    /// how many the run allows.
+    // D-289
+    reads: Option<(u64, u64, u64)>,
+    reads_allowed: usize,
     splits: usize,
     splits_of_halves: usize,
     ranges_at_end: usize,
@@ -392,6 +398,8 @@ fn seen_of(seed: u64) -> Seen {
         judged: invariants::judged(report.records()),
         uniform: checked.uniform(),
         drift_exceeded: report.schedule.drift_exceeded(),
+        reads: checked.reads_outstanding_worst(),
+        reads_allowed: report.schedule.reads_outstanding(),
         splits: report.splits(),
         splits_of_halves: report.splits_of_halves(),
         ranges_at_end: report.spans().user().count(),
@@ -916,6 +924,33 @@ fn print_moves(seen: &[Seen]) {
     }
 }
 
+/// Prints how many reads of a range waited on one server at once: the most of any run, and the run that
+/// came nearest to what it allows ([`shard::Schedule::reads_outstanding`]). D-076 measured the clients'
+/// number on a thousand seeds of each scenario, so a night shows here how much of it is left.
+// D-289
+fn print_reads(seen: &[Seen]) {
+    let runs = || {
+        seen.iter().filter_map(|s| {
+            let (server, range, waited) = s.reads?;
+            let waited = usize::try_from(waited).expect("small");
+            Some((s.seed, server, range, waited, s.reads_allowed))
+        })
+    };
+    let said = |run: Option<(u64, u64, u64, usize, usize)>| {
+        run.map_or_else(String::new, |(seed, server, range, waited, allowed)| {
+            format!("{waited} of {allowed} on seed {seed} (server {server}, range {range})")
+        })
+    };
+    let most = runs().max_by_key(|run| run.3);
+    let nearest = runs().min_by_key(|run| run.4.saturating_sub(run.3));
+    println!(
+        "shard: the reads of a range that waited on one server at once: at most {}; the nearest to \
+         what its run allows: {}",
+        said(most),
+        said(nearest)
+    );
+}
+
 /// Prints which of the harder situations of SHARD.md §12 the sweep reached, and on how many seeds.
 fn print_reached(seen: &[Seen]) {
     for s in seen {
@@ -1137,6 +1172,7 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     merges_meet(&seen, seeds());
     print_moves(&seen);
     print_reached(&seen);
+    print_reads(&seen);
     let count = seen.len();
     let splits: usize = seen.iter().map(|s| s.splits).sum();
     let halves: usize = seen.iter().map(|s| s.splits_of_halves).sum();
@@ -7359,6 +7395,67 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
     // D-282: the lowest as things stand, of two. The other is 156.
     let stands = (shard::Schedule::moving_plainly(14), node, as_it_stands());
     a_rejection_sent_back_ends_the_reads_that_wait(14, stands, (1, 5, 59));
+}
+
+/// Seed 8180: 42 reads of range 2 wait at its leader, node 2, and each of them is answered. Node 3 has
+/// lost its store and confirms no read (D-035). Node 1 could, but for 700 ms nothing reaches it from
+/// node 2, and a leader keeps the reads that wait for such a follower (D-129). In that time two bursts
+/// come to node 2, of 14 reads and of 13, beside those of the clients.
+///
+/// D-076 measured how many can wait at once, and doubled it, before the sweep had bursts (D-131). So
+/// node 2 took itself for failed at the 39th read, on this seed alone of ten thousand. The pin runs that
+/// too, with servers that are held to the clients' number. As the sweep stands, a run allows the reads of
+/// its bursts on top ([`shard::Schedule::reads_outstanding`]). The pin wants more reads to wait than the
+/// clients' number, and as many to be answered in the 50 ms after the link is back as waited then.
+// D-289
+#[test]
+fn seed_8180_the_reads_of_two_bursts_outlast_a_cut_link_and_each_is_answered() {
+    const SEED: u64 = 8180;
+    const LEADER: u64 = 2;
+    const CUT_OFF: u64 = 1;
+    const RANGE: u64 = 2;
+    let held = shard::run_held_to(SEED, READS_OUTSTANDING).check();
+    let why = held.expect_err("the clients' number alone stops node 2");
+    assert!(
+        why.contains("range 2 holds 39 registered reads, over the 38"),
+        "{why}"
+    );
+
+    let report = shard::run(SEED);
+    report.check().unwrap();
+    let allowed = report.schedule.reads_outstanding();
+    let (server, range, waited) = report.checked.reads_outstanding_worst().expect("a read");
+    let waited = usize::try_from(waited).expect("small");
+    assert!(
+        (server, range) == (LEADER, RANGE) && (READS_OUTSTANDING + 1..=allowed).contains(&waited),
+        "{waited} reads of range {range} waited on server {server}, and {allowed} are allowed: re-audit \
+         the pin (CONTRIBUTING.md)"
+    );
+    // The answers: a value, or the word that the split which the burst rides on has taken the key away.
+    let records = report.records();
+    let link = (node_id(LEADER), node_id(CUT_OFF));
+    let back = records.iter().find_map(|record| match record.event {
+        TraceEvent::LinkUnblocked { from, to } if (Some(from), Some(to)) == link => Some(record.at),
+        _ => None,
+    });
+    let back = back.expect("the link from node 2 to node 1 was cut and came back");
+    let answered = records.iter().filter(|record| {
+        let answers = match record.event {
+            TraceEvent::RaftRead { server, range, .. } => (server, range) == (LEADER, RANGE),
+            TraceEvent::RangeMismatchSent {
+                range,
+                at: MismatchAt::Read,
+                ..
+            } => (node_of(record), range) == (Some(LEADER), RANGE),
+            _ => false,
+        };
+        answers && (back..back + Duration::from_millis(50)).contains(&record.at)
+    });
+    let answered = answered.count();
+    assert!(
+        answered >= waited,
+        "{waited} reads waited, and {answered} were answered once the link was back"
+    );
 }
 
 /// A run with these sets, on the schedule whose only move is the plain one.

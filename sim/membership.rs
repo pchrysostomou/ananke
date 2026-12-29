@@ -106,7 +106,7 @@ use moirae_sched::Policy;
 
 use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::ServerConfig;
+use ananke_shard::server::{READS_OUTSTANDING, ServerConfig};
 use ananke_shard::variant::NodeVariants;
 
 use crate::answers::Judge;
@@ -649,6 +649,7 @@ pub fn node_server_config(
         refill_at: crate::ranges::REFILL_AT,
         merge_wait: None,
         merge_without: None,
+        reads_outstanding: READS_OUTSTANDING,
         node,
         // D-105: the range layer's set beside the node's.
         // PROPOSED(D-108): `AnyFreshNodeBootstraps` is the one range-layer variant this

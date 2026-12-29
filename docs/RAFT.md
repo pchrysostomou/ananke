@@ -1141,7 +1141,8 @@ waits in the inbox for the next:
   traced as a failure of the server, and a replica's registered reads are bounded, so a
   read the step refuses cannot leave its client's address behind and a leader cannot go
   on holding reads it can never confirm
-  (`READS_OUTSTANDING`; PROPOSED D-076, D-129). A read that is confirmed stays registered until
+  (`READS_OUTSTANDING`; PROPOSED D-076, D-129). How many a node allows is a setting of its own,
+  since the load decides it (D-289). A read that is confirmed stays registered until
   its turn, and does not count against the bound (D-279). The node's bound covers what it holds because
   the task drains its queue to empty on every wake, so a bound that asked only about
   the queue would bind nothing (D-074, proposed). What the hold does *not* bind is a

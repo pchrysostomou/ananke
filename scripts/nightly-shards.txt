@@ -295,7 +295,7 @@
 11	raft	0.2	the_membership_scenario_has_byte_identical_traces_for_one_seed	3
 11	node	0.1	the_first_violation_print_cuts_a_verdict_on_a_character_boundary	6
 11	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 12: 15029.1 cpu s
+# shard 12: 15029.5 cpu s
 12	engine	4128.2	an_install_in_two_switches_is_caught	1
 12	node	2333.3	the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset	4
 12	merge_coordinated	1853.1	a_server_that_was_moved_out_before_the_merge_hears_that_the_right_range_has_ended	1
@@ -318,6 +318,7 @@
 12	shard	1.1	seed_5620_an_install_a_split_overtook_switches_nothing_and_leaves_the_right_half_its_keys	4
 12	node	0.5	seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal	5
 12	shard	0.4	seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken	5
+12	shard	0.4	seed_8180_the_reads_of_two_bursts_outlast_a_cut_link_and_each_is_answered	5
 12	ranges	0.2	a_core_that_asks_for_a_snapshot_action_fails_the_run	6
 12	node	0.1	the_nodes_arms_aim_at_every_range_and_not_at_one	4
 12	scale	0.0	a_frame_of_both_kinds_counts_as_one_of_each	4
