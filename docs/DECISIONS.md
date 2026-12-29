@@ -53661,6 +53661,59 @@ writes over it, and reads the key again once the first one has ended.
 
 **No seed moves.** No code of the nodes or of the simulator changes, and no scenario that was there before runs the new crate.
 
+## D-302 — Three nodes as processes: a key outlives the node that leads, and a node closes the connection of a client that is gone (`crates/ananke-server/tests/cluster.rs`; follows D-292, D-299 and D-300)
+
+**Decided 2026-12-29.**
+
+**What was missing.** No two nodes of the program had ever talked to each other. Everything that was known of three nodes came
+from the simulator.
+
+**Decision.** `tests/cluster.rs` starts three nodes with the built `ananke-server` and asks them with the built
+`ananke-client`. Keys are written. Four puts go out at once, and when the first of them has ended the node that leads the keys
+is killed (`SIGKILL`). All keys are read, more are written, and the node starts again on its own disk. Then each of the three is
+handed the lead, and every key is read from it alone.
+- *What a key can have* is written down with each write. One that is done leaves its value alone, so a node that comes back must
+  not give the old value that it has on its disk. One that ends as *unknown* leaves the old value and the new one, and nobody
+  writes that key again. That is no failure of the test.
+- *A second test* sets `snapshot_threshold = 16` and writes forty keys while the node is away, so that it gets a copy of the whole
+  range. A line of the log says so. `RaftSnapshot` with `taken: false` is shown to the operator for it, since such a node
+  is busy for a while.
+- *It waits for states,* each for a minute at most, and kills its nodes also where it fails. Then it shows each node's log.
+- *Its ports* lie below those that a system gives to whoever asks for any, and a lock in the directory for temporary files
+  keeps them for one run. The tests of `tests/node.rs` had ports that somebody else could get between two starts of a node.
+- *Where only `ananke-server` is tested,* cargo does not build the client, so the test does. One that is there is taken as it is.
+- `docs/RUNNING.md` says how a person does the same by hand.
+
+**What real nodes showed that the simulator could not.** A node answers a client by a connection to the client's own address
+(D-015), and it never closed one. After 400 calls of `ananke-client` the three nodes had 343, 479 and 469 files open, all but 20 of
+them such connections ([52597146421](https://github.com/pchrysostomou/ananke/actions/runs/52597146421)). Many systems give a process 1,024 files or fewer. Now
+the task that sends also reads. Nothing comes on that connection, so a read ends only when the other side is gone. Then it closes
+the connection, and makes another one when there is something to send. What stays for each client is a task and a place in
+a table. That ends with step 5 of the plan, where an answer goes back on the client's own connection.
+
+**What it does not show.** A loss of power: a killed process loses nothing that the system has taken from it. A cut network, a node
+that stands still, a disk that fails. More than one kill in a run, or a history of concurrent clients that a checker judges.
+Those are step 5 of D-292.
+
+**Rejected.**
+- *Ports from the system.* The connections that a node makes take their own ports from the same ones, so a node that was killed
+  can find its port taken.
+- *To ask only a node's log whether it has caught up.* A read from that node alone is what a user would see.
+- *A failure at the first unknown.* It is an answer that the client gives on purpose (D-300).
+
+**How it was tested.** Fifty runs of each test, four clusters at a time on a machine with four processors, pass
+([52597146421](https://github.com/pchrysostomou/ananke/actions/runs/52597146421)). In them 15 writes ended as unknown. Six plants, each red for its own
+reason, read ([52597894020](https://github.com/pchrysostomou/ananke/actions/runs/52597894020)):
+- *A write is acknowledged and not applied:* the key has "before" where it can have only "at".
+- *Nobody stands for election after the first writes:* no key can be read within a minute of the kill.
+- *A node does not start where it has been before:* no key can be read from it.
+- *A copied range has no line in the log,* as it was: the second test fails. *An error in a node's log:* both fail.
+- *The connection of a client that is gone stays open,* as it was: the test of the network waits ten seconds for its end
+  ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889)). In the same run the nodes have 17 to 20 files open after 400 calls.
+- The commands of `docs/RUNNING.md` ran on Linux as they stand there, in one shell (52597146421).
+
+**No seed moves.** Outside of tests it changes the real network and the level of one line of the log, and the simulator uses neither.
+
 ---
 
-_Next entry: D-301. Add one before implementing anything not covered above._
+_Next entry: D-303. Add one before implementing anything not covered above._
