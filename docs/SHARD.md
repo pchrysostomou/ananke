@@ -2869,12 +2869,14 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   once, at a tier chosen by measured cost within D-040's budget (Q30). It records
   without payloads or polls, raises its record cap, and runs the balance check of §8,
   checks 7 to 26, linearizability and the re-add window assertion (D-208), but not the
-  timer check (Q39). The thousand are still to come. In D-283's run 118 ranges stand on five nodes,
-  two of them empty at first, a sixth joins and is filled, and one is taken out. Faults come in each
-  of these three phases until its replicas are in place, for 90 s at the most, and its trace is a
-  lean one. The other shapes have sixty ranges on three nodes. In D-257's shapes their
-  leaders alone are spread out. In D-265's two empty nodes join and replicas move too, with
-  nothing in the way, or while a leader, a destination or the rebalancer's node goes away.
+  timer check (Q39). Three tests run it (D-284). Nothing is in the way of the splits. One test
+  ends once the thousand ranges are at rest. In the two others a node joins then and one goes,
+  with faults in one of them and without in the other. In D-283's run 118 ranges stand on five
+  nodes, two of them empty at first, a sixth joins and is filled, and one is taken out. Faults
+  come in each of these three phases until its replicas are in place, for 90 s at the most, and
+  its trace is a lean one. The other shapes have sixty ranges on three nodes. In D-257's shapes
+  their leaders alone are spread out. In D-265's two empty nodes join and replicas move too,
+  with nothing in the way, or while a leader, a destination or the rebalancer's node goes away.
   In D-277's an operator takes one of those two out again, with nothing in the way, while a
   leader crashes, or while the rebalancer changes its node, or one first node loses its store,
   or two do, or one does while the other node is taken out.
@@ -3190,7 +3192,8 @@ and its Phase 2 variants, and never names a descriptor or a span.
    3623-3655), and each would have to change. Built (D-264): a lean trace keeps, of each
    message, also its sender, the number of the sender's store and whether it answers an
    earlier term, and the bytes of a frame with the final chunk of a snapshot. So the timer
-   check can be asked of it. The other cap is still to come.
+   check can be asked of it. The run with a thousand ranges has caps of its own, on records
+   and on bytes (D-284).
 5. *A run-length hint that counts work*, not nodes
    (crates/ananke-env/src/sim/mod.rs:155-164; D-016).
 6. *Nodes added to and removed from a running simulation.* `Sim::add_node` exists
