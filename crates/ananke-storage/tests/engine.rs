@@ -3870,8 +3870,9 @@ const FLUSHER_REFUSED: &[Place] = &[
 
 /// What came of a flusher that met an error, with the process that had it and with the next one.
 struct FlusherEnded {
-    /// What the engine told its owner.
+    /// What the engine told its owner, and what it told one that asked once it had ended.
     told: Vec<String>,
+    told_late: Vec<String>,
     acknowledged: usize,
     /// What the writes said that were not taken.
     refused: BTreeSet<String>,
@@ -3894,7 +3895,8 @@ fn flusher_refused(place: Place, variant: Variant, end: End, seed: u64) -> Flush
     };
     let (first, second) = (store.clone(), store);
     let told = Arc::new(Mutex::new(Vec::new()));
-    let tell = told.clone();
+    let told_late = Arc::new(Mutex::new(Vec::new()));
+    let (tell, tell_late) = (told.clone(), told_late.clone());
     let (db, acknowledged, refused) = on_node(&mut sim, node, |env| {
         Box::pin(async move {
             let (db, _) = Engine::open(env.clone(), first).await.unwrap();
@@ -3915,6 +3917,7 @@ fn flusher_refused(place: Place, variant: Variant, end: End, seed: u64) -> Flush
             }
             assert!(!env.fs().refusal_is_due(), "{} was not met", place.0);
             assert_eq!(there(&db, 0, FILLING).await, acknowledged, "{}", place.0);
+            db.on_failure(move |error| tell_late.lock().unwrap().push(error.to_string()));
             (db, acknowledged, refused)
         })
     });
@@ -3951,6 +3954,7 @@ fn flusher_refused(place: Place, variant: Variant, end: End, seed: u64) -> Flush
     assert!(made_next > 10, "{}: the next process flushes", place.0);
     FlusherEnded {
         told: told.lock().unwrap().clone(),
+        told_late: told_late.lock().unwrap().clone(),
         acknowledged: acknowledged.len(),
         refused,
         quiesced,
@@ -3960,7 +3964,8 @@ fn flusher_refused(place: Place, variant: Variant, end: End, seed: u64) -> Flush
 }
 
 /// An error of the disk in a flush or in a compaction ends the engine: its owner hears of it, once,
-/// and each later write gets that error (#455). What was acknowledged is there at the next open,
+/// and each later write gets that error (#455). An owner that asks only then hears of it at once, as
+/// a server does whose flusher failed during its start. What was acknowledged is there at the next open,
 /// which flushes again. That holds too where the error came after a manifest was written, before
 /// the switch to it or during the switch (#55): the open finds that manifest beside the one in
 /// force, and either removes it or goes by it.
@@ -3979,6 +3984,10 @@ fn an_error_of_the_flusher_ends_the_engine_and_the_next_open_goes_on() {
                 assert_eq!(right.told.len(), 1, "{what}: {:?}", right.told);
                 assert!(right.told[0].starts_with("the disk refused the "), "{what}");
                 assert_eq!(
+                    right.told_late, right.told,
+                    "{what}: asked once it had ended"
+                );
+                assert_eq!(
                     right.refused,
                     BTreeSet::from([right.told[0].clone()]),
                     "{what}"
@@ -3991,6 +4000,7 @@ fn an_error_of_the_flusher_ends_the_engine_and_the_next_open_goes_on() {
 
                 let old = flusher_refused(place, Variant::FlusherEndsAlone, end, seed);
                 assert_eq!((old.told.len(), old.refused.len()), (0, 0), "{what}");
+                assert!(old.told_late.is_empty(), "{what}");
                 assert!(!old.quiesced, "{what}");
                 assert_eq!((old.acknowledged, old.tables_after), (FILLING, 0), "{what}");
             }

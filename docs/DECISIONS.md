@@ -53571,54 +53571,54 @@ for good. A live install whose manifest or switch failed quiesced the engine (D-
 install then and flushed nothing. An apply that failed ended its task or job, and the server led on, answering nobody.
 
 **Decision.** Each ends the server with that error, as a failed append does. The next start applies from its own index.
-- `Engine::on_failure` takes a function that the engine calls once when it cannot go on. The engine is quiesced then and
-  its log is ended, so each later write gets the error, and a program with the engine alone hears of it there. After an
-  install whose switch failed, where D-054 still took writes, it is the same.
-- Both servers hear by a word into the inbox of the `raft` task, and `run` returns the error. No task is new. On a node
-  with ranges no range that stands still holds the word back.
-- A new open mends the course of #55. It finds the manifest that was written and not named beside the one in force, and
-  removes it, or goes by it where `CURRENT` had been renamed.
+- `Engine::on_failure` takes a function that the engine calls once when it cannot go on, or at once where that has been.
+  The engine is quiesced then and its log is ended, so each later write gets the error, also after an install whose
+  switch failed, where D-054 still took writes.
+- Both servers hear by a word into the inbox of the `raft` task, and `run` returns the error. No task is new, and no
+  range that stands still holds the word back.
+- A new open mends the course of #55: it removes the manifest that was written and not named, or goes by it where
+  `CURRENT` had been renamed.
 - After an error of its socket `run` returned `Ok(())` on both servers; it returns that error now, traced. The node's
   `meta` task ended for good at a send that failed; that is a lost packet now, and the next round asks again.
 
-**Each task that `run` starts, and what becomes of the server.**
-
-| task | what ends it or fails in it | the server |
+| task that `run` starts | what ends it or fails in it | the server |
 |---|---|---|
 | `raft` | a refused write of the log, or the word of this entry | `run` returns the error, traced |
 | `net` | the socket's `recv` returns an error (the real one: nothing takes its connections any more) | the same |
-| `apply`, the engine's flusher and its installs | the first error | the same, by the word |
+| `apply` at an entry, the engine's flusher, an install's manifest or its switch | the first error | the same, by the word |
+| an install before its manifest | its error: the stream begins anew, or the removal is asked for again. Where the switch of its own flush failed, the flusher ends next (#55) | goes on |
 | the log's writer | the first refused write or sync, which ends the log (D-275) | ends at its next write |
-| `snapshot` | an error of a take or a stream is an answer, and it is asked again; one of a collection ends the node | goes on |
+| `apply` at a take, `snapshot` at a stream | an error is an answer, and it is asked again | goes on |
+| `snapshot` as a replica goes, with ranges only | the switch that removes it, or the write that closes its split | `run` returns the error, traced |
 | `answers`, `meta`, with ranges only | nothing: a send that fails is a lost packet | goes on |
 | `rebalance`, with ranges only | a send that fails, which its short messages never do (only one above `MAX_FRAME_LEN`) | moves no replica |
 
 **What it does not cover.** A call to the disk that never returns gives no error; the program's watcher takes that one.
-Where a new replica's store does not open after its install, the node traces it, goes on and serves that range from its
-next start. After `run` has returned its other tasks live on, so a program has to end its process.
+Where a new replica's store does not open after its install, the node serves that range from its next start. After `run`
+has returned its other tasks live on, so a program has to end its process. *A disk that stays full* ends each start again,
+at its open, its next write of the log or its next flush, and until then it can lead. The others go on while they are a
+majority, and elect anew each time that it led. Nothing here makes room: an operator does, or takes the server out. That
+is read from the code; no run has such a disk.
 
 **How it is tested.** Each test runs the code as it was beside the right one on the same seeds: `ApplyFailsAlone` and
 `SocketEndsUnsaid` for each server, `FlusherEndsAlone` for the engine, `MetaEndsAtAFailedSend` for that task.
 - The engine, 20 seeds: an error at six places of a flush, a compaction and a switch, a kill or a loss of power, and the
-  next open. Two more tests have an install's switch (D-054's, a pair now) and its own flush (52587141940).
-- One group, 20 seeds, and a node with ranges, 8. The leader's disk refuses a write of a table in a flush or a
-  compaction, a switch of the manifest, a write or a read of an apply, and on the node a switch of an install. Others
-  led after 178 ms at most and on the node after 193, after a loss of power 178 and 179 (52590613095), after an error of
-  the socket 187 and 178 (52596206740). Each command had its answer, and the first server had it at its next start.
-- The server as it was goes on at each place but the socket's, where it ends without a word. A refused read of an apply
-  leaves commands without an answer on every seed; after a refused write the next command stops it.
-- Each assertion was tried by a plant whose output was read: 52580803598, 52592663468, 52591356010, 52594410113,
-  52597884586, 52598140631 and 52605684553. Without the flusher's word a node with ranges goes on at an install alone;
-  its next write ends it elsewhere.
+  next open. Two more tests have an install's switch and its own flush (52587141940).
+- One group, 20 seeds, and a node with ranges, 8: the leader's disk refuses a write or read at each place. Others led
+  after 178 ms at most and on the node after 193; after a loss of power 178 and 179 (52590613095), after an error of the
+  socket 187 and 178 (52596206740). Each command had its answer, and the first server had it at its next start.
+- The server as it was goes on at each place but the socket's. A refused read of an apply leaves commands without an
+  answer on every seed; after a refused write the next command stops it.
+- Plants, each output read: 52580803598, 52592663468, 52591356010, 52594410113, 52597884586, 52598140631, 52605684553.
 
-**Two older broken nodes end now where they went on.** The one before D-220 can apply an entry that an install has
-overtaken; the ends of all points are what they were (52589368137, 52589347940). The split of the one before D-214 makes
-a right half over the one it holds: the node ends at that second store, which does not open, or at the range's next
-entry, and its test says so. Check 8 names that fault on 1,000 of 1,000 seeds in all four ways, as before (52602480943,
-52602502164). The correct node meets no such error. D-275's log that goes on runs in the engine as it was.
+**Five older broken nodes end now where they went on.** `JobsRunInsideTheSwitch` applies an entry that an install has
+overtaken: 97 of 100 seeds lose a key, as before (52589368137, 52589347940). The split of the one before D-214 makes a right
+half over the one it holds: it ends at that second store or at the range's next entry, and check 8 names the fault on 1,000
+of 1,000 seeds, as before (52602480943, 52602502164). Base against head (52611543961, 52611525986): `ApplyBeforeCommit` 1,000
+and 1,000 of 1,000 seeds, on the node 80 and 80 of 100; `StepWhilePersisting` 659 and 659 of 1,000; `IdBlockResumed` 90 and 90
+of 100, but check 9 names it on none now, before on 5. D-275's log that goes on runs in the engine as it was.
 
 **No seed of a sweep moves:** the traces of 185 families of runs hash as before (52585635775 and 52596226216).
-
 **Rejected.** *A flusher that tries again:* only an open can tell whether `CURRENT` names the new manifest. *A task that
 watches for the word:* it would move every schedule. *A hand-over of what the node leads:* its engine cannot flush.
 
