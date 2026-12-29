@@ -1,7 +1,7 @@
 # Three nodes by hand
 
-A first look on one machine with Linux or macOS. Nothing here is for real data. All commands go into one shell, from the
-root of the repository. `crates/ananke-server/node.toml` is the sample file and says what each key is for.
+A first look on one machine, and not for real data. All commands go into one shell, from the root of the repository.
+`crates/ananke-server/node.toml` is the sample file and says what each key is for.
 
 ```sh
 cargo build --release -p ananke-server -p ananke-client
@@ -12,9 +12,11 @@ for n in 1 2 3; do
     ../crates/ananke-server/node.toml > node-$n.toml
   ../target/release/ananke-server node --config node-$n.toml 2>> node-$n.log & echo $! > node-$n.pid
 done
-client="../target/release/ananke-client --nodes 1=127.0.0.1:7101,2=127.0.0.1:7102,3=127.0.0.1:7103"
-$client put greeting hello
-$client get greeting
+client() {
+  ../target/release/ananke-client --nodes 1=127.0.0.1:7101,2=127.0.0.1:7102,3=127.0.0.1:7103 "$@"
+}
+client put greeting hello
+client get greeting
 ```
 
 Range 2 has all your keys. A node says in its log when it begins to lead a range, so the last such line names the leader. Kill
@@ -23,17 +25,17 @@ it. The other two choose another one, and the client waits for that.
 ```sh
 leader=$(grep -h "RaftLeader.* range: 2," node-*.log | sort | tail -1 | sed "s/.*server: \([0-9]*\),.*/\1/")
 kill -9 $(cat node-$leader.pid)
-$client get greeting
-$client put greeting "hello again"
+client get greeting
+client put greeting "hello again"
 ```
 
 Start it again, and it catches up. A node that ends by itself says why in its last line, and its exit code says it too.
 
 ```sh
 ../target/release/ananke-server node --config node-$leader.toml 2>> node-$leader.log & echo $! > node-$leader.pid
-$client get greeting
+client get greeting
 kill $(cat node-*.pid)
 ```
 
-`$client --help` lists the client's exit codes. After 4, *unknown*, a write may have happened or may still happen: read the key
+`client --help` lists the client's exit codes. After 4, *unknown*, a write may have happened or may still happen: read the key
 before you write again. The directory `three-nodes` holds everything, so to begin anew delete it.
