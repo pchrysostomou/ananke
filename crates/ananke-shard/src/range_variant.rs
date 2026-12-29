@@ -1175,8 +1175,8 @@ mod tests {
         // four for a placeholder's vote, D-255's one for a replica in the way of a new one,
         // D-261's for a merge by hand, which breaks no rule, D-267's two for a merge without the
         // fence and for the record of a refused write, D-269's two for what a leader tells the
-        // rebalancer, D-272's for a range that was merged away, D-278's for takes in a row, and
-        // D-289's for a whole line of jobs before a take.
+        // rebalancer, D-272's for a range that was merged away, D-278's for takes in a row,
+        // D-289's for a whole line of jobs before a take, and D-294's for a send that fails.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -1225,6 +1225,7 @@ mod tests {
                 "MetaReadAtEachApply",
                 "MetaRecordsOutliveInstall",
                 "WholeLineBeforeATake",
+                "MetaEndsAtAFailedSend",
             ],
             "the range layer's instruments outside §10's count"
         );
