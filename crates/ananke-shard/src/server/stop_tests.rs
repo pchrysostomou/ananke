@@ -264,12 +264,11 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
             // The client asks one command at a time, so nothing else is on its way between the
             // commit of an entry and its apply.
             let from = sim.trace_len();
-            until(
-                &mut sim,
-                node,
-                from,
-                |event| matches!(event, TraceEvent::RaftCommit { range, .. } if *range == WRITTEN.0),
-            );
+            let commits = |event: &TraceEvent| match event {
+                TraceEvent::RaftCommit { range, .. } => *range == WRITTEN.0,
+                _ => false,
+            };
+            until(&mut sim, node, from, commits);
             if place == Place::ApplyReads {
                 Some((Refused::Read, table as fn(&Path) -> bool))
             } else {
@@ -368,15 +367,15 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
 
 /// A node whose disk refuses an operation that its flusher, an install's switch or an apply needs
 /// stops with that error, though no client asks it for anything more. Each range that it led has
-/// another leader within the second that a loss of power is given too, each command gets its answer,
-/// and after its next start the node has applied all that the others have (#432, #455, #55).
+/// another leader within the second that a loss of power is given too, and each command gets its
+/// answer. After its next start the node has applied all that the others have (#432, #455, #55).
 ///
 /// The pair is the node as it was, `ApplyFailsAlone` with an engine under `FlusherEndsAlone`. On
 /// the same seeds it goes on. After an apply that failed the range answers nobody, for as long as
 /// nobody writes more: a refused write has ended the log, so the next one of any range stops the
-/// node, and after a refused read not even that does. After an error of the flusher or of an install's switch
-/// the node makes no table any more, and a follower whose install failed so is never brought up to
-/// the others.
+/// node, and after a refused read not even that does. After an error of the flusher or of an
+/// install's switch the node makes no table any more, and a follower whose install failed so is
+/// never brought up to the others.
 // D-294: an error of the flusher or of an apply ends the server.
 #[test]
 fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
@@ -426,9 +425,9 @@ fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
             behind += usize::from(old.applied[0] < old.applied[1]);
         }
         println!(
-            "{place:?}: others led {ranges} ranges after {longest:?} at the latest, {asked} commands; \
-             the node as it was went on for two seconds on {went_on} of 8 seeds, and stayed \
-             behind on {behind}"
+            "{place:?}: others led {ranges} ranges after {longest:?} at the latest, {asked} \
+             commands; the node as it was went on for two seconds on {went_on} of 8 seeds, and \
+             stayed behind on {behind}"
         );
         match place {
             Place::Crash => {}
