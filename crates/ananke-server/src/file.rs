@@ -263,16 +263,20 @@ pub fn read(text: &str) -> Result<NodeFile, Wrong> {
             .as_bool()
             .ok_or_else(|| entry.is_not("true or false"))?,
     };
-    if !insecure_network {
-        let listens = listen.iter().map(|entry| (bound, entry));
-        let others = addresses.iter().map(|(_, addr, entry)| (*addr, *entry));
-        for (addr, entry) in listens.chain(others) {
-            if !addr.ip().is_loopback() {
-                return Err(entry.wrong(format!(
-                    "{addr} is not a local address. Nothing between the nodes is encrypted and nobody \
-                     has to log in. A file that takes that says insecure_network = true"
-                )));
-            }
+    let listens = listen.iter().map(|entry| (bound, entry));
+    let others = addresses.iter().map(|(_, addr, entry)| (*addr, *entry));
+    for (addr, entry) in listens.chain(others) {
+        // Also the one that the node listens on: it tells the others that one, and they answer there.
+        if addr.port() == 0 || addr.ip().to_canonical().is_unspecified() {
+            return Err(entry.wrong(format!(
+                "no other node can reach {addr}. It has to be the address of one machine, with its port"
+            )));
+        }
+        if !insecure_network && !addr.ip().is_loopback() {
+            return Err(entry.wrong(format!(
+                "{addr} is not a local address. Nothing between the nodes is encrypted and nobody has \
+                 to log in. A file that takes that says insecure_network = true"
+            )));
         }
     }
     let log = match top.may("log") {
@@ -444,5 +448,29 @@ mod tests {
         assert!(read(&far).is_err());
         let asked = far.replace("#insecure_network = false", "insecure_network = true");
         assert!(read(&asked).expect("a file").insecure_network);
+    }
+
+    #[test]
+    fn an_address_that_nobody_can_reach_is_refused_on_any_network() {
+        let open = SAMPLE.replace("#insecure_network = false", "insecure_network = true");
+        let wrong = |text: String| match read(&text) {
+            Err(wrong) => wrong.to_string(),
+            Ok(_) => "taken".to_owned(),
+        };
+        for addr in [
+            "0.0.0.0:7102",
+            "[::]:7102",
+            "[::ffff:0.0.0.0]:7102",
+            "10.0.0.2:0",
+        ] {
+            let text = wrong(open.replace("127.0.0.1:7102", addr));
+            assert!(text.contains("no other node can reach"), "{addr}: {text}");
+        }
+        let text = wrong(SAMPLE.replace("127.0.0.1:7102", "127.0.0.1:0"));
+        assert!(text.contains("no other node can reach"), "{text}");
+        let listens = "#listen = \"127.0.0.1:7101\"";
+        assert!(open.contains(listens));
+        let text = wrong(open.replace(listens, "listen = \"0.0.0.0:7101\""));
+        assert!(text.contains("no other node can reach"), "{text}");
     }
 }
