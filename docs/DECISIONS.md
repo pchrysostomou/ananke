@@ -10663,6 +10663,10 @@ D-090's, and the set is forty-seven.
 **Amended by D-235.** Where no client asks a range for a write in time, and the range answers until
 then, the 2 s run from the first write of it that a server heard.
 
+**Amended by D-289.** How many reads of one range may wait on a server is a setting of the server. 38
+stays the number for the clients (point 12). A run of the sharded sweep adds the reads that its bursts
+send, and a check beside the bound asks for their answers.
+
 ---
 
 ## PROPOSED D-077 — Q15's whole-node refusal: every replica refused with its node, the re-seed in a new directory beside the refused one, and a refusal that marks down only the ranges its node held
@@ -27378,6 +27382,10 @@ three runs each, the median, with other slices' builds beside them (load 360 to 
 and the variant 6.3, each on its twenty, into shard 5 at 1981.0 -> 1993.9.
 
 **Amended by D-212.** The store that an operator replaces belongs to a server with a new id.
+
+**Amended by D-289.** In the sharded sweep the bound counts the reads of a run's bursts too, and a check
+beside it names a leader that keeps reads and does not answer them. The long silence that this entry
+leaves open is ananke#448.
 
 ---
 
@@ -52621,14 +52629,16 @@ write counts for the file that is there now, and what the last crash took still 
 orders, and seed 843 is green ([52357492624](https://github.com/pchrysostomou/ananke/actions/runs/52357492624)). The check was
 so before this entry, which only moved a run onto it.
 
-**Two losses that the check could not explain.** The first night of the joined tree was red on two seeds, each of them
-one of ten thousand ([52418267681](https://github.com/pchrysostomou/ananke/actions/runs/52418267681)). In both the disk
-had failed more than once, and what the engine lost it may lose then. The check did not see why:
+**Two losses that the check could not explain.** The first night of the joined tree was red on four seeds
+([52418267681](https://github.com/pchrysostomou/ananke/actions/runs/52418267681)). Two of them are no matter of the
+store (D-289, points 12 and 13). In the other two, each of them one of ten thousand, the disk had failed more than once,
+and what the engine lost it may lose then. The check did not see why:
 - *Seed 4832 of the walks over ranges.* A crash came between the last write of manifest 22 and the event that reports
-  it, and `CURRENT` rotted. The open found 22 whole and used it. The next crash rotted 22 as well, and the open behind
-  it fell back to 21. A table that stood in 22 alone went as an orphan, and record 294 with it. The check knew what a
-  manifest lists from its event alone. Where there is none, it takes the list from the open that used the file now. From
-  then on only a fault on that file excuses an open that cannot read it.
+  it. It rotted `CURRENT`, and segment 16 of the log, so the log was thrown away for its gap (D-022). The open found 22
+  whole and used it. The next crash rotted 22 as well, and the open behind it fell back to 21. A table that stood in 22
+  alone went as an orphan, and record 294 with it. The check knew what a manifest lists from its event alone. Where
+  there is none, it takes the list from the open that used the file now. From then on only a fault on that file excuses
+  an open that cannot read it.
 - *Seed 4318 of the seeks' sweep.* An open fell back to manifest 1, which lists no table. It cut the log at the start of
   segment 10, whose first record had rotted, and began again at record 1 in another segment. The sync of the cut was
   lost. The next crash brought segment 10 back, the log stopped there again, and records 1 to 21 behind it were gone.
@@ -53217,7 +53227,7 @@ SPEC §2.2 names the old layout, and D-027 has a note.
 
 ---
 
-## D-289 — Stage E's exit, and Phase 3's, clause by clause: which test holds each, what the list lacked, and what stays open (SPEC §4, SHARD.md §8, §12; Stage E; follows D-258; amends D-206 and D-278; decided under the owner's delegation)
+## D-289 — Stage E's exit, and Phase 3's, clause by clause: which test holds each, what the list lacked, and what stays open (SPEC §4, SHARD.md §8, §12; Stage E; follows D-258; amends D-076, D-129, D-206 and D-278; decided under the owner's delegation)
 
 **Decided 2026-12-29** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
@@ -53338,6 +53348,37 @@ a second for each of the ninety pairs (52348761553; D-284).
    without the limit is a variant now, `WholeLineBeforeATake`. Under it the test wants no second copy within 12 s and
    no answered write in 35 s, on seed 1457 as it was found and on seed 4, the only one of the first thousand where it
    is so today ([52423161000](https://github.com/pchrysostomou/ananke/actions/runs/52423161000)).
+12. *The bound on the reads that wait was measured before the sweep had bursts of them.* A server takes itself for
+    failed when more than 38 reads of one range wait there unconfirmed (D-076). That is twice the most that any scenario
+    showed on 24 September, and the bursts of the sharded sweep came later (D-131). On seed 8180, the only one of ten
+    thousand, a leader's link to the one follower that could confirm a read was cut for 700 ms, and two bursts sent it
+    27 reads in that time beside the clients'. 42 waited there at the most
+    ([52418267681](https://github.com/pchrysostomou/ananke/actions/runs/52418267681)). Nothing had been left behind: all
+    42 were answered within 34 ms once the link was back.
+
+    A measured bound that trips beyond its tier is not widened (CONTRIBUTING.md), and D-129 refused it for this one,
+    since a wider bound hides a leader that keeps reads it cannot answer. It would have. On the first thousand seeds of
+    the sweep 38 names the two planted faults that it is there for on 479 runs, and with the bursts' reads on top alone
+    347 were left ([52436151387](https://github.com/pchrysostomou/ananke/actions/runs/52436151387)). So 38 stays the
+    number for the clients. How many a server allows is a setting now, and only a run of the sharded sweep gives more:
+    as many more as the reads that its bursts send, which stands in its schedule and is not measured. And a check of the
+    whole run keeps what 38 says (`sim/shard/waiting.rs`). Only the leader of a range may hold more than 38 reads of it,
+    and it has to answer as many together, within 200 ms of each other and 1.7 s after the first that was too many. With
+    it all 479 are named again, and none of the thousand right runs. What it does not name is a leader that holds too
+    many and loses its office before they are due. None of the 479 is one. The two times are twice the longest on the
+    right runs of these seeds: more than 5 reads waited there and were answered 553 times, at most 95 ms apart and at
+    most 812 ms after the sixth read ([52440901286](https://github.com/pchrysostomou/ananke/actions/runs/52440901286)).
+    The most that waited were 26, and 23 on a run without bursts
+    ([52433957967](https://github.com/pchrysostomou/ananke/actions/runs/52433957967)). Two tests hold the check to this,
+    and their rows of the night's table were weighed on two machines
+    ([52439833481](https://github.com/pchrysostomou/ananke/actions/runs/52439833481)).
+13. *The plain form of check 26 knew a split's entry by its apply alone.* A node traces that apply 2 to 6 ms after the
+    split. On seed 273 of whole nodes the first node that split crashed in between and lost its store. Another of the
+    three voters had lost its own before, so nobody could lead the range any more (ananke#44), and nobody applied the
+    entry again. The other two had it in their logs, which is a majority, and the fold said so. The plain form had no
+    term for the entry and counted neither. It takes the term from the log of the node that split now, where no apply is
+    traced. Both forms agree on all of the first thousand seeds
+    ([52436151387](https://github.com/pchrysostomou/ananke/actions/runs/52436151387)).
 
 ### What §12 no longer asks, or asks in other words
 
@@ -53368,6 +53409,10 @@ None of these makes a clause untrue.
 - A node that was called empty can still get a replica that was asked for before, and nothing takes the word back
   (ananke#446). It costs no data.
 - Two checks can fail a correct run in rare orders (ananke#391, ananke#392; D-224).
+- A server that holds more waiting reads of a range than its setting allows takes itself for failed, with all its
+  ranges. The bound was made to find a fault in a test. But a leader whose only follower that could confirm a read is
+  down holds every read for as long as that lasts, so its server stops too (ananke#448). It loses nothing that was
+  written.
 - A lease goes by a clock that need not count the time for which a machine is suspended. So a leader that wakes up can
   answer a read by a lease that ran out while it slept (ananke#356). It was found by reading; the simulator suspends no
   machine.
