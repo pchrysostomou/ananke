@@ -53709,7 +53709,7 @@ reason, read ([52597894020](https://github.com/pchrysostomou/ananke/actions/runs
 - *A node does not start where it has been before:* no key can be read from it.
 - *A copied range has no line in the log,* as it was: the second test fails. *An error in a node's log:* both fail.
 - *The connection of a client that is gone stays open,* as it was: the test of the network waits ten seconds for its end
-  ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889)). In the same run the nodes have 17 to 20 files open after 400 calls.
+  ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889)). In the same run each node has 20 files open after 400 calls.
 - The commands of `docs/RUNNING.md` ran on Linux as they stand there, in one shell (52597146421).
 
 **No seed moves.** Outside of tests it changes the real network and the level of one line of the log, and the simulator uses neither.
