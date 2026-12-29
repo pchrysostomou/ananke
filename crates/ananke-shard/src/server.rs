@@ -9941,8 +9941,7 @@ mod tests {
     /// for another reason. Then all lose power at once, and every write that was acknowledged is
     /// read, whether before the refusals or after them.
     ///
-    /// Where an apply met the refusal, the node goes on until it has to write again. The last of
-    /// the three, alone, has nothing to write before the others are back.
+    /// The last of the three, alone, can have nothing to write before the others are back.
     // D-275: the first write or sync that fails ends the log.
     #[test]
     fn nodes_whose_disks_refuse_a_write_of_the_log_stop_and_keep_what_they_acknowledged() {

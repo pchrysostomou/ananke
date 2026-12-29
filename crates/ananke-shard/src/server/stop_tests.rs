@@ -373,8 +373,8 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
 ///
 /// The pair is the node as it was, `ApplyFailsAlone` with an engine under `FlusherEndsAlone`. On
 /// the same seeds it goes on. After an apply that failed the range answers nobody, for as long as
-/// nobody asks for more: a refused write has ended the log, so the next command stops the node, and
-/// after a refused read not even that does. After an error of the flusher or of an install's switch
+/// nobody writes more: a refused write has ended the log, so the next one of any range stops the
+/// node, and after a refused read not even that does. After an error of the flusher or of an install's switch
 /// the node makes no table any more, and a follower whose install failed so is never brought up to
 /// the others.
 // D-294: an error of the flusher or of an apply ends the server.
@@ -390,7 +390,7 @@ fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
         (Place::Install, Some("the disk refused the creation")),
     ] {
         let (mut longest, mut ranges, mut asked) = (Duration::ZERO, 0, 0);
-        let mut behind = 0;
+        let (mut behind, mut went_on) = (0, 0);
         for seed in 0..8 {
             let of = format!("seed {seed}, {place:?}");
             let right = met(seed, place, false);
@@ -411,19 +411,30 @@ fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
                 continue;
             }
             let old = met(seed, place, true);
-            assert_eq!(old.early, 0, "{of}: {:?}", old.errors);
-            // The next command ends the node whose log has ended (D-275).
-            let later = usize::from(place == Place::ApplyWrites);
-            assert_eq!(old.errors.len(), later, "{of}: {:?}", old.errors);
-            assert!(old.next.is_none() || old.led == 0, "{of}: {:?}", old.next);
+            // A refused write of an apply has ended the log too (D-275), so the next write of any
+            // range ends the node: a client's command at the latest, two seconds later.
+            let writes = place == Place::ApplyWrites;
+            assert!(old.early == 0 || writes, "{of}: {:?}", old.errors);
+            let ends = usize::from(writes);
+            assert_eq!(old.errors.len(), ends, "{of}: {:?}", old.errors);
+            if old.early == 0 {
+                went_on += 1;
+                assert!(old.next.is_none() || old.led == 0, "{of}: {:?}", old.next);
+            }
             assert_eq!(old.tables, 0, "{of}");
             assert_eq!(old.left > 0, place == Place::ApplyReads, "{of}");
             behind += usize::from(old.applied[0] < old.applied[1]);
         }
         println!(
             "{place:?}: others led {ranges} ranges after {longest:?} at the latest, {asked} commands; \
-             the node as it was stayed behind on {behind} of 8 seeds"
+             the node as it was went on for two seconds on {went_on} of 8 seeds, and stayed \
+             behind on {behind}"
         );
+        match place {
+            Place::Crash => {}
+            Place::ApplyWrites => assert!(went_on > 0, "{place:?}"),
+            _ => assert_eq!(went_on, 8, "{place:?}"),
+        }
         assert_eq!(behind == 8, place == Place::Install, "{place:?}: {behind}");
     }
 }
