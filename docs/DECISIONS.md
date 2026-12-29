@@ -53563,4 +53563,52 @@ once its clock goes on: planted, every timer there waits four standstills too lo
 
 ---
 
-_Next entry: D-297. Add one before implementing anything not covered above._
+## D-297 — Reads that no lease answers share the rounds that confirm them, one round at a time (RAFT.md §1; after D-129, D-211, D-231 and D-296)
+
+**Decided 2026-12-29** as step 2 of the program that runs real nodes (D-292).
+
+**What was missing.** Where no lease answers reads (D-296), each read sent a heartbeat of its own to every peer: a hundred
+reads that come together on three servers sent 200 appends.
+
+**Decision.** `RaftConfig::reads_share_rounds`, off by default. Both servers set it where `lease_reads` is off.
+- One round is under way at a time. A read that comes meanwhile waits, and when a majority has answered the round before, one
+  round begins for all that wait. The hundred reads take two rounds and four appends.
+- *No read takes the answer of a round that left before it came.* An acknowledgement carries what the leader's clock read when
+  the append left, and counts for a read only from the read's own reading on. Where the clock still reads what it read when
+  the round under way left, the read waits for a later append all the same.
+- *A round has no state of its own.* It is under way while a read that it was sent for has no majority of the voter sets in
+  force. So a change of the voters and the end of an office leave no round behind. A round whose appends were lost ends with
+  the answers to the next heartbeat.
+- A round is a trace event, `RaftReadRound`, with the number of reads that it is for.
+
+**Found on the way.** At first a read behind a round waited for an append that left one nanosecond later than the read came.
+Where the round before got its majority in that same instant, the next round left at the read's own reading and did not
+confirm it, and the read waited for the heartbeat after that. It was not answered wrongly. The directed test of the hundred
+reads and the cores' schedule 3 both found it (run 52583840031). Now it waits for an append that left later than the round
+under way.
+
+**The known-broken variant** `ReadTakesTheRoundUnderWay` lets a read take the answers to the round under way. A directed test
+shows it: another leader has committed a write, and the read misses it. The random schedules of the cores have four worlds
+with shared rounds. Three of them never caught the variant, on 6,000 schedules in each (run 52586034628): the answer to the
+round has to stay under way while the others elect a leader and commit an entry, and the read has to come before that answer.
+In the fourth, `LATE`, this is one step of a schedule among the others. There the variant serves a stale read on 2,484 of
+6,000 schedules. The correct core was asked for a read behind such an old answer 52,260 times, and none of its 90,000
+schedules in any of the four worlds breaks (run 52590093159).
+
+**No seed moves**, since no run of today has the setting on. The digests are of both pieces together (D-296).
+
+**Rejected.**
+- *A number for each round in the appends and their answers.* They already carry when the append left, by the leader's clock,
+  and that says all that a number would. The messages stay as they are.
+- *Sharing where the lease is on.* A read seldom needs a round there, and every run of today would move.
+- *Waiting a while before a round, so that more reads take it.* A read that comes alone would wait for nothing.
+
+**Tested.** Directed tests of the core (`crates/ananke-raft/tests/lease.rs`) count the rounds and the appends of a hundred
+reads, and ask for reads beside an answer under way and at the very reading at which a round left. The shape of D-296 asserts
+that reads share rounds where the lease is off, and only there. Plants, each failing for its own reason: a round begins though
+one is under way, none begins at the end of a step, a read takes the round that left at its own reading, any answer confirms a
+read, and either server does not say that reads share rounds (runs 52589243986 and 52589825747).
+
+---
+
+_Next entry: D-298. Add one before implementing anything not covered above._
