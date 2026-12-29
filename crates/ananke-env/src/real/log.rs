@@ -133,6 +133,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failure_is_an_error_and_what_a_node_holds_is_told() {
+        let error = String::new();
+        let flusher = TraceEvent::FlusherFailed { error };
+        assert_eq!(level(&flusher), Level::ERROR);
+        let (ranges, departed) = (Vec::new(), Vec::new());
+        let restated = TraceEvent::RangesRestated {
+            ranges,
+            run: 1,
+            departed,
+        };
+        assert_eq!(level(&restated), Level::INFO);
+        assert_eq!(
+            level(&TraceEvent::RangeReplicaCreated { range: 7 }),
+            Level::DEBUG
+        );
+    }
+
+    #[test]
     fn a_time_is_written_as_the_calendar_has_it() {
         for (seconds, text) in [
             (0, "1970-01-01T00:00:00.007Z"),

@@ -51,11 +51,16 @@ impl Node {
         self.dir.path().join(name)
     }
 
-    /// Writes the file of node 1: `first`, then what a file has to say, with no ballast.
+    /// Writes the file of node 1: `first`, then what a file has to say. There is no ballast unless `first`
+    /// asks for one.
     fn file(&self, first: &str, nodes: &[SocketAddr]) {
         let data = self.at("data");
-        let mut text =
-            format!("{first}\nballast_mib = 0\nid = 1\ndata = {data:?}\n[cluster.nodes]\n");
+        let none = if first.contains("ballast_mib") {
+            ""
+        } else {
+            "ballast_mib = 0\n"
+        };
+        let mut text = format!("{first}\n{none}id = 1\ndata = {data:?}\n[cluster.nodes]\n");
         for (at, addr) in nodes.iter().enumerate() {
             text += &format!("{} = \"{addr}\"\n", at + 1);
         }
@@ -72,10 +77,11 @@ impl Node {
             .expect("started")
     }
 
-    /// Starts the node and waits until its log has `line`.
+    /// Starts the node and waits until its log has `line` once more than before.
     fn run_until(&mut self, line: &str) {
+        let before = self.log().matches(line).count();
         self.child = Some(self.start());
-        wait(line, || self.log().contains(line));
+        wait(line, || self.log().matches(line).count() > before);
     }
 
     fn kill(&mut self) {
@@ -111,15 +117,16 @@ impl Node {
     }
 }
 
-/// Asks `done` until it says yes. A minute is far more than any of it takes.
+/// Asks `done` until it says yes. A minute is far more than any of it takes. `done` can run an environment
+/// of its own, so it is not asked inside of one.
 fn wait(what: &str, mut done: impl FnMut() -> bool) {
-    RealEnv::run(|env| async move {
-        let last = env.clock().now() + Duration::from_secs(60);
-        while !done() {
-            assert!(env.clock().now() < last, "{what}: not within a minute");
-            env.clock().sleep(Duration::from_millis(20)).await;
+    for _ in 0..3_000 {
+        if done() {
+            return;
         }
-    });
+        RealEnv::run(|env| async move { env.clock().sleep(Duration::from_millis(20)).await });
+    }
+    panic!("{what}: not within a minute");
 }
 
 fn write(path: &Path, text: String) {
@@ -129,6 +136,14 @@ fn write(path: &Path, text: String) {
         file.write_at(0, Bytes::from(text)).await
     })
     .expect("written");
+}
+
+fn size(path: &Path) -> u64 {
+    RealEnv::run(|env| async move {
+        let file = env.fs().open(path, OpenOptions::new().read(true)).await?;
+        file.size().await
+    })
+    .expect("a size")
 }
 
 async fn text(env: &RealEnv, path: &Path) -> String {
@@ -192,11 +207,44 @@ fn a_store_that_another_cluster_founded_is_refused() {
     node.file("", &moved);
     node.has_to_end_with(14, &["founded with another configuration"]);
     node.file("", &node.ports);
-    assert_eq!(node.log().matches(OPENED).count(), 1, "{}", node.log());
-    node.child = Some(node.start());
-    wait("a start with the first file", || {
+    let log = node.log();
+    let failed = |line: &str| line.contains(" ERROR ") && line.contains("RaftServerFailed");
+    assert!(log.lines().any(failed), "{log}");
+    assert_eq!(log.matches(OPENED).count(), 1, "{log}");
+    node.run_until(OPENED);
+}
+
+/// Where there is no room for a ballast the node goes on without one, since its operator may have just
+/// deleted it to get the room.
+#[test]
+fn a_ballast_is_made_where_there_is_room_for_it() {
+    let mut node = Node::new();
+    node.file("ballast_mib = 2", &node.ports);
+    node.run_until(OPENED);
+    assert_eq!(size(&node.at("data/ballast")), 2 << 20);
+    node.kill();
+    // Twice what is free above min_free_mib, so that it does not matter what else writes meanwhile.
+    let data = node.at("data");
+    let free = RealEnv::run(|env| async move { env.fs().free(&data).await }).expect("told") >> 20;
+    let ballast = free.min(1 << 20);
+    let least = free - ballast / 2;
+    let first = format!("ballast_mib = {ballast}\nmin_free_mib = {least}");
+    node.file(&first, &node.ports);
+    node.run_until("there is no room for a ballast");
+    wait("the node goes on", || {
         node.log().matches(OPENED).count() == 2
     });
+    assert_eq!(size(&node.at("data/ballast")), 2 << 20);
+}
+
+#[test]
+fn a_network_that_is_not_local_is_told_at_each_start() {
+    let mut node = Node::new();
+    node.file("insecure_network = true", &node.ports);
+    for _ in 0..2 {
+        node.run_until("WARN  insecure_network is on");
+        node.kill();
+    }
 }
 
 #[test]
