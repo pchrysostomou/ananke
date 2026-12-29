@@ -363,6 +363,13 @@ pub enum Variant {
     /// has committed a write since.
     // D-297: a read is told apart from every append that left before it came.
     HeartbeatAtTheReadsReadingCounts,
+    /// Where reads share rounds, an append carries what the clock reads when it leaves, and not what
+    /// the core gave the latest read: the core puts nothing there, or a server puts its clock over
+    /// it. The round that begins for a read leaves at the very reading at which the read came, so
+    /// its answers do not confirm it. The read waits for the next heartbeat, and a clock that stands
+    /// still sends none. No answer is wrong.
+    // D-297: every append says what the core gave the latest read.
+    ReadMissesItsOwnRound,
 }
 
 impl Variant {
@@ -417,6 +424,7 @@ impl Variant {
         Variant::ChangeBeforeFirstApply,
         Variant::ReadTakesTheRoundUnderWay,
         Variant::HeartbeatAtTheReadsReadingCounts,
+        Variant::ReadMissesItsOwnRound,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -472,6 +480,7 @@ impl Variant {
             Variant::ChangeBeforeFirstApply => 1 << 43,
             Variant::ReadTakesTheRoundUnderWay => 1 << 44,
             Variant::HeartbeatAtTheReadsReadingCounts => 1 << 45,
+            Variant::ReadMissesItsOwnRound => 1 << 46,
         }
     }
 }
@@ -3938,13 +3947,18 @@ impl Raft {
     /// Every append is built here and carries [`Raft::floor`] as the time at which it was sent. The
     /// server puts its clock's reading there on the way out, where that is later.
     fn replicate(&mut self, to: ServerId, heartbeat: bool) {
+        let has = |variant| self.config.variants.contains(variant);
         // D-297: this append leaves after every read that has come.
-        let sent = self.floor;
+        let sent = if has(Variant::ReadMissesItsOwnRound) {
+            0
+        } else {
+            self.floor
+        };
+        let at_once = has(Variant::ReseededToldAtOnce);
         let last = self.last_index();
         let commit = self.commit;
         let term = self.term;
         let (max_batch, max_inflight) = (self.config.max_batch, self.config.max_inflight);
-        let at_once = self.config.variants.contains(Variant::ReseededToldAtOnce);
         let Some(progress) = self.progress.get(&to) else {
             return;
         };

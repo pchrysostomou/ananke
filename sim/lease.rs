@@ -36,6 +36,9 @@
 //!    a leader, which answers a write. Then the old one goes on, a client reads there, and the late
 //!    answer comes. The clock reads what it read when the heartbeat left, and all the same that
 //!    answer must not confirm the read (D-297).
+//! 9. **[`read_by_its_round`].** No lease answers reads, and nothing goes wrong. A client reads at the
+//!    leader. The round that begins for the read leaves at the reading at which the read came, and
+//!    its answers must confirm the read all the same (D-297).
 //!
 //! A message takes one to five milliseconds, and none is lost but at a cut. The disks take no
 //! time, but for the slow write of shape 4, so a server that restarts is back long before its
@@ -207,6 +210,49 @@ impl Report {
         let begins =
             |record: &&TraceRecord| matches!(record.event, TraceEvent::RaftReadRound { .. });
         records.filter(begins).count()
+    }
+
+    /// Whether each read that the old leader served by a round since the shape began was confirmed
+    /// by the round that had begun for it: it is served within the time that two messages take. The
+    /// next heartbeat leaves later than that.
+    ///
+    /// # Errors
+    ///
+    /// The first read that waited longer, or that no round served any, with the seed.
+    // D-297
+    pub fn reads_by_their_rounds(&self) -> Result<(), String> {
+        let (seed, there) = (self.checked.seed, (self.old, self.range));
+        let (mut began, mut served) = (None, 0);
+        for record in self.shape() {
+            match record.event {
+                TraceEvent::RaftReadRound { server, range, .. } if (server, range) == there => {
+                    began = Some(record.at);
+                }
+                TraceEvent::RaftRead {
+                    server,
+                    range,
+                    lease: false,
+                    ..
+                } if (server, range) == there => {
+                    let Some(began) = began else {
+                        return Err(format!("seed {seed}: a read is served and no round began"));
+                    };
+                    let took = record.at - began;
+                    if took > DELIVERED * 2 {
+                        return Err(format!(
+                            "seed {seed}: a read misses its own round: it is served {took:?} after \
+                             the round began"
+                        ));
+                    }
+                    served += 1;
+                }
+                _ => {}
+            }
+        }
+        if served == 0 {
+            return Err(format!("seed {seed}: no read is served by a round"));
+        }
+        Ok(())
     }
 
     /// How many answers to an append of an earlier term the voter sent the old leader since the
@@ -992,6 +1038,20 @@ pub fn stood_still_after_a_heartbeat(cluster: Cluster, seed: u64, variant: Varia
     stage.heal(cut);
     stage.sim.release_frames(answers, leader);
     stage.sim.run_for(CUT);
+    stage.read_there();
+    stage.end()
+}
+
+/// Shape 9: a read at a leader that hears from everybody, where no lease answers it.
+/// [`Report::reads_by_their_rounds`] says whether its own round confirmed it.
+///
+/// # Panics
+///
+/// If a step of the shape does not happen. The message names the seed.
+// D-297
+#[must_use]
+pub fn read_by_its_round(cluster: Cluster, seed: u64, variant: Variant) -> Report {
+    let mut stage = Stage::reading(cluster, seed, variant.into(), false);
     stage.read_there();
     stage.end()
 }

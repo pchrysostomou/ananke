@@ -1,8 +1,9 @@
-//! The eight shapes of `sim/lease.rs`, on one group and on the node. In four of them a hand-over, a
+//! The nine shapes of `sim/lease.rs`, on one group and on the node. In four of them a hand-over, a
 //! restart or a late loop can lift the promise that a leader's lease rests on, or cut it short.
-//! In two a leader gets an answer to an append of an earlier office (RAFT.md §1, D-215). In the
-//! last two its clock stops with its machine (D-296, D-297). On each seed the correct system passes every
-//! check, and the system without the rule runs beside it.
+//! In two a leader gets an answer to an append of an earlier office (RAFT.md §1, D-215). In two its
+//! clock stops with its machine (D-296, D-297). In the last one nothing goes wrong, and a read is
+//! answered without a lease (D-297). On each seed the correct system passes every check, and the
+//! system without the rule runs beside it.
 
 use std::sync::Mutex;
 
@@ -469,4 +470,48 @@ fn a_read_confirmed_by_a_heartbeat_from_before_a_standstill_is_caught() {
 #[test]
 fn a_read_confirmed_by_a_heartbeat_from_before_a_standstill_is_caught_on_the_node() {
     read_behind_a_heartbeat_from_before_a_standstill(Cluster::Node);
+}
+
+/// Nothing goes wrong, and no lease answers reads. A client reads at the leader, and the round that
+/// begins for the read leaves at the reading at which the read came. What its appends carry says all
+/// the same that they left after the read, so their answers confirm it. If they carried the clock's
+/// reading alone, the read would wait for the next heartbeat. It would get the right answer, so no
+/// other check says a word.
+fn read_at_a_leader_without_a_lease(cluster: Cluster) {
+    let judged = Mutex::new(Judged::default());
+    let runs = sweep(seeds(), |seed| {
+        let run = |variant| lease::read_by_its_round(cluster, seed, variant);
+        let correct = run(Variant::Correct);
+        let late = run(Variant::ReadMissesItsOwnRound);
+        (
+            [
+                checked("read-by-its-round", &correct, &judged),
+                correct.reads_by_their_rounds(),
+                late.check(),
+            ],
+            VariantOutcome::reported(late.reads_by_their_rounds()),
+        )
+    });
+    print_judged("read-by-its-round", cluster, judged);
+    let (correct, caught): (Vec<_>, Vec<_>) = runs.into_iter().unzip();
+    verdict(&correct.concat()).unwrap();
+    let of = caught.len();
+    let caught = violations(&caught);
+    say("a read misses its own round", cluster, &caught, of);
+    assert!(!caught.is_empty());
+    for why in caught {
+        assert!(why.contains(": a read misses its own round: "), "{why}");
+    }
+}
+
+// D-297
+#[test]
+fn a_read_that_misses_its_own_round_is_caught() {
+    read_at_a_leader_without_a_lease(Cluster::OneGroup);
+}
+
+// D-297
+#[test]
+fn a_read_that_misses_its_own_round_is_caught_on_the_node() {
+    read_at_a_leader_without_a_lease(Cluster::Node);
 }
