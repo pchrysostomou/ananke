@@ -2138,7 +2138,11 @@ only when its consequence lands.
     descriptor before `s` is `[x, y)` at g, `Live`: P's value at `s` is `[x, k)` at g +
     1 with P's voters, and R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with
     the voters of P's plain configuration in force at `s`, floor index `s` and floor
-    term 1 (Q20). A split that takes effect where P is merging or frozen is a violation,
+    term 1 (Q20). The clause on R is asked at the first apply by a voter of that
+    configuration, for no other node makes R (Q23), and a node without a vote can be the
+    first to apply the split: R's creation has to be traced by then. A split that only
+    nodes without a vote have applied when the run ends is counted, and its R is not
+    judged (D-284). A split that takes effect where P is merging or frozen is a violation,
     whatever it leaves: only the merge's own entries take effect there (§6). One that
     its apply refuses there is right. At a merge of R into L at `m`: L was in the
     attempt that the merge names, and L's value at `m` is `[L's start, R's end at f)` at
@@ -2181,7 +2185,10 @@ only when its consequence lands.
     gap that descriptors stated past the latest values hold wholly waits, and so does an
     overlap with a range that was stated clear of it. Either is over once the spans are
     right and what was stated is traced, and is a violation where the whole run ends
-    before that (D-224). Incremental: an interval map.
+    before that (D-224). The right half of a split that only nodes without a vote have
+    applied is nowhere yet, as check 18 reads it: its span is no gap until a voter
+    applies the split. A run that ends at rest leaves no such split (D-284). Incremental:
+    an interval map.
 20. **A placeholder votes once** (a rule fold, Q22). Fold `RangeReplicaCreated`,
     `RangePromised`, `RangeCreated`, `RangesRestated`, `RangeRemoved`, `RaftRefused`,
     `RaftRecovered`, `RaftTerm` and `RaftVote`. Node `n` holds a replica of R from a
@@ -4119,6 +4126,8 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
   premerge and the nightly on the counts its cost allows at each; the counts and the
   measured cost per seed are recorded in the rebalancer's entry beside the premerge
   figure. If its cost allows no seed in CI, that goes to the owner.
+  Measured: a seed under faults takes up to 8 minutes of one core and 9.52 GB, so CI has
+  one, a merge two, the night thirteen and the gate none, each alone on its machine (D-284).
 - Measured before asserted (Q39): the subsume bound; the balance bound, set from the
   worst gap measured on the correct system plus a margin (Q30); the move counts and
   convergence that fix Q42's parameters.

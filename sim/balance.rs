@@ -30,6 +30,7 @@ pub mod office;
 mod planned;
 pub mod reread;
 pub mod rounds;
+pub mod thousand;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;

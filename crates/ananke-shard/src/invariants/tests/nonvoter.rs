@@ -5,7 +5,12 @@
 use super::*;
 
 /// Server 1 appends a configuration entry of range 2, joint where `incoming` names somebody.
-fn appended(index: u64, hash: u64, voters: &[u64], incoming: &[u64]) -> [TraceRecord; 2] {
+pub(super) fn appended(
+    index: u64,
+    hash: u64,
+    voters: &[u64],
+    incoming: &[u64],
+) -> [TraceRecord; 2] {
     let (server, range) = (1, 2);
     [
         TraceEvent::RaftAppend {

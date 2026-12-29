@@ -538,7 +538,7 @@ pub fn departures<'a>(run: &str, departed: impl Iterator<Item = &'a Departed>) -
 }
 
 /// [`raft_checker`]'s checks, folded over `records`.
-fn raft_checks(records: &[TraceRecord]) -> Checker {
+pub(crate) fn raft_checks(records: &[TraceRecord]) -> Checker {
     crate::answers::judged(raft_checker(), records)
 }
 

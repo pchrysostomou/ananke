@@ -122,7 +122,7 @@ fn traced(after: &RangeState) -> Vec<TraceRecord> {
 }
 
 /// [`judged`], for check 18 alone.
-fn lineage(records: &[TraceRecord], words: Option<&str>) {
+pub(super) fn lineage(records: &[TraceRecord], words: Option<&str>) {
     let mut checker = Checker::new(true);
     for (at, record) in records.iter().enumerate() {
         checker.push(record);
@@ -140,7 +140,7 @@ fn lineage(records: &[TraceRecord], words: Option<&str>) {
 
 /// What check 18 says of a run that ends after `records`: that it passes, with so many statements
 /// and changes above a cut change of the state, or a violation with these words.
-fn ends(records: &[TraceRecord], end: Result<usize, &str>) {
+pub(super) fn ends(records: &[TraceRecord], end: Result<usize, &str>) {
     let checker = folded(records);
     let verdict = checker.ended_of(Fold::SplitLineage);
     match end {

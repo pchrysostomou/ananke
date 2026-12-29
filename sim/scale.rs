@@ -16,9 +16,10 @@ use std::time::Duration;
 
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{Environment, Instant, Payload, RangeState, TraceEvent};
+use ananke_raft::apply::Command;
 use ananke_raft::core::Variants;
 use ananke_raft::types::ServerId;
-use ananke_shard::client::Cache;
+use ananke_shard::client::{Cache, CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
@@ -335,8 +336,13 @@ pub struct SentFrame {
     pub heartbeats: usize,
     /// The answers to appends in it.
     pub answers: usize,
-    /// The kinds of its other messages, and `none` where it is no frame of Raft messages.
+    /// The kinds of its other messages. Where it is no frame of Raft messages, what
+    /// [`SentFrame::asked`] says, or `none` where nobody can name it.
     pub others: Vec<&'static str>,
+    /// What it asks, or answers, where it is a message that one node's own task sends another node
+    /// in the clients' protocol. It is no frame of any range.
+    // D-284
+    pub asked: Option<&'static str>,
     /// Its length on the wire.
     pub bytes: usize,
 }
@@ -356,12 +362,63 @@ fn messages_in(payload: &Payload) -> Vec<(u64, &'static str)> {
     }
 }
 
+/// What the rebalancer of range 0's leader asks every node, round after round (SHARD.md §9).
+const NODE_SUMMARY: &str = "summary of a node";
+/// What a node asks after a replica that hears from no leader: whether its range still counts it.
+const SILENT_REPLICA: &str = "read of a silent replica";
+
+impl SentFrame {
+    /// Whether it is a question that goes on in a cluster at rest, or the answer to one. The nodes'
+    /// own tasks ask it, and no range sends it, so it does not count for the rule on the ranges'
+    /// frames ([`one_frame_a_tick`]). Any other request says that something still moves.
+    // D-284
+    #[must_use]
+    pub fn is_asked_at_rest(&self) -> bool {
+        matches!(self.asked, Some(NODE_SUMMARY | SILENT_REPLICA))
+    }
+}
+
+/// What `payload` asks, if it is a message of the clients' protocol (SHARD.md §4). The nodes speak
+/// it to each other too: a node's own tasks ask the meta range and other nodes so. An answer is
+/// named by the request that it answers. `asked` holds the requests so far, each by its client and
+/// its number. A lean trace keeps the bytes of such a message.
+// D-284
+fn asked_in(
+    payload: &Payload,
+    asked: &mut BTreeMap<(u64, u64), &'static str>,
+) -> Option<&'static str> {
+    let bytes = payload.whole("the reader of the nodes' requests").ok()?;
+    if !is_ranged(bytes) {
+        return None;
+    }
+    if let Ok(answer) = RangedResponse::decode(bytes.clone()) {
+        let of = (answer.response.client, answer.response.seq);
+        return Some(asked.get(&of).copied().unwrap_or("answer to nobody"));
+    }
+    let (request, what) = if let Ok(read) = CollectionRead::decode(bytes.clone()) {
+        (read.request, SILENT_REPLICA)
+    } else {
+        let request = RangedRequest::decode(bytes.clone()).ok()?.request;
+        let what = match request.command {
+            Command::NodeSummary => NODE_SUMMARY,
+            Command::Lookup { .. } | Command::LookupNode { .. } => "lookup",
+            Command::MetaUpdate { .. } => "update of meta",
+            Command::Refill { .. } => "block of ids",
+            _ => "command",
+        };
+        (request, what)
+    };
+    asked.insert((request.client, request.seq), what);
+    Some(what)
+}
+
 /// The frames that the nodes sent each other in `window`, its first instant with it and its last
 /// one without, in the trace's order. A whole trace and a lean one give the same.
 #[must_use]
 pub fn frames_in(records: &[TraceRecord], window: (Instant, Instant)) -> Vec<SentFrame> {
     let mut frames: Vec<SentFrame> = Vec::new();
     let mut under_way = BTreeMap::new();
+    let mut requests = BTreeMap::new();
     for record in records {
         let (id, from, to, payload) = match &record.event {
             TraceEvent::MessageSent {
@@ -382,6 +439,7 @@ pub fn frames_in(records: &[TraceRecord], window: (Instant, Instant)) -> Vec<Sen
         let (Some(from), Some(to)) = (server_of(*from), server_of(*to)) else {
             continue;
         };
+        let asked = asked_in(payload, &mut requests);
         if record.at < window.0 || record.at >= window.1 {
             continue;
         }
@@ -393,11 +451,12 @@ pub fn frames_in(records: &[TraceRecord], window: (Instant, Instant)) -> Vec<Sen
             heartbeats: 0,
             answers: 0,
             others: Vec::new(),
+            asked,
             bytes: payload.wire_len(),
         };
         let messages = messages_in(payload);
         if messages.is_empty() {
-            frame.others.push("none");
+            frame.others.push(asked.unwrap_or("none"));
         }
         for (_, kind) in messages {
             match kind {

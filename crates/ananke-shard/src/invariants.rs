@@ -65,7 +65,7 @@
 //!
 //! **Check 18**, two folds: [`IdsUnique`], the range-id clause over `RangeIdsLeased`
 //! (D-099), and [`SplitLineage`], the split clause at each split's first
-//! apply, which also holds a right half to a block granted to the node that led its
+//! apply, and of its right half at the first by a voter (D-284), which also holds a right half to a block granted to the node that led its
 //! parent (D-100), under the run that node took office in, which each start
 //! states on its `RangesRestated` (PROPOSED D-137). The split clause reads P's configuration in force at the
 //! split's index from a history of the configurations each range committed, which a
@@ -2935,8 +2935,9 @@ impl IdsUnique {
 
 /// Check 18's split clause (SHARD.md §8; §5), at the first apply of each split: with
 /// P's descriptor before `s` `[x, y)` at g, P's value at `s` is `[x, k)` at g + 1 with
-/// P's voters; R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with the voters
-/// of P's plain configuration in force at `s`, floor index `s` and floor term 1 (Q20);
+/// P's voters; at the first apply by a voter of P's plain configuration in force at `s`, R's
+/// `RangeCreated { cause: split }` is `[k, y)` at g + 1 with the voters
+/// of that configuration, floor index `s` and floor term 1 (Q20);
 /// R is fresh — nothing had taken R's id before that split's first `RangeSplit`, and what a
 /// node had of R before it can come of that split (`Early`) — and R lies in a block a
 /// `RangeIdsLeased` traced before it
@@ -2956,6 +2957,12 @@ impl IdsUnique {
 ///
 /// **The configuration in force at `s`** is the latest at or below `s` that the range
 /// committed (`Configurations`).
+///
+/// **Only a voter makes the right half** (§5, Q23). A node without a vote, which a move has just
+/// brought in as a learner, applies the split and makes nothing, and it can be the first to apply
+/// it. So the right half is asked after when the first voter has applied the split, and it has to
+/// be traced by then. Where a run ends before that, nobody can say what the right half is: the
+/// split is counted ([`Checker::splits_without_a_voter`]) and its right half is not judged.
 ///
 /// **A change on top of one that no replica has traced waits.** A leader whose node crashed
 /// between a durable apply and its trace splits or moves the range again from what it
@@ -2980,6 +2987,7 @@ impl IdsUnique {
 // D-106: check 18's configuration history keyed on the configuration in force.
 // D-224: a change that waits for the one before it.
 // D-256: a merge, a change of the state alone, and the wait for one.
+// D-284: the right half at the first apply by a voter.
 #[derive(Clone, Debug, Default)]
 pub struct SplitLineage {
     /// The configurations of each range, which check 8's clause on a node that is no voter
@@ -3005,6 +3013,10 @@ pub struct SplitLineage {
     /// Splits whose values await the first `RaftApply` of (parent, index), which
     /// carries the split entry's term: (parent, index) to the right half.
     pending: Map<(u64, u64), u64>,
+    /// The nodes that have applied each split, (parent, index), whose right half is still to be
+    /// judged.
+    // D-284
+    appliers: Map<(u64, u64), Vec<u64>>,
     /// The first `RangeMerged` of each (left range, index).
     // D-256
     merges: Map<(u64, u64), Merged>,
@@ -3118,7 +3130,6 @@ impl Change {
 #[derive(Clone, Debug)]
 enum ChangeOf {
     Split {
-        right: u64,
         key: Bytes,
     },
     Configuration(Candidate),
@@ -3197,12 +3208,69 @@ impl SplitLineage {
         if self.known_below(&change, descriptors) {
             self.judge_known(change, descriptors);
         } else {
-            let mut now = self.clone();
-            now.judge(&change, descriptors);
-            change.at_once = now.violation;
+            change.at_once = self.fault_now(&change, descriptors);
             self.waiting.push(change);
             self.waited += 1;
         }
+    }
+
+    /// The violation that `change` is by what has been traced so far.
+    // D-224
+    fn fault_now(&self, change: &Change, descriptors: &Descriptors) -> Option<String> {
+        let mut now = self.clone();
+        now.judge(change, descriptors);
+        now.violation
+    }
+
+    /// `node` has applied the split of `parent` at `index`, and it is not the first one. Where the
+    /// split itself still waits, its right half waits with it.
+    // D-284
+    fn applied_again(&mut self, node: u64, parent: u64, index: u64, descriptors: &Descriptors) {
+        let Some(appliers) = self.appliers.get_mut(&(parent, index)) else {
+            return;
+        };
+        appliers.push(node);
+        let is_the_split = |change: &Change| {
+            let is_split = matches!(change.what, ChangeOf::Split { .. });
+            is_split && (change.range, change.index) == (parent, index)
+        };
+        let Some(at) = self.waiting.iter().position(is_the_split) else {
+            self.check_right_half(parent, index, descriptors);
+            return;
+        };
+        if self.waiting[at].at_once.is_none() {
+            self.waiting[at].at_once = self.fault_now(&self.waiting[at], descriptors);
+        }
+    }
+
+    /// Whether a voter of `parent`'s configuration in force at `index` is among the nodes that
+    /// have applied its split there.
+    // D-284
+    fn a_voter_applied(&self, parent: u64, index: u64) -> bool {
+        let appliers = self.appliers.get(&(parent, index));
+        (self.history.at(parent, index).zip(appliers))
+            .is_some_and(|(held, nodes)| nodes.iter().any(|node| held.has_voter(*node)))
+    }
+
+    /// The splits, (parent, index), that only nodes without a vote have applied.
+    // D-284
+    fn without_a_voter(&self) -> impl Iterator<Item = &(u64, u64)> {
+        let splits = self.appliers.keys();
+        splits.filter(|(parent, index)| !self.a_voter_applied(*parent, *index))
+    }
+
+    /// The spans of the right halves that these splits leave, in order. No node has any of them
+    /// yet, and check 19 reads them as no gap.
+    // D-284
+    fn still_to_be_made(&self, descriptors: &Descriptors) -> Vec<(Bytes, Bytes)> {
+        let span = |split: &(u64, u64)| {
+            let (_, key) = self.splits.get(split)?;
+            let before = descriptors.before(split.0, split.1)?;
+            Some((key.clone(), before.end.clone()))
+        };
+        let mut spans: Vec<_> = self.without_a_voter().filter_map(span).collect();
+        spans.sort();
+        spans
     }
 
     /// Judges a change whose start the trace says. The one thing that can still be unknown is the
@@ -3228,9 +3296,7 @@ impl SplitLineage {
             ChangeOf::SplitFrom => {
                 self.split_a_live_range(range, index, descriptors);
             }
-            ChangeOf::Split { right, key } => {
-                self.check_values(range, index, *right, key, descriptors);
-            }
+            ChangeOf::Split { key } => self.check_values(range, index, key, descriptors),
             ChangeOf::Configuration(configuration) => {
                 self.check_configuration(range, index, configuration, descriptors);
             }
@@ -3456,6 +3522,7 @@ impl SplitLineage {
                 }
             }
             TraceEvent::RaftApply {
+                server,
                 range,
                 index,
                 entry_term,
@@ -3474,6 +3541,8 @@ impl SplitLineage {
                 }
                 self.landed(range, descriptors);
                 let Some(right) = self.pending.remove(&(range, index)) else {
+                    // D-284
+                    self.applied_again(*server, range, index, descriptors);
                     // D-256
                     let what = if self.merging.remove(&(range, index)) {
                         (self.merges.get(&(range, index)).copied()).map(ChangeOf::Merge)
@@ -3504,10 +3573,9 @@ impl SplitLineage {
                 let Some((_, key)) = self.splits.get(&(range, index)) else {
                     return;
                 };
-                let what = ChangeOf::Split {
-                    right,
-                    key: key.clone(),
-                };
+                let what = ChangeOf::Split { key: key.clone() };
+                // D-284
+                self.appliers.insert((range, index), vec![*server]);
                 let change = Change::of(node, range, index, what, descriptors);
                 self.judge_or_wait(change, descriptors);
                 self.check_id(range, index, right, *entry_term, ids);
@@ -3530,16 +3598,10 @@ impl SplitLineage {
         false
     }
 
-    /// The values a split leaves, checked at its first apply (SHARD.md §8, check 18), or
-    /// once the change below it is traced (D-224).
-    fn check_values(
-        &mut self,
-        parent: u64,
-        index: u64,
-        right: u64,
-        key: &Bytes,
-        descriptors: &Descriptors,
-    ) {
+    /// The value a split leaves its range, checked at its first apply (SHARD.md §8, check 18), or
+    /// once the change below it is traced (D-224). Then its right half, where a voter has applied
+    /// it.
+    fn check_values(&mut self, parent: u64, index: u64, key: &Bytes, descriptors: &Descriptors) {
         let Some(before) = descriptors.before(parent, index).cloned() else {
             self.fail(format!(
                 "range {parent} split at index {index} with no descriptor in force before it"
@@ -3570,12 +3632,28 @@ impl SplitLineage {
             ));
             return;
         }
-        let in_force = self.history.at(parent, index).filter(|held| !held.joint);
-        let Some(voters) = in_force.map(|held| held.voters.clone()) else {
+        if (self.history.at(parent, index)).is_none_or(|held| held.joint) {
             self.fail(format!(
                 "range {parent}'s split at index {index} took effect with no plain \
                  configuration in force at or below it (Q23)"
             ));
+            return;
+        }
+        self.check_right_half(parent, index, descriptors);
+    }
+
+    /// The right half that a split leaves, asked once a voter of the parent has applied the split:
+    /// no other node makes it (SHARD.md §5, Q23).
+    // D-284
+    fn check_right_half(&mut self, parent: u64, index: u64, descriptors: &Descriptors) {
+        if !self.a_voter_applied(parent, index) {
+            return;
+        }
+        self.appliers.remove(&(parent, index));
+        let voters = (self.history.at(parent, index)).map(|held| held.voters.clone());
+        let split = self.splits.get(&(parent, index)).cloned();
+        let before = descriptors.before(parent, index);
+        let (Some(voters), Some((right, key)), Some(before)) = (voters, split, before) else {
             return;
         };
         let Some(created) = descriptors.at(right, index).cloned() else {
@@ -3586,7 +3664,7 @@ impl SplitLineage {
             return;
         };
         let expected_right = Held {
-            start: key.clone(),
+            start: key,
             end: before.end.clone(),
             generation: before.generation + 1,
             voters,
@@ -4183,10 +4261,9 @@ impl ClientRefreshes {
 /// never sees R beside the parent it came from, and the gap clause, asked at the apply,
 /// never sees P shrunk without R. A replica that is not such a voter traces P's shrunk
 /// descriptor and the `RaftApply` with no creation of R (`ServerApplier::split`), and
-/// where it applies the split before any voter has traced R, the gap clause sees R's
-/// span as a gap there on the correct system. Only a learner replaying the split takes
-/// that path (D-107), and no scenario of Stage C drives splits with learners; how
-/// Stage D's non-voters are read is a question for the owner (PROPOSED D-140).
+/// where it applies the split before any voter does, no node has R yet. Only a learner
+/// replaying the split takes that path (D-107). So R's span is no gap until a voter applies the
+/// split (D-284), and then it is one if that voter has traced no creation of R.
 /// Incremental: the latest spans by range, recomputed against the keyspace only where
 /// one changes.
 ///
@@ -4200,6 +4277,7 @@ impl ClientRefreshes {
 /// violation ([`Tiling::ended`]).
 // PROPOSED(D-140): check 19 (the owner's ruling on D-093).
 // D-224: what waits for a value that is only stated.
+// D-284: a right half that no voter has come to make.
 #[derive(Clone, Debug, Default)]
 pub struct Tiling {
     /// The keyspace, as disjoint and non-adjacent intervals keyed by start.
@@ -4274,7 +4352,12 @@ struct Overlapped {
 
 impl Tiling {
     /// Folds one record against check 7's map as it stands.
-    pub fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors) {
+    pub fn push(
+        &mut self,
+        record: &TraceRecord,
+        descriptors: &Descriptors,
+        lineage: &SplitLineage,
+    ) {
         if self.violation.is_some() {
             return;
         }
@@ -4331,6 +4414,13 @@ impl Tiling {
                     self.bare.clear();
                     return;
                 }
+                // D-284
+                let to_be_made = lineage.still_to_be_made(descriptors);
+                let to_be_made: Vec<_> =
+                    to_be_made.iter().map(|(start, end)| (start, end)).collect();
+                let gaps = (gaps.iter())
+                    .flat_map(|(start, end)| uncovered(start, end, &to_be_made))
+                    .collect::<Vec<_>>();
                 let stated: Vec<_> = descriptors.stated_past_the_latest().collect();
                 let spans = in_order(stated.iter().map(|(_, statement)| &statement.held));
                 for (start, end) in gaps {
@@ -5099,7 +5189,7 @@ impl Checker {
         self.lineage.push(record, &self.descriptors, &self.ids);
         self.nonvoters.push(record, &self.lineage.history);
         self.placeholders.push(record);
-        self.tiling.push(record, &self.descriptors);
+        self.tiling.push(record, &self.descriptors, &self.lineage);
         self.changes.push(record);
         self.evidence.push(record, &self.descriptors);
         self.returning.push(record);
@@ -5326,6 +5416,31 @@ impl Checker {
             + self.lineage.above_a_cut_state(&self.descriptors)
     }
 
+    /// How many splits only nodes without a vote in the range have applied. Such a node makes no
+    /// right half, so check 18 judges none there. A run can end so, where the voters are behind.
+    // D-284
+    #[must_use]
+    pub fn splits_without_a_voter(&self) -> usize {
+        self.lineage.without_a_voter().count()
+    }
+
+    /// What a run that has come to rest is asked beside [`Checker::ended`]: that no split is left which only
+    /// nodes without a vote have applied ([`Checker::splits_without_a_voter`]). Checks 18 and 19 ask nothing
+    /// of the right half of such a split, so a run that is over in the middle of one may leave it.
+    ///
+    /// # Errors
+    ///
+    /// How many there are.
+    // D-284
+    pub fn at_rest(&self) -> Result<(), String> {
+        match self.splits_without_a_voter() {
+            0 => Ok(()),
+            left => Err(format!(
+                "at rest, and no voter has applied {left} of the splits"
+            )),
+        }
+    }
+
     /// The verdict of a whole run: [`Checker::verdict`], then what checks 9 and 10 still have
     /// waiting (D-224), check 16's clause for a run's end ([`MetaNeverGoesBack::ended`]), and
     /// what checks 18 and 19 still have waiting (D-224). Asked of a run that ended, never of a
@@ -5454,6 +5569,18 @@ pub fn all_for_moves(records: &[TraceRecord]) -> Result<(), String> {
     folded_for_moves(records).ended()
 }
 
+/// [`all_for_moves`] for a run that ends at rest ([`Checker::at_rest`]).
+///
+/// # Errors
+///
+/// The first violation, in check order, and that of the rest after them.
+// D-284
+pub fn all_at_rest(records: &[TraceRecord]) -> Result<(), String> {
+    let checker = folded_for_moves(records);
+    checker.ended()?;
+    checker.at_rest()
+}
+
 #[cfg(test)]
 mod tests {
     //! The checks' reasoning on records written by hand, one shape each.
@@ -5463,6 +5590,7 @@ mod tests {
     use super::*;
 
     mod durable;
+    mod halves;
     mod installed;
     mod lineage;
     mod moves;
