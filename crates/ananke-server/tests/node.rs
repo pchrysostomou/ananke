@@ -75,6 +75,16 @@ impl Node {
         read(&self.at("log"))
     }
 
+    /// A process that adds lines to the log without a pause. It ends by itself at 32 MiB.
+    fn somebody_writes(&self) -> Running {
+        let line = "ulimit -f 65536; while :; do echo another line; done >> \"$0\"";
+        let child = Command::new("sh")
+            .args(["-c", line])
+            .arg(self.at("log"))
+            .spawn();
+        Running(child.expect("started"))
+    }
+
     /// Runs `line` in a shell, where the program is `$0` and the node's file `$1`: its exit code and what it
     /// said. It has to end.
     fn runs(&self, line: &str) -> (Option<i32>, String) {
@@ -150,10 +160,12 @@ fn a_data_directory_that_is_missing_or_taken_or_full_is_told() {
     let mut node = Node::new();
     node.file("min_free_mib = 1099511627776", &node.ports);
     node.has_to_end_with(13, &["MiB are free", "min_free_mib"]);
-    // It writes all the time, and the second one still has to say its own last line.
-    node.file("log = \"debug\"", &node.ports);
+    // The log gets a line all the time, and the last line of the second node is still its own.
+    node.file("", &node.ports);
     node.run_until(RUNS);
+    let writes = node.somebody_writes();
     node.has_to_end_with(12, &["another process has the data directory"]);
+    drop(writes);
     node.kill();
     let file = node.at("node.toml");
     write(&file, read(&file).replace("/data\"", "/unmounted\""));
