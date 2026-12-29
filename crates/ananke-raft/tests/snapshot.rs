@@ -1427,11 +1427,12 @@ async fn install_staged(env: &SimEnv) {
     assert_eq!(held(&store), OLD);
     drop(store);
     let follower = Path::new("/follower");
+    // No stream has come yet, so there is no staging directory, and that is no error.
+    assert!(!adopt_staged(env, follower).await.unwrap());
+    let tmp = manifest::current_tmp_path(follower);
     let created = OpenOptions::new().write(true).create(true);
-    let left = env
-        .fs()
-        .open(&manifest::current_tmp_path(follower), created);
-    left.await.unwrap().sync().await.unwrap();
+    let left = env.fs().open(&tmp, created).await.unwrap();
+    left.sync().await.unwrap();
     env.fs().sync_dir(follower).await.unwrap();
     let mut assembler = Assembler::new(env.clone(), follower, Variant::Correct, prefix());
     let staged = stream(env, &checkpoint, &mut assembler).await;
