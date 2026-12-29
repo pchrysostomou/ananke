@@ -53468,4 +53468,35 @@ whether 0.3.0 ever was. Where it is not, it should stay out: 0.4.0 has all that 
 
 ---
 
-_Next entry: D-291. Add one before implementing anything not covered above._
+## D-291 — The notes of release 0.4.0 are corrected before its tag: above its bound of waiting reads a server goes on (corrects D-289 and D-290; ananke#448)
+
+**Decided 2026-12-29.**
+
+**What was wrong.** The list of open faults in D-289 and the release's notes said that a server which holds more waiting
+reads of a range than its setting allows stops, with all its ranges. It does not stop. `reads_are_bounded` in
+`crates/ananke-shard/src/server.rs` traces `RaftServerFailed` at each read above the bound, and nothing in the node acts
+on that event. The simulator's checks do. For them the run has failed, and that is what the bound is there for (D-076,
+D-129). The run that ananke#448 cites shows it as well. With the follower down for four seconds a replica came to hold
+101 reads, and its bound was 38 ([52433957967](https://github.com/pchrysostomou/ananke/actions/runs/52433957967), case
+`down-4s`).
+
+**What is so.** A leader whose only follower that could confirm a read is down answers no read until that one is back,
+and keeps those that come, without a bound. The notes, the issue and the documentation of
+`ServerConfig::reads_outstanding` say it now. Where a comment in the simulator has a node that stops itself at too many
+reads, this event is meant.
+
+**What else changes in the notes.** Two faults turned up after they had been approved, by reading for a program that
+runs real nodes, and one was told too widely.
+- A store that was lost and filled again never votes again (D-035). What this costs a cluster of three nodes stood in no
+  list (ananke#457).
+- The engine's queue of full memtables has no bound (ananke#456).
+- The sync that a start ignores (ananke#435) is one of `install/`, where a server of `ananke-raft` alone stages a
+  snapshot. A node with ranges stages elsewhere and does not have this fault.
+
+**No behaviour changes, and no test.** What a server should do at that bound is the matter of ananke#448.
+
+**The tag** `v0.4.0` goes on the merge of this change, and no longer on the one before it (D-290, point 5).
+
+---
+
+_Next entry: D-292. Add one before implementing anything not covered above._
