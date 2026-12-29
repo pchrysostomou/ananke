@@ -7,6 +7,17 @@ name = "ananke"
 version = "0.4.0"
 
 [[package]]
+name = "ananke-client"
+version = "0.4.0"
+dependencies = [
+ "ananke-env",
+ "ananke-raft",
+ "ananke-shard",
+ "bytes",
+ "clap",
+]
+
+[[package]]
 name = "ananke-env"
 version = "0.4.0"
 dependencies = [
@@ -63,6 +74,7 @@ dependencies = [
 name = "ananke-sim"
 version = "0.4.0"
 dependencies = [
+ "ananke-client",
  "ananke-env",
  "ananke-raft",
  "ananke-server",
