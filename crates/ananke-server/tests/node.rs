@@ -12,17 +12,23 @@ use ananke_shard::RangeId;
 use ananke_shard::client::{MAX_VALUE_LEN, RangedRequest, RangedResponse};
 use bytes::Bytes;
 
-/// One node with a file of its own and an empty data directory. It is killed when this is dropped.
-struct Node {
-    dir: tempfile::TempDir,
-    ports: Vec<SocketAddr>,
-    child: Option<Child>,
+/// A process of the program. It is killed when this is dropped, also where a test fails: one that is left
+/// over keeps the output of the tests open, and whoever reads that waits for good.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
-impl Drop for Node {
-    fn drop(&mut self) {
-        self.kill();
-    }
+/// One node with a file of its own and an empty data directory.
+struct Node {
+    /// It stands first, so that it is killed before its directory goes.
+    child: Option<Running>,
+    dir: tempfile::TempDir,
+    ports: Vec<SocketAddr>,
 }
 
 impl Node {
@@ -67,14 +73,14 @@ impl Node {
         write(&self.at("node.toml"), text);
     }
 
-    fn start(&self) -> Child {
+    fn start(&self) -> Running {
         let log = "exec \"$0\" node --config \"$1\" 2>> \"$2\"";
-        Command::new("sh")
+        let child = Command::new("sh")
             .args(["-c", log, env!("CARGO_BIN_EXE_ananke-server")])
             .args([self.at("node.toml"), self.at("log")])
             .stdin(Stdio::null())
-            .spawn()
-            .expect("started")
+            .spawn();
+        Running(child.expect("started"))
     }
 
     /// Starts the node and waits until its log has `line` once more than before.
@@ -85,10 +91,7 @@ impl Node {
     }
 
     fn kill(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.child = None;
     }
 
     fn log(&self) -> String {
@@ -101,7 +104,7 @@ impl Node {
         let mut child = self.start();
         let mut code = None;
         wait("the end of the node", || {
-            code = child.try_wait().expect("a child");
+            code = child.0.try_wait().expect("a child");
             code.is_some()
         });
         let last = self.log().lines().last().unwrap_or_default().to_owned();
