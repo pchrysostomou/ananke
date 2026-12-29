@@ -52849,7 +52849,8 @@ a schedule that is not uniform, and there no tier asks that check:
 | 0, no faults | 21.5; 16.9 | 8.2 | 69.5 / 71.0 | 45.3 / 47.4 | 26.5 M; 4.16 GB | 236; 6.26 | 65 |
 | 1, no faults | 17.0; 21.9 | 4.8 | 73.1 / 74.7 | 45.4 / 47.5 | 26.4 M; 4.14 GB | 234; 6.24 | 65 |
 
-**The bounds** are a quarter above the largest of these: the calm run 8.7 million records and 1.33 GB, the longer one
+**The bounds** are a quarter above the largest of these: the calm run 8.7 million records and 1.33 GB (more since the join,
+as the next paragraph but one has it), the longer one
 62.1 million, a phase 197 s and 82 s after its last fault, even again 92 s after the last fault or the change. The
 longer run's cap on bytes is 9.6 GB, a little less, for the process is to stay below 12 GB. Those seeds are the ones
 that a tier runs. That says nothing of a changed server: it has other traces on the same seeds. The two limits at which
@@ -52858,6 +52859,14 @@ the driver gives a run up unjudged are therefore by more seeds, 0 to 59 up to th
 may take 42 s and 57 s. A run that is red by a bound alone has to be measured again. For that each run prints what its
 bounds are set by. The longest wait for a right half counts one that is still waited for when the last range has been
 split: without that, seed 12 printed 19.2 s and had waited for more than 21.
+
+**On the tree joined with D-282** the thirteen seeds of the night were run once more, two in
+[52366095621](https://github.com/pchrysostomou/ananke/actions/runs/52366095621) and eleven in
+[52374070722](https://github.com/pchrysostomou/ananke/actions/runs/52374070722), and all are green. The two changes need less
+than before: at the latest the replicas are even again 62.2 s after the last fault and the cluster is at rest after 64.0 s,
+and the largest trace has 49.2 million records and 7.72 GB. Their bounds stay. The calm run of seed 5 needs more. Its nine
+hundred splits took 39 s, one right half came only after 27 s, and the run is 10 s longer than any other: 8.12 million
+records and 1.25 GB. So the cap of the calm run is 10.2 million and 1.57 GB now, again a quarter above the largest.
 
 **Cost and tiers** (Q30's exception to the common rule, D-040). A seed with faults takes 368 to 461 s on one of GitHub's
 machines (four cores, 16 GB) with its checks, and its process 9.52 GB at the most; without faults 236 s. The time is a
