@@ -53016,4 +53016,104 @@ traces. For the bound on a stall, a fold that is silent where voters were cut of
 
 ---
 
-_Next entry: D-286. Add one before implementing anything not covered above._
+## D-286 — An operator whose range was merged away gives its move up (SHARD.md §7, `crates/ananke-shard/src/movement.rs`, `sim/merge/gone.rs`, ananke#411; after D-245 and D-261; decided under the owner's delegation)
+
+An operator that hears no leader of its range asks meta who has it now (D-245). After a merge nobody leads the range
+any more, and meta names the left range for its keys. The operator dropped that answer, since it is of another range.
+So it waited for ever, and began no other move. D-261 left this open.
+
+**What is decided.** A descriptor from meta says that the range is gone where it covers the range's first key, names
+another range and has a generation above the one that the move named. The move is abandoned then, once the
+operator's patience is over. It can have completed before the merge, and nobody is left who could say so.
+
+**Why the comparison is sound.** A range keeps its first key for as long as it lives, and the owners of a key have
+rising generations: a merge gives one above both ranges, a split gives both halves one above the parent's, and meta
+keeps the highest that it has seen.
+- The left half of a split has the range's id, and so has a range that was split and merged back. Neither is another
+  range, and D-245 holds for both.
+- The right half does not have the first key. So its descriptor says nothing, whatever its generation.
+- Meta can be behind. It names the parent then, which has a lower generation than the range ever had. That says
+  nothing, and neither does an older descriptor of the left neighbour.
+- Whoever has the key after the merge is above it, also a range that a later split made at the old boundary.
+
+**What shows it.** `sim/merge/gone.rs` has four nodes and an operator that is cut off after it has asked for a move of
+the right range. The network loses its request in one run. In the other the range's leader takes it while the new
+server is cut off, refuses the merge until it has given the change up (D-245), and then the merge begins. The operator
+is back once the ranges are one. When nothing keeps the answer from it any more, it gives its move up after 65.4 to
+85.7 ms in the first run and after 5.5 to 261.1 ms in the second, on 1,000 seeds of each
+([52277814896](https://github.com/pchrysostomou/ananke/actions/runs/52277814896)). The bound is a quarter
+above the longest, 330 ms. With the word dropped it waits on, on all 20 seeds of the first run that were tried. The
+variant `MoveNeverRetried` (D-234) waits on in both runs, on each of the 1,000 seeds, and stands for this too. Four tests
+of the driver have the cases above. Two of them, on the right half and on an older descriptor of the neighbour, are red
+where any other range ends the move
+([52272370120](https://github.com/pchrysostomou/ananke/actions/runs/52272370120)).
+
+**The rebalancer has no such hole.** It gives a move up after its own patience whoever answers, and forgets it as soon
+as meta has the range no more. While meta still has it the move keeps its place.
+`a_move_of_a_range_that_is_gone_is_abandoned_and_forgotten` holds that.
+
+**Not covered.** No check of the trace names an operator that waits on for a range that is gone: the bound on a move
+stands still where no majority of the range's voters has a replica. The directed runs ask it instead. And an operator
+that *begins* a move of a range that is gone still hears that nobody answers. It reads meta again before it asks once
+more, and finds the other range.
+
+---
+
+## D-287 — A node serves nothing from a replica that it no longer has: a clause beside check 9 (SHARD.md §8, `crates/ananke-shard/src/invariants/after_removal.rs`, ananke#433; after D-047, D-224 and D-256; decided under the owner's delegation)
+
+Check 9 judges an apply and a read by the descriptor that the *range* had at that index. That descriptor outlives the
+replica. So a node that went on answering from a replica that it had deleted passed the check, on 40 of 40 lists
+written by hand ([52177388015](https://github.com/pchrysostomou/ananke/actions/runs/52177388015)). No run of whole
+nodes had done it.
+
+**What is decided.** From the end of its replica of a range until it has one again, a node traces no apply and no read
+of that range.
+- A replica **ends** with its `RangeRemoved`, whatever the cause; with a start of its node that does not name it, since
+  a crash can cut the record of a deletion that is durable (D-167); and with the refusal of its node's store, which ends
+  all of them. A replica whose store was given up does not end with such a start. It has no descriptor until its leader
+  has fed it (D-107), so its start recovers it, as `Refused` or `Quarantined`, and does not name it. The clause took
+  such a replica for one that has gone, on every seed of three runs of a split
+  ([52303254975](https://github.com/pchrysostomou/ananke/actions/runs/52303254975), red by them and by pins of its
+  base). Any other replica that a start recovers it names too. So one that was removed and that a start brings back is
+  still one that has gone.
+- One **begins** with its `RangeCreated`, with an install, with its `RaftRecovered`, and with a start that names it, since a
+  crash can cut the record of its creation (D-187). A placeholder is none, and a crash alone ends none.
+- What counts is when the apply or the read was **decided** (D-047). An apply is traced once it is durable, and can
+  stand behind the removal. It is wrong if it was decided after the record of the end and before the decision of the
+  next beginning. In the instant of the end itself the order of the trace says which came first, for an event that
+  was traced as it was decided. Any other in that instant is let go.
+
+**A read needs no moment of its own.** A node waits for its disk between the version that it serves a read from and the
+record of it. No removal can come in between. The `raft` task serves the read, and the same task holds a range's core
+for whoever takes its replica away: a merge, a collection and an install behind a merge all wait for that hold. It
+takes none while it serves a read, and it serves none of a range that it holds (D-279).
+
+**What shows it.** Lists by hand have each way out against each way in, on both sides. The clause has a second form, which
+reads the whole trace for one replica at a time. The two agree on 4,000 drawn lists. They agree on whole nodes too, on a
+tenth of the sharded sweep's seeds (`sim/tests/first_copy.rs`): on 100 seeds 501 replicas go, and 193,181 applies and
+reads are judged ([52417317857](https://github.com/pchrysostomou/ananke/actions/runs/52417317857)).
+No correct run trips it at 1,000 seeds of merges, collections, installs, splits, balance and the sharded sweep
+([52417317857](https://github.com/pchrysostomou/ananke/actions/runs/52417317857)).
+
+**The pair is two breaks by patch.** No line of the server makes a node serve from such a replica. Its store leaves the
+tables with it, and a request for a range that the node has not got is refused (`refuse_unheld`). So a patch lets the
+node read the range's first key once more right after a collection, and another lets it apply the replica's first entry
+once more. The clause names both on each of 20 seeds, and no other check does
+([52301115778](https://github.com/pchrysostomou/ananke/actions/runs/52301115778)). It has to be the first entry: check 1
+takes a replica that has gone for an empty one, and names any later entry by itself
+([52282198978](https://github.com/pchrysostomou/ananke/actions/runs/52282198978)). No variant of the server trips the
+clause: its pair is these two patches and the lists by hand. SHARD.md §12 makes that a question to the owner, and the
+entry that closes the stage answers it under the delegation.
+
+**What it costs.** A record costs the same steps at 10, 100 and 1,000 ranges (`sim/tests/steps.rs`). A start and a
+refusal cost as much as the node has replicas.
+
+**Not covered.** The clause asks nothing of what a leader says of its own descriptor (`RangeDescriptorRead`,
+`RangeCollectionAnswered`): neither is a read of a key. It does not see the old copy where that goes on after the node
+has a replica of the range again: a record of an apply or a read names no incarnation, and the clause asks only about the
+time between an end and the next beginning. And it does not ask about a snapshot that a node takes of a replica that it
+no longer has (`RaftSnapshot` with `taken: true`).
+
+---
+
+_Next entry: D-288. Add one before implementing anything not covered above._

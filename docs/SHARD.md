@@ -1745,7 +1745,8 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    given is refused its question until then, and collected by step 5 after it. An operator that hears no
    leader of X within its patience reads X's descriptor again from meta and asks the voters that it
    names too: an earlier move that it gave up may have completed, and the leader may be on a node
-   that it does not know (D-245).
+   that it does not know (D-245). If meta names another range for X's first key, at a generation above
+   the one that the move named, X was merged away, and the move is `abandoned` (D-286).
    `d` may hold a replica of X from the first attempt. Then the move is refused until `d` has
    deleted it by step 5, and the operator is told that waiting helps. If X's leader has
    another descriptor by then, the operator is told to read it again (D-234). And a
@@ -2001,6 +2002,12 @@ only when its consequence lands.
    alone, and check 7 lets the statement wait, what the replica did stands by what it had
    stated (D-256). Elsewhere the statement only defers the verdict and
    is never the value, as in check 16 (D-224). Cheap, exact.
+   A node also serves nothing from a replica that it no longer has (D-287). A replica
+   ends with its `RangeRemoved`, with a start of its node that does not name it, unless
+   that start recovers it as one whose store was given up, and with the refusal of its
+   node's store. One begins with its `RangeCreated`, an install, its `RaftRecovered` and
+   a start that names it. An apply or a read of the range that was decided between an
+   end and the next beginning is a violation.
 10. **Owners' generations rise.** Fold the first `RaftApply` of each (range, index) with
     effect `applied` and a key, with the generation of its range's descriptor in force
     before that index from check 7: a map from key to the (generation, range) that last

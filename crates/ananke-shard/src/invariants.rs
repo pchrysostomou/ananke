@@ -151,8 +151,10 @@
 // D-228: check 8's clause on a node that is no voter at a split.
 // D-234: the bound on a move.
 
+mod after_removal;
 pub mod balance;
 pub mod cap;
+pub use after_removal::{AfterRemoval, served_plainly};
 mod configurations;
 use configurations::{Candidate, Configurations};
 mod durable;
@@ -5141,6 +5143,8 @@ pub struct Checker {
     routes: Routes,
     // D-274
     rounds: Rounds,
+    // D-287
+    after_removal: AfterRemoval,
 }
 
 impl Checker {
@@ -5210,6 +5214,7 @@ impl Checker {
         self.readd.push(record);
         self.routes.push(record);
         self.rounds.push(record);
+        self.after_removal.push(record);
     }
 
     /// Check 25's fold as it stands (D-223).
@@ -5380,6 +5385,7 @@ impl Checker {
             .and_then(|()| self.readd.verdict())
             .and_then(|()| self.routes.verdict())
             .and_then(|()| self.rounds.verdict())
+            .and_then(|()| self.after_removal.verdict())
     }
 
     /// Check 16's fold as it stands: how many named descriptors waited on a statement,
@@ -5589,6 +5595,7 @@ mod tests {
 
     use super::*;
 
+    mod after_removal;
     mod durable;
     mod halves;
     mod installed;
