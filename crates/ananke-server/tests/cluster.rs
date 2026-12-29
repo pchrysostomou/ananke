@@ -225,8 +225,8 @@ fn end(mut client: Running) -> (i32, String) {
 }
 
 /// The keys are written before the kill, at the kill and while the node is away. Some of them have an old
-/// value on the disk of the node that was killed, which it must not give any more.
-fn a_cluster_loses_the_node_that_leads(first: &str, meanwhile: usize) {
+/// value on the disk of the node that was killed, which it must not give any more. That node is told too.
+fn a_cluster_loses_the_node_that_leads(first: &str, meanwhile: usize) -> (Cluster, usize) {
     let mut cluster = Cluster::new(first);
     cluster.put("before", 4);
     let mut leads = None;
@@ -261,6 +261,7 @@ fn a_cluster_loses_the_node_that_leads(first: &str, meanwhile: usize) {
         assert_eq!(node_ended.expect("a child"), None);
         assert!(!node.log().contains(" ERROR "), "a node says an error");
     }
+    (cluster, leads)
 }
 
 #[test]
@@ -271,5 +272,6 @@ fn a_key_outlives_the_node_that_leads() {
 /// The log goes after 16 writes, so the node that comes back gets a copy of the whole range.
 #[test]
 fn a_node_that_was_away_for_long_gets_a_copy() {
-    a_cluster_loses_the_node_that_leads("snapshot_threshold = 16", 40);
+    let (cluster, away) = a_cluster_loses_the_node_that_leads("snapshot_threshold = 16", 40);
+    assert!(cluster.nodes[away - 1].log().contains("RaftSnapshot {"));
 }

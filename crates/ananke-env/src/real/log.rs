@@ -25,7 +25,9 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         | TraceEvent::OpenRefused { .. }
         | TraceEvent::EngineQuiesced { .. }
         | TraceEvent::SstDropped { .. } => Level::WARN,
-        TraceEvent::RaftLeader { .. }
+        // A copy of a whole range came from its leader, since this node was away for long.
+        TraceEvent::RaftSnapshot { taken: false, .. }
+        | TraceEvent::RaftLeader { .. }
         | TraceEvent::RaftReseedSettled { .. }
         | TraceEvent::RangesRestated { .. }
         | TraceEvent::RangeCreated { .. }
@@ -144,6 +146,16 @@ mod tests {
             departed,
         };
         assert_eq!(level(&restated), Level::INFO);
+        for (taken, told) in [(false, Level::INFO), (true, Level::DEBUG)] {
+            let copy = TraceEvent::RaftSnapshot {
+                server: 1,
+                range: 2,
+                last_index: 3,
+                last_term: 1,
+                taken,
+            };
+            assert_eq!(level(&copy), told);
+        }
         assert_eq!(
             level(&TraceEvent::RangeReplicaCreated { range: 7 }),
             Level::DEBUG
