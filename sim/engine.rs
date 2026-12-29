@@ -1073,16 +1073,16 @@ pub fn config(seed: u64, schedule: &Schedule) -> SimConfig {
     config
 }
 
-/// Whether the file that an open finds under the manifest number `m` was written to the end and
-/// synced. `all` is what the run traced before that open, and `last_epoch` where the open before it
-/// began, so what the last crash did lies behind `last_epoch`.
+/// Where in `all` the time begins of the file that an open finds under the manifest number `m`. `all` is
+/// what the run traced before that open, and `last_epoch` where the open before it began, so what the
+/// last crash did lies behind `last_epoch`.
 ///
-/// A number is written again once its first file is gone, so only a write after that counts. An open
-/// removes the manifests that a fallback abandoned, as orphans. And a crash can take the entry of a
-/// manifest that nothing named yet: the open after it finds no such file, and the engine uses the
-/// number again (D-282). What the last crash took excuses nothing, since that file is not there: an
-/// engine that names a manifest whose entry it has not synced is still seen.
-fn whole_on_disk(all: &[&TraceEvent], last_epoch: usize, dir: &Path, m: u64) -> bool {
+/// A number is written again once its first file is gone. An open removes the manifests that a
+/// fallback abandoned, as orphans. And a crash can take the entry of a manifest that nothing named
+/// yet: the open after it finds no such file, and the engine uses the number again (D-282). What the
+/// last crash took does not count, since that file is not there: an engine that names a manifest whose
+/// entry it has not synced is still seen.
+fn since_its_file_began(all: &[&TraceEvent], last_epoch: usize, dir: &Path, m: u64) -> usize {
     let path = manifest::manifest_path(dir, m);
     let gone = all.iter().enumerate().rposition(|(at, event)| match event {
         TraceEvent::OrphanRemoved { path: removed } => *removed == path,
@@ -1093,10 +1093,22 @@ fn whole_on_disk(all: &[&TraceEvent], last_epoch: usize, dir: &Path, m: u64) -> 
         } => at < last_epoch && *entry == path,
         _ => false,
     });
-    let written = all.iter().rposition(
-        |event| matches!(event, TraceEvent::ManifestWritten { number, .. } if *number == m),
-    );
-    written.is_some_and(|written| gone.is_none_or(|gone| written > gone))
+    gone.map_or(0, |gone| gone + 1)
+}
+
+/// Whether the file that an open finds under the manifest number `m` was written to the end and
+/// synced: an event since its file began says so, or an open before this one has used it.
+///
+/// A crash can come between a manifest's last write and the event that reports it. The open after it
+/// may find the file whole and use it, and `CURRENT` is switched to it then. From there on it is as
+/// any other: only a fault on it excuses an open that cannot read it.
+fn whole_on_disk(all: &[&TraceEvent], last_epoch: usize, dir: &Path, m: u64) -> bool {
+    let since = since_its_file_began(all, last_epoch, dir, m);
+    all[since..].iter().any(|event| match event {
+        TraceEvent::ManifestWritten { number, .. }
+        | TraceEvent::CurrentSwitched { manifest: number } => *number == m,
+        _ => false,
+    })
 }
 
 /// Runs the scenario for `seed` with the default [`Schedule`].
@@ -1115,7 +1127,9 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
     let mut epochs: Vec<Epoch> = Vec::new();
     let mut base = 0;
     let mut epoch_start = 0;
-    let mut previous_manifest: Option<(u64, u64)> = None;
+    // The manifests in force that an open has used, in one lineage: how far each covers the log, and the
+    // tables that it lists.
+    let mut used: BTreeMap<u64, (u64, Vec<u64>)> = BTreeMap::new();
     let mut refused = None;
     let (mut checkpoints_verified, mut checkpoints_damaged) = (0u64, 0u64);
     let mut span_checkpoints_verified = 0u64;
@@ -1157,7 +1171,7 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
                             .switched
                             .last()
                             .copied()
-                            .or_else(|| previous_manifest.map(|(n, _)| n));
+                            .or_else(|| used.last_key_value().map(|(&n, _)| n));
                         from.is_some_and(|from| synced.current_betrayed.contains(&from))
                             || synced.current_tmp_lost_in_flight
                             || rotted(&all, &manifest::current_path(dir))
@@ -1201,7 +1215,7 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
             let m = lock(&model);
             (m.ops.clone(), m.installs.clone())
         };
-        let mirror = Mirror::build(&all, &ops_now, &installs_now);
+        let mut mirror = Mirror::build(&all, &ops_now, &installs_now);
         // What the manifest in force lists comes from the recovery, not the trace: a
         // manifest can be whole on disk without the sync that would have reported it
         // written, as CURRENT can name it without the sync that reports the switch.
@@ -1300,7 +1314,21 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
         let synced = syncs(&events, dir);
         // Damage to a table lasts: a table torn at one crash is dropped at every open
         // after, so its lost sync is looked for in the whole trace.
-        let all_synced = syncs(&all, dir);
+        let mut all_synced = syncs(&all, dir);
+        // An open can have used a manifest that no event calls written, for the crash before it came
+        // between the last write and the event. What such a one covers and lists is known from that open.
+        // Where an event speaks of the file, the event counts.
+        // D-282: seed 4832 of the walks over ranges fell back from one.
+        for (&number, (covers, tables)) in &used {
+            let since = since_its_file_began(&all, epoch_start, dir, number);
+            let told = all[since..].iter().any(
+                |event| matches!(event, TraceEvent::ManifestWritten { number: told, .. } if *told == number),
+            );
+            if !told {
+                mirror.manifests.insert(number, tables.clone());
+                all_synced.manifest_flushed.insert(number, *covers);
+            }
+        }
         // A fallback used an older manifest than CURRENT should have named. Every
         // step of it must be explained by a fault, or by a write that was in flight
         // at the crash. The manifest CURRENT named could not be used: CURRENT itself
@@ -1323,7 +1351,7 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
                 .switched
                 .last()
                 .copied()
-                .or_else(|| previous_manifest.map(|(n, _)| n))
+                .or_else(|| used.last_key_value().map(|(&n, _)| n))
                 .unwrap_or(0);
             let written = |m: u64| whole_on_disk(&all, epoch_start, dir, m);
             let manifest_fault = |m: u64| -> Option<Excuse> {
@@ -2012,7 +2040,10 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
                 checkpoints_verified += 1;
             }
         }
-        previous_manifest = Some((recovery.manifest, recovery.flushed_seq));
+        // What stands above the manifest that this open used is abandoned.
+        used.retain(|&number, _| number < recovery.manifest);
+        let listed = recovery.tables.iter().map(|meta| meta.number).collect();
+        used.insert(recovery.manifest, (recovery.flushed_seq, listed));
         base = end;
         {
             let mut m = lock(&model);
@@ -3442,6 +3473,7 @@ mod tests {
             tables: vec![6, 7, 8],
         };
         let other = TraceEvent::CurrentSwitched { manifest: 8 };
+        let used = TraceEvent::CurrentSwitched { manifest: 9 };
         let removed = TraceEvent::OrphanRemoved { path: path.clone() };
         let lost = |op| TraceEvent::DirectoryEntryLost {
             dir: dir.to_owned(),
@@ -3463,6 +3495,10 @@ mod tests {
             (vec![&written, &link, &written, &link], 2, true),
             // A removal that a crash undid leaves the file.
             (vec![&written, &unlink, &other], 2, true),
+            // No event calls it written, and an open has used it.
+            (vec![&used], 0, true),
+            (vec![&used, &removed], 2, false),
+            (vec![&used, &link, &other], 2, false),
         ] {
             assert_eq!(
                 whole_on_disk(&events, last_epoch, dir, 9),
@@ -3470,5 +3506,46 @@ mod tests {
                 "{events:?}, the last epoch from {last_epoch}"
             );
         }
+    }
+
+    /// Seed 4832 of the walks over ranges. A crash comes between the last write of manifest 22 and the
+    /// event that reports it, and `CURRENT` rots in it. The open finds 22 whole and uses it, as it
+    /// should. In the next crash 22 rots too, and the open falls back to 21. Table 29 stood in 22 alone
+    /// and goes as an orphan. So record 294 is lost, by two faults of the disk and by nothing else.
+    ///
+    /// The harness knew the lists of the manifests by their events alone, and called that loss a fault
+    /// of the engine.
+    // D-282
+    #[test]
+    fn seed_4832_a_manifest_that_no_event_calls_written_explains_what_a_fallback_loses() {
+        let schedule = Schedule {
+            ranges: true,
+            ..Schedule::default()
+        };
+        let report = run_with(4832, schedule, Variant::Correct);
+        let events: Vec<&TraceEvent> = report.records.iter().map(|record| &record.event).collect();
+        let at = |what: &str, found: &dyn Fn(&TraceEvent) -> bool| {
+            let place = events.iter().position(|event| found(event));
+            place.unwrap_or_else(|| panic!("{what}: re-audit the pin (CONTRIBUTING.md)"))
+        };
+        let path = manifest::manifest_path(Path::new(DIR), 22);
+        let taken = at("no open falls back to 22", &|event| {
+            matches!(event, TraceEvent::ManifestFallback { to: 22, .. })
+        });
+        let given_up = at("no open falls back from 22 to 21", &|event| {
+            matches!(event, TraceEvent::ManifestFallback { from: 22, to: 21 })
+        });
+        let written = at("22 is never written", &|event| {
+            matches!(event, TraceEvent::ManifestWritten { number: 22, .. })
+        });
+        let rotted = events[taken..given_up].iter().any(
+            |event| matches!(event, TraceEvent::BlockRotted { path: rotted, .. } if *rotted == path),
+        );
+        assert!(
+            taken < given_up && given_up < written && rotted,
+            "used at {taken}, given up at {given_up}, called written at {written}, rotted between: \
+             {rotted}. Re-audit the pin (CONTRIBUTING.md)"
+        );
+        report.check().unwrap_or_else(|why| panic!("{why}"));
     }
 }
