@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "ananke"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "ananke-env"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "getrandom",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "ananke-raft"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ananke-env",
  "ananke-storage",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "ananke-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ananke-env",
  "bytes",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "ananke-shard"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ananke-env",
  "ananke-raft",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "ananke-sim"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ananke-env",
  "ananke-raft",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "ananke-storage"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ananke-env",
  "bytes",
