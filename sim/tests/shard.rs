@@ -7415,7 +7415,7 @@ fn seed_8180_the_reads_of_two_bursts_outlast_a_cut_link_and_each_is_answered() {
     const CUT_OFF: u64 = 1;
     const RANGE: u64 = 2;
     let held = shard::run_held_to(SEED, READS_OUTSTANDING).check();
-    let why = held.expect_err("the clients' number alone stops node 2");
+    let why = held.expect_err("38 no longer stops node 2: re-audit the pin (CONTRIBUTING.md)");
     assert!(
         why.contains("range 2 holds 39 registered reads, over the 38"),
         "{why}"

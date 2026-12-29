@@ -764,6 +764,7 @@ impl LeftRecords {
 /// D-129 later measured **20** over 1000 seeds of `raft::run_on_the_node`.
 /// On `4df3698` the same sweep peaked at **21** over 1000 seeds (seed 673)
 /// and **22** over 10 000 seeds (seed 4272).
+/// Of the sharded sweep's 1000 seeds those without bursts peak at **23** today (seed 794).
 ///
 /// The bound was never wrong for the tree it was measured on, at the tier it was
 /// measured at: `main`'s own nightly on c178682 (run 36008940158, seed 297) reached
