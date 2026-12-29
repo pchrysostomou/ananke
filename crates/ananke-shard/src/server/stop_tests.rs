@@ -1,5 +1,5 @@
-//! A node that cannot go on stops: an error of its engine's flusher, of an install's switch or of
-//! an apply ends `run`, and other nodes lead what it led (D-294).
+//! A node that cannot go on stops: an error of its engine's flusher, of an install's switch, of an
+//! apply or of its socket ends `run`, and other nodes lead what it led (D-294).
 
 use ananke_env::NodeId;
 use ananke_env::sim::{Refused, Sim, SimConfig};
@@ -19,6 +19,8 @@ type Answers = Arc<Mutex<BTreeMap<u64, Outcome>>>;
 enum Place {
     /// Nothing: the node loses power, and the others take as long as they take then.
     Crash,
+    /// Nothing either: its socket ends.
+    Socket,
     /// The write of a table in a flush.
     Flush,
     /// The write of a table in a compaction.
@@ -36,8 +38,9 @@ enum Place {
 
 /// What came of three nodes of which one met `Place`.
 struct Met {
-    /// The errors with which `run` returned on that node.
+    /// The errors with which `run` returned on that node, and how often it returned without one.
     errors: Vec<String>,
+    unsaid: usize,
     /// How many of them came within two seconds, before any client asked again.
     early: usize,
     /// How many ranges it led, and how long after that each of them had another leader.
@@ -143,6 +146,7 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
     let nodes = [1, 2, 3].map(|_| sim.add_node());
     let clients = sim.add_node();
     let errors: Arc<Mutex<Vec<(u64, String)>>> = Arc::default();
+    let unsaid: Arc<Mutex<usize>> = Arc::default();
     let start = |sim: &mut Sim, id: u64| {
         let node = nodes[id as usize - 1];
         sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(3));
@@ -154,7 +158,8 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
         let mut variants = NodeVariants::correct();
         if old {
             engine.variant = ananke_storage::engine::Variant::FlusherEndsAlone;
-            variants = NodeVariants::of(&[NodeVariant::ApplyFailsAlone]);
+            variants =
+                NodeVariants::of(&[NodeVariant::ApplyFailsAlone, NodeVariant::SocketEndsUnsaid]);
         }
         let mut raft = RaftConfig::default();
         if place == Place::Install {
@@ -184,11 +189,14 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
             rebalance: None,
             trace_rounds: false,
         };
-        let (env, errors) = (sim.env(node), errors.clone());
+        let (env, errors, unsaid) = (sim.env(node), errors.clone(), unsaid.clone());
         env.clone().spawn("node", async move {
-            if let Err(error) = run(env, config).await {
-                let of = (id, error.to_string());
-                errors.lock().expect("the errors").push(of);
+            match run(env, config).await {
+                Err(error) => {
+                    let of = (id, error.to_string());
+                    errors.lock().expect("the errors").push(of);
+                }
+                Ok(()) => *unsaid.lock().expect("the count") += 1,
             }
         });
     };
@@ -228,7 +236,7 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
         path.extension() == Some("sst".as_ref()) && path.parent() == Some(Path::new(DIR))
     };
     let refusal = match place {
-        Place::Crash => None,
+        Place::Crash | Place::Socket => None,
         Place::Flush | Place::Compaction => {
             // A compaction comes right after the flush that makes the fourth table at level 0.
             let (mut tables, compacts) = (0, place == Place::Compaction);
@@ -294,8 +302,10 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
         .into_iter()
         .filter_map(|(range, server)| (server == it).then_some(range))
         .collect();
-    if place == Place::Crash {
-        sim.crash(node);
+    match place {
+        Place::Crash => sim.crash(node),
+        Place::Socket => sim.close_sockets(node),
+        _ => {}
     }
     sim.crash(clients);
     sim.restart(clients);
@@ -353,8 +363,10 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
         let applied = trace.iter().filter_map(|record| of(&record.event));
         applied.max().unwrap_or(0)
     };
+    let unsaid = *unsaid.lock().expect("the count");
     Met {
         errors: of_it(),
+        unsaid,
         early,
         led: led.len(),
         next,
@@ -375,12 +387,14 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
 /// nobody writes more: a refused write has ended the log, so the next one of any range stops the
 /// node, and after a refused read not even that does. After an error of the flusher or of an
 /// install's switch the node makes no table any more, and a follower whose install failed so is
-/// never brought up to the others.
+/// never brought up to the others. After an error of its socket it stops too, and `run` returns no
+/// error, as though somebody had asked it to end.
 // D-294: an error of the flusher or of an apply ends the server.
 #[test]
 fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
     for (place, says) in [
         (Place::Crash, None),
+        (Place::Socket, Some("socket closed")),
         (Place::Flush, Some("the disk refused the write")),
         (Place::Compaction, Some("the disk refused the write")),
         (Place::Switch, Some("the disk refused the creation")),
@@ -410,6 +424,12 @@ fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
                 continue;
             }
             let old = met(seed, place, true);
+            assert_eq!(right.unsaid, 0, "{of}");
+            if place == Place::Socket {
+                assert_eq!((old.errors.len(), old.unsaid), (0, 1), "{of}");
+                assert!(old.next.is_some(), "{of}: it has stopped too");
+                continue;
+            }
             // A refused write of an apply has ended the log too (D-275), so the next write of any
             // range ends the node: a client's command, two seconds later.
             let writes = place == Place::ApplyWrites;
@@ -417,7 +437,8 @@ fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
             let ends = usize::from(writes);
             assert_eq!(old.errors.len(), ends, "{of}: {:?}", old.errors);
             assert!(old.next.is_none() || old.led == 0, "{of}: {:?}", old.next);
-            // An apply that fails leaves the flusher at work, and each of the other refusals ends it.
+            // An apply that fails leaves the flusher at work, and each of the other refusals ends
+            // it.
             let reads = place == Place::ApplyReads;
             assert!(old.tables == 0 || reads || writes, "{of}: {}", old.tables);
             // Nobody answers for the range while its leader goes on. Where a command has ended that

@@ -106,7 +106,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ananke_env::{
@@ -667,10 +667,10 @@ async fn start_lost_state_first<E: Environment>(
 ///
 /// # Errors
 ///
-/// The bind, or an I/O error while running; each is traced before it is returned.
-/// A store refused for lost state is no longer an error: the server runs in
-/// re-seed mode until a leader's snapshot rebuilds it (RAFT.md §3). A store in
-/// another on-disk format is an error, and nothing was written to it (D-059).
+/// The bind, or an I/O error of the disk or of the socket while running; each of the last two is
+/// traced before it is returned. A store refused for lost state is no longer an error: the server
+/// runs in re-seed mode until a leader's snapshot rebuilds it (RAFT.md §3). A store in another
+/// on-disk format is an error, and nothing was written to it (D-059).
 pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
     let NodeConfig {
         id,
@@ -715,15 +715,35 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
     // address book above is every server that may exist, voter or not.
     let voters: Vec<ServerId> = initial_voters;
     let inbox: Queue<Event> = Queue::new();
+    // D-294: the error of the socket, which is the one reason for a closed inbox.
+    let ended: Arc<Mutex<Option<io::Error>>> = Arc::default();
+    let closed = || {
+        let error = ended.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match error.filter(|_| !raft.variants.contains(Variant::SocketEndsUnsaid)) {
+            None => Ok(()),
+            Some(error) => {
+                env.trace(TraceEvent::RaftServerFailed {
+                    server,
+                    reason: error.to_string(),
+                });
+                Err(error)
+            }
+        }
+    };
 
     env.spawn("net", {
         let env = env.clone();
         let inbox = inbox.clone();
         let sock = sock.clone();
+        let ended = ended.clone();
         async move {
             loop {
-                let Ok((from, bytes)) = sock.recv().await else {
-                    break;
+                let (from, bytes) = match sock.recv().await {
+                    Ok(received) => received,
+                    Err(error) => {
+                        *ended.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+                        break;
+                    }
                 };
                 if client::is_client(&bytes) {
                     if let Ok(request) = Request::decode(bytes) {
@@ -816,7 +836,7 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
                 )
                 .await
                 {
-                    Next::Closed => return Ok(()),
+                    Next::Closed => return closed(),
                     Next::Reinstall => continue,
                 }
             }
@@ -848,7 +868,7 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
         )
         .await?;
         match next {
-            Next::Closed => return Ok(()),
+            Next::Closed => return closed(),
             Next::Reinstall => {}
         }
     }

@@ -1417,6 +1417,40 @@ fn a_kill_leaves_what_was_pending_to_the_next_process() {
     );
 }
 
+/// A socket that ends gives its receiver an error, whether that waits already or asks later, and
+/// what was sent to it meanwhile is lost. The task goes on, and its node can bind the address anew.
+// D-294
+#[test]
+fn a_closed_socket_is_an_error_for_its_receiver_and_no_end_of_its_task() {
+    let mut sim = Sim::new(SimConfig::new(5));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    let said: Arc<Mutex<Vec<String>>> = Arc::default();
+    env.clone().spawn("receiver", {
+        let said = said.clone();
+        async move {
+            for _ in 0..2 {
+                let sock = env.net().bind(addr(1)).await.expect("the address is free");
+                for _ in 0..2 {
+                    let word = match sock.recv().await {
+                        Ok(_) => "a message".to_owned(),
+                        Err(error) => error.to_string(),
+                    };
+                    said.lock().unwrap().push(word);
+                }
+            }
+        }
+    });
+    sim.run_for(Duration::from_millis(1));
+    assert!(said.lock().unwrap().is_empty(), "it waits");
+    sim.close_sockets(node);
+    sim.run_for(Duration::from_millis(1));
+    assert_eq!(*said.lock().unwrap(), ["socket closed", "socket closed"]);
+    sim.close_sockets(node);
+    sim.run_for(Duration::from_millis(1));
+    assert_eq!(said.lock().unwrap().len(), 4, "the second socket was one");
+}
+
 /// A crash after the kill treats what the killed process left as it treats what is pending: the
 /// file keeps its name or not, and with it the synced half or more of the other.
 // D-275

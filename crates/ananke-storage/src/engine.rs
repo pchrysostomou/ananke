@@ -1571,14 +1571,15 @@ impl<E: Environment> Engine<E> {
     }
 
     /// Has `tell` called once, with the error, when this engine cannot go on: its one flusher has
-    /// met an error of the disk, in a flush or in a compaction, and has ended, or the manifest of an
-    /// install or the switch to it has failed ([`install_span`](Self::install_span)). The engine is
-    /// quiesced then, and takes no write any more: each one gets that error, as after a failed write
-    /// of the log. Everything that was acknowledged is in the tables and the log, and the next open
-    /// goes on from there. Where it has happened already, `tell` is called at once. A second call
-    /// takes the place of the first.
+    /// met an error of the disk, in a flush or in a compaction, and has ended, or the manifest of
+    /// an install or the switch to it has failed ([`install_span`](Self::install_span)). The engine
+    /// is quiesced then, and takes no write any more: each one gets that error, as after a failed
+    /// write of the log. Everything that was acknowledged is in the tables and the log, and the
+    /// next open goes on from there. Where it has happened already, `tell` is called at once. A
+    /// second call takes the place of the first.
     ///
-    /// The flusher or the install calls `tell`, so that should pass the word on and do nothing else.
+    /// The flusher or the install calls `tell`, so that should pass the word on and do nothing
+    /// else.
     // D-294: an error of the flusher ends the engine.
     pub fn on_failure(&self, tell: impl FnOnce(io::Error) + Send + 'static) {
         let failed = {

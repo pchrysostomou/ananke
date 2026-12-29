@@ -777,8 +777,8 @@ fn a_merge_that_cannot_take_r_in_stands_still() {
     }
 }
 
-/// What the `apply` task told the `raft` task of applies that failed, in its order. A node ends at the
-/// first of them. The tests that ask have no `raft` task, which would trace it.
+/// What the `apply` task told the `raft` task of applies that failed, in its order. A node ends at
+/// the first of them. The tests that ask have no `raft` task, which would trace it.
 // D-294: an error of the flusher or of an apply ends the server.
 fn failures(local: &Queue<Local>) -> Vec<String> {
     let mut said = Vec::new();

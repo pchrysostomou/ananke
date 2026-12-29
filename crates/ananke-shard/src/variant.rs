@@ -639,6 +639,10 @@ pub enum NodeVariant {
     /// leads the range goes on leading it and answers no client (#432).
     // D-294: an error of the flusher or of an apply ends the server.
     ApplyFailsAlone,
+    /// An error of the socket ends the node as if it had been told to: `run` returns `Ok(())`, and
+    /// nothing says why.
+    // D-294
+    SocketEndsUnsaid,
 }
 
 impl NodeVariant {
@@ -710,6 +714,7 @@ impl NodeVariant {
         NodeVariant::StreamOfOneOffice,
         NodeVariant::FrameForEachMessage,
         NodeVariant::ApplyFailsAlone,
+        NodeVariant::SocketEndsUnsaid,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -968,6 +973,7 @@ impl NodeVariant {
             NodeVariant::FrameForEachMessage => 1 << 64,
             // D-294
             NodeVariant::ApplyFailsAlone => 1 << 65,
+            NodeVariant::SocketEndsUnsaid => 1 << 66,
         }
     }
 
@@ -1041,6 +1047,7 @@ impl NodeVariant {
             NodeVariant::StreamOfOneOffice => "StreamOfOneOffice",
             NodeVariant::FrameForEachMessage => "FrameForEachMessage",
             NodeVariant::ApplyFailsAlone => "ApplyFailsAlone",
+            NodeVariant::SocketEndsUnsaid => "SocketEndsUnsaid",
         }
     }
 }
@@ -1170,8 +1177,9 @@ mod tests {
         // D-230: D-180's second one went with its rule.
         // D-270
         // D-274: one is a frame for each message.
-        // D-294: one is an apply that fails and does not end the node.
-        assert_eq!(NodeVariant::BUGS.len(), 66);
+        // D-294: one is an apply that fails and does not end the node, and one a socket whose error
+        // is not said.
+        assert_eq!(NodeVariant::BUGS.len(), 67);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)

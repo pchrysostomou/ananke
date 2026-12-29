@@ -726,6 +726,8 @@ const LEVEL_0: usize = 4;
 enum LeaderRefused {
     /// Nothing: the leader loses power, and the others take as long as they take then.
     Crash,
+    /// Nothing either: its socket ends.
+    Socket,
     /// The write of a table in a flush.
     Flush,
     /// The write of a table in a compaction.
@@ -741,8 +743,9 @@ enum LeaderRefused {
 
 /// What came of a group of three whose leader's disk refused it one operation.
 struct AfterRefusal {
-    /// The errors with which `run` returned on that server.
+    /// The errors with which `run` returned on that server, and how often it returned without one.
     errors: Vec<String>,
+    unsaid: usize,
     /// How many of them came within two seconds of the refusal, before any client asked again.
     early: usize,
     /// How long after the refusal another server led, if one did within two seconds.
@@ -780,17 +783,21 @@ fn leader_refused(seed: u64, what: LeaderRefused, old: bool) -> AfterRefusal {
     let nodes: Vec<NodeId> = (0..3).map(|_| sim.add_node()).collect();
     let clients = sim.add_node();
     let errors: Arc<Mutex<Vec<(u64, String)>>> = Arc::default();
+    let unsaid: Arc<Mutex<usize>> = Arc::default();
     let start = |sim: &Sim, id: u64| {
         let mut config = node_config(id, &[1, 2, 3]);
         config.engine.l0_trigger = LEVEL_0;
         if old {
-            config.raft.variants = Variants::of(&[Variant::ApplyFailsAlone]);
+            let variants = [Variant::ApplyFailsAlone, Variant::SocketEndsUnsaid];
+            config.raft.variants = Variants::of(&variants);
             config.engine.variant = engine::Variant::FlusherEndsAlone;
         }
         let (env, errors) = (sim.env(nodes[id as usize - 1]), errors.clone());
+        let unsaid = unsaid.clone();
         env.clone().spawn("raft", async move {
-            if let Err(error) = run(env, config).await {
-                errors.lock().unwrap().push((id, error.to_string()));
+            match run(env, config).await {
+                Err(error) => errors.lock().unwrap().push((id, error.to_string())),
+                Ok(()) => *unsaid.lock().unwrap() += 1,
             }
         });
     };
@@ -828,7 +835,7 @@ fn leader_refused(seed: u64, what: LeaderRefused, old: bool) -> AfterRefusal {
     let disk = sim.env(node);
     let table: fn(&Path) -> bool = |path| path.extension() == Some("sst".as_ref());
     let refusal = match what {
-        LeaderRefused::Crash => None,
+        LeaderRefused::Crash | LeaderRefused::Socket => None,
         LeaderRefused::Flush | LeaderRefused::Compaction => {
             // A compaction comes right after the flush that makes the fourth table at level 0.
             let (mut tables, compacts) = (0, what == LeaderRefused::Compaction);
@@ -874,6 +881,8 @@ fn leader_refused(seed: u64, what: LeaderRefused, old: bool) -> AfterRefusal {
             !disk.fs().refusal_is_due(),
             "seed {seed}, {what:?}: it was not met"
         );
+    } else if what == LeaderRefused::Socket {
+        sim.close_sockets(node);
     } else {
         sim.crash(node);
     }
@@ -919,10 +928,12 @@ fn leader_refused(seed: u64, what: LeaderRefused, old: bool) -> AfterRefusal {
         events.iter().filter_map(of).max().unwrap_or(0)
     };
     let others = [leader % 3 + 1, (leader + 1) % 3 + 1];
+    let unsaid = *unsaid.lock().unwrap();
     let errors = errors.lock().unwrap();
     let mine = errors.iter().filter(|(id, _)| *id == leader);
     AfterRefusal {
         errors: mine.map(|(_, error)| error.clone()).collect(),
+        unsaid,
         early,
         next_leader,
         left: asked as usize - answers.lock().unwrap().len(),
@@ -941,13 +952,15 @@ fn leader_refused(seed: u64, what: LeaderRefused, old: bool) -> AfterRefusal {
 /// the same seeds it goes on leading. After an error of the flusher it has an engine that makes no
 /// table any more. After an apply that failed it answers nobody, for as long as nobody asks for
 /// more: a refused write has ended its log, so the next command stops it, and after a refused read
-/// not even that does.
+/// not even that does. After an error of its socket it stops too, and `run` returns no error, as
+/// though somebody had asked it to end.
 // D-294: an error of the flusher or of an apply ends the server.
 #[test]
 fn a_leader_whose_apply_or_flusher_fails_stops_and_another_leads() {
     let failed = |event: &TraceEvent| matches!(event, TraceEvent::FlusherFailed { .. });
     for (what, says) in [
         (LeaderRefused::Crash, None),
+        (LeaderRefused::Socket, Some("socket closed")),
         (LeaderRefused::Flush, Some("the disk refused the write")),
         (
             LeaderRefused::Compaction,
@@ -977,14 +990,20 @@ fn a_leader_whose_apply_or_flusher_fails_stops_and_another_leads() {
                 right.applied
             );
             let flusher = right.events.iter().any(failed);
-            let expected = !applies && what != LeaderRefused::Crash;
-            assert_eq!(flusher, expected, "{of}");
+            let disk = !matches!(what, LeaderRefused::Crash | LeaderRefused::Socket);
+            assert_eq!(flusher, disk && !applies, "{of}");
             invariants::all(&right.events).unwrap();
             if what == LeaderRefused::Crash {
                 continue;
             }
 
             let old = leader_refused(seed, what, true);
+            assert_eq!(right.unsaid, 0, "{of}");
+            if what == LeaderRefused::Socket {
+                assert_eq!((old.errors.len(), old.unsaid), (0, 1), "{of}");
+                assert!(old.next_leader.is_some(), "{of}: it has stopped too");
+                continue;
+            }
             assert_eq!((old.early, old.next_leader), (0, None), "{of}");
             // The next command ends the server whose log has ended (D-275), and the others go on.
             let later = usize::from(what == LeaderRefused::ApplyWrites);

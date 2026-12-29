@@ -371,6 +371,10 @@ pub enum Variant {
     /// server's business (`node.rs`), and the core ignores this variant.
     // D-294: an error of the flusher or of an apply ends the server.
     ApplyFailsAlone,
+    /// An error of the socket ends the server as if it had been told to: `run` returns `Ok(())`,
+    /// and nothing says why (`node.rs`). The core ignores it.
+    // D-294
+    SocketEndsUnsaid,
 }
 
 impl Variant {
@@ -427,6 +431,7 @@ impl Variant {
         Variant::StagingListErrorIgnored,
         Variant::OldLogRemovalErrorIgnored,
         Variant::ApplyFailsAlone,
+        Variant::SocketEndsUnsaid,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -484,6 +489,7 @@ impl Variant {
             Variant::StagingListErrorIgnored => 1 << 45,
             Variant::OldLogRemovalErrorIgnored => 1 << 46,
             Variant::ApplyFailsAlone => 1 << 47,
+            Variant::SocketEndsUnsaid => 1 << 48,
         }
     }
 }

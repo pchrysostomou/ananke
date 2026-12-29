@@ -1567,13 +1567,13 @@ fn ends_and_the_next_start_is_right(
 }
 
 /// An install that was adopted and retired does not come back over what the server acknowledged
-/// after it (#435). A process was killed between the removal of the staging `CURRENT` and the sync of
-/// that, and the disk refuses that sync to the next start too.
+/// after it (#435). A process was killed between the removal of the staging `CURRENT` and the sync
+/// of that, and the disk refuses that sync to the next start too.
 ///
 /// The pair is `StagingSyncErrorIgnored`, the start as it was: it goes on, and where the loss of
-/// power takes the removal, the install is put over a newer term, vote and entry. The removal is the
-/// first of the names that the directory has pending, so that is one seed in about as many as the
-/// install has files.
+/// power takes the removal, the install is put over a newer term, vote and entry. The removal is
+/// the first of the names that the directory has pending, so that is one seed in about as many as
+/// the install has files.
 // D-293: a start does not ignore an error of the disk.
 #[test]
 fn a_retired_install_does_not_come_back_over_newer_writes() {
@@ -1618,11 +1618,12 @@ fn an_install_that_cannot_be_listed_is_not_taken_for_none() {
     }
 }
 
-/// A segment of the old store's log that cannot be removed does not stay beside the installed store.
+/// A segment of the old store's log that cannot be removed does not stay beside the installed
+/// store.
 ///
 /// The pair is `OldLogRemovalErrorIgnored`, the adoption as it was: the open replays that segment
-/// over the installed tables, and the server is back in the term of its old store with the vote that
-/// it had there.
+/// over the installed tables, and the server is back in the term of its old store with the vote
+/// that it had there.
 // D-293: a start does not ignore an error of the disk.
 #[test]
 fn a_segment_of_the_old_log_does_not_stay_beside_the_installed_store() {

@@ -1095,9 +1095,9 @@ pub enum Local {
         /// Its core, restored from the split's floor.
         core: Box<Raft>,
     },
-    /// The node cannot go on: an apply has failed, or the flusher of its engine
-    /// ([`Engine::on_failure`](ananke_storage::engine::Engine::on_failure)). The `raft` task ends with
-    /// this error, whatever range stands still ([`Host::ends`]).
+    /// The node cannot go on: an apply has failed, or its socket, or the flusher of its engine
+    /// ([`Engine::on_failure`](ananke_storage::engine::Engine::on_failure)). The `raft` task ends
+    /// with this error, whatever range stands still ([`Host::ends`]).
     // D-294: an error of the flusher or of an apply ends the server.
     Failed(io::Error),
 }
@@ -5554,6 +5554,8 @@ async fn meta_sender<E: Environment>(
         .collect();
     // D-113: `RefillNotResent` read from the range layer's set.
     let resends_refill = !variants.contains(RangeVariant::RefillNotResent);
+    // D-294: a send that fails is a packet that is lost, and the next round sends it again.
+    let ends_at_a_failed_send = variants.contains(RangeVariant::MetaEndsAtAFailedSend);
     // D-209: with both of its instruments on, the task is the one before it. That is the two
     // bugs they name, and five things more that neither has alone: every job and every answer
     // begins the period of both errands again; the two tick together, and the updates' turn
@@ -5783,7 +5785,8 @@ async fn meta_sender<E: Environment>(
                     command: Command::Refill { node: id.0, run },
                 },
             };
-            if sock.send(*addr, request.encode()).await.is_err() {
+            let sent = sock.send(*addr, request.encode()).await;
+            if sent.is_err() && ends_at_a_failed_send {
                 return;
             }
         }
@@ -5808,7 +5811,8 @@ async fn meta_sender<E: Environment>(
                     },
                 },
             };
-            if sock.send(*addr, request.encode()).await.is_err() {
+            let sent = sock.send(*addr, request.encode()).await;
+            if sent.is_err() && ends_at_a_failed_send {
                 return;
             }
         }
@@ -5975,9 +5979,10 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             .collect();
         let installing = installing.clone();
         async move {
-            loop {
-                let Ok((from, bytes)) = sock.recv().await else {
-                    break;
+            let ended = loop {
+                let (from, bytes) = match sock.recv().await {
+                    Ok(received) => received,
+                    Err(error) => break error,
                 };
                 if is_ranged(&bytes) {
                     if let Ok(ranged) = RangedRequest::decode(bytes.clone()) {
@@ -6117,8 +6122,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         });
                     }
                 }
+            };
+            // D-294: an error of the socket ends the node, and says why.
+            if node_variants.contains(NodeVariant::SocketEndsUnsaid) {
+                inbox.close();
+            } else {
+                local.push(Local::Failed(ended));
             }
-            inbox.close();
         }
     });
 
@@ -6780,7 +6790,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     if let Some(answers) = rebalance_answers {
         answers.close();
     }
-    // D-294: the engine lets go of the queue, in which an input can hold a store, and so the engine.
+    // D-294: the engine lets go of the queue, in which an input can hold a store, and so the
+    // engine.
     engine_of_node.on_failure(drop);
     ran
 }
@@ -13298,6 +13309,32 @@ mod tests {
                 leader: leader.map(ServerId),
             },
         )
+    }
+
+    /// A descriptor that is too long for a packet is never sent, and the task goes on with its
+    /// other errands: one that fits is sent in each round, and a refill is asked for. With
+    /// `MetaEndsAtAFailedSend` the task has ended at the first, and the node asks for nothing.
+    // D-294
+    #[test]
+    fn a_send_that_fails_does_not_end_the_meta_task() {
+        let asked = |variants: &[RangeVariant]| {
+            let Does::Job(MetaJob::Send { range, descriptor }) = update(4) else {
+                unreachable!("an update is a job of that kind")
+            };
+            let end = Bytes::from(vec![b'z'; ananke_env::MAX_FRAME_LEN]);
+            let descriptor = RangeDescriptor { end, ..descriptor };
+            let long = Does::Job(MetaJob::Send { range, descriptor });
+            let script = vec![(0, long), (10, update(5)), (20, Does::Refill)];
+            let (asked, _) = meta_task(variants, 350, script);
+            asked.into_iter().map(|(_, _, seq)| seq).collect::<Vec<_>>()
+        };
+        // The numbers follow the run's own, which is 1.
+        let right = asked(&[]);
+        for (seq, least) in [(2, 0), (3, 3), (4, 3)] {
+            let times = right.iter().filter(|asked| **asked == seq).count();
+            assert!(times >= least && (times > 0) == (least > 0), "{right:?}");
+        }
+        assert!(asked(&[RangeVariant::MetaEndsAtAFailedSend]).is_empty());
     }
 
     /// A question about a joining server goes out again under its own number while range 0 is
