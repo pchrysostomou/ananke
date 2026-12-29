@@ -12,6 +12,9 @@ authors.workspace = true
 
 [dependencies]
 ananke-env = { path = "../ananke-env" }
+ananke-raft = { path = "../ananke-raft" }
+ananke-shard = { path = "../ananke-shard" }
+ananke-storage = { path = "../ananke-storage" }
 bytes.workspace = true
 clap.workspace = true
 

@@ -37,6 +37,9 @@ name = "ananke-server"
 version = "0.4.0"
 dependencies = [
  "ananke-env",
+ "ananke-raft",
+ "ananke-shard",
+ "ananke-storage",
  "bytes",
  "clap",
  "tempfile",
