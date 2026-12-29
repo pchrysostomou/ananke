@@ -161,10 +161,15 @@ a new id (§3).
 round, and one round for reads is under way at a time. A read that comes meanwhile waits, and when
 a majority has answered that round one round begins for all that wait. An answer counts for a read
 only if its append left after the read came. A majority can have answered an earlier append and
-elected another leader since, and that one can have answered a write. Such a read is confirmed by
-any later append, a heartbeat or one with entries too, so a round that is lost holds nobody longer
-than until the next heartbeat. The round has no state of its own: it is under way while a read that
-it was sent for has no majority of the voter sets in force. It ends with its leader's office.
+elected another leader since, and that one can have answered a write. The clock's reading does not
+tell the two apart, since the leader's machine can have stood still in between, and its clock with
+it. So the leader gives each read a time of its own: one more than what the clock reads, and than
+the time of every read before. An append carries the latest of these times, or what the clock reads
+when it leaves, whichever is more, and its answer gives that back. The answer counts from the read's
+time on, and an append that left before the read came carries less. Any later append confirms the
+read, a heartbeat or one with entries too, so a round that is lost holds nobody longer than until
+the next heartbeat. The round has no state of its own: it is under way while a read that it was sent
+for has no majority of the voter sets in force. It ends with its leader's office.
 
 *Lease reads* skip the heartbeat round while a lease holds, where the server's
 configuration lets them (`lease_reads`, below). The lease is granted by
@@ -179,7 +184,9 @@ before `lease_end` is served at the commit index without the round.
 A read can ask for the round although the lease holds, and one does: the question of a
 replica that deletes itself on the answer (SHARD.md §7, step 5; D-211). The lease runs by
 the leader's own clock, and the guard below is not shown to be sufficient. A stale read is
-one wrong answer. A deletion cannot be undone.
+one wrong answer. A deletion cannot be undone. Where the server's lease answers reads, a read that
+takes a round has what the clock reads as its time, and no more. An append that left at that same
+reading counts for it, though the machine can have stood still in between (D-297).
 
 *What a lease assumes of a machine that stands still (D-296).* The bound on drift is about
 clocks that run. The clock of a machine that sleeps stops with it, and so does the clock of
@@ -1404,6 +1411,8 @@ no known-buggy variant: its crash test,
 | `WaitingAnswersDoNotCount` | §1: before a tick ends an office for want of answers, the answers to that office which wait in the inbox are stepped (D-279); the variant's loop steps the tick whatever waits, as both servers did before. It is a rule of the two loops, and the core ignores the variant | directed runs of both loops: `crates/ananke-raft/tests/node.rs`, `crates/ananke-shard/src/node.rs` and `crates/ananke-shard/src/node/tests/reads.rs`. No check of a sweep names it: no answer is wrong, the range only has no leader for a while | a leader whose loop is late by a window of check quorum: a long row of reads, or a process that stood still |
 | `ChangeBeforeFirstApply` | §1: a leader takes a change of voters only once it has applied an entry of its own term (Q23); the variant takes one at once, the core as built before D-158 | check 22's clause on a leader's first entry (SHARD.md §8), on every seed of the directed runs of `sim/merge/early.rs`. In one of them the range is frozen for a merge and its new leader has yet to learn it: no other rule holds the change back there | a change that an operator asks of a server which has just been elected |
 | `ReadTakesTheRoundUnderWay` | §1: where reads share rounds, a read that comes while one is under way waits for the next (D-297); the variant lets it take the one under way, whose appends left before the read came | a directed schedule in `crates/ananke-raft/tests/lease.rs` and the random schedules of the cores (`sim/tests/cores.rs`): a stale read | a read that comes between a follower's answer and its arrival, while the others have elected a leader that has committed a write |
+| `HeartbeatAtTheReadsReadingCounts` | §1: a read's time is more than what any append carries that left before the read came (D-297); the variant gives a read that comes while no round is under way what the clock reads, the core as a review found it | linearizability: a read misses a write on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::stood_still_after_a_heartbeat`; the random schedules of the cores (`sim/tests/cores.rs`): a stale read; and a directed schedule in `crates/ananke-raft/tests/lease.rs` | a heartbeat that a tick sends, whose answer is late, a leader whose machine and clock stand still from that moment on, and a read at the reading at which they go on, while its successor has answered a write |
+| `ReadMissesItsOwnRound` | §1: an append carries the time of the latest read (D-297); the variant's carries the clock's reading alone, as from a server that puts its clock over what the core said | the time that a read takes: the round that began for it does not confirm it, and the next heartbeat does, on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::read_by_its_round`. No answer is wrong, so no other check of a server's run names it. In a core alone the check `a confirmed read waits` of `sim/cores.rs` does, on 2 292 of 6 000 random schedules | a read that no lease answers, at a leader to which nothing happens |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

@@ -53573,41 +53573,56 @@ reads that come together on three servers sent 200 appends.
 **Decision.** `RaftConfig::reads_share_rounds`, off by default. Both servers set it where `lease_reads` is off.
 - One round is under way at a time. A read that comes meanwhile waits, and when a majority has answered the round before, one
   round begins for all that wait. The hundred reads take two rounds and four appends.
-- *No read takes the answer of a round that left before it came.* An acknowledgement carries what the leader's clock read when
-  the append left, and counts for a read only from the read's own reading on. Where the clock still reads what it read when
-  the round under way left, the read waits for a later append all the same.
+- *No read takes the answer to an append that left before it came.* The core gives each read a time: one more than what the
+  clock reads, and than the time of every read before (`Raft::floor`). An append carries the latest of these times, or what
+  the clock reads when it leaves, whichever is more. Its answer gives that back and counts from the read's time on. An append
+  that left before the read came carries less, also where the clock has stood still since.
 - *A round has no state of its own.* It is under way while a read that it was sent for has no majority of the voter sets in
   force. So a change of the voters and the end of an office leave no round behind. A round whose appends were lost ends with
   the answers to the next heartbeat.
 - A round is a trace event, `RaftReadRound`, with the number of reads that it is for.
 
-**Found on the way.** At first a read behind a round waited for an append that left one nanosecond later than the read came.
-Where the round before got its majority in that same instant, the next round left at the read's own reading and did not
-confirm it, and the read waited for the heartbeat after that. It was not answered wrongly. The directed test of the hundred
-reads and the cores' schedule 3 both found it (run 52583840031). Now it waits for an append that left later than the round
-under way.
+**What a review found.** At first a read's time was the clock's reading, and one more only behind a round under way. A tick's
+heartbeat is no round. It can leave at the very reading at which a read comes, if the leader's machine stands still in between
+and its clock with it. Meanwhile the others can elect a leader, which answers a write. A late answer to that heartbeat then
+confirmed the read, and the read missed the write. This could meet a server whose lease answers no reads on a machine that
+stands still, which is the case that the switch of D-296 is there for. On a clock that counts nanoseconds the two readings
+will hardly ever be the same. In the simulator they are: 200 of 200 seeds on one group and on the node (run 52598455002), and
+the core alone does it too (run 52596290156). With a time that is one more, the same trial finds nothing (run 52598475537).
 
-**The known-broken variant** `ReadTakesTheRoundUnderWay` lets a read take the answers to the round under way. A directed test
-shows it: another leader has committed a write, and the read misses it. The random schedules of the cores have four worlds
-with shared rounds. Three of them never caught the variant, on 6,000 schedules in each (run 52586034628): the answer to the
-round has to stay under way while the others elect a leader and commit an entry, and the read has to come before that answer.
-In the fourth, `LATE`, this is one step of a schedule among the others. There the variant serves a stale read on 2,484 of
-6,000 schedules. The correct core was asked for a read behind such an old answer 52,260 times, and none of its 90,000
-schedules in any of the four worlds breaks (run 52590093159).
+**What holds.** With the lease off no append that left before a read came confirms it, if only the clock never goes back; with
+the lease on that is not so for a read that takes a round, the question of D-211 among them, whose time is still the clock's
+reading. A time in the appends would change the bytes of the runs of today. D-296 keeps the lease off where a machine can
+stand still.
 
-**No seed moves**, since no run of today has the setting on. The digests are of both pieces together (D-296).
+**The known-broken variants**, each beside the right core on the same seeds.
+- `ReadTakesTheRoundUnderWay` lets a read take the answers to the round under way. A directed test shows the write that it misses.
+- `HeartbeatAtTheReadsReadingCounts` is the core as the review found it. A shape on whole servers catches it on 1,000 of 1,000
+  seeds on one group and on 1,000 on the node, and the right one passes all (`stood_still_after_a_heartbeat`, run 52604535517).
+- `ReadMissesItsOwnRound` puts the clock's reading alone into an append, as a server would that puts its clock over the core's
+  time. The read's own round does not confirm it, and it waits for the next heartbeat. No answer is wrong. The cores' schedules
+  see it in a core, and nothing saw it in a server until a shape asked how long a read takes: it is caught on 1,000 of 1,000
+  seeds on one group and on 1,000 on the node (`read_by_its_round`, run 52611024483).
 
-**Rejected.**
-- *A number for each round in the appends and their answers.* They already carry when the append left, by the leader's clock,
-  and that says all that a number would. The messages stay as they are.
-- *Sharing where the lease is on.* A read seldom needs a round there, and every run of today would move.
-- *Waiting a while before a round, so that more reads take it.* A read that comes alone would wait for nothing.
+**The random schedules** of the cores have four worlds with shared rounds. For the first two variants an old answer has to
+stay under way while the others elect a leader and commit an entry, and a read has to come before it. In the world `LATE`
+that is one step among the others: a read is stale on 1,600 of 6,000 schedules with the first and on 478 with the second. The
+other three catch neither, on 6,000 schedules in each (run 52611024483). At first the clock moved with every read there,
+which hid the second. Now it stands still in a third of the steps. The correct core was asked behind an old answer 63,294
+times in the 90,000 schedules of `LATE`, 12,397 times at the reading at which a heartbeat had left. None of its 90,000
+schedules in any of the four worlds breaks (run 52604535517).
 
-**Tested.** Directed tests of the core (`crates/ananke-raft/tests/lease.rs`) count the rounds and the appends of a hundred
-reads, and ask for reads beside an answer under way and at the very reading at which a round left. The shape of D-296 asserts
-that reads share rounds where the lease is off, and only there. Plants, each failing for its own reason: a round begins though
-one is under way, none begins at the end of a step, a read takes the round that left at its own reading, any answer confirms a
-read, and either server does not say that reads share rounds (runs 52589243986 and 52589825747).
+**No seed moves.** No run of today has the setting on, and where it is off the core puts 0 into the appends, as before. The
+digests of the 185 families are the same before and after: 1,850 lines (run 52611001415).
+
+**Rejected.** *A number for each round in the appends and their answers:* they carry a time already, and the messages stay as
+they are. *Sharing where the lease is on:* a read seldom needs a round there, and every run of today would move. *Waiting a
+while before a round, so that more reads take it:* a read that comes alone would wait for nothing.
+
+**Tested.** Directed tests of the core (`crates/ananke-raft/tests/lease.rs`): the rounds and appends of a hundred reads, reads at
+the very reading of a round and of a heartbeat, a read while a change is joint. Plants, each failing for its own reason: when a
+round begins and what confirms a read (runs 52589243986 and 52589825747), the three parts of a read's time (run 52604623742),
+either server's clock over it (run 52611024483), a joint change confirmed by the old voters alone (run 52613219450).
 
 ---
 
