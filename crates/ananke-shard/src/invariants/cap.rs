@@ -145,6 +145,10 @@ pub struct Cap {
     /// The most moves off one node that all of them had.
     most_off_one: usize,
     broken: Option<String>,
+    /// What the question to an office that lasts alone said first, also where another question of this
+    /// fold had said something before.
+    // D-283
+    alone: Option<String>,
 }
 
 impl Cap {
@@ -164,6 +168,7 @@ impl Cap {
             most_to_one: (0, 0),
             most_off_one: 0,
             broken: None,
+            alone: None,
         }
     }
 
@@ -343,6 +348,14 @@ impl Cap {
         self.most_off_one
     }
 
+    /// What the question to an office that lasts alone and is young said first. [`verdict`](Self::verdict)
+    /// has the first word of all this fold's questions, so it can be silent about this one.
+    // D-283
+    #[must_use]
+    pub fn alone(&self) -> Option<&str> {
+        self.alone.as_deref()
+    }
+
     /// Whether `node` is in office.
     pub(super) fn in_office(&self, node: u64) -> bool {
         self.offices.contains_key(&node)
@@ -488,13 +501,15 @@ impl Cap {
         };
         let under_way = self.moves.iter().filter(|open| open.counts());
         let ranges: Set<u64> = under_way.map(|open| open.range).collect();
-        if self.offices.len() == 1 && ranges.len() > self.at_once && self.broken.is_none() {
-            self.broken = Some(format!(
+        if self.offices.len() == 1 && ranges.len() > self.at_once && self.alone.is_none() {
+            let said = format!(
                 "at {at:?} the rebalancer on node {node}, alone in office since {since:?}, begins a move \
                  with which {} are under way, and {} are allowed: ranges {ranges:?}",
                 ranges.len(),
                 self.at_once,
-            ));
+            );
+            self.broken.get_or_insert_with(|| said.clone());
+            self.alone = Some(said);
         }
     }
 

@@ -5,6 +5,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ananke_shard::invariants::cap::Cap;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::balance::grown::{self, AT_ONCE, Grown, Moved, Shape};
 use ananke_sim::{seeds, sweep, verdict};
@@ -45,8 +46,9 @@ fn beside_what_it_found(report: &Grown) -> usize {
 /// `RebalancerIgnoresTheCap` in the run where the changes of a rebalancer that crashed outlast the
 /// takeover: the next one begins moves beside them as if they were not there. The check of the cap names
 /// it by the question that it asks of an office that is alone and young, and the second reading finds more
-/// than four. The right one has four at most by the same reading, and
-/// on some seeds it does begin a move beside a change that it found.
+/// than four. That question is read by itself: the rebalancer that crashed can have had five moves of its
+/// own under way, and then the check's first word is about those. The right one has four at most by the
+/// same reading, and on some seeds it does begin a move beside a change that it found.
 #[test]
 fn a_rebalancer_that_counts_nothing_that_it_finds_is_caught() {
     let beside = AtomicUsize::new(0);
@@ -55,10 +57,11 @@ fn a_rebalancer_that_counts_nothing_that_it_finds_is_caught() {
         let right = beside_what_it_found(&ran(RangeVariants::correct()));
         beside.fetch_add(usize::from(right > 0), Ordering::Relaxed);
         let broken = ran(RangeVariants::of(&[RangeVariant::RebalancerIgnoresTheCap]));
-        let (most, said) = (beside_what_it_found(&broken), broken.capped().err());
+        let mut cap = Cap::new(AT_ONCE);
+        cap.extend(&broken.records);
+        let (most, said) = (beside_what_it_found(&broken), cap.alone());
         println!("F {seed} right {right} broken {most} {said:?}");
-        let named = (said.as_ref()).is_some_and(|said| said.contains("alone in office since"));
-        let caught = named && most > AT_ONCE && right <= AT_ONCE;
+        let caught = said.is_some() && most > AT_ONCE && right <= AT_ONCE;
         let why = || format!("seed {seed}: right {right}, broken {most}, {said:?}");
         caught.then_some(()).ok_or_else(why)
     });
