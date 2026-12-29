@@ -53500,4 +53500,65 @@ runs real nodes, and one was told too widely.
 
 ---
 
-_Next entry: D-292. Add one before implementing anything not covered above._
+## D-293 — A start of the server ends at an error of the disk that leaves open which store is in force (corrects D-041; ananke#435)
+
+**Decided 2026-12-29.**
+
+**What was wrong.** Before its engine opens, the server of one Raft group puts a completed install in the place of its own
+store (D-041). That start dropped three errors of the disk, and after each of them it served a store that was not the right
+one, or that did not stay the right one. All three were found by reading, two of them in ananke#435.
+
+1. *The sync after a sweep.* An adoption ends with the removal of the staging `CURRENT` and the sync of that. If the process
+   is killed between the two, the next start finds a staging directory without a `CURRENT`, takes it for an install that
+   never finished, removes what is there and syncs the directory. It dropped an error of that sync and served. A loss of
+   power could then bring the staging directory back whole, and the start after it put the old install over all that the
+   server had acknowledged since.
+2. *The listing of the staging directory.* Any error of it counted as "nothing is staged". The store opened that an
+   acknowledged install had replaced, and the next start put the install over what that store had taken.
+3. *The removal of the old store's files,* after the switch. A segment of the old log that stays is not told from one of the
+   installed store. The open replays what it holds past the installed `flushed_seq`, so the server was back in the term of
+   its old store, with the vote that it had there.
+
+**Decision.** Each of them ends the start with the disk's error. The server traces it and stops, as it does for every other
+error on this path, and a later start does the same steps again. In the third place the staging `CURRENT` is still there, so
+the next start adopts again from the beginning. Two answers are no error: a staging directory that is not there, before the
+first stream, and an old `CURRENT.tmp` that is not there any more, because the adoption's own switch has renamed it.
+
+A node with ranges does not pass here: it stages elsewhere and installs into the running engine (D-054).
+
+**The other errors that this path drops** stay dropped, since nothing rests on them: the removals of the swept files, none of
+which counts without a `CURRENT`; the removals and the sync after the staging `CURRENT` is durably gone; the sweep of old
+checkpoints, which the next one does again; and the assembler's sweep, which leaves a `CURRENT` alone. `format.rs` and
+`store.rs` drop none.
+
+**How it is tested.** The simulated disk learns to refuse one listing and one removal (`Refused::ReadDir`, `Refused::Remove`,
+after D-275), and draws nothing for it. In `crates/ananke-raft/tests/snapshot.rs` three tests run a start on such a disk, 100
+seeds each, with the start as it was beside the right one: `StagingSyncErrorIgnored`, `StagingListErrorIgnored` and
+`OldLogRemovalErrorIgnored`. Each compares what the store says of its server, the term, the vote and the last index: when a
+start has got through, and once more after a newer term, vote and entry, a loss of power and another start.
+- The right start fails with the disk's error on every seed. The next one serves the install, and what is acknowledged on it
+  is there after the loss of power.
+- With the first variant the old install is back over the newer state on 12 of 100 seeds. The loss of power has to take the
+  removal of the `CURRENT`, the first of the names that the directory has pending.
+- With the second, the replaced store serves on every seed, and what it acknowledged is gone after the next start.
+- With the third, the server is back in term 20 with the vote of that term on every seed, where the install says 21.
+
+Each assertion was tried by a plant, and each plant failed the test that it aims at for its own reason: runs 52581711029 and
+52582177744, thirteen plants and two controls. One plant, a start that takes a `CURRENT.tmp` that is gone for an error, was
+expected in the third test as well, whose course never comes to it; it was run again with the right expectation (52583718230).
+Another, a start that takes a missing staging directory for an error, never came to its end: the three tests had failed for it,
+and others wait for a server that cannot start.
+
+No seed of a sweep moves, since no sweep refuses a listing, a removal or a sync of a directory: the traces of 185 families of
+runs, 200 seeds each, hash as before (runs 52585635775 and 52589389979). The second tree has the change of D-294 in it too.
+
+**Rejected.**
+- *A start that tries again itself.* It would need a bound and a pause of its own, and whoever starts the process has both.
+- *Letting a table or a manifest of the old store stay, and stopping only for a segment of the log.* The open removes such a
+  file as an orphan, or falls back to it when a later manifest is damaged. One rule for every file is easier to see right.
+- *Going on without the staged install and saying so in the trace.* The old store would take writes that the next start
+  throws away.
+
+---
+
+_Next entry: D-294. Add one before implementing anything not covered above._
