@@ -49,9 +49,9 @@ or takes it back in, and before the first client that names a range's generation
 - **A rebalancer** on the node that leads the first range evens out replicas and leaders, empties a node that an
   operator takes out, and replaces the replicas of a store that was lost. It runs only if your program sets `rebalance`,
   on every node.
-- **Writes take effect once, also around a split and a merge.** A client that hears that its server has the range no
-  more may take a new number for its write only where the refusal is final, and only if it sent that write to no other
-  server (D-249, D-267).
+- **A split or a merge does not make a write take effect twice, but for the case of #21, below.** A client that hears that
+  its server has the range no more may take a new number for its write only where the refusal is final, and only if it sent
+  that write to no other server (D-249, D-267).
 - **A loss of power no longer costs a store that is in use.** An open does not go by what a crash can still take, and does
   not take a torn record that was never synced for a damaged disk (D-266, D-275). One case is left, in a server's very
   first start (#431, below).
@@ -65,11 +65,18 @@ and each time every node is back within 10 % of its share of replicas and leader
 These can give wrong data, each in a rare case:
 
 - A server that starts on an empty disk, under an id that the cluster knows, takes itself for a new one. It can vote twice,
-  or for a leader that lacks acknowledged writes ([#43](https://github.com/pchrysostomou/ananke/issues/43)). Never do
-  that. An empty directory where a disk is not mounted looks the same to it, so see that the disk is there before it
+  or for a leader that lacks acknowledged writes ([#43](https://github.com/pchrysostomou/ananke/issues/43)). Never start a
+  server so. An empty directory where a disk is not mounted looks the same to it, so see that the disk is there before it
   starts. Give a server whose disk is gone a new id, and take the old one out. One of the first three nodes cannot be
   taken out yet, since the cluster's own two ranges stay on those three. If its disk is gone, the cluster goes on without
   it, but not without a second of the three (#426, below).
+- An older copy of one server's disk does the same harm, be it a backup or an earlier snapshot of a virtual machine. The
+  server has forgotten what it acknowledged since, and nothing notices. Never let it go on from such a copy, and treat it
+  as one whose disk is gone.
+- A write can take effect twice ([#21](https://github.com/pchrysostomou/ananke/issues/21)). A server remembers in its own
+  memory alone which writes it has taken. So a copy that comes late, after a restart or at another server, can be taken for
+  a new write, or be refused although the write was done. A client that hears nothing of a write must not send it again,
+  under any number: it may have taken effect, or may do so yet.
 - A leader whose machine was suspended can answer a read by a lease that ran out meanwhile, and so give an old value
   ([#356](https://github.com/pchrysostomou/ananke/issues/356)). Do not suspend the machine of a running node, and do not
   pause it or take a snapshot of it where it is a virtual one.
@@ -104,8 +111,9 @@ are lost, a write that only those two had is gone with them, so keep the damaged
   still takes writes, and its log and its memory grow ([#55](https://github.com/pchrysostomou/ananke/issues/55)). A server
   on top of it does not notice ([#455](https://github.com/pchrysostomou/ananke/issues/455)).
 - Where 64 entries of one range that follow each other are larger than 16 MiB together, their leader cannot send them, and
-  the range can stand still until that server is started again
-  ([#454](https://github.com/pchrysostomou/ananke/issues/454)). Keep each value under 250 KiB.
+  the range can stand still until another server leads, as after a stop of that one
+  ([#454](https://github.com/pchrysostomou/ananke/issues/454)). Keep each write under 250 KiB: its key and its value
+  together, and for a compare-and-set the expected value as well.
 
 And these are limits:
 
