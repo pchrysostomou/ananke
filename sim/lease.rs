@@ -852,8 +852,9 @@ pub fn late_first_append(
     Some(stage.end())
 }
 
-/// For how long the process of shape 7 stands still at the most while its clock runs: well within
-/// the two election timeouts after which a silent replica owes its election.
+/// How long the others of shape 7 have to elect a leader before the old one's process goes on all
+/// the same, where its clock runs. That is well within the two election timeouts after which a
+/// silent replica owes its election.
 // D-296
 const PAUSED: Duration = Duration::from_millis(300);
 
@@ -873,8 +874,8 @@ pub enum Still {
 /// successor before it takes the read. The client there gives up before the cut ends. Once it has
 /// ended, a client reads at the successor, which answers by its lease or by a round.
 ///
-/// Where its clock runs, the leader goes on after 300 ms at the latest, elected successor or not:
-/// its other replicas owe an election by that clock, and the check of the timers asks for it. The
+/// Where its clock runs, the leader goes on after 300 ms if nobody has been elected by then: its
+/// other replicas owe an election by that clock, and the check of the timers asks for it. The
 /// client reads there after the successor's write all the same.
 ///
 /// # Panics
