@@ -110,7 +110,7 @@ use crate::memtable::{Memtable, Value};
 use crate::merge::{MergeIter, Source};
 use crate::sst::{SstReader, SstWriter};
 use crate::turnstile::Turnstile;
-use crate::wal::{self, Append, HeadGapPolicy, Recovery, Seq, Wal, WalConfig};
+use crate::wal::{self, Append, Failure, HeadGapPolicy, Recovery, Seq, Wal, WalConfig};
 
 pub(crate) type FileOf<E> = <<E as Environment>::Fs as FileSystem>::File;
 
@@ -197,6 +197,11 @@ pub enum Variant {
     /// that sync leaves a `CURRENT` that a loss of power still takes back.
     // D-275: an open makes durable what it goes by.
     OpenTrustsItsDirectory,
+    /// The flusher that meets an error of the disk traces it and ends, and nobody else hears of it.
+    /// The engine goes on taking writes: they stand in the log and in memory, no table is made any
+    /// more, and both grow (#455).
+    // D-294: an error of the flusher ends the engine.
+    FlusherEndsAlone,
 }
 
 /// Which tables a read enters: a walk over a range of keys, which is [`Engine::scan`],
@@ -692,7 +697,16 @@ struct Flusher {
     /// An install has put its tables in service, and the flusher has not looked at level 0 since.
     // D-282
     looks: bool,
+    /// The error at which the task has ended.
+    // D-294
+    failed: Option<Failure>,
+    /// Whom to tell of that ([`Engine::on_failure`]).
+    // D-294
+    tell: Option<Tell>,
 }
+
+/// What an owner has called when its engine cannot go on ([`Engine::on_failure`]).
+type Tell = Box<dyn FnOnce(io::Error) + Send>;
 
 pub(crate) struct Shared<E: Environment> {
     pub(crate) env: E,
@@ -1308,6 +1322,8 @@ impl<E: Environment> Engine<E> {
                 waker: None,
                 closed: false,
                 looks: false,
+                failed: None,
+                tell: None,
             }),
             quiesced: AtomicBool::new(false),
             turnstile: Turnstile::default(),
@@ -1551,6 +1567,29 @@ impl<E: Environment> Engine<E> {
     // D-044: a durable refusal, and a refused engine that does no work.
     pub fn quiesce(&self) {
         self.shared.quiesce("the store was refused for lost state");
+    }
+
+    /// Has `tell` called once, with the error, when this engine cannot go on: its one flusher has
+    /// met an error of the disk, in a flush or in a compaction, and has ended. The engine is quiesced
+    /// then, and takes no write any more: each one gets that error, as after a failed write of the
+    /// log. Everything that was acknowledged is in the tables and the log, and the next open goes on
+    /// from there. Where it has happened already, `tell` is called at once. A second call takes the
+    /// place of the first.
+    ///
+    /// The flusher calls `tell`, so that should pass the word on and do nothing else.
+    // D-294: an error of the flusher ends the engine.
+    pub fn on_failure(&self, tell: impl FnOnce(io::Error) + Send + 'static) {
+        let failed = {
+            let mut flusher = lock(&self.shared.flusher);
+            if flusher.failed.is_none() {
+                flusher.tell = Some(Box::new(tell));
+                return;
+            }
+            flusher.failed.clone()
+        };
+        if let Some(failure) = failed {
+            tell(failure.error());
+        }
     }
 
     /// Whether the engine is quiesced.
@@ -2166,6 +2205,23 @@ impl<E: Environment> Drop for Engine<E> {
 }
 
 impl<E: Environment> Shared<E> {
+    /// The flusher ends at `error`, and the engine with it: nothing is flushed or compacted, no
+    /// write is taken, and the owner hears of it ([`Engine::on_failure`]).
+    // D-294: an error of the flusher ends the engine.
+    fn fail(&self, error: &io::Error) {
+        let failure = Failure::of(error);
+        self.quiesce("a flush or a compaction failed");
+        self.wal.end(&failure);
+        let tell = {
+            let mut flusher = lock(&self.flusher);
+            flusher.failed = Some(failure.clone());
+            flusher.tell.take()
+        };
+        if let Some(tell) = tell {
+            tell(failure.error());
+        }
+    }
+
     /// Quiesces the engine and wakes the flusher, which stops at its check. The
     /// first call traces it; later ones do nothing.
     // D-044: a durable refusal, and a refused engine that does no work.
@@ -3352,8 +3408,10 @@ impl<E: Environment> Future for NextWork<'_, E> {
 /// manifest, switch, release, then the log segments the table made redundant; after each
 /// flush, compaction rounds until no level is over its limit, when the engine runs
 /// compaction in the background. Each step holds the turnstile. On an I/O error it
-/// reports `FlusherFailed` and stops; reads keep working from the memtables it left,
-/// and the log grows.
+/// reports `FlusherFailed` and ends, and the engine takes no write from then on
+/// ([`Engine::on_failure`], D-294); reads keep working from the memtables it left. A next
+/// error could come at every later manifest as well: the one that failed may be on the
+/// disk under the number that the next one would take (#55), and only an open sorts that out.
 ///
 /// An install flushes memtables and puts tables into level 0 without this task. So it looks at
 /// level 0 after each, and makes the same rounds where the level holds
@@ -3406,6 +3464,9 @@ async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
             shared.env.trace(TraceEvent::FlusherFailed {
                 error: error.to_string(),
             });
+            if shared.config.variant != Variant::FlusherEndsAlone {
+                shared.fail(&error);
+            }
             return;
         }
     }

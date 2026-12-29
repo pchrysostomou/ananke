@@ -2,7 +2,7 @@
 //! memtables, the flush pipeline, and replay on reopen. The crash sweep with every
 //! fault on is `sim/engine.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -3785,4 +3785,185 @@ fn no_round_follows_an_install_that_fails_at_its_manifest() {
             );
         }
     }
+}
+
+// ---- An error of the disk ends the flusher, and with it the engine (D-294) ----
+
+/// The writes of a course, one record each. Four of them fill a memtable.
+const FILLING: usize = 60;
+
+thread_local! {
+    /// How many syncs of the directory still go through before the one that is refused.
+    static SYNCS_BEFORE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn the_sync_that_is_due(path: &Path) -> bool {
+    path == Path::new("/db") && {
+        let before = SYNCS_BEFORE.get();
+        SYNCS_BEFORE.set(before.wrapping_sub(1));
+        before == 0
+    }
+}
+
+/// What a disk refuses the flusher: the operation, the path, and how many syncs of the directory go
+/// through first, where it is one of those.
+type Place = (&'static str, Refused, fn(&Path) -> bool, usize);
+
+/// The flush of the second memtable writes the second table, and the fourth table at level 0 brings
+/// a compaction, which writes the fifth. A flush syncs the directory for its table, for its
+/// manifest and for the rename of `CURRENT`.
+const FLUSHER_REFUSED: &[Place] = &[
+    (
+        "a write of a table in a flush",
+        Refused::Write { kept: 0 },
+        |path| path.ends_with("000002.sst"),
+        0,
+    ),
+    (
+        "a write of a table in a compaction",
+        Refused::Write { kept: 0 },
+        |path| path.ends_with("000005.sst"),
+        0,
+    ),
+    (
+        "the creation of CURRENT.tmp",
+        Refused::Create,
+        |path| path.ends_with("CURRENT.tmp"),
+        0,
+    ),
+    ("the first sync", Refused::SyncDir, the_sync_that_is_due, 0),
+    ("the second sync", Refused::SyncDir, the_sync_that_is_due, 1),
+    ("the third sync", Refused::SyncDir, the_sync_that_is_due, 2),
+];
+
+/// What came of a flusher that met an error, with the process that had it and with the next one.
+struct FlusherEnded {
+    /// What the engine told its owner.
+    told: Vec<String>,
+    acknowledged: usize,
+    /// What the writes said that were not taken.
+    refused: BTreeSet<String>,
+    /// Whether the engine is quiesced, so that no install and no compaction by hand begins either.
+    quiesced: bool,
+    /// The tables that were made after the error.
+    tables_after: usize,
+    /// The manifest that the first process last switched to, and the one that the next open took.
+    manifests: (u64, u64),
+}
+
+fn flusher_refused(place: Place, variant: Variant, end: End, seed: u64) -> FlusherEnded {
+    let mut sim = Sim::new(SimConfig::new(seed));
+    let node = sim.add_node();
+    let store = EngineConfig {
+        segment_bytes: 1 << 20,
+        refuse_log_damage: true,
+        variant,
+        ..config(700)
+    };
+    let (first, second) = (store.clone(), store);
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let tell = told.clone();
+    let (db, acknowledged, refused) = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), first).await.unwrap();
+            db.on_failure(move |error| tell.lock().unwrap().push(error.to_string()));
+            let (mut acknowledged, mut refused) = (Vec::new(), BTreeSet::new());
+            for write in 0..FILLING {
+                if write == 5 {
+                    SYNCS_BEFORE.set(place.3);
+                    env.fs().refuse_next(place.1, place.2);
+                }
+                match ask(&db, write, 200, true).await {
+                    Ok(_) => acknowledged.push(write),
+                    Err(error) => {
+                        refused.insert(error.to_string());
+                    }
+                }
+                env.clock().sleep(Duration::from_micros(10)).await;
+            }
+            assert!(!env.fs().refusal_is_due(), "{} was not met", place.0);
+            assert_eq!(there(&db, 0, FILLING).await, acknowledged, "{}", place.0);
+            (db, acknowledged, refused)
+        })
+    });
+    let events: Vec<TraceEvent> = sim.trace().into_iter().map(|record| record.event).collect();
+    let failed = |event: &TraceEvent| matches!(event, TraceEvent::FlusherFailed { .. });
+    let at = events.iter().position(failed).expect("the flusher ended");
+    let made = |event: &&TraceEvent| matches!(event, TraceEvent::SstWritten { .. });
+    let switched = events.iter().rev().find_map(|event| match event {
+        TraceEvent::CurrentSwitched { manifest } => Some(*manifest),
+        _ => None,
+    });
+    match end {
+        End::LosesPower => sim.crash(node),
+        End::Killed | End::ByItself => sim.kill(node),
+    }
+    let quiesced = db.quiesced();
+    drop(db);
+    sim.restart(node);
+    let before = sim.trace_len();
+    let safe = acknowledged.clone();
+    let manifest = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, recovery) = Engine::open(env, second).await.unwrap();
+            assert_eq!(there(&db, 0, FILLING).await, safe, "{}: {end:?}", place.0);
+            for write in FILLING..2 * FILLING {
+                ask(&db, write, 200, true).await.unwrap();
+            }
+            recovery.manifest
+        })
+    });
+    let next = sim.trace_from(before);
+    assert!(!next.iter().any(|record| failed(&record.event)));
+    let made_next = next.iter().filter(|record| made(&&record.event)).count();
+    assert!(made_next > 10, "{}: the next process flushes", place.0);
+    FlusherEnded {
+        told: told.lock().unwrap().clone(),
+        acknowledged: acknowledged.len(),
+        refused,
+        quiesced,
+        tables_after: events[at..].iter().filter(made).count(),
+        manifests: (switched.expect("a flush before that"), manifest),
+    }
+}
+
+/// An error of the disk in a flush or in a compaction ends the engine: its owner hears of it, once,
+/// and each later write gets that error (#455). What was acknowledged is there at the next open,
+/// which flushes again. That holds too where the error came after a manifest was written, before
+/// the switch to it or during the switch (#55): the open finds that manifest beside the one in
+/// force, and either removes it or goes by it.
+///
+/// The pair is `FlusherEndsAlone`, the engine as it was: on the same seeds it acknowledges every
+/// write, tells nobody, and makes no table any more.
+// D-294: an error of the flusher ends the engine.
+#[test]
+fn an_error_of_the_flusher_ends_the_engine_and_the_next_open_goes_on() {
+    let mut named_and_not_synced = 0;
+    for &place in FLUSHER_REFUSED {
+        for end in [End::Killed, End::LosesPower] {
+            for seed in 0..20 {
+                let what = format!("{}, {end:?}, seed {seed}", place.0);
+                let right = flusher_refused(place, Variant::Correct, end, seed);
+                assert_eq!(right.told.len(), 1, "{what}: {:?}", right.told);
+                assert!(right.told[0].starts_with("the disk refused the "), "{what}");
+                assert_eq!(
+                    right.refused,
+                    BTreeSet::from([right.told[0].clone()]),
+                    "{what}"
+                );
+                assert!(right.acknowledged < FILLING / 2, "{what}");
+                assert_eq!((right.quiesced, right.tables_after), (true, 0), "{what}");
+                let (switched, next) = right.manifests;
+                assert!(next == switched || next == switched + 1, "{what}");
+                named_and_not_synced += u64::from(next > switched);
+
+                let old = flusher_refused(place, Variant::FlusherEndsAlone, end, seed);
+                assert_eq!((old.told.len(), old.refused.len()), (0, 0), "{what}");
+                assert!(!old.quiesced, "{what}");
+                assert_eq!((old.acknowledged, old.tables_after), (FILLING, 0), "{what}");
+            }
+        }
+    }
+    println!("{named_and_not_synced} opens went by a manifest whose switch had failed");
+    assert!(named_and_not_synced > 0, "no error came during a switch");
 }
