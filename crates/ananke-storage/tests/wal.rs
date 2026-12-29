@@ -1297,6 +1297,53 @@ fn damage_in_a_segment_of_release_0_2_stops_the_log_where_it_is() {
     }
 }
 
+/// A flipped bit in the length of an old record can look like a write that a crash cut short, and
+/// whole records can stand behind it. So an open that refuses damage refuses an old segment
+/// wherever reading stops in it, also at a write that was cut short, and touches nothing. Any
+/// other open cuts the log there, as release 0.2.0 did.
+// D-NNN
+#[test]
+fn an_open_that_refuses_damage_refuses_any_stop_in_a_segment_of_release_0_2() {
+    let first = records_of_0_2(36, &[b"one", b"two", b"three"]);
+    let mut longer = first.clone();
+    // The length of the second record.
+    longer[19 + 2] ^= 1;
+    let behind = records_of_0_2(39, &[b"four", b"five"]);
+    let short = first[..first.len() - 1].to_vec();
+    let cases = [
+        ("a damaged length", vec![longer, behind], 19, vec!["one"]),
+        ("a write cut short", vec![short], 38, vec!["one", "two"]),
+    ];
+    for (name, segments, offset, kept) in cases {
+        let mut sim = Sim::new(SimConfig::new(3));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let (e, all) = (env.clone(), segments.clone());
+        env.spawn("setup", async move {
+            for (n, bytes) in (1..).zip(all) {
+                write_segment(&e, n, bytes).await;
+            }
+        });
+        sim.run_for(Duration::from_millis(1));
+
+        let stop = Some(WalStop {
+            segment: 1,
+            offset,
+            reason: WalStopReason::TornRecord,
+        });
+        let (refused, names) = open_once(&mut sim, &env, Variant::Correct, true);
+        let damage = refused.expect_err(name);
+        assert_eq!((damage.stop, damage.covered), (stop, vec![]), "{name}");
+        assert_eq!(names.len(), segments.len(), "{name}: {names:?}");
+
+        // It is there as it was: the next open comes to the same place.
+        let (opened, _) = open_once(&mut sim, &env, Variant::Correct, false);
+        let recovery = opened.expect(name);
+        assert_eq!(recovery.stop, stop, "{name}");
+        assert_eq!(recovery.records, kept, "{name}");
+    }
+}
+
 /// A segment of today whose first record is damaged, in any one bit, is not taken for one of
 /// release 0.2.0.
 // D-NNN

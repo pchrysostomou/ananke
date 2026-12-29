@@ -211,13 +211,19 @@ pub struct WalConfig {
     /// gone, and a caller that promised them cannot go on (D-027). Off, the log is
     /// cut at the stop as the SPEC says. A torn record is cut either way: only a
     /// write in flight at a crash leaves one, and it was never acknowledged.
+    ///
+    /// A segment that release 0.2.0 wrote is refused wherever reading stops in it. A
+    /// damaged length looks like a torn record there, and whole records can stand
+    /// behind it. So a store of that release whose last write a crash cut short has to
+    /// be opened once without this (D-NNN).
     pub refuse_damage: bool,
 }
 
 /// The error [`Wal::open`] fails with under [`WalConfig::refuse_damage`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogDamaged {
-    /// Where reading stopped, at a bad checksum or a gap.
+    /// Where reading stopped, at a bad checksum or a gap, or anywhere in a segment of
+    /// release 0.2.0.
     pub stop: Option<WalStop>,
     /// Corrupt records skipped in segments below the expected head.
     pub covered: Vec<WalStop>,
@@ -640,6 +646,8 @@ impl<E: Environment> Wal<E> {
         let mut first_seq = None;
         let mut firsts: BTreeMap<u64, Seq> = BTreeMap::new();
         let mut stop = None;
+        // Whether that is in a segment of release 0.2.0.
+        let mut old_stop = false;
         let mut last_good = 0;
         // A stop at a record the caller holds elsewhere (numbered below the expected
         // head) loses nothing: the rest of that segment is skipped and reading goes on
@@ -735,6 +743,7 @@ impl<E: Environment> Wal<E> {
                     offset,
                     reason,
                 });
+                old_stop = verify && of_release_0_2(&bytes);
                 break;
             }
             last_good = segment;
@@ -770,13 +779,16 @@ impl<E: Environment> Wal<E> {
 
         // Damage the caller will not live with: refused before anything is cut, so
         // the next open sees the same damage and refuses again, rather than a log
-        // that was quietly shortened once (D-027).
+        // that was quietly shortened once (D-027). The layout of 0.2.0 cannot tell a
+        // damaged length from a write that a crash cut short, so any stop is damage there
+        // (D-NNN).
         if config.refuse_damage {
             let damaged_stop = stop.filter(|s| {
-                matches!(
-                    s.reason,
-                    WalStopReason::BadChecksum | WalStopReason::Gap { .. }
-                )
+                old_stop
+                    || matches!(
+                        s.reason,
+                        WalStopReason::BadChecksum | WalStopReason::Gap { .. }
+                    )
             });
             if damaged_stop.is_some() || !covered_stops.is_empty() {
                 return Err(io::Error::new(
