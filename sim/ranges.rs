@@ -769,6 +769,7 @@ pub fn server_config_of(
         merge_wait: None,
         merge_without: None,
         reads_outstanding: READS_OUTSTANDING,
+        lease_reads: true,
         node,
         // D-105: the range layer's set beside the node's.
         // PROPOSED(D-108): the sweep and the scenarios beside it run none; the

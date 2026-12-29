@@ -157,7 +157,8 @@ fence (above), which is what keeps such a leader in office, and nothing but a ch
 membership gets it out of this state: an operator replaces such a follower by a server with
 a new id (§3).
 
-*Lease reads* skip the heartbeat round while a lease holds. The lease is granted by
+*Lease reads* skip the heartbeat round while a lease holds, where the server's
+configuration lets them (`lease_reads`, below). The lease is granted by
 followers, not assumed from the clock alone: every `AppendEntries` response says "I
 will not grant a vote or a pre-vote to anyone before my election timer next fires,
 which is at least `election_timeout_min` after this message's request was sent as I
@@ -170,6 +171,21 @@ A read can ask for the round although the lease holds, and one does: the questio
 replica that deletes itself on the answer (SHARD.md §7, step 5; D-211). The lease runs by
 the leader's own clock, and the guard below is not shown to be sufficient. A stale read is
 one wrong answer. A deletion cannot be undone.
+
+*What a lease assumes of a machine that stands still (D-296).* The bound on drift is about
+clocks that run. The clock of a machine that sleeps stops with it, and so does the clock of
+a virtual machine that its host has paused. The leader does not know then that time has
+passed. Its lease outlasts the promises behind it, and a read by it can miss a write that
+another leader has answered meanwhile. The guard below comes too late, since only the next
+answer of a follower shows it that something moved, and no clock inside a paused virtual
+machine can notice the pause. So the lease answers a client's read only on a server whose
+configuration says `lease_reads`. It has to stay off on a machine that can be put to sleep,
+paused, moved to another host or restored. Without it a read takes the round, which asks
+nothing of the clock but that it never goes back. The switch is about reads alone. A follower
+keeps its promise whatever its own switch says, since its leader may be a server that reads
+by a lease. A leader that is the only voter answers at once either way. A machine that is set
+back to an earlier state has lost a part of its log, and neither path helps there: it is a
+server whose store lost state (§3).
 
 The lease assumes bounded clock rate drift between the leader and each follower over
 one lease period, and the simulator will run with drift beyond `drift_bound` on some
@@ -1226,7 +1242,9 @@ stands still and goes on, `Sim::pause` and `Sim::resume`; another delay for one 
 while a run goes on, `Sim::set_disk_delay`; frames that stay under way until the scenario
 lets them arrive, `Sim::hold_frames` and `Sim::release_frames`; and a node's clock that
 starts again with its process, `Sim::start_clock`. Without that call it runs on over a
-restart. None of them draws.
+restart. A fifth stops a node's process and its clock with it, as a machine stops that sleeps
+or is paused by its host, `Sim::suspend`: a timer that was set before asks the node's clock
+again when it fires (D-296). None of them draws.
 
 ## 4. The linearizability checker
 

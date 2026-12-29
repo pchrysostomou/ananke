@@ -1917,6 +1917,14 @@ pub enum TraceEvent {
         /// The node.
         node: NodeId,
     },
+    /// A node's clock and its wall clock stand still with its machine from now until `NodeResumed`
+    /// or `NodeCrashed`, and go on then from what they read now. The machine's process stands still
+    /// for as long: a `NodePaused` says so.
+    // D-296
+    ClockStopped {
+        /// The node.
+        node: NodeId,
+    },
     /// The network keeps what is under way from one node to another there until
     /// `FramesReleased`. What is sent later passes it.
     // D-215

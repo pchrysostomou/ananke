@@ -445,20 +445,17 @@ impl Cluster {
         }
     }
 
-    /// Spawns server `id` on its node, as a start or as a restart.
-    pub(crate) fn spawn(
-        self,
-        sim: &Sim,
-        id: u64,
-        variants: Variants,
-        node: NodeVariants,
-        range: RangeVariants,
-    ) {
+    /// Spawns a server without any known bug but `variants` on its node, as a start or as a restart.
+    /// `lease_reads` says whether its lease answers a client's read.
+    // D-296
+    pub(crate) fn spawn(self, sim: &Sim, id: u64, variants: Variants, lease_reads: bool) {
         let storage = EngineVariant::Correct.into();
-        self.spawn_on(storage, sim, id, variants, node, range);
+        let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+        self.spawn_as(storage, sim, id, variants, node, range, lease_reads);
     }
 
-    /// [`Cluster::spawn`], with `storage` under the server's store ([`run_on_engine`]).
+    /// A server as every sweep runs one, by its lease, with `storage` under its store
+    /// ([`run_on_engine`]).
     // D-233
     fn spawn_on(
         self,
@@ -469,12 +466,27 @@ impl Cluster {
         node: NodeVariants,
         range: RangeVariants,
     ) {
+        self.spawn_as(storage, sim, id, variants, node, range, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_as(
+        self,
+        storage: Storage,
+        sim: &Sim,
+        id: u64,
+        variants: Variants,
+        node: NodeVariants,
+        range: RangeVariants,
+        lease_reads: bool,
+    ) {
         let env = sim.env(node_of_server(id));
         let inner = env.clone();
         match self {
             Self::OneGroup => {
                 env.spawn("raft", async move {
                     let mut config = node_config(id, variants);
+                    config.lease_reads = lease_reads;
                     storage.put_under(&mut config.engine);
                     crate::store_of(range, &mut config.engine);
                     let _ = run_server(inner, config).await;
@@ -484,6 +496,7 @@ impl Cluster {
                 env.spawn("node", async move {
                     let mut config =
                         node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD);
+                    config.lease_reads = lease_reads;
                     storage.put_under(&mut config.engine);
                     let _ = ananke_shard::server::run(inner, config).await;
                 });
@@ -10841,6 +10854,7 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
         },
         engine,
         inbox_capacity: 128,
+        lease_reads: true,
     }
 }
 
@@ -10902,6 +10916,7 @@ pub fn node_server_config(
         merge_wait: None,
         merge_without: None,
         reads_outstanding: READS_OUTSTANDING,
+        lease_reads: true,
         node,
         range_variants,
         rebalance: None,

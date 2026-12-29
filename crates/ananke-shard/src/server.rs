@@ -243,6 +243,20 @@ pub struct ServerConfig {
     /// ever answer.
     // D-289, D-291
     pub reads_outstanding: usize,
+    /// Whether a leader's lease may answer a client's read (RAFT.md §1). It governs reads alone. A
+    /// server keeps its promise to its leader either way (D-215), since the leader may be one that
+    /// reads by a lease that counts on it.
+    ///
+    /// The lease runs by the leader's clock. Where the machine stands still and its clock with it,
+    /// the lease outlasts the promise behind it, and a read misses what the others have answered
+    /// since. So it has to stay off on every machine that can be put to sleep, paused, moved to
+    /// another host or restored: on a laptop, and on a virtual machine unless its host does none of
+    /// these. No clock inside a paused virtual machine can notice the pause. With it off a read waits
+    /// until a majority has answered a heartbeat that was sent after the read came.
+    ///
+    /// There is no default, since a wrong one would be invisible.
+    // D-296
+    pub lease_reads: bool,
     /// The node's known-buggy variants (the round's and the wire's).
     pub node: NodeVariants,
     /// The range layer's known-buggy variants (SHARD.md §10, Q37), carried beside
@@ -1117,6 +1131,8 @@ pub struct ServerHost<E: Environment> {
     left_records: Mutex<LeftRecords>,
     /// See [`ServerConfig::reads_outstanding`].
     reads_outstanding: usize,
+    /// See [`ServerConfig::lease_reads`].
+    lease_reads: bool,
     /// What waits for the core of the range on the right, by the range on the left. The `raft` task
     /// alone looks here.
     // D-260: a merge gets the core of R from the `raft` task.
@@ -2840,8 +2856,9 @@ impl<E: Environment> Host for ServerHost<E> {
                 );
                 None
             }
-            // A read: served by the lease or after a heartbeat round, never through
-            // the log. A lookup is one (SHARD.md §1; D-098). A collector's descriptor read
+            // A read: served by the lease, where that is on (D-296), or after a heartbeat
+            // round, never through the log. A lookup is one (SHARD.md §1; D-098). A collector's
+            // descriptor read
             // takes the round though the lease holds: on its answer a node deletes what it
             // holds, and only a majority may tell it that it is out (SHARD.md §7).
             // D-211: the lease answers no collector.
@@ -2862,10 +2879,11 @@ impl<E: Environment> Host for ServerHost<E> {
                 Some(Input::Read {
                     id,
                     now: now_nanos(&self.env),
-                    by_lease: asker.is_none()
-                        || self
-                            .range_variants
-                            .contains(RangeVariant::LeaseAnswersACollector),
+                    by_lease: self.lease_reads
+                        && (asker.is_none()
+                            || self
+                                .range_variants
+                                .contains(RangeVariant::LeaseAnswersACollector)),
                 })
             }
             // A split's proposal (SHARD.md §5; D-100): the leader's checks,
@@ -5847,6 +5865,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         merge_wait,
         merge_without,
         reads_outstanding,
+        lease_reads,
         node: node_variants,
         range_variants,
         rebalance,
@@ -6556,6 +6575,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         stores: stores.clone(),
         left_records: Mutex::default(),
         reads_outstanding,
+        lease_reads,
         parked: Mutex::default(),
         last_begun: Arc::default(),
         replicas: replicas.clone(),
@@ -8388,6 +8408,7 @@ mod tests {
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             left_records: Mutex::default(),
             reads_outstanding: READS_OUTSTANDING,
+            lease_reads: true,
             parked: Mutex::default(),
             last_begun: Arc::default(),
             replicas: Arc::default(),
@@ -10019,6 +10040,7 @@ mod tests {
                         merge_wait: None,
                         merge_without: None,
                         reads_outstanding: READS_OUTSTANDING,
+                        lease_reads: true,
                         node: NodeVariants::correct(),
                         range_variants: RangeVariants::correct(),
                         rebalance: None,
@@ -10155,6 +10177,7 @@ mod tests {
                 merge_wait: None,
                 merge_without: None,
                 reads_outstanding: READS_OUTSTANDING,
+                lease_reads: true,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
                 rebalance: None,
@@ -10534,6 +10557,7 @@ mod tests {
             stores: Arc::default(),
             left_records: Mutex::default(),
             reads_outstanding: READS_OUTSTANDING,
+            lease_reads: true,
             parked: Mutex::default(),
             last_begun: Arc::default(),
             replicas: Arc::default(),
@@ -10764,6 +10788,7 @@ mod tests {
             stores: Arc::default(),
             left_records: Mutex::default(),
             reads_outstanding: READS_OUTSTANDING,
+            lease_reads: true,
             parked: Mutex::default(),
             last_begun: Arc::default(),
             replicas: Arc::new(Mutex::new(

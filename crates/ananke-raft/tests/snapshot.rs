@@ -2046,6 +2046,7 @@ fn cluster_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
         },
         engine,
         inbox_capacity: 64,
+        lease_reads: true,
     }
 }
 

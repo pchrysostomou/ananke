@@ -1073,6 +1073,7 @@ fn start(sim: &Sim, node: NodeId, variants: Variants) {
         raft,
         engine: engine_config(Path::new(SERVER_DIR)),
         inbox_capacity: 64,
+        lease_reads: true,
     };
     let env = sim.env(node);
     let inner = env.clone();

@@ -1,8 +1,9 @@
 //! What a leader's lease rests on (RAFT.md §1, D-215): a follower that has heard its leader
 //! votes for nobody else for one shortest election timeout. In the first four shapes something
-//! can lift that promise, or cut it short, while the lease still counts on it. In the last two a
+//! can lift that promise, or cut it short, while the lease still counts on it. In the next two a
 //! leader gets an answer to an append of an earlier office of its own, which promises it nothing.
-//! They run on one group or on the node ([`Cluster`]), where they are about its first user range.
+//! In the last one the promise runs out, and the leader's clock does not say so. They run on one
+//! group or on the node ([`Cluster`]), where they are about its first user range.
 //!
 //! 1. **[`hand_over`].** The leader hands over. As soon as the server that it asked stands, it
 //!    is cut off with a client. The new leader answers a write, and then that client reads at
@@ -26,6 +27,10 @@
 //!    its leader stays under way until that server has lost its office and has been elected
 //!    again. What it sends first in its new office is lost, and then the old append arrives. The
 //!    group must commit all the same (#374).
+//! 7. **[`stood_still`].** The leader is cut off with a client, and stands still. The others elect
+//!    a leader, which answers a write. Then the old one goes on, and that client reads there. If
+//!    its clock stood still with it, its lease has not ended. No rule of the leader helps against
+//!    that, so its lease answers reads only where that is switched on (#356, D-296).
 //!
 //! A message takes one to five milliseconds, and none is lost but at a cut. The disks take no
 //! time, but for the slow write of shape 4, so a server that restarts is back long before its
@@ -45,11 +50,10 @@ use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ClientOp, Environment, Instant, Network, NodeId, Socket, TraceEvent};
 use ananke_raft::apply::Command;
 use ananke_raft::client::Request;
-use ananke_raft::core::{RaftConfig, Variants};
+use ananke_raft::core::{RaftConfig, Variant, Variants};
 use ananke_raft::message::Message;
 use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::variant::NodeVariants;
 use bytes::Bytes;
 use moirae_sched::{Pcg32, Policy};
 
@@ -109,6 +113,8 @@ pub struct Report {
     pub voter: u64,
     /// The range that the shape is about.
     pub range: u64,
+    /// The client that stays beside the old leader.
+    beside: NodeId,
     /// The place among the records where the shape begins.
     began: usize,
     /// The run as the raft sweep reads one, with its checks ([`raft::Report::check`]).
@@ -158,6 +164,33 @@ impl Report {
             }
         }
         reads
+    }
+
+    /// How many reads of any range any server served in the whole run, by its lease and by a round.
+    #[must_use]
+    pub fn reads(&self) -> (usize, usize) {
+        let mut reads = (0, 0);
+        for record in self.checked.records.iter() {
+            if let TraceEvent::RaftRead { lease, .. } = record.event {
+                *(if lease { &mut reads.0 } else { &mut reads.1 }) += 1;
+            }
+        }
+        reads
+    }
+
+    /// Whether the client beside the old leader asked it for something between the end of its
+    /// standstill and the end of the cut.
+    #[must_use]
+    pub fn asked_once_it_went_on(&self) -> bool {
+        let old = node_of_server(self.old);
+        self.shape()
+            .skip_while(|record| record.event != TraceEvent::NodeResumed { node: old })
+            .take_while(|record| !matches!(record.event, TraceEvent::PartitionHealed { .. }))
+            .any(|record| {
+                record.node == Some(self.beside)
+                    && matches!(&record.event, TraceEvent::MessageSent { to, .. }
+                        if *to == server_addr(self.old))
+            })
     }
 
     /// How many answers to an append of an earlier term the voter sent the old leader since the
@@ -217,6 +250,8 @@ struct Stage {
     sim: Sim,
     cluster: Cluster,
     variants: Variants,
+    /// Whether the servers' leases answer reads.
+    lease_reads: bool,
     drifts: Vec<i64>,
     dice: Pcg32,
     range: u64,
@@ -242,7 +277,13 @@ struct Stage {
 
 impl Stage {
     /// A new cluster of three, of which those servers start that `up` names.
-    fn begin(cluster: Cluster, seed: u64, variants: Variants, up: impl Fn(u64) -> bool) -> Self {
+    fn begin(
+        cluster: Cluster,
+        seed: u64,
+        variants: Variants,
+        lease_reads: bool,
+        up: impl Fn(u64) -> bool,
+    ) -> Self {
         let mut config = SimConfig::new(seed);
         config.net.delay_max = Duration::from_millis(5);
         // No task starves, so a shape takes as long as its messages do.
@@ -266,6 +307,7 @@ impl Stage {
             sim,
             cluster,
             variants,
+            lease_reads,
             drifts,
             dice,
             range: cluster.ranges()[0],
@@ -290,7 +332,12 @@ impl Stage {
 
     /// Three servers that have elected a leader, whose lease holds and whose log everybody has.
     fn new(cluster: Cluster, seed: u64, variants: Variants) -> Self {
-        let mut stage = Self::begin(cluster, seed, variants, |_| true);
+        Self::reading(cluster, seed, variants, true)
+    }
+
+    /// The same, where `lease_reads` says whether a lease answers a client's read.
+    fn reading(cluster: Cluster, seed: u64, variants: Variants, lease_reads: bool) -> Self {
+        let mut stage = Self::begin(cluster, seed, variants, lease_reads, |_| true);
         stage.sim.run_for(WARMUP);
         let old = raft::leader_of_range(&stage.sim, stage.range);
         let mut others: Vec<u64> = (1..=SERVERS).filter(|&id| id != old).collect();
@@ -307,13 +354,8 @@ impl Stage {
 
     /// `server`'s process starts on its disk.
     fn start(&self, server: u64) {
-        self.cluster.spawn(
-            &self.sim,
-            server,
-            self.variants,
-            NodeVariants::correct(),
-            RangeVariants::correct(),
-        );
+        self.cluster
+            .spawn(&self.sim, server, self.variants, self.lease_reads);
     }
 
     /// A client on `node` makes one call, to `server` first, under the rules of the sweeps'
@@ -361,6 +403,17 @@ impl Stage {
     fn read(&mut self) {
         let key = Bytes::from_static(KEY);
         self.call(self.beside, self.old, ClientOp::Get { key });
+    }
+
+    /// The client away from the old leader reads at the leader of now, and has its answer.
+    fn read_there(&mut self) {
+        let leader = raft::leader_of_range(&self.sim, self.range);
+        let key = Bytes::from_static(KEY);
+        let reader = self.call(self.away, leader, ClientOp::Get { key });
+        self.until(
+            "the read has no answer",
+            |event| matches!(event, TraceEvent::ClientReturn { client, .. } if *client == reader),
+        );
     }
 
     /// The first event from here on that `is` names, for which the run goes on if it must.
@@ -607,6 +660,7 @@ impl Stage {
             asker: self.asker,
             voter: self.voter,
             range: self.range,
+            beside: self.beside,
             began: self.began,
             checked,
         }
@@ -765,7 +819,7 @@ pub fn late_first_append(
     variants: impl Into<Variants>,
 ) -> Option<Report> {
     let down = 1 + moirae_sched::stream(seed, "down").below(SERVERS);
-    let mut stage = Stage::begin(cluster, seed, variants.into(), |id| id != down);
+    let mut stage = Stage::begin(cluster, seed, variants.into(), true, |id| id != down);
     stage.old = stage.next_leader();
     stage.asker = down;
     stage.voter = (1..=SERVERS)
@@ -796,6 +850,45 @@ pub fn late_first_append(
     )?;
     stage.start(down);
     Some(stage.end())
+}
+
+/// How the leader of shape 7 stands still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Still {
+    /// With its clock, as a machine that sleeps or that its host has paused ([`Sim::suspend`]).
+    ClockStops,
+    /// Alone, as a process that gets no processor: its clock says how long that was
+    /// ([`Sim::pause`]).
+    ClockRuns,
+}
+
+/// Shape 7: a read at a leader that stood still, once another one has been elected and has answered
+/// a write. `lease_reads` says whether a lease answers a client's read. The leader is cut off from
+/// its peers before it stands still. Otherwise what they send waits for it, and it can learn of its
+/// successor before it takes the read. The client there gives up before the cut ends. Once it has
+/// ended, a client reads at the successor, which answers by its lease or by a round.
+///
+/// # Panics
+///
+/// If a step of the shape does not happen. The message names the seed.
+// D-296
+#[must_use]
+pub fn stood_still(cluster: Cluster, seed: u64, still: Still, lease_reads: bool) -> Report {
+    let mut stage = Stage::reading(cluster, seed, Variant::Correct.into(), lease_reads);
+    let old = node_of_server(stage.old);
+    let cut = stage.cut(stage.old, &[stage.beside]);
+    match still {
+        Still::ClockStops => stage.sim.suspend(old),
+        Still::ClockRuns => stage.sim.pause(old),
+    }
+    let new = stage.next_leader();
+    stage.write(stage.away, new, "b");
+    stage.sim.resume(old);
+    stage.read();
+    stage.sim.run_for(CUT);
+    stage.heal(cut);
+    stage.read_there();
+    stage.end()
 }
 
 /// How much of what a lease needs a trace had to show.

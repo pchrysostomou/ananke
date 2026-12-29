@@ -1,13 +1,14 @@
-//! The six shapes of `sim/lease.rs`, on one group and on the node. In four of them a hand-over, a
+//! The seven shapes of `sim/lease.rs`, on one group and on the node. In four of them a hand-over, a
 //! restart or a late loop can lift the promise that a leader's lease rests on, or cut it short.
-//! In two a leader gets an answer to an append of an earlier office (RAFT.md §1, D-215). On each
-//! seed the correct system passes every check, and the system without the rule runs beside it.
+//! In two a leader gets an answer to an append of an earlier office (RAFT.md §1, D-215). In the
+//! last one its clock stops with its machine (D-296). On each seed the correct system passes every
+//! check, and the system without the rule runs beside it.
 
 use std::sync::Mutex;
 
 use ananke_raft::core::Variant;
 use ananke_shard::invariants::{self, Judged};
-use ananke_sim::lease::{self, Late, Report};
+use ananke_sim::lease::{self, Late, Report, Still};
 use ananke_sim::raft::Cluster;
 use ananke_sim::{
     VariantOutcome, assert_decided, seeds, sweep, tally, verdict, violations, write_trace,
@@ -342,4 +343,68 @@ fn a_group_whose_first_append_comes_late_commits() {
 #[test]
 fn a_group_whose_first_append_comes_late_commits_on_the_node() {
     group_whose_first_append_comes_late(Cluster::Node);
+}
+
+/// A leader that is cut off stands still, and goes on once its successor has answered a write. A
+/// client reads there. If its clock stood still with it, its lease answers, and the read misses the
+/// write (#356): so does a server on a machine that sleeps or is paused. If its clock ran on, the
+/// lease has ended. And if no lease answers reads, the read waits for a majority that does not
+/// come, whatever the clock did, and a round serves the next one at the successor. No promise is
+/// broken in any of the three: it runs out, and the leader does not know.
+fn read_at_a_leader_that_stood_still(cluster: Cluster) {
+    let judged = Mutex::new(Judged::default());
+    let runs = sweep(seeds(), |seed| {
+        let run = |still, lease_reads| {
+            let run = lease::stood_still(cluster, seed, still, lease_reads);
+            let asked = run.asked_once_it_went_on();
+            assert!(asked, "seed {seed}: nobody reads there once it goes on");
+            run
+        };
+        let clock_runs = run(Still::ClockRuns, true);
+        let lease_off = run(Still::ClockStops, false);
+        let correct = [
+            checked("stood-still-clock-runs", &clock_runs, &judged),
+            checked("stood-still-lease-off", &lease_off, &judged),
+        ];
+        let by_the_lease = (clock_runs.reads_at_old().0, lease_off.reads());
+        let stale = run(Still::ClockStops, true);
+        let caught = VariantOutcome::reported(stale.checked.check());
+        (correct, by_the_lease, caught, stale.promises())
+    });
+    print_judged("stood-still", cluster, judged);
+    let (mut correct, mut caught, mut promises) = (Vec::new(), Vec::new(), Vec::new());
+    for (seed, (verdicts, (clock_runs, (leased, rounds)), stale, kept)) in
+        runs.into_iter().enumerate()
+    {
+        assert_eq!(clock_runs, 0, "seed {seed}: the lease served the read");
+        assert_eq!(
+            leased, 0,
+            "seed {seed}: a lease served a read, and it is off"
+        );
+        assert!(rounds > 0, "seed {seed}: no round serves reads either");
+        correct.extend(verdicts);
+        caught.push(stale);
+        promises.push(kept);
+    }
+    verdict(&correct).unwrap();
+    verdict(&promises).expect("no promise is broken: they run out");
+    let of = caught.len();
+    let caught = violations(&caught);
+    say("the clock stops and the lease is on", cluster, &caught, of);
+    assert!(!caught.is_empty());
+    for why in caught {
+        assert!(why.contains(": linearizability: "), "{why}");
+    }
+}
+
+// D-296
+#[test]
+fn a_leader_that_reads_by_its_lease_after_its_clock_stood_still_is_caught() {
+    read_at_a_leader_that_stood_still(Cluster::OneGroup);
+}
+
+// D-296
+#[test]
+fn a_leader_that_reads_by_its_lease_after_its_clock_stood_still_is_caught_on_the_node() {
+    read_at_a_leader_that_stood_still(Cluster::Node);
 }
