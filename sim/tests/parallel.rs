@@ -457,7 +457,7 @@ fn a_seed_of_a_directed_move_or_split_inside_the_driver_gives_the_sequential_tra
     for (disk, lasts) in SLOW_DISKS {
         same_records_inside_the_driver(
             &format!("the split's right half with one copy, on a disk of {disk:?} an operation"),
-            |seed| run_slow_disk(seed, node, disk, lasts).records,
+            |seed| run_slow_disk(seed, range, node, (disk, lasts)).records,
         );
     }
     same_records_inside_the_driver(

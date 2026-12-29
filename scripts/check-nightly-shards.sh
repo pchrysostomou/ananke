@@ -59,12 +59,12 @@ if ! diff -u "$work/expected-jobs" "$work/nightly-jobs"; then
     echo "check-nightly-shards: the nightly matrix must run each numbered group and rest once" >&2
     fail=1
 fi
-# The unoptimized night divides the tests as CI does, so its jobs are CI's groups and rest.
+# The unoptimized night divides the tests as CI does, so its jobs are the table's CI groups and rest.
 # D-289
 sed -n "s/^[[:space:]]*shard: \[\(.*\)\]\$/\1/p" .github/workflows/nightly-dev.yml |
     tr ',' '\n' | sed -E "s/^[[:space:]]*'([^']+)'[[:space:]]*\$/\1/" |
     sort > "$work/dev-jobs"
-{ numbers 6; echo rest; } | sort > "$work/expected-dev-jobs"
+{ awk -F'\t' '!/^#/ { print $5 }' "$table" | sort -u; echo rest; } | sort > "$work/expected-dev-jobs"
 if ! diff -u "$work/expected-dev-jobs" "$work/dev-jobs"; then
     echo "check-nightly-shards: the unoptimized night must run each of CI's groups and rest once" >&2
     fail=1

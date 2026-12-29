@@ -58,7 +58,7 @@ real machines runs inside a deterministic simulator, which injects the faults un
 | **Released** | Phase 0 (the runtime and simulator), Phase 1 (the storage engine) and Phase 2 (Raft), tagged `v0.1.0` to `v0.3.0` |
 | **Done, not yet tagged** | Phase 3, multi-raft sharding: many Raft groups on a node, descriptors, routing and the meta range, splits, moves by joint consensus with the collection of removed replicas, merges, and a rebalancer of replicas and leaders. D-289 goes through its exit criteria, clause by clause |
 | **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night, in parallel jobs divided by measured time (D-206). A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
-| **Known-buggy variants** | 44 in the Raft core, 65 in the node and 67 in the range layer, plus 7 in the WAL and 15 in the engine |
+| **Known-buggy variants** | 44 in the Raft core, 65 in the node and 68 in the range layer, plus 7 in the WAL and 15 in the engine |
 | **Checks read off the trace** | all 26 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 26, the tiling check (19) among them since S7 and check 11 since the merge itself (Stage E) |
 
 ---

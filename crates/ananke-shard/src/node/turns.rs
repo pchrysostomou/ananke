@@ -62,6 +62,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use super::{ApplyJob, ApplyWork};
 use crate::range::RangeId;
+use crate::range_variant::{RangeVariant, RangeVariants};
 
 /// How many jobs of one range go before the next take, at most, of those that came after it. With one
 /// a client waits for a second take, for a range that gets a voter has more to apply than its
@@ -104,19 +105,24 @@ pub(super) struct Turns {
     /// The place from which on to look for one that goes before the next take. What stands before it
     /// stays where it is, and does so until a take has ended.
     from: usize,
-    /// The jobs in the order in which they came, the takes too, as before this rule.
+    /// The jobs in the order in which they came, the takes too, as before this rule
+    /// ([`RangeVariant::TakesInARow`]).
     in_a_row: bool,
+    /// How many jobs of one range go before the next take: [`OF_A_RANGE`], or all that wait
+    /// ([`RangeVariant::WholeLineBeforeATake`]).
+    of_a_range: usize,
 }
 
 impl Turns {
-    /// The turns of a task that has done no job yet. With `in_a_row` a node takes its snapshots one
-    /// straight after the other (`RangeVariant::TakesInARow`).
-    pub(super) const fn new(in_a_row: bool) -> Self {
+    /// The turns of a task that has done no job yet.
+    pub(super) const fn new(variants: RangeVariants) -> Self {
+        let whole_line = variants.contains(RangeVariant::WholeLineBeforeATake);
         Self {
             waited: 0,
             had: BTreeMap::new(),
             from: 0,
-            in_a_row,
+            in_a_row: variants.contains(RangeVariant::TakesInARow),
+            of_a_range: if whole_line { usize::MAX } else { OF_A_RANGE },
         }
     }
 
@@ -143,7 +149,7 @@ impl Turns {
             return false;
         };
         let had = self.had.entry(job.range).or_default();
-        if *had >= OF_A_RANGE {
+        if *had >= self.of_a_range {
             return false;
         }
         let before = |range: RangeId, a_take: bool| {
@@ -154,7 +160,7 @@ impl Turns {
         if let ApplyWork::Merge { right, .. } = &job.work
             && before(*right, false)
         {
-            *had = OF_A_RANGE;
+            *had = self.of_a_range;
             return false;
         }
         match passes(&job.work) {
@@ -168,7 +174,8 @@ impl Turns {
     pub(super) fn left(&mut self, at: usize, range: RangeId) {
         if at < self.waited {
             self.waited -= 1;
-            *self.had.entry(range).or_default() += 1;
+            let had = self.had.entry(range).or_default();
+            *had = had.saturating_add(1);
         }
     }
 

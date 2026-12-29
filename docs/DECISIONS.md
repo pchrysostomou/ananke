@@ -52579,7 +52579,7 @@ record: the whole trace of 37,000 runs of 185 families, 200 seeds each, is the s
 ([52337041124](https://github.com/pchrysostomou/ananke/actions/runs/52337041124),
 [52337075862](https://github.com/pchrysostomou/ananke/actions/runs/52337075862)).
 
-**Seeds that moved.** 22 tests pin a seed that this entry moved. All but those of the last three rows run their seed as it
+**Seeds that moved.** 23 tests pin a seed that this entry moved. All but those of the last three rows run their seed as it
 was found, on the store before this entry, and beside it stands the lowest of the first thousand with the same mechanism,
 where there is one ([52307193946](https://github.com/pchrysostomou/ananke/actions/runs/52307193946)). Those three stand on
 the run of today alone:
@@ -52603,6 +52603,7 @@ the run of today alone:
 | a rejection sent back | 842 | 14, of 2 |
 | the rebalancer by the leader's word: a change over, one under way, a replica back | 4, 5, 0 | 5, 8, none of 1,000 ([52338253421](https://github.com/pchrysostomou/ananke/actions/runs/52338253421)) |
 | a crash behind the flush of a split's end | 2635, 3497 | none of 1,000 |
+| a busy range whose whole line goes before another's snapshot (D-278) | 1457 | 4, alone ([52423161000](https://github.com/pchrysostomou/ananke/actions/runs/52423161000)) |
 | the marker of a re-seed, torn | 0 at 45 ms | 0 at 41 ms |
 | a lean run of the move with answers | 0 | 8 |
 | a vote's sync before the split's apply | 0 | 1 |
@@ -53260,7 +53261,7 @@ a second for each of the ninety pairs (52348761553; D-284).
 | CI green on every merged head | ananke#408, #414, #418, #419, #422, #434, #437, #443 and the one that brings this entry. The text of each links its runs |
 | the night at 10,000 seeds on the stage's branch | that of ananke#443: all 25 jobs green, the longest took 121 minutes; that of this tree is in the text of the pull request |
 | a premerge near fifteen minutes | 25 jobs, the longest step 1,001 s, 18,067 s in all, on the night of ananke#443. D-258 had 779 s and 11,297 s; the runs of merges, of the rebalancer and of many ranges have come since. The thousand ranges take 1,229 s on a machine of their own (D-284), by Q30's exception |
-| pinned runs move with the commit that moves them | D-262 (twenty tests), D-270 (nineteen), D-278, D-282 (22 tests). No pin runs a schedule with merges, so D-280 moved none |
+| pinned runs move with the commit that moves them | D-262 (twenty tests), D-270 (nineteen), D-278, D-282 (23 tests). No pin runs a schedule with merges, so D-280 moved none |
 | new scenarios in the determinism test | `a_seed_of_a_directed_merge_inside_the_driver_gives_the_sequential_trace` (D-285), a form of the cluster with 28 ranges (D-283), and the splitting of a hundred ranges on ten nodes (D-284): `a_seed_of_a_cluster_that_gets_a_node_inside_the_driver_gives_the_sequential_trace`, `a_seed_of_a_cluster_that_splits_its_ranges_inside_the_driver_gives_the_sequential_trace` |
 
 ### The eight variants of the stage
@@ -53308,6 +53309,11 @@ a second for each of the ninety pairs (52348761553; D-284).
    asks for a merge of its own. On a node that the coordinator's wait leaves out, the left range then stands still at
    its merge until a snapshot brings it on, as D-276 has it. Nothing is lost by it, and by reading the order before
    D-278 had it too.
+11. *A pinned seed had lost its situation and stayed green.* Seed 1457 stands for D-278's limit of four jobs. D-282
+   moved its run, and then its test passed without the limit too, for it asserted two times and no mechanism. The form
+   without the limit is a variant now, `WholeLineBeforeATake`. Under it the test wants no second copy within 12 s and
+   no answered write in 35 s, on seed 1457 as it was found and on seed 4, the only one of the first thousand where it
+   is so today ([52423161000](https://github.com/pchrysostomou/ananke/actions/runs/52423161000)).
 
 ### What §12 no longer asks, or asks in other words
 

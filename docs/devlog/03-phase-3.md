@@ -21,7 +21,7 @@ SHARD.md is the design. It was written before the code, reviewed, and changed wh
 run showed that it was wrong. The deliverable is the sweep again: whole clusters in the
 simulator, under lost, doubled and late messages, cuts, crashes, damaged disks and
 clocks that run wrong. 26 numbered checks read what the nodes say they did. The first
-six are those of Phase 2, asked of each range. The code has 198 faults that can be
+six are those of Phase 2, asked of each range. The code has 199 faults that can be
 switched on, and tests that say how each is seen.
 
 This post is about what that sweep found. The main lines: a write that took effect
