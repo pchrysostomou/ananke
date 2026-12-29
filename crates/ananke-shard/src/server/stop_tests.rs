@@ -38,6 +38,8 @@ enum Place {
 struct Met {
     /// The errors with which `run` returned on that node.
     errors: Vec<String>,
+    /// How many of them came within two seconds, before any client asked again.
+    early: usize,
     /// How many ranges it led, and how long after that each of them had another leader.
     led: usize,
     next: Option<Duration>,
@@ -321,8 +323,8 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
         let of = errors.iter().filter(|(id, _)| *id == it);
         of.map(|(_, error)| error.clone()).collect()
     };
-    let ended = of_it();
-    if place == Place::Crash || !ended.is_empty() {
+    let early = of_it().len();
+    if place == Place::Crash || early > 0 {
         if place != Place::Crash {
             sim.kill(node);
         }
@@ -354,6 +356,7 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
     };
     Met {
         errors: of_it(),
+        early,
         led: led.len(),
         next,
         left: asked as usize - answers.lock().expect("the answers").len(),
@@ -369,9 +372,11 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
 /// and after its next start the node has applied all that the others have (#432, #455, #55).
 ///
 /// The pair is the node as it was, `ApplyFailsAlone` with an engine under `FlusherEndsAlone`. On
-/// the same seeds it goes on. After an apply that failed the range answers nobody any more. After an
-/// error of the flusher or of an install's switch the node makes no table any more, and a follower
-/// whose install failed so is never brought up to the others.
+/// the same seeds it goes on. After an apply that failed the range answers nobody, for as long as
+/// nobody asks for more: a refused write has ended the log, so the next command stops the node, and
+/// after a refused read not even that does. After an error of the flusher or of an install's switch
+/// the node makes no table any more, and a follower whose install failed so is never brought up to
+/// the others.
 // D-294: an error of the flusher or of an apply ends the server.
 #[test]
 fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
@@ -406,11 +411,13 @@ fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
                 continue;
             }
             let old = met(seed, place, true);
-            assert!(old.errors.is_empty(), "{of}: {:?}", old.errors);
+            assert_eq!(old.early, 0, "{of}: {:?}", old.errors);
+            // The next command ends the node whose log has ended (D-275).
+            let later = usize::from(place == Place::ApplyWrites);
+            assert_eq!(old.errors.len(), later, "{of}: {:?}", old.errors);
             assert!(old.next.is_none() || old.led == 0, "{of}: {:?}", old.next);
             assert_eq!(old.tables, 0, "{of}");
-            let applies = matches!(place, Place::ApplyWrites | Place::ApplyReads);
-            assert_eq!(old.left > 0, applies, "{of}");
+            assert_eq!(old.left > 0, place == Place::ApplyReads, "{of}");
             behind += usize::from(old.applied[0] < old.applied[1]);
         }
         println!(

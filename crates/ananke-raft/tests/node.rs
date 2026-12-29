@@ -733,6 +733,8 @@ enum LeaderRefused {
 struct AfterRefusal {
     /// The errors with which `run` returned on that server.
     errors: Vec<String>,
+    /// How many of them came within two seconds of the refusal, before any client asked again.
+    early: usize,
     /// How long after the refusal another server led, if one did within two seconds.
     next_leader: Option<Duration>,
     /// How many commands had no answer when the run ended, and how many were asked.
@@ -836,7 +838,13 @@ fn leader_refused(seed: u64, what: LeaderRefused, old: bool) -> AfterRefusal {
             next_leader = Some(sim.now() - met);
         }
     }
-    if errors.lock().unwrap().iter().any(|(id, _)| *id == leader) {
+    let early = errors
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(id, _)| *id == leader)
+        .count();
+    if early > 0 {
         sim.kill(nodes[leader as usize - 1]);
         sim.restart(nodes[leader as usize - 1]);
         start(&sim, leader);
@@ -864,6 +872,7 @@ fn leader_refused(seed: u64, what: LeaderRefused, old: bool) -> AfterRefusal {
     let mine = errors.iter().filter(|(id, _)| *id == leader);
     AfterRefusal {
         errors: mine.map(|(_, error)| error.clone()).collect(),
+        early,
         next_leader,
         left: asked as usize - answers.lock().unwrap().len(),
         asked: asked as usize,
@@ -878,8 +887,10 @@ fn leader_refused(seed: u64, what: LeaderRefused, old: bool) -> AfterRefusal {
 /// (#432, #455).
 ///
 /// The pair is the server as it was, `ApplyFailsAlone` with an engine under `FlusherEndsAlone`. On
-/// the same seeds it goes on leading: after an apply that failed it answers nobody any more, and
-/// after a flush that failed it goes on with an engine that makes no table any more.
+/// the same seeds it goes on leading. After a flush that failed it has an engine that makes no table
+/// any more. After an apply that failed it answers nobody, for as long as nobody asks for more: a
+/// refused write has ended its log, so the next command stops it, and after a refused read not even
+/// that does.
 // D-294: an error of the flusher or of an apply ends the server.
 #[test]
 fn a_leader_whose_apply_or_flusher_fails_stops_and_another_leads() {
@@ -909,10 +920,13 @@ fn a_leader_whose_apply_or_flusher_fails_stops_and_another_leads() {
             invariants::all(&right.events).unwrap();
 
             let old = leader_refused(seed, what, true);
-            assert_eq!((old.errors.len(), old.next_leader), (0, None), "{of}");
+            assert_eq!((old.early, old.next_leader), (0, None), "{of}");
+            // The next command ends the server whose log has ended (D-275), and the others go on.
+            let later = usize::from(what == LeaderRefused::ApplyWrites);
+            assert_eq!(old.errors.len(), later, "{of}");
             // The engine without a flusher still takes writes, and the server that applies nothing
             // answers nobody.
-            assert_eq!(old.left > 0, what != LeaderRefused::Flush, "{of}");
+            assert_eq!(old.left > 0, what == LeaderRefused::ApplyReads, "{of}");
         }
         println!("{what:?}: another server led after {longest:?} at the latest");
     }

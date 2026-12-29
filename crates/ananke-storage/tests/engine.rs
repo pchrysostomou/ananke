@@ -1316,6 +1316,12 @@ fn refusing_config(memtable_bytes: u64, log: wal::Variant) -> EngineConfig {
     EngineConfig {
         segment_bytes: 600,
         wal_variant: log,
+        // D-294: an engine whose flusher fails ends its log, which would hide what a log does that
+        // goes on by itself. So that log runs in the engine as it was.
+        variant: match log {
+            wal::Variant::GoesOnAfterAFailure => Variant::FlusherEndsAlone,
+            _ => Variant::Correct,
+        },
         // As a server opens its store.
         refuse_log_damage: true,
         ..config(memtable_bytes)
