@@ -90,6 +90,12 @@ fn sh(line: &str) {
     assert!(done.success(), "{line}: {done}");
 }
 
+/// The line of a shell that lets the open of the pipe return. It opens it for both ways, which waits for
+/// nobody: a child that has ended too early opens nothing any more, and the test has to say so and not wait.
+fn answer(pipe: &Path) -> String {
+    format!(": <> '{}'", pipe.display())
+}
+
 #[test]
 fn a_call_that_never_returns_ends_the_process() {
     let dir = tempfile::tempdir().unwrap();
@@ -111,7 +117,7 @@ fn a_call_that_is_slow_and_returns_does_not_end_the_process() {
     let Some((child, pipe)) = child(test, dir.path(), opens_the_pipe) else {
         return;
     };
-    sh(&format!("sleep 1; : > '{}'", pipe.display()));
+    sh(&format!("sleep 1; {}", answer(&pipe)));
     let (code, said, _) = ended(child);
     assert_eq!(code, Some(0), "{said}");
     assert!(said.contains("returned"), "{said}");
@@ -127,9 +133,9 @@ fn a_call_that_was_open_while_the_process_was_stopped_does_not_end_it() {
     };
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     assert!(lines.any(|line| line.unwrap().contains("opening")));
-    let (id, stop, pipe) = (child.id(), LIMIT.as_secs() + 2, pipe.display());
+    let (id, stop, answer) = (child.id(), LIMIT.as_secs() + 2, answer(&pipe));
     sh(&format!(
-        "sleep 1; kill -STOP {id}; sleep {stop}; kill -CONT {id}; sleep 1; : > '{pipe}'"
+        "sleep 1; kill -STOP {id}; sleep {stop}; kill -CONT {id}; sleep 1; {answer}"
     ));
     let said: Vec<String> = lines.map(Result::unwrap).collect();
     let (code, errors, _) = ended(child);
