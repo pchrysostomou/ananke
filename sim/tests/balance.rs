@@ -4,6 +4,7 @@
 //! leaders spread out to those (Q30).
 // D-257
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -767,10 +768,25 @@ fn cluster_share() -> u64 {
     }
 }
 
+/// The seeds with faults of the first of the two tests that share them, or of the second. The first has them
+/// all, up to 500. In the night each has a half: a job may last two and a half hours, and one machine has work
+/// for about two with the thousand.
+fn cluster_half(second: bool) -> Range<u64> {
+    let all = cluster_share();
+    let first = if all > 500 { all / 2 } else { all };
+    if second { first..all } else { 0..first }
+}
+
 /// The runs of a cluster that gets a node and loses one, with `faults` or without. Each is judged where it
 /// was made, and only the verdict is kept: twenty of these traces would fill a machine.
-fn gets_a_node_and_loses_one(faults: bool, count: u64) {
-    let runs = sweep(count, |seed| {
+fn gets_a_node_and_loses_one(faults: bool, these: Range<u64>) {
+    let count = these.end - these.start;
+    if count == 0 {
+        println!("S no seed of this tier is this test's");
+        return;
+    }
+    let runs = sweep(count, |nth| {
+        let seed = these.start + nth;
         let correct = RangeVariants::correct();
         let run = lean(|| cluster::run(seed, faults, correct, CLUSTER_BOUND + REST));
         println!("{}", run.figures());
@@ -902,13 +918,19 @@ fn comes_to_rest(rests: &[&[Option<(bool, Duration)>]]) {
 /// With nothing in its way.
 #[test]
 fn a_cluster_gets_a_node_and_loses_one() {
-    gets_a_node_and_loses_one(false, seeds().min(1));
+    gets_a_node_and_loses_one(false, 0..seeds().min(1));
 }
 
 /// With faults from the first move of each phase until its replicas are in place, or for [`cluster::STRUCK`].
 #[test]
 fn a_cluster_gets_a_node_and_loses_one_under_faults() {
-    gets_a_node_and_loses_one(true, cluster_share());
+    gets_a_node_and_loses_one(true, cluster_half(false));
+}
+
+/// The same on the other half of the night's seeds. It has none at the other tiers ([`cluster_half`]).
+#[test]
+fn a_cluster_gets_a_node_and_loses_one_under_faults_on_the_other_half() {
+    gets_a_node_and_loses_one(true, cluster_half(true));
 }
 
 /// The two twins of this run, without faults: a rebalancer that evens out replicas and no leaders, and one
