@@ -38,14 +38,16 @@ use std::time::Duration;
 
 use ananke_env::moirae::{Export, bytes_decoder};
 use ananke_env::sim::{Sim, SimConfig, SimEnv, TraceRecord};
-use ananke_env::{Clock, Environment, File, FileSystem, NodeId, OpenOptions, Rng, TraceEvent};
+use ananke_env::{
+    Clock, DirEntryOp, Environment, File, FileSystem, NodeId, OpenOptions, Rng, TraceEvent,
+};
 use ananke_storage::engine;
 use ananke_storage::manifest;
 use ananke_storage::sst::SstWriter;
 use ananke_storage::{Engine, EngineConfig, EngineRecovery, Value, WriteBatch, wal};
 use bytes::Bytes;
 
-pub use ananke_storage::engine::Variant;
+pub use ananke_storage::engine::{Variant, WalkVariant};
 
 use crate::wal::{Excuse, Model as LogModel, Recovered, check_epoch, rotted, syncs};
 
@@ -79,6 +81,9 @@ pub struct Schedule {
     pub io_latency: (Duration, Duration),
     /// Level 0 is compacted at this many tables.
     pub l0_trigger: usize,
+    /// Level 0 is compacted after an install at this many tables. `None`: never.
+    // D-282
+    pub l0_after_installs: Option<usize>,
     /// Level 1's size limit; each deeper level's is ten times the one before.
     pub level_base_bytes: u64,
     /// Compaction outputs are sealed at this size.
@@ -108,6 +113,14 @@ pub struct Schedule {
     /// seeks of a few keys at a time (D-055).
     // PROPOSED(D-055): the bounded seek's crash test.
     pub seeks: bool,
+    /// Whether every recovery is also walked over one range of keys after another, and each answer
+    /// compared with that part of the walk over all of them, which enters every table.
+    // D-282
+    pub ranges: bool,
+    /// Which tables the engine's reads enter. [`WalkVariant::Correct`] everywhere but in the tests
+    /// of that and in the runs that were found before D-282.
+    // D-282
+    pub walk_variant: WalkVariant,
     /// Which log the engine runs. [`wal::Variant::Correct`] everywhere but the pin
     /// that runs seed 3123 beside the reader that trusts a stale segment (D-062):
     /// the variant changes recovery's decision, never a draw or a byte written, so
@@ -130,6 +143,7 @@ impl Default for Schedule {
             segment_bytes: 1024,
             io_latency: (Duration::from_micros(20), Duration::from_micros(200)),
             l0_trigger: 4,
+            l0_after_installs: EngineConfig::new(PathBuf::new()).l0_after_installs,
             // Small enough that level 1 overflows into level 2 with a few kilobytes
             // of live data, so rounds below level 0 happen in every run.
             level_base_bytes: 1024,
@@ -142,6 +156,9 @@ impl Default for Schedule {
             installs: true,
             range_deletes: true,
             seeks: true,
+            // A run with these walks is another run: the default is the one that the pins are on.
+            ranges: false,
+            walk_variant: WalkVariant::Correct,
             // PROPOSED(D-062): the WAL's supersede rule.
             wal_variant: wal::Variant::Correct,
         }
@@ -367,6 +384,9 @@ pub struct Model {
     pub seeks_limited: u64,
     /// Bounded seeks that walked a recovered engine.
     pub recovery_seeks: u64,
+    /// Walks over a range of a recovered engine, and the tables that lay outside the range of one,
+    /// each counted once for each walk.
+    pub range_walks: (u64, u64),
     /// Live reads, scans and seeks left unjudged, in whole or in part, because an
     /// install or a range delete of their span was in progress (D-054).
     pub reads_unjudged_for_installs: u64,
@@ -983,6 +1003,9 @@ pub struct Report {
     pub seeks: (u64, u64),
     /// Bounded seeks that walked a recovered engine.
     pub recovery_seeks: u64,
+    /// Walks over a range of a recovered engine, and the tables that lay outside the range of one,
+    /// each counted once for each walk.
+    pub range_walks: (u64, u64),
     /// The whole trace.
     pub records: Vec<TraceRecord>,
     /// The places among the records where a checkpoint was opened beside the store: that log is
@@ -1050,6 +1073,44 @@ pub fn config(seed: u64, schedule: &Schedule) -> SimConfig {
     config
 }
 
+/// Where in `all` the time begins of the file that an open finds under the manifest number `m`. `all` is
+/// what the run traced before that open, and `last_epoch` where the open before it began, so what the
+/// last crash did lies behind `last_epoch`.
+///
+/// A number is written again once its first file is gone. An open removes the manifests that a
+/// fallback abandoned, as orphans. And a crash can take the entry of a manifest that nothing named
+/// yet: the open after it finds no such file, and the engine uses the number again (D-282). What the
+/// last crash took does not count, since that file is not there: an engine that names a manifest whose
+/// entry it has not synced is still seen.
+fn since_its_file_began(all: &[&TraceEvent], last_epoch: usize, dir: &Path, m: u64) -> usize {
+    let path = manifest::manifest_path(dir, m);
+    let gone = all.iter().enumerate().rposition(|(at, event)| match event {
+        TraceEvent::OrphanRemoved { path: removed } => *removed == path,
+        TraceEvent::DirectoryEntryLost {
+            entry,
+            op: DirEntryOp::Link,
+            ..
+        } => at < last_epoch && *entry == path,
+        _ => false,
+    });
+    gone.map_or(0, |gone| gone + 1)
+}
+
+/// Whether the file that an open finds under the manifest number `m` was written to the end and
+/// synced: an event since its file began says so, or an open before this one has used it.
+///
+/// A crash can come between a manifest's last write and the event that reports it. The open after it
+/// may find the file whole and use it, and `CURRENT` is switched to it then. From there on it is as
+/// any other: only a fault on it excuses an open that cannot read it.
+fn whole_on_disk(all: &[&TraceEvent], last_epoch: usize, dir: &Path, m: u64) -> bool {
+    let since = since_its_file_began(all, last_epoch, dir, m);
+    all[since..].iter().any(|event| match event {
+        TraceEvent::ManifestWritten { number, .. }
+        | TraceEvent::CurrentSwitched { manifest: number } => *number == m,
+        _ => false,
+    })
+}
+
 /// Runs the scenario for `seed` with the default [`Schedule`].
 #[must_use]
 pub fn run(seed: u64, variant: Variant) -> Report {
@@ -1066,7 +1127,9 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
     let mut epochs: Vec<Epoch> = Vec::new();
     let mut base = 0;
     let mut epoch_start = 0;
-    let mut previous_manifest: Option<(u64, u64)> = None;
+    // The manifests in force that an open has used, in one lineage: how far each covers the log, and the
+    // tables that it lists.
+    let mut used: BTreeMap<u64, (u64, Vec<u64>)> = BTreeMap::new();
     let mut refused = None;
     let (mut checkpoints_verified, mut checkpoints_damaged) = (0u64, 0u64);
     let mut span_checkpoints_verified = 0u64;
@@ -1108,7 +1171,7 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
                             .switched
                             .last()
                             .copied()
-                            .or_else(|| previous_manifest.map(|(n, _)| n));
+                            .or_else(|| used.last_key_value().map(|(&n, _)| n));
                         from.is_some_and(|from| synced.current_betrayed.contains(&from))
                             || synced.current_tmp_lost_in_flight
                             || rotted(&all, &manifest::current_path(dir))
@@ -1152,7 +1215,7 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
             let m = lock(&model);
             (m.ops.clone(), m.installs.clone())
         };
-        let mirror = Mirror::build(&all, &ops_now, &installs_now);
+        let mut mirror = Mirror::build(&all, &ops_now, &installs_now);
         // What the manifest in force lists comes from the recovery, not the trace: a
         // manifest can be whole on disk without the sync that would have reported it
         // written, as CURRENT can name it without the sync that reports the switch.
@@ -1251,7 +1314,21 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
         let synced = syncs(&events, dir);
         // Damage to a table lasts: a table torn at one crash is dropped at every open
         // after, so its lost sync is looked for in the whole trace.
-        let all_synced = syncs(&all, dir);
+        let mut all_synced = syncs(&all, dir);
+        // An open can have used a manifest that no event calls written, for the crash before it came
+        // between the last write and the event. What such a one covers and lists is known from that open.
+        // Where an event speaks of the file, the event counts.
+        // D-282: seed 4832 of the walks over ranges fell back from one.
+        for (&number, (covers, tables)) in &used {
+            let since = since_its_file_began(&all, epoch_start, dir, number);
+            let told = all[since..].iter().any(
+                |event| matches!(event, TraceEvent::ManifestWritten { number: told, .. } if *told == number),
+            );
+            if !told {
+                mirror.manifests.insert(number, tables.clone());
+                all_synced.manifest_flushed.insert(number, *covers);
+            }
+        }
         // A fallback used an older manifest than CURRENT should have named. Every
         // step of it must be explained by a fault, or by a write that was in flight
         // at the crash. The manifest CURRENT named could not be used: CURRENT itself
@@ -1274,26 +1351,9 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
                 .switched
                 .last()
                 .copied()
-                .or_else(|| previous_manifest.map(|(n, _)| n))
+                .or_else(|| used.last_key_value().map(|(&n, _)| n))
                 .unwrap_or(0);
-            // Whether the file now on disk under manifest number `m` was written to
-            // the end and synced: a number is written again after a fallback
-            // abandoned its first life and the open removed that file as an orphan,
-            // so only a write after the last removal counts.
-            let written = |m: u64| {
-                let path = manifest::manifest_path(dir, m);
-                let last_removed = all.iter().rposition(
-                    |e| matches!(e, TraceEvent::OrphanRemoved { path: p } if *p == path),
-                );
-                let last_written = all.iter().rposition(
-                    |e| matches!(e, TraceEvent::ManifestWritten { number, .. } if *number == m),
-                );
-                match (last_written, last_removed) {
-                    (Some(w), Some(r)) => w > r,
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                }
-            };
+            let written = |m: u64| whole_on_disk(&all, epoch_start, dir, m);
             let manifest_fault = |m: u64| -> Option<Excuse> {
                 if !written(m) || all_synced.manifest_betrayed.contains(&m) {
                     Some(Excuse::LostFsync)
@@ -1928,9 +1988,12 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
                 let n = end.min(m.ops.len());
                 m.state_after(n)
             };
-            if let Err(violation) =
-                check_state(&mut sim, node, &db, expected, end, schedule.seeks, &model)
-            {
+            let state = check_state(&mut sim, node, &db, expected, end, schedule.seeks, &model);
+            let state = match (state, schedule.ranges) {
+                (Ok(()), true) => check_ranges(&mut sim, node, &db, end, &model),
+                (state, _) => state,
+            };
+            if let Err(violation) = state {
                 verdict = Err(match recovery.wal.head_gap {
                     Some((expected, found)) => format!(
                         "after a missing head (expected record {expected}, found {found}) the state is not the manifest's prefix: {violation}"
@@ -1977,7 +2040,10 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
                 checkpoints_verified += 1;
             }
         }
-        previous_manifest = Some((recovery.manifest, recovery.flushed_seq));
+        // What stands above the manifest that this open used is abandoned.
+        used.retain(|&number, _| number < recovery.manifest);
+        let listed = recovery.tables.iter().map(|meta| meta.number).collect();
+        used.insert(recovery.manifest, (recovery.flushed_seq, listed));
         base = end;
         {
             let mut m = lock(&model);
@@ -2069,12 +2135,13 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
         )
     };
     let reads_unjudged_for_installs = lock(&model).reads_unjudged_for_installs;
-    let (deletes_started, seeks, recovery_seeks) = {
+    let (deletes_started, seeks, recovery_seeks, range_walks) = {
         let m = lock(&model);
         (
             m.deletes_started,
             (m.seeks, m.seeks_limited),
             m.recovery_seeks,
+            m.range_walks,
         )
     };
     Report {
@@ -2100,6 +2167,7 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
         deletes_started,
         seeks,
         recovery_seeks,
+        range_walks,
         jsonl: sim
             .to_moirae(&Export::new(&bytes_decoder))
             .expect("the engine trace exports to moirae v2"),
@@ -2159,11 +2227,13 @@ fn swept(schedule: &Schedule, variant: Variant) -> EngineConfig {
         variant,
         // PROPOSED(D-062): the WAL's supersede rule.
         wal_variant: schedule.wal_variant,
+        walk_variant: schedule.walk_variant,
         // A missing head is judged by the oracle, so the run goes on past it.
         refuse_log_damage: false,
         allow_head_gap: true,
         allow_manifest_fallback: schedule.allow_manifest_fallback,
         l0_trigger: schedule.l0_trigger,
+        l0_after_installs: schedule.l0_after_installs,
         level_base_bytes: schedule.level_base_bytes,
         sst_bytes: schedule.sst_bytes,
         background_compaction: true,
@@ -2268,6 +2338,17 @@ fn check_state(
                 let Some((last, _)) = page.last() else {
                     break;
                 };
+                // A page that ends before the key that it was asked from is wrong, and the walk that
+                // goes on behind it comes by the same keys for ever.
+                // D-282
+                if *last < from {
+                    violations.push(format!(
+                        "after recovering through record {end}, a seek of three from {from:?} at version {} \
+                         went back to {last:?}",
+                        snapshot.version(),
+                    ));
+                    break;
+                }
                 let mut next = last.to_vec();
                 next.push(0);
                 from = Bytes::from(next);
@@ -2299,6 +2380,73 @@ fn check_state(
     violations.into_iter().next().map_or(Ok(()), Err)
 }
 
+/// A walk from `from` to below `to`, with the number of the write that each value is of.
+async fn numbered(
+    db: &Engine<SimEnv>,
+    from: &Bytes,
+    to: &Bytes,
+    snapshot: &engine::Snapshot<SimEnv>,
+) -> Vec<(Bytes, u64, Bytes)> {
+    let found = db.scan_numbered(&from[..]..&to[..], snapshot).await;
+    found.expect("tables read")
+}
+
+/// Walks the recovered engine over ranges that begin at every key, and compares each answer, the
+/// writes' numbers included, with that part of the walk over all the keys. That one enters every
+/// table, since each holds a key of the space, and [`check_state`] has compared it with the model.
+// D-282
+fn check_ranges(
+    sim: &mut Sim,
+    node: NodeId,
+    db: &Db,
+    end: usize,
+    model: &SharedModel,
+) -> Result<(), String> {
+    /// How many keys a range is long, from each key on.
+    const LONG: [u64; 5] = [1, 2, 5, 13, KEYS];
+    let env = sim.env(node);
+    let (db, model) = (db.clone(), model.clone());
+    let out: Arc<Mutex<Option<Result<(), String>>>> = Arc::default();
+    let told = out.clone();
+    env.spawn("recovery-ranges", async move {
+        let check = async {
+            let snapshot = db.snapshot();
+            let whole = numbered(&db, &key(0), &key(KEYS), &snapshot).await;
+            let tables = db.levels().concat();
+            for (lo, long) in (0..KEYS).flat_map(|lo| LONG.map(|long| (lo, long))) {
+                let (from, to) = (key(lo), key((lo + long).min(KEYS)));
+                let mut want = whole.clone();
+                want.retain(|(user, ..)| from <= *user && *user < to);
+                let walked = numbered(&db, &from, &to, &snapshot).await;
+                let sought = db.seek(&from[..]..&to[..], 2, &snapshot).await;
+                let sought = sought.expect("tables read");
+                let first_two = want.iter().take(2).map(|(user, _, value)| (user, value));
+                if walked != want || !sought.iter().map(|(user, value)| (user, value)).eq(first_two) {
+                    return Err(format!(
+                        "after recovering through record {end}, a walk from {from:?} to {to:?} found {} keys and a seek of two {}, where the walk over all keys has {}",
+                        walked.len(),
+                        sought.len(),
+                        want.len()
+                    ));
+                }
+                let outside = |t: &&manifest::SstMeta| t.last_key < from || t.first_key >= to;
+                let mut m = lock(&model);
+                m.range_walks.0 += 1;
+                m.range_walks.1 += tables.iter().filter(outside).count() as u64;
+            }
+            Ok(())
+        };
+        let found = check.await;
+        *told.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+    });
+    loop {
+        sim.run_for(Duration::from_millis(1));
+        if let Some(found) = out.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            return found;
+        }
+    }
+}
+
 /// Opens `checkpoint`'s directory as a fresh store and compares every key and a
 /// scan with what the model says it holds.
 fn check_checkpoint(
@@ -2317,10 +2465,13 @@ fn check_checkpoint(
         segment_bytes: schedule.segment_bytes,
         variant: Variant::Correct,
         wal_variant: wal::Variant::Correct,
+        // The run's own: what this open reads takes the run's time.
+        walk_variant: schedule.walk_variant,
         refuse_log_damage: false,
         allow_head_gap: false,
         allow_manifest_fallback: false,
         l0_trigger: schedule.l0_trigger,
+        l0_after_installs: schedule.l0_after_installs,
         level_base_bytes: schedule.level_base_bytes,
         sst_bytes: schedule.sst_bytes,
         background_compaction: false,
@@ -3302,4 +3453,160 @@ fn holds(
     };
     let model = SharedModel::default();
     check_state(sim, node, db, expected, held, false, &model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A manifest number has a second file once a crash or an open has taken the first, and what was
+    /// written then says nothing of what is on disk now.
+    // D-282: on seed 843 of the seeks' sweep a crash took the entry of manifest 9, and the next one
+    // caught the engine in the write of another manifest 9.
+    #[test]
+    fn a_manifest_is_whole_by_the_last_write_of_the_file_that_is_there() {
+        let dir = Path::new(DIR);
+        let path = manifest::manifest_path(dir, 9);
+        let written = TraceEvent::ManifestWritten {
+            number: 9,
+            flushed_seq: 153,
+            tables: vec![6, 7, 8],
+        };
+        let other = TraceEvent::CurrentSwitched { manifest: 8 };
+        let used = TraceEvent::CurrentSwitched { manifest: 9 };
+        let removed = TraceEvent::OrphanRemoved { path: path.clone() };
+        let lost = |op| TraceEvent::DirectoryEntryLost {
+            dir: dir.to_owned(),
+            entry: path.clone(),
+            op,
+        };
+        let (link, unlink) = (lost(DirEntryOp::Link), lost(DirEntryOp::Unlink));
+        // The events before the open, where the last epoch began, and what is on disk.
+        for (events, last_epoch, whole) in [
+            (vec![&other], 0, false),
+            (vec![&written], 0, true),
+            (vec![&written, &removed], 2, false),
+            (vec![&written, &removed, &written], 2, true),
+            // The crash before the last one took it: a file that is there is another one.
+            (vec![&written, &link, &other], 2, false),
+            (vec![&written, &link, &written], 2, true),
+            // The last crash took it: nothing excuses that it is missed.
+            (vec![&written, &link], 1, true),
+            (vec![&written, &link, &written, &link], 2, true),
+            // A removal that a crash undid leaves the file.
+            (vec![&written, &unlink, &other], 2, true),
+            // No event calls it written, and an open has used it.
+            (vec![&used], 0, true),
+            (vec![&used, &removed], 2, false),
+            (vec![&used, &link, &other], 2, false),
+        ] {
+            assert_eq!(
+                whole_on_disk(&events, last_epoch, dir, 9),
+                whole,
+                "{events:?}, the last epoch from {last_epoch}"
+            );
+        }
+    }
+
+    /// Seed 4318 of the seeks' sweep. An open falls back to manifest 1, which lists no table. The rest of
+    /// the log starts with segment 10, whose first record is rotted: the open cuts it there and begins
+    /// again at record 1 in segment 13. The cut's sync is lost. So the next crash brings segment 10
+    /// back, the log stops at its first record once more, and records 1 to 21 behind it are gone.
+    ///
+    /// The check looked for them from the number on that segment 10 had begun with, and called the
+    /// loss a fault of the engine.
+    // D-282
+    #[test]
+    fn seed_4318_a_cut_that_a_crash_undoes_explains_the_records_written_since() {
+        let report = run_with(4318, Schedule::seek(), Variant::Correct);
+        let events: Vec<&TraceEvent> = report.records.iter().map(|record| &record.event).collect();
+        let cuts: Vec<usize> = (0..events.len())
+            .filter(|&at| {
+                matches!(
+                    events[at],
+                    TraceEvent::WalTruncated {
+                        segment: 10,
+                        len: 0
+                    }
+                )
+            })
+            .collect();
+        let &[first, second, ..] = cuts.as_slice() else {
+            panic!(
+                "segment 10 is cut at its start {} times: re-audit the pin",
+                cuts.len()
+            );
+        };
+        let path = wal::segment_path(Path::new(DIR), 10);
+        let lost = matches!(events[first - 1], TraceEvent::FsyncLost { path: of } if *of == path);
+        let between = &events[first..second];
+        let begun = between.iter().any(|event| {
+            matches!(
+                event,
+                TraceEvent::WalSegmentOpened {
+                    segment: 13,
+                    first: 1
+                }
+            )
+        });
+        let synced = between.iter().any(|event| {
+            matches!(
+                event,
+                TraceEvent::WalSynced {
+                    segment: 13,
+                    first: 1,
+                    up_to: 21
+                }
+            )
+        });
+        assert!(
+            lost && begun && synced,
+            "the first cut's sync lost: {lost}, the log begun again at 1: {begun}, synced through 21: \
+             {synced}. Re-audit the pin (CONTRIBUTING.md)"
+        );
+        report.check().unwrap_or_else(|why| panic!("{why}"));
+    }
+
+    /// Seed 4832 of the walks over ranges. A crash comes between the last write of manifest 22 and the
+    /// event that reports it, and `CURRENT` rots in it. So does segment 16, and the log is thrown away
+    /// for the gap that this leaves, as D-022 has it. The open finds 22 whole and uses it, as it should.
+    /// In the next crash 22 rots too, and the open falls back to 21. Table 29 stood in 22 alone and goes
+    /// as an orphan. So record 294 is lost with the table and the log's copy, by faults of the disk and by
+    /// nothing else.
+    ///
+    /// The harness knew the lists of the manifests by their events alone, and called that loss a fault
+    /// of the engine.
+    // D-282
+    #[test]
+    fn seed_4832_a_manifest_that_no_event_calls_written_explains_what_a_fallback_loses() {
+        let schedule = Schedule {
+            ranges: true,
+            ..Schedule::default()
+        };
+        let report = run_with(4832, schedule, Variant::Correct);
+        let events: Vec<&TraceEvent> = report.records.iter().map(|record| &record.event).collect();
+        let at = |what: &str, found: &dyn Fn(&TraceEvent) -> bool| {
+            let place = events.iter().position(|event| found(event));
+            place.unwrap_or_else(|| panic!("{what}: re-audit the pin (CONTRIBUTING.md)"))
+        };
+        let path = manifest::manifest_path(Path::new(DIR), 22);
+        let taken = at("no open falls back to 22", &|event| {
+            matches!(event, TraceEvent::ManifestFallback { to: 22, .. })
+        });
+        let given_up = at("no open falls back from 22 to 21", &|event| {
+            matches!(event, TraceEvent::ManifestFallback { from: 22, to: 21 })
+        });
+        let written = at("22 is never written", &|event| {
+            matches!(event, TraceEvent::ManifestWritten { number: 22, .. })
+        });
+        let rotted = events[taken..given_up].iter().any(
+            |event| matches!(event, TraceEvent::BlockRotted { path: rotted, .. } if *rotted == path),
+        );
+        assert!(
+            taken < given_up && given_up < written && rotted,
+            "used at {taken}, given up at {given_up}, called written at {written}, rotted between: \
+             {rotted}. Re-audit the pin (CONTRIBUTING.md)"
+        );
+        report.check().unwrap_or_else(|why| panic!("{why}"));
+    }
 }

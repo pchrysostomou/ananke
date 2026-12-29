@@ -466,6 +466,14 @@ impl<F: File> SstReader<F> {
         self.index.len()
     }
 
+    /// The internal key of the table's first entry, as the block index has it in memory, or `None`
+    /// for a table without one.
+    // D-282
+    #[must_use]
+    pub fn first_key(&self) -> Option<&Bytes> {
+        self.index.first().map(|block| &block.first_key)
+    }
+
     /// The bloom filter.
     #[must_use]
     pub fn bloom(&self) -> &Bloom {
@@ -627,6 +635,13 @@ pub struct SstIter<F: File> {
 }
 
 impl<F: File> SstIter<F> {
+    /// Positions the iterator before the table's first entry. It reads nothing.
+    // D-282
+    pub fn rewind(&mut self) {
+        self.entries.clear();
+        self.next_block = 0;
+    }
+
     /// Positions the iterator at the first entry whose internal key is at or after
     /// `target`.
     ///

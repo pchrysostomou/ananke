@@ -97,7 +97,7 @@ use ananke_shard::invariants::{ClientRefreshes, stall_bound};
 use ananke_shard::once;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
-use ananke_shard::server::ServerConfig;
+use ananke_shard::server::{READS_OUTSTANDING, ServerConfig};
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::engine::Variant as EngineVariant;
 use ananke_storage::{EngineConfig, wal};
@@ -476,6 +476,7 @@ impl Cluster {
                 env.spawn("raft", async move {
                     let mut config = node_config(id, variants);
                     storage.put_under(&mut config.engine);
+                    crate::store_of(range, &mut config.engine);
                     let _ = run_server(inner, config).await;
                 });
             }
@@ -10900,6 +10901,7 @@ pub fn node_server_config(
         refill_at: crate::ranges::REFILL_AT,
         merge_wait: None,
         merge_without: None,
+        reads_outstanding: READS_OUTSTANDING,
         node,
         range_variants,
         rebalance: None,

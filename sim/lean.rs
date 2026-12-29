@@ -184,6 +184,42 @@ pub(crate) fn over_the_cap(sim: &Sim, cap: usize) -> Option<String> {
     ))
 }
 
+/// The bytes that the trace of one large run may take: four such runs at once have room on a machine with
+/// 16 GB.
+pub const MOST_BYTES: usize = 2_000_000_000;
+
+/// What a large run may take before it is stopped. `TRACE_CAP` is for the whole traces of a sweep, and a
+/// right run with a thousand ranges passes it before it has come to rest. So a large run has two caps, and
+/// each has words of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// Records, with the polls that a lean trace leaves out. The scenario sets it by what its own right runs
+    /// have. A run that gets there has gone astray.
+    pub records: usize,
+    /// Bytes of the trace ([`Sim::trace_bytes`]). A run that gets there may be right, and is too large for
+    /// the machine.
+    pub bytes: usize,
+}
+
+/// Why a large run is stopped, once it has more than one of its `caps` allows.
+pub(crate) fn over_the_caps(sim: &Sim, caps: Caps) -> Option<String> {
+    let (records, bytes, now) = (sim.whole_trace_len(), sim.trace_bytes(), sim.now());
+    if records > caps.records {
+        return Some(format!(
+            "runaway: {records} trace records by {now:?}, polls counted, over the {} that this scenario \
+             sets by its right runs",
+            caps.records
+        ));
+    }
+    (bytes > caps.bytes).then(|| {
+        format!(
+            "too large for this machine: the trace takes {bytes} bytes by {now:?}, over the {} that one run \
+             may take",
+            caps.bytes
+        )
+    })
+}
+
 /// Where a run's whole trace and its lean one part: they are to have the same records but for
 /// the polls and the messages' bytes, and a summary is to say of each message what the bytes do.
 ///
@@ -321,7 +357,7 @@ mod tests {
     use std::time::Duration;
 
     use ananke_env::sim::SimConfig;
-    use ananke_env::{Clock, Environment, Instant, MessageId};
+    use ananke_env::{Clock, Environment, Instant, MessageId, Network, Socket};
     use ananke_raft::types::ServerId;
     use ananke_shard::frame::{VERSION, VERSION_FOR_ONE};
 
@@ -348,6 +384,64 @@ mod tests {
             }
         }
         panic!("five seconds of ticks stayed under {cap} records");
+    }
+
+    /// A large run is stopped by whichever of its two caps it passes first, and the words say which. A lean
+    /// run and a whole one pass the records' cap at one moment. The bytes are those that the records and the
+    /// messages keep.
+    #[test]
+    fn a_large_run_is_stopped_by_its_records_or_by_its_bytes() {
+        let run = |lean: Option<fn(&Bytes) -> Payload>, caps: Caps| {
+            let mut config = SimConfig::new(7);
+            config.lean = lean;
+            let mut sim = Sim::new(config);
+            let (from, to) = (sim.add_node(), sim.add_node());
+            let env = sim.env(from);
+            env.clone().spawn("sends", async move {
+                let socket = env.net().bind(server_addr(1)).await.expect("a socket");
+                loop {
+                    let _ = socket
+                        .send(server_addr(2), Bytes::from_static(&[7; 500]))
+                        .await;
+                    env.clock().sleep(Duration::from_millis(1)).await;
+                }
+            });
+            let _ = to;
+            for _ in 0..1_000 {
+                sim.run_for(Duration::from_millis(5));
+                if let Some(why) = over_the_caps(&sim, caps) {
+                    let kept = |one: &TraceRecord| match &one.event {
+                        TraceEvent::MessageSent { payload, .. } => payload.kept(),
+                        _ => 0,
+                    };
+                    let walked: usize = sim.trace().iter().map(kept).sum();
+                    let own = sim.trace_len() * size_of::<TraceRecord>();
+                    assert_eq!(sim.trace_bytes(), own + walked);
+                    return (sim.now(), why);
+                }
+            }
+            panic!("five seconds of messages stayed under {caps:?}");
+        };
+        let (records, bytes) = (400, 60_000);
+        let few = Caps {
+            records,
+            bytes: usize::MAX,
+        };
+        let (at, why) = run(None, few);
+        assert!(
+            why.starts_with("runaway: ") && why.contains("over the 400 "),
+            "{why}"
+        );
+        assert_eq!(run(Some(sum_up), few).0, at);
+        let small = Caps {
+            records: usize::MAX,
+            bytes,
+        };
+        let (at_bytes, why) = run(None, small);
+        assert!(why.starts_with("too large for this machine: "), "{why}");
+        assert!(why.contains("over the 60000 "), "{why}");
+        let both = Caps { records, bytes };
+        assert_eq!(run(None, both).0, at.min(at_bytes));
     }
 
     /// The polls of a run count for its cap. A lean trace has none of them, so by itself it stays

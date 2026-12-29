@@ -72,7 +72,7 @@ use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::invariants::{Installed, installs_compared};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::ServerConfig;
+use ananke_shard::server::{READS_OUTSTANDING, ServerConfig};
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
@@ -582,6 +582,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         refill_at: crate::ranges::REFILL_AT,
         merge_wait: None,
         merge_without: None,
+        reads_outstanding: READS_OUTSTANDING,
         node,
         // D-105: no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),
@@ -780,7 +781,14 @@ pub fn run(seed: u64, variants: impl Into<Variants>, node_variants: NodeVariants
     let committed: Arc<Mutex<u64>> = Arc::default();
     let stop: Arc<AtomicBool> = Arc::default();
     for id in 1..=NODES_AT_ONCE {
-        spawn(&sim, nodes[id as usize - 1], id, variants, node_variants);
+        spawn(
+            &sim,
+            nodes[id as usize - 1],
+            id,
+            variants,
+            node_variants,
+            seed,
+        );
     }
     {
         let env = sim.env(client);
@@ -801,7 +809,14 @@ pub fn run(seed: u64, variants: impl Into<Variants>, node_variants: NodeVariants
     // for them: each range's leader adds them, and feeds each its range's snapshot
     // through the placeholder its first message makes of it (D-109).
     for id in NODES_AT_ONCE + 1..=NODES {
-        spawn(&sim, nodes[id as usize - 1], id, variants, node_variants);
+        spawn(
+            &sim,
+            nodes[id as usize - 1],
+            id,
+            variants,
+            node_variants,
+            seed,
+        );
     }
     {
         let env = sim.env(client);
@@ -822,12 +837,49 @@ pub fn run(seed: u64, variants: impl Into<Variants>, node_variants: NodeVariants
     }
 }
 
-fn spawn(sim: &Sim, at: NodeId, id: u64, variants: Variants, node: NodeVariants) {
+fn spawn(sim: &Sim, at: NodeId, id: u64, variants: Variants, node: NodeVariants, seed: u64) {
     let env = sim.env(at);
     let inner = env.clone();
     env.spawn("node", async move {
-        let _ = ananke_shard::server::run(inner, server_config(id, variants, node)).await;
+        let config = config_on(seed, id, variants, node);
+        let _ = ananke_shard::server::run(inner, config).await;
     });
+}
+
+/// [`server_config`] for the run of `seed`: on one seed in four an install asks for a round as soon as
+/// level 0 is over its own limit, as in the engine's sweep. A late node takes one install for each of
+/// four ranges, too few for the number that a store has by default.
+// D-282
+fn config_on(seed: u64, id: u64, variants: Variants, node: NodeVariants) -> ServerConfig {
+    let mut config = server_config(id, variants, node);
+    if seed % 4 == 3 {
+        config.engine.l0_after_installs = Some(config.engine.l0_trigger);
+    }
+    config
+}
+
+/// The rounds over level 0 that an install asked for, on every node of a run: nothing but an install had
+/// put tables into that node's level 0 since its last round or flush.
+// D-282
+#[must_use]
+pub fn rounds_after_installs(records: &[TraceRecord]) -> u64 {
+    let mut rounds = 0;
+    let mut by_install = BTreeSet::new();
+    for record in records {
+        match record.event {
+            TraceEvent::SpanInstalled { .. } => {
+                by_install.insert(record.node);
+            }
+            TraceEvent::MemtableFlushed { .. } => {
+                by_install.remove(&record.node);
+            }
+            TraceEvent::CompactionWritten { level: 0, .. } => {
+                rounds += u64::from(by_install.remove(&record.node));
+            }
+            _ => {}
+        }
+    }
+    rounds
 }
 
 // A node that joined, re-seeded: its replicas come back quarantined (#174's review, B1).
@@ -1059,7 +1111,14 @@ pub fn run_joiner_reseed(seed: u64) -> JoinerReseed {
     let committed: Arc<Mutex<u64>> = Arc::default();
     let stop: Arc<AtomicBool> = Arc::default();
     for id in 1..=NODES_AT_ONCE {
-        spawn(&sim, nodes[id as usize - 1], id, variants, node_variants);
+        spawn(
+            &sim,
+            nodes[id as usize - 1],
+            id,
+            variants,
+            node_variants,
+            seed,
+        );
     }
     {
         let env = sim.env(client);
@@ -1069,7 +1128,14 @@ pub fn run_joiner_reseed(seed: u64) -> JoinerReseed {
     sim.run_for(BEFORE);
     stop.store(true, Ordering::Relaxed);
     for id in NODES_AT_ONCE + 1..=NODES {
-        spawn(&sim, nodes[id as usize - 1], id, variants, node_variants);
+        spawn(
+            &sim,
+            nodes[id as usize - 1],
+            id,
+            variants,
+            node_variants,
+            seed,
+        );
     }
     {
         let env = sim.env(client);
@@ -1095,9 +1161,8 @@ pub fn run_joiner_reseed(seed: u64) -> JoinerReseed {
             {
                 return;
             }
-            let _ =
-                ananke_shard::server::run(inner, server_config(JOINER, variants, node_variants))
-                    .await;
+            let config = config_on(seed, JOINER, variants, node_variants);
+            let _ = ananke_shard::server::run(inner, config).await;
         });
     }
     sim.run_for(REJOINED_FOR);

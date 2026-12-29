@@ -4,14 +4,20 @@
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, TraceEvent};
+use ananke_env::{Instant, Payload, TraceEvent};
+use ananke_raft::apply::Command;
+use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{Variant, Variants};
+use ananke_raft::types::ServerId;
+use ananke_shard::client::{CollectionRead, RangedRequest, RangedResponse};
+use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::lean::lean;
 use ananke_sim::raft::{self, TICK};
 use ananke_sim::scale::{self, SentFrame, Shape, one_frame_a_tick};
 use ananke_sim::{seeds, shard, sweep};
+use bytes::Bytes;
 use moirae_sched::Policy;
 
 fn at(micros: u64) -> Instant {
@@ -28,6 +34,7 @@ fn frame(sent: u64, from: u64, to: u64, heartbeats: usize, answers: usize) -> Se
         heartbeats,
         answers,
         others: Vec::new(),
+        asked: None,
         bytes: 65 * heartbeats + 78 * answers,
     }
 }
@@ -178,6 +185,80 @@ fn first_frame(run: &scale::Report, is: impl Fn(&SentFrame) -> bool) -> usize {
     let mut records = run.checked.records.iter();
     let first = records.position(|one| frames(one).iter().any(&is));
     first.expect("such a frame")
+}
+
+/// What the nodes' own tasks ask each other has a name, and an answer has that of its request. Two
+/// of these go on in a cluster at rest. Any other one says that something still moves, and so does a
+/// message that nobody can name.
+// D-284
+#[test]
+fn a_request_of_a_nodes_own_task_is_named_and_only_two_go_on_at_rest() {
+    let run = scale::run(0, Shape::of(10));
+    let sent = &run.checked.records[first_frame(&run, |frame| frame.heartbeats > 0)];
+    let request = |command| Request {
+        client: 9,
+        seq: 4,
+        command,
+    };
+    let asked = |command| {
+        let (range, generation) = (RangeId(0), 0);
+        let request = request(command);
+        let ranged = RangedRequest {
+            range,
+            generation,
+            request,
+        };
+        ranged.encode()
+    };
+    let silent = CollectionRead {
+        range: RangeId(7),
+        generation: 2,
+        asker: ServerId(1),
+        request: request(Command::DescribeRange),
+    };
+    let answer = RangedResponse {
+        range: RangeId(0),
+        response: Response {
+            client: 9,
+            seq: 4,
+            reply: Reply::NotLeader { leader: None },
+        },
+    };
+    let says = |messages: &[&Bytes], name: &'static str, at_rest: bool| {
+        let one = |message: &&Bytes| {
+            let mut record = sent.clone();
+            if let TraceEvent::MessageSent { payload, .. } = &mut record.event {
+                *payload = Payload::Whole((*message).clone());
+            }
+            record
+        };
+        let records: Vec<TraceRecord> = messages.iter().map(one).collect();
+        let frames = scale::frames_in(&records, run.quiet);
+        assert_eq!(frames.len(), messages.len());
+        for frame in &frames {
+            assert_eq!(
+                (&frame.others[..], frame.is_asked_at_rest()),
+                (&[name][..], at_rest)
+            );
+        }
+        let why = one_frame_a_tick(&frames, TICK).unwrap_err();
+        assert!(
+            why.contains(&format!("a message of kind {name} at")),
+            "{why}"
+        );
+    };
+    let (answer, silent) = (answer.encode(), silent.encode());
+    says(
+        &[&asked(Command::NodeSummary), &answer],
+        "summary of a node",
+        true,
+    );
+    says(&[&silent, &answer], "read of a silent replica", true);
+    let refill = Command::Refill { node: 1, run: 3 };
+    says(&[&asked(refill), &answer], "block of ids", false);
+    says(&[&asked(Command::DescribeRange)], "command", false);
+    says(&[&answer], "answer to nobody", false);
+    says(&[&Bytes::from_static(b"\xffnothing")], "none", false);
 }
 
 /// Each clause of [`scale::Report::check`], asked of a right run in which one thing was changed.

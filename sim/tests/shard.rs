@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, NodeId, RangeCause, RecoveredAs, StartOver, TraceEvent};
+use ananke_env::{Instant, MismatchAt, NodeId, RangeCause, RecoveredAs, StartOver, TraceEvent};
 use ananke_raft::apply::{Command, Outcome, SplitRefusal};
 use ananke_raft::client::Reply;
 use ananke_raft::core::{Variant, Variants};
@@ -31,6 +31,7 @@ use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_shard::server::READS_OUTSTANDING;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
@@ -85,6 +86,11 @@ struct Seen {
     judged: Judged,
     uniform: bool,
     drift_exceeded: bool,
+    /// The most reads of a range that waited on one server at once, with the server and the range, and
+    /// how many the run allows.
+    // D-289
+    reads: Option<(u64, u64, u64)>,
+    reads_allowed: usize,
     splits: usize,
     splits_of_halves: usize,
     ranges_at_end: usize,
@@ -392,6 +398,8 @@ fn seen_of(seed: u64) -> Seen {
         judged: invariants::judged(report.records()),
         uniform: checked.uniform(),
         drift_exceeded: report.schedule.drift_exceeded(),
+        reads: checked.reads_outstanding_worst(),
+        reads_allowed: report.schedule.reads_outstanding(),
         splits: report.splits(),
         splits_of_halves: report.splits_of_halves(),
         ranges_at_end: report.spans().user().count(),
@@ -916,6 +924,33 @@ fn print_moves(seen: &[Seen]) {
     }
 }
 
+/// Prints how many reads of a range waited on one server at once: the most of any run, and the run that
+/// came nearest to what it allows ([`shard::Schedule::reads_outstanding`]). D-076 measured the clients'
+/// number on a thousand seeds of each scenario, so a night shows here how much of it is left.
+// D-289
+fn print_reads(seen: &[Seen]) {
+    let runs = || {
+        seen.iter().filter_map(|s| {
+            let (server, range, waited) = s.reads?;
+            let waited = usize::try_from(waited).expect("small");
+            Some((s.seed, server, range, waited, s.reads_allowed))
+        })
+    };
+    let said = |run: Option<(u64, u64, u64, usize, usize)>| {
+        run.map_or_else(String::new, |(seed, server, range, waited, allowed)| {
+            format!("{waited} of {allowed} on seed {seed} (server {server}, range {range})")
+        })
+    };
+    let most = runs().max_by_key(|run| run.3);
+    let nearest = runs().min_by_key(|run| run.4.saturating_sub(run.3));
+    println!(
+        "shard: the reads of a range that waited on one server at once: at most {}; the nearest to \
+         what its run allows: {}",
+        said(most),
+        said(nearest)
+    );
+}
+
 /// Prints which of the harder situations of SHARD.md §12 the sweep reached, and on how many seeds.
 fn print_reached(seen: &[Seen]) {
     for s in seen {
@@ -1137,6 +1172,7 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     merges_meet(&seen, seeds());
     print_moves(&seen);
     print_reached(&seen);
+    print_reads(&seen);
     let count = seen.len();
     let splits: usize = seen.iter().map(|s| s.splits).sum();
     let halves: usize = seen.iter().map(|s| s.splits_of_halves).sum();
@@ -2105,15 +2141,16 @@ const NO_WRITE_COMPLETED: &str = "no client write completed";
 const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client write";
 
 /// A seed for each arm of the write bound under `ClientIgnoresMismatch`: on the first no write
-/// completes after the heal, and on the second the first one completes 2.1342 s after it.
+/// completes after the heal, and on the second the first one completes 2.1884 s after it.
 // D-221
 // D-226: the second was seed 257.
 // D-231: they were seeds 868 and 925.
 // D-252: they were seeds 264 and 309.
 // D-262: they were seeds 12 and 137.
 // D-278, D-279: they were seeds 397 and 248.
-const UNWRITTEN_PINNED: u64 = 152;
-const LATE_PINNED: u64 = 288;
+// D-282: they were seeds 152 and 288.
+const UNWRITTEN_PINNED: u64 = 265;
+const LATE_PINNED: u64 = 760;
 
 /// Whether `schedule` is uniform, and what the write bound says of such a run of the seed under
 /// `ClientIgnoresMismatch`, taken to its end.
@@ -2216,6 +2253,18 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
             NodeVariants::correct(),
             before_takes(),
         ),
+        (
+            152,
+            NO_WRITE_COMPLETED,
+            NodeVariants::correct(),
+            before_walks(),
+        ),
+        (
+            288,
+            LATER_THAN_THE_BOUND,
+            NodeVariants::correct(),
+            before_walks(),
+        ),
     ] {
         let ignores = sets.1.with(RangeVariant::ClientIgnoresMismatch);
         let found = shard::run_to_the_end_with(
@@ -2232,8 +2281,8 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
             "seed {seed} as found: {why}"
         );
     }
-    // D-226, D-231, D-252, D-262, D-278, D-279: the pins before these two.
-    for seed in [257, 868, 925, 264, 309, 12, 137, 397, 248] {
+    // D-226, D-231, D-252, D-262, D-278, D-279, D-282: the pins before these two.
+    for seed in [257, 868, 925, 264, 309, 12, 137, 397, 248, 152, 288] {
         assert_eq!(
             pinned(seed),
             (true, None),
@@ -2912,6 +2961,44 @@ fn a_server_that_sends_before_it_persists_is_caught_on_the_sharded_sweep() {
     );
 }
 
+/// The pair of the check on the reads that wait (`sim/shard/waiting.rs`): a server that leaves the registration
+/// of each read behind that it refuses (`RefusedReadLeft`, D-076). A run lets its servers hold the reads of its
+/// bursts beside the 38 of the clients, and still each server that comes to more than 38 is named: on 471 of
+/// seeds 0 to 999, and on 341 of them by its own bound. The others hold reads of a range that they do not lead.
+// D-289
+#[test]
+fn a_server_that_leaves_refused_reads_behind_is_caught_on_the_sharded_sweep() {
+    let run = share();
+    let found = sweep(run, |seed| {
+        let node = NodeVariants::of(&[NodeVariant::RefusedReadLeft]);
+        let schedule = shard::Schedule::draw(seed);
+        let (cores, ranges) = (Variants::default(), RangeVariants::correct());
+        let report = shard::run_with(seed, schedule, cores, node, ranges);
+        let held = report.checked.reads_outstanding_worst();
+        let held = held.map_or(0, |(_, _, reads)| usize::try_from(reads).expect("small"));
+        (held > READS_OUTSTANDING).then(|| (seed, held, report.check().err()))
+    });
+    let over: Vec<_> = found.iter().flatten().collect();
+    let by = |words: &str| {
+        let named = over.iter().filter_map(|(.., why)| why.as_ref());
+        named.filter(|why| why.contains(words)).count()
+    };
+    let (own, beside) = (by("registered reads"), by("does not lead range"));
+    println!(
+        "shard: RefusedReadLeft: more than {READS_OUTSTANDING} reads on {} of {run} seeds, up to {:?}; named by the \
+         server's own bound on {own}, and beside it on {beside}",
+        over.len(),
+        over.iter().map(|(_, held, _)| held).max()
+    );
+    let missed = over.iter().filter(|(.., why)| why.is_none());
+    let missed: Vec<_> = missed.map(|(seed, held, _)| (seed, held)).collect();
+    assert!(
+        missed.is_empty(),
+        "nothing named the reads of (seed, reads) {missed:?}"
+    );
+    assert!(own > 0 && beside > 0, "one of the two found nothing");
+}
+
 /// D-092's rule that makes answer A enough, broken: a node at or below its threshold keeps a
 /// refill outstanding, resent "until a grant carrying its current run nonce arrives". Under
 /// `RefillNotResent` a refill sent while range 0 has no leader is the last, every split on that
@@ -3550,9 +3637,9 @@ fn as_it_stands() -> Sets {
 }
 
 /// The sets of a pin's run whose seed was found before D-249, and on all that came before it: what
-/// D-249, D-250, D-251, D-262, D-278 and D-279 changed is off, and nothing else. Each of the six moves
-/// such a run by itself, so a seed that was found before them needs all nine variants.
-// D-252, D-262, D-278, D-279
+/// D-249, D-250, D-251, D-262, D-278, D-279 and D-282 changed is off, and nothing else. Each of the seven
+/// moves such a run by itself, so a seed that was found before them needs all ten variants.
+// D-252, D-262, D-278, D-279, D-282
 fn before_d249() -> Sets {
     let cores = [
         // D-250
@@ -3572,6 +3659,8 @@ fn before_d249() -> Sets {
         RangeVariant::OpenSplitsUnnamed,
         // D-278
         RangeVariant::TakesInARow,
+        // D-282
+        RangeVariant::MetaReadAtEachApply,
     ];
     (
         cores
@@ -3596,21 +3685,28 @@ fn before_d231() -> Sets {
     (cores, range)
 }
 
-/// The sets of a pin's run whose seed was found after D-252 and before D-262: what D-262, D-278 and
-/// D-279 changed is off, and nothing else.
-// D-262, D-278, D-279
+/// The sets of a pin's run whose seed was found after D-252 and before D-262: what D-262, D-278,
+/// D-279 and D-282 changed is off, and nothing else.
+// D-262, D-278, D-279, D-282
 fn before_names() -> Sets {
-    let range = [RangeVariant::OpenSplitsUnnamed, RangeVariant::TakesInARow];
-    let cores = before_due_ticks(Variants::default());
-    (cores, RangeVariants::of(&range))
+    let (cores, range) = before_takes();
+    (cores, range.with(RangeVariant::OpenSplitsUnnamed))
 }
 
 /// The sets of a pin's run whose seed was found after D-262 and before D-278 and D-279, which came
-/// together: what the two changed is off, and nothing else.
-// D-278, D-279
+/// together: what the two and D-282 changed is off, and nothing else.
+// D-278, D-279, D-282
 fn before_takes() -> Sets {
-    let range = RangeVariants::of(&[RangeVariant::TakesInARow]);
+    let range = RangeVariants::of(&[RangeVariant::TakesInARow, RangeVariant::MetaReadAtEachApply]);
     (before_due_ticks(Variants::default()), range)
+}
+
+/// The sets of a pin's run whose seed was found after D-278 and D-279 and before D-282: what D-282
+/// changed is off, and nothing else.
+// D-282
+fn before_walks() -> Sets {
+    let range = RangeVariants::of(&[RangeVariant::MetaReadAtEachApply]);
+    (Variants::default(), range)
 }
 
 /// [`pinned`] with these sets.
@@ -3802,9 +3898,18 @@ fn seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands() {
     // D-231, D-252: the mechanism on the node before D-249, and absent from the correct node's run.
     let report = pinned_with(2805, before_d249());
     a_new_runs_empty_block_refuses_a_split(&report, 1);
-    let now = pinned(2805);
+    let now = pinned_with(2805, before_walks());
     now.check().unwrap();
     moved_by_d195(&report, &now, what, refused_before_a_grant);
+    // D-282: as things stand eight of the first thousand reach the situation, and so does seed 2805 again.
+    // On one of them the whole mechanism holds, and the pin runs there.
+    a_new_runs_empty_block_refuses_a_split(&pinned(874), 3);
+    let now = pinned(2805);
+    now.check().unwrap();
+    assert!(
+        refused_before_a_grant(&now),
+        "seed 2805 no longer reaches {what}: assert its absence (CONTRIBUTING.md)"
+    );
 }
 
 /// The mechanism of seed 286's pin: the one `NoRangeId` of the run is `node`'s, on a new run of it
@@ -4070,12 +4175,17 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
         // D-278, D-279: before the two and as things stand. The stores refused, and whether such a read
         // is left, on each.
         let (two, one, none) = ((2, false), (1, false), (0, false));
-        let (before, stands) = match seed {
-            128 => (two, (1, true)),
-            643 => (none, one),
-            _ => (none, none),
+        // D-282: and before that entry. As things stand seed 128 has two stores refused beside its read.
+        let (before, before_the_walks, stands) = match seed {
+            128 => (two, (1, true), (2, true)),
+            643 => (none, one, none),
+            _ => (none, none, none),
         };
-        for ((cores, ranges), expected) in [(before_takes(), before), (as_it_stands(), stands)] {
+        for ((cores, ranges), expected) in [
+            (before_takes(), before),
+            (before_walks(), before_the_walks),
+            (as_it_stands(), stands),
+        ] {
             let now = pinned_with(seed, (cores, ranges));
             now.check().unwrap();
             assert_eq!(
@@ -5045,22 +5155,31 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
         };
         assert!(restarted(&pinned_with(seed, sets)).contains(&node));
         // D-278, D-279: what 313 and 423 still have of it, each short of the whole.
-        let now = pinned(seed);
-        now.check().unwrap();
-        let (nodes, stores) = match seed {
-            313 => (BTreeSet::from([3]), 1),
-            423 => (BTreeSet::from([1]), 2),
-            _ => (BTreeSet::new(), 0),
-        };
-        assert_eq!(
-            (restarted(&now), now.refusals().len()),
-            (nodes, stores),
-            "seed {seed}: the nodes that crash and start again after a split made a quarantined right \
-             half there, and the stores refused: re-audit the pin (CONTRIBUTING.md)"
-        );
+        // D-282: before that entry and as things stand, where 313 has nothing of it
+        // and 491 has one store refused.
+        for (sets, stands) in [(before_walks(), false), (as_it_stands(), true)] {
+            let now = pinned_with(seed, sets);
+            now.check().unwrap();
+            let (nodes, stores) = match (seed, stands) {
+                (313, false) => (BTreeSet::from([3]), 1),
+                (423, false) => (BTreeSet::from([1]), 2),
+                (423, true) => (BTreeSet::from([1]), 1),
+                (491, true) => (BTreeSet::new(), 1),
+                _ => (BTreeSet::new(), 0),
+            };
+            assert_eq!(
+                (restarted(&now), now.refusals().len()),
+                (nodes, stores),
+                "seed {seed}, as it stands {stands}: the nodes that crash and start again after a \
+                 split made a quarantined right half there, and the stores refused: re-audit the pin \
+                 (CONTRIBUTING.md)"
+            );
+        }
     }
-    // D-278, D-279: the lowest seed with the whole mechanism as things stand.
-    a_restart_restates_a_quarantine_taken_at_a_split(329, as_it_stands(), 1, (28, 43, 119));
+    // D-278, D-279: the lowest seed with the whole mechanism before D-282, on the node of its time.
+    a_restart_restates_a_quarantine_taken_at_a_split(329, before_walks(), 1, (28, 43, 119));
+    // D-282: the lowest as things stand, of five.
+    a_restart_restates_a_quarantine_taken_at_a_split(392, as_it_stands(), 2, (2, 19, 189));
 }
 
 /// The nodes that a split made a quarantined right half on ([`right_halves_made_quarantined`]) which
@@ -5345,14 +5464,22 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
     before.check().unwrap();
     assert!(!chains_of_quarantined_right_halves(&before).is_empty());
     assert_eq!(before.refusals().len(), 2, "seed 516: run the pin there");
-    // D-278, D-279: a chain as things stand, each link stated quarantined where it is made.
-    let now = pinned(129);
+    // D-278, D-279: a chain before D-282, each link stated quarantined where it is made.
+    let now = pinned_with(129, before_walks());
     now.check().unwrap();
     assert_eq!(now.refusals().len(), 1, "seed 129: one store refused");
     let chain = [(2, 35, 71), (35, 19, 105), (19, 20, 117)];
     assert!(
         chains_of_quarantined_right_halves(&now).contains(&(3, chain)),
         "seed 129 has no such chain on node 3: re-audit the pin (CONTRIBUTING.md)"
+    );
+    // D-282: as things stand the whole mechanism is on one seed of the first thousand.
+    a_chain_of_splits_carries_a_quarantine_down(
+        768,
+        as_it_stands(),
+        NodeVariants::correct(),
+        1,
+        [(2, 3, 59), (3, 11, 102), (11, 12, 107)],
     );
 }
 
@@ -7301,8 +7428,105 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
     let node = NodeVariants::correct();
     let of_its_time = (before_count(880), node, before_takes());
     a_rejection_sent_back_ends_the_reads_that_wait(880, of_its_time, (3, 4, 2));
-    let stands = (shard::Schedule::moving_plainly(842), node, as_it_stands());
-    a_rejection_sent_back_ends_the_reads_that_wait(842, stands, (3, 5, 27));
+    let found = (shard::Schedule::moving_plainly(842), node, before_walks());
+    a_rejection_sent_back_ends_the_reads_that_wait(842, found, (3, 5, 27));
+    // D-282: the lowest as things stand, of two. The other is 156.
+    let stands = (shard::Schedule::moving_plainly(14), node, as_it_stands());
+    a_rejection_sent_back_ends_the_reads_that_wait(14, stands, (1, 5, 59));
+}
+
+/// Seed 8180: 42 reads of range 2 wait at its leader, node 2, and each of them is answered. Node 3 has
+/// lost its store and confirms no read (D-035). Node 1 could, but for 700 ms nothing reaches it from
+/// node 2, and a leader keeps the reads that wait for such a follower (D-129). In that time two bursts
+/// come to node 2, of 14 reads and of 13, beside those of the clients.
+///
+/// D-076 measured how many can wait at once, and doubled it, before the sweep had bursts (D-131). So
+/// node 2 took itself for failed at the 39th read, on this seed alone of ten thousand. The pin runs that
+/// too, with servers that are held to the clients' number. As the sweep stands, a run allows the reads of
+/// its bursts on top ([`shard::Schedule::reads_outstanding`]). The pin wants more reads to wait than the
+/// clients' number, and as many to be answered in the 50 ms after the link is back as waited then.
+// D-289
+#[test]
+fn seed_8180_the_reads_of_two_bursts_outlast_a_cut_link_and_each_is_answered() {
+    const SEED: u64 = 8180;
+    const LEADER: u64 = 2;
+    const CUT_OFF: u64 = 1;
+    const RANGE: u64 = 2;
+    let held = shard::run_held_to(SEED, READS_OUTSTANDING).check();
+    let why = held.expect_err("38 no longer stops node 2: re-audit the pin (CONTRIBUTING.md)");
+    assert!(
+        why.contains("range 2 holds 39 registered reads, over the 38"),
+        "{why}"
+    );
+
+    let report = shard::run(SEED);
+    report.check().unwrap();
+    let allowed = report.schedule.reads_outstanding();
+    let (server, range, waited) = report.checked.reads_outstanding_worst().expect("a read");
+    let waited = usize::try_from(waited).expect("small");
+    assert!(
+        (server, range) == (LEADER, RANGE) && (READS_OUTSTANDING + 1..=allowed).contains(&waited),
+        "{waited} reads of range {range} waited on server {server}, and {allowed} are allowed: re-audit \
+         the pin (CONTRIBUTING.md)"
+    );
+    // The answers: a value, or the word that the split which the burst rides on has taken the key away.
+    let records = report.records();
+    let link = (node_id(LEADER), node_id(CUT_OFF));
+    let back = records.iter().find_map(|record| match record.event {
+        TraceEvent::LinkUnblocked { from, to } if (Some(from), Some(to)) == link => Some(record.at),
+        _ => None,
+    });
+    let back = back.expect("the link from node 2 to node 1 was cut and came back");
+    let answered = records.iter().filter(|record| {
+        let answers = match record.event {
+            TraceEvent::RaftRead { server, range, .. } => (server, range) == (LEADER, RANGE),
+            TraceEvent::RangeMismatchSent {
+                range,
+                at: MismatchAt::Read,
+                ..
+            } => (node_of(record), range) == (Some(LEADER), RANGE),
+            _ => false,
+        };
+        answers && (back..back + Duration::from_millis(50)).contains(&record.at)
+    });
+    let answered = answered.count();
+    assert!(
+        answered >= waited,
+        "{waited} reads waited, and {answered} were answered once the link was back"
+    );
+}
+
+/// Seed 386: a leader that keeps the reads which no majority can confirm (`UnconfirmableReadKept`, D-129) comes to
+/// more than the 38 of the clients and stays below what its run allows, for a burst of reads has gone to another
+/// range. So its own bound says nothing, and the check beside it names the reads that it did not answer
+/// (`sim/shard/waiting.rs`). The leader as it ships refuses them. 386 is the lowest of two such seeds of the first
+/// thousand. The other is 640.
+// D-289
+#[test]
+fn seed_386_reads_that_a_leader_keeps_are_named_below_its_own_bound() {
+    let run = |cores| {
+        let (node, ranges) = (NodeVariants::correct(), RangeVariants::correct());
+        shard::run_with(386, shard::Schedule::draw(386), cores, node, ranges)
+    };
+    let kept = run(Variants::default().with(Variant::UnconfirmableReadKept));
+    let allowed = kept.schedule.reads_outstanding();
+    let (server, range, waited) = kept.checked.reads_outstanding_worst().expect("a read");
+    let waited = usize::try_from(waited).expect("small");
+    assert!(
+        (READS_OUTSTANDING + 1..=allowed).contains(&waited),
+        "{waited} reads waited, and {allowed} are allowed: re-audit the pin (CONTRIBUTING.md)"
+    );
+    let why = kept.check().expect_err("the variant fails the seed");
+    let words =
+        format!("reads of range {range} wait on server {server}, over the {READS_OUTSTANDING}");
+    assert!(why.contains(&words), "{why}");
+
+    let ships = run(Variants::default());
+    ships.check().unwrap();
+    assert!(
+        leaves_a_read_no_round_can_confirm(&ships),
+        "every read could be confirmed: re-audit the pin (CONTRIBUTING.md)"
+    );
 }
 
 /// A run with these sets, on the schedule whose only move is the plain one.

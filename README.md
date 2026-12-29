@@ -54,11 +54,11 @@ real machines runs inside a deterministic simulator, which injects the faults un
 
 | | |
 |---|---|
-| **Code** | About 338 000 lines of Rust: 185 000 in the crates, 153 000 in the simulation and its checks |
+| **Code** | About 348 000 lines of Rust: 188 000 in the crates, 160 000 in the simulation and its checks |
 | **Released** | Phase 0 (the runtime and simulator), Phase 1 (the storage engine) and Phase 2 (Raft), tagged `v0.1.0` to `v0.3.0` |
-| **In progress** | Phase 3, multi-raft sharding. Stages A, B, C and D are done (tag `phase-3-stage-d`): descriptors, routing, the meta range, split, and moves by joint consensus with the collection of removed replicas among them. Stage E (merge and the rebalancer) is under way |
+| **Done, not yet tagged** | Phase 3, multi-raft sharding: many Raft groups on a node, descriptors, routing and the meta range, splits, moves by joint consensus with the collection of removed replicas, merges, and a rebalancer of replicas and leaders. D-289 goes through its exit criteria, clause by clause |
 | **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night, in parallel jobs divided by measured time (D-206). A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
-| **Known-buggy variants** | 43 in the Raft core, 65 in the node and 65 in the range layer, plus 7 in the WAL and 15 in the engine |
+| **Known-buggy variants** | 44 in the Raft core, 65 in the node and 68 in the range layer, plus 7 in the WAL and 15 in the engine |
 | **Checks read off the trace** | all 26 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 26, the tiling check (19) among them since S7 and check 11 since the merge itself (Stage E) |
 
 ---
@@ -239,7 +239,7 @@ flowchart LR
 | `ananke-env` | **Released.** The `Environment` trait (`Clock`, `FileSystem` with explicit `sync` and `sync_dir`, a message-oriented `Network`, `Rng`, `spawn`); `RealEnv` on tokio; `Sim` / `SimEnv` with the disk and network fault models, per-node clock skew and drift, and a poll budget; the moirae format v2 export | 0.2.0 on crates.io; 0.3.0 tagged here, not yet published |
 | `ananke-storage` | **Released.** WAL, memtable, SSTables under a manifest, log truncation, versions, snapshots, scans, leveled compaction, write batches and checkpoints (D-018 to D-024, D-027, D-044) | 0.2.0 on crates.io; 0.3.0 tagged here, not yet published |
 | `ananke-raft` | **Done and tagged.** A pure protocol core with pre-vote, read-index and lease reads with a drift guard, check quorum, leadership transfer, joint-consensus membership with learners, and snapshots streamed as resumable chunks of an engine checkpoint; its state in the storage engine; the server as `raft`, `net`, `apply` and `snapshot` tasks; lost-state refusal and re-seeding (D-025 to D-049). It runs under the simulator; no binary runs it on real sockets yet | Tagged `v0.3.0`; **never published**, so `cargo add ananke-raft` finds nothing |
-| `ananke-shard` | **Phase 3, in progress (Stage E).** Many Raft groups per node over one socket, one ticker and one engine: range-tagged batch frames, the per-peer outbox, a bounded inbox; descriptors, the root and meta ranges, routing with a client cache; splits, with placeholders for right halves a replica has not made yet and range ids leased in blocks from the root; per-range snapshot streams and installs; lost-state refusal, re-seeding and quarantine across splits; moves of a replica by joint consensus, and the collection of a replica that its range has left out, on the random sharded sweep and in directed scenarios. Merge and the rebalancer are Stage E | Not released |
+| `ananke-shard` | **Phase 3, done.** Many Raft groups per node over one socket, one ticker and one engine: range-tagged batch frames, the per-peer outbox, a bounded inbox; descriptors, the root and meta ranges, routing with a client cache; splits, with placeholders for right halves a replica has not made yet and range ids leased in blocks from the root; per-range snapshot streams and installs; lost-state refusal, re-seeding and quarantine across splits; moves of a replica by joint consensus, and the collection of a replica that its range has left out, on the random sharded sweep and in directed scenarios; merges of two neighbouring ranges that an operator asks for; and a rebalancer that spreads replicas and leaders, empties a node that is to go and replaces what a lost store held. Such a node has run in the simulator only: no program starts one yet | Not released |
 | `ananke-server` | The node binary, Phase 0 protocol only: `ananke-server echo` runs the echo protocol on `RealEnv`, the same code the simulator runs | `publish = false` |
 | `ananke-sim` (`sim/`) | The scenarios (`echo`, `wal`, `engine`, `raft`, `membership`, `install`, `ranges`, `reseed`, `split`, `quorum`, `shard`, `move`, `left_out`, `cores`, `far_behind`, `reseed_cut_short`, `lease`, `collection`, `returning`, `balance`, `merge`, `scale`), the linearizability checker `lin.rs`, the trace folds and the parallel sweep driver | `publish = false` |
 | `ananke` | A placeholder reserving the name | 0.1.0 and 0.2.0 on crates.io |
@@ -252,7 +252,7 @@ flowchart LR
 | 0 | Deterministic runtime (§1) | The echo protocol under partitions with its trace open in the studio; byte-identical traces for one seed, checked in CI; clippy's `disallowed-methods` for all direct I/O | ✅ `v0.1.0` · [devlog](docs/devlog/00-phase-0.md) |
 | 1 | Storage engine (§2) | Random operations and crash points recover to the model's state; 10 000 seeds green nightly; over 200 000 writes/s single-threaded as a sanity number | ✅ `v0.2.0` · 299 169 writes/s in unsynced batches of a hundred · [devlog](docs/devlog/01-phase-1.md) |
 | 2 | Raft (§3) | The five invariants across 10 000 seeds under the network and disk fault model; 3 → 5 → 3 under partition completes both ways with no gap in completed client operations over ten maximum election timeouts | ✅ `v0.3.0` · worst membership gap 549 ms against the 2 s bound · [devlog](docs/devlog/02-phase-2.md) |
-| 3 | Multi-raft sharding (§4) | Linearizability across split, merge and rebalance under faults; a 1 000-range cluster stays balanced within 10 % after a node is added and removed | 🚧 Stages A, B, C and D done (`phase-3-stage-d`): many groups on a node, the meta range, split, moves and the collection of removed replicas, which the random sharded sweep draws. Stage E in progress: merge and the rebalancer. Plan: [#162](https://github.com/pchrysostomou/ananke/issues/162) |
+| 3 | Multi-raft sharding (§4) | Linearizability across split, merge and rebalance under faults; a 1 000-range cluster stays balanced within 10 % after a node is added and removed | ✅ to be tagged · a thousand ranges on ten nodes get a node and lose one under faults, and each node is within 10 % again (D-284) · [devlog](docs/devlog/03-phase-3.md) |
 | 4 | Transactions (§5) | elle reports no snapshot-isolation anomalies over simulation traces; an injected bug is caught within 100 seeds | Planned |
 | 5 | SQL (§6) | A sqllogictest subset passes; `psql` connects and runs the demo schema | Planned |
 | 6 | Security (§7) | A STRIDE-reviewed threat model; no plaintext user data recoverable from a dumped disk; a tamper-evident audit chain | Planned |
@@ -265,7 +265,7 @@ flowchart LR
 Each was found by a seed, replayed from its trace, fixed, and pinned as a test that
 asserts its mechanism.
 
-### Phase 3: ranges ([SHARD.md](docs/SHARD.md))
+### Phase 3: ranges ([devlog](docs/devlog/03-phase-3.md), [SHARD.md](docs/SHARD.md))
 
 - **An install that deleted its neighbours' data** (seeds 41, 119, 447, 466, 782, 793
   and 865, [D-128](docs/DECISIONS.md)). A re-seeded node got its configuration range
@@ -296,6 +296,14 @@ asserts its mechanism.
   a range's three voters quarantined, the leader kept committing but could never confirm
   a read, and its outstanding reads grew without bound. By the owner's ruling, a leader
   now refuses the reads it can never confirm.
+- **A snapshot that never ended** (seed 1268, D-254). A late copy of one pass's last chunk
+  came right behind the next pass's first file. The receiver asked for a new start, and then
+  let the second file begin a stream. The same answer went out 650 times and no write could
+  complete. Now only a stream's first file begins it.
+- **A store given up after a plain crash** (seeds 2635 and 3497, D-266). A record had been
+  written without a sync. The next manifest named it as flushed, a crash tore it, and the
+  open took the torn record for a damaged disk. A flush now waits until the log is synced
+  that far before its manifest says so.
 - **Checks that could not fail.** A review planted a retry that never took effect, and
   the check meant to catch it stayed green, because it measured from a point after the
   event. The harness had a bug too: a test client re-asked a write after a silence, so

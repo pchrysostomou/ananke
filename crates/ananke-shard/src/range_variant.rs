@@ -84,8 +84,8 @@
 //!   Two spoil what a leader tells the rebalancer of its range, and the pinned seeds of its runs
 //!   are caught with them (D-269): [`RangeVariant::LeaderNamesNoGeneration`] and
 //!   [`RangeVariant::ChangeOverAtItsCommit`].
-//!   [`RangeVariant::TakesInARow`] has a node take its snapshots one straight after the other
-//!   (D-278).
+//!   [`RangeVariant::TakesInARow`] has a node take its snapshots one straight after the other, and
+//!   [`RangeVariant::WholeLineBeforeATake`] has it do all that waits before the next one (D-278).
 //!
 //! The set is a `u128` since D-274, as the node's is. It was a `u64` from D-105 on, and §10's
 //! twenty-eight and the instruments beside them left it four bits, which are kept for pieces
@@ -617,6 +617,25 @@ pub enum RangeVariant {
     /// §10's count.
     // D-281
     AttemptTakenUpAtOnce,
+    /// The `apply` task reads every record of the meta range before each `MetaUpdate`, the
+    /// node's walks enter every table of its engine
+    /// ([`WalkVariant::EntersEveryTable`](ananke_storage::engine::WalkVariant)), and no install
+    /// asks for a round of merges: all three as before D-282, under one name. An instrument
+    /// outside §10's count, for the runs that were found on it.
+    // D-282: an apply of meta costs what it changes.
+    MetaReadAtEachApply,
+    /// The `apply` task goes on with the records of the meta range that it keeps, although an
+    /// install has replaced the state that they were of. The replica then answers the next
+    /// `MetaUpdate` from older records than the others do. Outside §10's count.
+    // D-282: what is kept names the store and the index that it is of.
+    MetaRecordsOutliveInstall,
+    /// The `apply` task does every job that waits before it takes the next snapshot, and not four of
+    /// each range. A range with more to apply than the disk takes then holds up the takes of all
+    /// others, and one that waits for its second copy serves nothing meanwhile. It is the first form
+    /// of D-278's rule, but for a merge, which waits as it does now. That form was never on `main`.
+    /// Outside §10's count.
+    // D-278, D-289: the seed that showed why there is a limit is asked under it.
+    WholeLineBeforeATake,
 }
 
 impl RangeVariant {
@@ -687,6 +706,9 @@ impl RangeVariant {
         RangeVariant::ChangeOverAtItsCommit,
         RangeVariant::TakesInARow,
         RangeVariant::AttemptTakenUpAtOnce,
+        RangeVariant::MetaReadAtEachApply,
+        RangeVariant::MetaRecordsOutliveInstall,
+        RangeVariant::WholeLineBeforeATake,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -803,6 +825,11 @@ impl RangeVariant {
             RangeVariant::LeaderNamesNoGeneration => 1 << 62,
             RangeVariant::ChangeOverAtItsCommit => 1 << 63,
             RangeVariant::AttemptTakenUpAtOnce => 1 << 64,
+            // D-282
+            RangeVariant::MetaReadAtEachApply => 1 << 65,
+            RangeVariant::MetaRecordsOutliveInstall => 1 << 66,
+            // D-289
+            RangeVariant::WholeLineBeforeATake => 1 << 67,
         }
     }
 
@@ -876,7 +903,10 @@ impl RangeVariant {
             | RangeVariant::LeaderNamesNoGeneration
             | RangeVariant::ChangeOverAtItsCommit
             | RangeVariant::TakesInARow
-            | RangeVariant::AttemptTakenUpAtOnce => false,
+            | RangeVariant::AttemptTakenUpAtOnce
+            | RangeVariant::MetaReadAtEachApply
+            | RangeVariant::MetaRecordsOutliveInstall
+            | RangeVariant::WholeLineBeforeATake => false,
         }
     }
 
@@ -949,6 +979,9 @@ impl RangeVariant {
             RangeVariant::ChangeOverAtItsCommit => "ChangeOverAtItsCommit",
             RangeVariant::TakesInARow => "TakesInARow",
             RangeVariant::AttemptTakenUpAtOnce => "AttemptTakenUpAtOnce",
+            RangeVariant::MetaReadAtEachApply => "MetaReadAtEachApply",
+            RangeVariant::MetaRecordsOutliveInstall => "MetaRecordsOutliveInstall",
+            RangeVariant::WholeLineBeforeATake => "WholeLineBeforeATake",
         }
     }
 }
@@ -1106,8 +1139,10 @@ mod tests {
         // which a range does without the fence of a merge and a write that was refused for now keeps
         // its record, D-272's one, by which no merge ends a range for a node that slept through it,
         // D-276's one, by which a server joins a range without its last merge, D-278's one for takes
-        // in a row, and D-281's one, by which a leader takes up a merge that it may have to give up.
-        assert_eq!(RangeVariant::BUGS.len(), 65);
+        // in a row, D-281's one, by which a leader takes up a merge that it may have to give up,
+        // D-282's two for the records of `meta` that the apply task keeps, and D-289's one for a
+        // whole line of jobs before a take.
+        assert_eq!(RangeVariant::BUGS.len(), 68);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -1131,7 +1166,8 @@ mod tests {
         // four for a placeholder's vote, D-255's one for a replica in the way of a new one,
         // D-261's for a merge by hand, which breaks no rule, D-267's two for a merge without the
         // fence and for the record of a refused write, D-269's two for what a leader tells the
-        // rebalancer, D-272's for a range that was merged away, and D-278's for takes in a row.
+        // rebalancer, D-272's for a range that was merged away, D-278's for takes in a row, and
+        // D-289's for a whole line of jobs before a take.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -1177,6 +1213,9 @@ mod tests {
                 "ChangeOverAtItsCommit",
                 "TakesInARow",
                 "AttemptTakenUpAtOnce",
+                "MetaReadAtEachApply",
+                "MetaRecordsOutliveInstall",
+                "WholeLineBeforeATake",
             ],
             "the range layer's instruments outside §10's count"
         );

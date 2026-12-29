@@ -57,7 +57,7 @@ use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::{Range, ServerConfig};
+use ananke_shard::server::{READS_OUTSTANDING, Range, ServerConfig};
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
@@ -768,6 +768,7 @@ pub fn server_config_of(
         refill_at: REFILL_AT,
         merge_wait: None,
         merge_without: None,
+        reads_outstanding: READS_OUTSTANDING,
         node,
         // D-105: the range layer's set beside the node's.
         // PROPOSED(D-108): the sweep and the scenarios beside it run none; the

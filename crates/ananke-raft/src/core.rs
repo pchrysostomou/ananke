@@ -345,6 +345,11 @@ pub enum Variant {
     /// are the servers' business ([`crate::ticker`]), and the core ignores this variant.
     // D-279: the answers that wait count before an office ends.
     WaitingAnswersDoNotCount,
+    /// A leader takes a change of voters before it has applied an entry of its own term. Its log can
+    /// hold what it does not know of yet, as the freeze of its range for a merge (SHARD.md §6). The
+    /// core was so before D-158.
+    // D-158: a change waits for the first entry of the leader's own term. D-285: the variant.
+    ChangeBeforeFirstApply,
 }
 
 impl Variant {
@@ -396,6 +401,7 @@ impl Variant {
         Variant::StreamBeginsAnywhere,
         Variant::ReadsBeforeADueTick,
         Variant::WaitingAnswersDoNotCount,
+        Variant::ChangeBeforeFirstApply,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -448,6 +454,7 @@ impl Variant {
             Variant::StreamBeginsAnywhere => 1 << 41,
             Variant::ReadsBeforeADueTick => 1 << 39,
             Variant::WaitingAnswersDoNotCount => 1 << 42,
+            Variant::ChangeBeforeFirstApply => 1 << 43,
         }
     }
 }
@@ -3383,7 +3390,11 @@ impl Raft {
     /// refuses every request, and one that it has accepted goes on (D-250).
     fn on_change(&mut self, voters: Vec<ServerId>) {
         // Q23 also covers retries and requests for the voters already in force.
-        if self.role != Role::Leader || self.applied < self.first_of_term {
+        let at_once = self
+            .config
+            .variants
+            .contains(Variant::ChangeBeforeFirstApply);
+        if self.role != Role::Leader || !(at_once || self.applied >= self.first_of_term) {
             self.outputs.push(Output::Rejected {
                 leader: self.leader,
             });

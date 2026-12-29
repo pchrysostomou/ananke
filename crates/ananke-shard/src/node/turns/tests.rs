@@ -189,6 +189,23 @@ fn a_range_has_four_of_its_jobs_done_before_the_next_take() {
     );
 }
 
+/// Without the limit every job that waits goes before the next take, but for a merge that waits for
+/// the range that it takes in and what stands behind it (`WholeLineBeforeATake`).
+#[test]
+fn without_the_limit_a_range_has_its_whole_line_done_before_the_next_take() {
+    let whole = RangeVariants::of(&[RangeVariant::WholeLineBeforeATake]);
+    assert_eq!(
+        order_with(
+            "t1 t2 e5.1 e5.2 e5.3 e5.4 e5.5 e5.6 e6.1 t3 e5.7",
+            &[],
+            whole
+        ),
+        "t1 e5.1 e5.2 e5.3 e5.4 e5.5 e5.6 e6.1 e5.7 t2 t3"
+    );
+    let queued = "t5 t1 t2 c2 m1<2 e1.8 t7";
+    assert_eq!(order_with(queued, &[], whole), queued);
+}
+
 /// The jobs of a range keep their order also where it has had its four: the marker behind an install
 /// comes before the entries that the new core names, and the word that a range is through behind the
 /// entries that stood before it.

@@ -9,10 +9,12 @@
 # Anything after the shard goes to the test harness: `scripts/nightly.sh 3 --list` names the
 # tests shard 3 runs without running them. CI (D-152) selects the same whole tests with
 # `--ci` before the shard, using the CI shard in column five and ordinary test output capture.
+# The unoptimized night (D-206) takes `--dev` in its place: CI's shards again, each binary to
+# its end.
 #
 # Every shard builds in the sweep profile (D-197, D-205) except CI's `rest`, which builds in
 # the dev profile: once on each head every test target is built, and the tests outside the
-# table are run, unoptimized.
+# table are run, unoptimized. With `--dev` every shard builds so.
 #
 # PROPOSED(D-156): the nightly and CI group columns select the same whole tests.
 # Each numbered shard runs every selected binary and reports failures at the end. In
@@ -32,13 +34,19 @@ if [[ ${1:-} == --ci ]]; then
     if [[ ${1:-} == rest ]]; then
         test_command=(cargo test)
     fi
+elif [[ ${1:-} == --dev ]]; then
+    tier=dev
+    group_column=5
+    test_command=(cargo test)
+    workspace+=(--no-fail-fast)
+    shift
 else
     tier=nightly
     group_column=1
     workspace+=(--no-fail-fast)
     harness+=(--nocapture)
 fi
-shard="${1:?usage: scripts/nightly.sh [--ci] <shard | rest> [test harness arguments]}"
+shard="${1:?usage: scripts/nightly.sh [--ci | --dev] <shard | rest> [test harness arguments]}"
 shift
 extra=("$@")
 table=scripts/nightly-shards.txt

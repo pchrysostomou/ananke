@@ -129,7 +129,7 @@ impl Stood {
     /// The first violation, with the seed.
     // D-266: a crash alone never costs a store.
     pub fn check(&self) -> Result<(), String> {
-        checked(self.seed, &self.records)?;
+        checked(self.seed, &self.records, None)?;
         for record in &self.records {
             if let TraceEvent::RaftRefused { server, reason } = &record.event
                 && !(self.taken && *server == self.crashed)
@@ -392,10 +392,14 @@ pub fn run_long(seed: u64, raft: Variants, nodes: NodeVariants) -> Stood {
 ///
 /// The start of the shape was not built. The message names the seed.
 #[must_use]
-pub fn run_slow_disk(seed: u64, nodes: NodeVariants, disk: Duration, lasts: Duration) -> Stood {
-    let correct = RangeVariants::correct();
+pub fn run_slow_disk(
+    seed: u64,
+    variants: RangeVariants,
+    nodes: NodeVariants,
+    (disk, lasts): (Duration, Duration),
+) -> Stood {
     let slow = Some((disk, lasts));
-    lost_and_behind(seed, correct, nodes, Shape::Vote, slow, Store::Lost)
+    lost_and_behind(seed, variants, nodes, Shape::Vote, slow, Store::Lost)
 }
 
 /// [`run_slow_disk`] for [`AFTER_THE_LOSS`], where the node that crashed comes back on its own store.

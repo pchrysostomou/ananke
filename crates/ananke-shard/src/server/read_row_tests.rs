@@ -210,6 +210,35 @@ fn reads_that_wait_for_their_turn_do_not_count_against_the_bound() {
     }
 }
 
+/// A node takes itself for failed at the first read above the number that it was configured with,
+/// and names that number.
+// D-289
+#[test]
+fn the_bound_on_the_reads_that_wait_is_the_one_the_node_was_given() {
+    let (sim, mut host, _, own) = led_host();
+    host.reads_outstanding = 3;
+    let failed = || {
+        let reason = |record: &TraceRecord| match &record.event {
+            TraceEvent::RaftServerFailed { reason, .. } => Some(reason.clone()),
+            _ => None,
+        };
+        sim.trace().iter().filter_map(reason).collect::<Vec<_>>()
+    };
+    for outstanding in 0..=3 {
+        host.reads_are_bounded(own.range, outstanding, None);
+    }
+    assert_eq!(failed(), Vec::<String>::new());
+    host.reads_are_bounded(own.range, 4, None);
+    let said = failed();
+    assert!(
+        said.len() == 1
+            && said[0].starts_with(
+                "range 2 holds 4 registered reads, over the 3 its clients can have in flight"
+            ),
+        "{said:?}"
+    );
+}
+
 /// A confirmed read that stays registered after its turn counts against no bound, and nothing takes
 /// it back. So the host looks for one whenever the loop takes an event behind a row, and fails its
 /// node if there is one. It names no read that was served, and none that is not confirmed yet.

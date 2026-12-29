@@ -3388,7 +3388,8 @@ fn a_long_right_half_costs_offices_where_an_acknowledged_chunk_keeps_none() {
 fn a_range_with_one_copy_on_a_slow_disk_comes_back_over_however_many_offices() {
     let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
         let (disk, within) = SLOW_DISKS[usize::try_from(seed).expect("small") % SLOW_DISKS.len()];
-        let run = run_slow_disk(seed, NodeVariants::correct(), disk, within);
+        let (ranges, nodes) = (RangeVariants::correct(), NodeVariants::correct());
+        let run = run_slow_disk(seed, ranges, nodes, (disk, within));
         run.check()?;
         run.is_behind()?;
         let Some(served) = run.served() else {
@@ -3418,26 +3419,40 @@ fn a_range_with_one_copy_on_a_slow_disk_comes_back_over_however_many_offices() {
 }
 
 /// Seed 1457 of the same: the node that is left takes the snapshots of six ranges one after the other,
-/// and R's is the last. Meanwhile range 2 has more to apply than the disk takes. While the whole line of
-/// a range went before the next take, R's own take waited for that line for 6 s. So R had no second copy
-/// for 14 s, and in 35 s it answered no write. Now a range has four of its jobs before the next take, and
-/// R has the copy within 12 s.
+/// and R's is the last. Meanwhile range 2 has more to apply than the disk takes. Where the whole line of
+/// a range goes before the next take (`WholeLineBeforeATake`), R's own take waits for that line for 6 s.
+/// So R has no second copy for 14 s, and in 35 s it answers no write. A range has four of its jobs before
+/// the next take, and so R has the copy within 12 s and answers.
+///
+/// **D-282 moved the seed off it.** It runs on the store of its time. Seed 4 stands beside it on the store
+/// of today, the only one of the first thousand where both are so without the limit.
 // D-278
+// D-282: seed 1457 as it was found. D-289: both seeds are asked without the limit too.
 #[test]
 fn a_range_with_one_copy_does_not_wait_for_the_whole_line_of_a_busy_one() {
+    let before = RangeVariants::of(&[RangeVariant::MetaReadAtEachApply]);
     let (disk, within) = SLOW_DISKS[2];
-    let run = run_slow_disk(1457, NodeVariants::correct(), disk, within);
-    run.check().expect("the run is right");
-    run.is_behind().expect("R's other voters have no copy");
-    let (copied, served) = (run.copied(), run.served());
-    println!(
-        "seed 1457: the second copy was there after {copied:?}, the first write answered after {served:?}"
-    );
-    assert!(
-        copied.is_some_and(|after| after < Duration::from_secs(12)),
-        "{copied:?}"
-    );
-    assert!(served.is_some(), "no write was answered within {within:?}");
+    for (seed, ranges) in [(1457, before), (4, RangeVariants::correct())] {
+        let without = ranges.with(RangeVariant::WholeLineBeforeATake);
+        for (ranges, limit) in [(ranges, true), (without, false)] {
+            let run = run_slow_disk(seed, ranges, NodeVariants::correct(), (disk, within));
+            run.check().unwrap_or_else(|why| panic!("{why}"));
+            run.is_behind().expect("R's other voters have no copy");
+            let (copied, served) = (run.copied(), run.served());
+            println!(
+                "seed {seed}, a limit {limit}: the second copy was there after {copied:?}, the first write \
+                 answered after {served:?}"
+            );
+            let soon = copied.is_some_and(|after| after < Duration::from_secs(12));
+            assert_eq!(
+                (soon, served.is_some()),
+                (limit, limit),
+                "seed {seed}, a limit {limit}: a second copy within 12 s, a write answered within {within:?}. \
+                 Where all goes well without the limit, another change has moved the seed: run it as it was \
+                 found (CONTRIBUTING.md)"
+            );
+        }
+    }
 }
 
 /// The same under `StreamOfOneOffice`, the node before D-270, at the slowest of [`SLOW_DISKS`]: every
@@ -3449,7 +3464,7 @@ fn a_range_with_one_copy_on_a_slow_disk_seldom_came_back_where_a_stream_was_of_o
     let one_office = NodeVariants::of(&[NodeVariant::StreamOfOneOffice]);
     let (disk, within) = SLOW_DISKS[2];
     let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
-        let run = run_slow_disk(seed, one_office, disk, within);
+        let run = run_slow_disk(seed, RangeVariants::correct(), one_office, (disk, within));
         run.check()?;
         Ok((run.copied().is_some(), run.served().is_some()))
     });
@@ -3553,14 +3568,25 @@ fn a_placeholder_votes_once_in_a_term_over_a_restart_and_over_the_split() {
 /// its trace: the end of a split had no sync, the flush synced the log through it before the manifest
 /// named it, and the crash came before another sync. The node keeps its store. None of seeds 0 to
 /// 999 meets that moment, so where the schedule moves off it, look for others among more.
+///
+/// **D-282 moved both off it.** They run on the store of their time. As things stand neither meets the
+/// moment, which is asserted, and none of seeds 0 to 999 does.
 // D-266: the log is synced through what a manifest names as flushed.
+// D-282: run as found.
 #[test]
 fn a_crash_behind_the_flush_of_a_splits_end_costs_no_store() {
+    let before = RangeVariants::of(&[RangeVariant::MetaReadAtEachApply]);
     for seed in [2635, 3497] {
-        let run = run_two_candidates(seed, RangeVariants::correct(), Between::TheSplit);
-        run.check().unwrap_or_else(|why| panic!("{why}"));
-        let end = run.flushed_the_end_of_a_split();
-        assert!(end.is_some(), "seed {seed}: the crash met another moment");
+        for (ranges, meets) in [(before, true), (RangeVariants::correct(), false)] {
+            let run = run_two_candidates(seed, ranges, Between::TheSplit);
+            run.check().unwrap_or_else(|why| panic!("{why}"));
+            assert_eq!(
+                run.flushed_the_end_of_a_split().is_some(),
+                meets,
+                "seed {seed}: whether the crash meets the moment, on the store before D-282 {meets}: \
+                 where it does as things stand, run the pin there (CONTRIBUTING.md)"
+            );
+        }
     }
 }
 

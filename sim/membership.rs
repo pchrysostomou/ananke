@@ -106,7 +106,7 @@ use moirae_sched::Policy;
 
 use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::ServerConfig;
+use ananke_shard::server::{READS_OUTSTANDING, ServerConfig};
 use ananke_shard::variant::NodeVariants;
 
 use crate::answers::Judge;
@@ -649,6 +649,7 @@ pub fn node_server_config(
         refill_at: crate::ranges::REFILL_AT,
         merge_wait: None,
         merge_without: None,
+        reads_outstanding: READS_OUTSTANDING,
         node,
         // D-105: the range layer's set beside the node's.
         // PROPOSED(D-108): `AnyFreshNodeBootstraps` is the one range-layer variant this
@@ -672,7 +673,9 @@ fn spawn_server(
     match cluster {
         Cluster::OneGroup => {
             env.spawn("raft", async move {
-                let _ = run_server(inner, node_config(id, variants)).await;
+                let mut config = node_config(id, variants);
+                crate::store_of(range, &mut config.engine);
+                let _ = run_server(inner, config).await;
             });
         }
         Cluster::Node => {
@@ -3026,6 +3029,7 @@ mod tests {
                 RangeVariant::ClientTakesAnyRefusal,
                 RangeVariant::SpanBeforeRecord,
                 RangeVariant::TakesInARow,
+                RangeVariant::MetaReadAtEachApply,
             ]),
         );
         assert!(report.uniform(), "seed 4088 is uniformly scheduled");

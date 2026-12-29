@@ -26,7 +26,7 @@ use crate::shard::meta_convergence_bound;
 use crate::split::watch;
 
 /// The node that the right range's replica leaves and comes back to.
-const HOME: u64 = 3;
+pub(super) const HOME: u64 = 3;
 /// The node that holds it in between, and is no bootstrap node. In [`moved`](super::moved) it is the one that
 /// takes a server's place.
 pub(super) const AWAY: u64 = 4;
@@ -43,7 +43,7 @@ pub struct Apart {
 }
 
 /// The two ranges on nodes with `variants`, the fourth among them, and the clients at work.
-fn on_four_nodes(seed: u64, variants: RangeVariants) -> Pair {
+pub(super) fn on_four_nodes(seed: u64, variants: RangeVariants) -> Pair {
     let config = |node| ServerConfig {
         merge_wait: Some(WAIT),
         range_variants: variants,
@@ -175,7 +175,7 @@ impl Pair {
 
     /// The operator asks until the left range has taken the right one in on every server that has it. An
     /// attempt that its wait ended is asked for once more.
-    fn merges_at_last(&mut self) {
+    pub(super) fn merges_at_last(&mut self) {
         for _ in 0..3 {
             let from = self.cluster.sim.trace_len();
             let begun = self.asks();

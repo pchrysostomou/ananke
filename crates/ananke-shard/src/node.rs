@@ -1619,7 +1619,7 @@ fn now_nanos<E: Environment>(env: &E) -> u64 {
 ///
 /// They run in the order in which they came, but that after a take up to four jobs of each range that
 /// wait then come before the next one (`turns`). [`RangeVariant::TakesInARow`] keeps the order as it
-/// was.
+/// was, and [`RangeVariant::WholeLineBeforeATake`] knows no limit.
 ///
 /// One task per node, and no more: if applying is too slow, several ranges' ready
 /// applies are grouped into one synced batch *inside* this task, never into more
@@ -1635,7 +1635,7 @@ pub async fn apply<A: Applier>(
     if variants.contains(NodeVariant::ApplyWaitsForEveryRange) {
         return apply_waiting_for_every_range(jobs, applier).await;
     }
-    let mut turns = Turns::new(ranges.contains(RangeVariant::TakesInARow));
+    let mut turns = Turns::new(ranges);
     while let Some((at, job)) = jobs.pop_at(|waiting| turns.next(waiting)).await {
         turns.left(at, job.range);
         let took = matches!(job.work, ApplyWork::Take);

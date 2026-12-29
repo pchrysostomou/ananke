@@ -1000,6 +1000,9 @@ explains; the Raft store refuses it.
 **Amended by D-266.** A torn record that the log begins with is judged by the
 number in its header, and a write in flight there costs no store.
 
+**Amended by D-288.** There was a released store to migrate: 0.2.0 had been tagged some
+hours before. A log that it wrote is read by its own layout.
+
 ---
 
 ## D-028 — Reads, leases, the guard as built, check quorum, the vote rule, and leadership transfer
@@ -10659,6 +10662,10 @@ D-090's, and the set is forty-seven.
 
 **Amended by D-235.** Where no client asks a range for a write in time, and the range answers until
 then, the 2 s run from the first write of it that a server heard.
+
+**Amended by D-289.** How many reads of one range may wait on a server is a setting of the server. 38
+stays the number for the clients (point 12). A run of the sharded sweep adds the reads that its bursts
+send, and a check beside the bound asks for their answers.
 
 ---
 
@@ -27376,6 +27383,10 @@ and the variant 6.3, each on its twenty, into shard 5 at 1981.0 -> 1993.9.
 
 **Amended by D-212.** The store that an operator replaces belongs to a server with a new id.
 
+**Amended by D-289.** In the sharded sweep the bound counts the reads of a run's bursts too, and a check
+beside it names a leader that keeps reads and does not answer them. The long silence that this entry
+leaves open is ananke#448.
+
 ---
 
 ## D-130 — A right half a split's apply makes on a quarantined replica of its parent takes the quarantine (#175); Q26 amended
@@ -34112,6 +34123,9 @@ the mean machine, so none of them decides the longest job.
   then some of their jobs wait.
 - Whether 25 jobs at once get slower machines than 16. The premerge run's were 5 % slower than the
   mean one, and the last run's 10 %. Two runs do not tell that from chance.
+
+**Amended by D-284 and D-289.** Items 2 and 3: the nightly has 27 shards and `rest`, so one CI run and one nightly hold
+36 jobs together. Item 7: the gate's tests without optimization are seven jobs, divided as CI divides its own.
 
 ---
 
@@ -52082,6 +52096,9 @@ What follows was measured with this rule alone, on the tree before D-279 (runs 5
 *Cost.* The rule's test weighs 4,073 CPU seconds in a night and its pair 416 (run 52267198481). The heaviest shard of a night
 has 14,269, 59 minutes on four cores, where it had 13,806.
 
+**Amended by D-289.** What stands behind such a merge in its own range waits with it, for as many takes. And the question of
+one range may pass that of the range on its right.
+
 ---
 
 ## D-279 — A tick that is due goes before the next read, and the answers that wait count before an office ends (RAFT.md §1 and §3, SHARD.md §4, issues #379 and #380; after D-215 and D-028)
@@ -52476,4 +52493,940 @@ times what it did, for three runs a seed in the place of two. All rows are divid
 
 ---
 
-_Next entry: D-282. Add one before implementing anything not covered above._
+## D-282 — A walk reads only the tables that can hold its keys, a node keeps the table of ranges in memory for its applies, and level 0 is merged after installs too (SPEC.md §2, SHARD.md §1 and §10; Stage E; after D-021, D-220, D-233; ananke#438 and ananke#441)
+
+**Decided 2026-12-28** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Before.** All ranges of a node lie in one store, and three things in it cost more with each range.
+- A walk over a range of keys (`Engine::seek`, `scan`, the copy of a span) read a block of *every* table, whatever keys
+  the table held, and there is no cache of blocks.
+- A node that applied an update of the table of ranges (range 1, "meta") read the whole table for it.
+- An install flushes the memtables itself and puts its own tables into level 0. Rounds of merges came only after a flush
+  of the flusher's own, so a store that is filled by installs was never merged: 120 installs left 240 tables there.
+
+Ten nodes whose hundred ranges split into a thousand came to 200 to 280 ranges in 90 s. The three nodes that hold meta
+spent 40 to 48 of 50 s in the reads of its applies, the grants of range ids waited behind these, and so every node refused
+to split. A node that was being filled took up to 26 s to start again
+([52266247538](https://github.com/pchrysostomou/ananke/actions/runs/52266247538)).
+
+**What is decided.**
+1. *A read enters only the tables that can hold its keys.* A table's first and last key are in the manifest. A walk
+   leaves out each table that lies outside its range, and enters the others only when it comes to the table's first key,
+   which the index of its blocks holds in memory. So a walk for one key over tables that lie behind one another reads
+   one block. The read of a single key leaves out the tables of level 0 in the same way. That saves little: a table's
+   filter lies in memory and was asked before, so only about one table in a hundred was read for nothing.
+2. *A node keeps the records of meta from its first apply on.* Its apply task alone writes them. It computes an update
+   from the records that the update overlaps, writes, and only then changes what it keeps. What it keeps names the store
+   and the applied index that it is of, and is read anew where either is another: after an install, for a replica that
+   was removed and came again, for a store that was made anew, after a write that failed, and at a start.
+3. *Level 0 is merged after an install too*, once it holds `EngineConfig::l0_after_installs` tables. The install wakes
+   the flusher and does not wait. After a flush of its own the flusher goes by `l0_trigger`, as before. The number asks
+   for a round and is no bound: a round takes the level that is furthest over its limit, so level 0 grows past the number
+   while a deeper one is further over. A round that waited for an install looks once more whether the engine still works,
+   for that install can have failed at its manifest.
+
+**Sixteen tables.** A round reads all of level 0 and all that it overlaps below, and the next install waits for it. The
+time in which 900 splits make a thousand ranges of a hundred, on the same two seeds
+([52270455796](https://github.com/pchrysostomou/ananke/actions/runs/52270455796)):
+
+| a round after installs at | seed 0 | seed 1 | rounds of all nodes, seed 0 | the open of a range's store: half, most |
+|---|---|---|---|---|
+| never (as before) | 77.2 s | 60.5 s | 3 | 52 ms, 163 ms |
+| 32 | 24.1 s | 25.3 s | 30 | 9 ms, 23 ms |
+| **16** | 17.0 s | not ended | 63 | 5 ms, 15 ms |
+| 4 | 28.9 s | 19.6 s | 247 | 3 ms, 8 ms |
+
+Sixteen is no slower than four on these seeds and rewrites a quarter as often. On seed 1 it did 899 of the 900 splits: a
+move raised a range's generation while its split was asked for, and the run's driver took that for the split and waited
+for its right half. The split had been refused, as it has to be while a move of its range is open
+([52275006945](https://github.com/pchrysostomou/ananke/actions/runs/52275006945)); the driver asks again now. The longest start of a node that is being filled is
+4.7 s on seed 112, 6.7 s without the rounds and 26.1 s before this entry. On seed 41 it is 7.6 s, and 4.9 s without the rounds
+([52274750556](https://github.com/pchrysostomou/ananke/actions/runs/52274750556)).
+
+**What a read no longer hears of.** A walk that entered every table heard of damage in one that could hold none of its
+keys. It does not now, nor does a walk that ends before it comes to a table, nor the read of one key that lies outside a
+table of level 0. The open still reads and compares every table whole (D-233), and a merge reads its inputs whole.
+
+**What still reads widely.** The open of a range's store walks over the span of its log, and wide tables of level 0
+overlap that span. That is why the opens grow with level 0.
+
+**What shows it.**
+- The walks, on a disk where each block takes a millisecond: `a_walk_reads_no_block_of_a_table_outside_its_range` and
+  `a_point_read_reads_no_block_of_a_table_outside_whose_keys_its_own_lies` count the blocks.
+  `a_walk_over_a_range_is_that_part_of_the_whole_walk` walks over 240 ranges after every recovery of the engine's sweep:
+  1.74 million walks on 1,000 seeds agree with the walk over all keys, value for value and number for number
+  ([52363486026](https://github.com/pchrysostomou/ananke/actions/runs/52363486026)).
+- What a node keeps of meta: `what_is_kept_of_the_meta_range_is_what_its_store_holds`, with entries of every kind, a
+  write that fails, a second store and an entry behind an install that changes no record, and the runs of an install
+  that meets a job of the apply, at every point.
+- The rounds: `level_0_is_merged_after_installs_too` has at most N + 2 tables at N = 8 and 16, and 240 without the
+  number. An install that has nothing to flush asks as well: 8 tables at N = 8, and 60 where no install asks
+  (`level_0_is_merged_after_installs_that_flush_nothing`). A round that waited for an install which failed at its
+  manifest is not made (`no_round_follows_an_install_that_fails_at_its_manifest`). Without its last question it writes a
+  manifest under the number that the install had taken. One seed in four of the engine's and of the install's sweeps has
+  a number as small as `l0_trigger`, since the runs are too short for sixteen. An install asked for a round on 226 of
+  1,000 seeds of the engine's sweep and a range delete on 149
+  ([52351155521](https://github.com/pchrysostomou/ananke/actions/runs/52351155521), whose two red jobs are told below).
+  In the shard's install sweep it was 8 of 32 seeds, and 50 of 200 of its re-seeds
+  ([52340156311](https://github.com/pchrysostomou/ananke/actions/runs/52340156311)). Three jobs of that run are red. In
+  one the test of level 0 still had a disk that takes no time, so that two tasks met at one instant. The engine's was
+  cut off by the check that did not end, below. The node's 87 tests, each with its whole thousand seeds, did not fit
+  into an hour.
+
+| fault | what it is | caught on |
+|---|---|---|
+| `WalkVariant::LeavesOutLastKey` | a walk leaves out a table whose last key is its first | 965 of 1,000 seeds, 661 of them by the words of such a walk ([52363486026](https://github.com/pchrysostomou/ananke/actions/runs/52363486026)) |
+| `WalkVariant::EntersAtLastKey` | a walk enters a table at its last key | 970 of 1,000 (the same run): on 593 the copy of a span comes out of order and the table writer refuses it, on 5 such a walk is named, on the rest an earlier check is red |
+| `WalkVariant::GetLeavesOutLastKey` | the same wrong bound for the read of one key | 971 of 1,000 (the same run), 692 of them by the words of such a read |
+| `MetaRecordsOutliveInstall` | an install does not end what the node keeps of meta | the directed run `a_meta_update_after_an_install_of_range_1_is_computed_from_the_installed_records`; and the sweeps that meet such an install: 34 of 1,000 seeds of the shard's schedule, on 444 of which one is met, 5 of 1,000 of the node's (733), and both of the split's 1,000 on which one is met. Each by state machine safety, "index 29 of group 1 was applied to effect none on one server and took on server 3". The correct run passes all of them ([52310150839](https://github.com/pchrysostomou/ananke/actions/runs/52310150839)) |
+
+`WalkVariant::EntersEveryTable` and `RangeVariant::MetaReadAtEachApply` are the node as it was and no faults. The second
+stands for all three parts, and is in every set of variants "as found". With it the runs are those of before, record for
+record: the whole trace of 37,000 runs of 185 families, 200 seeds each, is the same as on the tree below this entry
+([52337041124](https://github.com/pchrysostomou/ananke/actions/runs/52337041124),
+[52337075862](https://github.com/pchrysostomou/ananke/actions/runs/52337075862)).
+
+**Seeds that moved.** 24 tests pin a seed that this entry moved. All but those of the last three rows run their seed as it
+was found, on the store before this entry, and beside it stands the lowest of the first thousand with the same mechanism,
+where there is one ([52307193946](https://github.com/pchrysostomou/ananke/actions/runs/52307193946)). Those three stand on
+the run of today alone:
+
+| what is pinned | as found | as things stand |
+|---|---|---|
+| the wedge that the true end alone would excuse, on a whole range and beside a live half (node) | 80, 4 | 80 and 25, 8 and 232 |
+| a wedged half beside its live sibling | 48 | 8, of 26 |
+| a stall that older evidence would excuse | 369 | 793, of 2 |
+| a live install's hold | 95, 1320 | 1320; none of the first thousand |
+| a resend that check 16 sees (`MetaOverwritesByArrival`) | 99, 284 | 73 and 120, of 5 |
+| a refusal beside a split, before it and after it | none, 31 | none, and 245 |
+| a switch without its repair (`SnapshotWithoutCurrentLast`) | 509 | 308, of 3 with the aimed crash |
+| a half past the bound of the heal | 280, 780 | 164, 149 and 776 |
+| a loss forgotten as built (`RefusalNotDurable`) | 76, table 35 | 76, table 42 |
+| a log that never compacts | 480 | 421, of 32 |
+| a client that ignores a mismatch: no write, a late one | 152, 288 | 265, 760 |
+| an empty block on a new run | 2805 | 874, of 8 that reach it |
+| a restart that restates a quarantine | 329 | 392, of 5 |
+| a chain of splits that carries a quarantine down | 129 | 768, alone |
+| a rejection sent back | 842 | 14, of 2 |
+| the rebalancer by the leader's word: a change over, one under way, a replica back | 4, 5, 0 | 5, 8, none of 1,000 ([52338253421](https://github.com/pchrysostomou/ananke/actions/runs/52338253421)) |
+| a crash behind the flush of a split's end | 2635, 3497 | none of 1,000 |
+| a busy range whose whole line goes before another's snapshot (D-278) | 1457 | 4, alone ([52423161000](https://github.com/pchrysostomou/ananke/actions/runs/52423161000)) |
+| an install for check 24 to compare, without D-231's rules | 3478 | none on that seed |
+| the marker of a re-seed, torn | 0 at 45 ms | 0 at 39 ms |
+| a lean run of the move with answers | 0 | 8 |
+| a vote's sync before the split's apply | 0 | 1 |
+
+Six of these tests stand otherwise than on this entry's own branch, for what landed beside it moves runs as well: the
+first two, the refusal, the half past the bound, the install and the marker. All but the install's seed were searched
+for again on the joined tree ([52359619565](https://github.com/pchrysostomou/ananke/actions/runs/52359619565),
+[52361432304](https://github.com/pchrysostomou/ananke/actions/runs/52361432304)).
+
+**A check that was wrong.** On seed 843 of the seeks' sweep a right engine was red. A crash took the directory's entry of
+manifest 9, which nothing had named yet. The engine used the number again, and the next crash caught it in that write. The
+check took the write of the first file for that of the second, and found no fault that explains a manifest it cannot read. A
+write counts for the file that is there now, and what the last crash took still excuses nothing. A list by hand has nine
+orders, and seed 843 is green ([52357492624](https://github.com/pchrysostomou/ananke/actions/runs/52357492624)). The check was
+so before this entry, which only moved a run onto it.
+
+**Two losses that the check could not explain.** The first night of the joined tree was red on four seeds
+([52418267681](https://github.com/pchrysostomou/ananke/actions/runs/52418267681)). Two of them are no matter of the
+store (D-289, points 12 and 13). In the other two, each of them one of ten thousand, the disk had failed more than once,
+and what the engine lost it may lose then. The check did not see why:
+- *Seed 4832 of the walks over ranges.* A crash came between the last write of manifest 22 and the event that reports
+  it. It rotted `CURRENT`, and segment 16 of the log, so the log was thrown away for its gap (D-022). The open found 22
+  whole and used it. The next crash rotted 22 as well, and the open behind it fell back to 21. A table that stood in 22
+  alone went as an orphan, and record 294 with it. The check knew what a manifest lists from its event alone. Where
+  there is none, it takes the list from the open that used the file now. From then on only a fault on that file excuses
+  an open that cannot read it.
+- *Seed 4318 of the seeks' sweep.* An open fell back to manifest 1, which lists no table. It cut the log at the start of
+  segment 10, whose first record had rotted, and began again at record 1 in another segment. The sync of the cut was
+  lost. The next crash brought segment 10 back, the log stopped there again, and records 1 to 21 behind it were gone.
+  The check looked for them from the number on that segment 10 had begun with. It takes the number that the log went on
+  with after the cut now, and only where the cut's sync was lost.
+
+Both gaps are older than this entry, which only moved runs onto them. Both seeds are pinned with what happens in them,
+and each of four breaks of the mends turns a test red
+([52430081403](https://github.com/pchrysostomou/ananke/actions/runs/52430081403)).
+
+**A check that did not end.** Under `EntersAtLastKey` a seek can answer with keys that lie before the one it was asked from.
+After a recovery the harness walks over all keys by seeks of three, each from behind the last key of the one before. On
+seed 150 that walk came by the same keys for ever and filled the machine's memory. It ends now where a seek goes back, and
+says so.
+
+**Not taken.**
+- *A cache of blocks* hides the reads and does not save them; it has a budget and a rule of its own.
+- *A seek for each record*, or *several updates in one apply* (ananke#427): the reads for one update stay as they are.
+- *Smaller tables and a smaller level 1, in proportion to small ranges:* 17.1 and 17.9 s, no faster
+  ([52271194963](https://github.com/pchrysostomou/ananke/actions/runs/52271194963)). The large run keeps the sizes that
+  the store has by default.
+- *An install that looks into an overlapping table for its span before it reads the table whole:* 25.5 and 22.1 s, no
+  faster, though half of its installs took 116 ms in place of 190. ananke#442 keeps it.
+
+---
+
+## D-283 — A cluster of 118 ranges gets a node and loses one while faults strike, and it is even again each time (SPEC §4, SHARD.md §7, §8, §12, Q9, Q30, Q31, Q39, Q42; Stage E, X1; after D-242, D-257, D-264, D-265, D-269 and D-277; decided under the owner's delegation)
+
+**Question.** SPEC §4 asks for a cluster that stays balanced after a node is added and after one is removed. The runs of
+`sim/balance.rs` had at most sixty ranges, a node that joins or goes with one thing in its way, and a whole trace in
+memory. No run let faults come all the time while a cluster of a real size is filled, gets a node and loses one.
+
+**The run** (`sim/balance/cluster.rs`). 118 user ranges and the two system ranges, three replicas each, stand on nodes 1
+to 3; nodes 4 and 5 are registered and hold nothing. Three clients read and write all the time. The rebalancers begin a
+round each 100 ms, four moves at once in the cluster and two for a node. The run has three phases, and each is over when
+the cluster rests, which is when replicas and leaders are even, no move is open and nothing has moved for 1.5 s:
+1. *Five fill.* 360 replicas come to stand 72 on each of five nodes: 144 move.
+2. *Six fill.* A sixth node is started and registered, and each has 60: 60 move, all to one node.
+3. *One empties.* An operator takes out node 4, 5 or 6 in turn with the seeds, never a bootstrap node (Q9). It is
+   emptied and then stopped for good, and each of the five that stay has 72 again.
+
+**The faults.** Messages are lost, doubled and late, and a quarter of the seeds has one slow clock. Every 0.5 to 2.5 s a
+node crashes for 0.1 to 0.4 s, or is cut off from everybody for 0.15 to 0.6 s. A crash strikes the node whose rebalancer
+is at work, the node that the phase is about, or any one. The faults come until the replicas of the phase are in place
+for the first time. A correct cluster can miss any bound on a stretch that has faults without end, for each of them can
+throw it back; so every phase has a last fault, as every other run here has a last heal, and the cluster has to come to
+rest within a bound after it. Where the replicas are not in place 90 s after a phase began the faults stop all the same
+(`STRUCK`). At this size a phase is held to less than that, and the run is red before; the rule is for the same phases
+with a thousand ranges, which are given longer.
+
+**What it is asked.** Every check of the Raft scenarios and of the range layer but the timer check (Q39),
+linearizability, the re-add window, that no move and no change hangs at the end, and that the node that went holds
+nothing. The **balance check** (§8, D-242) is asked on each seed with a uniform schedule, and both of its windows, after
+the sixth node and after the one that goes, have to have opened: the driver keeps 20 s calm for each. Its fold is held
+against a second reading of the whole trace (`sim/balance/reread.rs`) on every seed, right and broken. The **cap** is
+asked for the cluster (four) and for the node that receives (two). Up to four moves went off one node at once, and no
+rule says anything of that.
+
+**Measured on the first thousand seeds with faults**
+([52275875862](https://github.com/pchrysostomou/ananke/actions/runs/52275875862),
+[52280304625](https://github.com/pchrysostomou/ananke/actions/runs/52280304625)) **and on 200 without**
+([52280330876](https://github.com/pchrysostomou/ananke/actions/runs/52280330876)), in seconds of the cluster, least,
+median and longest:
+
+| | in place | at rest | from the last fault to rest |
+|---|---|---|---|
+| five fill | 27.4, 37.2, **57.3** | 31.0, 42.3, **62.5** | 3.3, 5.8, **9.6** |
+| six fill | 17.2, 21.7, **31.4** | 20.0, 26.1, **36.0** | 2.6, 5.1, **8.2** |
+| one empties | 11.7, 17.3, **26.5** | 15.4, 22.2, **32.1** | 1.9, 5.6, **13.4** |
+| five fill, no faults | 16.8, 19.1, **20.4** | 18.3, 20.7, **22.0** | |
+| six fill, no faults | 10.3, 10.7, **11.3** | 11.8, 12.3, **12.9** | |
+| one empties, no faults | 8.1, 9.6, **13.1** | 10.3, 11.7, **15.2** | |
+
+So the bounds, each a quarter above the longest: a phase takes 79 s at the most (`WITHIN`) and 17 s from its last fault
+to rest (`CALM`); without faults the first filling takes 28 s (`FILLING`); the cluster is even 19 s after a change or a
+fault (`CLUSTER_BOUND`); a lean trace has 7 million records at the most, its polls among them (`RECORDS`). A run that
+passes one of them is red. These runs were made while `CLUSTER_BOUND` was still 31 s, so their last phase began 12 s
+later than it does now. With the bounds as they stand 200 seeds without faults are green
+([52296613041](https://github.com/pchrysostomou/ananke/actions/runs/52296613041)). Their first two phases are the same
+to the millisecond, and the last one is at rest after 14.7 s at the most. On the tree joined with D-277 to D-281 the thousand
+seeds with faults were run once more, and all are green
+([52301963126](https://github.com/pchrysostomou/ananke/actions/runs/52301963126)): the longest phase was at rest after
+59.5 s, and none later than 12.9 s after its last fault.
+
+**The shares.** On each of the thousand seeds every phase had four faults or more, and its replicas in place while they
+still came. A crash with moves open struck the node whose rebalancer is at work in 98.6, 88.3 and 82.9 of a hundred
+runs, in the three phases, the node that has joined in 87.2 and the one that is to go in 85.9. From a hundred runs on,
+before a merge and in the night, the test asks for 90 of a hundred for each phase, and for 90, 70, 70, 70 and 70 for the
+crashes. With today's code a hundred runs miss the closest of these about once in two thousand draws, and a thousand
+practically never.
+
+**What the run found.**
+- *A node that was being filled stayed away for up to 26 s after a crash.* Its store read every table for each range at
+  the start, and installs left tables on level 0 that nothing merged (ananke#438, ananke#441, both mended in entries of
+  their own). While it was silent the rebalancer began no move, as D-257 has it for a silent node, and a phase stood
+  still for up to 200 s. Now it answers 0.63 s after its restart in the median and 6.2 s at the most, of 478 restarts on
+  a hundred seeds ([52275847100](https://github.com/pchrysostomou/ananke/actions/runs/52275847100)), and the longest
+  stretch in which replicas are out of place and no move begins is 7 s: four crashes, one after the other, in which no
+  office lasted.
+- *The bound on a move blamed the wrong office.* A move that a crash leaves behind has nobody who says how it ended. The
+  check counted it until its change was in the log, and asked a later office of the same node about it. It now counts
+  until the last configuration of the change is committed, on a server that has it, and asks a later office of that node
+  nothing about the move; the change is judged as before. Each of the thousand seeds has 4 to 55 such moves.
+- *A bound closed the window that it was for.* For the first filling the balance check takes the instant `CLUSTER_BOUND`
+  before the end of `FILLING` as a change. Once the store was mended the sixth node came before that instant, which then
+  ended this node's window before it opened, on each of the 100 seeds without faults that have a uniform schedule
+  (52280330876). The instant is now no later than the begin of the second phase.
+- *The reader of answers cost more than the run.* `sim/answers.rs` kept what waits for check 13 in one list for the
+  whole cluster, and with moves always open the list only grew: 49 of 51 s of the checks of one seed. It now stands by
+  node and range. The old reader is the tests' second reading (3,643 runs, the same answers at the same records).
+- *A check took a right move for a replica that goes back.* On one of a thousand seeds of `CrashAndStill`, 543, range 3 goes
+  from node 2 to node 5 just before node 3 crashes, and back 13 s later
+  ([52297908730](https://github.com/pchrysostomou/ananke/actions/runs/52297908730)). Node 3 had been away for 10 s, and the
+  others had been evened out without it. It came back with all its replicas: it had 40 at that moment and the others 34 to
+  36. The leaders that could have sent one from it to node 2 were full. So the policy took the next pair that had a move, 5
+  and 2, and the lowest range that could go was one that had come from 2. The move began with the voters in force.
+  `Grown::went_back` now names no pair of moves between which a third node came back after 10 s, as it names none across a
+  drain or a lost store (D-277). A pair of that node's own it names as before, and on either side of that moment it asks what
+  it asked. The policy could have spared this move: node 5 had just its share, and
+  was given another replica half a second later.
+
+**The two broken rebalancers**, without faults. `RebalancerIgnoresLeaders` gives the new nodes their replicas and no
+lead, so its first phase never comes to rest. `RebalancerIgnoresDrains` leaves the node that is to go its replicas, so
+its last one never does. The driver says so on each of ten seeds of either, and the balance check on the six of them
+with a uniform schedule. `RebalancerIgnoresTheCap` is caught at this size by nothing here, but on the shape
+`CrashAndStill` (`sim/tests/left_behind.rs`), where a crash leaves changes behind that the next office finds; and a lost
+store has its own runs (D-277).
+
+**Q42's figures.** Without faults a run has 144, 60 and 60 to 67 moves in its phases, and none of the 53,330 on 200
+seeds was given up. With faults it has 154, 62 and 69 in the median and 173, 71 and 84 at the most. Of these, 8.1 % were
+given up, a quarter of a phase's at the most, and of 8.5 % nobody said how they ended, since the rebalancer's node
+crashed. Read one by one on seeds 0 to 19
+([52297307768](https://github.com/pchrysostomou/ananke/actions/runs/52297307768)), 396 of 460 were given up before the
+patience ended, 302 of these with a fault at one of the move's two nodes or at the rebalancer's, and 64 at its end. The
+changes of 293 were done all the same. In 56 cases the same move began again, and four of those were given up once more,
+so nothing goes round and round.
+- *Two moves for a node* is what fills the sixth: 60 replicas in 10.7 s, so 0.4 s for a move with two at once. D-265
+  measured it against no limit.
+- *Four moves in all* (Q30): each run reaches it and none passes it. In the first phase two nodes with two each make the
+  same four, so it is the last phase, where five nodes receive, that it limits most. A larger number is not measured.
+- *The patience* of 2 s: without faults no move runs out of it any more. Before the store was mended 11 did on two
+  seeds, and each was done at most 2.3 s later (52252501098).
+- *The leaders' share*, one hand-over in a step: without faults the cluster is at rest 1.6, 1.6 and 2.1 s after the last
+  replica is in place, by the medians, and 1.5 s of that is the stillness that rest asks for.
+
+Four in all, the patience and one hand-over are still the starting guess: the run shows that they work, and not that
+they are the best.
+
+**Tiers** (Q30's exception to the common rule, D-040). A seed with faults takes 26.6 s in the median and 37.0 s at the
+most to run, with four at once on one of GitHub's machines (four cores, 16 GB), and 2.4 s to judge, 3.7 at the most; the
+four need 3.8 GB. That is as much as dozens of the other runs of `sim/balance.rs`, so there are 2 seeds with faults at
+the gate, 5 in CI, 100 before a merge and 1,000 in the night, which are some two hours of one such machine; one seed
+without faults in each; and a tenth of the seeds with faults for each of the two broken ones, at least one. A form with
+28 ranges is in the determinism test.
+
+**Not chosen.** A smaller cluster at more seeds: what is seen here comes from many moves at once and long phases. A
+bound on a phase whose faults have no end. Balance asked while faults come: it is even in no such window (D-242).
+
+**Not covered.** A store that is lost while faults come at this size (D-277 has it without other faults). A fault that
+lasts longer than 0.6 s, or two nodes that are away at once. The other end of D-265's rule of two, the leader that
+sends: the cap asks for the one that receives. A thousand ranges (Q30's figure): that is the next run, which has the
+same phases. How many moves a cluster of another size should have at once.
+
+---
+
+## D-284 — A thousand ranges made by splits on ten nodes get an eleventh node and lose one, with and without faults (SPEC §4, SHARD.md §7, §8, §12, Q9, Q12, Q18, Q23, Q30, Q39; Stage E, X2; after D-242, D-248, D-265, D-269, D-273 and D-283; decided under the owner's delegation)
+
+**Question.** SPEC §4 wants a cluster of 1,000 ranges balanced within 10 % after a node is added and after one is removed.
+SHARD.md §12 makes that a run whose ranges come from splits, under the network's faults and with every crash restarted, and
+says that its tiers follow from what a seed costs. The largest run so far had 118 ranges, and they stood there from the start.
+
+**The run** (`sim/balance/thousand.rs`). Ten nodes. Nodes 1 to 3 hold ten user ranges and the two system ranges, three
+replicas each, and the others nothing. The rebalancers spread the ten; the driver splits each into ten, the rebalancers
+spread the hundred; each of those is split into ten, and the thousand are spread. Then come ten quiet seconds. The driver
+asks for a split as an operator does (Q18), at a key between two of the thousand pieces of the keyspace, ten splits at
+once. Three clients read and write a hundred keys from the first split on. After the quiet window the run may go on: the
+clients come back, node 11 joins, and when all is even again a node that is no bootstrap node goes (Q9), 4 to 11 by the
+seed. Both phases are those of the 118 ranges, by the same driver (`cluster::Life`), whose own runs stay as they were.
+- *Why in two steps.* The rebalancer counts the system ranges too, so ten user ranges come to lie three or four to a node
+  and one or two on nodes 1 to 3. Ninety-nine splits of each in place would leave nodes 1 to 3 short of 200 replicas, and
+  four moves at once would take two minutes to mend that. In two steps each spread has about forty moves.
+- *When a split is done.* When its answer or the range's own end says so, and the right half has a leader and a replica on
+  each of its voters. Counted by the first replica, the driver ran ahead of nodes 1 to 3, whose applies carry the meta
+  range as well: no node got new ids, and 42,884 of 43,596 requests were refused with `NoRangeId`. The applies have become
+  cheap since (the walks of the store, D-282); the driver's rule stays.
+- *At rest* is: no move open, replicas and leaders even, every voter with a replica that has come to its range's newest
+  descriptor, no replica left on a node that is no voter of its range, and nothing moved for 1.5 s, where a replica that
+  is made or deleted and each word of a snapshot's stream count as a move. The first form had neither
+  the third nor the fourth of these. Three seeds showed what it lacked, each with something that still came in the quiet window:
+  - A voter that was behind when its range was split gets the right half by a snapshot, and node 2 still waited for one.
+  - A replica that a late split makes is at the newest descriptor from its first instant, while its log is empty. The
+    cluster was called at rest 3 ms after node 2 had made one (seed 5, range 1030). Its leader went on to
+    bring it up by a snapshot, and the install fell 3 ms into the window.
+  - A node that a move took out of a range keeps its replica until it is told, or until it asks, after ten election
+    timeouts (2 s) without a word. The window began 2.0 s after the last move, so the question of node 4 came in its first
+    millisecond (seed 12, range 3). The leader that is asked makes sure of its office by a round of heartbeats, and that is
+    a second frame to each follower within a tick. The node does what it should; the cluster was not at rest.
+  The rule on the frames is what it was, and so it still names a node that sends a snapshot, a vote or a second round of
+  heartbeats in the window. One that never ends such a thing no longer reaches the window: the driver gives the run up
+  after 57 s, and says which voter is behind, which replica is left and when something last moved.
+- *The faults.* Messages are lost and doubled (5 % each) and take 1 to 10 ms, and nodes crash and are cut off one after the
+  other, from the first instant of a phase until its replicas are in place, for 93 s at the most. All clocks run at one
+  rate: the rule on the frames of a tick is asked of the quiet window, and a slow clock is no fault of the network.
+
+**What it is asked.** Of the calm run: that no node says that something failed in it; every check of the range layer and of
+Raft but the timer check (Q39); that each key is linearizable; at most four moves at once; that each change of voters was
+asked for; a thousand ranges of a piece each on three voters, replicas and leaders even, none behind and none left; and in
+the quiet window no new leader, no hand-over, no move, no replica made and no snapshot installed, no message dropped at a full
+inbox and, on a uniform schedule, at most one frame a tick from one node to another (Q12). What the nodes' own tasks ask
+each other at rest, a summary of a node and a read of a silent replica, is no frame of a range. Of the longer run the same,
+but for the end, which is that of the 118 ranges, and on a uniform schedule the balance check with a bound of 92 s from the
+last fault, or from the change of the nodes.
+
+**What the run found.**
+- *Check 18 was wrong* where a node without a vote is the first to apply a split. It makes no right half (Q23), and the
+  check asked for one at the first apply of all. It is now asked at the first apply by a voter, and check 19 sees no gap
+  before that. A split that no voter has applied when the run ends is counted, and a run at rest has none (SHARD.md §8).
+- *The snapshots of small ranges are sent again and again while a cluster splits*: 91 % of 142,046 frames on ten seeds were
+  a chunk that the same stream had sent before. The receiver's cap on the streams that it takes in at once is why. Nothing is
+  lost, and it costs little; an issue has the numbers.
+- *A last chunk that comes again is taken for a whole snapshot.* A small range has four files of one chunk, so the last chunk
+  begins at byte 0, and the rule that no assembly begins in the middle of a stream (D-226) lets it pass. The store that it
+  makes alone can not be read, and the answer is `Unusable`: 884 times on ten seeds without a fault. 257 of them reached a
+  stream that was going, and 97 made it start anew from a fresh take. Nothing wrong is installed. It is left as it is here,
+  and ananke#444 has it. (Counted on cbd3624b, before the driver's rule for the rest had its last two clauses.)
+
+**Measured** on this tree, on every seed that a tier runs (1415e915, run 52339378725, the bounds out of the way). The times are
+in seconds and the peak is in GB. For the two changes the seconds count from the phase's last fault, or from the change where
+there are no faults. *Balanced from* is the smallest bound, in steps of 5 s, with which the balance check passes. A star marks
+a schedule that is not uniform, and there no tier asks that check:
+
+| seed | 900 splits; even again | longest half | node 11: even / at rest | a node goes: even / at rest | records; trace | real; peak | balanced from |
+|---|---|---|---|---|---|---|---|
+| 0 | 21.5; 16.9 | 8.2 | 48.6 / 54.5 | 15.9 / 34.1 | 47.0 M; 7.34 GB | 433; 8.91 | 50 |
+| 1 | 17.0; 21.9 | 4.8 | 54.7 / 56.4 | 16.8 / 46.7 | 45.2 M; 7.10 GB | 454; 8.71 | 50 |
+| 2 * | 26.6; 21.3 | 9.6 | 57.2 / 58.8 | 26.6 / 32.7 | 49.6 M; 7.73 GB | 461; 9.52 | 50 |
+| 3 * | 25.8; 18.2 | 13.9 | 53.0 / 56.8 | 7.8 / 39.3 | 46.8 M; 7.34 GB | 419; 9.12 | 55 |
+| 4 | 20.9; 14.7 | 7.7 | 39.1 / 42.0 | 10.3 / 41.6 | 45.5 M; 7.15 GB | 402; 8.73 | 35 |
+| 5 | 19.4; 18.8 | 7.5 | 60.4 / 62.1 | 29.9 / 42.5 | 45.5 M; 7.15 GB | 386; 8.76 | 55 |
+| 6 * | 17.1; 24.8 | 5.4 | 44.3 / 46.1 | 28.8 / 46.7 | 47.0 M; 7.37 GB | 414; 9.03 | 40 |
+| 7 * | 32.4; 13.1 | 19.9 | 59.5 / 61.2 | 36.4 / 44.2 | 47.0 M; 7.36 GB | 388; 9.20 | 50 |
+| 8 | 22.7; 15.9 | 8.8 | 39.9 / 52.5 | 38.9 / 41.1 | 45.1 M; 7.09 GB | 375; 8.69 | 45 |
+| 9 | 22.4; 14.4 | 9.1 | 63.6 / 65.5 | 15.6 / 37.6 | 45.0 M; 7.08 GB | 369; 8.69 | 55 |
+| 10 * | 24.9; 16.5 | 11.7 | 45.3 / 48.1 | 0.9 / 35.2 | 45.9 M; 7.21 GB | 385; 8.83 | 45 |
+| 11 * | 30.0; 12.4 | 16.0 | 63.4 / 65.3 | 9.4 / 47.2 | 45.3 M; 7.12 GB | 391; 8.86 | 55 |
+| 12 | 31.2; 14.9 | 22.3 | 50.3 / 52.2 | 30.8 / 37.5 | 46.3 M; 7.26 GB | 384; 8.87 | 45 |
+| 13 | 18.7; 24.3 | 6.4 | 54.0 / 56.1 | 27.0 / 45.4 | 46.4 M; 7.29 GB | 382; 9.04 | 50 |
+| 14 * | 17.9; 16.8 | 5.9 | 53.4 / 55.0 | 32.4 / 44.4 | 43.8 M; 6.91 GB | 368; 8.69 | 45 |
+| 0, no faults | 21.5; 16.9 | 8.2 | 69.5 / 71.0 | 45.3 / 47.4 | 26.5 M; 4.16 GB | 236; 6.26 | 65 |
+| 1, no faults | 17.0; 21.9 | 4.8 | 73.1 / 74.7 | 45.4 / 47.5 | 26.4 M; 4.14 GB | 234; 6.24 | 65 |
+
+**The bounds** are a quarter above the largest of these: the calm run 8.7 million records and 1.33 GB (more since the join,
+as the next paragraph but one has it), the longer one
+62.1 million, a phase 197 s and 82 s after its last fault, even again 92 s after the last fault or the change. The
+longer run's cap on bytes is 9.6 GB, a little less, for the process is to stay below 12 GB. Those seeds are the ones
+that a tier runs. That says nothing of a changed server: it has other traces on the same seeds. The two limits at which
+the driver gives a run up unjudged are therefore by more seeds, 0 to 59 up to the end of the quiet window (run
+52339417670): the slowest right half took 33.1 s and the longest part of the driver 45.1 s, both on seed 47, and they
+may take 42 s and 57 s. A run that is red by a bound alone has to be measured again. For that each run prints what its
+bounds are set by. The longest wait for a right half counts one that is still waited for when the last range has been
+split: without that, seed 12 printed 19.2 s and had waited for more than 21.
+
+**On the tree joined with D-282** the thirteen seeds of the night were run once more, two in
+[52366095621](https://github.com/pchrysostomou/ananke/actions/runs/52366095621) and eleven in
+[52374070722](https://github.com/pchrysostomou/ananke/actions/runs/52374070722), and all are green. The two changes need less
+than before: at the latest the replicas are even again 62.2 s after the last fault and the cluster is at rest after 64.0 s,
+and the largest trace has 49.2 million records and 7.72 GB. Their bounds stay. The calm run of seed 5 needs more. Its nine
+hundred splits took 39 s, one right half came only after 27 s, and the run is 10 s longer than any other: 8.12 million
+records and 1.25 GB. So the cap of the calm run is 10.2 million and 1.57 GB now, again a quarter above the largest.
+
+**Cost and tiers** (Q30's exception to the common rule, D-040). A seed with faults takes 368 to 461 s on one of GitHub's
+machines (four cores, 16 GB) with its checks, and its process 9.52 GB at the most; without faults 236 s. The time is a
+seed's own: it runs on one core. The runs of a tier go one after another in one process: in CI 13 minutes and 11.0 GB,
+before a merge 20 minutes and 10.5 GB (run 52348761553). So the cost allows a seed in CI, and it decides the tiers: none
+at the gate; one with faults in CI, on a uniform schedule, so that the balance check is asked there; two before a merge;
+13 in the night, as many as fit into 100 minutes by the slowest of these seeds, for the night's job ends at 150, one of
+GitHub's machines can be a third slower than another, and the build and the seed without faults come on top; and one
+without faults wherever there is one with them. The run is given up at 62.1 million records or 9.6 GB of trace. That
+keeps a process with this run alone under 12 GB. The process of a tier has the runs without faults too and took up to
+3.7 GB more than its largest trace, so at the cap it can come to 13.3 GB of the machine's 16. A run needs its machine
+alone. Its three tests are a binary of their own, `sim/tests/thousand.rs`, and hold one lock, for a shard starts its
+binaries one after another and the tests of one binary at once. In the night they are a shard of their own, the 27th.
+All other rows are divided over 26 shards now and not 24, for the runs with 118 ranges (D-283) weigh 20,526.8 together,
+and so a shard takes about as long as before. `nightly.yml` starts three more jobs, and one merge needs 36 of the 40
+that may run at once (D-206). The run's beginning, 1.5 million records up to the splits of the hundred, is in the
+determinism test (`sim/tests/parallel.rs`), where the form with few ranges stands for what comes after the quiet window.
+
+**Broken on purpose.** A rebalancer that begins its rounds without a pause, and a node that ships each frame ten times: the
+cap on records stops both. A driver and an end of the trace that take a replica of any generation, a driver that does not
+wait for one, and an end without the clause: `a_cluster_with_a_voter_that_is_behind_is_not_at_rest` names each, from records
+written by hand. The words of a stream that are no move, a late replica that is none, and an install that the window lets
+pass: `a_cluster_with_a_snapshot_under_way_is_not_at_rest`. A driver, and an end, that leave the replica of a move:
+`a_cluster_with_a_replica_that_a_move_left_is_not_at_rest`. The other clauses of the end are asked there too. The balance
+check is red on every one of these seeds with a bound of 30 s.
+
+**Not chosen.** All seeds with the store in smaller pieces, to have the run at 5 GB: the trace is what takes the room, and
+every check reads it. A bound on the third step instead of one on each right half: a run that hangs would then say so
+minutes later, and not which range it was. Ten thousand ranges (Q12).
+
+**Not covered.** A slow clock at this size. A lost store, or two nodes away at once. Splits under faults: the thousand are
+made before the first one. A timer check (Q39). How many moves a cluster of this size should have at once: with four it takes
+74.7 s to fill a node.
+
+---
+
+## D-285 — The checks on a merge are read a second time, check 15 is asked of the runs of splits and merges, and the runs of merges join the determinism test (SHARD.md §8, §10, §12, RAFT.md §5; Stage E; after D-046, D-106, D-158, D-168, D-244, D-256, D-261, D-271, D-272 and D-276)
+
+**Decided 2026-12-28** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Before.** Three things that the exit of Stage E asks of the tests were missing.
+
+- *The equivalence test had never seen two ranges merge.* SHARD.md §12 wants each fold of this stage compared on the
+  variant that trips it.
+- *And it compares a fold with itself.* `range_folds_under` holds a fold that goes with the records against
+  `invariants::all`, which is the same fold over the whole trace. That sees a verdict that depends on where the chunks
+  end, and nothing else. No check on a merge had a second form that asks its question in another way.
+- *Check 15 was asked of no run of `sim/split.rs` and `sim/merge.rs`*, though SHARD.md §12 says that both ask it. And no
+  run that merges was in the test which runs a seed inside the parallel driver and alone.
+
+**The second reading.** `sim/plain.rs` lays a whole run out by range and by replica and then asks each check's question
+of that. It was written from §8's sentences before the folds' code was read, and shares none with them, check 7's map
+included. `sim/tests/merge_folds.rs` feeds the folds one record after another. Each fold and its plain form have to
+break at the same record, or both at none. At eight prefixes the plain form reads the prefix alone, and all 29 folds,
+fed by thirty-seven records, are held against a checker that begins at the first record.
+
+| check | fold | what trips it | run | both name the same record |
+|---|---|---|---|---|
+| 11 | `MergeApplies` | `MergeDivergentReplicas` | `merge/apart.rs` | 1,000 of 1,000 |
+| 11 | `MergeApplies` | `MergeBeforeRightApplied` | `merge/behind.rs` | 1,000 of 1,000 |
+| 12, how a freeze ends | `FreezeEnds` | `UnfreezeBeforeAbortCommitted` | `merge/unheard.rs` | 1,000 of 1,000 |
+| 12, what a leader proposes | `AttemptEnds` | both rules that hold a new leader back, lifted | `merge/unapplied.rs` | 1,000 of 1,000 |
+| 13, a range that has merged | `JoinsBehindTheMerge` | `JoinWithoutTheMerge` | `merge/whole.rs`, `leaderless` | 1,000 of 1,000 |
+| 18, a merge | `SplitLineage` | `MergeTakesLeftGeneration` | `merge/apart.rs` | 1,000 of 1,000 |
+| 22, merging or frozen | `ChangeWhileMerging` | `ChangeWhileFrozen` | `merge/changed.rs`, L and R | 1,000 of 1,000 each |
+| 22, a leader's first entry | `ChangeAfterFirstApply` | `ChangeBeforeFirstApply`, of the core | `merge/early.rs`, two shapes | 1,000 of 1,000 each |
+| 9, the fence | `FenceOfAMerge` | `MergeWithoutTheFence` | `merge/late.rs` | 1,000 of 1,000 |
+| the bound on a stall | `StallBound` | `EndedRangeStandsInTheWay` | `merge/whole.rs`, `never_fed` | 1,000 of 1,000, read one way |
+
+The run is [52296176333](https://github.com/pchrysostomou/ananke/actions/runs/52296176333). The tests compare a
+hundred seeds at most, and for the thousand this cap was lifted in the trial.
+
+Check 12's second clause needs two faults at once. A new leader takes an attempt up only once it has applied an entry of
+its own term, and proposes an end of one only then too (D-261, rule 8). `AttemptTakenUpAtOnce` lifts the first rule, and
+the second is lifted beside it. Either rule alone keeps the clause.
+
+On correct runs both forms are silent: on eight directed ones (voters apart, a right replica behind, an abort that is not
+heard, a change of L and of R, a late copy, a replica that stands still, and one that does so below a split) and on the
+sharded sweep with the merges that it draws, 1,000 seeds each. The sweep under `ChangeWhileFrozen` trips check 22 on 22
+of 1,000 seeds and on 3 of the first 100. That is too rare for a floor, and the two directed runs hold the clause on
+every seed, so the test prints its count and asserts that the two forms agree.
+
+**What differed.** Three things came up.
+
+- *The reading of check 18* asked its clause at the merge's record. §8 asks it at the first apply of the entry, which
+  comes behind that one. A trace that ends between the two has not come to it.
+- *The reading of check 11* did not know the voters of a range that a split had made. They are those of its creation
+  until its first `RaftConfig`.
+- *The fold of check 9's clause on the fence* judged the writes behind a merge by the generation that the merge ought to
+  give, one above both ranges. §3 and §8 mean the one that the merged range has: its clients name it, and its servers
+  compare with it. Under `MergeTakesLeftGeneration`, which gives too low a one, the fold named a right write on every
+  seed. Now it goes by the generation that the range shows, and by the rule's where a later record shows more, since a
+  crash can take the merge's own record. On correct code the two are one number. That a merge gave a wrong generation is
+  check 18's to say, and it says so before any write.
+
+**Check 22's clause on a leader's first entry.** §10 and §12 said that `ChangeWhileFrozen` trips both clauses of
+check 22. It cannot. It lifts the range layer's refusal on a range that merges or is frozen. The refusal before a leader
+has applied an entry of its own term stands in the core, for every caller, and nothing lifted it. So no run of any stage
+had tripped the clause. `ChangeBeforeFirstApply` is a variant of the core that lifts this and nothing else. The core was
+so before D-158, which had one directed test of it and no variant. It is not in `RAFT_AS_FOUND`, which is for decisions
+that move schedules: D-158 moved none of the forty hashes that it compared.
+
+In `merge/early.rs` an operator asks a server for a change of voters as soon as it is elected, while nothing of its term
+can commit. In one shape the range is a plain one. In the other it has been frozen, and the new leader has the freeze in
+its log and has not applied it. It holds the range for a live one, so the range layer lets the change pass, and the
+core's rule is all that is left. The clause names the change in both shapes, and check 22's other clause in neither. The
+correct core is asked at the same moment and refuses on every seed. Its records are what they were before the variant
+came: on eight seeds each of the sharded sweep, of the changes of voters on one group and on the node, and of a merge
+with a change, the two trees give the same trace (same run).
+
+**The bound on a stall** was held by hand-written traces and by breaks of the node (D-276), and no variant of a run
+tripped it. One does: where nothing proves to a node that a range has ended, the old right replica of a server that
+stands still at the merge refuses each snapshot that would bring it past. The run is `taken_in` of `whole.rs` with
+`EndedRangeStandsInTheWay`, and nothing is cut off and no node crashes from the stall on. The reading measures how long a
+replica stood still in all. So it can refute the fold where that speaks too early, and not where it is silent: whether
+the voters were in contact it does not ask. In this run nothing keeps them apart, and there the fold spoke between
+4.000000 s and 4.002849 s after the stall began. The bound is 4 s.
+
+**Check 15.** `split::checked` asks it now, and through it every run of `sim/split.rs`, `split/first_copy.rs`,
+`split/placeholder.rs` and `sim/merge.rs` with its folder. At 1,000 seeds five tests tripped it, on every seed
+([52259762520](https://github.com/pchrysostomou/ananke/actions/runs/52259762520)). All five have an operator that leaves
+a range with two voters on purpose, to have a change of voters in a window of the merge or to take a node off the range.
+The check is right to name that. So a run says which range its operator shrinks, and the verdict asks that check 15 names
+this change, from three voters to two, and nothing where that range's configurations are left out. Every other run keeps
+three voters throughout. All 45 tests of `split.rs` are green at 1,000 seeds
+([52272289530](https://github.com/pchrysostomou/ananke/actions/runs/52272289530)), and all 13 of `merge.rs` in the run
+above.
+
+**Determinism.** `a_seed_of_a_directed_merge_inside_the_driver_gives_the_sequential_trace` runs one of each way in which
+the runs of a merge start their cluster or draw. Those that others lean on: `apart` for `across`, `behind`, `moved`,
+`outside`, `resplit`, `whole` and half of `insists`; `unheard` for `found`, `changed`, `unaware` and the other half;
+`crash` for `window`; `unapplied` for `early`; `told` for `fed`. `unfed` only calls others. Not in it is `doubled_write`
+of `sim/merge.rs`, which starts with no faults.
+
+**What holds each test.** Faults that were put in, at 20 seeds, each with a control that is green
+([52284263631](https://github.com/pchrysostomou/ananke/actions/runs/52284263631)):
+
+| fault | what turns red |
+|---|---|
+| the folds never see a run's first `RangeUnfrozen` | the comparison of how a freeze ends: the fold speaks a record late, on 20 of 20 |
+| the plain form leaves a run's first `RangeMerged` out | both comparisons of check 11, and that of check 18 |
+| a merge's cluster draws from how many runs came before | the determinism test |
+| the fence goes by the rule's generation alone, as it did | its host test, where a merged range stands too low |
+| the fence goes by the shown generation alone | its host test, where the merge's own record is missing |
+
+No older test of a merge sees the first of these faults: with it the 62 tests of `merge.rs`, `merge_shapes.rs` and
+`merge_coordinated.rs` and all 1,051 host tests of `ananke-shard` are green
+([52296501894](https://github.com/pchrysostomou/ananke/actions/runs/52296501894),
+[52298776404](https://github.com/pchrysostomou/ananke/actions/runs/52298776404)).
+
+**Rejected.** *Reading the other folds a second time here.* Those of Stages B to D have one reading, and so has this stage's
+bound on a frozen range (§8). Check 26 and the balance check have a second one. That is an issue of its own. *A record put into a correct run*, for check 22's clause: it shows that
+the reading works, and not that a run can come to it. *Leaving the fence's fold as it was*, with a sentence in §8 that
+the merge's generation is the one §6 gives: the servers go by the one that the range has, and a check that asks for
+another says nothing about them.
+
+**What a comparison does not see.** A sentence of §8 that is itself wrong: both forms follow it. A record that no node
+traces. For the bound on a stall, a fold that is silent where voters were cut off.
+
+---
+
+## D-286 — An operator whose range was merged away gives its move up (SHARD.md §7, `crates/ananke-shard/src/movement.rs`, `sim/merge/gone.rs`, ananke#411; after D-245 and D-261; decided under the owner's delegation)
+
+An operator that hears no leader of its range asks meta who has it now (D-245). After a merge nobody leads the range
+any more, and meta names the left range for its keys. The operator dropped that answer, since it is of another range.
+So it waited for ever, and began no other move. D-261 left this open.
+
+**What is decided.** A descriptor from meta says that the range is gone where it covers the range's first key, names
+another range and has a generation above the one that the move named. The move is abandoned then, once the
+operator's patience is over. It can have completed before the merge, and nobody is left who could say so.
+
+**Why the comparison is sound.** A range keeps its first key for as long as it lives, and the owners of a key have
+rising generations: a merge gives one above both ranges, a split gives both halves one above the parent's, and meta
+keeps the highest that it has seen.
+- The left half of a split has the range's id, and so has a range that was split and merged back. Neither is another
+  range, and D-245 holds for both.
+- The right half does not have the first key. So its descriptor says nothing, whatever its generation.
+- Meta can be behind. It names the parent then, which has a lower generation than the range ever had. That says
+  nothing, and neither does an older descriptor of the left neighbour.
+- Whoever has the key after the merge is above it, also a range that a later split made at the old boundary.
+
+**What shows it.** `sim/merge/gone.rs` has four nodes and an operator that is cut off after it has asked for a move of
+the right range. The network loses its request in one run. In the other the range's leader takes it while the new
+server is cut off, refuses the merge until it has given the change up (D-245), and then the merge begins. The operator
+is back once the ranges are one. When nothing keeps the answer from it any more, it gives its move up after 65.4 to
+85.7 ms in the first run and after 5.5 to 261.1 ms in the second, on 1,000 seeds of each
+([52277814896](https://github.com/pchrysostomou/ananke/actions/runs/52277814896)). The bound is a quarter
+above the longest, 330 ms. With the word dropped it waits on, on all 20 seeds of the first run that were tried. The
+variant `MoveNeverRetried` (D-234) waits on in both runs, on each of the 1,000 seeds, and stands for this too. Four tests
+of the driver have the cases above. Two of them, on the right half and on an older descriptor of the neighbour, are red
+where any other range ends the move
+([52272370120](https://github.com/pchrysostomou/ananke/actions/runs/52272370120)).
+
+**The rebalancer has no such hole.** It gives a move up after its own patience whoever answers, and forgets it as soon
+as meta has the range no more. While meta still has it the move keeps its place.
+`a_move_of_a_range_that_is_gone_is_abandoned_and_forgotten` holds that.
+
+**Not covered.** No check of the trace names an operator that waits on for a range that is gone: the bound on a move
+stands still where no majority of the range's voters has a replica. The directed runs ask it instead. And an operator
+that *begins* a move of a range that is gone still hears that nobody answers. It reads meta again before it asks once
+more, and finds the other range.
+
+---
+
+## D-287 — A node serves nothing from a replica that it no longer has: a clause beside check 9 (SHARD.md §8, `crates/ananke-shard/src/invariants/after_removal.rs`, ananke#433; after D-047, D-224 and D-256; decided under the owner's delegation)
+
+Check 9 judges an apply and a read by the descriptor that the *range* had at that index. That descriptor outlives the
+replica. So a node that went on answering from a replica that it had deleted passed the check, on 40 of 40 lists
+written by hand ([52177388015](https://github.com/pchrysostomou/ananke/actions/runs/52177388015)). No run of whole
+nodes had done it.
+
+**What is decided.** From the end of its replica of a range until it has one again, a node traces no apply and no read
+of that range.
+- A replica **ends** with its `RangeRemoved`, whatever the cause; with a start of its node that does not name it, since
+  a crash can cut the record of a deletion that is durable (D-167); and with the refusal of its node's store, which ends
+  all of them. A replica whose store was given up does not end with such a start. It has no descriptor until its leader
+  has fed it (D-107), so its start recovers it, as `Refused` or `Quarantined`, and does not name it. The clause took
+  such a replica for one that has gone, on every seed of three runs of a split
+  ([52303254975](https://github.com/pchrysostomou/ananke/actions/runs/52303254975), red by them and by pins of its
+  base). Any other replica that a start recovers it names too. So one that was removed and that a start brings back
+  without naming it is still one that has gone.
+- One **begins** with its `RangeCreated`, with an install, with its `RaftRecovered`, and with a start that names it, since a
+  crash can cut the record of its creation (D-187). A placeholder is none, and a crash alone ends none.
+- What counts is when the apply or the read was **decided** (D-047). An apply is traced once it is durable, and can
+  stand behind the removal. It is wrong if it was decided after the record of the end and before the decision of the
+  next beginning. In the instant of the end itself the order of the trace says which came first, for an event that
+  was traced as it was decided. Any other in that instant is let go.
+
+**A read needs no moment of its own.** A node waits for its disk between the version that it serves a read from and the
+record of it. No removal can come in between. The `raft` task serves the read, and the same task holds a range's core
+for whoever takes its replica away: a merge, a collection and an install behind a merge all wait for that hold. It
+takes none while it serves a read, and it serves none of a range that it holds (D-279).
+
+**What shows it.** Lists by hand have each way out against each way in, on both sides. The clause has a second form, which
+reads the whole trace for one replica at a time. The two agree on 4,000 drawn lists. They agree on whole nodes too, on a
+tenth of the sharded sweep's seeds (`sim/tests/first_copy.rs`): on 100 seeds 501 replicas go, and 193,181 applies and
+reads are judged ([52417317857](https://github.com/pchrysostomou/ananke/actions/runs/52417317857)).
+No correct run trips it at 1,000 seeds of merges, collections, installs, splits, balance and the sharded sweep
+([52417317857](https://github.com/pchrysostomou/ananke/actions/runs/52417317857)).
+
+**What trips it.** `LaterStartMakesUserRanges` does (D-225). A node loses its store, and a later start makes the node's
+user ranges again as if it had never had them. Such a replica has no descriptor, so the start does not state it, and
+what it applies is wrong. Both forms of the clause name the same record, on every seed that the test runs and on 1,000
+of 1,000 in a trial ([52420564777](https://github.com/pchrysostomou/ananke/actions/runs/52420564777)). Other checks speak there too,
+since that node votes on a store that it has lost. Two breaks by patch show what the clause alone sees, on a node that
+has lost nothing. One lets the node read the range's first key once more right after a collection, and the other lets it
+apply the replica's first entry once more. The clause names both on each of 20 seeds, and no other check does
+([52301115778](https://github.com/pchrysostomou/ananke/actions/runs/52301115778)). No line of the server does either:
+the store of such a replica leaves the tables with it, and a request for a range that the node has not got is refused
+(`refuse_unheld`). It has to be the first entry: check 1 takes a replica that has gone for an empty one, and names any
+later entry by itself ([52282198978](https://github.com/pchrysostomou/ananke/actions/runs/52282198978)).
+
+**What it costs.** A record costs the same steps at 10, 100 and 1,000 ranges (`sim/tests/steps.rs`). A start and a
+refusal cost as much as the node has replicas.
+
+**Not covered.** The clause asks nothing of what a leader says of its own descriptor (`RangeDescriptorRead`,
+`RangeCollectionAnswered`): neither is a read of a key. It does not see the old copy where that goes on after the node
+has a replica of the range again: a record of an apply or a read names no incarnation, and the clause asks only about the
+time between an end and the next beginning. And it does not ask about a snapshot that a node takes of a replica that it
+no longer has (`RaftSnapshot` with `taken: true`).
+
+---
+
+## D-288 — A log that release 0.2.0 wrote is read by its own layout, and each release leaves a store for the tests (SPEC §2.2; ananke#445; amends D-027; decided under the owner's delegation)
+
+**Context.** A store of `ananke-storage` 0.2.0 was opened by 0.3.0 and by the code of today without an error, and every
+write that was in no table yet was gone (#445). D-027 had given each record of the log a checksum of its header, and with
+it 20 bytes before the payload in the place of 16. It says that no released store had to be migrated, but 0.2.0 had been
+tagged some hours before. A log says nowhere how its records are laid out. So an open took the first record of an old
+segment for a damaged one, and cut the log there. The simulator could not see it: whatever it opens, the same build wrote.
+It was found by hand, when stores of both releases were opened before this phase is closed.
+
+**Decided 2026-12-28** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**1. How an old segment is told.** By its first record: it is whole by the layout of 0.2.0, `len | crc32c | seq |
+payload`, and its header is not whole by today's. One segment has one layout, since an open never writes on in a segment
+that it finds. Such a segment is read by the old layout to its end, and all rules on stops, gaps and old copies hold as for
+any other. A segment of today with a damaged first header is still a damaged one. For it to pass as an old one, a checksum
+of 32 bits would have to be right by chance.
+
+**2. What an old segment cannot have.** A flipped bit in the length of an old record still looks like a write that a
+crash cut short, which is why D-027 changed the layout. Such a log ends there without a word, as it did in its own
+release, and the segments behind it are deleted. An open that asks for damage to be refused (`refuse_log_damage`)
+refuses an old segment wherever reading stops in it, and touches nothing. So it also refuses a store of 0.2.0 whose last
+write a crash did cut short, and such a store has to be opened once without the option. Whoever does that copies the
+store first, since that open cuts the log at the stop and deletes the segments behind it. Only a segment that has no
+whole record and fewer than 20 bytes cannot be told from one of today, and is cut like one. What is written from the
+first open on has the layout of today.
+
+**3. Every release leaves a store.** `crates/ananke-storage/tests/fixtures` holds one of 0.2.0 and one of 0.3.0, each written
+on a real disk by the unchanged code of its tag: one table, and a log with each kind of record. `tests/releases.rs` opens
+each, once as the engine does by default and once as a server under Raft does, reads all of it, writes, and opens it again.
+The test asks for a store of its own version too. So with the next release it is red until that release has written one
+(`examples/release_store.rs`).
+
+**What was not done.** The log gets no number of its layout: that would be one more layout to tell apart, and the first
+record says it already. To refuse an old store would be honest too, but the reader's few lines are cheaper than what every
+user would have to do. The way back stays closed: 0.2.0 loses the log of a later build in the same way, and no change here
+can reach it. The notes of the next release have to say both. For whoever goes from 0.2.0 to 0.3.0, which has the fault, a
+checkpoint made with 0.2.0 is a way around it: it has no log, and 0.3.0 opens it whole. A Raft store is not concerned:
+`ananke-raft` begins with 0.3.0, and a store of that release is refused by its format (D-059).
+
+**What shows it.** Each of the three builds wrote 300,000 puts and deletes over 20,000 keys to a real disk, once with
+all of it in the log and once with five tables beside it, and each read all six stores. Of 0.2.0's two stores the build
+of today read 17,143 and 20,000 keys wrong before, and reads none wrong now. Those of 0.3.0 it read whole before too. In
+the tests of the log every bit of an old record is flipped, and an old segment is cut at every length: what stands
+before the damage is read, and nothing else. Every bit of the first record of a segment of today is flipped as well, and
+none makes it an old one. An open that refuses damage is given a damaged length and a write cut short, and leaves both
+logs as they were. Where the write that was cut short is one of today, behind an old segment, it opens. Six changes to
+the mend each turn one of these tests red: no look at the old layout, a look that takes every damaged segment for an old
+one, an old record stepped over by today's length, its payload not checked, its header held to a checksum of its own,
+and a stop in an old segment let pass where damage is to be refused.
+
+SPEC §2.2 names the old layout, and D-027 has a note.
+
+---
+
+## D-289 — Stage E's exit, and Phase 3's, clause by clause: which test holds each, what the list lacked, and what stays open (SPEC §4, SHARD.md §8, §12; Stage E; follows D-258; amends D-076, D-129, D-206 and D-278; decided under the owner's delegation)
+
+**Decided 2026-12-29** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+SPEC §4 closes Phase 3 on two things: operations stay linearizable while ranges are split, merged and moved under
+faults, and a cluster of 1,000 ranges stays balanced within 10 % after a node is added and after one is removed.
+SHARD.md §12 turns these into the clauses of Stage E, beside those that every stage has. As in D-258, each clause was
+read against the test that is said to hold it. Where this entry says *every seed*, it is the 20 of the gate, the 100 of
+CI, the 1,000 before a merge and the 10,000 of the night. The night of ananke#443 ([52365548685](https://github.com/pchrysostomou/ananke/actions/runs/52365548685), all 25 jobs green) is the last
+one before this entry, and its figures stand here. The night of this tree is named in the text of the pull request that
+brings the entry, as with D-258.
+
+### The clauses of Stage E
+
+| clause of §12 | held by | figure |
+|---|---|---|
+| `sim/merge.rs` (a): the first merge refused, the second complete | `ranges_whose_voters_are_apart_merge_once_they_are_brought_together` (D-267) | every seed |
+| (b): the attempt given up, and the right range freed later | `a_right_replica_that_is_behind_ends_the_attempt` (D-261, D-267) | every seed |
+| (c): a request reaches a frozen replica | `a_frozen_replica_serves_nothing_while_the_left_range_has_its_keys` (D-271) | every seed |
+| (d): the leader that proposed the abort loses its office first | `a_right_range_stays_frozen_until_an_abort_takes_effect` (D-271) | every seed |
+| (e): a leader takes office with the merge not applied, three runs | `a_new_leader_proposes_nothing_above_a_merge_that_it_has_not_applied`, `a_right_range_that_is_freed_above_a_merge_is_seen` (D-271, D-281) | every seed |
+| (f): a leader finds an attempt that it did not begin, and its timing | `a_leader_ends_the_attempt_that_it_finds` (D-261) | every seed, so the shape stays and (d) need not take its place |
+| SPEC §4, first: linearizable with splits, merges and moves | `every_seed_passes_on_the_correct_sharded_sweep` (D-280), and the tests of `sim/split.rs`, `sim/merge.rs`, `sim/move.rs` and `sim/balance.rs` | on 10,000 seeds 4,268 ask for a merge, 2,807 attempts merge and 142 are given up, and 8,498 moves are done |
+| SPEC §4, second: 1,000 ranges on ten nodes, one added, one removed | `a_node_joins_a_thousand_ranges_and_one_goes_under_faults` and the same without faults, `sim/tests/thousand.rs` (D-284); at 118 ranges on five nodes `a_cluster_gets_a_node_and_loses_one_under_faults` (D-283) | see below |
+| bounds measured before they are asserted | D-261, D-280, D-283, D-284 | see below |
+| one frame a tick for a pair of nodes, and the cost of a step (Q12) | `sim/scale.rs` on three nodes (D-273, D-274); the quiet window of the thousand ranges on ten (D-284) | see below |
+| each fold against the variant that trips it | `sim/tests/merge_folds.rs` (D-285); the balance check in `sim/balance/reread.rs` (D-283) | 1,000 of 1,000 for each pair in a trial; the tests compare the seeds of a tier, a hundred at the most |
+| older variants still caught to their standard | the night, and a table of the shares of two nights | of 139 shares in the night of Stage D's end and in that of ananke#443 three are below 0.8 of what they were: `ApplyBeforeCommit` on the node, 902 to 715 of 1,000, where check 26 speaks first since D-262; `ApplyIgnoresSpan` alone, 36 to 23 of 1,000, and `CountOlderTermForCommit`, 4,827 to 3,230 of 10,000 (D-279). Each is caught still |
+| the devlog | docs/devlog/03-phase-3.md | |
+
+**The cluster of a thousand ranges.** Ten nodes start with ten ranges. Splits make a thousand of them, the rebalancers
+spread these, an eleventh node joins, and then a node that is no bootstrap node goes, under the network's faults and
+with every crash restarted. The splits come before the first fault, and all clocks run at one rate. Fifteen seeds with
+faults and two without were measured (D-284). Counted from the last fault, the replicas are even again after 39 to 64 s
+when the node has joined, and after 1 to 39 s when one has gone. Without faults it is 73 and 45 s at the most, counted
+from the change. The balance check then finds each node within 10 % of its share, of replicas and of leaders. A seed
+takes six to eight minutes and up to 9.52 GB, so there are none at the gate, one in CI, two before a merge and 13 in the
+night with faults, and one without wherever there is one with them. At 118 ranges a thousand seeds with faults and 200
+without are measured, and each comes to rest with every node even, at 72 replicas on five nodes and 60 on six. The two
+windows of the balance check have to open on every seed with a uniform schedule (D-242).
+
+**The bounds.**
+
+| bound | longest measured | asserted | entry |
+|---|---|---|---|
+| a freeze, where a leader is lost | 2.77 s, and 2.63 s since D-281 | 4 s | D-261 |
+| a freeze after the last heal, in the sharded sweep | 2.25 s | 2.82 s | D-280 |
+| balance after a change or a fault, 118 ranges | 15.2 s | 19 s | D-283 |
+| balance after a change or a fault, 1,000 ranges | 73.1 s | 92 s | D-284 |
+
+Q42's figures stay as they were chosen. Two moves at once for a node is measured against no limit (D-265). Four in the
+cluster, the patience of 2 s and one hand-over in a step are shown to work, and nobody has shown that they are the best
+(D-283).
+
+**Q12.** With a thousand ranges at rest on three nodes, one node sends another 200 frames a second, which are one of
+heartbeats and one of answers in each tick, of 11,946 bytes in the mean. The cluster carries 14.3 MB/s, where SHARD.md §4
+had computed 13.5. A step takes 0.1 to 0.45 µs, and an idle tick allows 20 (D-273). A round that writes makes at most one
+frame more for each of its persists (D-274). On ten nodes the ten quiet seconds of seed 0 have 145,000 frames of ranges, 161
+a second for each of the ninety pairs (52348761553; D-284).
+
+### The clauses of every stage
+
+| clause | where it stands |
+|---|---|
+| CI green on every merged head | ananke#408, #414, #418, #419, #422, #434, #437, #443 and the one that brings this entry. The text of each links its runs |
+| the night at 10,000 seeds on the stage's branch | that of ananke#443: all 25 jobs green, the longest took 121 minutes; that of this tree is in the text of the pull request |
+| a premerge near fifteen minutes | 25 jobs, the longest step 1,001 s, 18,067 s in all, on the night of ananke#443. D-258 had 779 s and 11,297 s; the runs of merges, of the rebalancer and of many ranges have come since. The thousand ranges take 1,229 s on a machine of their own (D-284), by Q30's exception |
+| pinned runs move with the commit that moves them | D-262 (twenty tests), D-270 (nineteen), D-278, D-282 (24 tests). No pin runs a schedule with merges, so D-280 moved none |
+| new scenarios in the determinism test | `a_seed_of_a_directed_merge_inside_the_driver_gives_the_sequential_trace` (D-285), a form of the cluster with 28 ranges (D-283), and the splitting of a hundred ranges on ten nodes (D-284): `a_seed_of_a_cluster_that_gets_a_node_inside_the_driver_gives_the_sequential_trace`, `a_seed_of_a_cluster_that_splits_its_ranges_inside_the_driver_gives_the_sequential_trace` |
+
+### The eight variants of the stage
+
+| variant | the test that catches it | how often |
+|---|---|---|
+| `MergeDivergentReplicas` | `a_merge_of_ranges_whose_voters_are_apart_is_seen` | every seed |
+| `MergeBeforeRightApplied` | `a_merge_before_every_right_replica_has_come_to_the_freeze_is_seen` | every seed |
+| `MergeTakesLeftGeneration` | `a_merged_range_below_the_one_that_it_took_in_is_seen` | every seed |
+| `ServeAfterSubsume` | `a_frozen_replica_that_serves_is_seen` | every seed; by linearizability on 912 of 1,000 |
+| `UnfreezeBeforeAbortCommitted` | `a_right_range_that_is_freed_before_the_abort_is_seen`, `a_right_range_that_is_freed_above_a_merge_is_seen` | every seed |
+| `MergeNotResumed` | `an_attempt_that_the_next_leader_leaves_alone_is_seen` | every seed; on the sharded sweep 14 of 1,000 |
+| `ChangeWhileFrozen` | `a_change_of_voters_that_is_taken_during_an_attempt_is_seen` | every seed; on the sharded sweep 22 of 1,000 |
+| `RebalancerIgnoresLeaders` | `a_rebalancer_that_ignores_leaders_leaves_them_on_one_node`, and at 118 ranges (D-283) | the balance check on every uniform seed that runs it |
+
+### What was missing, and how it was mended
+
+1. *No comparison of the checks had seen two ranges merge, and none compared a check with anything but itself.* A
+   second, plain reading of a whole run now stands beside nine folds, in ten pairs of a fold and a fault. In nine pairs
+   both name the same record. The bound on a stall is read one way: the reading shows that the fold does not speak too
+   early. One of the folds was wrong: it judged the writes behind a merge by the generation that the merge ought to give
+   (D-285).
+2. *Check 15 was asked of no run of splits and merges.* It is now. Five tests tripped it at first, on every seed. Their
+   operator leaves a range with two voters on purpose, so each run names that change and nothing else (D-285).
+3. *No run that merges was in the determinism test* (D-285).
+4. *Nothing tripped check 22's clause on a leader's first entry.* §12 named `ChangeWhileFrozen` for both of its clauses,
+   and that fault cannot come to this one. `ChangeBeforeFirstApply` does, on every seed (D-285).
+5. *An operator whose range was merged away waited for ever* (ananke#411). It gives the move up now (D-286).
+6. *No check said that a node must not serve from a replica that it no longer has* (ananke#433). A clause beside check 9
+   does. No correct run trips it at 1,000 seeds, and `LaterStartMakesUserRanges` trips it on every seed of its run
+   (D-287).
+7. *The larger form of the second criterion had no run.* It has one (D-284).
+8. *Nobody had opened a store of `ananke-storage` that an older release wrote.* 0.3.0 and every build since lost the log
+   of one of 0.2.0, without an error (ananke#445). It is read now, and the tests hold a store of each release (D-288).
+9. *The unoptimized night no longer came to its end* (D-206, item 7). Once a day it runs the gate's 20 seeds as a plain
+   `cargo test` builds them. It was one job of at most 90 minutes, and on 28 December it was cut off there
+   ([52302442554](https://github.com/pchrysostomou/ananke/actions/runs/52302442554)). No test had failed, but the
+   rebalancer's tests alone had taken 53 minutes, and what comes after the node's was not run. It is seven jobs now: six
+   that divide the tests of the simulation as CI does, and one with all others (`.github/workflows/nightly-dev.yml`,
+   `scripts/nightly.sh --dev`). `scripts/check-nightly-shards.sh` holds them to CI's groups. On the joined tree, before
+   its last small commits, the longest took 39.3 minutes
+   ([52415648905](https://github.com/pchrysostomou/ananke/actions/runs/52415648905)).
+10. *The words of D-278 left something out.* What stands behind a merge that waits for the jobs of the range on its
+   right waits with it. And the question that a range asks of the one on its right may pass the question that this one
+   asks for a merge of its own. On a node that the coordinator's wait leaves out, the left range then stands still at
+   its merge until a snapshot brings it on, as D-276 has it. Nothing is lost by it, and by reading the order before
+   D-278 had it too.
+11. *A pinned seed had lost its situation and stayed green.* Seed 1457 stands for D-278's limit of four jobs. D-282
+   moved its run, and then its test passed without the limit too, for it asserted two times and no mechanism. The form
+   without the limit is a variant now, `WholeLineBeforeATake`. Under it the test wants no second copy within 12 s and
+   no answered write in 35 s, on seed 1457 as it was found and on seed 4, the only one of the first thousand where it
+   is so today ([52423161000](https://github.com/pchrysostomou/ananke/actions/runs/52423161000)).
+12. *The bound on the reads that wait was measured before the sweep had bursts of them.* A server takes itself for
+    failed when more than 38 reads of one range wait there unconfirmed (D-076). That is twice the most that any scenario
+    showed on 24 September, and the bursts of the sharded sweep came later (D-131). On seed 8180, the only one of ten
+    thousand, a leader's link to the one follower that could confirm a read was cut for 700 ms, and two bursts sent it
+    27 reads in that time beside the clients'. 42 waited there at the most
+    ([52418267681](https://github.com/pchrysostomou/ananke/actions/runs/52418267681)). Nothing had been left behind: all
+    42 were answered within 34 ms once the link was back.
+
+    A measured bound that trips beyond its tier is not widened (CONTRIBUTING.md), and D-129 refused it for this one,
+    since a wider bound hides a leader that keeps reads it cannot answer. It would have. On the first thousand seeds of
+    the sweep 38 names the two planted faults that it is there for on 479 runs, and with the bursts' reads on top alone
+    347 were left ([52436151387](https://github.com/pchrysostomou/ananke/actions/runs/52436151387)). So 38 stays the
+    number for the clients. How many a server allows is a setting now, and only a run of the sharded sweep gives more:
+    as many more as the reads that its bursts send, which stands in its schedule and is not measured. And a check of the
+    whole run keeps what 38 says (`sim/shard/waiting.rs`). Only the leader of a range may hold more than 38 reads of it,
+    and it has to answer as many together, within 200 ms of each other and 1.7 s after the first that was too many. With
+    it all 479 are named again, and none of the thousand right runs. What it does not name is a leader that holds too
+    many and loses its office before they are due. None of the 479 is one. The two times are twice the longest on the
+    right runs of these seeds: more than 5 reads waited there and were answered 553 times, at most 95 ms apart and at
+    most 812 ms after the sixth read ([52440901286](https://github.com/pchrysostomou/ananke/actions/runs/52440901286)).
+    The most that waited were 26, and 23 on a run without bursts
+    ([52433957967](https://github.com/pchrysostomou/ananke/actions/runs/52433957967)). Two tests hold the check to this,
+    and their rows of the night's table were weighed on two machines
+    ([52439833481](https://github.com/pchrysostomou/ananke/actions/runs/52439833481)).
+13. *The plain form of check 26 knew a split's entry by its apply alone.* A node traces that apply 2 to 6 ms after the
+    split. On seed 273 of whole nodes the first node that split crashed in between and lost its store. Another of the
+    three voters had lost its own before, so nobody could lead the range any more (ananke#44), and nobody applied the
+    entry again. The other two had it in their logs, which is a majority, and the fold said so. The plain form had no
+    term for the entry and counted neither. It takes the term from the log of the node that split now, where no apply is
+    traced. Both forms agree on all of the first thousand seeds
+    ([52436151387](https://github.com/pchrysostomou/ananke/actions/runs/52436151387)).
+
+### What §12 no longer asks, or asks in other words
+
+- `ChangeWhileFrozen` against both clauses of check 22: see 4.
+- The rule of shape (e) is shown on `AttemptTakenUpAtOnce`. A leader as it ships has no attempt in hand there (D-281).
+- The frames of a round are asked on ranges that stand still, where one with persists may make one more for each (D-274).
+- The balance check is asked on uniform schedules alone, as every check about time is (D-242).
+- The thousand ranges run at the counts that their cost allows: none at the gate, one in CI, two before a merge, 13 in the
+  night. The common rule's *every tier* does not hold for them.
+
+### What stays open
+
+None of these makes a clause untrue.
+
+- No program starts a node with ranges, or its rebalancer. Both have run in the simulator only.
+- A server whose apply fails goes on leading and applies nothing (ananke#432). A start that ignores a failed sync, after
+  which an old copy of a range could come back over newer writes (ananke#435), and a loss of power in a store's first
+  marking (ananke#431), are the other two that D-275 names.
+- An entry that a node's build cannot read applies as nothing (ananke#409). So every node has the new release before the
+  first merge is asked for.
+- With the stores of two of the first three nodes lost, no client can look up a range (ananke#426). A range with two
+  quarantined replicas and no leader cannot be moved (ananke#44).
+- A leader takes a change of voters without asking how many of the new ones may vote. After two lost stores a change can
+  leave a range that nobody can lead, although no server is down (ananke#369, D-213). The rebalancer replaces lost
+  replicas before it moves any other (D-277), but nothing holds such a request of an operator back.
+- A node applies one entry at a time (ananke#427), and a snapshot waits for a whole install at both ends (ananke#428).
+  Both cost time and lose nothing.
+- A node that was called empty can still get a replica that was asked for before, and nothing takes the word back
+  (ananke#446). It costs no data.
+- Two checks can fail a correct run in rare orders (ananke#391, ananke#392; D-224).
+- A server that holds more waiting reads of a range than its setting allows takes itself for failed, with all its
+  ranges. The bound was made to find a fault in a test. But a leader whose only follower that could confirm a read is
+  down holds every read for as long as that lasts, so its server stops too (ananke#448). It loses nothing that was
+  written.
+- A lease goes by a clock that need not count the time for which a machine is suspended. So a leader that wakes up can
+  answer a read by a lease that ran out while it slept (ananke#356). It was found by reading; the simulator suspends no
+  machine.
+- A node does not look at the format record at the head of a snapshot's stream (ananke#400). Every build writes one
+  format today. It has to look before the format changes again.
+- On the one-group server a checkpoint can hold a configuration that names nobody (ananke#371). No harm has been shown,
+  and a node takes the voters from the range's descriptor.
+- #21, #43, #45 and #47 are carried on as SHARD.md §12 has it. The rest is in the issues with the label `phase:3`.
+- A merge has to be asked for by an operator, for two neighbours with the same voters. Nothing in the system asks by
+  itself.
+
+**Stage E ends here, and Phase 3's work with it.** Every clause of its exit holds on this tree. By D-011 the phase is done once the
+owner has tagged and published it. The release notes name the change of the store's format, and what 0.3.0 does to a store of 0.2.0.
+
+---
+
+_Next entry: D-290. Add one before implementing anything not covered above._

@@ -9,9 +9,10 @@
 //! So **after a take each range has up to four of its jobs that wait then done before the next
 //! take** ([`OF_A_RANGE`]). The jobs of a range keep their order among each other, and so do the
 //! takes. What comes while those jobs are done waits behind the take that stands before it, so no
-//! take waits for ever. And the first four of a range, but for a take and a job that stays behind
-//! the takes of its own range, wait for no more than one take: for the rest of the one that is on,
-//! or for the whole of the next.
+//! take waits for ever. And the first four of a range wait for no more than one take: for the rest
+//! of the one that is on, or for the whole of the next. That does not hold for a take, nor for a
+//! job that stays behind the takes of its own range, nor for a merge that stays behind the jobs of
+//! the range that it takes in, with what stands behind it in its own.
 //!
 //! Where a range has more of them, the others keep their old places: they are done before the takes
 //! that were asked for later than they. Without that limit one busy range holds up the takes of all
@@ -28,7 +29,10 @@
 //!
 //! - **`Entries`** may pass: the snapshot has them.
 //! - **`AsksForRight`** may. It says that every entry of its range before it has applied. Those
-//!   passed the take as well, before it, and a take applies nothing.
+//!   passed the take as well, before it, and a take applies nothing. It may pass the question that
+//!   the range on the right asks for a merge of its own. That merge is parked then and in no queue,
+//!   so ours cannot see it, finds the right range without its freeze and leaves the left one waiting
+//!   for a snapshot. Only a node that the coordinator's wait leaves out comes there (SHARD.md §6).
 //! - **`Merge`** may, as an entry of the left range. It may pass a take of the range on the right
 //!   too. Where the merge takes that range in, its store leaves the host's table and its core goes,
 //!   so the take finds nothing to do and nobody waits for it. Where it does not, the range is let go
@@ -58,6 +62,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use super::{ApplyJob, ApplyWork};
 use crate::range::RangeId;
+use crate::range_variant::{RangeVariant, RangeVariants};
 
 /// How many jobs of one range go before the next take, at most, of those that came after it. With one
 /// a client waits for a second take, for a range that gets a voter has more to apply than its
@@ -100,19 +105,24 @@ pub(super) struct Turns {
     /// The place from which on to look for one that goes before the next take. What stands before it
     /// stays where it is, and does so until a take has ended.
     from: usize,
-    /// The jobs in the order in which they came, the takes too, as before this rule.
+    /// The jobs in the order in which they came, the takes too, as before this rule
+    /// ([`RangeVariant::TakesInARow`]).
     in_a_row: bool,
+    /// How many jobs of one range go before the next take: [`OF_A_RANGE`], or all that wait
+    /// ([`RangeVariant::WholeLineBeforeATake`]).
+    of_a_range: usize,
 }
 
 impl Turns {
-    /// The turns of a task that has done no job yet. With `in_a_row` a node takes its snapshots one
-    /// straight after the other (`RangeVariant::TakesInARow`).
-    pub(super) const fn new(in_a_row: bool) -> Self {
+    /// The turns of a task that has done no job yet.
+    pub(super) const fn new(variants: RangeVariants) -> Self {
+        let whole_line = variants.contains(RangeVariant::WholeLineBeforeATake);
         Self {
             waited: 0,
             had: BTreeMap::new(),
             from: 0,
-            in_a_row,
+            in_a_row: variants.contains(RangeVariant::TakesInARow),
+            of_a_range: if whole_line { usize::MAX } else { OF_A_RANGE },
         }
     }
 
@@ -139,7 +149,7 @@ impl Turns {
             return false;
         };
         let had = self.had.entry(job.range).or_default();
-        if *had >= OF_A_RANGE {
+        if *had >= self.of_a_range {
             return false;
         }
         let before = |range: RangeId, a_take: bool| {
@@ -150,7 +160,7 @@ impl Turns {
         if let ApplyWork::Merge { right, .. } = &job.work
             && before(*right, false)
         {
-            *had = OF_A_RANGE;
+            *had = self.of_a_range;
             return false;
         }
         match passes(&job.work) {
@@ -164,7 +174,8 @@ impl Turns {
     pub(super) fn left(&mut self, at: usize, range: RangeId) {
         if at < self.waited {
             self.waited -= 1;
-            *self.had.entry(range).or_default() += 1;
+            let had = self.had.entry(range).or_default();
+            *had = had.saturating_add(1);
         }
     }
 

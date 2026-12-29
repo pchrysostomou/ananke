@@ -1141,7 +1141,8 @@ waits in the inbox for the next:
   traced as a failure of the server, and a replica's registered reads are bounded, so a
   read the step refuses cannot leave its client's address behind and a leader cannot go
   on holding reads it can never confirm
-  (`READS_OUTSTANDING`; PROPOSED D-076, D-129). A read that is confirmed stays registered until
+  (`READS_OUTSTANDING`; PROPOSED D-076, D-129). How many a node allows is a setting of its own,
+  since the load decides it (D-289). A read that is confirmed stays registered until
   its turn, and does not count against the bound (D-279). The node's bound covers what it holds because
   the task drains its queue to empty on every wake, so a bound that asked only about
   the queue would bind nothing (D-074, proposed). What the hold does *not* bind is a
@@ -1374,6 +1375,7 @@ no known-buggy variant: its crash test,
 | `StreamBeginsAnywhere` | §1: a stream begins with its format record, and its files come in one order (D-254); at the variant's receiver any file begins a stream, and between two files it takes any that it lacks, the server as built before | tests of the snapshot path, `crates/ananke-raft/tests/retaken.rs`: the leader and the receiver answer each other with one place for ever. The liveness check of the raft sweep caught it on one seed of 10,000 | a first chunk of a later file that was sent before the stream was started over, and comes after it |
 | `ReadsBeforeADueTick` | §3: a tick that is due goes before the next read (D-279); the variant's loop serves every read that an event confirms before it steps a tick, as both servers did before | directed runs of both loops: `crates/ananke-raft/tests/node.rs`, `crates/ananke-shard/src/node/tests/reads.rs`. No check of a sweep names it: no answer is wrong, a node's timers are only late | a row of reads that lasts longer than a tick |
 | `WaitingAnswersDoNotCount` | §1: before a tick ends an office for want of answers, the answers to that office which wait in the inbox are stepped (D-279); the variant's loop steps the tick whatever waits, as both servers did before. It is a rule of the two loops, and the core ignores the variant | directed runs of both loops: `crates/ananke-raft/tests/node.rs`, `crates/ananke-shard/src/node.rs` and `crates/ananke-shard/src/node/tests/reads.rs`. No check of a sweep names it: no answer is wrong, the range only has no leader for a while | a leader whose loop is late by a window of check quorum: a long row of reads, or a process that stood still |
+| `ChangeBeforeFirstApply` | §1: a leader takes a change of voters only once it has applied an entry of its own term (Q23); the variant takes one at once, the core as built before D-158 | check 22's clause on a leader's first entry (SHARD.md §8), on every seed of the directed runs of `sim/merge/early.rs`. In one of them the range is frozen for a merge and its new leader has yet to learn it: no other rule holds the change back there | a change that an operator asks of a server which has just been elected |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

@@ -12,7 +12,7 @@ use std::path::Path;
 use ananke_env::{
     Clock, Environment, File, FileSystem, OpenOptions, RangeRemovedCause, TraceEvent,
 };
-use ananke_storage::engine::{self, Variant};
+use ananke_storage::engine::{self, Variant, WalkVariant};
 use ananke_storage::manifest::{self, Manifest, current_path, sst_path};
 use ananke_storage::sst::{BLOCK_BYTES, SstWriter};
 use ananke_storage::{Engine, EngineConfig, EngineRecovery, OpenRefused, Rejected, Value, wal};
@@ -25,10 +25,12 @@ fn config(memtable_bytes: u64) -> EngineConfig {
         segment_bytes: 4096,
         variant: Variant::Correct,
         wal_variant: wal::Variant::Correct,
+        walk_variant: WalkVariant::Correct,
         refuse_log_damage: false,
         allow_head_gap: false,
         allow_manifest_fallback: false,
         l0_trigger: 4,
+        l0_after_installs: Some(16),
         level_base_bytes: 8192,
         sst_bytes: 2048,
         background_compaction: false,
@@ -1900,6 +1902,174 @@ fn an_install_is_refused_when_it_cannot_be_made() {
     });
 }
 
+/// Ranges to walk over a store with three tables of one block each, which hold the keys `a0` and
+/// `a9`, `b0` and `b9`, `c0` and `c9`. With each go the blocks that a walk over it reads, which is
+/// how many of the tables can hold a key of it, and those of a walk that ends with its first key.
+// D-282
+const RANGES: [(&str, &str, u64, u64); 6] = [
+    // It ends where the third table begins, and holds no key of that.
+    ("b0", "c0", 1, 1),
+    // It begins with the last key of the second.
+    ("b9", "c", 1, 1),
+    // Between the keys of the second: only a read can say that there is none.
+    ("b1", "b9", 1, 1),
+    ("a9", "b00", 2, 1),
+    // Past every table.
+    ("c91", "d", 0, 0),
+    // The tables lie behind one another, and the first key is of the first.
+    ("a", "d", 3, 1),
+];
+
+const MILLISECOND: Duration = Duration::from_millis(1);
+
+/// A simulator whose disk takes a millisecond for each operation. Nothing else that a read of the
+/// engine does takes time, so its length is its count of blocks.
+// D-282
+fn slow_disk() -> Sim {
+    let mut simulation = SimConfig::new(38);
+    simulation.fs.latency_min = MILLISECOND;
+    simulation.fs.latency_max = MILLISECOND;
+    Sim::new(simulation)
+}
+
+/// What `work` gives, and the milliseconds that it took.
+async fn timed<T>(env: &SimEnv, work: impl Future<Output = T>) -> (T, u64) {
+    let began = env.clock().now();
+    let done = work.await;
+    let long = env.clock().now().duration_since(began);
+    (done, u64::try_from(long.as_millis()).unwrap())
+}
+
+/// How many blocks a scan and a seek over each of [`RANGES`] read, with the keys that the scan
+/// found, and how many operations of the disk a checkpoint of the second table's span takes.
+fn disk_reads(walk_variant: WalkVariant) -> (Vec<(Vec<Bytes>, u64, u64)>, u64) {
+    let mut sim = slow_disk();
+    let node = sim.add_node();
+    on_node_for(&mut sim, node, Duration::from_secs(2), move |env| {
+        Box::pin(async move {
+            let store = EngineConfig {
+                walk_variant,
+                ..config(200)
+            };
+            let (db, _) = Engine::open(env.clone(), store).await.unwrap();
+            for of in ["a", "b", "c"] {
+                // The second fills the memtable, which is a table before the next is written.
+                write_one(&db, &format!("{of}0"), 40, false).await;
+                write_one(&db, &format!("{of}9"), 400, false).await;
+                env.clock().sleep(100 * MILLISECOND).await;
+            }
+            assert_eq!((db.ssts(), db.immutable_memtables()), (3, 0));
+            let snapshot = db.snapshot();
+            let mut walked = Vec::new();
+            for (from, to, ..) in RANGES {
+                let (from, to) = (from.as_bytes(), to.as_bytes());
+                let (found, scan) = timed(&env, db.scan(from..to, &snapshot)).await;
+                let (first, seek) = timed(&env, db.seek(from..to, 1, &snapshot)).await;
+                let found = found.unwrap();
+                assert_eq!(first.unwrap()[..], found[..found.len().min(1)]);
+                let keys = found.into_iter().map(|(key, _)| key).collect();
+                walked.push((keys, scan, seek));
+            }
+            let copy = db.checkpoint_span(b"b"..b"c", Path::new("/taken"));
+            let (taken, copied) = timed(&env, copy).await;
+            assert_eq!(taken.unwrap().tables, 1);
+            (walked, copied)
+        })
+    })
+}
+
+/// A walk over a range enters only the tables whose first and last keys leave room for a key of
+/// it, each when it comes to its first key, and reads no block of the others. There is no cache of blocks, so a store with fifty tables
+/// paid fifty reads for one record. Before D-282 every walk entered every table: the same answers,
+/// and a read for each table.
+// D-282
+#[test]
+fn a_walk_reads_no_block_of_a_table_outside_its_range() {
+    let (now, taken_now) = disk_reads(WalkVariant::Correct);
+    let (before, taken_before) = disk_reads(WalkVariant::EntersEveryTable);
+    for ((from, to, scan, seek), (now, before)) in RANGES.iter().zip(now.iter().zip(&before)) {
+        assert_eq!(now.0, before.0, "the keys from {from} to {to}");
+        assert_eq!((now.1, now.2), (*scan, *seek), "from {from} to {to}");
+        assert_eq!((before.1, before.2), (3, 3), "from {from} to {to}, before");
+    }
+    let keys: Vec<usize> = now.iter().map(|(keys, ..)| keys.len()).collect();
+    assert_eq!(keys, [2, 1, 0, 2, 0, 6]);
+    // The copy of a span leaves out the same two.
+    assert_eq!(taken_before - taken_now, 2);
+}
+
+/// How many blocks the reads of single keys read, over three tables of level 0 with twenty keys
+/// each, `a00` to `a19`, `b00` to `b19` and `c00` to `c19`: those of a thousand keys past every
+/// table, of a thousand between the first two keys of the second, and of the sixty.
+// D-282
+fn blocks_of_single_reads(walk_variant: WalkVariant) -> Vec<u64> {
+    let mut sim = slow_disk();
+    let node = sim.add_node();
+    on_node_for(&mut sim, node, Duration::from_secs(2), move |env| {
+        Box::pin(async move {
+            let store = EngineConfig {
+                walk_variant,
+                ..config(200)
+            };
+            let (db, _) = Engine::open(env.clone(), store).await.unwrap();
+            let value = Bytes::from(vec![b'x'; 40]);
+            let mut there = Vec::new();
+            for of in ["a", "b", "c"] {
+                let mut table = ananke_storage::WriteBatch::new();
+                for n in 0..20 {
+                    let key = Bytes::from(format!("{of}{n:02}"));
+                    table.put(key.clone(), value.clone());
+                    there.push(key);
+                }
+                db.write(table, false).await.unwrap();
+                env.clock().sleep(100 * MILLISECOND).await;
+            }
+            assert_eq!((db.ssts(), db.immutable_memtables()), (3, 0));
+            let absent = |of| {
+                (0..1000)
+                    .map(|n| Bytes::from(format!("{of}{n:03}")))
+                    .collect()
+            };
+            let mut blocks = Vec::new();
+            for (keys, held) in [
+                (absent("d"), None),
+                (absent("b00"), None),
+                (there, Some(value)),
+            ] {
+                let reads = async {
+                    for key in &keys {
+                        assert_eq!(db.get(key).await.unwrap(), held, "{key:?}");
+                    }
+                };
+                blocks.push(timed(&env, reads).await.1);
+            }
+            blocks
+        })
+    })
+}
+
+/// The read of one key enters only the tables of level 0 whose first and last keys leave room for
+/// it, as it always did at the deeper levels. Before D-282 it asked every table of level 0. The
+/// filter of a table turns most keys away that the table does not hold, and lets about one in a
+/// hundred through, which costs the read of a block: a store with a hundred such tables paid one
+/// for each key.
+// D-282
+#[test]
+fn a_point_read_reads_no_block_of_a_table_outside_whose_keys_its_own_lies() {
+    let now = blocks_of_single_reads(WalkVariant::Correct);
+    let before = blocks_of_single_reads(WalkVariant::EntersEveryTable);
+    // Past every table there is nothing to read, and between two keys of one that table's filter is
+    // still asked. A key that is there costs its own block.
+    assert_eq!((now[0], now[2]), (0, 60), "{now:?}");
+    assert!(
+        (1..before[1]).contains(&now[1]),
+        "{now:?}, before {before:?}"
+    );
+    // Of 3,000 questions the filters let fewer than one in fifty through, and not none.
+    assert!((1..60).contains(&before[0]), "before {before:?}");
+    assert!(before[2] > 60, "before {before:?}");
+}
+
 /// The bounded, ordered seek (D-055, SHARD.md §11 storage 2): the first `limit`
 /// present keys at or after a start and below an end, at a snapshot, in key order.
 /// A deleted key is passed over and does not count; a write after the snapshot is
@@ -3433,6 +3603,186 @@ fn only_what_a_first_open_leaves_begins_again_without_a_current() {
                 !matches!(&record.event, TraceEvent::OrphanRemoved { path } if names.contains(path))
             });
             assert!(kept, "{what}: a refusal takes nothing away");
+        }
+    }
+}
+
+/// What level 0 of a store has under one install after another, with too few writes between them to fill
+/// a memtable: the most tables there as an install resolves, which is when it has the most, those there
+/// some seconds after the last, and the rounds that the engine made. The levels below it stay under
+/// their limits.
+// D-282
+fn level_0_under_installs(l0_after_installs: Option<usize>) -> (usize, usize, usize) {
+    let mut sim = Sim::new(SimConfig::new(7));
+    let node = sim.add_node();
+    sim.set_disk_delay(node, Duration::from_micros(100), Duration::from_micros(100));
+    let out: Out<(usize, usize)> = Arc::default();
+    let (env, done) = (sim.env(node), out.clone());
+    env.clone().spawn("test", async move {
+        let config = EngineConfig {
+            background_compaction: true,
+            l0_after_installs,
+            level_base_bytes: 1 << 20,
+            sst_bytes: 64 << 10,
+            ..config(16 * 1024)
+        };
+        let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+        let level_0 = || db.levels()[0].len();
+        let mut most = 0;
+        for i in 0..120 {
+            for n in 0..4 {
+                db.put(b(&format!("a{n}")), Bytes::from(vec![b'x'; 200]))
+                    .await
+                    .unwrap();
+            }
+            let mut repair = engine::WriteBatch::new();
+            for n in 0..10 {
+                repair.put(b(&format!("r{i:03}/{n}")), Bytes::from(vec![b'y'; 100]));
+            }
+            let span = b(&format!("r{i:03}/"))..b(&format!("r{i:03}0"));
+            db.install_spans(vec![span], engine::SpanSource::empty(), repair)
+                .await
+                .unwrap();
+            most = most.max(level_0());
+        }
+        env.clock().sleep(Duration::from_secs(5)).await;
+        for i in 0..120 {
+            let own = db.get(&b(&format!("r{i:03}/9"))).await.unwrap();
+            assert_eq!(own, Some(Bytes::from(vec![b'y'; 100])), "install {i}");
+        }
+        *done.lock().unwrap() = Some((most, level_0()));
+    });
+    sim.run_for(Duration::from_secs(120));
+    let (most, last) = take(&out);
+    let rounds = sim
+        .trace()
+        .iter()
+        .filter(|record| matches!(record.event, TraceEvent::CompactionWritten { .. }))
+        .count();
+    (most, last, rounds)
+}
+
+/// A store that is filled by installs merges its level 0, though its flusher flushes nothing: each
+/// install puts two tables there, the memtable that it flushed and its own. The level is never longer
+/// than the number that asks for a round and what one install adds. Without the number it keeps them all.
+///
+/// The disk takes time here, as every disk does. On one that takes none, the task that installs and the
+/// one that merges are drawn against each other at one instant, and level 0 came to 20 tables where 8 ask
+/// for a round.
+// D-282
+#[test]
+fn level_0_is_merged_after_installs_too() {
+    for asks in [8, 16] {
+        let (most, last, rounds) = level_0_under_installs(Some(asks));
+        println!("a round at {asks}: at most {most} tables, {last} in the end, {rounds} rounds");
+        assert!(
+            most <= asks + 2,
+            "{most} tables at level 0, {asks} ask for a round"
+        );
+        assert!(
+            last < asks,
+            "{last} tables are left and nothing asked for a round"
+        );
+        assert!((10..=60).contains(&rounds), "{rounds} rounds");
+    }
+    assert_eq!(level_0_under_installs(None), (240, 240, 0));
+}
+
+/// Installs with no write between them: there is no memtable that the flusher could be handed, so it looks
+/// at level 0 only because each install asks for it.
+// D-282
+#[test]
+fn level_0_is_merged_after_installs_that_flush_nothing() {
+    let mut sim = Sim::new(SimConfig::new(7));
+    let node = sim.add_node();
+    sim.set_disk_delay(node, Duration::from_micros(100), Duration::from_micros(100));
+    let most = on_node_for(&mut sim, node, Duration::from_secs(60), |env| {
+        Box::pin(async move {
+            let config = EngineConfig {
+                background_compaction: true,
+                l0_after_installs: Some(8),
+                ..config(16 * 1024)
+            };
+            let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+            let mut most = 0;
+            for i in 0..60 {
+                let mut repair = engine::WriteBatch::new();
+                repair.put(b(&format!("r{i:03}/")), Bytes::from(vec![b'y'; 100]));
+                let span = b(&format!("r{i:03}/"))..b(&format!("r{i:03}0"));
+                db.install_spans(vec![span], engine::SpanSource::empty(), repair)
+                    .await
+                    .unwrap();
+                most = most.max(db.levels()[0].len());
+                env.clock().sleep(Duration::from_millis(20)).await;
+            }
+            most
+        })
+    });
+    println!("a round at 8: at most {most} tables");
+    assert!(
+        (8..=9).contains(&most),
+        "{most} tables at level 0, 8 ask for a round"
+    );
+}
+
+/// The record of an install hands the flusher the memtable, and the flusher waits behind the install. The
+/// install flushes that memtable and fails at its own manifest, so the engine stops, with a level 0 that asks for
+/// a round. The flusher makes none: its manifest would have the number that the install's file may have.
+// D-282
+#[test]
+fn no_round_follows_an_install_that_fails_at_its_manifest() {
+    // The store begins with manifest 1, and the install flushes the memtable under 2.
+    const OF_THE_INSTALL: u64 = 3;
+    let its_own: fn(&Path) -> bool =
+        |path| path == manifest::manifest_path(Path::new("/db"), OF_THE_INSTALL);
+    for seed in 0..40 {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let node = sim.add_node();
+        // On a disk that takes no time the install is over before the flusher runs.
+        sim.set_disk_delay(node, Duration::from_micros(10), Duration::from_micros(100));
+        on_node_for(&mut sim, node, Duration::from_millis(400), move |env| {
+            Box::pin(async move {
+                let config = EngineConfig {
+                    background_compaction: true,
+                    l0_trigger: 1,
+                    l0_after_installs: Some(1),
+                    ..config(16 * 1024)
+                };
+                let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+                for n in 0..4 {
+                    write_one(&db, &format!("k{n}"), 40, true).await;
+                }
+                assert_eq!(db.manifest().number + 2, OF_THE_INSTALL);
+                env.fs().refuse_next(Refused::Create, its_own);
+                db.delete_range(b("k1")..b("k2")).await.unwrap_err();
+                env.clock().sleep(Duration::from_millis(100)).await;
+            })
+        });
+        let trace = sim.trace();
+        let stopped = trace
+            .iter()
+            .position(|record| matches!(record.event, TraceEvent::EngineQuiesced { .. }))
+            .expect("the engine stopped");
+        let flushed = trace[..stopped].iter().any(|record| {
+            matches!(
+                record.event,
+                TraceEvent::CurrentSwitched { manifest: 2, .. }
+            )
+        });
+        assert!(flushed, "seed {seed}: the install flushed the memtable");
+        for record in &trace[stopped..] {
+            let works = matches!(
+                record.event,
+                TraceEvent::ManifestWritten { .. }
+                    | TraceEvent::CompactionWritten { .. }
+                    | TraceEvent::CurrentSwitched { .. }
+                    | TraceEvent::FlusherFailed { .. }
+            );
+            assert!(
+                !works,
+                "seed {seed}: {:?} by a stopped engine",
+                record.event
+            );
         }
     }
 }

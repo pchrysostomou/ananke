@@ -512,7 +512,8 @@ pub enum NodeVariant {
     ReseedMakesUserRanges,
     /// A later start on a directory that a re-seed built makes the user ranges that
     /// configuration names. Nothing marked them there, so each opens as a first start and votes
-    /// on the store that the node lost. `no_vote_after_a_loss` names it.
+    /// on the store that the node lost. `no_vote_after_a_loss` names it. No start states such a
+    /// replica, so the clause beside check 9 names what it applies (D-287).
     // D-225
     LaterStartMakesUserRanges,
     /// The node as it stood before D-127: a stream it holds and has not finished with

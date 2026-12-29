@@ -124,6 +124,7 @@ pub(super) async fn server_over(
         config: Configuration::of(&held.voters),
     };
     let applier = ServerApplier {
+        meta_records: Mutex::default(),
         last_begun: Arc::default(),
         env: env.clone(),
         id: ServerId(id),
@@ -159,6 +160,7 @@ pub(super) async fn server_over(
         local: local.clone(),
         stores: applier.stores.clone(),
         left_records: Mutex::default(),
+        reads_outstanding: READS_OUTSTANDING,
         parked: Mutex::default(),
         last_begun: applier.last_begun.clone(),
         replicas: applier.replicas.clone(),
@@ -2396,6 +2398,7 @@ fn left_by_the_start_after_a_cut_removal(never: bool) -> Vec<PathBuf> {
         refill_at: 2,
         merge_wait: None,
         merge_without: None,
+        reads_outstanding: READS_OUTSTANDING,
         node: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
         rebalance: None,
@@ -2542,6 +2545,7 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
                 refill_at: 2,
                 merge_wait: None,
                 merge_without: None,
+                reads_outstanding: READS_OUTSTANDING,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
                 rebalance: None,

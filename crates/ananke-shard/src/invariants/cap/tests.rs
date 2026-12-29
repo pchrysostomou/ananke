@@ -218,6 +218,21 @@ fn takes_office(node: u64) -> TraceRecord {
     at(node, TraceEvent::RebalancerOffice { term, began })
 }
 
+/// `node` takes office a second time, in a later term.
+fn takes_office_again(node: u64) -> TraceRecord {
+    let (term, began) = (20 + node, true);
+    at(node, TraceEvent::RebalancerOffice { term, began })
+}
+
+/// `records`, at a time when an office of this file is so old that it may have waited in vain for a range's
+/// leader.
+fn later<const N: usize>(mut records: [TraceRecord; N]) -> [TraceRecord; N] {
+    for record in &mut records {
+        record.at += MOVE_BOUND;
+    }
+    records
+}
+
 /// What `node` has a leader do: a move of `range`, which the leader takes.
 fn has_moved(node: u64, range: u64) -> [TraceRecord; 2] {
     let mut records = [says(range, RebalancePhase::Began), accepted(5, 7)];
@@ -236,7 +251,7 @@ fn one_after_the_other(each: [u64; 3]) -> Cap {
     for (node, moves) in (1..).zip(each) {
         cap.push(&takes_office(node));
         for range in ranges.by_ref().take(usize::try_from(moves).expect("small")) {
-            cap.extend(&has_moved(node, range));
+            cap.extend(&later(has_moved(node, range)));
         }
         cap.push(&crash(node));
     }
@@ -273,7 +288,7 @@ fn in_all_after(before: &[TraceRecord], ends: &TraceRecord, between: &[TraceReco
     cap.push(ends);
     cap.extend(between);
     cap.push(&takes_office(2));
-    cap.extend(&has_moved(2, SECOND));
+    cap.extend(&later(has_moved(2, SECOND)));
     assert_eq!(cap.verdict(), Ok(()), "two offices may have one each");
     cap.most_in_all()
 }
@@ -292,6 +307,48 @@ fn what_an_office_leaves_behind_counts_for_the_cluster_until_its_change_is_over(
     }
 }
 
+/// An office that lasts alone knows what an earlier one left behind, so it begins nothing beside it. One
+/// that has waited for as long as a move may take can have a leader that it never heard, and while two
+/// offices last neither knows what the other begins.
+// D-283
+#[test]
+fn an_office_alone_counts_what_it_finds_among_its_own() {
+    let cap = |between: &[TraceRecord], begins: &[TraceRecord]| {
+        let mut cap = Cap::new(1);
+        cap.push(&takes_office(1));
+        cap.extend(&has_moved(1, FIRST));
+        cap.push(&crash(1));
+        cap.push(&takes_office(2));
+        cap.extend(between);
+        cap.extend(begins);
+        cap
+    };
+    let begins = has_moved(2, SECOND);
+    let young = cap(&[], &begins);
+    assert_eq!(young.most_in_all(), 2, "what two offices may have");
+    let said = young
+        .verdict()
+        .expect_err("it begins a move beside the first one's");
+    assert!(said.contains("node 2, alone in office since"), "{said}");
+    assert_eq!(cap(&[], &later(begins.clone())).verdict(), Ok(()), "old");
+    assert_eq!(
+        cap(&[takes_office(3)], &begins).verdict(),
+        Ok(()),
+        "two in office"
+    );
+    let over = cap(&[config(5, true), config(5, false)], &begins);
+    assert_eq!(over.verdict(), Ok(()), "the first one's change is over");
+    // The node that crashed is in office again, long after it was first. That office is young.
+    let mut again = Cap::new(1);
+    again.push(&takes_office(1));
+    again.extend(&has_moved(1, FIRST));
+    again.push(&crash(1));
+    again.extend(&later([takes_office_again(1)]));
+    again.extend(&later(has_moved(1, SECOND)));
+    let said = again.verdict().expect_err("node 1 finds its own change");
+    assert!(said.contains("node 1, alone in office since"), "{said}");
+}
+
 /// A request that no leader has taken is over with an office that ends aloud. After a crash it can
 /// still be on its way: it counts once a leader takes it, and not before.
 #[test]
@@ -299,4 +356,41 @@ fn a_request_that_a_crash_left_on_its_way_counts_once_it_is_taken() {
     assert_eq!(in_all_after(&[], &crash(1), &[]), 1);
     assert_eq!(in_all_after(&[], &crash(1), &[accepted(2, 7)]), 2);
     assert_eq!(in_all_after(&[], &office(false), &[accepted(2, 7)]), 1);
+}
+
+/// No office has more moves to one node under way than it may, and what an earlier one left behind comes on
+/// top: that is a figure. A move that is over makes room.
+// D-283
+#[test]
+fn an_office_has_no_more_moves_to_one_node_than_it_may() {
+    let cap = |records: &[&[TraceRecord]]| {
+        let mut cap = Cap::new(4).to_each(1);
+        for records in records {
+            cap.extend(*records);
+        }
+        cap
+    };
+    let (first, second) = (has_moved(1, FIRST), has_moved(1, SECOND));
+    let office = [takes_office(1)];
+    let both = cap(&[&office, &first, &second]);
+    let said = both.verdict().expect_err("two to one node");
+    assert!(said.contains("has 2 moves to node"), "{said}");
+    assert_eq!((both.most_to_one(), both.most_off_one()), ((2, 2), 2));
+    let over = [config(5, true), config(5, false)];
+    let one_by_one = cap(&[&office, &first, &over, &second]);
+    assert_eq!(
+        (one_by_one.verdict(), one_by_one.most_to_one()),
+        (Ok(()), (1, 1))
+    );
+    let on_top = cap(&[
+        &office,
+        &first,
+        &[crash(1), takes_office(2)],
+        &has_moved(2, SECOND),
+    ]);
+    assert_eq!((on_top.verdict(), on_top.most_to_one()), (Ok(()), (1, 2)));
+    // An earlier office is another one, also where it was the same node's.
+    let same_node = cap(&[&office, &first, &[crash(1), takes_office_again(1)], &second]);
+    let most = same_node.most_to_one();
+    assert_eq!((same_node.verdict(), most), (Ok(()), (1, 2)));
 }

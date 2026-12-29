@@ -313,6 +313,47 @@ fn an_older_entry_at_the_splits_index_is_not_the_split() {
     assert_eq!(judged(events), []);
 }
 
+/// `event`, an append, with `term` in place of 1.
+fn of_term(term: u64, (node, mut event): (u64, TraceEvent)) -> (u64, TraceEvent) {
+    if let TraceEvent::RaftAppend { entry_term, .. } = &mut event {
+        *entry_term = term;
+    }
+    (node, event)
+}
+
+/// 1 splits and loses its store before it traces the apply of the split's entry, and nobody applies
+/// the entry after that. Then its term stands in 1's log alone. 2 and 3 have the entry, which is a
+/// majority. Where both have an entry of an older term there, nobody but 1 ever had the split.
+#[test]
+fn a_split_whose_apply_nobody_traced_is_known_by_the_log_of_its_node() {
+    let after = |logs: Vec<(u64, TraceEvent)>| {
+        let mut events = logs;
+        events.extend(splits(1, P, R, 5));
+        events.extend([starts(1), refused(1), restated(1, &[])]);
+        judged(events)
+    };
+    assert_eq!(after(vec![has(1, 5), has(2, 5), has(3, 5)]), []);
+    // 1 had the older entry too, before a leader of term 2 took it out.
+    let cut = TraceEvent::RaftTruncate {
+        server: 1,
+        range: P,
+        from_index: 5,
+    };
+    let older = vec![
+        has(2, 5),
+        has(1, 5),
+        (1, cut),
+        of_term(2, has(1, 5)),
+        has(3, 5),
+    ];
+    let few = What::Few {
+        having: vec![1],
+        lost: vec![],
+        voters: vec![1, 2, 3],
+    };
+    assert_eq!(after(older), [few]);
+}
+
 /// What the last record leaves is judged when the run ends, and not before: until then more can
 /// happen at the same moment.
 #[test]

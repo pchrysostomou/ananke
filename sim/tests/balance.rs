@@ -4,13 +4,16 @@
 //! leaders spread out to those (Q30).
 // D-257
 
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ananke_env::RebalancePhase;
+use ananke_env::{Instant, RebalancePhase, TraceEvent};
 use ananke_shard::movement::PATIENCE;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::balance::rounds::{Ahead, Round};
-use ananke_sim::balance::{Report, Shape, five, grown, run};
+use ananke_sim::balance::{Report, Shape, cluster, five, grown, run};
+use ananke_sim::lean::lean;
 use ananke_sim::{seeds, sweep, verdict};
 
 /// How long after the rebalancers began, or after the last fault, the leaders are even. Measured on
@@ -530,17 +533,74 @@ fn ignored(
     verdict(&runs).expect("the check names the policy that ignores it");
 }
 
-/// It crashes and stays away. Nobody says how its moves end.
+/// After the strike: when the node that was struck started again, when the last of the changes was over that
+/// were in flight as it went, and when another node's rebalancer had its office.
+fn after_the_strike(report: &grown::Grown) -> [Option<Instant>; 3] {
+    let struck = report.struck.expect("the office is struck");
+    let later = || report.records.iter().filter(|record| record.at > struck.at);
+    let back = later().find_map(|record| match record.event {
+        TraceEvent::NodeRestarted { node } if u64::from(node.get()) == struck.node => {
+            Some(record.at)
+        }
+        _ => None,
+    });
+    let next = later().find(|record| {
+        let other = record
+            .node
+            .is_some_and(|node| u64::from(node.get()) != struck.node);
+        other
+            && matches!(
+                record.event,
+                TraceEvent::RebalancerOffice { began: true, .. }
+            )
+    });
+    let over = report.changes().in_flight(struck.at);
+    let over = over
+        .into_values()
+        .try_fold(Instant::ZERO, |last, over| Some(last.max(over?)));
+    [back, over, next.map(|record| record.at)]
+}
+
+/// It crashes and stays away. Nobody says how its moves end. The node has no part in what comes next: it is
+/// not back before the changes that it left are over and another rebalancer is at work (D-283).
 #[test]
 fn a_rebalancer_that_crashes_leaves_no_change_without_an_end() {
-    another_takes_over(grown::Shape::Crash, |_| true);
+    another_takes_over(grown::Shape::Crash, |report| {
+        let [back, Some(over), Some(next)] = after_the_strike(report) else {
+            return false;
+        };
+        back.is_none_or(|back| back > over.max(next))
+    });
+}
+
+/// The same, and its changes outlast the takeover, since the nodes that get the replicas stand still. The
+/// next rebalancer counts them among its own four, which the cap asks of an office that is alone and
+/// young (D-283).
+#[test]
+fn a_rebalancer_counts_the_changes_that_it_finds() {
+    another_takes_over(grown::Shape::CrashAndStill, |_| true);
 }
 
 /// It crashes and is back within half a second. It knows nothing of its moves then, and may lead range
-/// 0 again.
+/// 0 again. On some of the runs it is back before the changes that it left are over, so that the next
+/// rebalancer has its answers while it counts them (D-283).
 #[test]
 fn a_rebalancer_that_is_soon_back_leaves_no_change_without_an_end() {
-    another_takes_over(grown::Shape::Back, |_| true);
+    let amid = AtomicUsize::new(0);
+    another_takes_over(grown::Shape::Back, |report| {
+        let [back, over, _] = after_the_strike(report);
+        let struck = report.struck.expect("the office is struck").at;
+        if back.zip(over).is_some_and(|(back, over)| back < over) {
+            amid.fetch_add(1, Ordering::Relaxed);
+        }
+        back.is_some_and(|back| back <= struck + Duration::from_millis(500))
+    });
+    let amid = amid.into_inner();
+    println!("O Back: {amid} runs have the node back before the changes that it left are over");
+    assert!(
+        amid > 0,
+        "no run has the node back amid the changes that it left"
+    );
 }
 
 /// Whether a round is one that a pinned run is there for.
@@ -554,12 +614,13 @@ struct Pin<'a> {
     moment: Moment<'a>,
     broken: RangeVariant,
     says: &'static str,
+    /// What the node of the seed's time had: nothing, or the store before D-282.
+    of_its_time: RangeVariants,
 }
 
-/// Three runs in which meta is behind a range's leader in the very round in which a rebalancer begins
+/// Runs in which meta is behind a range's leader in the very round in which a rebalancer begins
 /// a move. The leader's word is what it goes by, and every check of the shape holds. A share of a tier
-/// can miss these moments, so the seeds are fixed. Each comes to its moment in 1, 3 and 15 rounds of its
-/// 308 to 385. Where the leader's word is spoiled, each fails for what it is pinned for:
+/// can miss these moments, so the seeds are fixed. Where the leader's word is spoiled, each fails for what it is pinned for:
 ///
 /// - on seed 4 of the crash it moves a range whose change is over, and meta has the voters from before
 ///   that change. If no leader names a generation, it goes by those and asks for a move from a node
@@ -570,6 +631,11 @@ struct Pin<'a> {
 /// - on seed 0 with nothing in the way one replica more is where the leader says and not where meta
 ///   does. If no leader names a generation, two even nodes look uneven, and a replica goes there and
 ///   later back, as on 21 of 283 seeds (52280202849).
+///
+/// D-282 has a node that holds meta apply it sooner. The three run on the store before it. The first two
+/// stand on seeds 5 and 8 as things stand, on 43 and 14 of 300 seeds (52307193946). The third is on none of
+/// 1,000 (52338253421): with nothing in the way meta is not behind for long enough any more.
+// D-282
 #[test]
 fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
     let itself = |round: &Round| {
@@ -581,13 +647,31 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
         let other = ahead.any(|(range, how)| *how == what && !round.began.contains(range));
         other && !round.began.is_empty()
     };
+    let before = RangeVariants::of(&[RangeVariant::MetaReadAtEachApply]);
     let pins = [
+        Pin {
+            shape: grown::Shape::Crash,
+            seed: 5,
+            moment: &itself,
+            broken: RangeVariant::LeaderNamesNoGeneration,
+            says: "a move of range 2 began",
+            of_its_time: RangeVariants::correct(),
+        },
+        Pin {
+            shape: grown::Shape::Crash,
+            seed: 8,
+            moment: &|round| beside(round, Ahead::Unapplied),
+            broken: RangeVariant::ChangeOverAtItsCommit,
+            says: "a move of range 6 began",
+            of_its_time: RangeVariants::correct(),
+        },
         Pin {
             shape: grown::Shape::Crash,
             seed: 4,
             moment: &itself,
             broken: RangeVariant::LeaderNamesNoGeneration,
             says: "a move of range 2 began",
+            of_its_time: before,
         },
         Pin {
             shape: grown::Shape::Crash,
@@ -595,6 +679,7 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
             moment: &|round| beside(round, Ahead::Unapplied),
             broken: RangeVariant::ChangeOverAtItsCommit,
             says: "a move of range 2 began",
+            of_its_time: before,
         },
         Pin {
             shape: grown::Shape::Calm,
@@ -602,18 +687,20 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
             moment: &|round| beside(round, Ahead::Generation),
             broken: RangeVariant::LeaderNamesNoGeneration,
             says: "a replica goes back",
+            of_its_time: before,
         },
     ];
-    let of = |pin: u64| &pins[usize::try_from(pin).expect("three pins")];
+    let of = |pin: u64| &pins[usize::try_from(pin).expect("five pins")];
     let spoiled = sweep(pins.len() as u64, |pin| {
         let Pin {
             shape,
             seed,
             broken,
             says,
+            of_its_time,
             ..
         } = of(pin);
-        let variants = RangeVariants::of(&[*broken]);
+        let variants = of_its_time.with(*broken);
         let said = grown::run(*seed, *shape, variants, GROWN_BOUND + REST).check(GROWN_BOUND);
         println!("L {shape:?} {seed} with {broken}: {said:?}");
         let named = said.as_ref().is_err_and(|said| said.contains(*says));
@@ -627,9 +714,10 @@ fn a_rebalancer_goes_by_the_leaders_word_where_meta_is_behind() {
             shape,
             seed,
             moment: comes_to_it,
+            of_its_time,
             ..
         } = of(pin);
-        let report = grown::run(*seed, *shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let report = grown::run(*seed, *shape, *of_its_time, GROWN_BOUND + REST);
         let rounds = report.rounds();
         let there: Vec<_> = rounds.iter().filter(|round| comes_to_it(round)).collect();
         let held = report.check(GROWN_BOUND);
@@ -663,4 +751,221 @@ fn a_rebalancer_that_counts_nothing_in_flight_is_caught() {
         named.then_some(()).ok_or_else(why)
     });
     verdict(&runs).expect("the check of the cap names the policy that ignores it");
+}
+
+/// How long after the last fault, or after a node was added or taken out, the cluster that gets a node and
+/// loses one is balanced. The longest of these two phases took 15.2 s on 200 seeds without faults, and this
+/// is a quarter more. The first phase has more to move and a bound of its own ([`cluster::FILLING`]).
+const CLUSTER_BOUND: Duration = Duration::from_secs(19);
+
+/// How many seeds a run with 118 ranges has: 2 at the gate, 5 in CI, 100 before a merge and 1,000 in the
+/// night. One costs as much as dozens of the other runs here (D-040).
+fn cluster_share() -> u64 {
+    match seeds() {
+        few @ 0..=49 => few.div_ceil(10),
+        some @ 50..=999 => some.div_ceil(20),
+        many => many / 10,
+    }
+}
+
+/// The seeds with faults of the first of the two tests that share them, or of the second. The first has them
+/// all, up to 500. In the night each has a half: a job may last two and a half hours, and one machine has work
+/// for about two with the thousand.
+fn cluster_half(second: bool) -> Range<u64> {
+    let all = cluster_share();
+    let first = if all > 500 { all / 2 } else { all };
+    if second { first..all } else { 0..first }
+}
+
+/// The runs of a cluster that gets a node and loses one, with `faults` or without. Each is judged where it
+/// was made, and only the verdict is kept: twenty of these traces would fill a machine.
+fn gets_a_node_and_loses_one(faults: bool, these: Range<u64>) {
+    let count = these.end - these.start;
+    if count == 0 {
+        println!("S no seed of this tier is this test's");
+        return;
+    }
+    let runs = sweep(count, |nth| {
+        let seed = these.start + nth;
+        let correct = RangeVariants::correct();
+        let run = lean(|| cluster::run(seed, faults, correct, CLUSTER_BOUND + REST));
+        println!("{}", run.figures());
+        // Each check is asked once: they cost as much as a small run.
+        let red = |(name, verdict): (_, Result<(), String>)| Some((name, verdict.err()?));
+        let mut red: Vec<(&str, String)> = run.verdicts().into_iter().filter_map(red).collect();
+        if run.uniform {
+            let unbalanced = run.balanced(CLUSTER_BOUND).err();
+            red.extend(unbalanced.map(|why| ("balance", why)));
+        }
+        let differ = run.read_twice(CLUSTER_BOUND).err();
+        red.extend(differ.map(|why| ("balance read twice", why)));
+        let late = (run.phases.iter()).find(|phase| phase.calm > phase.began + cluster::STRUCK);
+        red.extend(late.map(|phase| {
+            (
+                "faults",
+                format!("a phase had them for too long: {phase:?}"),
+            )
+        }));
+        for (name, why) in &red {
+            println!(
+                "R {seed} {name}: {}",
+                why.chars().take(900).collect::<String>()
+            );
+        }
+        if let Some((name, why)) = red.first() {
+            return Err(format!("seed {seed}: {name}: {why}"));
+        }
+        let rests: Vec<_> = (run.phases.iter())
+            .map(cluster::Phase::came_to_rest)
+            .collect();
+        Ok::<_, String>((run.uniform, run.met(), rests))
+    });
+    let judged = |run: &Result<_, String>| run.as_ref().map(|_| ()).map_err(Clone::clone);
+    let judged: Vec<Result<(), String>> = runs.iter().map(judged).collect();
+    verdict(&judged).expect("a cluster gets a node, loses one, and is balanced");
+    // Only a uniform schedule is asked for balance, so a tier without one would have asked nothing.
+    let uniform = runs
+        .iter()
+        .filter(|run| matches!(run, Ok((true, ..))))
+        .count();
+    println!("S balance was asked on {uniform} of {count} seeds, those with a uniform schedule");
+    assert!(uniform > 0, "no seed of {count} has a uniform schedule");
+    let met: Vec<_> = runs.iter().flatten().map(|(_, met, _)| met).collect();
+    let crashes = met.first().map_or(&[][..], |met| &met[..]);
+    for (index, (which, _)) in crashes.iter().enumerate() {
+        let runs = met.iter().filter(|met| met[index].1).count();
+        println!(
+            "S a crash of {which}, with moves open: in {runs} of {} runs",
+            met.len()
+        );
+        if faults {
+            let what = format!("a crash of {which}, with moves open:");
+            at_least(CRASHES_MET[index], runs, met.len(), &what);
+        }
+    }
+    if faults {
+        let rests: Vec<_> = runs
+            .iter()
+            .flatten()
+            .map(|(.., rests)| &rests[..])
+            .collect();
+        comes_to_rest(&rests);
+    }
+}
+
+/// From how many runs on the shares below are asked: before a merge and in the night. Fewer runs say too little
+/// of a share (D-061).
+const SHARES_FROM: usize = 100;
+
+/// In how many of a hundred runs with faults the replicas of each phase are in place while faults still come, at
+/// the least: as five fill, as six fill and as one empties. On the first thousand seeds it was so in every run,
+/// with four faults or more in each phase. [`cluster::WITHIN`] ends before [`cluster::STRUCK`] here, so a phase
+/// that is not in place under its faults is red already, and what this asks is that the phases have faults.
+const UNDER_FAULTS: [usize; 3] = [90, 90, 90];
+
+/// In how many of a hundred runs with faults each crash of [`cluster::Run::met`] strikes while moves are open, at
+/// the least, in its order. On the first thousand seeds it did in 98.6, 88.3, 82.9, 87.2 and 85.9 of a hundred,
+/// and of their eight parts of 125 the leanest had it in 97.6, 81.6, 77.6, 80.8 and 80.0.
+const CRASHES_MET: [usize; 5] = [90, 70, 70, 70, 70];
+
+/// Asks that `what` is so in `floor` of a hundred runs at the least, where there are runs enough to ask.
+fn at_least(floor: usize, count: usize, of: usize, what: &str) {
+    assert!(
+        of < SHARES_FROM || 100 * count >= floor * of,
+        "{what} in {count} of {of} runs, and it should be in {floor} of a hundred at the least"
+    );
+}
+
+/// How the phases of the runs with faults ended. In most runs some phase has its replicas in place while faults
+/// still come, so the rebalancer finishes its work under them, and not only once they have stopped. Where there
+/// are runs enough that is asked of each phase by itself ([`UNDER_FAULTS`]).
+fn comes_to_rest(rests: &[&[Option<(bool, Duration)>]]) {
+    for (index, which) in ["five fill", "six fill", "one empties"].iter().enumerate() {
+        let of = rests.iter().filter_map(|phases| *phases.get(index)?);
+        let (mut under, mut after): (Vec<_>, Vec<_>) = of.partition(|(under, _)| *under);
+        for (how, ended) in [
+            ("under the faults", &mut under),
+            ("after they had stopped", &mut after),
+        ] {
+            ended.sort_unstable();
+            let rest = |at: usize| ended.get(at).map(|(_, rest)| *rest);
+            println!(
+                "S {which}: in place {how} in {} of {} runs, and at rest {:?} after the last fault in the median, {:?} \
+                 at the most",
+                ended.len(),
+                rests.len(),
+                rest(ended.len() / 2),
+                ended.last().map(|(_, rest)| *rest),
+            );
+        }
+        let what = format!("{which}: in place under the faults");
+        at_least(UNDER_FAULTS[index], under.len(), rests.len(), &what);
+    }
+    let some =
+        |phases: &&&[Option<(bool, Duration)>]| phases.iter().flatten().any(|(under, _)| *under);
+    let under = rests.iter().filter(some).count();
+    println!(
+        "S some phase ended under faults in {under} of {} runs",
+        rests.len()
+    );
+    assert!(
+        2 * under > rests.len(),
+        "in {under} of {} runs only was a phase over under faults",
+        rests.len()
+    );
+}
+
+/// With nothing in its way.
+#[test]
+fn a_cluster_gets_a_node_and_loses_one() {
+    gets_a_node_and_loses_one(false, 0..seeds().min(1));
+}
+
+/// With faults from the first move of each phase until its replicas are in place, or for [`cluster::STRUCK`].
+#[test]
+fn a_cluster_gets_a_node_and_loses_one_under_faults() {
+    gets_a_node_and_loses_one(true, cluster_half(false));
+}
+
+/// The same on the other half of the night's seeds. It has none at the other tiers ([`cluster_half`]).
+#[test]
+fn a_cluster_gets_a_node_and_loses_one_under_faults_on_the_other_half() {
+    gets_a_node_and_loses_one(true, cluster_half(true));
+}
+
+/// The two twins of this run, without faults: a rebalancer that evens out replicas and no leaders, and one
+/// that leaves a node that is to go as it is. Neither cluster comes to rest, so the driver stops each run, and
+/// on a uniform schedule the balance check has to say what is wrong. `RebalancerIgnoresQuarantine` is none of
+/// them, for no node loses its store here: the runs of `sim/balance/grown.rs` in which one does catch it.
+#[test]
+fn a_rebalancer_that_ignores_leaders_or_drains_leaves_the_cluster_uneven() {
+    for variant in [
+        RangeVariant::RebalancerIgnoresLeaders,
+        RangeVariant::RebalancerIgnoresDrains,
+    ] {
+        let broken = RangeVariants::of(&[variant]);
+        let runs = sweep(cluster_share().div_ceil(10), |seed| {
+            let run = lean(|| cluster::run(seed, false, broken, CLUSTER_BOUND + REST));
+            let red = |(name, verdict): (_, Result<(), String>)| Some((name, verdict.err()?));
+            let mut red: Vec<(&str, String)> = run.verdicts().into_iter().filter_map(red).collect();
+            let unbalanced = run.balanced(CLUSTER_BOUND).err().filter(|_| run.uniform);
+            red.extend(unbalanced.map(|why| ("balance", why)));
+            for (name, why) in &red {
+                println!(
+                    "B {seed} {variant:?} {name}: {}",
+                    why.chars().take(300).collect::<String>()
+                );
+            }
+            let by = |check| red.iter().any(|(name, _)| *name == check);
+            // The exit's equivalence test (SHARD.md §12): the fold and its second reading name the same
+            // windows and the same first state out of balance on a run that the check is red on.
+            if let Err(why) = run.read_twice(CLUSTER_BOUND) {
+                return Err(format!("seed {seed}, {variant:?}: {why}"));
+            }
+            let caught = by("driver") && (by("balance") || !run.uniform);
+            let missed = || format!("seed {seed}: {variant:?} is named by {red:?}");
+            caught.then_some(()).ok_or_else(missed)
+        });
+        verdict(&runs).expect("the driver and the balance check name the broken rebalancer");
+    }
 }

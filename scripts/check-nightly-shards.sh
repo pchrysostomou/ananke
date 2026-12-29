@@ -3,7 +3,8 @@
 # exist, so a sweep can neither fall out of the nightly nor run in it twice. It fails when
 # a row has an invalid nightly or CI shard, names a binary outside sim/tests, or a test it does
 # not have; when a row appears twice; when a test of sim/tests/*.rs is in no row; when a shard
-# has no row, no job in the workflow or no header with its rows' total; and when a name in the
+# has no row, no job in the workflow or no header with its rows' total; when one of CI's groups
+# has no job in the unoptimized night (D-289); and when a name in the
 # table also names a test outside the table, which the `rest` job's `--skip`, matching by name
 # alone, would then skip. Its arguments go to `cargo test`: the caller names the profile it has
 # just built the tests in (`--profile sweep` in the gate, none in CI's workspace job, D-205), so
@@ -56,6 +57,16 @@ sed -n 's/^[[:space:]]*shard: \[\(.*\)\]$/\1/p' .github/workflows/nightly.yml |
 { numbers "$shards"; echo rest; } | sort > "$work/expected-jobs"
 if ! diff -u "$work/expected-jobs" "$work/nightly-jobs"; then
     echo "check-nightly-shards: the nightly matrix must run each numbered group and rest once" >&2
+    fail=1
+fi
+# The unoptimized night divides the tests as CI does, so its jobs are the table's CI groups and rest.
+# D-289
+sed -n "s/^[[:space:]]*shard: \[\(.*\)\]\$/\1/p" .github/workflows/nightly-dev.yml |
+    tr ',' '\n' | sed -E "s/^[[:space:]]*'([^']+)'[[:space:]]*\$/\1/" |
+    sort > "$work/dev-jobs"
+{ awk -F'\t' '!/^#/ { print $5 }' "$table" | sort -u; echo rest; } | sort > "$work/expected-dev-jobs"
+if ! diff -u "$work/expected-dev-jobs" "$work/dev-jobs"; then
+    echo "check-nightly-shards: the unoptimized night must run each of CI's groups and rest once" >&2
     fail=1
 fi
 

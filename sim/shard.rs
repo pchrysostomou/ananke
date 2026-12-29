@@ -93,6 +93,7 @@ mod changing;
 pub mod merges;
 pub mod moves;
 pub mod reached;
+mod waiting;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -120,7 +121,7 @@ use ananke_shard::invariants::merge::merges as merges_of;
 use ananke_shard::invariants::merge::proposals::proposals;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::{Range, ServerConfig};
+use ananke_shard::server::{READS_OUTSTANDING, Range, ServerConfig};
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
@@ -443,6 +444,21 @@ impl Schedule {
             merges::draw(seed, &mut schedule);
         }
         schedule
+    }
+
+    /// How many reads of one range may wait on a server of this run ([`ServerConfig::reads_outstanding`]):
+    /// as many as D-076 measured for the clients, and every read of a burst beside them
+    /// ([`Load::ReadBurst`]), which sends each once. A leader keeps them all while the link to the only
+    /// follower that could confirm one is cut (D-129). Where more wait than the clients can have in flight,
+    /// [`Report::check`] asks for their answers.
+    // D-289
+    #[must_use]
+    pub fn reads_outstanding(&self) -> usize {
+        let of_a_burst = |action: &Action| match action.load {
+            Load::ReadBurst { count, .. } => usize::try_from(count).expect("small"),
+            Load::Clients | Load::WriteBurst { .. } | Load::StaleCache { .. } => 0,
+        };
+        READS_OUTSTANDING + self.actions.iter().map(of_a_burst).sum::<usize>()
     }
 
     /// The schedule the sweep ran before it merged ranges: [`Schedule::without_moves`] and, on every seed
@@ -820,6 +836,7 @@ pub fn server_config(
         refill_at: REFILL_AT,
         merge_wait: None,
         merge_without: None,
+        reads_outstanding: READS_OUTSTANDING,
         node,
         range_variants,
         rebalance: None,
@@ -2051,6 +2068,22 @@ pub fn run_to_the_end(
     )
 }
 
+/// [`run`] with servers that are held to `reads` waiting reads of a range, whatever the schedule's
+/// bursts send ([`Schedule::reads_outstanding`]): how the sweep ran before it allowed them.
+// D-289
+#[must_use]
+pub fn run_held_to(seed: u64, reads: usize) -> Report {
+    run_watched(
+        seed,
+        Schedule::draw(seed),
+        reads,
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+        Watch::new(Variants::default(), true),
+    )
+}
+
 /// [`run_to_the_end`] on a schedule the caller names (D-131).
 #[must_use]
 pub fn run_to_the_end_with(
@@ -2060,9 +2093,11 @@ pub fn run_to_the_end_with(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
+    let reads = schedule.reads_outstanding();
     run_watched(
         seed,
         schedule,
+        reads,
         variants,
         node_variants,
         range_variants,
@@ -2079,9 +2114,11 @@ pub fn run_with(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
+    let reads = schedule.reads_outstanding();
     run_watched(
         seed,
         schedule,
+        reads,
         variants,
         node_variants,
         range_variants,
@@ -2092,6 +2129,7 @@ pub fn run_with(
 fn run_watched(
     seed: u64,
     schedule: Schedule,
+    reads: usize,
     variants: Variants,
     node_variants: NodeVariants,
     range_variants: RangeVariants,
@@ -2107,6 +2145,8 @@ fn run_watched(
         let mut config = server_config(id, variants, node_variants, range_variants);
         // D-280: a node begins a merge only if it was told how long a coordinator waits.
         config.merge_wait = (!schedule.merges.is_empty()).then_some(WAIT);
+        // D-289: the bursts' reads wait beside the clients'.
+        config.reads_outstanding = reads;
         if schedule.moves.is_empty() {
             config
         } else {
@@ -4718,7 +4758,8 @@ impl Report {
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
     /// meta convergence bound, D-092's retries, a reason for each move without an end and #45's
     /// kinds, then that no server voted after it lost its store
-    /// (`raft::Report::no_vote_after_a_loss`, D-212), and last that every new voter had caught up
+    /// (`raft::Report::no_vote_after_a_loss`, D-212) or held more reads than its clients can have in
+    /// flight with it and did not answer them (D-289), and last that every new voter had caught up
     /// ([`Self::new_voters`]).
     ///
     /// # Errors
@@ -4765,6 +4806,9 @@ impl Report {
             self.meta_converges()?;
             self.retries_take_effect()?;
             self.moves_without_an_end()?;
+            // D-289: the run allows the reads of its bursts too. This keeps what the clients' number says.
+            waiting::are_answered(&self.checked.records, READS_OUTSTANDING)
+                .map_err(|violation| format!("seed {}: {violation}", self.seed))?;
         }
         self.merges_hold()?;
         self.losses_are_named()?;
@@ -7023,6 +7067,41 @@ mod tests {
         let all: usize = kinds.values().sum();
         assert_eq!(kinds.len(), 4, "{kinds:?}");
         assert!(2 * kinds["plain"] > all, "{kinds:?}");
+    }
+
+    /// A run allows every read of its bursts beside the clients', and nothing for any other load.
+    // D-289
+    #[test]
+    fn a_run_allows_the_reads_of_its_bursts_beside_the_clients() {
+        let every = Duration::from_millis(1);
+        let of = |loads: &[Load]| {
+            let mut schedule = Schedule::plain(1);
+            let action = schedule.actions[0];
+            schedule.actions = loads
+                .iter()
+                .map(|&load| Action { load, ..action })
+                .collect();
+            schedule.reads_outstanding() - READS_OUTSTANDING
+        };
+        let burst = |count| Load::ReadBurst {
+            count,
+            every,
+            lead: 3,
+        };
+        let writes = Load::WriteBurst {
+            count: 9,
+            every,
+            lead: 3,
+        };
+        let stale = Load::StaleCache {
+            transfer_after: every,
+            ask_after: every,
+        };
+        assert_eq!(of(&[Load::Clients, writes, stale]), 0);
+        assert_eq!(
+            of(&[burst(14), writes, Load::Clients, burst(13), stale]),
+            27
+        );
     }
 
     #[test]

@@ -598,6 +598,16 @@ fn configured(server: u64, joint: bool) -> TraceEvent {
     }
 }
 
+/// The commit index of a server of range 6 comes to `index`. The last configuration is entry 11.
+fn committed(server: u64, index: u64) -> TraceEvent {
+    TraceEvent::RaftCommit {
+        server,
+        range: 6,
+        term: 1,
+        index,
+    }
+}
+
 fn leads(server: u64, term: u64) -> TraceEvent {
     TraceEvent::RaftLeader {
         server,
@@ -643,7 +653,11 @@ fn a_move_that_a_crash_left_behind_is_judged_by_its_change() {
         term: 1,
     };
     let gone = vec![(9, 2, leads(2, 2))];
-    let done = vec![(9, 1, configured(1, true)), (9, 1, configured(1, false))];
+    let done = vec![
+        (9, 1, configured(1, true)),
+        (9, 1, configured(1, false)),
+        (9, 1, committed(1, 11)),
+    ];
     for end in [done, vec![(9, 1, given_up)], gone] {
         let mut events = left_behind();
         events.extend(end);
@@ -653,6 +667,61 @@ fn a_move_that_a_crash_left_behind_is_judged_by_its_change() {
     let mut goes_on = left_behind();
     goes_on.extend([(0, 2, configured(2, true)), (0, 2, leads(2, 2))]);
     assert_eq!(found_out(&goes_on), IN_TIME);
+}
+
+/// The last configuration ends the change once it is committed, and not before. A leader writes it and
+/// says no more, or crashes, and the next one has the joint entry alone: until that one has ended the
+/// change it is in flight. A commit counts from a server that has the last configuration, and up to it.
+// D-283
+#[test]
+fn a_move_that_a_crash_left_behind_is_over_when_its_last_configuration_is_committed() {
+    let mut written = left_behind();
+    written.extend([(0, 1, configured(1, true)), (0, 1, configured(1, false))]);
+    assert_eq!(found_out(&written), IN_TIME);
+    let said = said_of(&written);
+    assert!(said.contains("the change is still in flight"), "{said}");
+    // Node 2 has the joint entry, or lost what it had after it; node 1 has the last one, and its commit
+    // index is not there yet.
+    let short: [&[TraceEvent]; 4] = [
+        &[committed(1, 10)],
+        &[committed(2, 11)],
+        &[configured(2, true), committed(2, 11)],
+        &[configured(2, false), configured(2, true), committed(2, 11)],
+    ];
+    for short in short {
+        let mut events = written.clone();
+        events.extend(short.iter().map(|event| (0, 2, event.clone())));
+        assert_eq!(found_out(&events), IN_TIME, "{short:?}");
+    }
+    let next = [
+        (0, 1, crashed(1)),
+        (0, 1, TraceEvent::NodeRestarted { node: node(1) }),
+        (0, 2, configured(2, true)),
+        (0, 2, leads(2, 2)),
+    ];
+    let mut never = written.clone();
+    never.extend(next);
+    assert_eq!(found_out(&never), IN_TIME);
+    // The next leader writes it anew and commits it. So does any server that has it.
+    never.extend([(9, 2, configured(2, false)), (9, 2, committed(2, 12))]);
+    assert_eq!(found_out(&never), None);
+    let follows = [(9, 2, configured(2, false)), (9, 2, committed(2, 11))];
+    for over in [&[(9, 1, committed(1, 12))][..], &follows] {
+        let mut events = written.clone();
+        events.extend_from_slice(over);
+        assert_eq!(found_out(&events), None, "{over:?}");
+    }
+    // The rebalancer crashes after the last configuration was written, and before its commit.
+    let mut late = left_behind();
+    let crash = late.pop().expect("the crash comes last");
+    late.extend([
+        (0, 1, configured(1, true)),
+        (0, 1, configured(1, false)),
+        crash,
+    ]);
+    assert_eq!(found_out(&late), IN_TIME);
+    late.insert(5, (0, 1, committed(1, 11)));
+    assert_eq!(found_out(&late), None);
 }
 
 /// A request that no leader had taken is over with the crash. If a leader takes it after all, its
@@ -665,6 +734,30 @@ fn a_request_that_a_crash_left_on_its_way_is_judged_once_it_is_taken() {
     assert_eq!(found_out(&events), None);
     events.push((7_000, 1, taken.2));
     assert_eq!(found_out(&events), IN_TIME);
+}
+
+/// A later office of the same node ends aloud, and is asked for no word on what the crash left behind. A
+/// request that no leader took is over, and a change is judged by its own end as before.
+// D-283
+#[test]
+fn a_later_office_of_the_node_is_not_asked_about_what_a_crash_left_behind() {
+    let again = [
+        TraceEvent::NodeRestarted {
+            node: node(OPERATOR),
+        },
+        office(true),
+        office(false),
+    ];
+    let again = again.map(|event| (0, OPERATOR, event));
+    let mut on_its_way = left_behind();
+    on_its_way.remove(2);
+    on_its_way.extend(again.clone());
+    assert_eq!(found_out(&on_its_way), None);
+    let mut taken = left_behind();
+    taken.extend(again);
+    assert_eq!(found_out(&taken), IN_TIME);
+    let said = said_of(&taken);
+    assert!(said.contains("the change is still in flight"), "{said}");
 }
 
 /// An office that ends aloud says how its moves ended. Of one that it leaves out it is asked for a
@@ -680,6 +773,7 @@ fn an_office_that_ended_aloud_and_an_operator_are_asked_for_a_word() {
         events.extend([
             (0, 1, configured(1, true)),
             (0, 1, configured(1, false)),
+            (0, 1, committed(1, 11)),
             (0, OPERATOR, restarted),
         ]);
     };

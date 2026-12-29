@@ -14,9 +14,10 @@ use ananke_env::sim::{TraceRecord, catch_sim_panic};
 use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
-use ananke_sim::balance::{self, five};
+use ananke_sim::balance::{self, cluster, five, grown, thousand};
 use ananke_sim::cores::schedules;
 use ananke_sim::far_behind::{self, Order};
+use ananke_sim::lean::{Caps, lean};
 use ananke_sim::r#move::collecting::{Leaves, crash_collecting};
 use ananke_sim::r#move::{replaying, retried, silent, superseded};
 use ananke_sim::raft::Cluster;
@@ -35,8 +36,8 @@ use ananke_sim::split::placeholder::{
 };
 use ananke_sim::split::twice::{self, Refuser};
 use ananke_sim::{
-    collection, echo, engine, install, lease, left_out, membership, r#move, quorum, raft, ranges,
-    reseed, reseed_cut_short, shard, split, sweep, wal,
+    collection, echo, engine, install, lease, left_out, membership, merge, r#move, quorum, raft,
+    ranges, reseed, reseed_cut_short, shard, split, sweep, takes, wal,
 };
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
@@ -456,7 +457,7 @@ fn a_seed_of_a_directed_move_or_split_inside_the_driver_gives_the_sequential_tra
     for (disk, lasts) in SLOW_DISKS {
         same_records_inside_the_driver(
             &format!("the split's right half with one copy, on a disk of {disk:?} an operation"),
-            |seed| run_slow_disk(seed, node, disk, lasts).records,
+            |seed| run_slow_disk(seed, range, node, (disk, lasts)).records,
         );
     }
     same_records_inside_the_driver(
@@ -598,6 +599,109 @@ fn a_seed_of_the_rebalancer_inside_the_driver_gives_the_sequential_trace() {
         let run = five::run(seed, afterwards);
         assert!(decided(&run.records), "seed {seed}: no hand-over");
         run.records
+    });
+}
+
+/// The run in which ten ranges on ten nodes become a thousand, up to a million and a half records: ten ranges
+/// are spread and split into a hundred, these are spread, and their own splits have begun. The rest of them is
+/// more of the same, and what comes after them is the run below. The records are compared as they are, for as
+/// text they would take gigabytes, and the messages in them are those of the other runs of the node.
+// SHARD.md §11, env 7; §12, what every stage's exit asks. D-284
+#[test]
+fn a_seed_of_a_cluster_that_splits_its_ranges_inside_the_driver_gives_the_sequential_trace() {
+    let caps = Caps {
+        records: 1_500_000,
+        ..thousand::CAPS
+    };
+    let begun = |seed| {
+        let (range, node) = (RangeVariants::correct(), NodeVariants::correct());
+        let quiet = Duration::ZERO;
+        let run = lean(|| thousand::run_watched(seed, quiet, range, node, caps, |_, _| {}));
+        let stopped = run.stopped.unwrap_or_default();
+        assert!(stopped.contains("1500000"), "seed {seed}: {stopped}");
+        let splits: Vec<usize> = run.parts.iter().map(|part| part.splits).collect();
+        let into_the_second = matches!(splits[..], [10, 0, 90, 0, 100..900]);
+        assert!(into_the_second, "seed {seed}: {splits:?}");
+        run.records
+    };
+    let alone = begun(42);
+    let together = sweep(4, |seed| match 40 + seed {
+        42 => begun(42) == alone,
+        seed => begun(seed) != alone,
+    });
+    assert_eq!(together, [true; 4], "a cluster that splits its ranges");
+}
+
+/// The run in which a cluster gets a node and loses one, with faults, in its form with few ranges: the code
+/// of the whole one, and a quarter of its moves. Its trace is whole, since a lean one has no packet to read.
+// SHARD.md §11, env 7; §12, what every stage's exit asks. D-283
+#[test]
+fn a_seed_of_a_cluster_that_gets_a_node_inside_the_driver_gives_the_sequential_trace() {
+    same_records_inside_the_driver("a cluster that gets a node and loses one", |seed| {
+        let correct = RangeVariants::correct();
+        let run = cluster::run_of(cluster::FEW, seed, true, correct, Duration::from_secs(2));
+        assert_eq!(run.stopped, None, "seed {seed}");
+        assert!(
+            run.faults
+                .iter()
+                .any(|fault| fault.kind == cluster::Kind::Crash)
+        );
+        run.records.to_vec()
+    });
+}
+
+/// A run of a merge with its name.
+type Merge<'a> = (&'a str, &'a (dyn Fn(u64) -> merge::Report + Sync));
+
+/// The runs of a merge, one for each way in which `sim/merge/` starts its cluster, and more where runs
+/// that start alike draw in another way; then one of `sim/balance/grown.rs` and that of `sim/takes.rs`.
+/// Which run stands for which others is in D-285.
+// SHARD.md §11, env 7; §12, what every stage's exit asks.
+#[test]
+fn a_seed_of_a_directed_merge_inside_the_driver_gives_the_sequential_trace() {
+    let correct = RangeVariants::correct();
+    let freeze = merge::crash::Entry::Freeze;
+    let merges: [Merge; 10] = [
+        ("a freeze and an unfreeze, twice", &|seed| {
+            merge::frozen_and_freed_twice(seed, Duration::from_secs(1))
+        }),
+        ("a crash at a freeze", &|seed| {
+            merge::crash::crash_at(seed, freeze).run
+        }),
+        ("a coordinator's merge", &|seed| {
+            merge::coordinated::first_merge(seed).run
+        }),
+        ("a crash at the merge", &|seed| {
+            merge::after::crash_at_the_merge(seed).run
+        }),
+        ("a merge of ranges that are apart", &|seed| {
+            merge::apart::apart(seed, correct).run
+        }),
+        ("a replica that stands still", &|seed| {
+            merge::stalled::stalled(seed, true).run
+        }),
+        ("an abort that is not heard", &|seed| {
+            merge::unheard::unheard(seed, correct).run
+        }),
+        ("an office below the merge", &|seed| {
+            merge::unapplied::unapplied(seed, correct, None).run
+        }),
+        ("a question as the attempt aborts", &|seed| {
+            merge::told::asked_as_it_aborts(seed).run
+        }),
+        ("a late copy", &|seed| {
+            merge::late::late_copy(seed, correct).run
+        }),
+    ];
+    for (name, run) in merges {
+        same_records_inside_the_driver(name, |seed| run(seed).records);
+    }
+    same_records_inside_the_driver("the rebalancer on a grown cluster", |seed| {
+        let shape = grown::Shape::Leader;
+        grown::run(seed, shape, correct, Duration::from_secs(1)).records
+    });
+    same_records_inside_the_driver("one take at a time", |seed| {
+        takes::run(seed, correct).records
     });
 }
 

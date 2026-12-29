@@ -44,21 +44,20 @@ fn splits(records: &[TraceRecord]) -> Vec<Split> {
         if found.iter().any(|split| split.right == *right) {
             continue;
         }
-        let made = records[..known]
-            .iter()
-            .find_map(|record| match record.event {
-                TraceEvent::RangeSplit {
-                    range,
-                    right: of,
-                    index,
-                    ..
-                } if of == *right => Some((range, index)),
-                _ => None,
-            });
-        let Some((parent, index)) = made else {
+        let mut before = records[..known].iter().enumerate();
+        let made = before.find_map(|(nth, record)| match record.event {
+            TraceEvent::RangeSplit {
+                range,
+                right: of,
+                index,
+                ..
+            } if of == *right => Some((nth, range, index)),
+            _ => None,
+        });
+        let Some((nth, parent, index)) = made else {
             continue;
         };
-        let term = records.iter().find_map(|record| match record.event {
+        let applied = records.iter().find_map(|record| match record.event {
             TraceEvent::RaftApply {
                 range,
                 index: at,
@@ -66,6 +65,22 @@ fn splits(records: &[TraceRecord]) -> Vec<Split> {
                 ..
             } if (range, at) == (parent, index) => Some(entry_term),
             _ => None,
+        });
+        // A node traces the apply of a split's entry some milliseconds after the split. Where it
+        // crashed in between and nobody else applied the entry, the term stands in its log alone.
+        let node = records[nth].node.map(|node| u64::from(node.get()));
+        let mut log = records[..nth].iter().rev();
+        let term = applied.or_else(|| {
+            log.find_map(|record| match record.event {
+                TraceEvent::RaftAppend {
+                    server,
+                    range,
+                    index: at,
+                    entry_term,
+                    ..
+                } if (Some(server), range, at) == (node, parent, index) => Some(entry_term),
+                _ => None,
+            })
         });
         found.push(Split {
             parent,

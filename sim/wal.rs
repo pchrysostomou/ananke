@@ -660,6 +660,22 @@ pub fn check_epoch(
             None
         }
     };
+    // The number that the log went on with after its last cut at `stop`, where that cut's sync was lost.
+    // The crash then brought back what the cut had taken, and the log stops there again, before all that
+    // was written since.
+    let behind_a_lost_cut = |stop: &WalStop| -> Option<Seq> {
+        let here = |segment: u64, len: u64| segment == stop.segment && len == stop.offset;
+        let mut cuts = all_syncs.cuts.iter().rev();
+        let &(_, _, lost) = cuts.find(|&&(segment, len, _)| here(segment, len))?;
+        let cut = all_events.iter().rposition(
+            |e| matches!(e, TraceEvent::WalTruncated { segment, len } if here(*segment, *len)),
+        )?;
+        let next = all_events[cut..].iter().find_map(|e| match e {
+            TraceEvent::WalSegmentOpened { first, .. } => Some(*first),
+            _ => None,
+        });
+        next.filter(|_| lost)
+    };
     let mut unrecoverable: Vec<(Seq, Seq, Option<Excuse>)> = Vec::new();
     for skip in recovered.covered_stops {
         let hi = skip.resumed.map_or(u64::MAX, |r| r - 1);
@@ -700,6 +716,12 @@ pub fn check_epoch(
             last_recovered + 1
         };
         unrecoverable.push((from, u64::MAX, explain(&stop, from)));
+        // The open that made the cut can have begun again at a lower number than the segment's own first
+        // record: a fallback had lost the tables that the head of the log was deleted for.
+        // D-282: seed 4318 of the seeks' sweep.
+        if let Some(behind) = behind_a_lost_cut(&stop) {
+            unrecoverable.push((behind, u64::MAX, Some(Excuse::BetrayedCut)));
+        }
     }
     let excused_by = |seq: Seq| recovered.excused.get(&seq).copied();
     let present = |seq: Seq| {
@@ -767,4 +789,82 @@ pub fn check_epoch(
         }
     }
     (Ok(()), excuse)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ananke_env::WalStopReason;
+
+    /// The log is cut at the start of segment 10 and goes on in segment 13 at record 1, below the 164
+    /// that segment 10 began with. A crash brings segment 10 back only where the cut's sync was lost.
+    /// Then the stop there explains why records 1 and 2 are gone. Where the sync was honoured, it does
+    /// not.
+    // D-282
+    #[test]
+    fn what_lies_behind_a_cut_is_excused_only_where_the_cut_s_sync_was_lost() {
+        let dir = Path::new(DIR);
+        let lost = TraceEvent::FsyncLost {
+            path: segment_path(dir, 10),
+        };
+        let cut = TraceEvent::WalTruncated {
+            segment: 10,
+            len: 0,
+        };
+        let opened = |segment, first| TraceEvent::WalSegmentOpened { segment, first };
+        let (old, new) = (opened(10, 164), opened(13, 1));
+        let synced = TraceEvent::WalSynced {
+            segment: 13,
+            first: 1,
+            up_to: 2,
+        };
+        let model = Model {
+            appended: vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+            acked: vec![true, true],
+            ..Model::default()
+        };
+        let segment_first = BTreeMap::from([(10, 164)]);
+        let recovered = |covered_through| Recovered {
+            first_seq: 1,
+            records: &[],
+            stop: Some(WalStop {
+                segment: 10,
+                offset: 0,
+                reason: WalStopReason::BadChecksum,
+            }),
+            head_gap: None,
+            covered_stops: &[],
+            segment_first: &segment_first,
+            covered_through,
+            excused: BTreeMap::new(),
+        };
+        let judged =
+            |events: &[&TraceEvent]| check_epoch(&model, 0, &recovered(0), &[&synced], events, dir);
+        assert_eq!(
+            judged(&[&old, &lost, &cut, &new, &synced]),
+            (Ok(()), Some(Excuse::BetrayedCut))
+        );
+        // The last cut there is the one that counts.
+        for events in [
+            vec![&old, &cut, &new, &synced],
+            vec![&old, &lost, &cut, &cut, &new, &synced],
+        ] {
+            let (verdict, _) = judged(&events);
+            let why = verdict.expect_err("no fault explains the loss");
+            assert!(why.contains("the log stopped at nothing near it"), "{why}");
+        }
+        // Now the log goes on at record 2, and record 1 was on disk at the last open. The lost cut explains
+        // why 2 is gone. It says nothing of 1, which is owed unless a table holds it.
+        let new = opened(13, 2);
+        let synced = TraceEvent::WalSynced {
+            segment: 13,
+            first: 2,
+            up_to: 2,
+        };
+        let events = [&old, &lost, &cut, &new, &synced];
+        let judged = |tables| check_epoch(&model, 1, &recovered(tables), &[&synced], &events, dir);
+        assert_eq!(judged(1), (Ok(()), Some(Excuse::BetrayedCut)));
+        let why = judged(0).0.expect_err("no fault explains the loss of 1");
+        assert!(why.starts_with("record 1 is gone"), "{why}");
+    }
 }

@@ -764,6 +764,21 @@ impl Sim {
         st.record(Some(node), TraceEvent::DiskDelaySet { node, min, max });
     }
 
+    /// Gives the network the faults `net` from now on. A message that is under way keeps what it was given
+    /// when it was sent.
+    ///
+    /// # Panics
+    ///
+    /// If the least delay is more than the most.
+    // D-284: a run whose later part has faults that its first part has not.
+    pub fn set_net(&mut self, net: NetFaults) {
+        assert!(
+            net.delay_min <= net.delay_max,
+            "the least delay must not exceed the most"
+        );
+        self.shared.lock().config.net = net;
+    }
+
     /// Marks `node` as starting again after a crash: records `NodeRestarted`. Spawning
     /// the node's tasks on `sim.env(node)` afterwards is the restart itself; what the
     /// tasks find on disk is what survived the crash.
@@ -886,6 +901,15 @@ impl Sim {
     pub fn whole_trace_len(&self) -> usize {
         let st = self.shared.lock();
         st.trace.len() + st.polls_left_out
+    }
+
+    /// The bytes of memory that the trace takes so far: its records, and what it keeps of each
+    /// message ([`Payload::kept`]). The few short lists and keys that other events hold beside
+    /// their record are not counted.
+    #[must_use]
+    pub fn trace_bytes(&self) -> usize {
+        let st = self.shared.lock();
+        st.trace.len() * size_of::<TraceRecord>() + st.payloads_kept
     }
 
     /// A copy of the records from `from` on, and nothing before them: what a

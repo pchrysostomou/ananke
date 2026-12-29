@@ -13,14 +13,17 @@
 //! - In [`left_out`] the leader that is taking the server in crashes while the server stands still. The change
 //!   goes with that leader's office, and nobody asks for it again. So no snapshot comes, and the server's node
 //!   has to delete the replica (§7, step 5).
-// D-276
+//! - In [`never_fed`] no snapshot can come: to the server's node nothing proves that the right range has ended
+//!   (`EndedRangeStandsInTheWay`), so its old replica refuses each one. This is the run that breaks the bound
+//!   on a stall (§8).
+// D-276, D-285
 
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ClientOp, Instant, NodeId, TraceEvent};
 use ananke_raft::apply::Command;
-use ananke_shard::invariants::LEFT_OUT_BOUND;
+use ananke_shard::invariants::{LEFT_OUT_BOUND, STALL_BOUND};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use bytes::Bytes;
 
@@ -165,6 +168,24 @@ pub fn left_out(seed: u64) -> LeftOut {
         run: pair.end(),
         took: gone.map(|at| at.duration_since(crashed)),
     }
+}
+
+/// The server stands still at the merge, and its old right range refuses every snapshot that would end this.
+/// Nothing is cut off after that and no node crashes. The run, which is over a second behind the bound on a
+/// stall, and when the server first said that it stands still.
+// D-285
+#[must_use]
+pub fn never_fed(seed: u64) -> (Report, Instant) {
+    let variants = RangeVariants::of(&[RangeVariant::EndedRangeStandsInTheWay]);
+    let (mut pair, server, _) = moved_out(seed, variants);
+    let node = pair.cluster.node(server).0;
+    let from = pair.cluster.sim.trace_len();
+    pair.begins_to_take_in();
+    let stood = pair.until(from, "the stall at the merge", |record| {
+        stalls(record, node)
+    });
+    pair.run_for(STALL_BOUND + Duration::from_secs(1));
+    (pair.end(), stood)
 }
 
 fn run(seed: u64, variants: RangeVariants, cuts_the_leader: bool) -> Whole {
