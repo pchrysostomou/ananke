@@ -153,15 +153,18 @@ impl Cluster {
     /// Reads every key from the nodes `ids`. If it is one node, it gets the lead first, since only a leader
     /// answers a read.
     fn read_all(&self, ids: &[usize]) {
+        let mut lead = ids.len() == 1;
         for (key, values) in &self.keys {
             let mut has = None;
             wait(&format!("{key} is read from {ids:?}"), || {
-                if let [only] = ids {
-                    self.hand_over(*only);
+                if lead {
+                    self.hand_over(ids[0]);
                 }
                 let (code, out) = end(begin(&self.named(ids), &["--timeout", "2", "get", key]));
                 has = (code == DONE).then(|| out.trim_end().to_owned());
                 assert!([DONE, NO_VALUE, NOT_DONE].contains(&code), "{code}: {out}");
+                // It may have lost the lead since the last key, or not have it yet.
+                lead = code == NOT_DONE && ids.len() == 1;
                 code != NOT_DONE
             });
             assert!(

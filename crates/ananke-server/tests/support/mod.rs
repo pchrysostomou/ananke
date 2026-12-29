@@ -73,7 +73,7 @@ pub fn wait(what: &str, mut done: impl FnMut() -> bool) {
     let end = clock.now() + Duration::from_secs(60);
     while !done() {
         assert!(clock.now() < end, "{what}: not within a minute");
-        RealEnv::run(|env| async move { env.clock().sleep(Duration::from_millis(20)).await });
+        RealEnv::run(|env| async move { env.clock().sleep(Duration::from_millis(5)).await });
     }
 }
 
