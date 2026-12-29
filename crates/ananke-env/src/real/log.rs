@@ -1,8 +1,11 @@
 //! The log of a program: one line for each event, on the standard error output (D-299).
 //!
 //! A line has the time in UTC, a level and a text. [`start_log`] shows what the crates of this workspace
-//! say through `tracing`, the trace among it, and [`say`] writes the program's own lines. A line that
-//! cannot be written is lost: a node does not end because nobody reads its log.
+//! say through `tracing`, the trace among it, and [`say`] writes the program's own lines. Where the output
+//! is closed or its disk is full a line is lost, and the program goes on. Where it is a pipe that is full,
+//! the thread that writes stands until somebody reads: a node stands with it, and the others elect another
+//! leader. The watch never writes itself ([`Watch`](super::Watch)), so it still ends the process where a call
+//! to the disk hangs.
 
 use std::fmt::{self, Write as _};
 use std::io::Write as _;

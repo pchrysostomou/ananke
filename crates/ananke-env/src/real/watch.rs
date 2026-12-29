@@ -11,13 +11,19 @@
 //! **A call's age is counted in time that the watch has seen pass.** It looks every few milliseconds, and
 //! what is between two looks counts as two of its pauses at most. So a process that was stopped for a minute,
 //! or a machine that slept, does not take a healthy call for one that hangs.
+//!
+//! **The watch waits for nobody.** The log can stand on the disk that hangs, or go into a pipe that nobody
+//! reads, and then whoever writes a line stands too. So a third thread writes what the watch has to say. It
+//! is there from the start: at the end the system may have no thread left to give.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
@@ -28,8 +34,14 @@ use tracing::Level;
 use super::{emit, say};
 use crate::TraceEvent;
 
-/// How long the watch waits for its last line to be written. The log can stand on the disk that hangs.
+/// How long the watch waits for its last line to be written.
 const LAST_LINE: Duration = Duration::from_secs(1);
+
+/// How many lines of the watch can wait for the thread that writes them. One more is lost.
+const LINES: usize = 16;
+
+/// Writes a line of the watch.
+type Line = Box<dyn FnOnce() + Send>;
 
 /// How many times [`Watch::step`] a step lasts before the watch says so while it goes on. Of a shorter one
 /// the thread itself says how long it was, when it has ended.
@@ -106,8 +118,13 @@ fn nanos(time: Duration) -> u64 {
 }
 
 impl Watcher {
-    /// Starts the second thread. It ends soon after the [`Over`] is dropped.
-    pub(super) fn start(watch: Watch) -> (Arc<Self>, Over) {
+    /// Starts the watch's thread and the one that writes its lines. They end soon after the [`Over`] is
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// The system gives no thread.
+    pub(super) fn start(watch: Watch) -> io::Result<(Arc<Self>, Over)> {
         let watcher = Arc::new(Self {
             watch,
             seen: AtomicU64::new(0),
@@ -115,12 +132,12 @@ impl Watcher {
             step: Mutex::default(),
             over: AtomicBool::new(false),
         });
+        let thread = |name: &str| std::thread::Builder::new().name(name.to_owned());
+        let (tells, lines) = mpsc::sync_channel::<Line>(LINES);
+        thread("watch-lines").spawn(move || lines.iter().for_each(|write| write()))?;
         let looks = watcher.clone();
-        std::thread::Builder::new()
-            .name("watch".to_owned())
-            .spawn(move || looks.run())
-            .expect("failed to start the watch's thread");
-        (watcher.clone(), Over(watcher))
+        thread("watch").spawn(move || looks.run(&tells))?;
+        Ok((watcher.clone(), Over(watcher)))
     }
 
     /// How long the watch waits between two looks.
@@ -130,7 +147,7 @@ impl Watcher {
             .max(Duration::from_millis(1))
     }
 
-    fn run(&self) {
+    fn run(&self, tells: &SyncSender<Line>) {
         let pause = self.pause();
         let mut last = Instant::now();
         while !self.over.load(Ordering::Relaxed) {
@@ -140,10 +157,10 @@ impl Watcher {
             last = now;
             let seen = self.seen.fetch_add(passed, Ordering::Relaxed) + passed;
             if let Some((what, path, open)) = self.hangs(seen) {
-                self.end(what, &path, open);
+                self.end(tells, what, &path, open);
             }
             if let Some(event) = self.stands(now) {
-                emit(event);
+                let _ = tells.try_send(Box::new(move || emit(event)));
             }
         }
     }
@@ -190,10 +207,10 @@ impl Watcher {
 
     /// Ends the process. No other thread of it runs on, also where the kernel keeps the one that is in the
     /// call until the disk answers.
-    fn end(&self, what: &'static str, path: &Path, open: Duration) -> ! {
+    fn end(&self, tells: &SyncSender<Line>, what: &'static str, path: &Path, open: Duration) -> ! {
         let (written, waits) = mpsc::channel();
         let path = path.display().to_string();
-        std::thread::spawn(move || {
+        let last = move || {
             let ms = open.as_millis();
             say(
                 Level::ERROR,
@@ -207,7 +224,9 @@ impl Watcher {
                 nanos: nanos(open),
             });
             let _ = written.send(());
-        });
+        };
+        let _ = tells.try_send(Box::new(last));
+        // Where the line is lost, `written` goes with it and nothing is waited for.
         let _ = waits.recv_timeout(LAST_LINE);
         std::process::exit(self.watch.exit_code)
     }

@@ -2,9 +2,10 @@
 
 mod support;
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use ananke_env::{Environment, File, FileSystem, Lock, OpenOptions, RealEnv};
 use ananke_raft::apply::{Command as Asked, Outcome, SplitRefusal};
@@ -73,16 +74,28 @@ impl Node {
         read(&self.at("log"))
     }
 
+    /// Runs `line` in a shell, where the program is `$0` and the node's file `$1`: its exit code and what it
+    /// said. It has to end.
+    fn runs(&self, line: &str) -> (Option<i32>, String) {
+        let child = Command::new("sh")
+            .args(["-c", line, env!("CARGO_BIN_EXE_ananke-server")])
+            .arg(self.at("node.toml"))
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = Running(child.expect("started"));
+        let code = end(&mut child);
+        let mut said = String::new();
+        let errors = child.0.stderr.as_mut().expect("a pipe");
+        errors.read_to_string(&mut said).expect("a text");
+        (code, said)
+    }
+
     /// Starts the node, which has to end: its exit code and the last line of the log.
     fn ends(&self) -> (Option<i32>, String) {
-        let mut child = start(self.dir.path());
-        let mut code = None;
-        wait("the end of the node", || {
-            code = child.0.try_wait().expect("a child");
-            code.is_some()
-        });
+        let code = end(&mut start(self.dir.path()));
         let last = self.log().lines().last().unwrap_or_default().to_owned();
-        (code.and_then(|code| code.code()), last)
+        (code, last)
     }
 
     fn has_to_end_with(&self, code: i32, says: &[&str]) {
@@ -92,6 +105,16 @@ impl Node {
             assert!(last.contains(part), "{part:?} is not in {last:?}");
         }
     }
+}
+
+/// The exit code of a process that has to end.
+fn end(child: &mut Running) -> Option<i32> {
+    let mut code = None;
+    wait("the end of the node", || {
+        code = child.0.try_wait().expect("a child");
+        code.is_some()
+    });
+    code.and_then(|code| code.code())
 }
 
 fn size(path: &Path) -> u64 {
@@ -207,6 +230,16 @@ fn a_disk_that_hangs_ends_the_node() {
     assert!(pipe.expect("mkfifo").success());
     node.file("disk_call_s = 1", &node.ports);
     node.has_to_end_with(22, &["ERROR", "has not returned for", "data/LOCK"]);
+}
+
+/// The process may have one thread, which it has.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_node_does_not_start_without_the_watch_over_its_disk() {
+    let node = Node::new();
+    let (code, said) = node.runs("exec prlimit --nproc=1 \"$0\" node --config \"$1\"");
+    assert_eq!(code, Some(23), "{said}");
+    assert!(said.contains("no thread for the watch"), "{said}");
 }
 
 /// A node alone has no leader, so a write that is not too large gets another answer.

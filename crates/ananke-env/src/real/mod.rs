@@ -19,7 +19,7 @@ mod rng;
 mod watch;
 
 use std::future::Future;
-use std::io::Write;
+use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -98,35 +98,39 @@ impl RealEnv {
     ///
     /// A second thread watches, and does nothing else. It ends the process, with the exit code of `watch`
     /// and a line on the standard error output, where a call to the disk has not returned in time. A step
-    /// that holds the one thread for long is traced ([`TraceEvent::LongStep`]).
+    /// that holds the one thread for long is traced ([`TraceEvent::LongStep`]). A third one writes the lines of
+    /// the second, which must not stand where the log does.
     ///
     /// Tasks that still run when `f` has ended are cancelled. Calls to the disk that are open then are not
     /// waited for, as they are by [`run`](Self::run): one that hangs would keep the program for good. What
     /// they were to write is written or not, as after a kill.
     ///
+    /// # Errors
+    ///
+    /// The system gives no thread for the watch, or the runtime cannot be built. Nothing of `f` has run then.
+    ///
     /// # Panics
     ///
-    /// If called from inside a tokio runtime, or if the runtime or the second thread cannot be started.
+    /// If called from inside a tokio runtime.
     // D-298
-    pub fn run_on_one_thread<F, Fut>(watch: Watch, f: F) -> Fut::Output
+    pub fn run_on_one_thread<F, Fut>(watch: Watch, f: F) -> io::Result<Fut::Output>
     where
         F: FnOnce(RealEnv) -> Fut,
         Fut: Future,
     {
         // Before the runtime, so that it is dropped after it: a panic in `f` drops the runtime, which waits
         // for the open calls, and then the watch has to go on.
-        let (watcher, _over) = Watcher::start(watch);
+        let (watcher, _over) = Watcher::start(watch)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .expect("failed to build tokio runtime");
+            .build()?;
         let env = RealEnv::on(Runs {
             handle: runtime.handle().clone(),
             watcher: Some(watcher.clone()),
         });
         let output = runtime.block_on(watched(Some(watcher), "main", f(env)));
         runtime.shutdown_background();
-        output
+        Ok(output)
     }
 
     /// Wraps an existing runtime handle. The runtime must have its time driver enabled.

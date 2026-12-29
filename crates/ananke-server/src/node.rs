@@ -60,14 +60,15 @@ pub fn run(path: &Path) -> ExitCode {
     let text = RealEnv::run_on_one_thread(first, |env| read(env, path.to_path_buf()));
     let in_file = |what: String| (Exit::File, format!("{}: {what}", path.display()));
     let file = text
-        .map_err(|error| in_file(error.to_string()))
+        .map_err(no_watch)
+        .and_then(|text| text.map_err(|error| in_file(error.to_string())))
         .and_then(|text| file::read(&text).map_err(|wrong| in_file(wrong.to_string())));
     let (exit, reason) = match file {
         Err(ended) => ended,
         Ok(file) => {
             start_log(file.log);
             let watch = watch(file.disk_call_s, file.long_step_ms);
-            RealEnv::run_on_one_thread(watch, |env| node(env, file))
+            RealEnv::run_on_one_thread(watch, |env| node(env, file)).unwrap_or_else(no_watch)
         }
     };
     let code = exit as u8;
@@ -76,6 +77,12 @@ pub fn run(path: &Path) -> ExitCode {
         &format!("this node ends with exit code {code}: {reason}"),
     );
     ExitCode::from(code)
+}
+
+/// A node does not run without the watch over its disk.
+fn no_watch(error: io::Error) -> Ended {
+    let reason = format!("the system gives no thread for the watch over the disk: {error}");
+    (Exit::Other, reason)
 }
 
 /// The text of the file at `path`.
