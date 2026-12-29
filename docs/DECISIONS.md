@@ -52621,4 +52621,143 @@ says so.
 
 ---
 
-_Next entry: D-283. Add one before implementing anything not covered above._
+## D-283 — A cluster of 118 ranges gets a node and loses one while faults strike, and it is even again each time (SPEC §4, SHARD.md §7, §8, §12, Q9, Q30, Q31, Q39, Q42; Stage E, X1; after D-242, D-257, D-264, D-265, D-269 and D-277; decided under the owner's delegation)
+
+**Question.** SPEC §4 asks for a cluster that stays balanced after a node is added and after one is removed. The runs of
+`sim/balance.rs` had at most sixty ranges, a node that joins or goes with one thing in its way, and a whole trace in
+memory. No run let faults come all the time while a cluster of a real size is filled, gets a node and loses one.
+
+**The run** (`sim/balance/cluster.rs`). 118 user ranges and the two system ranges, three replicas each, stand on nodes 1
+to 3; nodes 4 and 5 are registered and hold nothing. Three clients read and write all the time. The rebalancers begin a
+round each 100 ms, four moves at once in the cluster and two for a node. The run has three phases, and each is over when
+the cluster rests, which is when replicas and leaders are even, no move is open and nothing has moved for 1.5 s:
+1. *Five fill.* 360 replicas come to stand 72 on each of five nodes: 144 move.
+2. *Six fill.* A sixth node is started and registered, and each has 60: 60 move, all to one node.
+3. *One empties.* An operator takes out node 4, 5 or 6 in turn with the seeds, never a bootstrap node (Q9). It is
+   emptied and then stopped for good, and each of the five that stay has 72 again.
+
+**The faults.** Messages are lost, doubled and late, and a quarter of the seeds has one slow clock. Every 0.5 to 2.5 s a
+node crashes for 0.1 to 0.4 s, or is cut off from everybody for 0.15 to 0.6 s. A crash strikes the node whose rebalancer
+is at work, the node that the phase is about, or any one. The faults come until the replicas of the phase are in place
+for the first time. A correct cluster can miss any bound on a stretch that has faults without end, for each of them can
+throw it back; so every phase has a last fault, as every other run here has a last heal, and the cluster has to come to
+rest within a bound after it. Where the replicas are not in place 90 s after a phase began the faults stop all the same
+(`STRUCK`). At this size a phase is held to less than that, and the run is red before; the rule is for the same phases
+with a thousand ranges, which are given longer.
+
+**What it is asked.** Every check of the Raft scenarios and of the range layer but the timer check (Q39),
+linearizability, the re-add window, that no move and no change hangs at the end, and that the node that went holds
+nothing. The **balance check** (§8, D-242) is asked on each seed with a uniform schedule, and both of its windows, after
+the sixth node and after the one that goes, have to have opened: the driver keeps 20 s calm for each. Its fold is held
+against a second reading of the whole trace (`sim/balance/reread.rs`) on every seed, right and broken. The **cap** is
+asked for the cluster (four) and for the node that receives (two). Up to four moves went off one node at once, and no
+rule says anything of that.
+
+**Measured on the first thousand seeds with faults**
+([52275875862](https://github.com/pchrysostomou/ananke/actions/runs/52275875862),
+[52280304625](https://github.com/pchrysostomou/ananke/actions/runs/52280304625)) **and on 200 without**
+([52280330876](https://github.com/pchrysostomou/ananke/actions/runs/52280330876)), in seconds of the cluster, least,
+median and longest:
+
+| | in place | at rest | from the last fault to rest |
+|---|---|---|---|
+| five fill | 27.4, 37.2, **57.3** | 31.0, 42.3, **62.5** | 3.3, 5.8, **9.6** |
+| six fill | 17.2, 21.7, **31.4** | 20.0, 26.1, **36.0** | 2.6, 5.1, **8.2** |
+| one empties | 11.7, 17.3, **26.5** | 15.4, 22.2, **32.1** | 1.9, 5.6, **13.4** |
+| five fill, no faults | 16.8, 19.1, **20.4** | 18.3, 20.7, **22.0** | |
+| six fill, no faults | 10.3, 10.7, **11.3** | 11.8, 12.3, **12.9** | |
+| one empties, no faults | 8.1, 9.6, **13.1** | 10.3, 11.7, **15.2** | |
+
+So the bounds, each a quarter above the longest: a phase takes 79 s at the most (`WITHIN`) and 17 s from its last fault
+to rest (`CALM`); without faults the first filling takes 28 s (`FILLING`); the cluster is even 19 s after a change or a
+fault (`CLUSTER_BOUND`); a lean trace has 7 million records at the most, its polls among them (`RECORDS`). A run that
+passes one of them is red. These runs were made while `CLUSTER_BOUND` was still 31 s, so their last phase began 12 s
+later than it does now. With the bounds as they stand 200 seeds without faults are green
+([52296613041](https://github.com/pchrysostomou/ananke/actions/runs/52296613041)). Their first two phases are the same
+to the millisecond, and the last one is at rest after 14.7 s at the most. On the tree joined with D-277 to D-281 the thousand
+seeds with faults were run once more, and all are green
+([52301963126](https://github.com/pchrysostomou/ananke/actions/runs/52301963126)): the longest phase was at rest after
+59.5 s, and none later than 12.9 s after its last fault.
+
+**The shares.** On each of the thousand seeds every phase had four faults or more, and its replicas in place while they
+still came. A crash with moves open struck the node whose rebalancer is at work in 98.6, 88.3 and 82.9 of a hundred
+runs, in the three phases, the node that has joined in 87.2 and the one that is to go in 85.9. From a hundred runs on,
+before a merge and in the night, the test asks for 90 of a hundred for each phase, and for 90, 70, 70, 70 and 70 for the
+crashes. With today's code a hundred runs miss the closest of these about once in two thousand draws, and a thousand
+practically never.
+
+**What the run found.**
+- *A node that was being filled stayed away for up to 26 s after a crash.* Its store read every table for each range at
+  the start, and installs left tables on level 0 that nothing merged (ananke#438, ananke#441, both mended in entries of
+  their own). While it was silent the rebalancer began no move, as D-257 has it for a silent node, and a phase stood
+  still for up to 200 s. Now it answers 0.63 s after its restart in the median and 6.2 s at the most, of 478 restarts on
+  a hundred seeds ([52275847100](https://github.com/pchrysostomou/ananke/actions/runs/52275847100)), and the longest
+  stretch in which replicas are out of place and no move begins is 7 s: four crashes, one after the other, in which no
+  office lasted.
+- *The bound on a move blamed the wrong office.* A move that a crash leaves behind has nobody who says how it ended. The
+  check counted it until its change was in the log, and asked a later office of the same node about it. It now counts
+  until the last configuration of the change is committed, on a server that has it, and asks a later office of that node
+  nothing about the move; the change is judged as before. Each of the thousand seeds has 4 to 55 such moves.
+- *A bound closed the window that it was for.* For the first filling the balance check takes the instant `CLUSTER_BOUND`
+  before the end of `FILLING` as a change. Once the store was mended the sixth node came before that instant, which then
+  ended this node's window before it opened, on each of the 100 seeds without faults that have a uniform schedule
+  (52280330876). The instant is now no later than the begin of the second phase.
+- *The reader of answers cost more than the run.* `sim/answers.rs` kept what waits for check 13 in one list for the
+  whole cluster, and with moves always open the list only grew: 49 of 51 s of the checks of one seed. It now stands by
+  node and range. The old reader is the tests' second reading (3,643 runs, the same answers at the same records).
+- *A check took a right move for a replica that goes back.* On one of a thousand seeds of `CrashAndStill`, 543, range 3 goes
+  from node 2 to node 5 just before node 3 crashes, and back 13 s later
+  ([52297908730](https://github.com/pchrysostomou/ananke/actions/runs/52297908730)). Node 3 had been away for 10 s, and the
+  others had been evened out without it. It came back with all its replicas: it had 40 at that moment and the others 34 to
+  36. The leaders that could have sent one from it to node 2 were full. So the policy took the next pair that had a move, 5
+  and 2, and the lowest range that could go was one that had come from 2. The move began with the voters in force.
+  `Grown::went_back` now names no pair of moves between which a third node came back after 10 s, as it names none across a
+  drain or a lost store (D-277). A pair of that node's own it names as before, and on either side of that moment it asks what
+  it asked. The policy could have spared this move: node 5 had just its share, and
+  was given another replica half a second later.
+
+**The two broken rebalancers**, without faults. `RebalancerIgnoresLeaders` gives the new nodes their replicas and no
+lead, so its first phase never comes to rest. `RebalancerIgnoresDrains` leaves the node that is to go its replicas, so
+its last one never does. The driver says so on each of ten seeds of either, and the balance check on the six of them
+with a uniform schedule. `RebalancerIgnoresTheCap` is caught at this size by nothing here, but on the shape
+`CrashAndStill` (`sim/tests/left_behind.rs`), where a crash leaves changes behind that the next office finds; and a lost
+store has its own runs (D-277).
+
+**Q42's figures.** Without faults a run has 144, 60 and 60 to 67 moves in its phases, and none of the 53,330 on 200
+seeds was given up. With faults it has 154, 62 and 69 in the median and 173, 71 and 84 at the most. Of these, 8.1 % were
+given up, a quarter of a phase's at the most, and of 8.5 % nobody said how they ended, since the rebalancer's node
+crashed. Read one by one on seeds 0 to 19
+([52297307768](https://github.com/pchrysostomou/ananke/actions/runs/52297307768)), 396 of 460 were given up before the
+patience ended, 302 of these with a fault at one of the move's two nodes or at the rebalancer's, and 64 at its end. The
+changes of 293 were done all the same. In 56 cases the same move began again, and four of those were given up once more,
+so nothing goes round and round.
+- *Two moves for a node* is what fills the sixth: 60 replicas in 10.7 s, so 0.4 s for a move with two at once. D-265
+  measured it against no limit.
+- *Four moves in all* (Q30): each run reaches it and none passes it. In the first phase two nodes with two each make the
+  same four, so it is the last phase, where five nodes receive, that it limits most. A larger number is not measured.
+- *The patience* of 2 s: without faults no move runs out of it any more. Before the store was mended 11 did on two
+  seeds, and each was done at most 2.3 s later (52252501098).
+- *The leaders' share*, one hand-over in a step: without faults the cluster is at rest 1.6, 1.6 and 2.1 s after the last
+  replica is in place, by the medians, and 1.5 s of that is the stillness that rest asks for.
+
+Four in all, the patience and one hand-over are still the starting guess: the run shows that they work, and not that
+they are the best.
+
+**Tiers** (Q30's exception to the common rule, D-040). A seed with faults takes 26.6 s in the median and 37.0 s at the
+most to run, with four at once on one of GitHub's machines (four cores, 16 GB), and 2.4 s to judge, 3.7 at the most; the
+four need 3.8 GB. That is as much as dozens of the other runs of `sim/balance.rs`, so there are 2 seeds with faults at
+the gate, 5 in CI, 100 before a merge and 1,000 in the night, which are some two hours of one such machine; one seed
+without faults in each; and a tenth of the seeds with faults for each of the two broken ones, at least one. A form with
+28 ranges is in the determinism test.
+
+**Not chosen.** A smaller cluster at more seeds: what is seen here comes from many moves at once and long phases. A
+bound on a phase whose faults have no end. Balance asked while faults come: it is even in no such window (D-242).
+
+**Not covered.** A store that is lost while faults come at this size (D-277 has it without other faults). A fault that
+lasts longer than 0.6 s, or two nodes that are away at once. The other end of D-265's rule of two, the leader that
+sends: the cap asks for the one that receives. A thousand ranges (Q30's figure): that is the next run, which has the
+same phases. How many moves a cluster of another size should have at once.
+
+---
+
+_Next entry: D-284. Add one before implementing anything not covered above._

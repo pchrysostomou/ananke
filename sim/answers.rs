@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, MessageId, NodeId, Payload, TraceEvent};
+use ananke_env::{Instant, MessageId, Payload, TraceEvent};
 use ananke_raft::invariants::{Answer, Checker, Traced};
 use ananke_raft::message::Frame;
 use ananke_raft::node::SINGLE_GROUP;
@@ -89,12 +89,35 @@ impl Sent {
 
 /// An answer at a leader's node, which may not have stepped on it yet.
 struct Waiting {
-    to: NodeId,
     answer: Answer,
     /// When it was delivered.
     at: Instant,
     /// From when on the leader must have taken it in.
     due: Instant,
+}
+
+/// The answers that wait at one node about one range, in the order in which they came. An answer asks
+/// after those before it, and in a run in which some change is always open they are all kept: with one
+/// list for the whole cluster, each answer walked over those of every range (D-283).
+#[derive(Default)]
+struct Queue {
+    waiting: Vec<Waiting>,
+    /// How many of them say that their server has no store. Only these can be overtaken
+    /// ([`Judge::arrived`]).
+    no_store: usize,
+}
+
+impl Queue {
+    /// Keeps those that `keep` wants.
+    fn retain(&mut self, keep: impl Fn(&Waiting) -> bool) {
+        self.waiting.retain(keep);
+        self.count();
+    }
+
+    fn count(&mut self) {
+        let none = |one: &&Waiting| one.answer.incarnation == 0;
+        self.no_store = self.waiting.iter().filter(none).count();
+    }
 }
 
 /// A checker that asks check 13, and what it needs to know of the messages of a run. It is fed
@@ -107,9 +130,10 @@ pub struct Judge {
     /// here until its leader takes another: an answer that is on its way comes in that one.
     changing: BTreeMap<(u64, u64), Vec<u64>>,
     sent: BTreeMap<MessageId, Sent>,
-    waiting: Vec<Waiting>,
+    /// The answers that wait, by the node that they reached and their range.
+    waiting: BTreeMap<(u64, u64), Queue>,
     /// The nodes that stand still, each since when.
-    paused: BTreeMap<NodeId, Instant>,
+    paused: BTreeMap<u64, Instant>,
 }
 
 impl Judge {
@@ -120,7 +144,7 @@ impl Judge {
             checker: checker.with_deliveries(),
             changing: BTreeMap::new(),
             sent: BTreeMap::new(),
-            waiting: Vec::new(),
+            waiting: BTreeMap::new(),
             paused: BTreeMap::new(),
         }
     }
@@ -158,8 +182,7 @@ impl Judge {
                 // The same request again leaves the change as it is (D-029).
                 let last = self.changing.insert(leader, voters.clone());
                 if last.as_ref() != Some(voters) {
-                    self.waiting
-                        .retain(|one| (u64::from(one.to.get()), one.answer.group) != leader);
+                    self.waiting.remove(&leader);
                 }
             }
             // The joint entry is what the check asks about, and a leader that traces a term
@@ -185,8 +208,8 @@ impl Judge {
                 }
             }
             TraceEvent::MessageDelivered { id, .. } => {
-                if let (Some(to), Some(sent)) = (record.node, self.sent.get(id))
-                    && sent.named.is_none_or(|named| named == u64::from(to.get()))
+                if let (Some(to), Some(sent)) = (node, self.sent.get(id))
+                    && sent.named.is_none_or(|named| named == to)
                 {
                     for answer in sent.answers.clone() {
                         self.arrived(to, answer, record.at);
@@ -197,23 +220,26 @@ impl Judge {
                 server,
                 range,
                 kind: "append-entries-response",
-            } => self
-                .waiting
-                .retain(|one| (u64::from(one.to.get()), one.answer.group) != (*server, *range)),
+            } => {
+                self.waiting.remove(&(*server, *range));
+            }
             TraceEvent::NodePaused { node } => {
-                self.paused.insert(*node, record.at);
+                self.paused.insert(u64::from(node.get()), record.at);
             }
             TraceEvent::NodeResumed { node } => {
-                if let Some(since) = self.paused.remove(node) {
-                    let still = |one: &&mut Waiting| one.to == *node && one.due > since;
-                    for one in self.waiting.iter_mut().filter(still) {
+                let node = u64::from(node.get());
+                if let Some(since) = self.paused.remove(&node) {
+                    let queues = self.waiting.range_mut((node, 0)..=(node, u64::MAX));
+                    let waiting = queues.flat_map(|(_, queue)| &mut queue.waiting);
+                    for one in waiting.filter(|one| one.due > since) {
                         one.due += record.at - one.at.max(since);
                     }
                 }
             }
             TraceEvent::NodeCrashed { node } => {
-                self.paused.remove(node);
-                self.waiting.retain(|one| one.to != *node);
+                let node = u64::from(node.get());
+                self.paused.remove(&node);
+                self.waiting.retain(|(to, _), _| *to != node);
             }
             _ => {}
         }
@@ -221,36 +247,33 @@ impl Judge {
 
     /// An answer reaches the node `to`. One that says that its server has no store can come late,
     /// so it says nothing once a store of that server has answered behind it.
-    fn arrived(&mut self, to: NodeId, answer: Answer, at: Instant) {
-        if answer.incarnation != 0 {
+    fn arrived(&mut self, to: u64, answer: Answer, at: Instant) {
+        let queue = self.waiting.entry((to, answer.group)).or_default();
+        if answer.incarnation == 0 {
+            queue.no_store += 1;
+        } else if queue.no_store > 0 {
             let none = Answer {
                 incarnation: 0,
                 ..answer
             };
-            self.waiting
-                .retain(|one| (one.to, one.answer) != (to, none));
+            queue.retain(|one| one.answer != none);
         }
         let due = at + margin();
-        self.waiting.push(Waiting {
-            to,
-            answer,
-            at,
-            due,
-        });
+        queue.waiting.push(Waiting { answer, at, due });
     }
 
     /// Gives the checker the answers that `leader`, a node and its range, has taken in by `now`,
     /// when it decides on its joint entry. Those of the others go on waiting: an answer that
     /// says that there is no store is no word for good until then ([`Self::arrived`]).
     fn give(&mut self, leader: (u64, u64), now: Instant) {
-        let paused = &self.paused;
-        let had = |one: &mut Waiting| {
-            (u64::from(one.to.get()), one.answer.group) == leader
-                && one.due <= now
-                && !paused.contains_key(&one.to)
-        };
-        for one in self.waiting.extract_if(.., had) {
-            self.checker.delivered(u64::from(one.to.get()), one.answer);
+        if self.paused.contains_key(&leader.0) {
+            return;
+        }
+        if let Some(queue) = self.waiting.get_mut(&leader) {
+            for one in queue.waiting.extract_if(.., |one| one.due <= now) {
+                self.checker.delivered(leader.0, one.answer);
+            }
+            queue.count();
         }
     }
 }
@@ -264,14 +287,21 @@ pub fn judged(checker: Checker, records: &[TraceRecord]) -> Checker {
 }
 
 #[cfg(test)]
+mod plain;
+
+#[cfg(test)]
 mod tests {
     //! One run for each line of the reader: leader 1 of term 2 takes server 4 on after a round to
     //! index 7. The store of 4 that took the target is gone, and an answer of 4's next store
     //! comes. The joint entry is decided at 1,000 ms.
 
+    use ananke_env::NodeId;
+    use ananke_raft::core::{Variant, Variants};
     use ananke_raft::message::Message;
     use ananke_raft::types::ServerId;
+    use ananke_shard::range_variant::{RangeVariant, RangeVariants};
     use bytes::Bytes;
+    use moirae_sched::Pcg32;
 
     use super::*;
     use crate::lean::summed_up;
@@ -339,8 +369,12 @@ mod tests {
 
     /// Server 4 has a new store.
     fn created(incarnation: u64) -> TraceEvent {
+        created_in(GROUP, incarnation)
+    }
+
+    fn created_in(range: u64, incarnation: u64) -> TraceEvent {
         TraceEvent::RangeCreated {
-            range: GROUP,
+            range,
             cause: ananke_env::RangeCause::Snapshot,
             parent: None,
             start: Bytes::new(),
@@ -353,76 +387,93 @@ mod tests {
         }
     }
 
+    /// How each run begins: server 1 leads `range` and takes server 4 on, whose store takes the target
+    /// of its round. Then 4 has another store.
+    fn opening(range: u64) -> [TraceRecord; 5] {
+        let leads = TraceEvent::RaftLeader {
+            server: 1,
+            range,
+            term: 2,
+            last_index: 6,
+        };
+        let asked = TraceEvent::RaftChangeAccepted {
+            range,
+            voters: vec![1, 2, 4],
+            applied: 0,
+            term: 2,
+        };
+        let target = TraceEvent::RaftAppend {
+            server: 4,
+            range,
+            index: 7,
+            entry_term: 2,
+            hash: 7,
+        };
+        [
+            at(1, 1, leads),
+            at(2, 4, created_in(range, 6)),
+            at(3, 1, asked),
+            at(4, 4, target),
+            at(5, 4, created_in(range, 7)),
+        ]
+    }
+
+    /// How each run ends: 4 has caught up, and server 1 decides on the joint entry. It is traced
+    /// `sync` ms later.
+    fn ending(range: u64, sync: u64) -> [TraceRecord; 2] {
+        let round = TraceEvent::RaftLearnerRound {
+            range,
+            learner: 4,
+            from_index: 0,
+            to_index: 7,
+            ticks: 1,
+            caught_up: true,
+        };
+        let entry = TraceRecord {
+            at: ms(DECIDED + sync),
+            ..at(DECIDED, 1, configured(1, range, true))
+        };
+        [at(DECIDED, 1, round), entry]
+    }
+
+    fn configured(server: u64, range: u64, joint: bool) -> TraceEvent {
+        TraceEvent::RaftConfig {
+            server,
+            range,
+            index: 8,
+            old: vec![1, 2, 3],
+            new: vec![1, 2, 4],
+            joint,
+            learners: vec![],
+        }
+    }
+
+    /// What check 13 and the others say of `records`. The old reading ([`plain`]) has to say the same.
+    fn said(name: &str, checker: impl Fn() -> Checker, records: &[TraceRecord]) -> Checker {
+        let (checks, old) = (
+            judged(checker(), records),
+            plain::judged(checker(), records),
+        );
+        let of = |checks: &Checker| {
+            let judged = (checks.incoming_voters(), checks.incoming_judged());
+            (checks.verdict(), judged)
+        };
+        assert_eq!(
+            of(&checks),
+            of(&old),
+            "{name}: not what the old reading says"
+        );
+        checks
+    }
+
     /// Whether check 13 names the joint entry of the run with `middle` in it. The entry is traced
     /// `sync` ms after it was decided.
     fn named(middle: Vec<TraceRecord>, sync: u64) -> bool {
-        let range = GROUP;
-        let mut records = vec![
-            at(
-                1,
-                1,
-                TraceEvent::RaftLeader {
-                    server: 1,
-                    range,
-                    term: 2,
-                    last_index: 6,
-                },
-            ),
-            at(2, 4, created(6)),
-            at(
-                3,
-                1,
-                TraceEvent::RaftChangeAccepted {
-                    range,
-                    voters: vec![1, 2, 4],
-                    applied: 0,
-                    term: 2,
-                },
-            ),
-            at(
-                4,
-                4,
-                TraceEvent::RaftAppend {
-                    server: 4,
-                    range,
-                    index: 7,
-                    entry_term: 2,
-                    hash: 7,
-                },
-            ),
-            at(5, 4, created(7)),
-        ];
+        let mut records = opening(GROUP).to_vec();
         records.extend(middle);
-        records.push(at(
-            DECIDED,
-            1,
-            TraceEvent::RaftLearnerRound {
-                range,
-                learner: 4,
-                from_index: 0,
-                to_index: 7,
-                ticks: 1,
-                caught_up: true,
-            },
-        ));
-        records.push(TraceRecord {
-            at: ms(DECIDED + sync),
-            ..at(
-                DECIDED,
-                1,
-                TraceEvent::RaftConfig {
-                    server: 1,
-                    range,
-                    index: 8,
-                    old: vec![1, 2, 3],
-                    new: vec![1, 2, 4],
-                    joint: true,
-                    learners: vec![],
-                },
-            )
-        });
-        let checker = Checker::for_membership(3, 10);
-        let whole = judged(checker, &records).incoming_voters();
+        records.extend(ending(GROUP, sync));
+        let checker = || Checker::for_membership(3, 10);
+        let whole = said("written by hand", checker, &records).incoming_voters();
         // Fed record by record it says the same.
         let mut judge = Judge::new(Checker::for_membership(3, 10));
         for record in &records {
@@ -698,5 +749,112 @@ mod tests {
         let mut both = none;
         both.extend(delivered(990, 2, 1, payload(6)));
         assert!(!named(both, 0));
+    }
+
+    /// A run of two ranges in which 24 records are drawn between the opening and the ending of each. The
+    /// nodes, terms and stores are so few that they meet.
+    fn drawn(rng: &mut Pcg32) -> Vec<TraceRecord> {
+        let ranges = [GROUP, GROUP + 1];
+        let mut records: Vec<TraceRecord> = ranges.into_iter().flat_map(opening).collect();
+        let mut now = 5;
+        for id in 0..24 {
+            now += 1 + rng.below(40);
+            let server = 1 + rng.below(8) / 7;
+            let node = u32::try_from(server).expect("small");
+            let range = ranges[usize::from(rng.below(2) == 1)];
+            let this = NodeId::new(node);
+            let event = match rng.below(24) {
+                0 | 1 => TraceEvent::NodePaused { node: this },
+                2..=4 => TraceEvent::NodeResumed { node: this },
+                5 => TraceEvent::NodeCrashed { node: this },
+                6 => TraceEvent::RaftInboxDropped {
+                    server,
+                    range,
+                    kind: "append-entries-response",
+                },
+                7 | 8 => TraceEvent::RaftChangeAccepted {
+                    range,
+                    voters: vec![1, 2, 4 + rng.below(4) / 3],
+                    applied: 0,
+                    term: 2,
+                },
+                9 => TraceEvent::RaftChangeGivenUp {
+                    range,
+                    voters: vec![1, 2, 4],
+                    silent: 4,
+                    term: 2,
+                },
+                10 => configured(server, range, rng.below(2) == 0),
+                _ => {
+                    // One answer, or one of each range, in a frame that names its server.
+                    let both = rng.below(3) == 0;
+                    let named = if both { &ranges[..] } else { &[range] };
+                    let mut frame = vec![ananke_shard::frame::VERSION_FOR_ONE];
+                    frame.extend(server.to_le_bytes());
+                    frame.extend(u32::try_from(named.len()).expect("two").to_le_bytes());
+                    for range in named {
+                        let answer =
+                            payload([0, 6, 7, 7][usize::try_from(rng.below(4)).expect("small")]);
+                        frame.extend(range.to_le_bytes());
+                        frame.extend(u32::try_from(answer.len()).expect("short").to_le_bytes());
+                        frame.extend(&answer);
+                    }
+                    records.extend(delivered(now, id, server, frame.into()));
+                    continue;
+                }
+            };
+            records.push(at(now, node, event));
+        }
+        records.extend(ranges.into_iter().flat_map(|range| ending(range, 0)));
+        records
+    }
+
+    /// The answers wait by node and range, and what the check hears of them is what it heard when all of
+    /// the cluster waited in one list ([`plain`]): in 20,000 drawn runs, in which every line of the reader
+    /// meets every other. `named` asks the same of each run that is written by hand.
+    // D-283
+    #[test]
+    fn the_answers_by_range_say_what_one_list_said() {
+        let (mut heard, mut red) = (0, 0);
+        for seed in 0..20_000 {
+            let records = drawn(&mut moirae_sched::stream(seed, "answers"));
+            let checker = || Checker::for_membership(3, 10);
+            let checks = said(&format!("drawn run {seed}"), checker, &records);
+            heard += checks.incoming_judged().answers;
+            red += usize::from(checks.incoming_voters().is_err());
+        }
+        println!("{heard} answers counted in 20,000 drawn runs, and check 13 is red on {red}");
+        assert!(heard > 20_000 && red > 1_000 && red < 19_000);
+    }
+
+    /// And they say the same of runs of the small scenarios, right ones and broken ones.
+    // D-283
+    #[test]
+    fn the_answers_by_range_say_the_same_of_the_small_scenarios() {
+        let early = RangeVariants::of(&[RangeVariant::JointBeforeCaughtUp]);
+        let (mut answers, mut red) = (0, 0);
+        let mut ask = |name: String, records: &[TraceRecord]| {
+            let checks = said(&name, crate::r#move::raft_checker, records);
+            answers += checks.incoming_judged().answers;
+            red += usize::from(checks.verdict().is_err());
+        };
+        for seed in 0..3 {
+            for variants in [RangeVariants::correct(), early] {
+                let run = crate::r#move::crash_stayer(seed, variants);
+                ask(
+                    format!("a move with {variants:?}, seed {seed}"),
+                    &run.records,
+                );
+            }
+            for variant in [Variant::Correct, Variant::LostStoreEndsTheOpenRound] {
+                let run = crate::membership::run(seed, Variants::from(variant));
+                ask(
+                    format!("membership with {variant:?}, seed {seed}"),
+                    &run.records,
+                );
+            }
+        }
+        println!("{answers} answers counted in twelve runs, {red} of them red");
+        assert!(answers > 0 && red > 0);
     }
 }

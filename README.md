@@ -54,7 +54,7 @@ real machines runs inside a deterministic simulator, which injects the faults un
 
 | | |
 |---|---|
-| **Code** | About 340 000 lines of Rust: 186 000 in the crates, 154 000 in the simulation and its checks |
+| **Code** | About 342 000 lines of Rust: 186 000 in the crates, 156 000 in the simulation and its checks |
 | **Released** | Phase 0 (the runtime and simulator), Phase 1 (the storage engine) and Phase 2 (Raft), tagged `v0.1.0` to `v0.3.0` |
 | **In progress** | Phase 3, multi-raft sharding. Stages A, B, C and D are done (tag `phase-3-stage-d`): descriptors, routing, the meta range, split, and moves by joint consensus with the collection of removed replicas among them. Stage E (merge and the rebalancer) is under way |
 | **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night, in parallel jobs divided by measured time (D-206). A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
@@ -252,7 +252,7 @@ flowchart LR
 | 0 | Deterministic runtime (§1) | The echo protocol under partitions with its trace open in the studio; byte-identical traces for one seed, checked in CI; clippy's `disallowed-methods` for all direct I/O | ✅ `v0.1.0` · [devlog](docs/devlog/00-phase-0.md) |
 | 1 | Storage engine (§2) | Random operations and crash points recover to the model's state; 10 000 seeds green nightly; over 200 000 writes/s single-threaded as a sanity number | ✅ `v0.2.0` · 299 169 writes/s in unsynced batches of a hundred · [devlog](docs/devlog/01-phase-1.md) |
 | 2 | Raft (§3) | The five invariants across 10 000 seeds under the network and disk fault model; 3 → 5 → 3 under partition completes both ways with no gap in completed client operations over ten maximum election timeouts | ✅ `v0.3.0` · worst membership gap 549 ms against the 2 s bound · [devlog](docs/devlog/02-phase-2.md) |
-| 3 | Multi-raft sharding (§4) | Linearizability across split, merge and rebalance under faults; a 1 000-range cluster stays balanced within 10 % after a node is added and removed | 🚧 Stages A, B, C and D done (`phase-3-stage-d`): many groups on a node, the meta range, split, moves and the collection of removed replicas, which the random sharded sweep draws. Stage E in progress: merge and the rebalancer. Plan: [#162](https://github.com/pchrysostomou/ananke/issues/162) |
+| 3 | Multi-raft sharding (§4) | Linearizability across split, merge and rebalance under faults; a 1 000-range cluster stays balanced within 10 % after a node is added and removed | 🚧 Stages A, B, C and D done (`phase-3-stage-d`): many groups on a node, the meta range, split, moves and the collection of removed replicas, which the random sharded sweep draws. Stage E in progress: merge and the rebalancer. A cluster of 118 ranges gets a node and loses one under faults, and is even again each time (`sim/balance.rs`, D-283). Plan: [#162](https://github.com/pchrysostomou/ananke/issues/162) |
 | 4 | Transactions (§5) | elle reports no snapshot-isolation anomalies over simulation traces; an injected bug is caught within 100 seeds | Planned |
 | 5 | SQL (§6) | A sqllogictest subset passes; `psql` connects and runs the demo schema | Planned |
 | 6 | Security (§7) | A STRIDE-reviewed threat model; no plaintext user data recoverable from a dumped disk; a tamper-evident audit chain | Planned |

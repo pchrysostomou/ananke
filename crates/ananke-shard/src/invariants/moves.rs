@@ -4,9 +4,10 @@
 //!
 //! A rebalancer whose node crashes says nothing more, and the next one ends nothing in its name. So
 //! from the crash on the move is judged by its *change* of voters, and by the same bound: its last
-//! configuration comes, or its leader gives it up, or it goes with a leader and nothing of it is in a
-//! log. [`Cap`] says when. A move that no leader has taken is over with the crash, and one that a
-//! leader takes later counts from then on.
+//! configuration is committed, or its leader gives it up, or it goes with a leader and nothing of it is
+//! in a log. [`Cap`] says when. That one server has the last configuration in its log is not enough: it
+//! can crash, and the next leader has to end the change. A move that no leader has taken is over with the
+//! crash, and one that a leader takes later counts from then on.
 //!
 //! The operator learns how a move stands from the range's leader alone. So its time does not run
 //! while it could reach none. Whether it could is read off the simulator's records of crashes,
@@ -187,9 +188,12 @@ impl MoveBound {
         if let TraceEvent::RebalancerOffice { began, .. } = record.event {
             self.offices.get_or_insert_with(|| Cap::new(usize::MAX));
             // An office that ends aloud says how each of its moves ended. One that it left out is
-            // asked for a word, also if its node crashes later.
+            // asked for a word, also if its node crashes later. What a crash left behind was begun by an
+            // earlier office: this one knows nothing of it, and it is judged by its change as before.
+            // D-283
             let node = record.node.map(id);
-            let left_out = self.open.iter_mut().filter(|one| one.operator == node);
+            let own = |one: &&mut Open| one.operator == node && !one.forgotten;
+            let left_out = self.open.iter_mut().filter(own);
             left_out.for_each(|one| one.office &= began);
         }
         let Some(mut offices) = self.offices.take() else {

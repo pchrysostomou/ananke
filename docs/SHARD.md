@@ -1568,9 +1568,9 @@ their means over the nodes that §8's balance check counts, asserted after a bou
 add or a remove (Q30, D-242). How a step chooses its move is not settled by SPEC,
 which names only what is balanced (SPEC.md:301-302). Phase 3 starts with the policy
 below (D-241), each choice in it open until `sim/balance.rs` has measured move counts
-and convergence (Q42). It is a function of what the rebalancer knows, and draws nothing:
-among equals the lowest id comes first. It counts what is in flight as done. One step fills
-every free move slot, in this order:
+and convergence (Q42; D-283 has the figures of 118 ranges). It is a function of what the
+rebalancer knows, and draws nothing: among equals the lowest id comes first. It counts what is
+in flight as done. One step fills every free move slot, in this order:
 
 - A quarantined replica is moved off its node (Q33): first for the ranges with two of
   them, then for those with one.
@@ -2378,10 +2378,13 @@ of them up and able to vote, and with `d` where `d` may lead them. A replica in
 quarantine, on a refused store or removed by its node is not able to vote. Nor is a voter
 that holds no replica yet, with a placeholder or without one, and this bound alone asks
 that of a voter (#220, D-239). An operator that begins a move of a range has said how its
-last one there ended (D-234); a replica that stands still at a merge (§6) is brought to the
-merge by an install within 4 s, unless its node crashes or deletes it. That is the ten
-maximum election timeouts in which a range has a leader again, and as many for the
-snapshot, which is what one install may hold a core. A server that its range has left out
+last one there ended (D-234). Where a crash took a rebalancer in office, nobody says so: such a
+move is over once the last configuration of its change is committed on a server that has it, or
+once the change has come to nothing, and a later office of that node is asked nothing about it
+(D-283). A replica that stands still at a merge
+(§6) is brought to the merge by an install within 4 s, unless its node crashes or deletes it.
+That is the ten maximum election timeouts in which a range has a leader again, and as many for
+the snapshot, which is what one install may hold a core. A server that its range has left out
 gets no snapshot: the descriptor does not name it, and no change that is open takes it in.
 Its node deletes the replica (§7, step 5) within 22 s, ten timeouts for a leader and ten
 questions. Either bound runs from the replica's first `RangeMergeStalled` since its node's
@@ -2410,7 +2413,9 @@ count, separately, are within 10 % of their means, both edges included, asked in
 numbers: 9 × total ≤ 10 × count × nodes ≤ 11 × total. The means are over the nodes that are
 registered, are not removed and have an engine that no re-seed built, since every replica on
 a re-seeded engine is quarantined and is to leave it. A removed node has neither replica nor
-leader. The scenario asserts that each window opened, since a trace without one passes.
+leader. The scenario asserts that each window opened, since a trace without one passes. A run in
+which faults come all the time has a stretch without one after each of the two changes, once the
+cluster is at rest, and holds the fold against a second reading of its whole trace (D-283).
 
 The fold: the nodes, the bootstrap nodes from the scenario, since they trace no `NodeAdded`,
 and any other from its first `NodeAdded` to its first `NodeRemoved`, since every replica of
@@ -2848,13 +2853,16 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   once, at a tier chosen by measured cost within D-040's budget (Q30). It records
   without payloads or polls, raises its record cap, and runs the balance check of §8,
   checks 7 to 26, linearizability and the re-add window assertion (D-208), but not the
-  timer check (Q39). So far it has sixty ranges on three nodes. In D-257's shapes their
+  timer check (Q39). The thousand are still to come. In D-283's run 118 ranges stand on five nodes,
+  two of them empty at first, a sixth joins and is filled, and one is taken out. Faults come in each
+  of these three phases until its replicas are in place, for 90 s at the most, and its trace is a
+  lean one. The other shapes have sixty ranges on three nodes. In D-257's shapes their
   leaders alone are spread out. In D-265's two empty nodes join and replicas move too, with
   nothing in the way, or while a leader, a destination or the rebalancer's node goes away.
   In D-277's an operator takes one of those two out again, with nothing in the way, while a
   leader crashes, or while the rebalancer changes its node, or one first node loses its store,
   or two do, or one does while the other node is taken out.
-  Each keeps a whole trace. A lean one (D-264) keeps a summary in the place of each payload,
+  Each of these keeps a whole trace. A lean one (D-264) keeps a summary in the place of each payload,
   so the timer check can be asked of it.
 
 | Variant | The rule it breaks | What catches it | Needs |
@@ -4628,7 +4636,8 @@ random tie-break, D-241; a leader through other nodes where none goes straight, 
 choice open until `sim/balance.rs` has measured move counts
 and convergence. Reason: SPEC names what is balanced, range count
 and leader count (SPEC.md:301-302), and not how, and the greedy pairing is one policy
-among several whose move counts and convergence times nobody has measured (§7).
+among several whose move counts and convergence times nobody has measured (§7). The first
+figures, of 118 ranges on six nodes, stand in D-283, with what is still a guess.
 
 ### Decided after the approvals (2026-09-15)
 
