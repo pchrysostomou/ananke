@@ -53093,8 +53093,8 @@ of that range.
   has fed it (D-107), so its start recovers it, as `Refused` or `Quarantined`, and does not name it. The clause took
   such a replica for one that has gone, on every seed of three runs of a split
   ([52303254975](https://github.com/pchrysostomou/ananke/actions/runs/52303254975), red by them and by pins of its
-  base). Any other replica that a start recovers it names too. So one that was removed and that a start brings back is
-  still one that has gone.
+  base). Any other replica that a start recovers it names too. So one that was removed and that a start brings back
+  without naming it is still one that has gone.
 - One **begins** with its `RangeCreated`, with an install, with its `RaftRecovered`, and with a start that names it, since a
   crash can cut the record of its creation (D-187). A placeholder is none, and a crash alone ends none.
 - What counts is when the apply or the read was **decided** (D-047). An apply is traced once it is durable, and can
@@ -53153,12 +53153,14 @@ that it finds. Such a segment is read by the old layout to its end, and all rule
 any other. A segment of today with a damaged first header is still a damaged one. For it to pass as an old one, a checksum
 of 32 bits would have to be right by chance.
 
-**2. What an old segment cannot have.** A flipped bit in the length of an old record still looks like a write that a crash
-cut short, which is why D-027 changed the layout. Such a log ends there without a word, as it did in its own release, and
-the segments behind it are deleted. An open that asks for damage to be refused (`refuse_log_damage`) refuses an old segment
-wherever reading stops in it, and touches nothing. So it also refuses a store of 0.2.0 whose last write a crash did cut
-short, and such a store has to be opened once without the option. What is written from the first open on has the layout of
-today.
+**2. What an old segment cannot have.** A flipped bit in the length of an old record still looks like a write that a
+crash cut short, which is why D-027 changed the layout. Such a log ends there without a word, as it did in its own
+release, and the segments behind it are deleted. An open that asks for damage to be refused (`refuse_log_damage`)
+refuses an old segment wherever reading stops in it, and touches nothing. So it also refuses a store of 0.2.0 whose last
+write a crash did cut short, and such a store has to be opened once without the option. Whoever does that copies the
+store first, since that open cuts the log at the stop and deletes the segments behind it. Only a segment that has no
+whole record and fewer than 20 bytes cannot be told from one of today, and is cut like one. What is written from the
+first open on has the layout of today.
 
 **3. Every release leaves a store.** `crates/ananke-storage/tests/fixtures` holds one of 0.2.0 and one of 0.3.0, each written
 on a real disk by the unchanged code of its tag: one table, and a log with each kind of record. `tests/releases.rs` opens
@@ -53179,9 +53181,10 @@ of today read 17,143 and 20,000 keys wrong before, and reads none wrong now. Tho
 the tests of the log every bit of an old record is flipped, and an old segment is cut at every length: what stands
 before the damage is read, and nothing else. Every bit of the first record of a segment of today is flipped as well, and
 none makes it an old one. An open that refuses damage is given a damaged length and a write cut short, and leaves both
-logs as they were. Six changes to the mend each turn one of these tests red: no look at the old layout, a look that
-takes every damaged segment for an old one, an old record stepped over by today's length, its payload not checked, its
-header held to a checksum of its own, and a stop in an old segment let pass where damage is to be refused.
+logs as they were. Where the write that was cut short is one of today, behind an old segment, it opens. Six changes to
+the mend each turn one of these tests red: no look at the old layout, a look that takes every damaged segment for an old
+one, an old record stepped over by today's length, its payload not checked, its header held to a checksum of its own,
+and a stop in an old segment let pass where damage is to be refused.
 
 SPEC §2.2 names the old layout, and D-027 has a note.
 

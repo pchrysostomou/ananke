@@ -215,7 +215,8 @@ pub struct WalConfig {
     /// A segment that release 0.2.0 wrote is refused wherever reading stops in it. A
     /// damaged length looks like a torn record there, and whole records can stand
     /// behind it. So a store of that release whose last write a crash cut short has to
-    /// be opened once without this (D-288).
+    /// be opened once without this. Copy the store first: that open cuts the log at the
+    /// stop and deletes the segments behind it (D-288).
     pub refuse_damage: bool,
 }
 

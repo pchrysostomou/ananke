@@ -90,9 +90,11 @@ impl AfterRemoval {
             }
             TraceEvent::RaftRecovered { range, state, .. } => {
                 let Some(node) = node else { return };
-                if !matches!(state, RecoveredAs::Neither) {
-                    self.recovered.entry(node).or_default().insert(*range);
-                }
+                let recovered = self.recovered.entry(node).or_default();
+                match state {
+                    RecoveredAs::Neither => recovered.remove(range),
+                    _ => recovered.insert(*range),
+                };
                 self.begins(node, *range, record.decided);
             }
             TraceEvent::NodeCrashed { node } => {

@@ -152,6 +152,21 @@ fn a_start_has_a_replica_given_up_that_it_recovers_and_does_not_name() {
     }
 }
 
+/// A right start recovers a range once. Of one that recovered it twice, both forms take the last word.
+#[test]
+fn the_last_recovery_of_a_range_at_a_start_counts() {
+    use RecoveredAs::{Neither, Refused};
+    for did in served() {
+        let start = |first, second| {
+            let words = [recovered_as(1, 5, first), recovered_as(1, 5, second)];
+            let around = ([made(1, 5), crashed(1)], [restated(1, &[6]), did.clone()]);
+            verdict(&in_order(&[around.0, words, around.1].concat()))
+        };
+        assert_eq!(start(Neither, Refused), Ok(()));
+        start(Refused, Neither).expect_err("the start ends it");
+    }
+}
+
 /// A replica that was removed and is there again after a crash: the start recovers it as an ordinary one, and does
 /// not name it. What the node does with it is wrong.
 #[test]

@@ -1344,6 +1344,39 @@ fn an_open_that_refuses_damage_refuses_any_stop_in_a_segment_of_release_0_2() {
     }
 }
 
+/// The layout is asked of the segment in which reading stops, and not of the log's first one. So a
+/// write of today that a crash cut short is no damage behind a segment of release 0.2.0 either:
+/// an open that refuses damage cuts it, and keeps every record before it.
+// D-288
+#[test]
+fn a_write_of_today_cut_short_behind_an_old_segment_is_no_damage() {
+    let mut sim = Sim::new(SimConfig::new(3));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    let e = env.clone();
+    env.spawn("setup", async move {
+        write_segment(&e, 1, records_of_0_2(36, &[b"one", b"two"])).await;
+        let mut last = records(38, &[b"three", b"four"]);
+        last.pop();
+        write_segment(&e, 2, last).await;
+    });
+    sim.run_for(Duration::from_millis(1));
+    let (opened, names) = open_once(&mut sim, &env, Variant::Correct, true);
+    let recovery = opened.expect("a write cut short in a segment of today");
+    assert_eq!(recovery.records, ["one", "two", "three"]);
+    let stop = WalStop {
+        segment: 2,
+        offset: (HEADER_LEN + b"three".len()) as u64,
+        reason: WalStopReason::TornRecord,
+    };
+    assert_eq!(recovery.stop, Some(stop));
+    assert_eq!(
+        names.len(),
+        3,
+        "both stay, and a new one is begun: {names:?}"
+    );
+}
+
 /// A segment of today whose first record is damaged, in any one bit, is not taken for one of
 /// release 0.2.0.
 // D-288
