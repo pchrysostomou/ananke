@@ -12,9 +12,7 @@ for n in 1 2 3; do
     ../crates/ananke-server/node.toml > node-$n.toml
   ../target/release/ananke-server node --config node-$n.toml 2>> node-$n.log & echo $! > node-$n.pid
 done
-client() {
-  ../target/release/ananke-client --nodes 1=127.0.0.1:7101,2=127.0.0.1:7102,3=127.0.0.1:7103 "$@"
-}
+client() { ../target/release/ananke-client --nodes 1=127.0.0.1:7101,2=127.0.0.1:7102,3=127.0.0.1:7103 "$@"; }
 client put greeting hello
 client get greeting
 ```
