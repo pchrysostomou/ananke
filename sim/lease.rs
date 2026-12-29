@@ -193,6 +193,17 @@ impl Report {
             })
     }
 
+    /// How many rounds began in the run for reads that share one, as they do where no lease answers
+    /// them.
+    // D-297
+    #[must_use]
+    pub fn shared_rounds(&self) -> usize {
+        let records = self.checked.records.iter();
+        let begins =
+            |record: &&TraceRecord| matches!(record.event, TraceEvent::RaftReadRound { .. });
+        records.filter(begins).count()
+    }
+
     /// How many answers to an append of an earlier term the voter sent the old leader since the
     /// shape began.
     #[must_use]

@@ -349,8 +349,9 @@ fn a_group_whose_first_append_comes_late_commits_on_the_node() {
 /// client reads there. If its clock stood still with it, its lease answers, and the read misses the
 /// write (#356): so does a server on a machine that sleeps or is paused. If its clock ran on, the
 /// lease has ended. And if no lease answers reads, the read waits for a majority that does not
-/// come, whatever the clock did, and a round serves the next one at the successor. No promise is
-/// broken in any of the three: it runs out, and the leader does not know.
+/// come, whatever the clock did, and a round serves the next one at the successor. Only there do
+/// reads share rounds (D-297). No promise is broken in any of the three: it runs out, and the leader
+/// does not know.
 fn read_at_a_leader_that_stood_still(cluster: Cluster) {
     let judged = Mutex::new(Judged::default());
     let runs = sweep(seeds(), |seed| {
@@ -366,6 +367,11 @@ fn read_at_a_leader_that_stood_still(cluster: Cluster) {
             checked("stood-still-clock-runs", &clock_runs, &judged),
             checked("stood-still-lease-off", &lease_off, &judged),
         ];
+        let shared = (clock_runs.shared_rounds(), lease_off.shared_rounds());
+        assert!(
+            shared.0 == 0 && shared.1 > 0,
+            "seed {seed}: reads share rounds where no lease answers them, and only there: {shared:?}"
+        );
         let by_the_lease = (clock_runs.reads_at_old().0, lease_off.reads());
         let stale = run(Still::ClockStops, true);
         let caught = VariantOutcome::reported(stale.checked.check());

@@ -1008,12 +1008,13 @@ struct PendingRead {
     /// The read index.
     index: Index,
     /// When it arrived, by the leader's clock: only acknowledgements of requests
-    /// sent at or after this confirm it. Where it came while a round was under way, one later:
-    /// the clock can still read what it read when that round left.
+    /// sent at or after this confirm it. Where it came while a round was under way, later than that
+    /// round left: the clock can still read what it read then.
     at: u64,
-    /// Whether a heartbeat to every peer has left since it came. Such a read that no majority has
-    /// acknowledged is a round under way ([`Raft::share_a_round`]).
-    asked: bool,
+    /// What [`Raft::clock`] was when the latest heartbeat to every peer left, if one has left since
+    /// it came. Such a read that no majority has acknowledged is a round under way
+    /// ([`Raft::share_a_round`]).
+    asked: Option<u64>,
     /// Followers whose acknowledgement confirmed it.
     acks: Vec<ServerId>,
     /// Confirmed by a lease or by a majority of acknowledgements.
@@ -1389,6 +1390,9 @@ pub struct Raft {
     // D-129: a leader refuses a read it can never confirm.
     reads_confirmable: bool,
     reads: Vec<PendingRead>,
+    /// The latest reading of this server's clock that an input brought. A tick brings none.
+    // D-297: reads share a round.
+    clock: u64,
     /// The follower a transfer waits to catch up before TimeoutNow is sent.
     transferee: Option<ServerId>,
     /// The hand-over under way, from the operator's request on. The leader takes no new write
@@ -1549,6 +1553,7 @@ impl Raft {
             first_of_term: 0,
             reads_confirmable: true,
             reads: Vec::new(),
+            clock: 0,
             transferee: None,
             handing_over: None,
             handed_over: false,
@@ -1944,6 +1949,9 @@ impl Raft {
 
     /// Steps the core with `input`; the outputs to execute, in order.
     pub fn step(&mut self, input: Input) -> Vec<Output> {
+        if let Input::Message { now, .. } | Input::Read { now, .. } = &input {
+            self.clock = self.clock.max(*now);
+        }
         match input {
             Input::Tick => self.on_tick(),
             Input::Propose(command) => self.on_propose(command),
@@ -2088,13 +2096,13 @@ impl Raft {
             {
                 (of.at, of.acks.clone())
             }
-            Some(_) => (now + 1, Vec::new()),
+            Some(of) => (now.max(of.asked.map_or(0, |left| left + 1)), Vec::new()),
         };
         self.reads.push(PendingRead {
             id,
             index,
             at,
-            asked: false,
+            asked: None,
             acks,
             confirmed: lease,
             lease,
@@ -2123,7 +2131,7 @@ impl Raft {
     fn heartbeat_to_all(&mut self) {
         self.heartbeat_elapsed = 0;
         for read in &mut self.reads {
-            read.asked = true;
+            read.asked = Some(self.clock);
         }
         for peer in self.replication_peers() {
             self.replicate(peer, true);
@@ -2146,7 +2154,7 @@ impl Raft {
     fn round_under_way(&self) -> Option<&PendingRead> {
         self.reads
             .iter()
-            .find(|read| read.asked && !self.acknowledged(read))
+            .find(|read| read.asked.is_some() && !self.acknowledged(read))
     }
 
     /// Where reads share rounds, begins one if a read waits and none is under way. Every step ends
@@ -2155,13 +2163,18 @@ impl Raft {
     ///
     /// *Why no read is answered on a round that left before it came.* An acknowledgement carries
     /// what this server's clock read when the append left (`echo`), and confirms a read only from
-    /// the read's `at` on. That is what the clock read when the read came, and one more where a
-    /// round was under way, so the answers to that round never count for it. Whoever acknowledged
-    /// a later append was still in this term after the read came. A majority of such servers
-    /// leaves no other leader that can have committed anything before then, so this leader's
-    /// commit index had every write that was answered by then (thesis §6.4). A heartbeat that no
-    /// read waited for can have left at the very reading at which a read came. Its answers count,
-    /// and were given after it had crossed the network, so after the read came.
+    /// the read's `at` on. That is what the clock read when the read came. If it still read what it
+    /// had read when the round under way left, `at` is one more, so the answers to that round do
+    /// not count for the read. Whoever acknowledged a later append was still in this term after
+    /// the read came. A majority of such servers leaves no other leader that can have committed
+    /// anything before then, so this leader's commit index had every write that was answered by
+    /// then (thesis §6.4). A heartbeat that no read waited for, or one that a tick sent, can have
+    /// left at the very reading at which a read came. Its answers count, and were given after it
+    /// had crossed the network, so after the read came.
+    ///
+    /// *Why the next round confirms every read that waits for it.* It leaves after they came, and
+    /// the clock has moved since the round before left. So it reads each one's `at` or more, also
+    /// where a read came in the instant in which the round before got its majority.
     ///
     /// *Why no read waits behind a round that is gone.* A round has no state of its own. It is
     /// under way while a read that it was sent for waits for its majority, and that is asked
