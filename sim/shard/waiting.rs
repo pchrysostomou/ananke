@@ -15,10 +15,16 @@
 //! what waits later is seen only where it is more than that.
 //!
 //! No record says which read an answer is for. So an answer to a read that came later stands in for one that is
-//! owed. That hides little: within [`TOGETHER`] a range gave 16 answers at the most on the median of the runs that
-//! the two times below were measured on, and more than 38 on one of the thousand. And the answer to a question on a
-//! merge has no record at all. Where one waits among so many reads, this asks for an answer too many. On those runs
-//! nothing was named, although the same was asked wherever more than 2 reads waited.
+//! owed. And the question of a node that asks whether it is out of the range counts twice where a change of voters
+//! takes it back and the leader then gives up the reads that it can no longer confirm. That hides little: within
+//! [`TOGETHER`] a range gave 16 answers at the most on the median of the runs that the two times below were measured
+//! on, and more than 38 on one of the thousand.
+//!
+//! Three kinds of read can make this ask for an answer too many. Two of them get an answer that has no record at
+//! all: the question on a merge, and the confirmed read whose range stands still when its turn comes, which is
+//! refused. The third comes to a leader that can confirm no read, and is refused at once. The server has counted it
+//! by then, and the record of that refusal is not counted here. On those runs nothing was named, although the same
+//! was asked wherever more than 2 reads waited.
 // D-289
 
 use std::collections::VecDeque;
@@ -218,6 +224,37 @@ mod tests {
         record(ms, SERVER, event)
     }
 
+    /// The range's descriptor, for an operator or, with `to_node`, for a node that asks whether it is out of the
+    /// range.
+    fn descriptor(ms: u64, to_node: bool) -> TraceRecord {
+        let (server, range, index, lease, applied) = (SERVER, RANGE, 1, false, 1);
+        let (generation, voters) = (Some(1), vec![1, 2, 3]);
+        let event = if to_node {
+            TraceEvent::RangeCollectionAnswered {
+                server,
+                range,
+                asker: 4,
+                seq: 1,
+                index,
+                lease,
+                applied,
+                generation,
+                voters,
+            }
+        } else {
+            TraceEvent::RangeDescriptorRead {
+                server,
+                range,
+                index,
+                lease,
+                applied,
+                generation,
+                voters,
+            }
+        };
+        record(ms, SERVER, event)
+    }
+
     fn moved(ms: u64, at: MismatchAt) -> TraceRecord {
         let event = TraceEvent::RangeMismatchSent {
             range: RANGE,
@@ -245,8 +282,8 @@ mod tests {
     }
 
     /// Reads above the clients' number pass where as many answers come together and in time: a value, the
-    /// word that the key has gone to another range, that a change of voters has come between, or that nobody
-    /// can confirm them any more.
+    /// range's descriptor, the word that the key has gone to another range, that a change of voters has come
+    /// between, or that nobody can confirm them any more.
     #[test]
     fn reads_above_the_clients_number_pass_where_each_is_answered() {
         assert_eq!(judged(values(900, 40, 1)), Ok(()));
@@ -255,9 +292,11 @@ mod tests {
             why.starts_with("40 reads of range 7 wait on server 2, over the 38"),
             "{why}"
         );
-        let mut mixed = values(900, 38, 1);
+        let mut mixed = values(900, 36, 1);
         mixed.push(moved(940, MismatchAt::Read));
         mixed.push(refused(941, CollectionRefusal::Voided));
+        mixed.push(descriptor(942, false));
+        mixed.push(descriptor(943, true));
         assert_eq!(judged(mixed), Ok(()));
         let mut given_up = values(900, 15, 1);
         let dropped = TraceEvent::RaftReadsConfirmable {
@@ -337,10 +376,23 @@ mod tests {
             cause: RangeRemovedCause::Merged,
             kept: None,
         };
+        // The word to a client that the server has no such range.
+        let unheld = |range| TraceEvent::RangeUnheldAnswered {
+            range,
+            client: 1,
+            seq: 1,
+            creating: false,
+            descriptors: Vec::new(),
+        };
         let crash = |node| TraceEvent::NodeCrashed {
             node: NodeId::new(node),
         };
-        for ends in [term(RANGE, "follower"), removed(RANGE), crash(2)] {
+        for ends in [
+            term(RANGE, "follower"),
+            removed(RANGE),
+            unheld(RANGE),
+            crash(2),
+        ] {
             assert_eq!(
                 judged(vec![record(1800, SERVER, ends.clone())]),
                 Ok(()),
@@ -352,6 +404,7 @@ mod tests {
             term(RANGE, "leader"),
             term(8, "follower"),
             removed(8),
+            unheld(8),
             crash(3),
         ] {
             assert!(judged(vec![record(1800, SERVER, other)]).is_err());
