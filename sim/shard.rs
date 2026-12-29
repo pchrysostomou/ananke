@@ -93,6 +93,7 @@ mod changing;
 pub mod merges;
 pub mod moves;
 pub mod reached;
+mod waiting;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -448,7 +449,8 @@ impl Schedule {
     /// How many reads of one range may wait on a server of this run ([`ServerConfig::reads_outstanding`]):
     /// as many as D-076 measured for the clients, and every read of a burst beside them
     /// ([`Load::ReadBurst`]), which sends each once. A leader keeps them all while the link to the only
-    /// follower that could confirm one is cut (D-129).
+    /// follower that could confirm one is cut (D-129). Where more wait than the clients can have in flight,
+    /// [`Report::check`] asks for their answers.
     // D-289
     #[must_use]
     pub fn reads_outstanding(&self) -> usize {
@@ -4756,7 +4758,8 @@ impl Report {
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
     /// meta convergence bound, D-092's retries, a reason for each move without an end and #45's
     /// kinds, then that no server voted after it lost its store
-    /// (`raft::Report::no_vote_after_a_loss`, D-212), and last that every new voter had caught up
+    /// (`raft::Report::no_vote_after_a_loss`, D-212) or held more reads than its clients can have in
+    /// flight with it and did not answer them (D-289), and last that every new voter had caught up
     /// ([`Self::new_voters`]).
     ///
     /// # Errors
@@ -4803,6 +4806,9 @@ impl Report {
             self.meta_converges()?;
             self.retries_take_effect()?;
             self.moves_without_an_end()?;
+            // D-289: the run allows the reads of its bursts too. This keeps what the clients' number says.
+            waiting::are_answered(&self.checked.records, READS_OUTSTANDING)
+                .map_err(|violation| format!("seed {}: {violation}", self.seed))?;
         }
         self.merges_hold()?;
         self.losses_are_named()?;

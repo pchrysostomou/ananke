@@ -2961,6 +2961,44 @@ fn a_server_that_sends_before_it_persists_is_caught_on_the_sharded_sweep() {
     );
 }
 
+/// The pair of the check on the reads that wait (`sim/shard/waiting.rs`): a server that leaves the registration
+/// of each read behind that it refuses (`RefusedReadLeft`, D-076). A run lets its servers hold the reads of its
+/// bursts beside the 38 of the clients, and still each server that comes to more than 38 is named: on 471 of
+/// seeds 0 to 999, and on 341 of them by its own bound. The others hold reads of a range that they do not lead.
+// D-289
+#[test]
+fn a_server_that_leaves_refused_reads_behind_is_caught_on_the_sharded_sweep() {
+    let run = share();
+    let found = sweep(run, |seed| {
+        let node = NodeVariants::of(&[NodeVariant::RefusedReadLeft]);
+        let schedule = shard::Schedule::draw(seed);
+        let (cores, ranges) = (Variants::default(), RangeVariants::correct());
+        let report = shard::run_with(seed, schedule, cores, node, ranges);
+        let held = report.checked.reads_outstanding_worst();
+        let held = held.map_or(0, |(_, _, reads)| usize::try_from(reads).expect("small"));
+        (held > READS_OUTSTANDING).then(|| (seed, held, report.check().err()))
+    });
+    let over: Vec<_> = found.iter().flatten().collect();
+    let by = |words: &str| {
+        let named = over.iter().filter_map(|(.., why)| why.as_ref());
+        named.filter(|why| why.contains(words)).count()
+    };
+    let (own, beside) = (by("registered reads"), by("does not lead range"));
+    println!(
+        "shard: RefusedReadLeft: more than {READS_OUTSTANDING} reads on {} of {run} seeds, up to {:?}; named by the \
+         server's own bound on {own}, and beside it on {beside}",
+        over.len(),
+        over.iter().map(|(_, held, _)| held).max()
+    );
+    let missed = over.iter().filter(|(.., why)| why.is_none());
+    let missed: Vec<_> = missed.map(|(seed, held, _)| (seed, held)).collect();
+    assert!(
+        missed.is_empty(),
+        "nothing named the reads of (seed, reads) {missed:?}"
+    );
+    assert!(own > 0 && beside > 0, "one of the two found nothing");
+}
+
 /// D-092's rule that makes answer A enough, broken: a node at or below its threshold keeps a
 /// refill outstanding, resent "until a grant carrying its current run nonce arrives". Under
 /// `RefillNotResent` a refill sent while range 0 has no leader is the last, every split on that
@@ -7455,6 +7493,39 @@ fn seed_8180_the_reads_of_two_bursts_outlast_a_cut_link_and_each_is_answered() {
     assert!(
         answered >= waited,
         "{waited} reads waited, and {answered} were answered once the link was back"
+    );
+}
+
+/// Seed 386: a leader that keeps the reads which no majority can confirm (`UnconfirmableReadKept`, D-129) comes to
+/// more than the 38 of the clients and stays below what its run allows, for a burst of reads has gone to another
+/// range. So its own bound says nothing, and the check beside it names the reads that it did not answer
+/// (`sim/shard/waiting.rs`). The leader as it ships refuses them. 386 is the lowest of two such seeds of the first
+/// thousand. The other is 640.
+// D-289
+#[test]
+fn seed_386_reads_that_a_leader_keeps_are_named_below_its_own_bound() {
+    let run = |cores| {
+        let (node, ranges) = (NodeVariants::correct(), RangeVariants::correct());
+        shard::run_with(386, shard::Schedule::draw(386), cores, node, ranges)
+    };
+    let kept = run(Variants::default().with(Variant::UnconfirmableReadKept));
+    let allowed = kept.schedule.reads_outstanding();
+    let (server, range, waited) = kept.checked.reads_outstanding_worst().expect("a read");
+    let waited = usize::try_from(waited).expect("small");
+    assert!(
+        (READS_OUTSTANDING + 1..=allowed).contains(&waited),
+        "{waited} reads waited, and {allowed} are allowed: re-audit the pin (CONTRIBUTING.md)"
+    );
+    let why = kept.check().expect_err("the variant fails the seed");
+    let words =
+        format!("reads of range {range} wait on server {server}, over the {READS_OUTSTANDING}");
+    assert!(why.contains(&words), "{why}");
+
+    let ships = run(Variants::default());
+    ships.check().unwrap();
+    assert!(
+        leaves_a_read_no_round_can_confirm(&ships),
+        "every read could be confirmed: re-audit the pin (CONTRIBUTING.md)"
     );
 }
 
