@@ -19,8 +19,8 @@ client put greeting hello
 client get greeting
 ```
 
-Range 2 has all your keys. A node says in its log when it begins to lead a range, so the last such line names the leader. Kill
-it. The other two choose another one, and the client waits for that.
+Range 2 has all your keys. A node logs when it begins to lead a range, so the last such line names the leader. Kill it: the
+other two choose another one, and the client waits for that.
 
 ```sh
 leader=$(grep -h "RaftLeader.* range: 2," node-*.log | sort | tail -1 | sed "s/.*server: \([0-9]*\),.*/\1/")
@@ -38,4 +38,4 @@ kill $(cat node-*.pid)
 ```
 
 `client --help` lists the client's exit codes. After 4, *unknown*, a write may have happened or may still happen: read the key
-before you write again. The directory `three-nodes` holds everything, so to begin anew delete it.
+before you write again. To begin anew, delete the directory `three-nodes`.
