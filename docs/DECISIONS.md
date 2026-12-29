@@ -53589,8 +53589,7 @@ its `statvfs` tells the free space, and std has nothing that does.
 
 **Rejected.**
 - *`tracing-subscriber` for the log.* It keeps a registry of spans, and the program has none. Sixty lines do what is needed.
-- *To make the data directory,* or to go on without a lock.
-- *A bound on a value as a setting,* for the reason above.
+- *To make the data directory,* or to go on without a lock. *A bound on a value as a setting,* for the reason above.
 
 **How it was tested.** `tests/node.rs` starts the built program as a process and looks at its exit code and its last line, eight
 tests. The control passes, 151 tests of `ananke-server` and `ananke-env`
@@ -53605,8 +53604,9 @@ each test failed for that (the same run and [52587910608](https://github.com/pch
   counted together:* the test of the bounds fails.
 - *A short ballast,* 1.5 MiB in place of 2; *a line counted from 0;* a failure of the flusher at the level of a detail; a sample
   file with another default than the program's.
-- Three of these runs were ended by hand. The tests had ended, but a node that they had left behind held the run open. They kill
-  every node that they start now.
+- Three of these cases were ended by hand: a node that their tests had left behind held the job open. The tests kill every node
+  that they start now, and the first of the three ends after a minute, red for the same four reasons, beside a green control
+  ([52589879634](https://github.com/pchrysostomou/ananke/actions/runs/52589879634)).
 
 ---
 
