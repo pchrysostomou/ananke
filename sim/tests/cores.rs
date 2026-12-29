@@ -301,14 +301,14 @@ fn a_read_that_takes_the_round_under_way_is_caught() {
     for world in SHARED {
         passes(world);
     }
-    // The correct core was asked for a read behind an old answer 52,260 times in 90,000 schedules.
+    // In 90,000 schedules the correct core was asked for a read behind an old answer 63,294 times,
+    // and 12,397 times that was the answer to a heartbeat which had left at the read's own reading.
     let late = passes(LATE);
     assert!(
-        late.overtaken > late.schedules / 4,
+        late.overtaken > late.schedules / 2 && late.at_its_reading > late.schedules / 10,
         "{}: {late:?}",
         LATE.name
     );
-    assert!(late.at_its_reading > 0, "{}: {late:?}", LATE.name);
     for variant in [
         Variant::ReadTakesTheRoundUnderWay,
         Variant::HeartbeatAtTheReadsReadingCounts,
@@ -320,6 +320,11 @@ fn a_read_that_takes_the_round_under_way_is_caught() {
             "{}, {variant:?}: a stale read on {stale} schedules",
             LATE.name
         );
-        assert!(stale > 0, "{}, {variant:?}: no read was stale", LATE.name);
+        // 1,600 of 6,000 schedules for the first of them, and 478 for the second.
+        assert!(
+            stale as u64 > runs.tally.schedules / 20,
+            "{}, {variant:?}: a read is stale on {stale} schedules only",
+            LATE.name
+        );
     }
 }
