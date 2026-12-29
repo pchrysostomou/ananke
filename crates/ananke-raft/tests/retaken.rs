@@ -12,6 +12,8 @@
 //! still on their way (D-254). A receiver that lets one of them begin the stream, or takes one
 //! from before the place where it stands, can end up in a circle with its leader. The tests put
 //! each chunk at every place of the pass that is sent anew, and then draw what a bad wire does.
+//!
+//! And a server that is fed by hand and cannot go on just as it decides on the install (D-294).
 
 mod support;
 
@@ -23,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::real::RealEnv;
-use ananke_env::sim::{Sim, SimConfig, SimEnv};
+use ananke_env::sim::{Refused, Sim, SimConfig, SimEnv};
 use ananke_env::{
     Clock, Either, Environment, File, FileSystem, Network, NodeId, OpenOptions, Rng, Socket,
     TraceEvent, race,
@@ -1059,8 +1061,9 @@ fn a_sound_wire() -> Sim {
     Sim::new(config)
 }
 
-/// Starts server 1 of three on `node`, over what is in its directory.
-fn start(sim: &Sim, node: NodeId, variants: Variants) {
+/// Starts server 1 of three on `node`, over what is in its directory. How its `run` ended, once it
+/// has.
+fn start(sim: &Sim, node: NodeId, variants: Variants) -> Arc<Mutex<Option<String>>> {
     let raft = RaftConfig {
         variants,
         ..RaftConfig::default()
@@ -1076,9 +1079,14 @@ fn start(sim: &Sim, node: NodeId, variants: Variants) {
     };
     let env = sim.env(node);
     let inner = env.clone();
+    let ended: Arc<Mutex<Option<String>>> = Arc::default();
+    let ends = ended.clone();
     env.spawn("raft", async move {
-        let _ = run(inner, config).await;
+        let end = run(inner, config).await;
+        let how = end.map_or_else(|error| error.to_string(), |()| "no error".to_owned());
+        *ends.lock().unwrap() = Some(how);
     });
+    ended
 }
 
 /// A real server on a node of its own, and the node of a leader that is written by hand,
@@ -1363,5 +1371,117 @@ fn a_checkpoint_with_a_table_that_no_frame_can_name_is_not_streamed() {
         let refused = opened.map(|error| error.kind());
         let expected = (!streams).then_some(std::io::ErrorKind::InvalidData);
         assert_eq!(refused, expected, "a table of {size} bytes");
+    }
+}
+
+/// What server 1 sends within `time`.
+async fn sent_within<S: Socket>(env: &SimEnv, sock: &S, time: Duration) -> Vec<Message> {
+    let until = env.clock().now() + time;
+    let mut sent = Vec::new();
+    loop {
+        let recv = std::pin::pin!(sock.recv());
+        let timer = std::pin::pin!(env.clock().sleep_until(until));
+        let Either::Left(got) = race(env, recv, timer).await else {
+            return sent;
+        };
+        sent.extend(Frame::decode(got.unwrap().1).map(|frame| frame.message));
+    }
+}
+
+/// The entries that server 1 has still to apply when the last chunk comes. The snapshot is past
+/// them, so the server switches to it.
+const HELD: Index = AT.0 - 1;
+
+/// An apply of a real server fails while the server decides on an install. The leader by hand has
+/// it hold [`HELD`] committed entries, each of them a synced batch on a slow disk, and sends the
+/// last chunk. The server closes the queue of its `apply` task and waits for the end of that, and
+/// it answers no heartbeat meanwhile. Then its disk refuses the next write of the log, which is an
+/// apply's. How `run` ended within a second, if it did.
+fn an_apply_fails_under_a_decision(seed: u64, variants: Variants) -> Option<String> {
+    let mut config = SimConfig::new(seed);
+    config.net.p_drop = 0.0;
+    config.net.p_duplicate = 0.0;
+    let mut sim = Sim::new(config);
+    let (server, by_hand) = (sim.add_node(), sim.add_node());
+    sim.set_disk_delay(server, Duration::from_millis(2), Duration::from_millis(3));
+    let ended = start(&sim, server, variants);
+    let disk = sim.env(server);
+    on_node(&mut sim, by_hand, move |env| async move {
+        let sock = env.net().bind(addr(2)).await.unwrap();
+        let dir = Path::new("/leader");
+        let store = leader(&env, engine_config(dir)).await;
+        let version = take(&env, &store, dir).await;
+        let mut parts = chunks(&env, &version, variants).await;
+        let message = parts.pop().expect("a stream has chunks");
+        let last = Frame {
+            from: ServerId(2),
+            message,
+        };
+        for chunk in &parts {
+            let (status, ..) = answer_to(&env, &sock, chunk).await;
+            assert_eq!(status, SnapshotStatus::More);
+        }
+        let append = |prev_index: Index, entries: Vec<Entry>| {
+            let message = Message::AppendEntries {
+                term: TERM,
+                prev_index,
+                prev_term: prev_index.min(1),
+                entries,
+                commit: HELD,
+                sent: 1,
+                settled: false,
+            };
+            let from = ServerId(2);
+            Frame { from, message }.encode()
+        };
+        let taken = |message: &Message| {
+            matches!(
+                message,
+                Message::AppendEntriesResponse { success: true, .. }
+            )
+        };
+        let held = (1..=HELD).map(|index| entry(1, index, 20)).collect();
+        sock.send(addr(1), append(0, held)).await.unwrap();
+        let answers = sent_within(&env, &sock, Duration::from_millis(30)).await;
+        assert!(answers.iter().any(taken), "seed {seed}: {answers:?}");
+        sock.send(addr(1), last.encode()).await.unwrap();
+        let mut decides = false;
+        for _ in 0..4 {
+            sock.send(addr(1), append(HELD, Vec::new())).await.unwrap();
+            let answers = sent_within(&env, &sock, Duration::from_millis(15)).await;
+            decides = !answers.iter().any(taken);
+            if decides {
+                break;
+            }
+        }
+        assert!(decides, "seed {seed}: it answers every heartbeat");
+        let log: fn(&Path) -> bool = |path| path.extension() == Some("wal".as_ref());
+        disk.fs().refuse_next(Refused::Write { kept: 0 }, log);
+        env.clock().sleep(Duration::from_secs(1)).await;
+        assert!(!disk.fs().refusal_is_due(), "seed {seed}: no apply met it");
+    });
+    let events = sim.trace();
+    let switched =
+        |event: &TraceEvent| matches!(event, TraceEvent::RaftSnapshot { taken: false, .. });
+    assert!(
+        !events.iter().any(|record| switched(&record.event)),
+        "seed {seed}: the apply failed before the switch"
+    );
+    ended.lock().unwrap().clone()
+}
+
+/// A server that decides on an install waits for its `apply` task to drain the queue, and a task
+/// that has ended at an error drains nothing. So the word that an apply has failed ends the server
+/// there too. Under `ApplyFailsAlone`, the server as it was, nobody tells it: it waits for ever,
+/// up and useless.
+// D-294: an error of the flusher or of an apply ends the server.
+#[test]
+fn an_apply_that_fails_while_an_install_is_decided_ends_the_server() {
+    for seed in 0..20 {
+        let right = an_apply_fails_under_a_decision(seed, Variants::correct());
+        let refused = Some("the disk refused the write");
+        assert_eq!(right.as_deref(), refused, "seed {seed}");
+        let old = an_apply_fails_under_a_decision(seed, Variant::ApplyFailsAlone.into());
+        assert_eq!(old, None, "seed {seed}: it waits for ever");
     }
 }
