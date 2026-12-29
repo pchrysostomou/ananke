@@ -1950,6 +1950,44 @@ fn a_crash_ends_a_standstill_of_the_clock() {
     );
 }
 
+/// A machine stands still, its clock starts again at zero under a new process, and it stands still
+/// a second time. The clock has counted neither standstill, and a timer that the new process set
+/// waits for the second one alone.
+// D-296
+#[test]
+fn a_clock_that_starts_again_after_a_standstill_and_stands_still_once_more_counts_neither() {
+    let mut sim = Sim::new(SimConfig::new(9));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    sim.run_until(at_ms(10));
+    sim.suspend(node);
+    sim.run_until(at_ms(30));
+    sim.resume(node);
+    sim.run_until(at_ms(40));
+    assert_eq!(env.clock().now(), at_ms(20));
+    sim.crash(node);
+    sim.start_clock(node);
+    sim.restart(node);
+    assert_eq!(env.clock().now(), Instant::ZERO);
+    let woke = log();
+    let (clock, seen) = (env.clone(), woke.clone());
+    env.clone().spawn("restarted", async move {
+        clock.clock().sleep(ms(11)).await;
+        seen.lock().unwrap().push(clock.clock().now());
+    });
+    sim.run_until(at_ms(45));
+    assert_eq!(env.clock().now(), at_ms(5));
+    sim.suspend(node);
+    sim.run_until(at_ms(65));
+    assert_eq!(env.clock().now(), at_ms(5), "it stands still");
+    sim.resume(node);
+    sim.run_until(at_ms(70));
+    let early = woke.lock().unwrap().len();
+    assert_eq!(early, 0, "ten of its eleven milliseconds have passed");
+    sim.run_until(at_ms(71));
+    assert_eq!(*woke.lock().unwrap(), [at_ms(11)]);
+}
+
 // D-215
 #[test]
 #[should_panic(expected = "its timers are set by its clock")]
