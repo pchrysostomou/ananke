@@ -18,7 +18,9 @@
 //!   ([`Variant::ConfirmedReadWaitsForSuccess`]), and so is one whose joint entry goes in beside
 //!   the open fence of a voter that stays ([`Variant::JointEntryBesideAnOpenFence`]);
 //! - where reads share their rounds, a leader that lets a read take the round under way is caught
-//!   ([`Variant::ReadTakesTheRoundUnderWay`]), in the world whose answers come late ([`LATE`]);
+//!   ([`Variant::ReadTakesTheRoundUnderWay`]), in the world whose answers come late ([`LATE`]), and
+//!   so is one that takes a heartbeat from before the read for a round, where the clock stood still
+//!   in between ([`Variant::HeartbeatAtTheReadsReadingCounts`]);
 //! - a group that lost a minority of its stores commits again once its servers hear each
 //!   other: the fence leaves no group stuck. The changes of voters here keep their number. One
 //!   to fewer voters has a directed schedule.
@@ -266,8 +268,8 @@ fn a_group_that_lost_a_minority_of_its_stores_goes_on() {
 /// misses a commit from before it came, and none leaves a read waiting that a majority has
 /// confirmed. Servers restart here, hand over and lose their stores, and voters change. In [`LATE`]
 /// the answers to a leader's round also come after others have committed an entry without it, and a
-/// leader that lets a read take the round under way is caught there for a stale read. The other
-/// three worlds do not catch it: of 6,000 schedules in each, none did.
+/// leader that lets a read take the round under way is caught there for a stale read. So is one that
+/// goes by the clock's reading alone, since the clock stands still in some steps.
 // D-297: reads share a round.
 #[test]
 fn a_read_that_takes_the_round_under_way_is_caught() {
@@ -306,10 +308,18 @@ fn a_read_that_takes_the_round_under_way_is_caught() {
         "{}: {late:?}",
         LATE.name
     );
-    let taken = Variants::of(&[Variant::ReadTakesTheRoundUnderWay]);
-    let runs = of(LATE, taken, HIGH_RATE_SHARE);
-    let stale = |(_, why): &&(u64, String)| why.contains("a stale read");
-    let stale = runs.broken.iter().filter(stale).count();
-    println!("{}: a stale read on {stale} schedules", LATE.name);
-    assert!(stale > 0, "{}: no read was stale", LATE.name);
+    assert!(late.at_its_reading > 0, "{}: {late:?}", LATE.name);
+    for variant in [
+        Variant::ReadTakesTheRoundUnderWay,
+        Variant::HeartbeatAtTheReadsReadingCounts,
+    ] {
+        let runs = of(LATE, Variants::of(&[variant]), HIGH_RATE_SHARE);
+        let stale = |(_, why): &&(u64, String)| why.contains("a stale read");
+        let stale = runs.broken.iter().filter(stale).count();
+        println!(
+            "{}, {variant:?}: a stale read on {stale} schedules",
+            LATE.name
+        );
+        assert!(stale > 0, "{}, {variant:?}: no read was stale", LATE.name);
+    }
 }

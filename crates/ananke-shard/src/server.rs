@@ -3383,7 +3383,8 @@ impl<E: Environment> Host for ServerHost<E> {
             .map_or(0, |store| store.incarnation());
         match message {
             Message::AppendEntries { sent, term, .. } => {
-                *sent = now_nanos(&self.env);
+                // D-297: the core has put there what it gave the latest read, which can be ahead.
+                *sent = now_nanos(&self.env).max(*sent);
                 self.took_office(range, *term);
             }
             Message::AppendEntriesResponse {

@@ -81,7 +81,8 @@ pub enum Message {
         /// The leader's clock when it sent this, in nanoseconds, opaque to the
         /// follower and echoed back in the response: what a lease is measured
         /// from, and what tells a read-index round which acknowledgements came
-        /// after the read (RAFT.md §1). The server stamps it on the way out.
+        /// after the read (RAFT.md §1). The server stamps it on the way out. Where reads share
+        /// rounds it is what the core gave the latest read, if that is later (D-297).
         sent: u64,
         /// Whether the receiver's loss is settled (RAFT.md §1): this leader heard its
         /// re-seeded mark, appended a fence after that, and committed the fence without it.

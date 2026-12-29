@@ -313,7 +313,8 @@ async fn send_message<E: Environment>(
     incarnation: u64,
 ) {
     match &mut message {
-        Message::AppendEntries { sent, .. } => *sent = now_nanos(env),
+        // D-297: the core has put there what it gave the latest read, which can be ahead.
+        Message::AppendEntries { sent, .. } => *sent = now_nanos(env).max(*sent),
         Message::AppendEntriesResponse {
             local,
             incarnation: mine,
