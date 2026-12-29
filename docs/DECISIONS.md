@@ -53114,15 +53114,17 @@ reads are judged ([52417317857](https://github.com/pchrysostomou/ananke/actions/
 No correct run trips it at 1,000 seeds of merges, collections, installs, splits, balance and the sharded sweep
 ([52417317857](https://github.com/pchrysostomou/ananke/actions/runs/52417317857)).
 
-**The pair is two breaks by patch.** No line of the server makes a node serve from such a replica. Its store leaves the
-tables with it, and a request for a range that the node has not got is refused (`refuse_unheld`). So a patch lets the
-node read the range's first key once more right after a collection, and another lets it apply the replica's first entry
-once more. The clause names both on each of 20 seeds, and no other check does
-([52301115778](https://github.com/pchrysostomou/ananke/actions/runs/52301115778)). It has to be the first entry: check 1
-takes a replica that has gone for an empty one, and names any later entry by itself
-([52282198978](https://github.com/pchrysostomou/ananke/actions/runs/52282198978)). No variant of the server trips the
-clause: its pair is these two patches and the lists by hand. SHARD.md §12 makes that a question to the owner, and the
-entry that closes the stage answers it under the delegation.
+**What trips it.** `LaterStartMakesUserRanges` does (D-225). A node loses its store, and a later start makes the node's
+user ranges again as if it had never had them. Such a replica has no descriptor, so the start does not state it, and
+what it applies is wrong. Both forms of the clause name the same record, on every seed that the test runs and on 1,000
+of 1,000 in a trial ([52420564777](https://github.com/pchrysostomou/ananke/actions/runs/52420564777)). Other checks speak there too,
+since that node votes on a store that it has lost. Two breaks by patch show what the clause alone sees, on a node that
+has lost nothing. One lets the node read the range's first key once more right after a collection, and the other lets it
+apply the replica's first entry once more. The clause names both on each of 20 seeds, and no other check does
+([52301115778](https://github.com/pchrysostomou/ananke/actions/runs/52301115778)). No line of the server does either:
+the store of such a replica leaves the tables with it, and a request for a range that the node has not got is refused
+(`refuse_unheld`). It has to be the first entry: check 1 takes a replica that has gone for an empty one, and names any
+later entry by itself ([52282198978](https://github.com/pchrysostomou/ananke/actions/runs/52282198978)).
 
 **What it costs.** A record costs the same steps at 10, 100 and 1,000 ranges (`sim/tests/steps.rs`). A start and a
 refusal cost as much as the node has replicas.
@@ -53288,7 +53290,8 @@ a second for each of the ninety pairs (52348761553; D-284).
    and that fault cannot come to this one. `ChangeBeforeFirstApply` does, on every seed (D-285).
 5. *An operator whose range was merged away waited for ever* (ananke#411). It gives the move up now (D-286).
 6. *No check said that a node must not serve from a replica that it no longer has* (ananke#433). A clause beside check 9
-   does, and no correct run trips it at 1,000 seeds (D-287).
+   does. No correct run trips it at 1,000 seeds, and `LaterStartMakesUserRanges` trips it on every seed of its run
+   (D-287).
 7. *The larger form of the second criterion had no run.* It has one (D-284).
 8. *Nobody had opened a store of `ananke-storage` that an older release wrote.* 0.3.0 and every build since lost the log
    of one of 0.2.0, without an error (ananke#445). It is read now, and the tests hold a store of each release (D-288).
@@ -53311,10 +53314,6 @@ a second for each of the ninety pairs (52348761553; D-284).
 - The rule of shape (e) is shown on `AttemptTakenUpAtOnce`. A leader as it ships has no attempt in hand there (D-281).
 - The frames of a round are asked on ranges that stand still, where one with persists may make one more for each (D-274).
 - The balance check is asked on uniform schedules alone, as every check about time is (D-242).
-- The clause beside check 9 (D-287) has no variant that trips it. No line of the server makes a node serve from a replica
-  that it has deleted, so a variant would be code that does nothing else. Two patches trip it on each of 20 seeds, and lists
-  written by hand. §12 calls a fold without a variant a question to the owner. It is answered here under the owner's
-  delegation: "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero".
 - The thousand ranges run at the counts that their cost allows: none at the gate, one in CI, two before a merge, 13 in the
   night. The common rule's *every tier* does not hold for them.
 

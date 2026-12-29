@@ -2197,11 +2197,34 @@ fn a_range_that_comes_back_by_its_log_harms_its_right_half() {
 }
 
 /// The pair, `LaterStartMakesUserRanges`: a later start on the store that a re-seed built makes
-/// the user ranges as first starts, and one of them votes. `no_vote_after_a_loss` names it. On
-/// every seed.
+/// the user ranges as first starts, and one of them votes. `no_vote_after_a_loss` names it. The
+/// node had lost its replica of that range with the store, and no start states the new one. So what
+/// it applies is wrong by the clause beside check 9 as well, and both forms of that clause name the
+/// same record. On every seed.
 // D-225
+// D-287: the clause.
 #[test]
 fn a_later_start_that_makes_the_user_ranges_votes_on_a_lost_store() {
     let later = NodeVariants::of(&[NodeVariant::LaterStartMakesUserRanges]);
-    ways_of(share(), Way::Later, later, "BAD", "votes BROKEN");
+    let found = sweep(share(), |seed| -> Result<_, String> {
+        let (said, records) = ways::traced(seed, Way::Later, later)?;
+        let served = invariants::AfterRemoval::default().first_wrong(&records);
+        Ok((said, served, invariants::served_plainly(&records)))
+    });
+    for (seed, found) in found.iter().enumerate() {
+        let (said, served, plainly) = found.as_ref().unwrap_or_else(|why| panic!("{why}"));
+        assert!(
+            said.starts_with("BAD") && said.contains("votes BROKEN"),
+            "seed {seed}: {said}"
+        );
+        assert!(
+            served.is_some() && served == plainly,
+            "seed {seed}: the clause on a replica that has gone names record {served:?}, and its \
+             plain form {plainly:?}"
+        );
+    }
+    println!(
+        "ways, Later, {later}: both named on {0} of {0} seeds",
+        share()
+    );
 }
