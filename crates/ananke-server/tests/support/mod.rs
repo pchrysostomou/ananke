@@ -1,0 +1,127 @@
+//! What the tests share that run the built program as a process (D-299, D-302).
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::pin::pin;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use ananke_env::{
+    Clock, Either, Environment, File, FileSystem, Lock, Network, OpenOptions, RealEnv, Socket, race,
+};
+use ananke_raft::apply::Command as Asked;
+use ananke_raft::client::{Reply, Request};
+use ananke_shard::RangeId;
+use ananke_shard::client::{RangedRequest, RangedResponse};
+use bytes::Bytes;
+
+/// The range that has every key of a user, until somebody splits it.
+pub const KEYS: RangeId = RangeId(2);
+
+/// A process of the program. It is killed when this is dropped, also where a test fails: one that is left
+/// over keeps the output of the tests open, and whoever reads that waits for good.
+pub struct Running(pub Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts a node with the file `node.toml` in `dir`. What it says is added to the file `log` there.
+pub fn start(dir: &Path) -> Running {
+    let log = "exec \"$0\" node --config \"$1\" 2>> \"$2\"";
+    let child = Command::new("sh")
+        .args(["-c", log, env!("CARGO_BIN_EXE_ananke-server")])
+        .args([dir.join("node.toml"), dir.join("log")])
+        .stdin(Stdio::null())
+        .spawn();
+    Running(child.expect("started"))
+}
+
+/// Three addresses of this machine that no other run of these tests has while the lock is held.
+///
+/// Their ports lie below those that a system gives to whoever asks for any, which begin at 32768 on Linux
+/// and at 49152 on macOS. From among those, the port of a node that was killed could go to somebody else
+/// before the node is back.
+pub fn addresses() -> (Vec<SocketAddr>, Lock) {
+    let dir = std::env::temp_dir().join("ananke-test-ports");
+    RealEnv::run(|env| async move {
+        env.fs().create_dir_all(&dir).await.expect("a directory");
+        for first in (13_000..19_000).step_by(3) {
+            // The file of another user cannot be opened, and then the ports are his.
+            let Ok(Some(lock)) = env.fs().lock(&dir.join(first.to_string())).await else {
+                continue;
+            };
+            let mut held = Vec::new();
+            for port in first..first + 3 {
+                held.extend(env.net().bind(([127, 0, 0, 1], port).into()).await);
+            }
+            if held.len() == 3 {
+                return (held.iter().map(Socket::local_addr).collect(), lock);
+            }
+        }
+        panic!("no three ports are free");
+    })
+}
+
+/// Asks `done` until it says yes. A minute is far more than any of it takes. `done` can run an environment
+/// of its own, so it is not asked inside of one.
+pub fn wait(what: &str, mut done: impl FnMut() -> bool) {
+    let clock = RealEnv::run(|env| std::future::ready(*env.clock()));
+    let end = clock.now() + Duration::from_secs(60);
+    while !done() {
+        assert!(clock.now() < end, "{what}: not within a minute");
+        RealEnv::run(|env| async move { env.clock().sleep(Duration::from_millis(20)).await });
+    }
+}
+
+/// What the node at `to` answers to `command` for `range`, if it does within ten seconds.
+pub fn ask(to: SocketAddr, range: RangeId, command: Asked) -> Option<Reply> {
+    RealEnv::run(|env| async move {
+        let any = "127.0.0.1:0".parse().expect("an address");
+        let sock = env.net().bind(any).await.expect("a socket");
+        let request = Request {
+            client: 9,
+            seq: 1,
+            command,
+        };
+        let request = RangedRequest {
+            range,
+            generation: 1,
+            request,
+        };
+        sock.send(to, request.encode()).await.expect("sent");
+        let until = env.clock().now() + Duration::from_secs(10);
+        let answer = pin!(sock.recv());
+        match race(&env, answer, pin!(env.clock().sleep_until(until))).await {
+            Either::Left(Ok((_, bytes))) => {
+                let answer = RangedResponse::decode(bytes).expect("an answer");
+                Some(answer.response.reply)
+            }
+            _ => None,
+        }
+    })
+}
+
+pub fn write(path: &Path, text: String) {
+    RealEnv::run(|env| async move {
+        let options = OpenOptions::new().write(true).create(true).truncate(true);
+        let file = env.fs().open(path, options).await?;
+        file.write_at(0, Bytes::from(text)).await
+    })
+    .expect("written");
+}
+
+/// The text of the file at `path`, and an empty one where it is missing.
+pub fn read(path: &Path) -> String {
+    RealEnv::run(|env| async move {
+        let Ok(file) = env.fs().open(path, OpenOptions::new().read(true)).await else {
+            return String::new();
+        };
+        let size = usize::try_from(file.size().await.expect("a size")).expect("small");
+        let bytes = file.read_at(0, size).await.expect("read");
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}

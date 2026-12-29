@@ -1,27 +1,17 @@
 //! `ananke-server node` as a process of its own: how it ends, by its exit code and its last line (D-299).
 
+mod support;
+
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
 
-use ananke_env::{Clock, Environment, File, FileSystem, Network, OpenOptions, RealEnv, Socket};
-use ananke_raft::apply::{Command as Write, Outcome, SplitRefusal};
-use ananke_raft::client::{Reply, Request};
-use ananke_shard::RangeId;
-use ananke_shard::client::{MAX_VALUE_LEN, RangedRequest, RangedResponse};
+use ananke_env::{Environment, File, FileSystem, Lock, OpenOptions, RealEnv};
+use ananke_raft::apply::{Command as Asked, Outcome, SplitRefusal};
+use ananke_raft::client::Reply;
+use ananke_shard::client::MAX_VALUE_LEN;
 use bytes::Bytes;
-
-/// A process of the program. It is killed when this is dropped, also where a test fails: one that is left
-/// over keeps the output of the tests open, and whoever reads that waits for good.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use support::{KEYS, Running, addresses, ask, read, start, wait, write};
 
 /// One node with a file of its own and an empty data directory.
 struct Node {
@@ -29,24 +19,19 @@ struct Node {
     child: Option<Running>,
     dir: tempfile::TempDir,
     ports: Vec<SocketAddr>,
+    _ports: Lock,
 }
 
 impl Node {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("a directory");
-        let ports = RealEnv::run(|env| async move {
-            let mut held = Vec::new();
-            for _ in 0..3 {
-                let any = "127.0.0.1:0".parse().expect("an address");
-                held.push(env.net().bind(any).await.expect("a free port"));
-            }
-            held.iter().map(Socket::local_addr).collect()
-        });
+        let (ports, lock) = addresses();
         let data = dir.path().join("data");
         RealEnv::run(|env| async move { env.fs().create_dir_all(&data).await }).expect("made");
         let node = Self {
             dir,
             ports,
+            _ports: lock,
             child: None,
         };
         node.file("", &node.ports);
@@ -73,20 +58,10 @@ impl Node {
         write(&self.at("node.toml"), text);
     }
 
-    fn start(&self) -> Running {
-        let log = "exec \"$0\" node --config \"$1\" 2>> \"$2\"";
-        let child = Command::new("sh")
-            .args(["-c", log, env!("CARGO_BIN_EXE_ananke-server")])
-            .args([self.at("node.toml"), self.at("log")])
-            .stdin(Stdio::null())
-            .spawn();
-        Running(child.expect("started"))
-    }
-
     /// Starts the node and waits until its log has `line` once more than before.
     fn run_until(&mut self, line: &str) {
         let before = self.log().matches(line).count();
-        self.child = Some(self.start());
+        self.child = Some(start(self.dir.path()));
         wait(line, || self.log().matches(line).count() > before);
     }
 
@@ -95,13 +70,12 @@ impl Node {
     }
 
     fn log(&self) -> String {
-        let path = self.at("log");
-        RealEnv::run(|env| async move { text(&env, &path).await })
+        read(&self.at("log"))
     }
 
     /// Starts the node, which has to end: its exit code and the last line of the log.
     fn ends(&self) -> (Option<i32>, String) {
-        let mut child = self.start();
+        let mut child = start(self.dir.path());
         let mut code = None;
         wait("the end of the node", || {
             code = child.0.try_wait().expect("a child");
@@ -120,42 +94,12 @@ impl Node {
     }
 }
 
-/// Asks `done` until it says yes. A minute is far more than any of it takes. `done` can run an environment
-/// of its own, so it is not asked inside of one.
-fn wait(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..3_000 {
-        if done() {
-            return;
-        }
-        RealEnv::run(|env| async move { env.clock().sleep(Duration::from_millis(20)).await });
-    }
-    panic!("{what}: not within a minute");
-}
-
-fn write(path: &Path, text: String) {
-    RealEnv::run(|env| async move {
-        let options = OpenOptions::new().write(true).create(true).truncate(true);
-        let file = env.fs().open(path, options).await?;
-        file.write_at(0, Bytes::from(text)).await
-    })
-    .expect("written");
-}
-
 fn size(path: &Path) -> u64 {
     RealEnv::run(|env| async move {
         let file = env.fs().open(path, OpenOptions::new().read(true)).await?;
         file.size().await
     })
     .expect("a size")
-}
-
-async fn text(env: &RealEnv, path: &Path) -> String {
-    let Ok(file) = env.fs().open(path, OpenOptions::new().read(true)).await else {
-        return String::new();
-    };
-    let size = usize::try_from(file.size().await.expect("a size")).expect("small");
-    let bytes = file.read_at(0, size).await.expect("read");
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// The node says it before it looks at its store.
@@ -189,12 +133,8 @@ fn a_data_directory_that_is_missing_or_taken_or_full_is_told() {
     node.run_until(RUNS);
     node.has_to_end_with(12, &["another process has the data directory"]);
     node.kill();
-    let path = node.at("node.toml");
-    let gone = RealEnv::run(|env| async move { text(&env, &path).await });
-    write(
-        &node.at("node.toml"),
-        gone.replace("/data\"", "/unmounted\""),
-    );
+    let file = node.at("node.toml");
+    write(&file, read(&file).replace("/data\"", "/unmounted\""));
     node.has_to_end_with(11, &["is not there. Is its disk mounted?"]);
 }
 
@@ -269,37 +209,14 @@ fn a_disk_that_hangs_ends_the_node() {
     node.has_to_end_with(22, &["ERROR", "has not returned for", "data/LOCK"]);
 }
 
-/// The client asks until the node answers. A node alone has no leader, so a write that is not too large
-/// gets another answer.
+/// A node alone has no leader, so a write that is not too large gets another answer.
 #[test]
 fn a_node_refuses_a_value_that_is_too_large() {
     let mut node = Node::new();
     node.run_until(OPENED);
-    let to = node.ports[0];
     let answer = |len: usize| {
-        RealEnv::run(|env| async move {
-            let any = "127.0.0.1:0".parse().expect("an address");
-            let sock = env.net().bind(any).await.expect("a socket");
-            let (key, value) = (Bytes::from_static(b"k"), Bytes::from(vec![7; len]));
-            let (range, generation) = (RangeId(2), 1);
-            let command = Write::Put { key, value };
-            let request = Request {
-                client: 9,
-                seq: 1,
-                command,
-            };
-            let request = RangedRequest {
-                range,
-                generation,
-                request,
-            };
-            sock.send(to, request.encode()).await.expect("sent");
-            let (_, bytes) = sock.recv().await.expect("an answer");
-            RangedResponse::decode(bytes)
-                .expect("an answer")
-                .response
-                .reply
-        })
+        let (key, value) = (Bytes::from_static(b"k"), Bytes::from(vec![7; len]));
+        ask(node.ports[0], KEYS, Asked::Put { key, value }).expect("an answer")
     };
     let too_large = Reply::Outcome(Outcome::Refused(SplitRefusal::TooLarge));
     assert_eq!(answer(MAX_VALUE_LEN + 1), too_large);

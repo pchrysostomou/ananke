@@ -1,0 +1,275 @@
+//! Three nodes on one machine, each a process of the built program, and the built client (D-302). Keys are
+//! written, the node that leads is killed, the keys are read, it starts again, and each of the three gives
+//! them.
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+use ananke_env::{Environment, FileSystem, Lock, RealEnv};
+use ananke_raft::apply::{Command as Asked, Outcome};
+use ananke_raft::client::Reply;
+use ananke_shard::RangeId;
+use ananke_shard::system::META_RANGE;
+use support::{KEYS, Running, addresses, ask, read, start, wait, write};
+
+/// The exit codes of `ananke-client`: it is done, the key has no value, it has not happened and will not,
+/// and nobody can say.
+const DONE: i32 = 0;
+const NO_VALUE: i32 = 1;
+const NOT_DONE: i32 = 3;
+const UNKNOWN: i32 = 4;
+
+struct Node {
+    /// It stands first, so that it is killed before its directory goes.
+    running: Option<Running>,
+    dir: PathBuf,
+    addr: SocketAddr,
+}
+
+/// Three nodes that found a cluster, and what each key can have. Node 1 is the first of them.
+struct Cluster {
+    nodes: Vec<Node>,
+    /// A write that is done leaves its value alone. One that ended as unknown may have happened, or may still
+    /// happen, so it leaves two: the key has the old value or the new one.
+    keys: BTreeMap<String, Vec<Option<String>>>,
+    _dir: tempfile::TempDir,
+    _ports: Lock,
+}
+
+impl Drop for Cluster {
+    /// Where the test fails it shows what each node said.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for (at, node) in self.nodes.iter().enumerate() {
+                eprintln!("--- the log of node {}\n{}", at + 1, node.log());
+            }
+        }
+    }
+}
+
+impl Node {
+    fn log(&self) -> String {
+        read(&self.dir.join("log"))
+    }
+}
+
+impl Cluster {
+    /// `first` stands at the top of each node's file.
+    fn new(first: &str) -> Self {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (ports, lock) = addresses();
+        let mut nodes = String::new();
+        for (at, addr) in ports.iter().enumerate() {
+            nodes += &format!("{} = \"{addr}\"\n", at + 1);
+        }
+        let node = |(at, addr)| {
+            let dir = dir.path().join(format!("node-{}", at + 1));
+            let data = dir.join("data");
+            let made = data.clone();
+            RealEnv::run(|env| async move { env.fs().create_dir_all(&made).await }).expect("made");
+            let own = format!("{first}\nballast_mib = 0\nid = {}\ndata = {data:?}", at + 1);
+            write(
+                &dir.join("node.toml"),
+                format!("{own}\n[cluster.nodes]\n{nodes}"),
+            );
+            let running = Some(start(&dir));
+            Node { running, dir, addr }
+        };
+        Self {
+            nodes: ports.into_iter().enumerate().map(node).collect(),
+            keys: BTreeMap::new(),
+            _dir: dir,
+            _ports: lock,
+        }
+    }
+
+    /// The nodes `ids` as the client takes them.
+    fn named(&self, ids: &[usize]) -> String {
+        let one = |id: &usize| format!("{id}={}", self.nodes[id - 1].addr);
+        ids.iter().map(one).collect::<Vec<_>>().join(",")
+    }
+
+    /// The node that says of itself that it leads `range`.
+    fn leader(&self, range: RangeId) -> Option<usize> {
+        (1..=3).find(|id| {
+            let node = &self.nodes[id - 1];
+            let asked = || ask(node.addr, range, Asked::DescribeRange);
+            node.running.is_some()
+                && matches!(asked(), Some(Reply::Outcome(Outcome::Value(Some(_)))))
+        })
+    }
+
+    /// Asks for the lead of both ranges that a read goes to for node `to`. The one who leads brings that node
+    /// up to date before it hands over.
+    fn hand_over(&self, to: usize) {
+        for range in [META_RANGE, KEYS] {
+            if let Some(leads) = self.leader(range).filter(|leads| *leads != to) {
+                let to = to as u64;
+                ask(self.nodes[leads - 1].addr, range, Asked::Transfer { to });
+            }
+        }
+    }
+
+    fn begin_put(&self, key: &str, value: &str) -> Running {
+        begin(&self.named(&[1, 2, 3]), &["put", key, value])
+    }
+
+    /// Whether a put of `value` that ended with `code` is done. What the key can have now is written down.
+    fn ended(&mut self, key: &str, value: &str, code: i32) -> bool {
+        let values = self.keys.entry(key.into()).or_insert_with(|| vec![None]);
+        match code {
+            DONE => *values = vec![Some(value.into())],
+            UNKNOWN => values.push(Some(value.into())),
+            _ => assert_eq!(code, NOT_DONE),
+        }
+        code == DONE
+    }
+
+    /// Writes `value` under a new key, one after the other, until `count` of these writes are done. One that
+    /// is not done is asked again under the same key.
+    fn put(&mut self, value: &str, count: usize) {
+        let mut done = 0;
+        for at in 0..2 * count {
+            let key = format!("{value}-{at}");
+            let mut code = NOT_DONE;
+            wait("a put ends", || {
+                code = end(self.begin_put(&key, value)).0;
+                code != NOT_DONE
+            });
+            done += usize::from(self.ended(&key, value, code));
+            if done == count {
+                return;
+            }
+        }
+        panic!("too many writes end as unknown: {:?}", self.keys);
+    }
+
+    /// Reads every key from the nodes `ids`. If it is one node, it gets the lead first, since only a leader
+    /// answers a read.
+    fn read_all(&self, ids: &[usize]) {
+        for (key, values) in &self.keys {
+            let mut has = None;
+            wait(&format!("{key} is read from {ids:?}"), || {
+                if let [only] = ids {
+                    self.hand_over(*only);
+                }
+                let (code, out) = end(begin(&self.named(ids), &["--timeout", "2", "get", key]));
+                has = (code == DONE).then(|| out.trim_end().to_owned());
+                assert!([DONE, NO_VALUE, NOT_DONE].contains(&code), "{code}: {out}");
+                code != NOT_DONE
+            });
+            assert!(
+                values.contains(&has),
+                "{key} has {has:?} at {ids:?}, where it can have {values:?}"
+            );
+        }
+    }
+}
+
+/// The built `ananke-client`, which lies beside `ananke-server`. Cargo makes it whenever its own crate is
+/// tested too, as in every run of the whole workspace. Where nobody has made it yet, this does.
+fn client() -> &'static Path {
+    static AT: OnceLock<PathBuf> = OnceLock::new();
+    AT.get_or_init(|| {
+        let at = Path::new(env!("CARGO_BIN_EXE_ananke-server")).with_file_name("ananke-client");
+        if !at.is_file() {
+            let made = at.parent().expect("a directory");
+            let profile = made.file_name().expect("a profile");
+            let made = Command::new(env!("CARGO"))
+                .args(["build", "-p", "ananke-client", "--profile"])
+                .arg(if profile == "debug" {
+                    "dev".as_ref()
+                } else {
+                    profile
+                })
+                .arg("--target-dir")
+                .arg(made.parent().expect("a directory"))
+                .status();
+            assert!(made.expect("cargo").success(), "the client is not built");
+        }
+        at
+    })
+}
+
+/// Starts the client with the nodes `nodes`.
+fn begin(nodes: &str, args: &[&str]) -> Running {
+    let child = Command::new(client())
+        .args(["--nodes", nodes])
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn();
+    Running(child.expect("started"))
+}
+
+/// The exit code of the client, and what it wrote.
+fn end(mut client: Running) -> (i32, String) {
+    let mut code = None;
+    wait("the end of the client", || {
+        code = client.0.try_wait().expect("a child");
+        code.is_some()
+    });
+    let mut out = String::new();
+    let stdout = client.0.stdout.take();
+    stdout
+        .expect("piped")
+        .read_to_string(&mut out)
+        .expect("a text");
+    let code = code.and_then(|code| code.code()).expect("an exit code");
+    (code, out)
+}
+
+/// The keys are written before the kill, at the kill and while the node is away. Some of them have an old
+/// value on the disk of the node that was killed, which it must not give any more.
+fn a_cluster_loses_the_node_that_leads(first: &str, meanwhile: usize) {
+    let mut cluster = Cluster::new(first);
+    cluster.put("before", 4);
+    let mut leads = None;
+    wait("a node leads", || {
+        leads = cluster.leader(KEYS);
+        leads.is_some()
+    });
+    let leads = leads.expect("a node");
+
+    // The puts go on at once. The first of them that ends says that the others are on their way.
+    let keys: Vec<String> = cluster.keys.keys().cloned().collect();
+    let mut puts: Vec<Running> = keys.iter().map(|k| cluster.begin_put(k, "at")).collect();
+    wait("a put ends", || {
+        let ended = |put: &mut Running| put.0.try_wait().expect("a child").is_some();
+        puts.iter_mut().any(ended)
+    });
+    cluster.nodes[leads - 1].running = None;
+    for (key, put) in keys.iter().zip(puts) {
+        let (code, _) = end(put);
+        cluster.ended(key, "at", code);
+    }
+    cluster.read_all(&[1, 2, 3]);
+
+    cluster.put("after", meanwhile);
+    let node = &mut cluster.nodes[leads - 1];
+    node.running = Some(start(&node.dir));
+    for id in 1..=3 {
+        cluster.read_all(&[id]);
+    }
+    for node in &mut cluster.nodes {
+        let node_ended = node.running.as_mut().expect("it runs").0.try_wait();
+        assert_eq!(node_ended.expect("a child"), None);
+        assert!(!node.log().contains(" ERROR "), "a node says an error");
+    }
+}
+
+#[test]
+fn a_key_outlives_the_node_that_leads() {
+    a_cluster_loses_the_node_that_leads("", 4);
+}
+
+/// The log goes after 16 writes, so the node that comes back gets a copy of the whole range.
+#[test]
+fn a_node_that_was_away_for_long_gets_a_copy() {
+    a_cluster_loses_the_node_that_leads("snapshot_threshold = 16", 40);
+}
