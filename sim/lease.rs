@@ -31,6 +31,11 @@
 //!    a leader, which answers a write. Then the old one goes on, and that client reads there. If
 //!    its clock stood still with it, its lease has not ended. No rule of the leader helps against
 //!    that, so its lease answers reads only where that is switched on (#356, D-296).
+//! 8. **[`stood_still_after_a_heartbeat`].** No lease answers reads. A tick's heartbeat leaves the
+//!    leader, whose machine stands still at that moment. The answer to it is late. The others elect
+//!    a leader, which answers a write. Then the old one goes on, a client reads there, and the late
+//!    answer comes. The clock reads what it read when the heartbeat left, and all the same that
+//!    answer must not confirm the read (D-297).
 //!
 //! A message takes one to five milliseconds, and none is lost but at a cut. The disks take no
 //! time, but for the slow write of shape 4, so a server that restarts is back long before its
@@ -613,6 +618,21 @@ impl Stage {
         });
     }
 
+    /// Runs step by step until the trace has such an event, and stops at that very moment.
+    // D-297
+    fn until_the_moment(&mut self, why: &str, is: impl Fn(&TraceEvent) -> bool) {
+        self.next = self.sim.trace_len();
+        let end = self.sim.now() + PATIENCE;
+        while self.sim.now() < end && self.sim.run_steps(1) > 0 {
+            let fresh = self.sim.trace_from(self.next);
+            self.next += fresh.len();
+            if fresh.iter().any(|record| is(&record.event)) {
+                return;
+            }
+        }
+        panic!("seed {}: {why}", self.sim.seed());
+    }
+
     /// The voter answers the next thing that the leader sends it.
     fn voter_answers(&mut self) {
         let (range, voter, old) = (self.range, server_addr(self.voter), server_addr(self.old));
@@ -920,6 +940,58 @@ pub fn stood_still(cluster: Cluster, seed: u64, still: Still, lease_reads: bool)
     stage.read();
     stage.sim.run_for(CUT);
     stage.heal(cut);
+    stage.read_there();
+    stage.end()
+}
+
+/// Shape 8: a read at a leader whose machine stood still from the moment at which a heartbeat left
+/// it. No lease answers a read. The client asks while the leader stands still, so its request is
+/// there when the leader goes on. The leader takes the read at the reading at which the heartbeat
+/// left, and begins a round for it. Then the voter's answer to that heartbeat arrives. It was given
+/// before the others elected a leader and before that one answered a write. The leader stays cut
+/// off until the round has begun, so that nothing tells it of its successor before.
+///
+/// # Panics
+///
+/// If a step of the shape does not happen. The message names the seed.
+// D-297
+#[must_use]
+pub fn stood_still_after_a_heartbeat(cluster: Cluster, seed: u64, variant: Variant) -> Report {
+    let mut stage = Stage::reading(cluster, seed, variant.into(), false);
+    let (old, voter, range) = (stage.old, stage.voter, stage.range);
+    let [leader, answers] = [old, voter].map(node_of_server);
+    stage.until_the_moment("no heartbeat leaves", |event| {
+        let TraceEvent::MessageSent {
+            from, to, payload, ..
+        } = event
+        else {
+            return false;
+        };
+        (*from, *to) == (server_addr(old), server_addr(voter))
+            && messages_of(payload).iter().any(|(of, message)| {
+                *of == range && matches!(message, Message::AppendEntries { .. })
+            })
+    });
+    stage.sim.suspend(leader);
+    stage.voter_answers();
+    stage.sim.run_for(LOOK);
+    assert!(
+        stage.sim.hold_frames(answers, leader) > 0,
+        "it was just sent"
+    );
+    let cut = stage.cut(old, &[stage.beside]);
+    let new = stage.next_leader();
+    stage.write(stage.away, new, "b");
+    stage.read();
+    stage.sim.run_for(DELIVERED);
+    stage.sim.resume(leader);
+    stage.until_the_moment("no round begins for the read", |event| {
+        matches!(event, TraceEvent::RaftReadRound { server, range: of, .. }
+            if (*server, *of) == (old, range))
+    });
+    stage.heal(cut);
+    stage.sim.release_frames(answers, leader);
+    stage.sim.run_for(CUT);
     stage.read_there();
     stage.end()
 }

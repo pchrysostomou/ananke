@@ -1,7 +1,7 @@
-//! The seven shapes of `sim/lease.rs`, on one group and on the node. In four of them a hand-over, a
+//! The eight shapes of `sim/lease.rs`, on one group and on the node. In four of them a hand-over, a
 //! restart or a late loop can lift the promise that a leader's lease rests on, or cut it short.
 //! In two a leader gets an answer to an append of an earlier office (RAFT.md §1, D-215). In the
-//! last one its clock stops with its machine (D-296). On each seed the correct system passes every
+//! last two its clock stops with its machine (D-296, D-297). On each seed the correct system passes every
 //! check, and the system without the rule runs beside it.
 
 use std::sync::Mutex;
@@ -413,4 +413,60 @@ fn a_leader_that_reads_by_its_lease_after_its_clock_stood_still_is_caught() {
 #[test]
 fn a_leader_that_reads_by_its_lease_after_its_clock_stood_still_is_caught_on_the_node() {
     read_at_a_leader_that_stood_still(Cluster::Node);
+}
+
+/// No lease answers reads. A tick's heartbeat leaves the leader, and its machine stands still at that
+/// moment, with its clock. Its successor answers a write. The machine goes on and takes a read at
+/// the reading at which the heartbeat left, and then the answer to that heartbeat comes. It says
+/// nothing about the read, which waits for a round of its own. A leader that goes by the reading
+/// alone takes it for a confirmation, and the read misses the write.
+fn read_behind_a_heartbeat_from_before_a_standstill(cluster: Cluster) {
+    let judged = Mutex::new(Judged::default());
+    let runs = sweep(seeds(), |seed| {
+        let run = |variant| {
+            let run = lease::stood_still_after_a_heartbeat(cluster, seed, variant);
+            assert_eq!(run.reads().0, 0, "seed {seed}: a lease served a read");
+            run
+        };
+        let correct = run(Variant::Correct);
+        let early = run(Variant::HeartbeatAtTheReadsReadingCounts);
+        (
+            checked("stood-still-after-a-heartbeat", &correct, &judged),
+            VariantOutcome::reported(early.checked.check()),
+            [correct.promises(), early.promises()],
+        )
+    });
+    print_judged("stood-still-after-a-heartbeat", cluster, judged);
+    let (mut correct, mut caught, mut promises) = (Vec::new(), Vec::new(), Vec::new());
+    for (passed, stale, kept) in runs {
+        correct.push(passed);
+        caught.push(stale);
+        promises.extend(kept);
+    }
+    verdict(&correct).unwrap();
+    verdict(&promises).expect("no promise is broken: they run out");
+    let of = caught.len();
+    let caught = violations(&caught);
+    say(
+        "a heartbeat at the read's reading counts",
+        cluster,
+        &caught,
+        of,
+    );
+    assert!(!caught.is_empty());
+    for why in caught {
+        assert!(why.contains(": linearizability: "), "{why}");
+    }
+}
+
+// D-297
+#[test]
+fn a_read_confirmed_by_a_heartbeat_from_before_a_standstill_is_caught() {
+    read_behind_a_heartbeat_from_before_a_standstill(Cluster::OneGroup);
+}
+
+// D-297
+#[test]
+fn a_read_confirmed_by_a_heartbeat_from_before_a_standstill_is_caught_on_the_node() {
+    read_behind_a_heartbeat_from_before_a_standstill(Cluster::Node);
 }
