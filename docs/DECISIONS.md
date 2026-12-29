@@ -52435,7 +52435,7 @@ times what it did, for three runs a seed in the place of two. All rows are divid
 
 ---
 
-## D-NNN — A walk reads only the tables that can hold its keys, a node keeps the table of ranges in memory for its applies, and level 0 is merged after installs too (SPEC.md §2, SHARD.md §1 and §7; Stage E; after D-021, D-220, D-233; ananke#438 and ananke#441)
+## D-NNN — A walk reads only the tables that can hold its keys, a node keeps the table of ranges in memory for its applies, and level 0 is merged after installs too (SPEC.md §2, SHARD.md §1 and §10; Stage E; after D-021, D-220, D-233; ananke#438 and ananke#441)
 
 **Decided 2026-12-28** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
@@ -52487,8 +52487,8 @@ for its right half. The split had been refused, as it has to be while a move of 
 ([52274750556](https://github.com/pchrysostomou/ananke/actions/runs/52274750556)).
 
 **What a read no longer hears of.** A walk that entered every table heard of damage in one that could hold none of its
-keys. It does not now, and neither does a walk that ends before it comes to a table. The open still reads and compares
-every table whole (D-233), and a merge reads its inputs whole.
+keys. It does not now, nor does a walk that ends before it comes to a table, nor the read of one key that lies outside a
+table of level 0. The open still reads and compares every table whole (D-233), and a merge reads its inputs whole.
 
 **What still reads widely.** The open of a range's store walks over the span of its log, and wide tables of level 0
 overlap that span. That is why the opens grow with level 0.
@@ -52500,15 +52500,21 @@ overlap that span. That is why the opens grow with level 0.
   1.74 million walks on 1,000 seeds agree with the walk over all keys, value for value and number for number
   ([52363486026](https://github.com/pchrysostomou/ananke/actions/runs/52363486026)).
 - What a node keeps of meta: `what_is_kept_of_the_meta_range_is_what_its_store_holds`, with entries of every kind, a
-  write that fails and a second store, and the runs of an install that meets a job of the apply, at every point.
+  write that fails, a second store and an entry behind an install that changes no record, and the runs of an install
+  that meets a job of the apply, at every point.
 - The rounds: `level_0_is_merged_after_installs_too` has at most N + 2 tables at N = 8 and 16, and 240 without the
-  number. One seed in four of the engine's and of the install's sweeps has a number as small as `l0_trigger`, since the
-  runs are too short for sixteen. An install asked for a round on 226 of 1,000 seeds of the engine's sweep and a range
-  delete on 149 ([52351155521](https://github.com/pchrysostomou/ananke/actions/runs/52351155521), whose two red jobs are told
-  below). In the shard's install sweep it was 8 of 32 seeds, and 50 of 200 of its re-seeds
-  ([52340156311](https://github.com/pchrysostomou/ananke/actions/runs/52340156311)). Three jobs of that run are red. In one
-  the test of level 0 still had a disk that takes no time, so that two tasks met at one instant. The engine's was cut off
-  by the check that did not end, below. The node's 87 tests, each with its whole thousand seeds, did not fit into an hour.
+  number. An install that has nothing to flush asks as well: 8 tables at N = 8, and 60 where no install asks
+  (`level_0_is_merged_after_installs_that_flush_nothing`). A round that waited for an install which failed at its
+  manifest is not made (`no_round_follows_an_install_that_fails_at_its_manifest`). Without its last question it writes a
+  manifest under the number that the install had taken. One seed in four of the engine's and of the install's sweeps has
+  a number as small as `l0_trigger`, since the runs are too short for sixteen. An install asked for a round on 226 of
+  1,000 seeds of the engine's sweep and a range delete on 149
+  ([52351155521](https://github.com/pchrysostomou/ananke/actions/runs/52351155521), whose two red jobs are told below).
+  In the shard's install sweep it was 8 of 32 seeds, and 50 of 200 of its re-seeds
+  ([52340156311](https://github.com/pchrysostomou/ananke/actions/runs/52340156311)). Three jobs of that run are red. In
+  one the test of level 0 still had a disk that takes no time, so that two tasks met at one instant. The engine's was
+  cut off by the check that did not end, below. The node's 87 tests, each with its whole thousand seeds, did not fit
+  into an hour.
 
 | fault | what it is | caught on |
 |---|---|---|
@@ -52523,9 +52529,10 @@ record: the whole trace of 37,000 runs of 185 families, 200 seeds each, is the s
 ([52337041124](https://github.com/pchrysostomou/ananke/actions/runs/52337041124),
 [52337075862](https://github.com/pchrysostomou/ananke/actions/runs/52337075862)).
 
-**Seeds that moved.** 22 tests pin a seed that this entry moved. Each runs its seed as it was found, on the store before
-this entry, and beside it stands the lowest of the first thousand with the same mechanism
-([52307193946](https://github.com/pchrysostomou/ananke/actions/runs/52307193946)):
+**Seeds that moved.** 22 tests pin a seed that this entry moved. All but those of the last three rows run their seed as it
+was found, on the store before this entry, and beside it stands the lowest of the first thousand with the same mechanism,
+where there is one ([52307193946](https://github.com/pchrysostomou/ananke/actions/runs/52307193946)). Those three stand on
+the run of today alone:
 
 | what is pinned | as found | as things stand |
 |---|---|---|

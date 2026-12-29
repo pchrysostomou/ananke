@@ -617,10 +617,11 @@ pub enum RangeVariant {
     /// §10's count.
     // D-281
     AttemptTakenUpAtOnce,
-    /// The `apply` task reads every record of the meta range before each `MetaUpdate`, and the
+    /// The `apply` task reads every record of the meta range before each `MetaUpdate`, the
     /// node's walks enter every table of its engine
-    /// ([`WalkVariant::EntersEveryTable`](ananke_storage::engine::WalkVariant)): both as before
-    /// D-NNN, under one name. An instrument outside §10's count, for the runs that were found on it.
+    /// ([`WalkVariant::EntersEveryTable`](ananke_storage::engine::WalkVariant)), and no install
+    /// asks for a round of merges: all three as before D-NNN, under one name. An instrument
+    /// outside §10's count, for the runs that were found on it.
     // D-NNN: an apply of meta costs what it changes.
     MetaReadAtEachApply,
     /// The `apply` task goes on with the records of the meta range that it keeps, although an

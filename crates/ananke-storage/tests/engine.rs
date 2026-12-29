@@ -3687,3 +3687,102 @@ fn level_0_is_merged_after_installs_too() {
     }
     assert_eq!(level_0_under_installs(None), (240, 240, 0));
 }
+
+/// Installs with no write between them: there is no memtable that the flusher could be handed, so it looks
+/// at level 0 only because each install asks for it.
+// D-NNN
+#[test]
+fn level_0_is_merged_after_installs_that_flush_nothing() {
+    let mut sim = Sim::new(SimConfig::new(7));
+    let node = sim.add_node();
+    sim.set_disk_delay(node, Duration::from_micros(100), Duration::from_micros(100));
+    let most = on_node_for(&mut sim, node, Duration::from_secs(60), |env| {
+        Box::pin(async move {
+            let config = EngineConfig {
+                background_compaction: true,
+                l0_after_installs: Some(8),
+                ..config(16 * 1024)
+            };
+            let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+            let mut most = 0;
+            for i in 0..60 {
+                let mut repair = engine::WriteBatch::new();
+                repair.put(b(&format!("r{i:03}/")), Bytes::from(vec![b'y'; 100]));
+                let span = b(&format!("r{i:03}/"))..b(&format!("r{i:03}0"));
+                db.install_spans(vec![span], engine::SpanSource::empty(), repair)
+                    .await
+                    .unwrap();
+                most = most.max(db.levels()[0].len());
+                env.clock().sleep(Duration::from_millis(20)).await;
+            }
+            most
+        })
+    });
+    println!("a round at 8: at most {most} tables");
+    assert!(
+        (8..=9).contains(&most),
+        "{most} tables at level 0, 8 ask for a round"
+    );
+}
+
+/// The record of an install hands the flusher the memtable, and the flusher waits behind the install. The
+/// install flushes that memtable and fails at its own manifest, so the engine stops, with a level 0 that asks for
+/// a round. The flusher makes none: its manifest would have the number that the install's file may have.
+// D-NNN
+#[test]
+fn no_round_follows_an_install_that_fails_at_its_manifest() {
+    // The store begins with manifest 1, and the install flushes the memtable under 2.
+    const OF_THE_INSTALL: u64 = 3;
+    let its_own: fn(&Path) -> bool =
+        |path| path == manifest::manifest_path(Path::new("/db"), OF_THE_INSTALL);
+    for seed in 0..40 {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let node = sim.add_node();
+        // On a disk that takes no time the install is over before the flusher runs.
+        sim.set_disk_delay(node, Duration::from_micros(10), Duration::from_micros(100));
+        on_node_for(&mut sim, node, Duration::from_millis(400), move |env| {
+            Box::pin(async move {
+                let config = EngineConfig {
+                    background_compaction: true,
+                    l0_trigger: 1,
+                    l0_after_installs: Some(1),
+                    ..config(16 * 1024)
+                };
+                let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+                for n in 0..4 {
+                    write_one(&db, &format!("k{n}"), 40, true).await;
+                }
+                assert_eq!(db.manifest().number + 2, OF_THE_INSTALL);
+                env.fs().refuse_next(Refused::Create, its_own);
+                db.delete_range(b("k1")..b("k2")).await.unwrap_err();
+                env.clock().sleep(Duration::from_millis(100)).await;
+            })
+        });
+        let trace = sim.trace();
+        let stopped = trace
+            .iter()
+            .position(|record| matches!(record.event, TraceEvent::EngineQuiesced { .. }))
+            .expect("the engine stopped");
+        let flushed = trace[..stopped].iter().any(|record| {
+            matches!(
+                record.event,
+                TraceEvent::CurrentSwitched { manifest: 2, .. }
+            )
+        });
+        assert!(flushed, "seed {seed}: the install flushed the memtable");
+        for record in &trace[stopped..] {
+            let works = matches!(
+                record.event,
+                TraceEvent::ManifestWritten { .. }
+                    | TraceEvent::CompactionWritten { .. }
+                    | TraceEvent::CurrentSwitched { .. }
+                    | TraceEvent::FlusherFailed { .. }
+            );
+            assert!(
+                !works,
+                "seed {seed}: {:?} by a stopped engine",
+                record.event
+            );
+        }
+    }
+}

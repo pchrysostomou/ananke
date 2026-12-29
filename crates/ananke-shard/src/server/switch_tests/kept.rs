@@ -21,7 +21,8 @@ pub(super) async fn index_of_the_kept(
 
 /// Entries of every kind go by, one job for each, and after each the records in memory are those
 /// that the store holds, and are of that entry. A batch that the disk refuses leaves none in
-/// memory, and neither another store nor another index gets those of this one.
+/// memory, and neither another store nor another index gets those of this one, also where the
+/// first entry behind an install changes no record.
 #[test]
 fn what_is_kept_of_the_meta_range_is_what_its_store_holds() {
     let mut sim = Sim::new(slow_disk());
@@ -68,6 +69,13 @@ fn what_is_kept_of_the_meta_range_is_what_its_store_holds() {
         assert!(kept().of(&store, 7, correct).is_some());
         assert!(kept().of(&store, 11, correct).is_none(), "an install came");
         assert!(kept().of(&other, 7, correct).is_none(), "another store");
+        // An install brought the replica to 11, and entry 12 changes no record.
+        let mut behind = kept();
+        behind.passes(12);
+        assert!(
+            behind.of(&store, 12, correct).is_none(),
+            "an entry behind an install"
+        );
 
         let log: fn(&Path) -> bool = |path| path.extension() == Some("wal".as_ref());
         env.fs().refuse_next(Refused::Sync { kept: 0 }, log);

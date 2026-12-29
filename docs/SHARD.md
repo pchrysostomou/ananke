@@ -2925,8 +2925,8 @@ has ended by an abort. No check of a trace names it, since no write is lost. The
 The `apply` task goes on with them although an install has replaced the state that they were of, so
 the replica answers the next `MetaUpdate` from older records than the others do. A directed run of
 `crates/ananke-shard/src/server/switch_tests.rs` names it. `MetaReadAtEachApply` is no fault: the
-task reads the records for each update and the walks of the engine enter every table, as before
-D-NNN.
+task reads the records for each update, the walks of the engine enter every table, and no install
+asks for a round of merges, as before D-NNN.
 
 Two more spoil what a leader tells the rebalancer of its range (D-269), and three pinned runs of
 `sim/balance.rs` fail with them. `LeaderNamesNoGeneration`: no answer says at which generation a
