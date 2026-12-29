@@ -48,8 +48,8 @@ macro_rules! store {
 }
 
 /// The releases so far.
-fn stores() -> [(&'static str, Files); 2] {
-    [store!("0.2.0"), store!("0.3.0")]
+fn stores() -> [(&'static str, Files); 3] {
+    [store!("0.2.0"), store!("0.3.0"), store!("0.4.0")]
 }
 
 /// A disk with `files` on it.
