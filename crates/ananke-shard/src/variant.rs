@@ -1170,7 +1170,8 @@ mod tests {
         // D-230: D-180's second one went with its rule.
         // D-270
         // D-274: one is a frame for each message.
-        assert_eq!(NodeVariant::BUGS.len(), 65);
+        // D-294: one is an apply that fails and does not end the node.
+        assert_eq!(NodeVariant::BUGS.len(), 66);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
