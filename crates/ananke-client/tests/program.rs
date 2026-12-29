@@ -107,7 +107,11 @@ fn a_value_is_all_that_a_read_writes() {
 
 #[test]
 fn a_write_says_that_it_is_done() {
-    for args in [&["put", "k", "v"][..], &["delete", "k"]] {
+    for args in [
+        &["put", "k", "v"][..],
+        &["put", "--", "-k", "v"],
+        &["delete", "k"],
+    ] {
         let (code, out, err) = client(args);
         assert_eq!((code, out.as_str(), err.as_str()), (0, "done\n", ""));
     }
@@ -135,6 +139,7 @@ fn what_is_not_done_and_a_wrong_call_have_codes_of_their_own() {
     assert!(err.starts_with("not done: "), "{err}");
     for args in [
         &["put", "k"][..],
+        &["put", "-k", "v"],
         &["--nodes", "127.0.0.1:7101", "get", "k"],
         &[],
     ] {

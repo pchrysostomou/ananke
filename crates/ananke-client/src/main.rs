@@ -51,7 +51,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write VALUE under KEY
+    /// Write VALUE under KEY. Both are text, and one that begins with a dash needs -- before it
     Put { key: String, value: String },
     /// Write the value of KEY and a line's end on the standard output
     Get { key: String },

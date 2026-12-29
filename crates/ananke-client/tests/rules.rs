@@ -111,7 +111,17 @@ fn run<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
     says: Says,
     ask: fn(Client<SimEnv>) -> F,
 ) -> (T, Vec<Put>) {
-    let mut sim = Sim::new(SimConfig::new(seed));
+    run_on(SimConfig::new(seed), variant, says, ask)
+}
+
+/// The same on a network that `sim` describes.
+fn run_on<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+    sim: SimConfig,
+    variant: Variant,
+    says: Says,
+    ask: fn(Client<SimEnv>) -> F,
+) -> (T, Vec<Put>) {
+    let mut sim = Sim::new(sim);
     let (puts, ended) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(None)));
     for id in 1..=2 {
         let node = sim.add_node();
@@ -234,6 +244,54 @@ fn a_write_that_can_still_happen_is_not_sent_again() {
     }
 }
 
+/// A server did not take the write, and from then on nobody answers. A copy of it could still be on its way.
+#[test]
+fn a_write_that_was_sent_and_then_finds_no_leader_is_unknown() {
+    let says: Says = |server, asked, puts| {
+        at_once(match &asked.request.command {
+            Command::Put { .. } => Some(Reply::NotLeader { leader: None }),
+            _ if !puts.is_empty() => None,
+            _ => leads(server, asked),
+        })
+    };
+    for seed in SEEDS {
+        let (ended, puts) = run(seed, Variant::Correct, says, put);
+        assert_eq!((ended, puts.len()), (Err(Failed::Unknown), 1), "{puts:?}");
+    }
+}
+
+/// The network brings each message twice, and the copy can come later. So a refusal of server 1 comes again
+/// while server 2 has the write, and it is not the answer of server 2.
+#[test]
+fn a_refusal_counts_only_from_the_server_that_has_the_write() {
+    let says: Says = |server, asked, puts| {
+        let two = Reply::NotLeader {
+            leader: Some(ServerId(2)),
+        };
+        match &asked.request.command {
+            Command::Put { .. } if server == 1 => at_once(Some(two)),
+            Command::Put { .. } => (TRY, DONE),
+            Command::DescribeRange if !puts.is_empty() && asked.range.get() == RANGE => {
+                at_once(if server == 1 {
+                    Some(two)
+                } else {
+                    found(&range(RANGE, 1, ""))
+                })
+            }
+            _ => at_once(leads(server, asked)),
+        }
+    };
+    for seed in SEEDS {
+        let mut sim = SimConfig::new(seed);
+        sim.net.p_duplicate = 1.0;
+        sim.net.delay_max = TRY / 5;
+        let (ended, puts) = run_on(sim, Variant::Correct, says, put);
+        // It is sent there once, and arrives twice.
+        let at_two = puts.iter().filter(|(server, ..)| *server == 2).count();
+        assert_eq!((ended, at_two), (Ok(()), 2), "seed {seed}: {puts:?}");
+    }
+}
+
 /// Server 1 is still named as the leader and is silent. A write is not sent to it, so it is not done.
 #[test]
 fn a_write_is_not_sent_where_nobody_leads() {
@@ -259,6 +317,40 @@ fn a_read_without_an_answer_is_asked_again() {
     for seed in SEEDS {
         let (ended, _) = run(seed, Variant::Correct, says, get);
         assert_eq!(ended, Ok(Some("v".into())));
+    }
+}
+
+/// Each value is the number of the read that it answers. The client has stopped waiting for the first read
+/// when its answer comes, and waits for a read of the next operation, whose answer this is not.
+#[test]
+fn an_answer_to_an_earlier_read_is_not_taken() {
+    async fn one(client: &mut Client<SimEnv>) -> u64 {
+        let value = client
+            .get("k".into())
+            .await
+            .expect("read")
+            .expect("a value");
+        let value = std::str::from_utf8(&value).expect("a text");
+        value.parse().expect("a number")
+    }
+    async fn twice(mut client: Client<SimEnv>) -> (u64, u64) {
+        let first = one(&mut client).await;
+        (first, one(&mut client).await)
+    }
+    let says: Says = |server, asked, _| match &asked.request.command {
+        // As above, a number below 8 is one of the first operation.
+        Command::Get { .. } => {
+            let seq = asked.request.seq;
+            let value = Outcome::Value(Some(seq.to_string().into()));
+            let after = if seq < 8 { 900 } else { 300 };
+            (Duration::from_millis(after), Some(Reply::Outcome(value)))
+        }
+        _ => at_once(leads(server, asked)),
+    };
+    for seed in SEEDS {
+        let ((first, second), _) = run(seed, Variant::Correct, says, twice);
+        // The second operation has a number, and its only read has the next one.
+        assert_eq!(second, first + 2, "seed {seed}: the second read's answer");
     }
 }
 
