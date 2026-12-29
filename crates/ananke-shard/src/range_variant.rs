@@ -632,7 +632,8 @@ pub enum RangeVariant {
     /// The `apply` task does every job that waits before it takes the next snapshot, and not four of
     /// each range. A range with more to apply than the disk takes then holds up the takes of all
     /// others, and one that waits for its second copy serves nothing meanwhile. It is the first form
-    /// of D-278's rule, which was never on `main`. Outside §10's count.
+    /// of D-278's rule, but for a merge, which waits as it does now. That form was never on `main`.
+    /// Outside §10's count.
     // D-278, D-289: the seed that showed why there is a limit is asked under it.
     WholeLineBeforeATake,
 }

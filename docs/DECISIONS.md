@@ -52579,21 +52579,21 @@ record: the whole trace of 37,000 runs of 185 families, 200 seeds each, is the s
 ([52337041124](https://github.com/pchrysostomou/ananke/actions/runs/52337041124),
 [52337075862](https://github.com/pchrysostomou/ananke/actions/runs/52337075862)).
 
-**Seeds that moved.** 23 tests pin a seed that this entry moved. All but those of the last three rows run their seed as it
+**Seeds that moved.** 24 tests pin a seed that this entry moved. All but those of the last three rows run their seed as it
 was found, on the store before this entry, and beside it stands the lowest of the first thousand with the same mechanism,
 where there is one ([52307193946](https://github.com/pchrysostomou/ananke/actions/runs/52307193946)). Those three stand on
 the run of today alone:
 
 | what is pinned | as found | as things stand |
 |---|---|---|
-| the wedge that the true end alone would excuse, on a whole range and beside a live half (node) | 136, 48 | 136 and 17, 4 and 232 |
-| a wedged half beside its live sibling | 48 | 4, of 27 |
+| the wedge that the true end alone would excuse, on a whole range and beside a live half (node) | 80, 4 | 80 and 25, 8 and 232 |
+| a wedged half beside its live sibling | 48 | 8, of 26 |
 | a stall that older evidence would excuse | 369 | 793, of 2 |
 | a live install's hold | 95, 1320 | 1320; none of the first thousand |
 | a resend that check 16 sees (`MetaOverwritesByArrival`) | 99, 284 | 73 and 120, of 5 |
-| a refusal beside a split, before it and after it | 200 | none, and 245 |
+| a refusal beside a split, before it and after it | none, 31 | none, and 245 |
 | a switch without its repair (`SnapshotWithoutCurrentLast`) | 509 | 308, of 3 with the aimed crash |
-| a half past the bound of the heal | 280, 477 | 164, 149 |
+| a half past the bound of the heal | 280, 780 | 164, 149 and 776 |
 | a loss forgotten as built (`RefusalNotDurable`) | 76, table 35 | 76, table 42 |
 | a log that never compacts | 480 | 421, of 32 |
 | a client that ignores a mismatch: no write, a late one | 152, 288 | 265, 760 |
@@ -52604,9 +52604,15 @@ the run of today alone:
 | the rebalancer by the leader's word: a change over, one under way, a replica back | 4, 5, 0 | 5, 8, none of 1,000 ([52338253421](https://github.com/pchrysostomou/ananke/actions/runs/52338253421)) |
 | a crash behind the flush of a split's end | 2635, 3497 | none of 1,000 |
 | a busy range whose whole line goes before another's snapshot (D-278) | 1457 | 4, alone ([52423161000](https://github.com/pchrysostomou/ananke/actions/runs/52423161000)) |
-| the marker of a re-seed, torn | 0 at 45 ms | 0 at 41 ms |
+| an install for check 24 to compare, without D-231's rules | 3478 | none on that seed |
+| the marker of a re-seed, torn | 0 at 45 ms | 0 at 39 ms |
 | a lean run of the move with answers | 0 | 8 |
 | a vote's sync before the split's apply | 0 | 1 |
+
+Six of these tests stand otherwise than on this entry's own branch, for what landed beside it moves runs as well: the
+first two, the refusal, the half past the bound, the install and the marker. All but the install's seed were searched
+for again on the joined tree ([52359619565](https://github.com/pchrysostomou/ananke/actions/runs/52359619565),
+[52361432304](https://github.com/pchrysostomou/ananke/actions/runs/52361432304)).
 
 **A check that was wrong.** On seed 843 of the seeks' sweep a right engine was red. A crash took the directory's entry of
 manifest 9, which nothing had named yet. The engine used the number again, and the next crash caught it in that write. The
@@ -53261,7 +53267,7 @@ a second for each of the ninety pairs (52348761553; D-284).
 | CI green on every merged head | ananke#408, #414, #418, #419, #422, #434, #437, #443 and the one that brings this entry. The text of each links its runs |
 | the night at 10,000 seeds on the stage's branch | that of ananke#443: all 25 jobs green, the longest took 121 minutes; that of this tree is in the text of the pull request |
 | a premerge near fifteen minutes | 25 jobs, the longest step 1,001 s, 18,067 s in all, on the night of ananke#443. D-258 had 779 s and 11,297 s; the runs of merges, of the rebalancer and of many ranges have come since. The thousand ranges take 1,229 s on a machine of their own (D-284), by Q30's exception |
-| pinned runs move with the commit that moves them | D-262 (twenty tests), D-270 (nineteen), D-278, D-282 (23 tests). No pin runs a schedule with merges, so D-280 moved none |
+| pinned runs move with the commit that moves them | D-262 (twenty tests), D-270 (nineteen), D-278, D-282 (24 tests). No pin runs a schedule with merges, so D-280 moved none |
 | new scenarios in the determinism test | `a_seed_of_a_directed_merge_inside_the_driver_gives_the_sequential_trace` (D-285), a form of the cluster with 28 ranges (D-283), and the splitting of a hundred ranges on ten nodes (D-284): `a_seed_of_a_cluster_that_gets_a_node_inside_the_driver_gives_the_sequential_trace`, `a_seed_of_a_cluster_that_splits_its_ranges_inside_the_driver_gives_the_sequential_trace` |
 
 ### The eight variants of the stage
