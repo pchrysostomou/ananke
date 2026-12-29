@@ -52879,13 +52879,15 @@ at the gate; one with faults in CI, on a uniform schedule, so that the balance c
 13 in the night, as many as fit into 100 minutes by the slowest of these seeds, for the night's job ends at 150, one of
 GitHub's machines can be a third slower than another, and the build and the seed without faults come on top; and one
 without faults wherever there is one with them. The run is given up at 62.1 million records or 9.6 GB of trace. That
-keeps a process with this run alone under 12 GB. The process of a tier has the runs without faults too and took up to 3.7
-GB more than its largest trace, so at the cap it can come to 13.3 GB of the machine's 16. A run needs its machine alone.
-Its three tests are a binary of their own, `sim/tests/thousand.rs`, and hold one lock, for a shard starts its binaries
-one after another and the tests of one binary at once. In the night they are a shard of their own, the 25th, and
-`nightly.yml` starts one more job for it (CONTRIBUTING.md, "CI and workflow"). The run's beginning, 1.5 million records
-up to the splits of the hundred, is in the determinism test (`sim/tests/parallel.rs`), where the form with few ranges
-stands for what comes after the quiet window.
+keeps a process with this run alone under 12 GB. The process of a tier has the runs without faults too and took up to
+3.7 GB more than its largest trace, so at the cap it can come to 13.3 GB of the machine's 16. A run needs its machine
+alone. Its three tests are a binary of their own, `sim/tests/thousand.rs`, and hold one lock, for a shard starts its
+binaries one after another and the tests of one binary at once. In the night they are a shard of their own, the 27th.
+All other rows are divided over 26 shards now and not 24, for the runs with 118 ranges (D-283) weigh 20,526.8 together,
+and so a shard takes as long as before. `nightly.yml` starts three more jobs, and one merge needs 36 of the 40 that may
+run at once (CONTRIBUTING.md, "CI and workflow"; D-206). The run's beginning, 1.5 million records up to the splits of
+the hundred, is in the determinism test (`sim/tests/parallel.rs`), where the form with few ranges stands for what comes
+after the quiet window.
 
 **Broken on purpose.** A rebalancer that begins its rounds without a pause, and a node that ships each frame ten times: the
 cap on records stops both. A driver and an end of the trace that take a replica of any generation, a driver that does not
