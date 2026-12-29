@@ -3,7 +3,8 @@ name: Nightly, unoptimized
 # The gate's tests at its 20 seeds, in the dev profile, which does not optimize. CI ran its
 # sweeps in that build until they moved to the `sweep` profile (D-205). A test that fails in
 # one of the two builds only fails here, or in the gate. It runs on main once a day, beside the
-# nightly sweep, and by hand on any branch. No pull request waits for it (D-206, item 7).
+# nightly sweep, and by hand on any branch. No pull request waits for it (D-206, item 7). The
+# tests are divided as CI divides them, for one job came to its limit before its end (D-289).
 on:
   schedule:
     - cron: "17 4 * * *"
@@ -19,22 +20,29 @@ env:
 
 jobs:
   dev:
-    name: 20 seeds, unoptimized
+    name: ${{ matrix.shard == 'rest' && 'Workspace tests' || format('Simulation tests {0}/6', matrix.shard) }} (20 seeds, unoptimized)
     runs-on: ubuntu-latest
-    # The gate took 19 to 45 minutes in this build (D-205).
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1', '2', '3', '4', '5', '6', 'rest']
     steps:
       - uses: actions/checkout@v7
       - name: Record commit and tree
         run: git rev-parse HEAD 'HEAD^{tree}'
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # All seven build in dev. The rest builds every target, so it saves the cache.
+          shared-key: nightly-dev
+          save-if: ${{ matrix.shard == 'rest' }}
       # Every binary runs even if one fails, so one night names every failure.
-      - run: cargo test --workspace --all-features --all-targets --no-fail-fast
+      - run: scripts/nightly.sh --dev ${{ matrix.shard }}
       - name: Upload the traces of failing seeds
         if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
-          name: failing-traces-dev
+          name: failing-traces-dev-${{ matrix.shard }}
           path: sim/out/*.jsonl
           if-no-files-found: ignore
