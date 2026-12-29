@@ -109,7 +109,7 @@ use crate::lin::{self, History};
 pub mod judged;
 pub mod slow_clock;
 pub use judged::Judged;
-use slow_clock::{Late, cut_from, first_of};
+use slow_clock::{Late, Owed, cut_from, first_of};
 
 /// How many servers.
 pub const SERVERS: u64 = 3;
@@ -638,6 +638,15 @@ struct SentUnder {
     sends: u64,
     /// The refusals from nodes with no replica its client counted under it.
     refusals: u64,
+    /// The servers it was sent to, and the highest generation that a send of it named.
+    // D-280
+    to: BTreeSet<u64>,
+    /// See above.
+    generation: u64,
+    /// The server that its last send went to.
+    last: u64,
+    /// Whether a replica has refused it for now, by a refusal that is not final.
+    for_now: bool,
 }
 
 /// What [`writes_keep_their_seq`] holds a write to, from the first refusal from a node with
@@ -648,6 +657,51 @@ struct Held {
     number: (u64, u64),
     /// Why the write sends nothing more, from the refusal that ended its sends on.
     ended: Option<String>,
+    /// The server that the write goes back to with its next send, since it refused the write for now.
+    // D-280
+    back_to: Option<u64>,
+}
+
+/// A descriptor as [`TraceEvent::ClientMismatch`] has it: the range, its generation and its span.
+// D-280
+type Named = (u64, u64, Bytes, Bytes);
+
+/// Whether the span of `named` holds `key`.
+fn spans((_, _, start, end): &Named, key: &Bytes) -> bool {
+    start <= key && key < end
+}
+
+/// Whether a replica of `range` refused a write for now, and will do it or say for good that it does not
+/// ([`once::goes_back`]), as far as the trace says it: the refusal has its own descriptor, which is as new as
+/// the `generation` that the write named and holds `key`. A range that has taken another in refuses what is from
+/// before that for good, though it holds the key ([`once::is_from_before`]). `fences` has the generations at
+/// which each range did that.
+// D-280
+fn refuses_for_now(
+    descriptors: &[Named],
+    (range, generation, key): (u64, u64, &Bytes),
+    fences: &BTreeMap<u64, BTreeSet<u64>>,
+) -> bool {
+    descriptors.iter().any(|own| {
+        let merged = fences
+            .get(&range)
+            .and_then(|at| at.range(..=own.1).next_back());
+        own.0 == range
+            && own.1 >= generation
+            && spans(own, key)
+            && merged.is_none_or(|since| generation >= *since)
+    })
+}
+
+/// Whether the replica that refused a write lags behind the descriptor that the write went by: its own is older
+/// than the `generation` that the write named. It holds `key` once it has caught up, as behind a merge that gave
+/// its range the key, so its refusal ends nothing ([`once::is_final`]). Where the same refusal names another
+/// range that holds `key` at a newer generation, the key has moved on and the refusal is final.
+// D-280
+fn lags_behind(descriptors: &[Named], (range, generation, key): (u64, u64, &Bytes)) -> bool {
+    let behind = |own: &Named| own.0 == range && own.1 < generation;
+    let moved_on = |of: &Named| of.0 != range && of.1 > generation && spans(of, key);
+    descriptors.iter().any(behind) && !descriptors.iter().any(moved_on)
 }
 
 /// D-195's K3 read off `records` (SHARD.md §3), for every write whose client counted a refusal
@@ -660,6 +714,16 @@ struct Held {
 ///   node, the write sends nothing more: no `ClientSend` of the operation follows. It also sends
 ///   nothing more once a replica has refused it after such a node had, since that replica's span
 ///   no longer holds the key and the number stays on the range.
+/// - A merge adds three refusals to these (D-259, D-267). A range that is frozen for one still holds the
+///   key, and so does one that has not applied one yet when it takes the write in. Such a replica refuses
+///   the write for now (`refuses_for_now`), and the write goes back to that server under its number and
+///   its range. That server can have no replica of the range by then, and name the range that took it in.
+///   It never serves the old one again, so this refusal ends the number. The write may go on under a new
+///   one if every send of the old one went to that server, and sends nothing more otherwise. The third
+///   is of a replica that lags behind the merge which gave its range the key (`lags_behind`). It ends
+///   nothing: the write goes on under its number and its range, to the next voter, or back to that
+///   server where the range is still frozen there. Which of the two it has to be is not asked. That
+///   server too can have no replica by then, and then the number ends as above.
 ///
 /// A replica's `NotLeader` leaves no record of the client's, and K3 is not asked at it: a
 /// write that follows one after such a refusal breaks nothing here. A get, which moves on
@@ -671,26 +735,42 @@ struct Held {
 /// The first send that breaks it, with its client and operation.
 // D-195
 pub fn writes_keep_their_seq(records: &[TraceRecord]) -> Result<(), String> {
-    // Whether each operation, by (client, the number it was invoked under), is a write.
-    let mut writes: BTreeMap<(u64, u64), bool> = BTreeMap::new();
+    // The key of each operation that is a write, by (client, the number it was invoked under).
+    let mut writes: BTreeMap<(u64, u64), Bytes> = BTreeMap::new();
+    // The entries by which a range took another in, by (range, index), and the generations that it had
+    // from them on.
+    // D-280
+    let mut merged: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut fences: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     // What was sent under each number, by (client, number).
     let mut sent: BTreeMap<(u64, u64), SentUnder> = BTreeMap::new();
     // What each write is held to, by (client, operation).
     let mut held: BTreeMap<(u64, u64), Held> = BTreeMap::new();
     for record in records {
         match &record.event {
-            TraceEvent::ClientInvoke { client, seq, op } => {
-                writes.insert((*client, *seq), op.is_write());
+            TraceEvent::RangeMerged { range, index, .. } => {
+                merged.insert((*range, *index));
+            }
+            TraceEvent::RangeDescriptor {
+                range,
+                index,
+                generation,
+                ..
+            } if merged.contains(&(*range, *index)) => {
+                fences.entry(*range).or_default().insert(*generation);
+            }
+            TraceEvent::ClientInvoke { client, seq, op } if op.is_write() => {
+                writes.insert((*client, *seq), user_key(op.key()));
             }
             TraceEvent::ClientSend {
                 client,
                 seq,
                 range,
+                generation,
                 to,
                 invoked,
-                ..
             } => {
-                if let Some(held) = held.get(&(*client, *invoked)) {
+                if let Some(held) = held.get_mut(&(*client, *invoked)) {
                     let (number, of) = held.number;
                     if (number, of) != (*seq, *range) {
                         return Err(format!(
@@ -707,11 +787,21 @@ pub fn writes_keep_their_seq(records: &[TraceRecord]) -> Result<(), String> {
                              more (SHARD.md §3; D-195)"
                         ));
                     }
+                    if let Some(refuser) = held.back_to.take().filter(|refuser| refuser != to) {
+                        return Err(format!(
+                            "K3: client {client} sent write {invoked} to server {to} as {seq} \
+                             under range {range}, after server {refuser} refused it for now, \
+                             where the write goes back to that server (SHARD.md §3; D-267)"
+                        ));
+                    }
                 }
                 let under = sent.entry((*client, *seq)).or_default();
                 under.invoked = *invoked;
                 under.range = *range;
                 under.sends += 1;
+                under.to.insert(*to);
+                under.generation = under.generation.max(*generation);
+                under.last = *to;
             }
             TraceEvent::ClientMismatch {
                 client,
@@ -722,11 +812,24 @@ pub fn writes_keep_their_seq(records: &[TraceRecord]) -> Result<(), String> {
                     continue;
                 };
                 let write = (*client, under.invoked);
-                if !writes.get(&write).copied().unwrap_or(false) {
+                let Some(key) = writes.get(&write) else {
                     continue;
-                }
-                let range = under.range;
+                };
+                let (range, generation) = (under.range, under.generation);
                 if descriptors.iter().any(|(of, ..)| *of == range) {
+                    // D-280: it still holds the key, and the write goes back to it.
+                    if refuses_for_now(descriptors, (range, generation, key), &fences) {
+                        under.for_now = true;
+                        if let Some(held) = held.get_mut(&write) {
+                            held.back_to = Some(under.last);
+                        }
+                        continue;
+                    }
+                    // D-280: it holds the key once it has caught up, and the write goes on.
+                    if lags_behind(descriptors, (range, generation, key)) {
+                        under.for_now = true;
+                        continue;
+                    }
                     if let Some(held) = held.get_mut(&write) {
                         held.ended.get_or_insert_with(|| {
                             format!(
@@ -737,11 +840,22 @@ pub fn writes_keep_their_seq(records: &[TraceRecord]) -> Result<(), String> {
                     }
                     continue;
                 }
+                // D-280: the server that the write went back to has applied the merge, and nobody else had
+                // the number. So it ends, and the write may go on under a new one.
+                let taken_in = |of: &Named| of.1 > generation && spans(of, key);
+                if under.for_now
+                    && under.to.len() == 1
+                    && !held.contains_key(&write)
+                    && descriptors.iter().any(taken_in)
+                {
+                    continue;
+                }
                 under.refusals += 1;
                 let (sends, refusals) = (under.sends, under.refusals);
                 let held = held.entry(write).or_insert(Held {
                     number: (*seq, range),
                     ended: None,
+                    back_to: None,
                 });
                 if sends != refusals {
                     held.ended.get_or_insert_with(|| {
@@ -2594,8 +2708,8 @@ pub struct Report {
     /// What the split arms' admins recorded (D-100).
     pub splits: SplitStats,
     /// How much longer than its settling time the run went on, for a range that only a server
-    /// with a slow clock can win ([`slow_clock`]).
-    // D-268
+    /// with a slow clock can win, or a freeze under a leader with one ([`slow_clock`]).
+    // D-268, D-280
     pub went_on: Duration,
 }
 
@@ -3673,8 +3787,14 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
         }
     }
     let mut fenced = false;
+    // D-280: each range that a merge has frozen, by the first entry that did.
+    let mut froze: BTreeMap<u64, u64> = BTreeMap::new();
     for record in records {
         let range = range_of(&record.event);
+        if let TraceEvent::RangeSubsumed { range, index, .. } = &record.event {
+            let first = froze.entry(*range).or_insert(*index);
+            *first = (*first).min(*index);
+        }
         if let Some(range) = range
             && !hosted.contains(&range)
         {
@@ -3728,6 +3848,12 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
                 | ApplyEffect::Refused => {}
                 // D-267: whether a merge stands before it, its own check says.
                 ApplyEffect::Fenced => fenced = true,
+                // D-280: a frozen range applies its writes so, behind the entry that froze it. Whether it
+                // still was frozen there, check 12 says.
+                ApplyEffect::Frozen
+                    if range
+                        .and_then(|range| froze.get(&range))
+                        .is_some_and(|first| first < index) => {}
                 other => {
                     return Err(format!(
                         "the trace's payload: server {server}'s apply of {index} is `{}`, which \
@@ -4969,7 +5095,12 @@ impl Report {
     /// The splits the run took, in the trace's order, by the first `RangeSplit` of
     /// each: (the parent, the right half, the right half's first key, when that first
     /// `RangeSplit` was traced).
+    ///
+    /// A merge is a step among them, by the first `RangeMerged` of the two: (the right range, the left one,
+    /// no key, when it was traced). The keys that the right range served are the left one's from then on
+    /// (`slow_clock::is_merge`).
     // PROPOSED(D-102): the exemption's evidence is the serving range's.
+    // D-280: and the merges.
     fn splits_taken(&self) -> Vec<(u64, u64, Bytes, Instant)> {
         let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut splits = Vec::new();
@@ -4980,6 +5111,11 @@ impl Report {
                 && seen.insert((*range, *right))
             {
                 splits.push((*range, *right, key.clone(), record.at));
+            }
+            if let TraceEvent::RangeMerged { range, right, .. } = &record.event
+                && seen.insert((*right, *range))
+            {
+                splits.push((*right, *range, Bytes::new(), record.at));
             }
         }
         splits
@@ -5534,7 +5670,7 @@ impl Report {
     /// All that [`Report::liveness`] finds, in its order.
     // D-268
     pub(crate) fn late_writes(&self) -> Vec<Late> {
-        let live = self.ranges_with_a_majority_up();
+        let live = self.ranges_asked_for_a_write();
         if live.is_empty() {
             return Vec::new();
         }
@@ -5549,13 +5685,13 @@ impl Report {
 
     /// The clients wrote nothing after the last heal, though each range of `live` could serve.
     fn nothing_written(&self, live: BTreeSet<u64>) -> Late {
-        Late {
-            of: live,
-            why: format!(
-                "liveness: no client write completed after the last heal at {:?}",
-                self.last_heal
-            ),
-        }
+        let why = format!(
+            "liveness: no client write completed after the last heal at {:?}",
+            self.last_heal
+        );
+        let keys = BTreeMap::new();
+        let owed = Owed::Write { of: live, keys };
+        Late { owed, why }
     }
 
     /// [`Report::liveness`]'s per-range answer: the arms it asks of the ranges, in its
@@ -5572,7 +5708,7 @@ impl Report {
     /// The violation, naming the range and the bound.
     // PROPOSED(D-121): `liveness`'s per-range arms, readable on their own.
     pub fn liveness_of_the_ranges(&self) -> Result<(), String> {
-        let live = self.ranges_with_a_majority_up();
+        let live = self.ranges_asked_for_a_write();
         if live.is_empty() {
             return Ok(());
         }
@@ -5621,12 +5757,12 @@ impl Report {
                 continue;
             }
             asked += 1;
-            let of = BTreeSet::from([range]);
+            let owed = self.write_of_a_key(&key, range);
             let name = String::from_utf8_lossy(&key).into_owned();
             let why = match took {
                 Some(took) if took <= bound => continue,
                 Some(_) => {
-                    let Some(took) = self.slowest_over_the_bound(&key, &of) else {
+                    let Some(took) = self.slowest_over_the_bound(&key, &owed) else {
                         continue;
                     };
                     format!(
@@ -5638,7 +5774,7 @@ impl Report {
                     self.last_heal
                 ),
             };
-            late.push(Late { of, why });
+            late.push(Late { owed, why });
         }
         (asked, late)
     }
@@ -5661,13 +5797,15 @@ impl Report {
             if !live.contains(&range) {
                 continue;
             }
-            // Any range that serves a part of this span could complete the write.
-            // D-268
-            let of = cut_from(splits, range);
+            if took.is_some_and(|took| took <= bound) {
+                continue;
+            }
+            let owed = self.first_write_to_the_span(splits, range);
             let why = match took {
-                Some(took) if took <= bound => continue,
                 // D-268
-                Some(took) if self.in_time(&of, self.last_heal, self.last_heal + took) => continue,
+                Some(took) if self.in_time(&owed, self.last_heal, self.last_heal + took) => {
+                    continue;
+                }
                 // D-235
                 Some(took) if self.first_write_was_asked_late(range, took) => continue,
                 Some(took) => format!(
@@ -5681,9 +5819,17 @@ impl Report {
                     self.last_heal
                 ),
             };
-            late.push(Late { of, why });
+            late.push(Late { owed, why });
         }
         late
+    }
+
+    /// The first write after the last heal to the keys that `range` had when the run started. Any range that
+    /// serves a part of them could complete it.
+    // D-268, D-280
+    fn first_write_to_the_span(&self, splits: &[(u64, u64, Bytes, Instant)], range: u64) -> Owed {
+        let of = cut_from(splits, range);
+        self.first_write_of(of, |op| (self.key_range)(op.op.key()) == range)
     }
 
     /// Whether it was the clients that made `range`'s first write after the last heal late,
@@ -5752,7 +5898,7 @@ impl Report {
             return Vec::new();
         }
         let bound = election_max() * LIVENESS_TIMEOUTS;
-        let live = self.ranges_with_a_majority_up();
+        let live = self.ranges_asked_for_a_write();
         self.writes_after_heal_by_starting_range()
             .into_iter()
             .filter_map(|(range, took)| Some((range, took?)))
@@ -5760,7 +5906,7 @@ impl Report {
                 live.contains(range)
                     && *took > bound
                     && !self.in_time(
-                        &cut_from(&self.splits_taken(), *range),
+                        &self.first_write_to_the_span(&self.splits_taken(), *range),
                         self.last_heal,
                         self.last_heal + *took,
                     )
@@ -5789,12 +5935,17 @@ impl Report {
             if !live.contains(&range) || !asked(range) {
                 continue;
             }
+            let from = recovery.first_call.max(self.last_heal);
+            let took = (recovery.first_completed).map(|completed| completed.duration_since(from));
+            if took.is_some_and(|took| took <= bound) {
+                continue;
+            }
             let of = BTreeSet::from([range]);
+            let owed = self.first_write_of(of, |op| self.serving_write(splits, op) == range);
             let why = match recovery.first_completed {
                 Some(completed) => {
-                    let from = recovery.first_call.max(self.last_heal);
                     // D-268
-                    if self.in_time(&of, from, completed) {
+                    if self.in_time(&owed, from, completed) {
                         continue;
                     }
                     let took = completed.duration_since(from);
@@ -5807,7 +5958,7 @@ impl Report {
                     self.last_heal
                 ),
             };
-            late.push(Late { of, why });
+            late.push(Late { owed, why });
         }
         late
     }
@@ -5925,7 +6076,7 @@ impl Report {
     /// All that [`Report::liveness_by_final_range`] finds, in its order.
     // D-268
     pub(crate) fn late_writes_by_final_range(&self) -> Vec<Late> {
-        let live = self.ranges_with_a_majority_up();
+        let live = self.ranges_asked_for_a_write();
         if live.is_empty() {
             return Vec::new();
         }
@@ -7558,8 +7709,8 @@ impl Report {
                 // reopened and the node's other three ranges go on running, so
                 // D-063's arm — written for a run-loop incarnation that ends at the
                 // completion and begins again at its restatement — does not apply and
-                // does not fire (its `restates` predicate sees the restatement this
-                // switch traces at the same instant). What the node does instead is
+                // does not fire: this arm stands before it, for a busy `raft` task restates the
+                // replica later than the switch (D-279). What the node does instead is
                 // **hold the one range**, from the repair's capture to the switch:
                 // "the range's core must take no input and no tick from the capture
                 // to the switch" (D-066), which `CoreWork::Hold` implements
@@ -7577,8 +7728,9 @@ impl Report {
                 // is never wider than the hold — the decision is at or after the hold
                 // is taken — and it closes at the restatement below. Read by
                 // durability time (D-047) the record sits at the switch and the
-                // restatement follows it at the same instant, so the exemption is
-                // empty there: the narrower reading, which can hide nothing.
+                // restatement follows it at the same instant, or where the work ends that the
+                // `raft` task is in (D-279). The replica takes no tick before it, so the
+                // exemption hides nothing.
                 //
                 // Seeds 272 and 516, which PROPOSED D-089's per-range aim reached and
                 // nothing before it did: server 2's replica of range 4, fed a
@@ -13016,6 +13168,7 @@ pub fn run_on_engine<S: Into<Storage>>(
     let went_on = slow_clock::go_on(
         &mut sim,
         &schedule.drifts,
+        false,
         watch.stopped.is_some(),
         |sim, records| {
             let mut so_far = Report::so_far(sim, records, last_heal, cluster.key_range());
@@ -19254,6 +19407,49 @@ mod tests {
         assert!(why.contains("`fenced` and names no key"), "{why}");
     }
 
+    /// An apply that a frozen range refused stands behind the entry that froze that range, the first one where
+    /// it was frozen twice. In another range, or before that entry, it is a stamp from nowhere.
+    // D-280
+    #[test]
+    fn the_payload_oracle_takes_a_frozen_apply_only_behind_the_entry_that_froze_its_range() {
+        const LEFT: u64 = 1;
+        const RIGHT: u64 = 2;
+        let by_one = |event| record(ms(1), ms(1), Some(1), event);
+        let freezes = |index| {
+            by_one(TraceEvent::RangeSubsumed {
+                range: RIGHT,
+                into: LEFT,
+                begun: 4,
+                index,
+                generation: 2,
+                voters: vec![1, 2, 3],
+            })
+        };
+        let says = |froze: &[TraceRecord], range, index| {
+            let refused = by_one(TraceEvent::RaftApply {
+                server: 1,
+                range,
+                index,
+                entry_term: 1,
+                hash: 9,
+                key: Some(Bytes::from_static(b"m")),
+                effect: ApplyEffect::Frozen,
+            });
+            payload_is_well_formed(&[froze, &[refused]].concat(), &[LEFT, RIGHT])
+        };
+        let froze = [freezes(6), freezes(12)];
+        for index in [7, 9, 13] {
+            assert_eq!(says(&froze, RIGHT, index), Ok(()));
+        }
+        let nowhere = "belongs to a stage this one does not run";
+        for (range, index) in [(RIGHT, 5), (RIGHT, 6), (LEFT, 7)] {
+            let why = says(&froze, range, index).expect_err("no entry froze it before that");
+            assert!(why.contains(nowhere), "{why}");
+        }
+        let why = says(&[], RIGHT, 7).expect_err("nothing was frozen");
+        assert!(why.contains(nowhere), "{why}");
+    }
+
     /// Server 4's answer to node 2's collector: `range`'s descriptor, confirmed at 9 and read
     /// from an engine version at `applied`.
     // D-166
@@ -22289,6 +22485,194 @@ mod refusers {
         );
     }
 
+    /// The refusal that client 7 counted under `seq`, with a range, its generation and whether it holds `k0`.
+    fn refused_by(seq: u64, named: &[(u64, u64, bool)]) -> TraceRecord {
+        let (start, end) = (
+            user_key(&Bytes::from_static(b"k")),
+            user_key(&Bytes::from_static(b"l")),
+        );
+        let span = |holds: bool| {
+            let end = if holds { &end } else { &start };
+            (start.clone(), end.clone())
+        };
+        made(TraceEvent::ClientMismatch {
+            client: 7,
+            seq,
+            descriptors: named
+                .iter()
+                .map(|(range, generation, holds)| {
+                    let (start, end) = span(*holds);
+                    (*range, *generation, start, end)
+                })
+                .collect(),
+        })
+    }
+
+    /// Range 2 took another range in at index 9, and has `generation` from then on.
+    fn took_in(generation: u64) -> [TraceRecord; 2] {
+        [
+            made(TraceEvent::RangeMerged {
+                range: 2,
+                right: 3,
+                begun: 7,
+                index: 9,
+                right_index: 5,
+                right_generation: 1,
+                right_applied: 5,
+            }),
+            made(TraceEvent::RangeDescriptor {
+                range: 2,
+                index: 9,
+                applied: 9,
+                start: Bytes::new(),
+                end: Bytes::new(),
+                generation,
+                voters: vec![1, 2, 3],
+                state: RangeState::Live,
+            }),
+        ]
+    }
+
+    /// The K3 read off the trace behind a refusal that is not final (D-267). A node with no replica refused
+    /// the write, and then a replica that still holds the key: the write may go back to that server, under its
+    /// number and its range, and nowhere else and as nothing else. A replica that the key has left ends its
+    /// sends as before, and so does one that refuses for good what is from before a merge.
+    // D-280
+    #[test]
+    fn the_trace_lets_a_write_go_back_to_a_replica_that_refused_it_for_now() {
+        let then = |refusal: TraceRecord, next: TraceRecord| {
+            [
+                invoke(0, true),
+                send(0, 4, 2, 0),
+                refused(0, &[]),
+                send(0, 1, 2, 0),
+                refusal,
+                next,
+            ]
+        };
+        let for_now = || refused_by(0, &[(2, 1, true)]);
+        let back = then(for_now(), send(0, 1, 2, 0));
+        assert_eq!(writes_keep_their_seq(&back), Ok(()));
+        let told = |records: &[TraceRecord]| {
+            writes_keep_their_seq(records).expect_err("a send that the write may not make")
+        };
+        let another = told(&then(for_now(), send(0, 3, 2, 0)));
+        assert!(another.contains("goes back to that server"), "{another}");
+        let fresh = told(&then(for_now(), send(1, 1, 2, 0)));
+        assert!(fresh.contains("keeps its number"), "{fresh}");
+        let elsewhere = told(&then(for_now(), send(0, 1, 3, 0)));
+        assert!(elsewhere.contains("keeps its number"), "{elsewhere}");
+        for generation in [1, 2] {
+            let left = refused_by(0, &[(2, generation, false)]);
+            let ended = told(&then(left, send(0, 1, 2, 0)));
+            assert!(
+                ended.contains("sends nothing more"),
+                "the key left: {ended}"
+            );
+        }
+        // The same refusal, of a range that took another in after the generation that the write named, and
+        // of one that did so at that generation.
+        let behind = |generation: u64| {
+            let mut records = took_in(generation).to_vec();
+            records.extend(then(refused_by(0, &[(2, 2, true)]), send(0, 1, 2, 0)));
+            records
+        };
+        let fenced = told(&behind(2));
+        assert!(fenced.contains("sends nothing more"), "{fenced}");
+        assert_eq!(writes_keep_their_seq(&behind(1)), Ok(()));
+    }
+
+    /// The K3 read off the trace behind the refusal of a replica that lags (D-267): its descriptor is older than
+    /// the one that the write names, as where it has not come to the merge that gave its range the key. The
+    /// write goes on under its number and its range, to the next voter or back to that server, and as nothing
+    /// else. Where the answer names another range that holds the key at a newer generation the key has moved on,
+    /// and the write sends nothing more.
+    // D-280
+    #[test]
+    fn the_trace_lets_a_write_go_on_past_a_replica_that_lags() {
+        let then = |named: &[(u64, u64, bool)], next: TraceRecord| {
+            [
+                invoke(0, true),
+                send(0, 4, 2, 0),
+                refused(0, &[]),
+                send(0, 1, 2, 0),
+                refused_by(0, named),
+                next,
+            ]
+        };
+        let told = |records: &[TraceRecord]| {
+            writes_keep_their_seq(records).expect_err("a send that the write may not make")
+        };
+        // Generation 0 is older than the write's 1. Another range that is as old as the write says nothing.
+        for lags in [
+            &[(2, 0, false)][..],
+            &[(2, 0, true)],
+            &[(2, 0, false), (3, 1, true)],
+        ] {
+            for to in [1, 3] {
+                assert_eq!(
+                    writes_keep_their_seq(&then(lags, send(0, to, 2, 0))),
+                    Ok(())
+                );
+            }
+            for next in [send(1, 3, 2, 0), send(0, 3, 3, 0)] {
+                let kept = told(&then(lags, next));
+                assert!(kept.contains("keeps its number"), "{kept}");
+            }
+        }
+        let moved_on = told(&then(&[(2, 0, false), (3, 2, true)], send(0, 3, 2, 0)));
+        assert!(moved_on.contains("sends nothing more"), "{moved_on}");
+    }
+
+    /// The K3 read off the trace where the range of a write that went back has ended (D-259): its server has
+    /// no replica any more, and names the range that took it in. The number ends if nobody else had it. It
+    /// does not where another server had it, where no replica had refused it before, where the answer names
+    /// no range that holds the key, or an old one, and where a node with no replica had refused it before. All
+    /// of this holds as well where the replica lagged when it refused the write (generation 0).
+    // D-280
+    #[test]
+    fn the_trace_ends_a_writes_number_where_the_server_it_went_back_to_took_its_range_in() {
+        for own in [1, 0] {
+            ends_where_its_range_was_taken_in(own);
+        }
+    }
+
+    /// That for a write that a replica at generation `own` refused for now.
+    fn ends_where_its_range_was_taken_in(own: u64) {
+        let for_now = || refused_by(0, &[(2, own, true)]);
+        let ended = || refused_by(0, &[(3, 2, true)]);
+        let on = || send(1, 1, 3, 0);
+        let went_on = [
+            invoke(0, true),
+            send(0, 1, 2, 0),
+            for_now(),
+            send(0, 1, 2, 0),
+            ended(),
+            on(),
+        ];
+        assert_eq!(writes_keep_their_seq(&went_on), Ok(()));
+        let mut two_servers = went_on.to_vec();
+        two_servers.insert(1, send(0, 5, 2, 0));
+        let mut first_refusal = went_on.to_vec();
+        first_refusal.remove(2);
+        let mut names_none = went_on.to_vec();
+        names_none[4] = refused_by(0, &[(3, 2, false)]);
+        let mut names_an_old_one = went_on.to_vec();
+        names_an_old_one[4] = refused_by(0, &[(3, 1, true)]);
+        let mut unheld_before = went_on.to_vec();
+        unheld_before.splice(1..1, [send(0, 1, 2, 0), refused(0, &[])]);
+        for (why, records) in [
+            ("another server had it", two_servers),
+            ("no replica refused it", first_refusal),
+            ("no range holds the key", names_none),
+            ("the range is no newer", names_an_old_one),
+            ("a node with no replica refused it before", unheld_before),
+        ] {
+            let told = writes_keep_their_seq(&records).expect_err(why);
+            assert!(told.contains("keeps its number"), "{why}, {own}: {told}");
+        }
+    }
+
     /// The K3 read off the trace, its second clause: at a refusal from a node with no replica
     /// a write goes on only if such a node refused every send of its number so far.
     /// Otherwise no send of it follows, as none does once a replica refuses it after such a
@@ -22950,6 +23334,52 @@ mod refusers {
             },
             ..descriptor(ASKED, &[1, 2, 3])
         }
+    }
+
+    /// A replica that lags and is still frozen refuses a put, which goes back to it. By then its server has
+    /// none and names the range that took it in. Every send of the put went to that server, so the client goes on
+    /// there under a new number.
+    // D-280
+    #[test]
+    fn a_put_goes_on_behind_a_replica_that_lagged_until_its_range_ended() {
+        fn into() -> RangeDescriptor {
+            RangeDescriptor {
+                range: RangeId(3),
+                generation: 3,
+                ..descriptor(ASKED, &[1, 2, 3])
+            }
+        }
+        fn answers(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let behind = RangeDescriptor {
+                generation: 1,
+                ..frozen()
+            };
+            let says = |descriptor: RangeDescriptor| Reply::RangeMismatch {
+                descriptors: vec![descriptor.encode()],
+            };
+            let reply = match (server, nth) {
+                (4, _) => Reply::Outcome(Outcome::Value(Some(into().encode()))),
+                (2, 0) => says(behind),
+                (2, 1) => says(into()),
+                _ => Reply::Outcome(Outcome::Done),
+            };
+            vec![(0, reply)]
+        }
+        let meta = ananke_shard::system::META_RANGE;
+        let mut cache = holding_the_range(None);
+        cache.learn(&RangeDescriptor {
+            range: meta,
+            start: Bytes::new(),
+            end: Bytes::from_static(b"\x01"),
+            ..descriptor(ASKED, &[4])
+        });
+        cache.set_hint(meta, ServerId(4));
+        let (records, counted) = client_from(7, cache, answers, vec![put_first_to(2)]);
+        let sent = sends(&records);
+        assert_eq!(sent[..2], [(0, ASKED, 2), (0, ASKED, 2)]);
+        assert_eq!((sent[2].0, sent[2].1, sent.len()), (1, 3, 3));
+        assert_eq!((counted.completed, counted.abandoned), (1, 0));
+        assert_eq!(writes_keep_their_seq(&records), Ok(()));
     }
 
     /// **A frozen range** (SHARD.md §6): the client waits for [`REFUSED_WAIT`]. Then a put goes back

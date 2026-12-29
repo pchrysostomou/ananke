@@ -42,9 +42,8 @@ pub struct Apart {
     pub generations: (u64, u64),
 }
 
-/// One run on nodes with `variants`.
-#[must_use]
-pub fn apart(seed: u64, variants: RangeVariants) -> Apart {
+/// The two ranges on nodes with `variants`, the fourth among them, and the clients at work.
+fn on_four_nodes(seed: u64, variants: RangeVariants) -> Pair {
     let config = |node| ServerConfig {
         merge_wait: Some(WAIT),
         range_variants: variants,
@@ -55,6 +54,29 @@ pub fn apart(seed: u64, variants: RangeVariants) -> Apart {
     pair.cluster.call(ROOT_RANGE, fixture::add(AWAY, address));
     pair.clients_work();
     pair.run_for(Duration::from_millis(300));
+    pair
+}
+
+/// One run on correct nodes in which the two ranges become one, and then a replica of that one moves away.
+///
+/// The leader takes a change of voters only from an asker who names the generation at which the range last
+/// gained keys, or a later one (SHARD.md §6). So the operator is told that generation. Under the one that the
+/// range had before the merge he would be answered `Changed` for ever, and the run would give up.
+// D-280
+#[must_use]
+pub fn moved_after_the_merge(seed: u64) -> Report {
+    let mut pair = on_four_nodes(seed, RangeVariants::correct());
+    pair.merges_at_last();
+    pair.moves(LEFT, HOME, AWAY);
+    // Long enough for the meta range to name where the range is, and for the clients to write on it.
+    pair.run_for(meta_convergence_bound() + Duration::from_millis(500));
+    pair.end()
+}
+
+/// One run on nodes with `variants`.
+#[must_use]
+pub fn apart(seed: u64, variants: RangeVariants) -> Apart {
+    let mut pair = on_four_nodes(seed, variants);
     pair.moves(RIGHT, HOME, AWAY);
     let from = pair.cluster.sim.trace_len();
     let refused = pair.asks_until_told(from);

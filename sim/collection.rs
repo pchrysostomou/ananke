@@ -2446,7 +2446,15 @@ impl Bench {
     fn registers(&mut self, n: u64) -> Result<(), String> {
         let root = self.leader_of(ROOT_RANGE)?;
         let address = Bytes::from(server_addr(n).to_string());
-        let added = self.read(ROOT_RANGE, root, &Command::AddNode { node: n, address })?;
+        let added = self.read(
+            ROOT_RANGE,
+            root,
+            &Command::AddNode {
+                node: n,
+                address,
+                replaces: Some(0),
+            },
+        )?;
         added
             .map(|_| ())
             .ok_or_else(|| format!("the root did not register node {n}"))

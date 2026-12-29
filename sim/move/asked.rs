@@ -342,6 +342,7 @@ fn viewed(
     let record = |node| NodeRecord {
         address: server_addr(node),
         draining: false,
+        changes: 1,
     };
     let nodes = (1..=INCOMING).map(|node| (ServerId(node), record(node)));
     let answers = last

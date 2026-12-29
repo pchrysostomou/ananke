@@ -2514,10 +2514,14 @@ mod tests {
     /// and the run parts where the node before did. No range of the seed is asked only reads, each
     /// answered, before its first write after the heal. The first from 1969 on that has the whole
     /// shape is seed 1973. 343 of the 1,000 from 1969 on have it, and 309 on the node before.
+    ///
+    /// D-278 and D-279 moved seed 1973 off it: a read of another range is heard before the cut there
+    /// and answered behind it, so that range is wedged in the shape too, and is named first. Seed 1969
+    /// has the whole shape again, one of 102 of the 300 from it on.
     // PROPOSED(D-127)
     // D-195: from seed 1972. D-166: back to it from seed 1973. D-221: to seed 1969. D-231: back
-    // to seed 1972. D-270: to seed 1973.
-    const SHAPE_SEED: u64 = 1973;
+    // to seed 1972. D-270: to seed 1973. D-278, D-279: to seed 1969.
+    const SHAPE_SEED: u64 = 1969;
 
     /// Seed 1969, pinned in CONTRIBUTING.md's absence form: **on this tree no range of its run
     /// is left unasked for a write after the heal**, so the situation it was pinned for is
@@ -2578,8 +2582,9 @@ mod tests {
     /// holds moved its schedule so that no range of it was asked reads before its first write
     /// after the heal any more, and seed 1972's until D-195 moved that one's schedule off the
     /// shape. Then it was seed 1973's until D-166, seed 1972's again until D-209 and D-213, and
-    /// seed 1969's own until D-231. Then it was seed 1972's once more, until D-270. It is seed
-    /// 1973's now, the first from 1969 on that carries it ([`SHAPE_SEED`]).
+    /// seed 1969's own until D-231. Then it was seed 1972's once more, until D-270, and seed 1973's
+    /// until D-278 and D-279. It is seed 1969's own again, the first from there on that carries it
+    /// ([`SHAPE_SEED`]).
     ///
     /// On 314ac8f the seed's range 5 was asked for reads and no write after the heal, and
     /// answered every read. On this tree no range of the run is left so (the pin above),
@@ -2614,6 +2619,7 @@ mod tests {
     // D-221: built on seed 1969 again, since D-209 and D-213 moved seed 1972 off it.
     // D-231: built on seed 1972 again, since D-231 moved seed 1969 off it.
     // D-270: built on seed 1973 again, since D-270 moved seed 1972 off it.
+    // D-278, D-279: built on seed 1969 again, since the two moved seed 1973 off it.
     #[test]
     fn a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is() {
         let mut report = run_on(Cluster::Node, SHAPE_SEED, Variant::Correct);
@@ -3000,20 +3006,26 @@ mod tests {
     /// clients and the cores are those from before as well. So is what a leader's stream of a snapshot
     /// does when its office ends (D-270).
     // D-222: a write that no server heard is no evidence. D-223, D-230: the run as it was found.
-    // D-249, D-250, D-270: the run as it was found, as before.
+    // D-249, D-250, D-270, D-278, D-279: the run as it was found, as before.
     #[test]
     fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
         const RANGE: u64 = 2;
         let report = run_on_node(
             Cluster::Node,
             4088,
-            Variants::of(&[Variant::TakesWhileItStreams, Variant::WritesDuringAHandOver]),
+            Variants::of(&[
+                Variant::TakesWhileItStreams,
+                Variant::WritesDuringAHandOver,
+                Variant::ReadsBeforeADueTick,
+                Variant::WaitingAnswersDoNotCount,
+            ]),
             NodeVariants::of(&[NodeVariant::StreamOfOneOffice]),
             RangeVariants::of(&[
                 RangeVariant::EntryLeavesOutAddresses,
                 RangeVariant::UnroutedAnswerDropped,
                 RangeVariant::ClientTakesAnyRefusal,
                 RangeVariant::SpanBeforeRecord,
+                RangeVariant::TakesInARow,
             ]),
         );
         assert!(report.uniform(), "seed 4088 is uniformly scheduled");

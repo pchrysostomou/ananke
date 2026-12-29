@@ -60,6 +60,7 @@ pub mod scale;
 pub mod shard;
 pub mod split;
 pub mod switch;
+pub mod takes;
 pub mod wal;
 
 pub use parallel::{
@@ -195,18 +196,30 @@ pub const RAFT_AS_FOUND: &[Variant] = &[
     Variant::WritesDuringAHandOver,
     // D-254
     Variant::StreamBeginsAnywhere,
+    // D-279
+    Variant::ReadsBeforeADueTick,
+    Variant::WaitingAnswersDoNotCount,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as
 /// well. The node set of such a run is the test files' own `as_found` (D-195). This set alone does
 /// not make a run of one group the one its seed was found on, for the client has a set of its own:
 /// such a pin calls [`raft::run_as_found`].
-// D-212, D-213, D-215, D-226, D-231, D-245, D-249, D-250, D-254
+// D-212, D-213, D-215, D-226, D-231, D-245, D-249, D-250, D-254, D-279
 #[must_use]
 pub fn raft_as_found(variants: impl Into<Variants>) -> Variants {
     RAFT_AS_FOUND
         .iter()
         .fold(variants.into(), |set, variant| set.with(*variant))
+}
+
+/// The cores of a pin's run whose seed was found before D-279: what D-279 changed is off, and nothing
+/// else. The test files' sets of a later time than [`raft_as_found`]'s take their cores from here.
+// D-279
+#[must_use]
+pub fn before_due_ticks(cores: impl Into<Variants>) -> Variants {
+    let cores = cores.into().with(Variant::ReadsBeforeADueTick);
+    cores.with(Variant::WaitingAnswersDoNotCount)
 }
 
 /// The node's variants that keep it as it was before the decisions that moved the sweeps'
@@ -246,7 +259,7 @@ pub fn node_as_found(node: NodeVariants) -> NodeVariants {
 /// sweeps' schedules, for the tests whose seeds or rates were found before them
 /// ([`ranges_as_found`]). A decision that moves schedules, and whose old behaviour is a variant
 /// of the range layer, adds that variant here. This is the one place.
-// D-209, D-210, D-211, D-214, D-223, D-251, D-255, D-262
+// D-209, D-210, D-211, D-214, D-223, D-251, D-255, D-262, D-278
 pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     // D-210
     RangeVariant::AppliedCopyDropped,
@@ -270,6 +283,8 @@ pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     RangeVariant::ReplicaInTheWayWaits,
     // D-262
     RangeVariant::OpenSplitsUnnamed,
+    // D-278
+    RangeVariant::TakesInARow,
 ];
 
 /// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on

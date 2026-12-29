@@ -13,8 +13,8 @@ use ananke_shard::invariants::{Checker, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::merge::across::{self, Across, across};
 use ananke_sim::merge::after::{After, all_start_again, crash_at_the_merge};
-use ananke_sim::merge::apart::{Apart, apart};
-use ananke_sim::merge::behind::{Behind, VALUE, behind};
+use ananke_sim::merge::apart::{Apart, apart, moved_after_the_merge};
+use ananke_sim::merge::behind::{Again, Behind, VALUE, behind};
 use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
 use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, first_merge, neighbours};
 use ananke_sim::merge::crash::Moment;
@@ -872,6 +872,50 @@ fn ranges_whose_voters_are_apart_merge_once_they_are_brought_together() {
     );
 }
 
+/// A range that has taken its neighbour in is moved as any other. The operator's driver knows the generation at
+/// which it gained the keys, so its first look is the last one that it needs. In the end the range has its
+/// replica on node 4 and none on node 3, and holds the keys of both.
+// D-280
+#[test]
+fn a_range_that_has_merged_is_moved_like_any_other() {
+    let ends = sweep(seeds(), |seed| {
+        let run = moved_after_the_merge(seed);
+        run.check().expect("the run is right");
+        let stated = run
+            .records
+            .iter()
+            .rev()
+            .find_map(|record| match &record.event {
+                TraceEvent::RangeDescriptor {
+                    range: LEFT,
+                    voters,
+                    state: RangeState::Live,
+                    ..
+                } => Some(voters.iter().copied().collect::<BTreeSet<_>>()),
+                _ => None,
+            });
+        assert_eq!(stated, Some(BTreeSet::from([1, 2, 4])), "seed {seed}");
+        let of = |wanted: fn(&TraceEvent) -> bool| {
+            run.records
+                .iter()
+                .find(|record| wanted(&record.event))
+                .map(|record| record.at)
+        };
+        let merged = of(|event| matches!(event, TraceEvent::RangeMerged { .. })).expect("merged");
+        let left = of(|event| matches!(event, TraceEvent::RangeRemoved { range: LEFT, .. }));
+        assert!(
+            left.is_some_and(|at| at > merged),
+            "seed {seed}: node 3 let it go before the merge or never"
+        );
+        left.expect("it did").duration_since(merged)
+    });
+    println!(
+        "a merged range moved: {} seeds, its old replica gone at most {:?} after the merge",
+        ends.len(),
+        ends.iter().max()
+    );
+}
+
 /// Without any check of the voters the first request goes through, and check 11 names the merge at the first
 /// server that carries it out, on every seed.
 // D-267
@@ -1396,11 +1440,14 @@ fn a_voter_that_stands_still_at_a_merge_neither_votes_nor_stands() {
         assert!(!run.votes.is_empty(), "seed {seed}: nobody asked it");
         for (candidate, granted) in &run.votes {
             assert!(
-                *candidate != run.server,
-                "seed {seed}: it stands for election while it stands still"
+                !granted,
+                "seed {seed}: it votes for {candidate} while it stands still"
             );
-            assert!(!granted, "seed {seed}: it votes while it stands still");
         }
+        assert_eq!(
+            run.stood_as, None,
+            "seed {seed}: it stands for election while it stands still"
+        );
         let value = || Some(Some(Bytes::from_static(across::VALUE.as_bytes())));
         assert_eq!(run.read, [value(), value()], "seed {seed}");
         // Check 13 names the server that joined too early, and the clients see nothing of it.
@@ -1433,11 +1480,19 @@ fn a_voter_that_stands_still_at_a_merge_neither_votes_nor_stands() {
 /// **Shape (b) of SHARD.md §10.** One replica of the right range is behind, so the attempt is given up and
 /// the right range is freed. It still serves the key that was written while the server was cut off, although
 /// that server leads the left range now.
-// D-267
+///
+/// **That server took the lead right after the abort,** so it has the abort in its log and most often has not
+/// applied it yet. It takes the attempt up only once it has applied an entry of its own term, and by then it knows
+/// that the attempt is over. Nobody else leads beside the one that gave it up, since until then only two servers are
+/// connected. So nobody asks for the right range's freeze any more once the abort has taken effect anywhere.
+// D-267, D-281
 #[test]
 fn a_right_replica_that_is_behind_ends_the_attempt() {
-    let open = sweep(seeds(), |seed| {
-        let Behind { run, read, .. } = behind(seed, RangeVariants::correct());
+    let shown = sweep(seeds(), |seed| {
+        let shape = behind(seed, RangeVariants::correct());
+        let Again { asked, frozen } = shape.again();
+        assert_eq!(asked, 0, "seed {seed}: the freeze is asked for again");
+        let Behind { run, read, .. } = shape;
         run.check().expect("the run is right");
         let at = |which: fn(&TraceEvent) -> bool| {
             run.records.iter().position(|record| which(&record.event))
@@ -1453,13 +1508,39 @@ fn a_right_replica_that_is_behind_ends_the_attempt() {
             Some(VALUE.as_bytes()),
             "seed {seed}"
         );
-        run.split_open
+        (run.split_open, frozen)
     });
     println!(
-        "shape (b): {} seeds; refused with an open split {}",
-        open.len(),
-        open.iter().sum::<usize>()
+        "shape (b): {} seeds; refused with an open split {}; frozen again by a copy that was late on {}",
+        shown.len(),
+        shown.iter().map(|(open, _)| open).sum::<usize>(),
+        shown.iter().filter(|(_, frozen)| frozen.is_some()).count()
     );
+}
+
+/// A leader that takes the attempt up in its first tick asks for the freeze of a range that has just been let go. It is
+/// frozen until its own leader has waited and asked what became of the attempt, and serves nobody meanwhile.
+// D-281
+#[test]
+fn a_leader_that_takes_an_attempt_up_at_once_freezes_the_right_range_again() {
+    let early = RangeVariants::of(&[RangeVariant::AttemptTakenUpAtOnce]);
+    let share = (seeds() / 10).max(seeds().min(20));
+    let shown = sweep(share, |seed| {
+        let shape = behind(seed, early);
+        shape.run.check().expect("no write is lost by it");
+        shape.again()
+    });
+    let asked = shown.iter().filter(|one| one.asked > 0).count();
+    let frozen: Vec<Duration> = (shown.iter())
+        .filter_map(|one| one.frozen.filter(|_| one.asked > 0))
+        .collect();
+    println!(
+        "shape (b), the attempt taken up at once: {} seeds; asked for again on {asked}, frozen again on {} for {:?}",
+        shown.len(),
+        frozen.len(),
+        span(frozen.clone())
+    );
+    assert!(!frozen.is_empty(), "the variant is caught");
 }
 
 /// A coordinator that takes a majority for all completes the attempt, and the server that was behind takes in

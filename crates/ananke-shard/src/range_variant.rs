@@ -79,9 +79,13 @@
 //!   [`RangeVariant::SpanBeforeRecord`] the server's.
 //!   [`RangeVariant::RebalancerIgnoresTheCap`] counts nothing that is in flight, and is the
 //!   instrument of the check of the cap on moves (D-265).
+//!   [`RangeVariant::RebalancerIgnoresDrains`] and [`RangeVariant::RebalancerIgnoresQuarantine`]
+//!   take a node that is to go, and one that lost its store, for any other (D-277).
 //!   Two spoil what a leader tells the rebalancer of its range, and the pinned seeds of its runs
 //!   are caught with them (D-269): [`RangeVariant::LeaderNamesNoGeneration`] and
 //!   [`RangeVariant::ChangeOverAtItsCommit`].
+//!   [`RangeVariant::TakesInARow`] has a node take its snapshots one straight after the other
+//!   (D-278).
 //!
 //! The set is a `u128` since D-274, as the node's is. It was a `u64` from D-105 on, and §10's
 //! twenty-eight and the instruments beside them left it four bits, which are kept for pieces
@@ -116,6 +120,7 @@
 // D-267: `RefusedEntryKeepsRecord`, by which a write that may go again hears nothing.
 // D-272: `EndedRangeStandsInTheWay`, a node that knows no proof that a range was merged away.
 // D-276: `JoinWithoutTheMerge`, by which a server votes that stands still at a merge.
+// D-281: `AttemptTakenUpAtOnce`, a leader that goes on with a merge whose end it may have in its log.
 
 use std::fmt;
 
@@ -582,6 +587,16 @@ pub enum RangeVariant {
     /// had left before it keeps the replica for good. An instrument outside §10's count.
     // D-272
     EndedRangeStandsInTheWay,
+    /// The rebalancer takes a node that an operator is taking out for one that stays (SHARD.md §7,
+    /// Q8). It moves nothing off it for that reason, and gives it replicas and leaders until it has
+    /// its share. Outside §10's count.
+    // D-277
+    RebalancerIgnoresDrains,
+    /// The rebalancer takes a node whose store was lost and built anew for any other (SHARD.md §7,
+    /// Q33). The replicas there, which may not vote, wait among all others for their turn, and the
+    /// node keeps its share of them. Outside §10's count.
+    // D-277
+    RebalancerIgnoresQuarantine,
     /// In a node's answer to the rebalancer every replica has generation 0. Where meta is behind a
     /// range's leader, the rebalancer then goes by meta. Outside §10's count.
     // D-269
@@ -590,6 +605,18 @@ pub enum RangeVariant {
     /// the leader has not applied it. Outside §10's count.
     // D-269
     ChangeOverAtItsCommit,
+    /// The `apply` task does its jobs in the order in which they came, the takes of snapshots too, as
+    /// before D-278: a node that is asked for snapshots of many ranges at once takes them one
+    /// straight after the other, and applies nothing for any range until the last has ended. An
+    /// instrument outside §10's count, for the runs that were found on it.
+    // D-278: a node does what waits between two takes.
+    TakesInARow,
+    /// A leader that finds an attempt at a merge takes it up in its first tick, and not only once it
+    /// has applied an entry of its own term (SHARD.md §6). It can have the abort in its log then. The
+    /// right range has been freed on that abort, and this leader has it frozen once more. Outside
+    /// §10's count.
+    // D-281
+    AttemptTakenUpAtOnce,
 }
 
 impl RangeVariant {
@@ -639,6 +666,8 @@ impl RangeVariant {
         RangeVariant::ReplicaForgetsPromise,
         RangeVariant::VoteRequestNotKept,
         RangeVariant::RebalancerIgnoresTheCap,
+        RangeVariant::RebalancerIgnoresDrains,
+        RangeVariant::RebalancerIgnoresQuarantine,
         RangeVariant::RebalancerIgnoresLeaders,
         RangeVariant::MergesByHand,
         RangeVariant::ReplicaInTheWayWaits,
@@ -656,6 +685,8 @@ impl RangeVariant {
         RangeVariant::EndedRangeStandsInTheWay,
         RangeVariant::LeaderNamesNoGeneration,
         RangeVariant::ChangeOverAtItsCommit,
+        RangeVariant::TakesInARow,
+        RangeVariant::AttemptTakenUpAtOnce,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -761,12 +792,17 @@ impl RangeVariant {
             RangeVariant::UnfreezeBeforeAbortCommitted => 1 << 54,
             RangeVariant::MergeNotResumed => 1 << 55,
             RangeVariant::ChangeWhileFrozen => 1 << 56,
-            // D-269: the bits between are kept for the pieces that are built beside this one.
+            // D-278
+            RangeVariant::TakesInARow => 1 << 57,
+            // D-277
+            RangeVariant::RebalancerIgnoresDrains => 1 << 58,
+            RangeVariant::RebalancerIgnoresQuarantine => 1 << 59,
             // D-276
             RangeVariant::JoinWithoutTheMerge => 1 << 60,
             RangeVariant::EndedRangeStandsInTheWay => 1 << 61,
             RangeVariant::LeaderNamesNoGeneration => 1 << 62,
             RangeVariant::ChangeOverAtItsCommit => 1 << 63,
+            RangeVariant::AttemptTakenUpAtOnce => 1 << 64,
         }
     }
 
@@ -835,8 +871,12 @@ impl RangeVariant {
             | RangeVariant::RefusedEntryKeepsRecord
             | RangeVariant::JoinWithoutTheMerge
             | RangeVariant::EndedRangeStandsInTheWay
+            | RangeVariant::RebalancerIgnoresDrains
+            | RangeVariant::RebalancerIgnoresQuarantine
             | RangeVariant::LeaderNamesNoGeneration
-            | RangeVariant::ChangeOverAtItsCommit => false,
+            | RangeVariant::ChangeOverAtItsCommit
+            | RangeVariant::TakesInARow
+            | RangeVariant::AttemptTakenUpAtOnce => false,
         }
     }
 
@@ -903,8 +943,12 @@ impl RangeVariant {
             RangeVariant::RefusedEntryKeepsRecord => "RefusedEntryKeepsRecord",
             RangeVariant::JoinWithoutTheMerge => "JoinWithoutTheMerge",
             RangeVariant::EndedRangeStandsInTheWay => "EndedRangeStandsInTheWay",
+            RangeVariant::RebalancerIgnoresDrains => "RebalancerIgnoresDrains",
+            RangeVariant::RebalancerIgnoresQuarantine => "RebalancerIgnoresQuarantine",
             RangeVariant::LeaderNamesNoGeneration => "LeaderNamesNoGeneration",
             RangeVariant::ChangeOverAtItsCommit => "ChangeOverAtItsCommit",
+            RangeVariant::TakesInARow => "TakesInARow",
+            RangeVariant::AttemptTakenUpAtOnce => "AttemptTakenUpAtOnce",
         }
     }
 }
@@ -1055,13 +1099,15 @@ mod tests {
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, D-251's four for a placeholder's
         // vote, D-255's one for a replica in the way of a new one, D-262's one for the names of
-        // open splits, D-265's one for a cap that counts nothing in flight, and D-269's two for
-        // what a leader tells the rebalancer, none of them §10's.
+        // open splits, D-265's one for a cap that counts nothing in flight, D-269's two for what a
+        // leader tells the rebalancer, and D-277's two for a node that it takes for any other,
+        // none of them §10's.
         // Neither are D-261's one, by which a run carries a merge out by hand, D-267's two, by
         // which a range does without the fence of a merge and a write that was refused for now keeps
         // its record, D-272's one, by which no merge ends a range for a node that slept through it,
-        // and D-276's one, by which a server joins a range without its last merge.
-        assert_eq!(RangeVariant::BUGS.len(), 61);
+        // D-276's one, by which a server joins a range without its last merge, D-278's one for takes
+        // in a row, and D-281's one, by which a leader takes up a merge that it may have to give up.
+        assert_eq!(RangeVariant::BUGS.len(), 65);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -1085,7 +1131,7 @@ mod tests {
         // four for a placeholder's vote, D-255's one for a replica in the way of a new one,
         // D-261's for a merge by hand, which breaks no rule, D-267's two for a merge without the
         // fence and for the record of a refused write, D-269's two for what a leader tells the
-        // rebalancer, and D-272's for a range that was merged away.
+        // rebalancer, D-272's for a range that was merged away, and D-278's for takes in a row.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -1118,6 +1164,8 @@ mod tests {
                 "ReplicaForgetsPromise",
                 "VoteRequestNotKept",
                 "RebalancerIgnoresTheCap",
+                "RebalancerIgnoresDrains",
+                "RebalancerIgnoresQuarantine",
                 "MergesByHand",
                 "ReplicaInTheWayWaits",
                 "OpenSplitsUnnamed",
@@ -1127,6 +1175,8 @@ mod tests {
                 "EndedRangeStandsInTheWay",
                 "LeaderNamesNoGeneration",
                 "ChangeOverAtItsCommit",
+                "TakesInARow",
+                "AttemptTakenUpAtOnce",
             ],
             "the range layer's instruments outside §10's count"
         );

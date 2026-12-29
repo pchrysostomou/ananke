@@ -835,7 +835,8 @@ pub enum TraceEvent {
     /// handful of records a run, and the number `READS_OUTSTANDING` is checked
     /// against, so a tier reads its worst instead of learning it from the failure
     /// string of the first seed over the bound (PROPOSED D-076; the node's bound was
-    /// sized at a thousand seeds and main's nightly found nine against eight).
+    /// sized at a thousand seeds and main's nightly found nine against eight). A read
+    /// that is confirmed and waits for its turn in the loop does not count (D-279).
     // PROPOSED(D-086): a replica's registered reads' high-water mark is traced.
     RaftReadsOutstanding {
         /// The server.
@@ -1774,6 +1775,16 @@ pub enum TraceEvent {
     // builds what it reports.
     NodeRemoved {
         /// The node removed.
+        node: u64,
+    },
+    /// A rebalancer saw that a node which is to go is empty: no range names it any more, it says
+    /// itself that it holds nothing, and no leader has named a change that can bring it a replica since
+    /// the node is to go (SHARD.md §7, Q8). An operator can stop the node then. It is said once in an
+    /// office, and again if the node was taken back and is to go again, or if a replica came to it after
+    /// the word and has left it.
+    // D-277
+    NodeDrained {
+        /// The node that is to go.
         node: u64,
     },
     /// A replica of range 0 applied a refill of a node's block of range ids

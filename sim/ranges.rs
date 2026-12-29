@@ -1621,6 +1621,8 @@ pub mod placeholder;
 pub mod queued;
 // D-238
 pub mod slots;
+// D-277
+pub mod two_lost;
 // D-223
 pub mod waits;
 pub mod ways;

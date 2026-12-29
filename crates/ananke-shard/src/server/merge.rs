@@ -297,11 +297,11 @@ impl<E: Environment> ServerHost<E> {
         };
         let question = lock(&replica).reads.get(&id).and_then(|read| read.question);
         let Some(question) = question else {
-            lock(&replica).reads.remove(&id);
+            lock(&replica).reads.remove(id);
             return Ok(());
         };
         let Some(standing) = self.standing(range, question, store).await? else {
-            lock(&replica).reads.remove(&id);
+            lock(&replica).reads.remove(id);
             return Ok(());
         };
         let standing = Outcome::Value(Some(standing.encode()));

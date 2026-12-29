@@ -47,6 +47,8 @@ pub(crate) fn as_splits_leave_it(nodes: u64, user: u64) -> View {
         ranges: (0..user + 2)
             .map(|id| (RangeId(id), range.clone()))
             .collect(),
+        given_up: BTreeSet::new(),
+        left_alone: BTreeSet::new(),
     }
 }
 
@@ -112,6 +114,15 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
                 assert!(!target.draining, "node {to} is to go");
                 assert_ne!(range.leader, Some(from), "{id}'s leader is moved");
                 assert_ne!(range.leader, None, "{id} has no leader to ask");
+                // What leaves a node that stays goes for the balance.
+                let goes = |node: &ServerId| {
+                    let node = view.nodes.get(node).copied().unwrap_or_default();
+                    (settings.drains && node.draining) || (settings.quarantine && node.reseeded)
+                };
+                assert!(
+                    goes(&from) || !range.voters.iter().any(goes),
+                    "{id} goes from node {from}, which stays, and has a replica to give away"
+                );
                 for node in range.leader.into_iter().chain([to]) {
                     let has = busy.entry(node).or_default();
                     *has += 1;
@@ -126,7 +137,64 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
                 assert_eq!(range.leader, Some(from), "{from} does not lead {id}");
                 assert!(from != to && range.voters.contains(&to), "{id} to {to}");
                 assert!(!view.nodes[&to].reseeded, "node {to} lost its store");
+                // Nobody who stays gives the lead to a node that would have to hand it on.
+                let [by, heir] = [from, to].map(|node| view.nodes[&node]);
+                assert!(
+                    !settings.drains || !heir.draining || by.draining || by.reseeded,
+                    "node {to} is to go and gets the lead of {id} from node {from}, which stays"
+                );
             }
+        }
+    }
+    // A quarantined replica that waits for room holds back what is less urgent: a range with two of
+    // them every other, and a range with one all but those (SHARD.md §7, Q33).
+    let mut hung: BTreeMap<ServerId, usize> = BTreeMap::new();
+    for (_, range) in view
+        .ranges
+        .iter()
+        .filter(|(id, range)| view.given_up.contains(id) && changing(range))
+    {
+        let to = match range.pending {
+            Some(Pending::Move { to, .. }) => Some(to),
+            _ => None,
+        };
+        for node in range.leader.into_iter().chain(to).collect::<BTreeSet<_>>() {
+            *hung.entry(node).or_default() += 1;
+        }
+    }
+    let hangs = |node: &ServerId| hung.get(node).is_some_and(|has| *has >= settings.per_node);
+    let lost = |node: &ServerId| view.nodes.get(node).is_some_and(|node| node.reseeded);
+    let quarantined = |range: &RangeView| range.voters.iter().filter(|node| lost(node)).count();
+    let waits = |id: &RangeId, range: &RangeView| {
+        let mut nodes = view.nodes.iter();
+        let left_alone = range.pending == Some(Pending::HandOver) && view.left_alone.contains(id);
+        id.get() > 1
+            && range.live
+            && (range.pending.is_none() || left_alone)
+            && !touched.contains(id)
+            && range.leader.is_some_and(|leader| !hangs(&leader))
+            && nodes.any(|(to, node)| {
+                let stays = !node.reseeded && !node.draining && !node.silent;
+                stays && !holds(range, *to) && !hangs(to)
+            })
+    };
+    for action in &actions {
+        let Action::Move {
+            range: id, from, ..
+        } = *action
+        else {
+            continue;
+        };
+        let has = if lost(&from) {
+            quarantined(&view.ranges[&id])
+        } else {
+            0
+        };
+        for (other, range) in &view.ranges {
+            assert!(
+                quarantined(range) <= has || !waits(other, range),
+                "{id} goes from node {from} while {other} waits"
+            );
         }
     }
     assert!(

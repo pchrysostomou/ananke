@@ -52,6 +52,8 @@ pub struct Whole {
     pub stood: (Instant, Instant),
     /// What it was asked for while it stood still as a voter: the candidate, and whether it granted the vote.
     pub votes: Vec<(u64, bool)>,
+    /// The first role but a follower's that it took while it stood still, if any.
+    pub stood_as: Option<&'static str>,
     /// What clients that ask it first got of the two keys that were written behind the merge.
     pub read: [Option<Option<Bytes>>; 2],
     /// Whether it answered each itself.
@@ -102,6 +104,29 @@ fn stalls(record: &TraceRecord, node: NodeId) -> Option<Instant> {
         TraceEvent::RangeMergeStalled { range: LEFT, .. }
     );
     (stalls && record.node == Some(node)).then_some(record.at)
+}
+
+/// The first role but a follower's that `server` took in the merged range, in the `records` from where it
+/// stands still to the end of that. A candidate's own vote is not in the trace, and its role is.
+fn stands<'a>(
+    records: impl IntoIterator<Item = &'a TraceRecord>,
+    server: u64,
+    stalls: impl Fn(&TraceRecord) -> Option<Instant>,
+    ends: impl Fn(&TraceRecord) -> Option<Instant>,
+) -> Option<&'static str> {
+    let still = records
+        .into_iter()
+        .skip_while(|&record| stalls(record).is_none());
+    let mut still = still.take_while(|&record| ends(record).is_none());
+    still.find_map(|record| match record.event {
+        TraceEvent::RaftTerm {
+            server: by,
+            range: LEFT,
+            role,
+            ..
+        } if by == server && role != "follower" => Some(role),
+        _ => None,
+    })
 }
 
 /// What a run left in which the server was left out while it stood still.
@@ -193,6 +218,13 @@ fn run(seed: u64, variants: RangeVariants, cuts_the_leader: bool) -> Whole {
         let begun = pair.cluster.sim.trace_len();
         pair.run_for(LEADERLESS);
         cut = Some(begun..pair.cluster.sim.trace_len());
+        // A server that stands now goes on with that, and the snapshot that this run waits for may never come.
+        let so_far = pair.cluster.sim.trace_from(from);
+        if let Some(role) = stands(&so_far, server, stalls, installs) {
+            pair.give_up(&format!(
+                "it stands for election while it stands still, as a {role}"
+            ));
+        }
         pair.cluster.sim.heal();
     } else if !pair.takes_back(STUCK).1 {
         pair.give_up("the merged range did not take the server in again");
@@ -231,6 +263,7 @@ fn run(seed: u64, variants: RangeVariants, cuts_the_leader: bool) -> Whole {
             ended.expect("the run waited for it"),
         ),
         votes: votes.collect(),
+        stood_as: stands(&run.records[from..], server, stalls, installs),
         read,
         answered,
         run,

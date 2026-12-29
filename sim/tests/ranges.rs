@@ -58,6 +58,7 @@ use ananke_sim::ranges::left::{self, Back};
 use ananke_sim::ranges::placeholder::{self, Arm, Third, Traffic};
 use ananke_sim::ranges::queued;
 use ananke_sim::ranges::slots::{self, Fate};
+use ananke_sim::ranges::two_lost;
 use ananke_sim::ranges::waits::{self, End};
 use ananke_sim::ranges::ways::{self, Case as Way};
 use ananke_sim::switch::SwitchWaits;
@@ -1562,6 +1563,18 @@ fn voters_that_joined_elect_a_leader_while_range_zero_has_none() {
     );
 }
 
+/// Two of the three first nodes lose their stores, and node 1 leads every range and can confirm no
+/// read of range 0 any more. A range gets a voter on a node that node 1 has to look up in range 0 for
+/// it, and range 0 answers nothing else than where a node is (`two_lost::replaced`). On every seed.
+// D-277
+#[test]
+fn a_range_on_two_lost_stores_gets_a_voter_that_its_leader_has_to_look_up() {
+    let seeds = seeds();
+    let took = each(seeds, two_lost::replaced);
+    let (least, most) = spread(&took, |took| took.as_millis() as u64);
+    println!("ranges: a voter after two lost stores: {least} to {most} ms on {seeds} seeds");
+}
+
 /// The same with every bootstrap node down, in a range that has split: its right half has the
 /// addresses in the configuration that the split's apply wrote. On every seed.
 // D-223
@@ -1847,6 +1860,7 @@ fn before_d_214() -> RangeVariants {
         RangeVariant::SplitIgnoresHeldRightHalf,
         RangeVariant::PlaceholderNeverVotes,
         RangeVariant::OpenSplitsUnnamed,
+        RangeVariant::TakesInARow,
     ])
 }
 

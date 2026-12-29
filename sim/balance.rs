@@ -29,11 +29,11 @@ pub mod office;
 mod planned;
 pub mod rounds;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
-use ananke_env::{Instant, NodeId, RebalancePhase, TraceEvent};
+use ananke_env::{Environment, Instant, NodeId, RebalancePhase, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::core::{RaftConfig, Variants};
@@ -295,6 +295,26 @@ impl Driver {
         }
     }
 
+    /// `node` crashes, and after [`AWAY`] it starts again and finds that it lost its store. So it is
+    /// refused, builds a new one, and no replica that it gets there may vote (D-035). Without the
+    /// mark it would take an empty directory for a first start, and its replicas would vote.
+    // D-277
+    fn loses_its_store(&mut self, node: u64) {
+        self.leaves(node, true);
+        self.cluster.sim.run_for(AWAY);
+        let (at, config) = self.cluster.node(node);
+        self.cluster.sim.restart(at);
+        let (env, seed) = (self.cluster.sim.env(at), self.cluster.sim.seed());
+        env.clone().spawn("a node whose store is lost", async move {
+            let dir = &config.engine.dir;
+            let marked = ananke_raft::store::mark_store_lost(&env, dir, "lost by the run").await;
+            marked.unwrap_or_else(|why| panic!("seed {seed}: node {node}: {why}"));
+            if let Err(why) = ananke_shard::server::run(env, config).await {
+                panic!("seed {seed}: node {node} stopped: {why}");
+            }
+        });
+    }
+
     /// Range 0 passes from `root` to `next` in the middle of a round of `root`'s rebalancer. The
     /// answer of `late` is under way until `root` has stood down for a while.
     fn hand_over_in_a_round(&mut self, root: u64, next: u64, late: u64) {
@@ -354,17 +374,31 @@ fn even(led: &BTreeMap<u64, usize>) -> bool {
         .is_some_and(|(least, most)| most - least < 2)
 }
 
+/// The nodes that an operator had taken out by the end of `records`.
+// D-277
+fn taken_out(records: &[TraceRecord]) -> BTreeSet<u64> {
+    let out = records.iter().filter_map(|record| match record.event {
+        TraceEvent::NodeRemoved { node } => Some(node),
+        _ => None,
+    });
+    out.collect()
+}
+
 /// Whether the cluster of `records`, which has `nodes` nodes, comes to rest. The rebalancers began at
 /// `began`, and from `calm` on nothing was done to it. The balance check holds, and its window is
 /// open at the end, `bound` after `calm` or later. No hand-over is decided and no move begins once it
-/// is open, and no node ends with two leaders more than another.
+/// is open, and none ends with two leaders more than another of the nodes that were not taken out and
+/// did not lose their stores.
 fn rests(
     records: &[TraceRecord],
     nodes: u64,
     [began, calm]: [Instant; 2],
     bound: Duration,
 ) -> Result<(), String> {
-    let mut balance = Balance::new(1..=NODES, bound, [After::Instant(began)]);
+    let out = taken_out(records);
+    let changes = out.iter().map(|node| After::Removed(*node));
+    let changes = changes.chain([After::Instant(began)]);
+    let mut balance = Balance::new(1..=NODES, bound, changes);
     balance.extend(records);
     balance.verdict()?;
     let window = balance.windows().last().map(|window| window.opened);
@@ -380,7 +414,13 @@ fn rests(
     if let Some(late) = late.find(|record| begins(&record.event)) {
         return Err(format!("no rest after {opened:?}: {late:?}"));
     }
-    let led = leads(records, nodes);
+    let lost = records.iter().filter_map(|record| match record.event {
+        TraceEvent::RaftRefused { server, .. } => Some(server),
+        _ => None,
+    });
+    let out: BTreeSet<u64> = out.into_iter().chain(lost).collect();
+    let mut led = leads(records, nodes);
+    led.retain(|node, _| !out.contains(node));
     let apart = || format!("a node rests with two leaders more than another: {led:?}");
     even(&led).then_some(()).ok_or_else(apart)
 }
@@ -392,9 +432,9 @@ fn capped(records: &[TraceRecord], at_once: usize) -> Result<(), String> {
     cap.verdict()
 }
 
-/// The user ranges: `k00` to `k01`, `k01` to `k02` and so on.
-fn user_ranges() -> Vec<Range> {
-    let ranges = (0..USER_RANGES).map(|n| Range {
+/// The first `count` user ranges: `k00` to `k01`, `k01` to `k02` and so on.
+fn user_ranges(count: u64) -> Vec<Range> {
+    let ranges = (0..count).map(|n| Range {
         id: RangeId(FIRST_RANGE + n),
         start: Bytes::from(format!("k{n:02}")),
         end: Bytes::from(format!("k{:02}", n + 1)),
@@ -410,7 +450,7 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
     simulation.fs.latency_max = Duration::from_millis(2);
     let configs = (1..=NODES).map(|id| {
         let (raft, node) = (Variants::correct(), NodeVariants::correct());
-        let ranges = user_ranges();
+        let ranges = user_ranges(USER_RANGES);
         let mut config = server_config_of(id, raft, node, variants, ranges, SNAPSHOT_THRESHOLD);
         config.rebalance = Some(RebalanceConfig {
             every: EVERY,

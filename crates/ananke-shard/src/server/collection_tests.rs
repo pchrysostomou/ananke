@@ -171,6 +171,7 @@ pub(super) async fn server_over(
         variants: applier.cores,
         node: applier.node_variants,
         range_variants: applier.range_variants,
+        confirmed_in: Mutex::default(),
         gaps: Mutex::new(Gaps::default()),
         descriptors: applier.descriptors.clone(),
         led: Mutex::new(BTreeMap::new()),
@@ -832,7 +833,7 @@ fn a_core_that_does_not_lead_refuses_a_collector_at_the_step() {
         let [Output::Rejected { leader }] = outputs[..] else {
             panic!("a follower rejects a read, and does not {outputs:?}")
         };
-        host.rejected(X, leader);
+        host.rejected(X, leader, false).await.unwrap();
         let Request { client, seq, .. } = read.request;
         let hint = Reply::NotLeader {
             leader: Some(ServerId(2)),
@@ -1153,6 +1154,36 @@ fn a_dropped_nodes_proof_names_the_open_splits_and_an_operators_read_does_not() 
     }
 }
 
+/// A leader that has committed the last configuration of a change and not applied it yet still has the
+/// descriptor from before that change. A move that was planned with that descriptor names its
+/// generation, and it is refused all the same: the voters that it would leave in place are not the
+/// range's any more. With the voters that the descriptor names, the same move is taken.
+// D-277
+#[test]
+fn a_move_is_refused_while_the_descriptor_is_behind_the_voters() {
+    const OPERATOR: u64 = 8;
+    let ((), _) = on_a_node(move |env| async move {
+        let held = described(FIRST_GENERATION, &[1, 2, ASKER]);
+        let (host, _) = server_one(&env, &held, &Queue::new()).await;
+        let moved = |seq| {
+            let command = Command::MoveReplica {
+                generation: FIRST_GENERATION,
+                from: 2,
+                to: 5,
+            };
+            request(OPERATOR, OPERATOR, seq, command)
+        };
+        let ahead = leading(&[1, 2, 4]);
+        assert_eq!(host.local_input(moved(1), &ahead), None);
+        let descriptors = vec![held.encode()];
+        let refusal = answer(OPERATOR, 1, Reply::RangeMismatch { descriptors });
+        assert_eq!(queued(&host), [(at(OPERATOR), refusal)]);
+        let level = leading(&[1, 2, ASKER]);
+        let taken = Some(Input::Change(servers(&[1, ASKER, 5])));
+        assert_eq!(host.local_input(moved(2), &level), taken);
+    });
+}
+
 /// A change of the range, an operator's or a move's, takes back every collector's descriptor
 /// read the core still holds and refuses each, whether the change names its asker or not. What
 /// the core says of one afterwards answers nobody. Every other read keeps its place: an
@@ -1263,6 +1294,16 @@ pub(super) fn running(
     host: ServerHost<SimEnv>,
     core: Raft,
 ) -> Node<SimEnv, ServerHost<SimEnv>> {
+    running_under(env, host, core, ananke_raft::core::Variants::correct())
+}
+
+/// [`running`], with `variants` for the node's loop.
+fn running_under(
+    env: &SimEnv,
+    host: ServerHost<SimEnv>,
+    core: Raft,
+    variants: ananke_raft::core::Variants,
+) -> Node<SimEnv, ServerHost<SimEnv>> {
     let mut cores = Cores::new(host.node);
     let range = lock(&host.stores).keys().copied().next();
     cores.insert(range.expect("the host holds a range"), core);
@@ -1270,20 +1311,33 @@ pub(super) fn running(
         id: host.id,
         tick: Duration::from_secs(60),
         variants: host.node,
-        cores: ananke_raft::core::Variants::correct(),
+        cores: variants,
         ranges: RangeVariants::correct(),
     };
     Node::new(env.clone(), task, cores, Outbox::new(), host)
 }
 
 /// The node answers a collector in the order its core takes the reads and the changes. A read
-/// whose round is confirmed while a persist holds the core is answered, and the answer sent,
-/// before the change that waited behind the same persist is stepped and accepted. A read asked
-/// behind the change is judged against it. And a read the core still holds as a change is
-/// stepped is refused there, so the confirmation that comes later answers nobody.
+/// whose round is confirmed while a persist holds the core waits for its turn behind that event,
+/// and the change that waited behind the same persist is stepped in it. So the change takes the
+/// read back, and the collector asks again (D-279, D-166). A read asked behind the change is judged
+/// against it. And a read the core still holds as a change is stepped is refused there, so the
+/// confirmation that comes later answers nobody.
+///
+/// The pair is the loop as it was, [`Variant::ReadsBeforeADueTick`]: there the first read is
+/// answered, and the answer sent, before the change is stepped and accepted.
+///
+/// [`Variant::ReadsBeforeADueTick`]: ananke_raft::core::Variant::ReadsBeforeADueTick
 #[test]
 fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
-    let (_, trace) = on_a_node_with_a_disk(|env| async move {
+    use ananke_raft::core::{Variant, Variants};
+    read_confirmed_before_a_held_change(Variant::ReadsBeforeADueTick.into(), true);
+    read_confirmed_before_a_held_change(Variants::correct(), false);
+}
+
+/// One run of the test above. `at_once`: the read is served as soon as it is confirmed.
+fn read_confirmed_before_a_held_change(variants: ananke_raft::core::Variants, at_once: bool) {
+    let (_, trace) = on_a_node_with_a_disk(move |env| async move {
         let held = described(1, &[1, 2, 3]);
         let (local, inbox) = (Queue::new(), Inbox::new(1024));
         let (host, _) = server_one(&env, &held, &local).await;
@@ -1325,12 +1379,14 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
                 let mut answers = heard(&env, &four).await;
                 answers.sort_by_key(|answered| answered.response.seq);
                 let nobody = Reply::NotLeader { leader: None };
+                let first = if at_once {
+                    holding(&held)
+                } else {
+                    nobody.clone()
+                };
                 assert_eq!(
                     answers,
-                    [
-                        answer(client, 1, holding(&held)),
-                        answer(client, 2, nobody.clone())
-                    ]
+                    [answer(client, 1, first), answer(client, 2, nobody.clone())]
                 );
 
                 // 5's read waits for a round as the change is asked again.
@@ -1351,7 +1407,7 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
                 local.close();
             }
         });
-        let mut node = running(&env, host, leading(&[1, 2, 3]));
+        let mut node = running_under(&env, host, leading(&[1, 2, 3]), variants);
         node.raft(&inbox, &local).await.expect("the raft task ends");
         assert_eq!(
             node.meters().locals_held,
@@ -1376,10 +1432,11 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
         answered < accepted,
         "answered before the change it is not judged against"
     );
+    let voided = Err(CollectionRefusal::Voided);
     assert_eq!(
         collectors(&trace),
         [
-            (4, Ok(1)),
+            (4, if at_once { Ok(1) } else { voided }),
             (4, Err(CollectionRefusal::InChange)),
             (5, Err(CollectionRefusal::Voided)),
             (5, Ok(2)),
@@ -2181,7 +2238,15 @@ fn asked_through_a_collection(
             .spawn("snapshot", async move { snapshot.run().await });
         env.clone().spawn("apply", {
             let jobs = host.jobs.clone();
-            async move { apply(&jobs, &applier, NodeVariants::correct()).await }
+            async move {
+                apply(
+                    &jobs,
+                    &applier,
+                    NodeVariants::correct(),
+                    RangeVariants::correct(),
+                )
+                .await
+            }
         });
 
         let poll = Duration::from_micros(10);
