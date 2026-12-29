@@ -53500,4 +53500,58 @@ runs real nodes, and one was told too widely.
 
 ---
 
-_Next entry: D-292. Add one before implementing anything not covered above._
+## D-292 — A program that runs real nodes comes before Phase 4: its rules, its order and the checklist of a release (SPEC §8, §9; asked for by the owner)
+
+**Decided 2026-12-29.** The owner asked on that day for a plan of such a program, together with the repairs of
+ananke#43, ananke#356 and ananke#435, and said on the same day that it is to be built in this order, with ananke#457 and
+with the checklist below. The plan with its open points stands in ananke#459.
+
+**Question.** Phase 3 has ended, and a node with ranges has run in the simulator only. SPEC goes on with transactions
+(§5), and has tests of a real cluster in Phase 7 (§8). Does the program wait for that?
+
+**Decision.** No. `ananke-server` runs a node with ranges on a real machine before Phase 4 begins, and `ananke-client`
+writes and reads through it. What the simulator cannot show, a real disk, a real network and a real clock, is then found
+while the base is small. The node's code is the one that the simulator tests. New are the program around it, its
+settings, and tests that look at it from outside.
+
+**Four rules.**
+1. *A node that cannot go on stops, at once and with a reason.* That holds for an error of the disk (ananke#55,
+   ananke#432, ananke#435, ananke#455) and for a call to the disk that hangs.
+2. *One thread for each node.* The simulator has one thread, so it shows only the orders of events that one thread can
+   make. Several threads bring others: a node could answer as if it had no replica for one that it has just made
+   (ananke#189, left open by D-114), check 20 would name a correct node (D-251), and one order rests on reading alone
+   (D-261). One thread costs speed, since one node uses one core. More threads, each with ranges of its own, come after
+   the tests from outside.
+3. *After 0.4.0, which starts no node, nothing is published before a node knows who it is* (ananke#43) *and before a
+   node with a new disk is a full member again* (ananke#457). If the proof for ananke#457 breaks, the limit is written
+   where everybody sees it, and ranges 0 and 1 learn to move instead.
+4. *No check of today gets weaker,* and no pinned seed moves without being named.
+
+**The order.** (1) A node that cannot go on stops. (2) Reads that are not old: the program does not use the lease unless
+its operator switches it on (ananke#356), and reads that come together share a round. (3) The program and its client:
+three nodes on one machine, a key written, one node killed, the key read back. (4) Who a node is: a file beside the
+engine, a number in the engine, `init`, `replace` and `add`, and the numbers of cluster and store in each packet. (5)
+Tests from outside: killed and stopped processes in each CI run; cut networks, hours of load, full disks, a loss of
+power, a replaced disk, one that is not mounted and an old one that comes back, each night; backup and restore. (6) What
+the first people outside need, and release 0.5.0, an alpha.
+
+**The checklist of a release** is docs/RELEASE_CHECKLIST.md. Each of its lines names who or what says yes to it. The
+issues with the label `data` are the known faults that can lose or change data, or give an old value. The checklist
+holds from 0.5.0 on. A beta promises that each release reads the disk of the one before. Transactions will change what
+is on the disk (SPEC §5), so there is no beta before Phase 4 has ended. An alpha promises less than SPEC §9.4: the next
+one may need a new cluster, and then says so.
+
+**Until Phase 6** (SPEC §7) there is no encryption and no login. So the program refuses every address but a local one,
+unless its file says `insecure_network = true`.
+
+**Rejected.**
+- *Transactions first.* They would stand on a node that has never met a real disk.
+- *Many threads from the start.* The simulator could not show what they do to each other.
+- *An empty node that asks the others whether they know it.* The old disk can come back later, and the others can have
+  lost their memory too. An operator says what an empty node is.
+- *A comparison of speed with other databases now.* It says little before the tests from outside, and one entry for each
+  sync is known to be slow (ananke#427).
+
+---
+
+_Next entry: D-293. Add one before implementing anything not covered above._
