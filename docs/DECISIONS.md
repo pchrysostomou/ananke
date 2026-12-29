@@ -53513,8 +53513,11 @@ Its program could not end either: a runtime that is dropped waits for its open c
 - *A second thread watches.* It wakes at half of `Watch::step`, or at a tenth of `Watch::disk_call` if that is shorter. Every
   call of `RealFs` and `RealFile` is noted from the moment it is handed over until it has returned, also where nobody waits
   for it any more. If the oldest has been open for longer than `Watch::disk_call`, the watch writes a line with the call and
-  its path, traces `DiskCallHangs` and ends the process with `Watch::exit_code`. The log can stand on the disk that hangs, so
-  another thread writes the line, and the watch waits a second for it.
+  its path, traces `DiskCallHangs` and ends the process with `Watch::exit_code`.
+- *The watch waits for nobody.* The log can stand on the disk that hangs, or go into a pipe that nobody reads. So a third
+  thread writes the watch's lines, and at the end the watch waits a second for the last one. That thread is there from the
+  start, since a disk that hangs can hold every thread that the system gives. Without the two threads nothing starts:
+  `run_on_one_thread` gives an error, and a node ends with 23 and says why.
 - *A call's age is counted in time that the watch has seen pass.* What lies between two looks counts as two pauses at most.
   A process that was stopped for a minute, or a machine that slept, does not take a healthy call for one that hangs.
 - *A step of a task that holds the thread for longer than `Watch::step`* is traced as `LongStep`, with the task's name and the
@@ -53527,7 +53530,9 @@ sockets until the call returns, also after a SIGKILL (from the kernel's design; 
 **Rejected.**
 - *One thread for `RealEnv::run` too.* The echo runs have nothing to gain, and their tests would have to be read again.
 - *A beat that a task gives and the watch misses.* It needs a hundred wake-ups a second and cannot name the task.
-- *To end the process also where the one thread stands still.* A long step is a matter of speed until a run shows more.
+- *To end the process also where the one thread stands still.* A long step is a matter of speed until a run shows more. It
+  stands too where its own line goes into a full pipe. A queue for the log would end that, and lose the last lines of a
+  process that is killed.
 
 **How it was tested.** `crates/ananke-env/tests/real_watch.rs` starts itself again as a process for each case. A named pipe
 that nobody opens for writing plays the disk that hangs.
@@ -53561,31 +53566,36 @@ and its default, and the exit codes. A test reads it.
   changed, each with bounds and the reason for its default. An election waits for one to two seconds, ten times as long as in
   the simulator, since a table is made in one step and nobody hears from a leader meanwhile. The memtable has 4 MiB instead of
   64 for the same reason. The other times keep their proportion to the election.
-- *An error names the line and the key.* A key that nobody knows is one, since a misspelt one would leave a default in force
-  and say nothing.
-- *The data directory has to exist.* A disk that is not mounted looks like a directory that is missing, so the node does not
-  make it. In it are a lock, the engine in `engine/`, and the ballast: 512 MiB that hold nothing, for an operator to delete when
-  the disk is full. A compaction writes its result before it deletes what it has read, up to 256 MiB of the engine's first
-  level and more, and the ballast is twice that. Where there is no room for it the node goes on without.
-- *The store and the file have to agree.* The founding writes a digest of the nodes, their addresses and the three founders.
-  Each later start compares it with the file and ends where they differ. *A store that a re-seed made is not compared:* it has
-  no digest until range 0 is back. That ends when a node knows who it is (step 4 of D-292).
+- *An error names the line and the key.* A key that nobody knows is one, since a misspelt one would leave a default in force.
+- *The data directory has to exist,* and the node does not make it: below the place where a disk is mounted it is missing while
+  the disk is. That place itself is there and empty then, and the node cannot tell it from the directory of a new node. So it
+  warns each time that it founds a store, and says what to do if it has run before.
+- *The ballast,* 512 MiB that hold nothing, is for an operator to delete when the disk is full. A compaction writes its result
+  before it deletes what it has read, up to 256 MiB of the engine's first level and more, and the ballast is twice that. The
+  node makes it at its first start. Later it only fills a file of that name that is there, so one that was deleted stays away
+  until somebody asks for it with an empty file. The log says so.
+- *A founder's store and its file have to agree.* The founding writes a digest of the nodes, their addresses and the three
+  founders. Each later start compares it with the file and ends where they differ. *Not compared:* a node that is no founder, a
+  store that a re-seed made, which has no digest until range 0 is back, and the node's own number. Two nodes whose
+  directories were exchanged would vote with each other's memory. That ends when a node knows who it is (step 4 of D-292).
 - *A call to the disk may take 20 s,* then D-298's watch ends the process. CockroachDB does the same by default
   ([`storage.max_sync_duration`](https://www.cockroachlabs.com/docs/stable/cluster-settings), 20 s, and its switch for the end).
-- *Local addresses only,* unless the file says `insecure_network = true`. Then each start says what that means.
+- *Local addresses only,* unless the file says `insecure_network = true`. Then each start says what that means. Port 0,
+  `0.0.0.0` and `[::]` are refused on any network, since no other node can reach them.
 - *A key has up to 4 KiB and a value up to 128 KiB* (ananke#454). An append has up to 64 entries and nothing cuts it by its
   bytes, and a message above 16 MiB is never sent. 64 of the largest writes are 8.3 MiB. In a compare-and-set both values count
   together, since with 128 KiB each they would be 16.3 MiB. The node refuses a larger write before any replica sees it, with
   `TooLarge`. That answer is final: every node gives it. Both are constants and no settings, since an append that one node
   sends has to fit at every other.
 - *The log* has a line for each event that an operator needs, on the standard error output. A failure of the server or of the
-  flusher is an error in it. A line that cannot be written is lost, and the node goes on.
+  flusher is an error in it. A node of the cluster that cannot be reached is told once, and once more when it is back. A line
+  for a closed output is lost, and the node goes on. With a pipe that is full the node stands until somebody reads.
 - *Exit codes.* 10 to 14 need somebody: the file, no data directory, one in use, a full disk, another cluster. After 20 to 23 a
-  new start can help: the address, an error of the disk, a disk that hangs, anything else.
+  new start can help: the address, an error of the disk, a disk that hangs, anything else. An error of the disk is told by the
+  system's number, so a copy of it keeps the number (`copy_of`), and the error of an address has a type of its own.
 
-**New dependencies.** `toml` with `parse` and `std` alone: it gives each key its place in the text, and brings
-`toml_parser`, `toml_datetime`, `serde_spanned` and `winnow`, and no `serde`. `rustix`, which `tempfile` had already brought into Cargo.lock:
-its `statvfs` tells the free space, and std has nothing that does.
+**New dependencies.** `toml` with `parse` and `std` alone, which gives each key its place in the text. It brings four packages
+and no `serde`. `rustix`, which `tempfile` had already brought into Cargo.lock: its `statvfs` tells the free space.
 
 **Rejected.**
 - *`tracing-subscriber` for the log.* It keeps a registry of spans, and the program has none. Sixty lines do what is needed.
@@ -53599,12 +53609,8 @@ each test failed for that (the same run and [52587910608](https://github.com/pch
   file does not open its store within a minute.
 - *The lock is given to everybody:* the second process ends with 20, since the address is taken, and not with 12.
 - *No look at the free space, no word on a key that nobody knows, any address taken:* the node runs where it has to end.
-- *Two exit codes exchanged,* for the watch, the address and the missing directory: 23, 21 and 21 in place of 22, 20 and 11.
-- *A value that is too large is let through:* `NotLeader` in place of `TooLarge`. *The two values of a compare-and-set are not
-  counted together:* the test of the bounds fails.
-- *A short ballast,* 1.5 MiB in place of 2; *a line counted from 0;* a failure of the flusher at the level of a detail; a sample
-  file with another default than the program's.
-- Three cases were ended by hand, held open by a node that a test had left behind. The tests kill every node now ([52589879634](https://github.com/pchrysostomou/ananke/actions/runs/52589879634)).
+- *Two exit codes exchanged,* a value that is too large let through, the two values of a compare-and-set counted apart, a short
+  ballast, a line counted from 0, a failure of the flusher as a detail, a sample with another default than the program's.
 
 **No seed moves.** The digests of the sweeps' traces are the same before and after, 1,850 lines of 185 families ([52583578930](https://github.com/pchrysostomou/ananke/actions/runs/52583578930),
 [52589494317](https://github.com/pchrysostomou/ananke/actions/runs/52589494317)): the store's digest was read before too, and no sweep writes above the bounds.
