@@ -389,7 +389,7 @@ fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
         (Place::Install, Some("the disk refused the creation")),
     ] {
         let (mut longest, mut ranges, mut asked) = (Duration::ZERO, 0, 0);
-        let (mut went_on, mut unanswered, mut behind) = (0, 0, 0);
+        let (mut unanswered, mut behind) = (0, 0);
         for seed in 0..8 {
             let of = format!("seed {seed}, {place:?}");
             let right = met(seed, place, false);
@@ -411,15 +411,12 @@ fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
             }
             let old = met(seed, place, true);
             // A refused write of an apply has ended the log too (D-275), so the next write of any
-            // range ends the node: a client's command at the latest, two seconds later.
+            // range ends the node: a client's command, two seconds later.
             let writes = place == Place::ApplyWrites;
-            assert!(old.early == 0 || writes, "{of}: {:?}", old.errors);
+            assert_eq!(old.early, 0, "{of}: {:?}", old.errors);
             let ends = usize::from(writes);
             assert_eq!(old.errors.len(), ends, "{of}: {:?}", old.errors);
-            if old.early == 0 {
-                went_on += 1;
-                assert!(old.next.is_none() || old.led == 0, "{of}: {:?}", old.next);
-            }
+            assert!(old.next.is_none() || old.led == 0, "{of}: {:?}", old.next);
             // An apply that fails leaves the flusher at work, and each of the other refusals ends it.
             let reads = place == Place::ApplyReads;
             assert!(old.tables == 0 || reads || writes, "{of}: {}", old.tables);
@@ -431,22 +428,14 @@ fn a_node_whose_apply_flusher_or_install_fails_stops_and_others_lead() {
         }
         println!(
             "{place:?}: others led {ranges} ranges after {longest:?} at the latest, {asked} \
-             commands; the node as it was went on for two seconds on {went_on} of 8 seeds, left \
-             commands without an answer on {unanswered}, and stayed behind on {behind}"
+             commands; the node as it was went on, left commands without an answer on \
+             {unanswered} of 8 seeds, and stayed behind on {behind}"
         );
-        match place {
-            Place::Crash => {}
-            Place::Flush | Place::Compaction | Place::Switch => {
-                assert_eq!((went_on, behind), (8, 0), "{place:?}");
-            }
-            // Where another range's write has ended the node within the two seconds, it has started
-            // again and is not behind.
-            Place::ApplyWrites => {
-                assert!(went_on > 0 && behind > 0, "{place:?}: {went_on}, {behind}");
-            }
-            Place::ApplyReads | Place::Install => {
-                assert_eq!((went_on, behind), (8, 8), "{place:?}");
-            }
-        }
+        // Nobody starts that node again, and one whose flusher has ended still applies.
+        let stays = matches!(
+            place,
+            Place::ApplyWrites | Place::ApplyReads | Place::Install
+        );
+        assert_eq!(behind, if stays { 8 } else { 0 }, "{place:?}");
     }
 }
