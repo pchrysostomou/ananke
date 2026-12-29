@@ -207,6 +207,11 @@ enum Event {
     SnapshotFinished { reinstall: bool },
     /// The `apply` task drained its queue and stopped.
     ApplyClosed,
+    /// The server cannot go on: an apply has failed, or the flusher of its engine
+    /// ([`Engine::on_failure`](ananke_storage::engine::Engine::on_failure)). The loop ends with
+    /// this error, as it does with that of an append.
+    // D-294: an error of the flusher or of an apply ends the server.
+    Failed(io::Error),
 }
 
 /// What the `apply` task takes from its queue.
@@ -928,6 +933,11 @@ async fn incarnation<E: Environment>(
     }
     let applied = store.applied();
     core.step(Input::Applied(applied));
+    // D-294: the engine tells this loop when it cannot go on, and by no task of its own.
+    store.engine().on_failure({
+        let inbox = inbox.clone();
+        move |error| inbox.push(Event::Failed(error))
+    });
     let jobs: Queue<Job> = Queue::new();
     let snaps: Queue<Snap> = Queue::new();
     let pending: Pending = Arc::default();
@@ -1258,6 +1268,7 @@ async fn incarnation<E: Environment>(
                 }
             }
             Some(Event::SnapshotFinished { .. } | Event::ApplyClosed) => continue,
+            Some(Event::Failed(error)) => return Err(node.failed(error)),
             Some(Event::Request { from, request }) => {
                 if let Command::Transfer { to } = request.command {
                     // An operator's wish, acted on at once and answered at once.
@@ -1408,6 +1419,13 @@ async fn incarnation<E: Environment>(
     };
     node.jobs.close();
     snaps.close();
+    // D-294: the store of this incarnation is replaced, and what its engine says of itself does
+    // not hold for the next one.
+    store.engine().on_failure(drop);
+    while inbox
+        .remove_first(|event| matches!(event, Event::Failed(_)))
+        .is_some()
+    {}
     Ok(next)
 }
 
@@ -1438,6 +1456,8 @@ async fn install_decision<E: Environment>(
                 // step carries no receipt.
                 node.execute(core, outputs, decided, None).await?;
             }
+            // D-294: an apply that fails does not come to `ApplyClosed`.
+            Some(Event::Failed(error)) => return Err(node.failed(error)),
             Some(_) => {}
         }
     }
@@ -1485,6 +1505,7 @@ async fn install_decision<E: Environment>(
                 }
                 break;
             }
+            Some(Event::Failed(error)) => return Err(node.failed(error)),
             Some(_) => {}
         }
     }
@@ -1543,6 +1564,18 @@ fn spawn_apply<E: Environment>(
         // take's record carries exactly the configuration at its point
         // (RAFT.md §1, D-029).
         let mut config = config;
+        // D-294: an apply that fails ends the server, by a word to the `raft` task. The next start
+        // applies again from the index that the store has.
+        let fails = |error: io::Error| {
+            if variants.contains(Variant::ApplyFailsAlone) {
+                env.trace(TraceEvent::RaftServerFailed {
+                    server,
+                    reason: error.to_string(),
+                });
+            } else {
+                inbox.push(Event::Failed(error));
+            }
+        };
         while let Some(job) = jobs.pop().await {
             // D-047: a take is decided when the task takes the job; the
             // record, the checkpoint and the trace follow.
@@ -1701,11 +1734,10 @@ fn spawn_apply<E: Environment>(
                     continue;
                 }
                 if entry.index != applied + 1 {
-                    env.trace(TraceEvent::RaftServerFailed {
-                        server,
-                        reason: format!("apply of {} after {applied}", entry.index),
-                    });
-                    return;
+                    let index = entry.index;
+                    return fails(io::Error::other(format!(
+                        "apply of {index} after {applied}"
+                    )));
                 }
                 // D-047: the apply is decided when the task takes the
                 // entry; it is traced once its batch, with the applied index, is
@@ -1717,13 +1749,7 @@ fn spawn_apply<E: Environment>(
                 };
                 let outcome = match apply_command(&store, entry.index, command.as_ref()).await {
                     Ok(outcome) => outcome,
-                    Err(error) => {
-                        env.trace(TraceEvent::RaftServerFailed {
-                            server,
-                            reason: error.to_string(),
-                        });
-                        return;
-                    }
+                    Err(error) => return fails(error),
                 };
                 applied = entry.index;
                 applied_term = entry.term;
@@ -2690,6 +2716,16 @@ impl<E: Environment> Server<E> {
             self.store.incarnation(),
         )
         .await;
+    }
+
+    /// Traces that this server cannot go on, and gives back the error with which its loop ends.
+    // D-294: an error of the flusher or of an apply ends the server.
+    fn failed(&self, error: io::Error) -> io::Error {
+        self.env.trace(TraceEvent::RaftServerFailed {
+            server: self.id.0,
+            reason: error.to_string(),
+        });
+        error
     }
 
     /// Answers the client that asked for read `id`, if it is still waiting.

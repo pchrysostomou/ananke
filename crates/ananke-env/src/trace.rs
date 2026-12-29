@@ -907,10 +907,12 @@ pub enum TraceEvent {
         /// The range this refused replica holds.
         range: u64,
     },
-    /// A Raft server says that it has failed after its start. After an append that fails it
-    /// stops. After an apply that fails (ananke#432), and above its bound on the reads that wait
-    /// (D-291), it goes on. The simulator raises an I/O error only where a test asks its disk to
-    /// refuse an operation.
+    /// A Raft server says that it has failed. In a start that means that the start has ended. After
+    /// that it means that the server stops: at an error of an append, of a read, of an apply or of
+    /// its engine's flusher (D-294). In two cases it goes on: above its bound on the reads that wait
+    /// (D-291), and where the store of one range does not open after its install, which a node with
+    /// ranges then serves no more until its next start. The simulator raises an I/O error only where
+    /// a test asks its disk to refuse an operation.
     RaftServerFailed {
         /// The server.
         server: u64,

@@ -225,6 +225,14 @@ pub trait Host {
         let _ = local;
         false
     }
+    /// The error with which the loop ends, where `local` says that the node cannot go on: an apply
+    /// has failed, or the engine's flusher. It is asked before the input's range is, so a range
+    /// whose core stands still holds no such word back.
+    // D-294: an error of the flusher or of an apply ends the server.
+    fn ends(&self, local: &Self::Local) -> Option<io::Error> {
+        let _ = local;
+        None
+    }
     /// A local input that adds a range to the node: the right half a split's apply
     /// created, with the core the `apply` task built for it and the parent it split
     /// from (SHARD.md §5; D-100), or a replica a placeholder's install created,
@@ -832,6 +840,11 @@ impl<E: Environment, H: Host> Node<E, H> {
     // PROPOSED(D-076): a node-local input is held for a persisting core as a message
     // of its range is.
     async fn local(&mut self, mine: H::Local, persists: &mut Persists) -> io::Result<()> {
+        // D-294: an error of the flusher or of an apply ends the server.
+        if let Some(error) = self.host.ends(&mine) {
+            self.host.failed(error.to_string());
+            return Err(error);
+        }
         let range = self.host.local_range(&mine);
         if self.host.inspect_local(&mine, &self.cores) {
             return Ok(());

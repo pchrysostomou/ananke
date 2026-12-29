@@ -649,8 +649,7 @@ fn after_a_refusal(
     disk.fs()
         .refuse_next(refused, |path| path.extension() == Some("wal".as_ref()));
     sim.run_for(Duration::from_millis(100));
-    // Where the refused write was that of an apply, the two clients wait for ever, and the server
-    // hears of its log with the next command.
+    // A command that comes later finds a server that has stopped, whatever write was refused.
     writes(&sim, 3);
     sim.run_for(Duration::from_millis(100));
     assert!(!disk.fs().refusal_is_due());

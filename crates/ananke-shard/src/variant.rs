@@ -634,6 +634,11 @@ pub enum NodeVariant {
     /// round's frames (SHARD.md §4, Q12).
     // D-274
     FrameForEachMessage,
+    /// An apply that fails ends its job, and the `raft` task does not hear of it: the node before
+    /// D-294. Each later job of that range finds a gap in the order and is dropped, and a node that
+    /// leads the range goes on leading it and answers no client (#432).
+    // D-294: an error of the flusher or of an apply ends the server.
+    ApplyFailsAlone,
 }
 
 impl NodeVariant {
@@ -704,6 +709,7 @@ impl NodeVariant {
         NodeVariant::StuckSlotIsKept,
         NodeVariant::StreamOfOneOffice,
         NodeVariant::FrameForEachMessage,
+        NodeVariant::ApplyFailsAlone,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -960,6 +966,8 @@ impl NodeVariant {
             NodeVariant::StreamOfNoTake => 1 << 62,
             // D-274: a frame for each message, in place of one for each peer.
             NodeVariant::FrameForEachMessage => 1 << 64,
+            // D-294
+            NodeVariant::ApplyFailsAlone => 1 << 65,
         }
     }
 
@@ -1032,6 +1040,7 @@ impl NodeVariant {
             NodeVariant::StuckSlotIsKept => "StuckSlotIsKept",
             NodeVariant::StreamOfOneOffice => "StreamOfOneOffice",
             NodeVariant::FrameForEachMessage => "FrameForEachMessage",
+            NodeVariant::ApplyFailsAlone => "ApplyFailsAlone",
         }
     }
 }

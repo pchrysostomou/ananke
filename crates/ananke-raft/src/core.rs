@@ -366,6 +366,11 @@ pub enum Variant {
     /// A segment of the old log that stays is replayed over the installed store.
     // D-293: a start does not ignore an error of the disk.
     OldLogRemovalErrorIgnored,
+    /// An apply that fails ends its task, and nobody else hears of it: the server of one group
+    /// before D-294. It goes on leading and answers no client any more (#432). That is the
+    /// server's business (`node.rs`), and the core ignores this variant.
+    // D-294: an error of the flusher or of an apply ends the server.
+    ApplyFailsAlone,
 }
 
 impl Variant {
@@ -421,6 +426,7 @@ impl Variant {
         Variant::StagingSyncErrorIgnored,
         Variant::StagingListErrorIgnored,
         Variant::OldLogRemovalErrorIgnored,
+        Variant::ApplyFailsAlone,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -477,6 +483,7 @@ impl Variant {
             Variant::StagingSyncErrorIgnored => 1 << 44,
             Variant::StagingListErrorIgnored => 1 << 45,
             Variant::OldLogRemovalErrorIgnored => 1 << 46,
+            Variant::ApplyFailsAlone => 1 << 47,
         }
     }
 }
