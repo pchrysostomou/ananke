@@ -18,10 +18,12 @@
 
 pub mod disk;
 pub mod file;
+pub mod founding;
 pub mod step;
 
 pub use disk::{Began, Disk};
 pub use file::{NodeFile, Order, Peer, Run, Standing};
+pub use founding::{Asked, Here, Packet, To, Told};
 pub use step::{Action, Configured, End, Event, Failure, State};
 
 use ananke_raft::store::MarkerVariant;
@@ -69,6 +71,16 @@ pub enum Variant {
     /// before D-309.
     // D-309
     RebuiltByName,
+    /// Known-buggy: the first of the three is a member as soon as it has the list, and asks nobody
+    /// whether the others have it.
+    // D-309
+    MemberBeforeAllHaveTheList,
+    /// Known-buggy: one of the others leaves a founding for any other one, also with the list.
+    // D-309
+    LeavesWithTheList,
+    /// Known-buggy: `NODE` says `member` before the engine is there.
+    // D-309
+    MemberFirst,
 }
 
 impl Variant {

@@ -82,6 +82,7 @@ pub async fn process<E: Environment>(env: E, mut config: ServerConfig, variant: 
     let is = Configured {
         node: config.id.0,
         founding: FOUNDING,
+        three: [1, 2, 3],
     };
     let random = u32::try_from(env.rng().below(1 << 32)).unwrap_or_default();
     let mut state = State::new(is, random, variant);

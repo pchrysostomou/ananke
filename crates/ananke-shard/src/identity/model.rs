@@ -1,0 +1,429 @@
+//! Every order of events of a founding, on [`State::step`] itself: what was ever said can be heard at
+//! any later time, a process can end between any two actions of a step, and a disk can be lost.
+//!
+//! Left out are time (the ten seconds have always gone by), digests that differ, and the numbers of
+//! the questions, so an answer here is as old as it likes. A test of its own asks for the last one.
+// D-309
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use ananke_raft::store::{Marker, MarkerVariant, joining_mark, whole_mark};
+
+use super::super::file::Read;
+use super::super::step::{Configured, End, EngineDir, EngineSays, Event, Found, NodeSays};
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Engine {
+    None,
+    Cut(u64),
+    Whole(u64),
+}
+
+/// One machine: its disk, and its process if one runs.
+#[derive(Clone, Debug)]
+struct Machine {
+    disk: Option<NodeFile>,
+    engine: Engine,
+    up: Option<State>,
+    drawn: u64,
+    orders: u8,
+    ended: Option<End>,
+}
+
+/// The disks, and everything that was ever said: by which machine, and what it had given up then.
+#[derive(Clone, Debug)]
+struct World {
+    machines: Vec<Machine>,
+    said: BTreeSet<(usize, Here, Vec<u64>)>,
+    wipes: u8,
+    lost: BTreeSet<u64>,
+}
+
+/// Which machines there are, by their nodes, and how much may happen.
+#[derive(Clone, Copy)]
+struct Scene {
+    nodes: &'static [u64],
+    orders: u8,
+    draws: u64,
+    wipes: u8,
+    variant: Variant,
+}
+
+const BLANK: Machine = Machine {
+    disk: None,
+    engine: Engine::None,
+    up: None,
+    drawn: 0,
+    orders: 0,
+    ended: None,
+};
+
+/// A store's number says which machine drew it, and how many it had before.
+fn store(machine: usize, drawn: u64) -> u64 {
+    machine as u64 * 1000 + drawn * 2 + 1
+}
+
+fn plain(mut node: NodeFile) -> NodeFile {
+    node.run = Run::default();
+    node.peers.values_mut().for_each(|p| p.run = Run::default());
+    node
+}
+
+impl World {
+    fn new(scene: &Scene) -> Self {
+        let mut world = Self {
+            machines: vec![BLANK; scene.nodes.len()],
+            said: BTreeSet::new(),
+            wipes: scene.wipes,
+            lost: BTreeSet::new(),
+        };
+        for at in 0..scene.nodes.len() {
+            world = world.starts(scene, at).remove(0);
+        }
+        world
+    }
+
+    fn key(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        format!("{self:?}").hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The process of the machine `at` begins, with what its disk has.
+    fn starts(&self, scene: &Scene, at: usize) -> Vec<World> {
+        let machine = &self.machines[at];
+        let marker = match machine.engine {
+            Engine::None => None,
+            Engine::Cut(store) => Some((joining_mark(store), true)),
+            Engine::Whole(store) => Some((whole_mark(Some(store), MarkerVariant::Correct), false)),
+        };
+        let engine = EngineSays {
+            newest: marker.as_ref().map(|(m, _)| (0, Marker::of(Some(m)))),
+            first: marker.map(|(m, bare)| EngineDir {
+                marker: Some(m),
+                bare,
+            }),
+            others: false,
+        };
+        let node = match &machine.disk {
+            None => NodeSays::Missing,
+            Some(node) => NodeSays::Read(Read::Whole(node.clone())),
+        };
+        let is = Configured {
+            node: scene.nodes[at],
+            founding: 1,
+            three: [1, 2, 3],
+        };
+        let mut world = self.clone();
+        world.machines[at].up = Some(State::new(is, 1, scene.variant));
+        world.steps(scene, at, Event::Found(Found::There { node, engine }))
+    }
+
+    /// `event` at a machine, once with its step done whole and once cut behind each of its writes.
+    fn steps(&self, scene: &Scene, at: usize, event: Event) -> Vec<World> {
+        let Some(mut state) = self.machines[at].up.clone() else {
+            return Vec::new();
+        };
+        let mut worlds = Vec::new();
+        let actions = state.step(event);
+        let mut next = self.clone();
+        for action in &actions {
+            let mut cut = |next: &World| {
+                let mut down = next.clone();
+                down.machines[at].up = None;
+                worlds.push(down);
+            };
+            let machine = &mut next.machines[at];
+            match action {
+                Action::Write(node) => {
+                    if node.store == store(at, machine.drawn) {
+                        if machine.drawn >= scene.draws {
+                            return Vec::new();
+                        }
+                        machine.drawn += 1;
+                    }
+                    machine.disk = Some(plain(node.clone()));
+                    cut(&next);
+                }
+                Action::RemoveEngine(_) => {
+                    machine.engine = Engine::None;
+                    cut(&next);
+                }
+                Action::MakeEngine(store) => {
+                    machine.engine = Engine::Cut(*store);
+                    cut(&next);
+                    next.machines[at].engine = Engine::Whole(*store);
+                    cut(&next);
+                }
+                Action::End(why) => {
+                    machine.up = None;
+                    machine.ended = Some(why.clone());
+                    return vec![next];
+                }
+                _ => {}
+            }
+        }
+        state.step(Event::Done);
+        state.node = state.node.map(plain);
+        (state.question, state.silent) = (Some(1), SILENT);
+        let gave_up = state
+            .node
+            .as_ref()
+            .map_or(Vec::new(), |n| n.gave_up.clone());
+        next.said.insert((at, state.here(0), gave_up));
+        next.machines[at].up = Some(state);
+        worlds.push(next);
+        worlds
+    }
+
+    /// Every world that one event makes of this one.
+    fn next(&self, scene: &Scene) -> Vec<World> {
+        let mut worlds = Vec::new();
+        for (at, machine) in self.machines.iter().enumerate() {
+            if let (Some(node), 1..) = (&machine.disk, self.wipes) {
+                let mut lost = self.clone();
+                lost.wipes -= 1;
+                lost.lost.insert(node.store);
+                let (drawn, orders) = (machine.drawn, machine.orders);
+                lost.machines[at] = Machine {
+                    drawn,
+                    orders,
+                    ..BLANK
+                };
+                worlds.push(lost);
+            }
+            let Some(state) = &machine.up else {
+                if machine.ended.is_none() {
+                    worlds.extend(self.starts(scene, at));
+                }
+                continue;
+            };
+            if state.at != At::Waiting {
+                continue;
+            }
+            let mine = store(at, machine.drawn);
+            if scene.nodes[at] == 1 && machine.orders < scene.orders {
+                let mut world = self.clone();
+                world.machines[at].orders += 1;
+                let asked = Asked {
+                    order: Order::Init,
+                    give_up: None,
+                };
+                worlds.extend(world.steps(scene, at, Event::Order(asked, mine)));
+            }
+            let asker = state.node.as_ref().map_or(0, |node| node.cluster);
+            for (from, here, gave_up) in &self.said {
+                if *from != at {
+                    let given_up = gave_up.contains(&asker);
+                    let here = Packet::Here(
+                        1,
+                        Here {
+                            given_up,
+                            ..here.clone()
+                        },
+                    );
+                    let fresh = if scene.nodes[at] == 1 { mine + 1 } else { mine };
+                    let event = Event::Packet(format!("machine {from}"), here, fresh);
+                    worlds.extend(self.steps(scene, at, event));
+                }
+            }
+        }
+        worlds
+    }
+
+    fn fault(&self, scene: &Scene) -> Option<&'static str> {
+        let is = |m: &Machine| {
+            m.disk
+                .as_ref()
+                .is_some_and(|n| n.standing == Standing::Member)
+        };
+        for machine in &self.machines {
+            let node = machine.disk.as_ref().filter(|_| is(machine));
+            if node.is_some_and(|n| machine.engine != Engine::Whole(n.store))
+                && machine.up.is_none()
+            {
+                return Some("a member without its engine");
+            }
+        }
+        let mut members: BTreeMap<u64, BTreeSet<(u64, &List)>> = BTreeMap::new();
+        for (_, here, _) in self.said.iter().filter(|(_, here, _)| here.member) {
+            let list = here.list.as_ref().expect("a member has the list");
+            members
+                .entry(here.cluster)
+                .or_default()
+                .insert((here.store, list));
+        }
+        if members.values().filter(|of| of.len() > 1).count() > 1 {
+            return Some("two clusters had two members each");
+        }
+        for of in members.values() {
+            let nodes: BTreeSet<u64> = of
+                .iter()
+                .map(|(s, _)| scene.nodes[(s / 1000) as usize])
+                .collect();
+            if nodes.len() < of.len() {
+                return Some("two stores of one node are members of one cluster");
+            }
+            if of
+                .iter()
+                .map(|(_, list)| *list)
+                .collect::<BTreeSet<_>>()
+                .len()
+                > 1
+            {
+                return Some("one cluster has two lists");
+            }
+            let left = |s: &u64| {
+                let there = self.machines[(s / 1000) as usize].disk.as_ref();
+                !self.lost.contains(s) && there.is_none_or(|node| node.store != *s)
+            };
+            if of.iter().any(|(_, list)| list.values().any(left)) {
+                return Some("a disk has left a cluster that has a member");
+            }
+        }
+        None
+    }
+
+    /// Whether two living members of one cluster can come of this, with what the disks say now and one
+    /// more order, which gives up what the others hold.
+    fn has_a_way_on(&self, scene: &Scene) -> bool {
+        let mut world = self.clone();
+        (world.wipes, world.said) = (0, BTreeSet::new());
+        let scene = Scene {
+            draws: scene.draws + 2,
+            ..*scene
+        };
+        for at in 0..scene.nodes.len() {
+            world.machines[at].up = None;
+            match world.starts(&scene, at).pop() {
+                Some(up) => world = up,
+                None => return false,
+            }
+        }
+        let mut tried = vec![world.clone()];
+        for (at, _) in scene
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| **node == 1)
+        {
+            let mine = store(at, world.machines[at].drawn);
+            for give_up in world
+                .said
+                .iter()
+                .filter(|(_, h, _)| h.list.is_some())
+                .map(|(_, h, _)| Some(h.cluster))
+                .chain([None])
+            {
+                let asked = Asked {
+                    order: Order::Init,
+                    give_up,
+                };
+                tried.extend(world.steps(&scene, at, Event::Order(asked, mine)).pop());
+            }
+        }
+        let mut seen = HashSet::new();
+        while let Some(world) = tried.pop() {
+            let of = |m: &Machine| {
+                m.disk
+                    .as_ref()
+                    .filter(|n| n.standing == Standing::Member)
+                    .map(|n| n.cluster)
+            };
+            let clusters: Vec<u64> = world.machines.iter().filter_map(of).collect();
+            if clusters.iter().collect::<BTreeSet<_>>().len() < clusters.len() {
+                return true;
+            }
+            let quiet = Scene { orders: 0, ..scene };
+            let whole = world
+                .next(&quiet)
+                .into_iter()
+                .filter(|w| w.machines.iter().all(|m| m.up.is_some()));
+            tried.extend(whole.filter(|w| seen.insert(w.key())));
+        }
+        false
+    }
+}
+
+/// Every world of `scene`, the first fault, and how many worlds have no way on, where that is asked.
+fn explore(scene: Scene, ways: bool) -> (usize, Option<&'static str>, usize) {
+    let start = World::new(&scene);
+    let (mut seen, mut layer) = (HashSet::from([start.key()]), vec![start]);
+    let (mut stuck, mut disks) = (0, HashSet::new());
+    while !layer.is_empty() {
+        let mut next = Vec::new();
+        for world in layer.iter().flat_map(|world| world.next(&scene)) {
+            if !seen.insert(world.key()) {
+                continue;
+            }
+            if let Some(fault) = world.fault(&scene) {
+                return (seen.len(), Some(fault), stuck);
+            }
+            let there: Vec<_> = world.machines.iter().map(|m| (&m.disk, m.engine)).collect();
+            if ways && disks.insert(format!("{there:?}")) && !world.has_a_way_on(&scene) {
+                stuck += 1;
+            }
+            next.push(world);
+        }
+        layer = next;
+    }
+    (seen.len(), None, stuck)
+}
+
+fn scene(nodes: &'static [u64], orders: u8, draws: u64, wipes: u8, variant: Variant) -> Scene {
+    Scene {
+        nodes,
+        orders,
+        draws,
+        wipes,
+        variant,
+    }
+}
+
+/// The right rules, tried whole: three machines, and one or two numbers with two machines each.
+#[test]
+fn no_order_of_events_founds_two_clusters() {
+    for (nodes, orders, draws, wipes) in [
+        (&[1, 2, 3][..], 1, 2, 1),
+        (&[1, 2, 3], 2, 2, 0),
+        (&[1, 1, 2, 3], 1, 2, 0),
+        (&[1, 2, 2, 3], 1, 1, 0),
+        (&[1, 1, 2, 2, 3], 1, 1, 0),
+    ] {
+        let (worlds, fault, _) =
+            explore(scene(nodes, orders, draws, wipes, Variant::Correct), false);
+        println!(
+            "{nodes:?}, {orders} orders, {draws} stores, {wipes} disks lost: {worlds} worlds, whole"
+        );
+        assert_eq!(fault, None, "{nodes:?}");
+    }
+}
+
+/// From every pair of disks there is a way to two members, with one more order.
+#[test]
+fn every_founding_has_a_way_on() {
+    let (worlds, fault, stuck) = explore(scene(&[1, 2, 3], 2, 2, 0, Variant::Correct), true);
+    println!("{worlds} worlds, {stuck} without a way on");
+    assert_eq!((fault, stuck), (None, 0));
+}
+
+/// Each rule left out makes a fault of its own.
+#[test]
+fn each_rule_of_the_founding_is_needed() {
+    let left = "a disk has left a cluster that has a member";
+    for (variant, nodes, why) in [
+        (Variant::MemberBeforeAllHaveTheList, &[1, 1, 2, 3][..], left),
+        (Variant::LeavesWithTheList, &[1, 1, 2, 3], left),
+        (
+            Variant::MemberFirst,
+            &[1, 2, 3],
+            "a member without its engine",
+        ),
+    ] {
+        let (worlds, fault, _) = explore(scene(nodes, 1, 2, 0, variant), false);
+        println!("{variant:?}: {fault:?} after {worlds} worlds");
+        assert_eq!(fault, Some(why), "{variant:?}");
+    }
+}

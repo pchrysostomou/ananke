@@ -13,6 +13,7 @@ const OTHER: u64 = 0x77e0_a1b2_c3d4_e5f6;
 const IS: Configured = Configured {
     node: 3,
     founding: 0x1a2b_3c4d,
+    three: [1, 2, 3],
 };
 
 fn node(standing: Standing) -> NodeFile {
@@ -101,9 +102,14 @@ fn row_3_waits_on_a_blank_disk_and_founds_nothing() {
     assert_eq!(state.step(Event::Minute), [Action::Look]);
     let again = state.step(Event::Found(blank()));
     assert!(matches!(again.as_slice(), [Action::Say(_)]), "{again:?}");
-    // An order and a packet do nothing yet.
-    assert_eq!(state.step(Event::Order(Order::Init)), NOTHING);
-    assert_eq!(state.step(Event::Packet), NOTHING);
+    // It is not the first of the three, so it takes no order, and it asks nobody by itself.
+    let asked = Asked {
+        order: Order::Init,
+        give_up: None,
+    };
+    let told = state.step(Event::Order(asked, 5));
+    assert_eq!(told, [Action::Tell(Told::NotFirst(1))]);
+    assert_eq!(state.step(Event::Second(5)), NOTHING);
     // The disk is there now, whatever is on it.
     for found in [
         there(Some(node(Standing::Member)), whole(STORE)),

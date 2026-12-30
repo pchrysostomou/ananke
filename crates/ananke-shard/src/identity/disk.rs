@@ -89,6 +89,8 @@ impl<E: Environment> Disk<E> {
                     self.env.trace(event);
                     continue;
                 }
+                // D-309: they are for the socket that a node waits at, and no node has one yet.
+                Action::Send(..) | Action::Tell(_) => continue,
                 Action::Look => return Next::Event(Event::Found(self.look().await)),
                 Action::Run(identity) => return Next::Began(Began::Runs(identity)),
                 Action::End(why) => return Next::Began(Began::Ends(why)),

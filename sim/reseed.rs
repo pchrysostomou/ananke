@@ -3179,7 +3179,7 @@ fn move_the_rebuilt(sim: &mut Sim, at: NodeId, x: u64) -> Option<String> {
 }
 
 /// [`run_after_split`] at three nodes that know who they are and go by `rules`, where the engine that
-/// `x` has rebuilt stands in the configured directory from its second start on ([`Again::Moved`]).
+/// `x` has rebuilt stands in the configured directory from its second start on.
 /// The right half comes back to it only then.
 // D-309
 #[must_use]

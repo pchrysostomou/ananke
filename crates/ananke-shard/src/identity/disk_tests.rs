@@ -68,6 +68,7 @@ fn state(variant: Variant) -> State {
     let is = Configured {
         node: 3,
         founding: 0x1a2b_3c4d,
+        three: [1, 2, 3],
     };
     State::new(is, 7, variant)
 }
