@@ -320,6 +320,11 @@ fn a_node_on_an_empty_disk_waits_and_writes_nothing() {
         node.run_until(WAITS);
         let child = node.child.as_mut().expect("a child");
         assert_eq!(child.0.try_wait().expect("a child"), None, "it waits");
+        let file = node.at("node.toml");
+        let command = format!("type here: ananke-server init --config {}", file.display());
+        wait("an empty disk says the command", || {
+            node.log().contains(&command)
+        });
         assert_eq!(node.holds(), [(node.at("data"), None)]);
         node.kill();
     }
@@ -333,6 +338,16 @@ fn a_node_on_an_empty_disk_waits_and_writes_nothing() {
         node.moves("data/engine", empty);
         node.ends_untouched(15, &engine);
     }
+}
+
+/// Row 7: a node that is on its way into a cluster says for whom it waits.
+#[test]
+fn a_joining_node_says_for_whom_it_waits() {
+    let mut node = Node::new();
+    node.founded(|node| node.standing = Standing::Joining(Order::Init));
+    node.run_until("goes on");
+    let says = "founds cluster 6861968562200950692 and waits for an answer of nodes 2 and 3";
+    wait("a joining node says for whom", || node.log().contains(says));
 }
 
 /// Rows 4 to 6a, 8, 9 and 12: a directory that is not this node's, or not whole, is told and not touched.

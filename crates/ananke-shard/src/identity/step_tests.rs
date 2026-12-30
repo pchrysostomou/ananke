@@ -64,7 +64,19 @@ fn there(node: Option<NodeFile>, engine: EngineSays) -> Found {
     }
 }
 
-/// The state after a start that found this, and what it does, without what it says.
+/// What node `node` says while it waits for these.
+fn waits_for(node: u64, (one, other): (u64, u64), cluster: u64) -> Action {
+    Action::Say(TraceEvent::NodeWaits {
+        node,
+        first: 1,
+        one,
+        other,
+        cluster,
+    })
+}
+
+/// The state after a start that found this, and what it does, without what it says. One that waits also
+/// says for whom: for the first of the three.
 fn start(found: Found, variant: Variant) -> (State, Vec<Action>) {
     let mut state = State::new(IS, 7, variant);
     assert_eq!(state.step(Event::Start), [Action::Look]);
@@ -74,6 +86,10 @@ fn start(found: Found, variant: Variant) -> (State, Vec<Action>) {
     };
     let ends = matches!(actions.last(), Some(Action::End(_)));
     assert_eq!(does == "ends", ends, "{does}: {actions:?}");
+    if does == "waits" {
+        let cluster = state.node().map_or(0, |node| node.cluster);
+        assert_eq!(actions.remove(0), waits_for(3, (1, 0), cluster));
+    }
     (state, actions)
 }
 
@@ -103,7 +119,11 @@ fn row_3_waits_on_a_blank_disk_and_founds_nothing() {
     // Each minute it looks, and says it again.
     assert_eq!(state.step(Event::Minute), [Action::Look]);
     let again = state.step(Event::Found(blank()));
-    assert!(matches!(again.as_slice(), [Action::Say(_)]), "{again:?}");
+    let says = |actions: &[Action]| match actions {
+        [Action::Say(TraceEvent::NodeIs { does: "waits", .. }), waits] => waits.clone(),
+        _ => panic!("{actions:?}"),
+    };
+    assert_eq!(says(&again), waits_for(3, (1, 0), 0));
     // It is not the first of the three, so it takes no order, and it asks nobody by itself.
     let asked = Asked {
         order: Order::Init,
@@ -437,6 +457,45 @@ fn waiting(is: Configured, node: NodeFile, engine: EngineSays) -> State {
     }
     state.step(Event::Second(8));
     state
+}
+
+/// A node that joins says for whom it waits as its wait begins, and at the look of each minute: one behind
+/// the first of the three for that one, and first itself for who of the two others has not done its part. A
+/// blank first node waits for its order, and with it for the others too.
+// D-310
+#[test]
+fn a_node_that_waits_says_for_whom() {
+    for (is, whom) in [(IS, (1, 0)), (FIRST, (2, 3))] {
+        let mut state = State::new(is, 7, Variant::Correct);
+        state.step(Event::Start);
+        let found = there(Some(joined(is.node, false)), EngineSays::default());
+        let actions = state.step(Event::Found(found));
+        assert!(matches!(actions[1..], [Action::Write(_)]), "{actions:?}");
+        let waits = waits_for(is.node, whom, CLUSTER);
+        assert_eq!(state.step(Event::Done), [waits.clone()]);
+        let look = |state: &mut State| {
+            assert_eq!(state.step(Event::Minute), [Action::Look]);
+            let found = there(state.node().cloned(), EngineSays::default());
+            state.step(Event::Found(found))
+        };
+        assert_eq!(look(&mut state), [waits]);
+        if is == FIRST {
+            state.step(Event::Second(8));
+            assert_eq!(state.step(answer(says(2, false))), NOTHING);
+            assert_eq!(look(&mut state), [waits_for(1, (3, 0), CLUSTER)]);
+        }
+    }
+    let blank = || there(None, EngineSays::default());
+    let mut state = State::new(FIRST, 7, Variant::Correct);
+    state.step(Event::Start);
+    let says = |state: &mut State| state.step(Event::Found(blank())).pop();
+    assert_eq!(says(&mut state), Some(waits_for(1, (1, 0), 0)));
+    let asked = Asked {
+        order: Order::Init,
+        give_up: None,
+    };
+    assert_eq!(state.step(Event::Order(asked, 5)), NOTHING);
+    assert_eq!(says(&mut state), Some(waits_for(1, (2, 3), 0)));
 }
 
 /// A start that was cut off behind the engine and before the list finds the engine whole. The list comes

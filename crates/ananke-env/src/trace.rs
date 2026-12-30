@@ -889,6 +889,22 @@ pub enum TraceEvent {
         /// How often the store was started, with this start.
         run: u64,
     },
+    /// For whom a node waits that is a member of no cluster yet: as its wait begins, and each minute
+    /// (ananke#43).
+    // D-310
+    NodeWaits {
+        /// The node.
+        node: u64,
+        /// The first of the three that found. It alone takes the order to do so.
+        first: u64,
+        /// The node that has to do its part next. Before anything is founded that is the first of the
+        /// three, which waits for its order.
+        one: u64,
+        /// The other one of whom that is so, 0 for none.
+        other: u64,
+        /// The number of its cluster, 0 where it knows none.
+        cluster: u64,
+    },
     /// A node that waits has taken an operator's order (ananke#43).
     // D-309
     NodeOrdered {

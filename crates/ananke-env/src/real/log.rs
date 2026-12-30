@@ -42,6 +42,7 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         | TraceEvent::EngineRetired { .. }
         // Who the node is, or what it waits for (D-306).
         | TraceEvent::NodeIs { .. }
+        | TraceEvent::NodeWaits { .. }
         | TraceEvent::PeerReached { .. }
         | TraceEvent::RaftLeader { .. }
         | TraceEvent::RaftReseedSettled { .. }

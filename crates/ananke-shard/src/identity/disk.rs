@@ -31,12 +31,16 @@ pub enum Began {
     Ends(End),
 }
 
+/// What hears each event of a start beside the trace ([`Disk::telling`]).
+type Tells = Box<dyn Fn(&TraceEvent) + Send + Sync>;
+
 /// The disk of a node: `NODE`, and the engine beside it.
 pub struct Disk<E: Environment> {
     env: E,
     engine: EngineConfig,
     first: Option<WriteBatch>,
     variant: Variant,
+    tells: Option<Tells>,
 }
 
 /// What comes behind the actions of a step.
@@ -55,7 +59,16 @@ impl<E: Environment> Disk<E> {
             engine,
             first,
             variant,
+            tells: None,
         }
+    }
+
+    /// Gives `tells` each event of the start as well, so that a program can say it in words for a person.
+    // D-310
+    #[must_use]
+    pub fn telling(mut self, tells: impl Fn(&TraceEvent) + Send + Sync + 'static) -> Self {
+        self.tells = Some(Box::new(tells));
+        self
     }
 
     /// A start, up to where a server runs or the process ends. A node that waits stays here, and
@@ -115,6 +128,9 @@ impl<E: Environment> Disk<E> {
         for action in actions {
             let done = match action {
                 Action::Say(event) => {
+                    if let Some(tells) = &self.tells {
+                        tells(&event);
+                    }
                     self.env.trace(event);
                     continue;
                 }

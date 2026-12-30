@@ -8,9 +8,12 @@
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use ananke_env::{Environment, File, FileSystem, Lock, OpenOptions, RealEnv, Rng, Watch};
+use ananke_env::{
+    Clock, Environment, File, FileSystem, Lock, OpenOptions, RealEnv, Rng, TraceEvent, Watch,
+};
 use ananke_env::{error_while, say, start_log, system_number};
 use ananke_shard::identity::file::{FILE, Read};
 use ananke_shard::identity::step::{Found, NodeSays};
@@ -68,17 +71,13 @@ pub fn run(path: &Path) -> ExitCode {
     // The file says how long a call may take, but not of the call that reads it.
     let first = watch(DISK_CALL_S.default, LONG_STEP_MS.default);
     let text = RealEnv::run_on_one_thread(first, |env| read(env, path.to_path_buf()));
-    let in_file = |what: String| (Exit::File, format!("{}: {what}", path.display()));
-    let file = text
-        .map_err(no_watch)
-        .and_then(|text| text.map_err(|error| in_file(error.to_string())))
-        .and_then(|text| file::read(&text).map_err(|wrong| in_file(wrong.to_string())));
+    let file = text.map_err(no_watch).and_then(|text| by(path, text));
     let (exit, reason) = match file {
         Err(ended) => ended,
         Ok(file) => {
             start_log(file.log);
             let watch = watch(file.disk_call_s, file.long_step_ms);
-            RealEnv::run_on_one_thread(watch, |env| node(env, file)).unwrap_or_else(no_watch)
+            RealEnv::run_on_one_thread(watch, |env| node(env, path, file)).unwrap_or_else(no_watch)
         }
     };
     let code = exit as u8;
@@ -95,15 +94,22 @@ fn no_watch(error: io::Error) -> Ended {
     (Exit::Other, reason)
 }
 
+/// The file at `path`, which has this `text`.
+pub(crate) fn by(path: &Path, text: io::Result<String>) -> Result<NodeFile, Ended> {
+    let wrong = |what: String| (Exit::File, format!("{}: {what}", path.display()));
+    let text = text.map_err(|error| wrong(error.to_string()))?;
+    file::read(&text).map_err(|error| wrong(error.to_string()))
+}
+
 /// The text of the file at `path`.
-async fn read(env: RealEnv, path: PathBuf) -> io::Result<String> {
+pub(crate) async fn read(env: RealEnv, path: PathBuf) -> io::Result<String> {
     let file = env.fs().open(&path, OpenOptions::new().read(true)).await?;
     let size = usize::try_from(file.size().await?).unwrap_or(usize::MAX);
     let bytes = file.read_at(0, size).await?;
     String::from_utf8(bytes.to_vec()).map_err(|_| io::Error::other("it is no text in UTF-8"))
 }
 
-async fn node(env: RealEnv, file: NodeFile) -> Ended {
+async fn node(env: RealEnv, path: &Path, file: NodeFile) -> Ended {
     // Until the process ends.
     let _lock = match take(&env, &file).await {
         Ok(lock) => lock,
@@ -151,6 +157,7 @@ async fn node(env: RealEnv, file: NodeFile) -> Ended {
     let mut state = State::new(is, random, Variant::Correct);
     // Its start reads this once more, and an error comes back there.
     let found = disk.look().await;
+    let disk = disk.telling(waiting(&env, path, &file, is, stands(&found).cloned()));
     let mut wire = Wire::new(env.clone(), &sock, who);
     let node = match (
         disk.begin_at(&mut state, &mut wire).await,
@@ -183,6 +190,112 @@ fn stands(found: &Found) -> Option<&identity::NodeFile> {
     }
 }
 
+/// Says in words what the node waits for, each time that this is something new, and each minute.
+fn waiting(
+    env: &RealEnv,
+    path: &Path,
+    file: &NodeFile,
+    is: Configured,
+    found: Option<identity::NodeFile>,
+) -> impl Fn(&TraceEvent) + Send + Sync + 'static {
+    let (clock, path, file) = (*env.clock(), path.to_path_buf(), file.clone());
+    let last = Mutex::new(None);
+    move |event| {
+        let Some((level, text)) = waits(event, &path, &file, is, found.as_ref()) else {
+            return;
+        };
+        let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = clock.now();
+        // A founding has several steps, and at each of them it can wait for the same nodes.
+        let new = last
+            .as_ref()
+            .is_none_or(|(said, at)| *said != text || now >= *at + Duration::from_secs(30));
+        if new {
+            say(level, &text);
+            *last = Some((text, now));
+        }
+    }
+}
+
+/// The words for a node that waits, from what the trace says of it, and `NODE` at its start (`found`). Where
+/// nothing goes on before a person has done something, they are a warning. As in [`ended`], none of them
+/// says to delete or to empty anything.
+// D-310
+fn waits(
+    event: &TraceEvent,
+    path: &Path,
+    file: &NodeFile,
+    is: Configured,
+    found: Option<&identity::NodeFile>,
+) -> Option<(Level, String)> {
+    let TraceEvent::NodeWaits {
+        node,
+        first,
+        one,
+        other,
+        cluster,
+    } = *event
+    else {
+        return None;
+    };
+    let (at, path) = (file.settings.data.display(), path.display());
+    let init = if node == first {
+        format!("type here: ananke-server init --config {path}")
+    } else {
+        format!(
+            "type at node {first}: ananke-server init --config FILE, where FILE is the file of node {first}"
+        )
+    };
+    let another = found.filter(|found| {
+        found.cluster == cluster && (found.node, found.founding) != (is.node, is.founding)
+    });
+    if let Some(found) = another {
+        let text = format!(
+            "{path} is the file of node {node} in a cluster that nodes {} found, and {at}/{FILE} says node {} \
+             of one that nodes {} found. So this node waits, and touches nothing there. If the file is \
+             wrong, or data names the directory of another node, set that right and start the node again. \
+             Once the files of all three are right, {init}",
+            list(is.three),
+            found.node,
+            list(found.peers.keys().copied()),
+        );
+        return Some((Level::WARN, text));
+    }
+    if cluster == 0 && one == first {
+        let text = format!(
+            "there is no data in {at}, so node {node} waits and does nothing else. If it had data before, its \
+             disk is not mounted: stop the node and look. For a new cluster start its three nodes, and {init}"
+        );
+        return Some((Level::WARN, text));
+    }
+    let does = match cluster {
+        0 => "has the order to found a cluster".to_owned(),
+        cluster if node == first => format!("founds cluster {cluster}"),
+        cluster => format!("joins cluster {cluster}"),
+    };
+    let whom = both(one, other).map_or(String::new(), |whom| {
+        format!(" and waits for an answer of {whom}")
+    });
+    let text = format!(
+        "node {node} {does}{whom}. It goes on by itself then: see that each of the three nodes runs"
+    );
+    Some((Level::INFO, text))
+}
+
+/// One node or two in words, and nothing where both are 0.
+pub(crate) fn both(one: u64, other: u64) -> Option<String> {
+    match (one, other) {
+        (0, 0) => None,
+        (one, 0) | (0, one) => Some(format!("node {one}")),
+        (one, other) => Some(format!("nodes {one} and {other}")),
+    }
+}
+
+fn list(ids: impl IntoIterator<Item = u64>) -> String {
+    let ids: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+    ids.join(", ")
+}
+
 /// The exit code and the words for the end of a start that `why` has ended, where `NODE` said `node`: what
 /// was found and where, that nothing was touched, and what a person does next.
 ///
@@ -193,12 +306,6 @@ fn ended(why: &End, file: &NodeFile, node: Option<&identity::NodeFile>) -> Ended
     let (id, at) = (file.settings.id.0, file.settings.data.display());
     let engine = file.settings.engine_dir();
     let engine = engine.display();
-    let list = |ids: Vec<u64>| {
-        ids.iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     let kept = "Nothing there was touched";
     // `replace` comes with a later version (ananke#43).
     let lost = "If it is lost, this version has no way back for this node. Keep what is there: the other \
@@ -222,7 +329,7 @@ fn ended(why: &End, file: &NodeFile, node: Option<&identity::NodeFile>) -> Ended
         ),
         End::AnotherFounding => {
             let ours = file.settings.cluster.bootstrap.iter().map(|id| id.0);
-            let theirs = node.map(|node| node.peers.keys().copied().collect());
+            let theirs = node.map(|node| list(node.peers.keys().copied()));
             (
                 Exit::AnotherCluster,
                 format!(
@@ -230,8 +337,8 @@ fn ended(why: &End, file: &NodeFile, node: Option<&identity::NodeFile>) -> Ended
                      and nodes {} in this file. {kept}. Either [cluster] is not that of this node's \
                      cluster, or data names the directory of another one. Set right which it is, and start \
                      the node again",
-                    list(theirs.unwrap_or_default()),
-                    list(ours.collect()),
+                    theirs.unwrap_or_default(),
+                    list(ours),
                 ),
             )
         }
@@ -432,6 +539,14 @@ async fn ballast(env: &RealEnv, path: &Path, size: u64, room: u64) -> io::Result
     env.fs().sync_dir(path.parent().unwrap_or(path)).await
 }
 
+/// What stands on a disk can be the only copy, so no text for a person says to take anything away.
+#[cfg(test)]
+pub(crate) fn tells_nobody_to_delete(says: &str) {
+    for word in ["delete", "remove", "empty", "erase", "wipe"] {
+        assert!(!says.to_lowercase().contains(word), "{says}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ananke_env::copy_of;
@@ -475,6 +590,74 @@ mod tests {
             assert_eq!(sample.matches(&line).count(), 1, "{exit:?}");
         }
     }
+
+    /// The words of a node that waits: on a blank disk the command, also at a node that does not take it,
+    /// where its disk is another one's what each of the two says, and else for whom it waits.
+    #[test]
+    fn a_node_that_waits_says_what_a_person_does_next_or_for_whom_it_waits() {
+        let text = "id = 1\ndata = \"/disk/ananke\"\n[cluster.nodes]\n1 = \"127.0.0.1:1\"\n\
+                    2 = \"127.0.0.1:2\"\n3 = \"127.0.0.1:3\"\n";
+        let file = file::read(text).expect("a file");
+        let is = Configured {
+            node: 1,
+            founding: 7,
+            three: [1, 2, 3],
+        };
+        let mut other = Wire::<RealEnv>::blank(2, 7);
+        other.cluster = 9;
+        let here = "type here: ananke-server init --config /etc/node.toml";
+        let there = "type at node 1: ananke-server init --config FILE";
+        for (node, one, two, cluster, found, warns, says) in [
+            (1, 1, 0, 0, None, true, ["not mounted: stop the node", here]),
+            (2, 1, 0, 0, None, true, ["no data in /disk/ananke", there]),
+            (
+                1,
+                2,
+                3,
+                0,
+                None,
+                false,
+                ["has the order", "of nodes 2 and 3."],
+            ),
+            (1, 3, 0, 9, None, false, ["founds cluster 9", "of node 3."]),
+            (2, 1, 0, 9, None, false, ["joins cluster 9", "of node 1."]),
+            (
+                1,
+                2,
+                3,
+                9,
+                Some(&other),
+                true,
+                ["file of node 1", "NODE says node 2"],
+            ),
+            (1, 2, 3, 9, Some(&other), true, ["files of all three", here]),
+            (
+                1,
+                2,
+                3,
+                8,
+                Some(&other),
+                false,
+                ["founds cluster 8", "of nodes 2"],
+            ),
+        ] {
+            let event = TraceEvent::NodeWaits {
+                node,
+                first: 1,
+                one,
+                other: two,
+                cluster,
+            };
+            let said = waits(&event, Path::new("/etc/node.toml"), &file, is, found);
+            let (level, said) = said.expect("words");
+            assert_eq!(level == Level::WARN, warns, "{said}");
+            for word in says {
+                assert!(said.contains(word), "{word}: {said}");
+            }
+            tells_nobody_to_delete(&said);
+        }
+    }
+
     /// Each end of a start has the exit code of its row, and its words name the data directory. None says to
     /// delete or to empty something: what stands there can be the only copy.
     #[test]
@@ -501,9 +684,7 @@ mod tests {
             let (exit, says) = ended(&why, &file, None);
             assert_eq!(exit as u8, code, "{why:?}: {says}");
             assert!(says.contains("/disk/ananke"), "{why:?}: {says}");
-            for word in ["delete", "remove", "empty", "erase", "wipe"] {
-                assert!(!says.to_lowercase().contains(word), "{why:?}: {says}");
-            }
+            tells_nobody_to_delete(&says);
         }
     }
 }

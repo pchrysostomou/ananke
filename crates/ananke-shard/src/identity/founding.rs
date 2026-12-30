@@ -124,7 +124,7 @@ pub enum Told {
 }
 
 impl State {
-    fn first(&self) -> u64 {
+    pub(super) fn first(&self) -> u64 {
         self.is.three.into_iter().min().unwrap_or(self.is.node)
     }
 
@@ -226,7 +226,7 @@ impl State {
 
     /// For whom first waits: with an order for the answer of each, then for each to join its cluster,
     /// and once it has the list for theirs.
-    fn waits(&self) -> Told {
+    pub(super) fn waits(&self) -> Told {
         let node = self.node.as_ref().filter(|_| self.order.is_none());
         let list = node.and_then(|node| self.list(node));
         let done = |other: &u64| {
