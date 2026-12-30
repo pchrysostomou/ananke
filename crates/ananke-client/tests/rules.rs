@@ -421,6 +421,24 @@ fn a_node_without_a_cluster_is_passed_over() {
     }
 }
 
+/// Server 1 does not lead and names itself: at its address in the client's list is another node. The client goes
+/// on to server 2, which leads, and does not ask the same address until its time is over.
+#[test]
+fn a_server_that_names_itself_is_passed_over() {
+    let says: Says = |server, asked, _| {
+        at_once(match &asked.request.command {
+            _ if server == 1 => names(1),
+            Command::Put { .. } => DONE,
+            _ => leads(1, asked),
+        })
+    };
+    for seed in SEEDS {
+        let (ended, puts) = run(seed, Variant::Correct, says, put);
+        assert_eq!(ended, Ok(()), "{puts:?}");
+        assert!(matches!(puts[..], [(2, _, RANGE)]), "{puts:?}");
+    }
+}
+
 /// Server 1 has said that it leads, and has a new disk when the write comes. A copy can have come there
 /// before, to the disk that is gone. So nothing more of it is sent, although server 2 leads now.
 #[test]

@@ -418,7 +418,8 @@ impl<E: Environment> Client<E> {
                 Reply::NotLeader { leader: known } => {
                     refusals += 1;
                     self.leads.remove(&range);
-                    leader = known.filter(|id| self.address(*id).is_some());
+                    // One that names itself has another server's address here, so the next one is asked.
+                    leader = known.filter(|id| *id != to && self.address(*id).is_some());
                 }
                 Reply::RangeMismatch { descriptors } => {
                     refusals += 1;
