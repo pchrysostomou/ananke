@@ -56,6 +56,9 @@ struct Group {
     late: Option<(u64, u64)>,
     under_way: VecDeque<(u64, Input)>,
     now: u64,
+    /// What the clock of every server shows, in nanoseconds. It stands still. An answer to what was
+    /// sent at 0 confirms no read (RAFT.md §3), so a test that reads sets it to more.
+    clock: u64,
     /// How many of the next takes fail.
     failing: usize,
     /// Whether a stream waits until [`Group::end_streams`].
@@ -101,6 +104,7 @@ impl Group {
             late: None,
             under_way: VecDeque::new(),
             now: 0,
+            clock: 0,
             failing: 0,
             slow: false,
             slow_takes: false,
@@ -167,13 +171,13 @@ impl Group {
             }
             for output in outputs {
                 match output {
-                    Output::Send { to, message } if !self.silent.contains(&id) => {
-                        let from = ServerId(id);
-                        let input = Input::Message {
-                            from,
-                            message,
-                            now: 0,
-                        };
+                    Output::Send { to, mut message } if !self.silent.contains(&id) => {
+                        let (from, now) = (ServerId(id), self.clock);
+                        // The clock is the server's to stamp.
+                        if let Message::AppendEntries { sent, .. } = &mut message {
+                            *sent = now.max(*sent);
+                        }
+                        let input = Input::Message { from, message, now };
                         todo.push_back((to.0, input));
                     }
                     Output::Snapshot(action) => {
@@ -581,6 +585,7 @@ fn a_log_is_cut_no_further_than_its_record_reaches() {
 #[test]
 fn the_word_of_a_record_serves_no_read_that_waits_for_more() {
     let mut group = Group::new(&on());
+    group.clock = 1;
     group.writes(1, THRESHOLD / 2, 8);
     group.unheard = Some(1);
     // Two writes and a read behind them, twice. The record is written between the two.
@@ -588,7 +593,7 @@ fn the_word_of_a_record_serves_no_read_that_waits_for_more() {
         for _ in 0..2 {
             group.step(1, Input::Propose(Bytes::from_static(b"write")));
         }
-        let (now, by_lease) = (0, false);
+        let (now, by_lease) = (group.clock, false);
         group.step(1, Input::Read { id, now, by_lease });
         group.ticks(on().heartbeat_ticks);
         group.servers[&1].commit()
