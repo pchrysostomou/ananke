@@ -158,8 +158,10 @@ impl<'a, E: Environment> Wire<'a, E> {
 
     /// `node` stands in `NODE` from here on.
     pub(super) fn becomes(&mut self, node: &NodeFile) {
-        self.is.node = node.clone();
-        self.socket.becomes(self.is.clone());
+        if self.is.node != *node {
+            self.is.node = node.clone();
+            self.socket.becomes(self.is.clone());
+        }
     }
 
     /// A random number, never 0.

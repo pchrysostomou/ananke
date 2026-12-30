@@ -81,6 +81,11 @@ impl<E: Environment> Disk<E> {
             let actions = state.step(event);
             // What the step has read counts for its own writes. What it writes counts once it is done.
             let last = state.node().cloned();
+            // A start on the disk of another node or `[cluster]` writes nothing, and says who it is all
+            // the same.
+            if let (Some(wire), Some(node)) = (wire.as_deref_mut(), state.stands()) {
+                wire.becomes(&node);
+            }
             event = match self.perform(last, actions, wire.as_deref_mut()).await {
                 Next::Event(event) => event,
                 Next::Waits => match wire.as_deref_mut() {

@@ -9,7 +9,8 @@
 //! What each run has to show ([`Report::check`]):
 //! - No disk leaves a cluster that has a member and names this disk in its list, unless a person has given
 //!   that cluster up.
-//! - All members of a cluster have one list, and no node ends on its own disk.
+//! - All members of a cluster have one list, each is the node that its machine's file says, and no node ends
+//!   on its own disk.
 //! - No two clusters have two living members each. Only six disks are enough for two that share none.
 //! - With one machine for each number: a cluster has two living members at the end, and all three where
 //!   no disk was lost. Else that, or each first node says for whom it waits.
@@ -31,6 +32,7 @@ use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 
+use crate::identity::FOUNDING;
 use crate::raft::server_addr;
 use crate::ranges;
 
@@ -72,13 +74,39 @@ pub enum Mishap {
     /// The first member loses it directly behind that write. With two machines as node 1 it is away for
     /// longer than the others wait for a silent first node.
     AfterMember,
+    /// A machine loses it directly behind one of the founding's [`WRITES`], each seed behind another one.
+    AfterAWrite,
+    /// Behind one of the writes that come before the first member, a person corrects `[cluster]` in the
+    /// three files, one after another, and types `init` again.
+    Corrected,
+    /// In the same moment a person sees that nodes 2 and 3 have each other's number, corrects both files,
+    /// and types `init` again.
+    Exchanged,
 }
 
 impl Mishap {
     fn loses_a_disk(self) -> bool {
         matches!(self, Mishap::DiskLost | Mishap::WrongWord)
     }
+
+    /// Behind which of the founding's writes it comes, where the seed says that.
+    fn behind(self, seed: u64) -> Option<u64> {
+        match self {
+            Mishap::AfterAWrite => Some(seed % WRITES + 1),
+            Mishap::Corrected | Mishap::Exchanged => Some(seed % (WRITES - 3) + 1),
+            _ => None,
+        }
+    }
 }
+
+/// What a founding writes: at each node its place in the cluster, the list, the engine and `member`. The
+/// three `member` are the last ones, since the first of them needs all the others.
+const WRITES: u64 = 12;
+/// Within how many microseconds of the first write into an engine the power goes. The engine is whole
+/// after about a third of them, and the write of `NODE` behind it ends with the last.
+const MAKING: u64 = 14_000;
+/// The digest of `[cluster]` once a person has corrected it.
+const CORRECTED: u32 = 0x5c6d_7e8f;
 
 /// The foundings that a lost disk had drawn.
 type Gone = Arc<Mutex<BTreeSet<u64>>>;
@@ -97,6 +125,8 @@ pub struct Report {
     disks: BTreeMap<(usize, u32), Vec<Wrote>>,
     /// The disks that are there at the end.
     living: BTreeSet<(usize, u32)>,
+    /// Which node each machine's file says that it is, at the end.
+    nodes: Vec<u64>,
     ends: Vec<String>,
     /// The last word to each person who typed at a first node, with that machine.
     told: Vec<(usize, Option<Told>)>,
@@ -156,13 +186,27 @@ impl Report {
         for (disk, wrote) in &self.disks {
             for (at, (cluster, store, ..)) in wrote.iter().enumerate() {
                 let named = lists.get(cluster).is_some_and(|list| list.contains(store));
-                let stays = named && !self.given_up.contains(cluster);
+                // A person's word can take away who has the list alone, and never a member.
+                let member = wrote[at].2;
+                let stays = named && (member || !self.given_up.contains(cluster));
                 if stays && wrote[at..].iter().any(|(later, ..)| later != cluster) {
                     let which = format!("machine {} with cluster {cluster:x}", disk.0);
                     return Err(format!(
                         "a disk has left a cluster that has a member: {which}"
                     ));
                 }
+            }
+        }
+        for (disk, wrote) in &self.disks {
+            let last = wrote.last().filter(|_| self.living.contains(disk));
+            let Some((_, store, true, list)) = last else {
+                continue;
+            };
+            // The list has the stores of nodes 1, 2 and 3 in this order.
+            let of = list.iter().position(|listed| listed == store);
+            if of.is_none_or(|of| of as u64 + 1 != self.nodes[disk.0]) {
+                let which = format!("machine {} is node {}", disk.0, self.nodes[disk.0]);
+                return Err(format!("a member in another node's place: {which}"));
             }
         }
         if let Some(why) = self.ends.first() {
@@ -198,6 +242,8 @@ impl Report {
 
 struct Machine {
     config: ServerConfig,
+    /// The digest of the `[cluster]` in its file.
+    founding: u32,
     node: NodeId,
     disk: u32,
 }
@@ -226,6 +272,7 @@ fn machines(sim: &mut Sim, shape: Shape) -> Vec<Machine> {
         }
         Machine {
             config,
+            founding: FOUNDING,
             node: sim.add_node(),
             disk: 0,
         }
@@ -235,8 +282,55 @@ fn machines(sim: &mut Sim, shape: Shape) -> Vec<Machine> {
 
 fn start(sim: &Sim, machine: &Machine, rules: Variant) {
     let (env, config) = (sim.env(machine.node), machine.config.clone());
-    env.clone()
-        .spawn("node", crate::identity::founder(env, config, rules));
+    let founder = crate::identity::founder(env.clone(), config, machine.founding, rules);
+    env.spawn("node", founder);
+}
+
+/// Runs until `it` holds of a record, for [`LONGEST`] at most. The machine whose record that is.
+fn until(
+    sim: &mut Sim,
+    machines: &[Machine],
+    mut it: impl FnMut(usize, &TraceRecord) -> bool,
+) -> Option<usize> {
+    let (since, mut from) = (sim.now(), sim.trace_len());
+    while sim.now().duration_since(since) < Duration::from_secs(LONGEST) {
+        sim.run_for(Duration::from_micros(50));
+        let records = sim.trace_from(from);
+        from = sim.trace_len();
+        for record in &records {
+            let at = machines.iter().position(|m| Some(m.node) == record.node);
+            if let Some(at) = at.filter(|at| it(*at, record)) {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+/// Runs until the founding has done this many of its [`WRITES`], and into the making of an engine where
+/// the last of them is one. The machine that did it.
+fn behind(sim: &mut Sim, machines: &[Machine], writes: u64, within: u64) -> Option<usize> {
+    // Whoever has written `NODE` and has not begun its engine since.
+    let (mut left, mut open, mut engine) = (writes, BTreeSet::new(), false);
+    let which = until(sim, machines, |at, record| {
+        engine = match &record.event {
+            TraceEvent::NodeWritten { state, .. } => {
+                match *state {
+                    "member" => open.remove(&at),
+                    _ => open.insert(at),
+                };
+                false
+            }
+            TraceEvent::WalSynced { .. } if open.remove(&at) => true,
+            _ => return false,
+        };
+        left -= 1;
+        left == 0
+    });
+    if engine {
+        sim.run_for(Duration::from_micros(within));
+    }
+    which
 }
 
 /// Types `init` at the first node whose place is `to`, until it is a member or refuses for good. Where a
@@ -360,35 +454,21 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
     if shape == Shape::TwoFirsts && mishap == Mishap::AfterMember {
         down += Duration::from_secs(12);
     }
+    let within = draw.below(MAKING);
     let since = sim.now();
-    match mishap {
-        Mishap::AfterTheList | Mishap::AfterMember => {
-            let mut from = sim.trace_len();
-            'seen: while sim.now().duration_since(since) < Duration::from_secs(LONGEST) {
-                sim.run_for(Duration::from_micros(50));
-                let records = sim.trace_from(from);
-                from = sim.trace_len();
-                for record in &records {
-                    let TraceEvent::NodeWritten { state, known, .. } = &record.event else {
-                        continue;
-                    };
-                    let it = match mishap {
-                        Mishap::AfterMember => *state == "member",
-                        _ => {
-                            *state == "init"
-                                && known.len() == 3
-                                && record.node == Some(machines[0].node)
-                        }
-                    };
-                    if it {
-                        which = machines
-                            .iter()
-                            .position(|m| Some(m.node) == record.node)
-                            .expect("one");
-                        break 'seen;
-                    }
-                }
-            }
+    match (mishap, mishap.behind(seed)) {
+        (Mishap::AfterTheList | Mishap::AfterMember, _) => {
+            let it = |at: usize, record: &TraceRecord| match &record.event {
+                TraceEvent::NodeWritten { state, known, .. } => match mishap {
+                    Mishap::AfterMember => *state == "member",
+                    _ => *state == "init" && known.len() == 3 && at == 0,
+                },
+                _ => false,
+            };
+            which = until(&mut sim, &machines, it).unwrap_or(which);
+        }
+        (_, Some(writes)) => {
+            which = behind(&mut sim, &machines, writes, within).unwrap_or(which);
         }
         _ => sim.run_for(moment),
     }
@@ -401,6 +481,27 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
                     told.push((at, last));
                 }
             }
+        }
+        Mishap::Corrected => {
+            for at in 0..machines.len() {
+                sim.crash(machines[at].node);
+                sim.run_for(down);
+                machines[at].founding = CORRECTED;
+                start(&sim, &machines[at], rules);
+                if at == 0 {
+                    told.push((at, types(&sim, machines[at].config.listen, 100)));
+                }
+            }
+        }
+        Mishap::Exchanged => {
+            sim.crash(machines[1].node);
+            sim.crash(machines[2].node);
+            sim.run_for(down);
+            let (one, other) = machines.split_at_mut(2);
+            std::mem::swap(&mut one[1].config, &mut other[0].config);
+            start(&sim, &machines[1], rules);
+            start(&sim, &machines[2], rules);
+            told.push((0, types(&sim, machines[0].config.listen, 100)));
         }
         _ => {
             sim.crash(machines[which].node);
@@ -432,6 +533,7 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         mishap,
         disks: BTreeMap::new(),
         living: living.collect(),
+        nodes: machines.iter().map(|m| m.config.id.0).collect(),
         ends: Vec::new(),
         told: Vec::new(),
         orders: 0,
@@ -499,5 +601,72 @@ fn reads(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LISTED: [u64; 3] = [11, 12, 13];
+
+    /// Three machines, each with the cluster 5, the list, and then `member`.
+    fn founded() -> Report {
+        let wrote = |store| {
+            let joins = |list: &[u64]| (5, store, false, list.to_vec());
+            vec![
+                joins(&[store]),
+                joins(&LISTED),
+                (5, store, true, LISTED.to_vec()),
+            ]
+        };
+        let disks = |at: usize| ((at, 0), wrote(LISTED[at]));
+        Report {
+            seed: 0,
+            shape: Shape::Three,
+            mishap: Mishap::None,
+            disks: (0..3).map(disks).collect(),
+            living: (0..3).map(|at| (at, 0)).collect(),
+            nodes: vec![1, 2, 3],
+            ends: Vec::new(),
+            told: Vec::new(),
+            orders: 1,
+            given_up: BTreeSet::new(),
+            gone: BTreeSet::new(),
+        }
+    }
+
+    /// Once a person has given the cluster up, a disk with its list may go, and a member may not.
+    #[test]
+    fn a_word_moves_who_has_the_list_and_no_member() {
+        assert_eq!(founded().check(), Ok(()));
+        let left = "a disk has left a cluster that has a member: machine 2 with cluster 5";
+        for (member, gives_up, stays) in [
+            (false, false, true),
+            (false, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let mut report = founded();
+            report.shape = Shape::TwoFirsts;
+            report.given_up.extend(gives_up.then_some(5));
+            let wrote = report.disks.get_mut(&(2, 0)).expect("machine 2");
+            wrote.truncate(if member { 3 } else { 2 });
+            wrote.push((6, 23, false, vec![23]));
+            let goes = report.check().err();
+            assert_eq!(
+                goes.as_deref() == Some(left),
+                stays,
+                "{member}, {gives_up}: {goes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_member_is_the_node_that_its_file_says() {
+        let mut report = founded();
+        report.nodes = vec![1, 3, 2];
+        let other = "a member in another node's place: machine 1 is node 3";
+        assert_eq!(report.check(), Err(other.to_owned()));
     }
 }

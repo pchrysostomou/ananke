@@ -399,7 +399,7 @@ impl State {
         if own == Own::Foreign {
             return self.end(End::AnotherEngine);
         }
-        if (node.node, node.founding) != (self.is.node, self.is.founding) {
+        if !self.is_of(&node) {
             // It can only take a new order, and until then it writes nothing.
             self.whole = own == Own::Whole;
             let says = self.says("joining, of another file", "waits", Some(&node));

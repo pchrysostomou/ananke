@@ -1,11 +1,11 @@
 //! Every order of events of a founding, on [`State::step`] itself: what was ever said can be heard at
-//! any later time, a process can end between any two actions of a step, and a disk can be lost.
+//! any later time, a process can end between any two actions of a step, a disk can be lost, and a person
+//! can change the machines' files.
 //!
-//! Left out are time (the ten seconds have always gone by) and digests that differ. Where the question
-//! is whether something wrong can happen, the numbers of the questions are left out too, so an answer
-//! is as old as it likes. Where it is whether a founding ends, an answer is one to the open question
-//! ([`Scene::old`]). By an older one a node would go back to a cluster that the first node has left,
-//! and that cannot happen.
+//! Left out is time: the ten seconds have always gone by. Where the question is whether something wrong
+//! can happen, the numbers of the questions are left out too, so an answer is as old as it likes. Where it
+//! is whether a founding ends, an answer is one to the open question ([`Scene::old`]). By an older one a
+//! node would go back to a cluster that the first node has left, and that cannot happen.
 // D-309
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,9 +24,11 @@ enum Engine {
     Whole(u64),
 }
 
-/// One machine: its disk, and its process if one runs.
+/// One machine: its file, its disk, and its process if one runs.
 #[derive(Clone, Debug)]
 struct Machine {
+    /// Which node its file says that it is, and the digest of the `[cluster]` there.
+    is: (u64, u32),
     disk: Option<NodeFile>,
     engine: Engine,
     up: Option<State>,
@@ -47,6 +49,9 @@ struct World {
     said: BTreeSet<Said>,
     wipes: u8,
     lost: BTreeSet<u64>,
+    swaps: u8,
+    /// What a node has written that no node may write.
+    wrote: Option<&'static str>,
 }
 
 /// Which machines there are, by their nodes, and how much may happen.
@@ -56,6 +61,10 @@ struct Scene {
     orders: u8,
     draws: u64,
     wipes: u8,
+    /// How often two machines get each other's number.
+    swaps: u8,
+    /// Whether a person corrects `[cluster]`, in one file after another.
+    corrects: bool,
     variant: Variant,
     /// Whether an order can give up any cluster whose list somebody has, also one whose first node
     /// lives: then a person's word is wrong.
@@ -85,6 +94,7 @@ struct Seen {
 }
 
 const BLANK: Machine = Machine {
+    is: (0, 1),
     disk: None,
     engine: Engine::None,
     up: None,
@@ -99,6 +109,14 @@ fn store(machine: usize, drawn: u64) -> u64 {
     machine as u64 * 1000 + drawn * 2 + 1
 }
 
+/// What the wire carries of an answer: the list only beside a whole engine.
+fn wired(here: Here) -> Here {
+    Here {
+        list: here.list.filter(|_| here.has),
+        ..here
+    }
+}
+
 fn plain(mut node: NodeFile) -> NodeFile {
     node.run = Run::default();
     node.peers.values_mut().for_each(|p| p.run = Run::default());
@@ -107,11 +125,17 @@ fn plain(mut node: NodeFile) -> NodeFile {
 
 impl World {
     fn new(scene: &Scene) -> Self {
+        let blank = |node: &u64| Machine {
+            is: (*node, 1),
+            ..BLANK
+        };
         let mut world = Self {
-            machines: vec![BLANK; scene.nodes.len()],
+            machines: scene.nodes.iter().map(blank).collect(),
             said: BTreeSet::new(),
             wipes: scene.wipes,
             lost: BTreeSet::new(),
+            swaps: scene.swaps,
+            wrote: None,
         };
         for at in 0..scene.nodes.len() {
             world = world.starts(scene, at).remove(0);
@@ -146,8 +170,8 @@ impl World {
             Some(node) => NodeSays::Read(Read::Whole(node.clone())),
         };
         let is = Configured {
-            node: scene.nodes[at],
-            founding: 1,
+            node: machine.is.0,
+            founding: machine.is.1,
             three: [1, 2, 3],
         };
         let mut world = self.clone();
@@ -173,6 +197,14 @@ impl World {
             let machine = &mut next.machines[at];
             match action {
                 Action::Write(node) => {
+                    if (node.node, node.founding) != machine.is {
+                        next.wrote = Some("a node writes into the NODE of another one");
+                    }
+                    let last = machine.disk.as_ref();
+                    let last = last.filter(|last| last.standing == Standing::Member);
+                    if last.is_some_and(|last| last.cluster != node.cluster) {
+                        next.wrote = Some("a member goes to another cluster");
+                    }
                     if node.store == store(at, machine.drawn) {
                         if machine.drawn >= scene.draws {
                             return Vec::new();
@@ -187,6 +219,11 @@ impl World {
                     cut(&next);
                 }
                 Action::MakeEngine(store) => {
+                    // `Disk::make_engine` makes none where a whole one stands, and the process ends.
+                    if matches!(machine.engine, Engine::Whole(_)) {
+                        cut(&next);
+                        return worlds;
+                    }
                     machine.engine = Engine::Cut(*store);
                     cut(&next);
                     next.machines[at].engine = Engine::Whole(*store);
@@ -211,7 +248,7 @@ impl World {
             .node
             .as_ref()
             .map_or(Vec::new(), |n| n.gave_up.clone());
-        let says = (at, state.here(0), gave_up);
+        let says = (at, wired(state.here(0)), gave_up);
         next.said.insert(says.clone());
         next.machines[at].up = Some(state);
         if !scene.old {
@@ -232,7 +269,7 @@ impl World {
         let says = |(i, machine): (usize, &Machine)| {
             let state = machine.up.as_ref()?;
             let gave_up = state.node.as_ref().map(|n| n.gave_up.clone());
-            Some((i, state.here(0), gave_up.unwrap_or_default()))
+            Some((i, wired(state.here(0)), gave_up.unwrap_or_default()))
         };
         others.filter_map(says).collect()
     }
@@ -245,14 +282,16 @@ impl World {
                 let mut lost = self.clone();
                 lost.wipes -= 1;
                 lost.lost.insert(node.store);
-                let (drawn, orders) = (machine.drawn, machine.orders);
+                let (is, drawn, orders) = (machine.is, machine.drawn, machine.orders);
                 lost.machines[at] = Machine {
+                    is,
                     drawn,
                     orders,
                     ..BLANK
                 };
                 worlds.push(lost);
             }
+            worlds.extend(self.files(scene, at));
             let Some(state) = &machine.up else {
                 if machine.ended.is_none() {
                     worlds.extend(self.starts(scene, at));
@@ -263,7 +302,7 @@ impl World {
                 continue;
             }
             let mine = store(at, machine.drawn);
-            if scene.nodes[at] == 1 && machine.orders < scene.orders {
+            if machine.is.0 == 1 && machine.orders < scene.orders {
                 let mut world = self.clone();
                 world.machines[at].orders += 1;
                 for give_up in self.words(scene.gives_up) {
@@ -272,7 +311,7 @@ impl World {
                     worlds.extend(world.steps(scene, at, Event::Order(asked, mine)));
                 }
             }
-            let asker = state.node.as_ref().map_or(0, |node| node.cluster);
+            let asker = state.stands().map_or(0, |node| node.cluster);
             let answers = if scene.old { &self.said } else { &machine.open };
             for (from, here, gave_up) in answers {
                 if *from != at {
@@ -284,13 +323,49 @@ impl World {
                             ..here.clone()
                         },
                     );
-                    let fresh = if scene.nodes[at] == 1 { mine + 1 } else { mine };
+                    let fresh = if machine.is.0 == 1 { mine + 1 } else { mine };
                     let event = Event::Packet(format!("machine {from}"), here, fresh);
                     worlds.extend(self.steps(scene, at, event));
                 }
             }
         }
         worlds
+    }
+
+    /// A person changes the file of the machine `at`: once its `[cluster]`, or its number for that of a
+    /// machine before it. Each process of a changed file has to start again.
+    fn files(&self, scene: &Scene, at: usize) -> Vec<World> {
+        let mut worlds = Vec::new();
+        let runs = |at: usize| self.machines[at].ended.is_none();
+        if scene.corrects && self.machines[at].is.1 == 1 && runs(at) {
+            let mut world = self.clone();
+            world.machines[at].is.1 = 2;
+            world.machines[at].up = None;
+            worlds.push(world);
+        }
+        let with = (0..at).filter(|with| self.swaps > 0 && runs(at) && runs(*with));
+        for with in with.filter(|with| self.machines[*with].is != self.machines[at].is) {
+            let mut world = self.clone();
+            world.swaps -= 1;
+            for (one, other) in [(at, with), (with, at)] {
+                world.machines[one].is = self.machines[other].is;
+                world.machines[one].up = None;
+            }
+            worlds.push(world);
+        }
+        worlds
+    }
+
+    /// Whether the files are such that a founding has to end: all have one `[cluster]`, and where a
+    /// cluster has a member, each disk is the one of its machine's node.
+    fn settled(&self) -> bool {
+        let one = |m: &Machine| m.is.1 == self.machines[0].is.1;
+        let fits = |m: &Machine| (m.disk.iter()).all(|node| (node.node, node.founding) == m.is);
+        let member = |m: &Machine| (m.disk.iter()).any(|n| n.standing == Standing::Member);
+        let founded = self.machines.iter().any(member);
+        self.machines
+            .iter()
+            .all(|m| one(m) && (fits(m) || !founded))
     }
 
     /// What an order can say: nothing more, or which cluster is given up, of those with a list.
@@ -312,6 +387,9 @@ impl World {
     }
 
     fn fault(&self, scene: &Scene) -> Option<&'static str> {
+        if self.wrote.is_some() {
+            return self.wrote;
+        }
         let is = |m: &Machine| {
             m.disk
                 .as_ref()
@@ -342,10 +420,12 @@ impl World {
             return Some("two clusters had two members each");
         }
         for of in members.values() {
-            let nodes: BTreeSet<u64> = of
-                .iter()
-                .map(|(s, _)| scene.nodes[(s / 1000) as usize])
-                .collect();
+            // The node of each member, by its own list.
+            let node = |(store, list): &(u64, &List)| {
+                let mut of = list.iter().filter(|(_, listed)| *listed == store);
+                of.next().map(|(node, _)| *node)
+            };
+            let nodes: BTreeSet<u64> = of.iter().filter_map(node).collect();
             if nodes.len() < of.len() {
                 return Some("two stores of one node are members of one cluster");
             }
@@ -367,9 +447,10 @@ impl World {
     /// this help.
     fn has_a_way_on(&self, scene: &Scene, help: Help) -> bool {
         let mut world = self.clone();
-        (world.wipes, world.said) = (0, BTreeSet::new());
+        (world.wipes, world.swaps, world.said) = (0, 0, BTreeSet::new());
         let scene = Scene {
             draws: scene.draws + 2,
+            corrects: false,
             ..*scene
         };
         for at in 0..scene.nodes.len() {
@@ -380,7 +461,7 @@ impl World {
             }
         }
         let mut tried = vec![world.clone()];
-        let firsts = (0..scene.nodes.len()).filter(|at| scene.nodes[*at] == 1);
+        let firsts = (0..scene.nodes.len()).filter(|at| self.machines[*at].is.0 == 1);
         for at in firsts.filter(|_| help != Help::Nobody) {
             let mine = store(at, world.machines[at].drawn);
             for give_up in world.words(help == Help::GiveUp) {
@@ -430,11 +511,13 @@ fn explore(scene: Scene, help: Option<Help>) -> Seen {
                 return seen;
             }
             seen.left += usize::from(world.left());
-            let there: Vec<_> = world.machines.iter().map(|m| (&m.disk, m.engine)).collect();
-            let listed = (scene.nodes.iter().zip(&world.machines))
-                .any(|(node, m)| *node == 1 && m.disk.as_ref().is_some_and(|n| n.peers.len() == 3));
+            let there = world.machines.iter().map(|m| (m.is, &m.disk, m.engine));
+            let there: Vec<_> = there.collect();
+            let listed = (world.machines.iter())
+                .any(|m| m.is.0 == 1 && m.disk.as_ref().is_some_and(|n| n.peers.len() == 3));
             if let Some(help) = help
                 && (listed || help != Help::Nobody)
+                && world.settled()
                 && disks.insert(format!("{there:?}"))
                 && !world.has_a_way_on(&scene, help)
             {
@@ -454,6 +537,8 @@ fn scene(nodes: &'static [u64], orders: u8, draws: u64, wipes: u8, variant: Vari
         orders,
         draws,
         wipes,
+        swaps: 0,
+        corrects: false,
         variant,
         gives_up: false,
         old: true,
@@ -478,8 +563,8 @@ fn no_order_of_events_founds_two_clusters() {
     }
 }
 
-/// A person gives a cluster up whose first node lives. Then a member can be left alone, and still no
-/// two clusters have two members each, since the new founding needs both others of the old one.
+/// A person gives a cluster up whose first node lives. Then a member can be left alone. Still no member
+/// goes, and no two clusters have two members each, since the new founding needs both others of the old one.
 #[test]
 fn a_wrong_word_leaves_a_member_alone_and_founds_no_two_clusters() {
     let wrong = Scene {
@@ -505,6 +590,29 @@ fn every_founding_has_a_way_on() {
         let seen = explore(scene, Some(help));
         println!("{orders} orders, {wipes} disks lost, {help:?}: {seen:?}");
         assert_eq!((seen.fault, seen.stuck > 0), (None, stops), "{help:?}");
+        assert!(seen.worlds > 2_300, "{seen:?}");
+    }
+}
+
+/// A person corrects `[cluster]` in one file after another, or gives two machines each other's number. No
+/// node writes on the disk of another one, no cluster with a member loses a disk, and as long as there is no
+/// member, one more order founds a cluster. Where the number of the first node went to another disk, that
+/// order may have to give a cluster up.
+#[test]
+fn a_changed_file_moves_no_member_and_stops_no_founding() {
+    for (corrects, swaps, help) in [(true, 0, Help::Init), (false, 1, Help::GiveUp)] {
+        let scene = Scene {
+            corrects,
+            swaps,
+            ..scene(&[1, 2, 3], 1, 2, 0, Variant::Correct)
+        };
+        let seen = explore(scene, Some(help));
+        println!("[cluster] corrected {corrects}, numbers exchanged {swaps}: {seen:?}");
+        assert_eq!(
+            (seen.fault, seen.left, seen.stuck),
+            (None, 0, 0),
+            "{seen:?}"
+        );
         assert!(seen.worlds > 2_300, "{seen:?}");
     }
 }

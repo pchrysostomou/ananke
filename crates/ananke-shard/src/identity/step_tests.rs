@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use ananke_raft::store::{MarkerVariant, whole_mark};
 
 use super::super::file::Read;
-use super::super::founding::{Here, Packet, To};
+use super::super::founding::{Here, List, Packet, To};
 use super::super::{Peer, Run};
 use super::*;
 
 const STORE: u64 = 0x91ab_03c2_d4e5_f607;
 const OTHER: u64 = 0x77e0_a1b2_c3d4_e5f6;
+const CLUSTER: u64 = 0x5f3a_9c0d_11e2_b7a4;
 const IS: Configured = Configured {
     node: 3,
     founding: 0x1a2b_3c4d,
@@ -30,7 +31,7 @@ fn node(standing: Standing) -> NodeFile {
     };
     NodeFile {
         node: IS.node,
-        cluster: 0x5f3a_9c0d_11e2_b7a4,
+        cluster: CLUSTER,
         store: STORE,
         count: 2,
         run,
@@ -378,4 +379,226 @@ fn an_answer_counts_for_the_open_question_alone() {
 fn a_node_beyond_the_three_founds_with_nobody() {
     let [_, goes] = hears(4, 8);
     assert_eq!(goes, NOTHING, "node 4 goes to a founding of the three");
+}
+
+/// Node 1, the first of the three.
+const FIRST: Configured = Configured { node: 1, ..IS };
+
+fn list() -> List {
+    List::from([(1, 11), (2, 12), (3, STORE)])
+}
+
+/// The `NODE` of node `id` that joins `CLUSTER`, with the list or without it.
+fn joined(id: u64, listed: bool) -> NodeFile {
+    let peer = |(of, store): (&u64, &u64)| {
+        let peer = Peer {
+            count: 1,
+            store: *store,
+            run: Run::default(),
+            at: "-".to_owned(),
+        };
+        (*of, peer)
+    };
+    let known = list();
+    let known = known.iter().filter(|(of, _)| listed || **of == id);
+    NodeFile {
+        node: id,
+        store: list()[&id],
+        peers: known.map(peer).collect(),
+        ..node(Standing::Joining(Order::Init))
+    }
+}
+
+/// The packet in which node `id` of that cluster answers the question 8.
+fn says(id: u64, listed: bool) -> Here {
+    Here {
+        node: id,
+        store: list()[&id],
+        cluster: CLUSTER,
+        member: false,
+        founding: IS.founding,
+        list: listed.then(list),
+        has: listed,
+        given_up: false,
+    }
+}
+
+fn answer(here: Here) -> Event {
+    Event::Packet("10.0.0.1:7000".to_owned(), Packet::Here(8, here), 9)
+}
+
+/// The node of this configuration on this disk, where it waits and has asked the question 8.
+fn waiting(is: Configured, node: NodeFile, engine: EngineSays) -> State {
+    let mut state = State::new(is, 7, Variant::Correct);
+    state.step(Event::Start);
+    state.step(Event::Found(there(Some(node), engine)));
+    if matches!(state.at, At::Doing(..)) {
+        state.step(Event::Done);
+    }
+    state.step(Event::Second(8));
+    state
+}
+
+/// A start that was cut off behind the engine and before the list finds the engine whole. The list comes
+/// again, and no other engine is made: `Disk::make_engine` makes none over a whole one, and that would end
+/// this node at each start.
+// D-309
+#[test]
+fn a_node_that_has_its_engine_takes_the_list_and_makes_no_other() {
+    let hears = |engine| {
+        let mut state = waiting(IS, joined(3, false), engine);
+        let actions = state.step(answer(says(1, true)));
+        state.step(Event::Done);
+        (actions, state.here(0).has)
+    };
+    let (makes, has) = hears(EngineSays::default());
+    let both = matches!(makes[..], [Action::MakeEngine(STORE), Action::Write(_)]);
+    assert!(both && has, "{makes:?}");
+    let (writes, has) = hears(whole(STORE));
+    let list = matches!(&writes[..], [Action::Write(node)] if node.peers.len() == 3);
+    assert!(list && has, "{writes:?}");
+}
+
+/// `NODE` is another node's, or of another `[cluster]`. Its node writes nothing and runs nothing, though the
+/// list and a member's word would make its own node a member.
+// D-309
+#[test]
+fn a_node_on_the_disk_of_another_one_writes_nothing() {
+    let hears = |began: NodeFile| {
+        let engine = whole(began.store);
+        let member = Here {
+            member: true,
+            ..says(1, true)
+        };
+        waiting(IS, began, engine).step(answer(member))
+    };
+    let mut corrected = joined(3, true);
+    corrected.founding = 5;
+    for began in [joined(2, true), corrected] {
+        assert_eq!(hears(began.clone()), NOTHING, "{began:?}");
+    }
+    let runs = hears(joined(3, true));
+    let runs = matches!(runs[..], [Action::Write(_), Action::Run(Some(STORE))]);
+    assert!(runs, "its own disk");
+}
+
+/// What a node says of a `NODE` that is another node's, or of another `[cluster]`: nothing of one without a
+/// list, or whose engine is not whole, so that an order is taken once all files are right. A list with its
+/// engine binds, under the number that the node has now.
+// D-309
+#[test]
+fn a_list_binds_on_the_disk_of_another_node_too() {
+    let corrected = Configured { founding: 5, ..IS };
+    for (is, began) in [(corrected, 3), (IS, 2)] {
+        let stands = |listed, engine| waiting(is, joined(began, listed), engine).here(0);
+        let blank = Here {
+            store: 0,
+            cluster: 0,
+            founding: is.founding,
+            ..says(3, false)
+        };
+        let whole = whole(list()[&began]);
+        assert_eq!(stands(false, whole.clone()), blank);
+        assert_eq!(stands(false, EngineSays::default()), blank);
+        assert_eq!(stands(true, EngineSays::default()), blank);
+        let bound = Here {
+            store: list()[&began],
+            ..says(3, true)
+        };
+        assert_eq!(stands(true, whole), bound);
+    }
+}
+
+/// First counts who has its list by the stores that stand on it. The disk of node 2 in the machine of
+/// node 3 does not speak for node 3.
+// D-309
+#[test]
+fn a_list_counts_for_the_store_that_stands_on_it() {
+    let hears = |third: Here| {
+        let mut state = waiting(FIRST, joined(1, true), whole(11));
+        assert_eq!(state.step(answer(says(2, true))), NOTHING);
+        state.step(answer(third))
+    };
+    let another = Here {
+        node: 3,
+        ..says(2, true)
+    };
+    assert_eq!(hears(another), NOTHING);
+    let founded = hears(says(3, true));
+    let founded = matches!(founded[..], [Action::Write(_), Action::Run(Some(11))]);
+    assert!(founded, "both others have the list");
+}
+
+/// An order is refused while an older founding of first's own is without a list. That one goes on as it
+/// was: first says for whom it waits, and a node that was heard with the order, in another cluster, does
+/// not get into the list.
+// D-309
+#[test]
+fn a_refused_order_leaves_the_older_founding_as_it_was() {
+    let mut state = waiting(FIRST, joined(1, false), EngineSays::default());
+    let asked = Asked {
+        order: Order::Init,
+        give_up: None,
+    };
+    assert_eq!(state.step(Event::Order(asked, 40)), NOTHING);
+    let waits = |state: &mut State| state.step(Event::Second(8)).pop();
+    assert_eq!(waits(&mut state), Some(Action::Tell(Told::Waits(2, 3))));
+    let elsewhere = Here {
+        cluster: 5,
+        ..says(2, true)
+    };
+    assert_eq!(state.step(answer(elsewhere)), NOTHING);
+    let refused = state.step(answer(says(3, false)));
+    assert_eq!(refused, [Action::Tell(Told::Held(2, 5))]);
+    assert_eq!(waits(&mut state), Some(Action::Tell(Told::Waits(2, 3))));
+    assert_eq!(state.step(answer(says(3, false))), NOTHING);
+    assert_eq!(waits(&mut state), Some(Action::Tell(Told::Waits(2, 0))));
+    let written = state.step(answer(says(2, false)));
+    let listed = |node: &NodeFile| node.peers.len() == 3;
+    let list =
+        matches!(&written[..], [Action::Write(node), Action::MakeEngine(11)] if listed(node));
+    assert!(list, "both have joined: {written:?}");
+}
+
+/// An order gives up the founding that this disk drew. The list on the disk of node 2 is another first
+/// node's: with that disk in the machine of node 1, only a person's word takes it out of that founding.
+/// Without that word it goes on with nothing, and says no more.
+// D-309
+#[test]
+fn an_order_gives_up_what_this_disk_drew_and_nothing_else() {
+    let orders = |began: NodeFile, give_up| {
+        let engine = whole(began.store);
+        let mut state = waiting(FIRST, began, engine);
+        let asked = Asked {
+            order: Order::Init,
+            give_up,
+        };
+        assert_eq!(state.step(Event::Order(asked, 40)), NOTHING);
+        state.step(Event::Second(8));
+        let blank = |id| Here {
+            store: 0,
+            cluster: 0,
+            ..says(id, false)
+        };
+        assert_eq!(state.step(answer(blank(2))), NOTHING);
+        let does = state.step(answer(blank(3)));
+        if matches!(does[..], [Action::Tell(_)]) {
+            assert_eq!(state.step(Event::Second(8)), NOTHING);
+        }
+        does
+    };
+    let refused = orders(joined(2, true), None);
+    assert_eq!(refused, [Action::Tell(Told::Held(1, CLUSTER))]);
+    let founds = |actions: &[Action]| match actions {
+        [Action::RemoveEngine(_), Action::Write(node), ..] => {
+            node.node == 1 && node.gave_up == [CLUSTER]
+        }
+        _ => false,
+    };
+    for actions in [
+        orders(joined(2, true), Some(CLUSTER)),
+        orders(joined(1, true), None),
+    ] {
+        assert!(founds(&actions), "{actions:?}");
+    }
 }

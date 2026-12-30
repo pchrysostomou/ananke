@@ -111,15 +111,21 @@ pub async fn process<E: Environment>(env: E, config: ServerConfig, variant: Vari
 }
 
 /// [`process`] of a node that hears the others and its operator while it waits, so three of them can
-/// found a cluster. What it hears before its server has the address again is lost.
+/// found a cluster. Its file's `[cluster]` has the digest `founding`. What it hears before its server has
+/// the address again is lost.
 // D-309
-pub async fn founder<E: Environment>(env: E, config: ServerConfig, variant: Variant) {
+pub async fn founder<E: Environment>(
+    env: E,
+    config: ServerConfig,
+    founding: u32,
+    variant: Variant,
+) {
     let is = Configured {
         node: config.id.0,
-        founding: FOUNDING,
+        founding,
         three: [1, 2, 3],
     };
-    let blank = Wire::<E>::blank(is.node, FOUNDING);
+    let blank = Wire::<E>::blank(is.node, founding);
     let (Ok(who), Ok(sock)) = (
         Identity::new(&config, blank, variant),
         env.net().bind(config.listen).await,

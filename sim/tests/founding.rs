@@ -80,8 +80,22 @@ fn more_machines_than_numbers_found_no_two_clusters() {
     assert!(why.is_some_and(|why| why.contains("a disk has left a cluster that has a member")));
 }
 
+/// A person corrects the files in the middle of a founding, and types `init` again. With another
+/// `[cluster]` the old founding does not go on, so each run needs that second order.
 #[test]
-fn a_crash_behind_the_list_or_behind_member_stops_no_founding() {
+fn files_that_a_person_corrects_stop_no_founding() {
+    for mishap in [Mishap::Corrected, Mishap::Exchanged] {
+        let reports = right(Shape::Three, mishap);
+        let orders = reports.iter().map(|r| r.orders);
+        println!("{mishap:?}: {} orders taken", orders.clone().sum::<usize>());
+        let again = mishap != Mishap::Corrected || orders.min() > Some(1);
+        assert!(again, "a founding went on under another `[cluster]`");
+    }
+}
+
+#[test]
+fn a_crash_behind_any_write_stops_no_founding() {
+    let _ = right(Shape::Three, Mishap::AfterAWrite);
     let _ = right(Shape::Three, Mishap::AfterTheList);
     let _ = right(Shape::Three, Mishap::AfterMember);
     let all = seeds().min(BROKEN);

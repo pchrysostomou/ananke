@@ -14,9 +14,14 @@
 //! | W4' | the others | one of the others is a member with this same list | `member` |
 //!
 //! Without the list one of the others may go to another cluster, always with a new store. With it, it
-//! leaves only on first's word that the cluster is given up, and first says that of no cluster that it
-//! is a member of. So the three disks of a cluster that has a member stay with it, and two clusters
-//! that each have a member have no disk in common, however many machines run as one of the three.
+//! leaves only on the word of a first node that the cluster is given up. A first node says that of a
+//! cluster that it drew and has left, which it never does once it is a member, and of one that a person
+//! has given up ([`Asked::give_up`]). So the three disks of a cluster that has a member stay with it as
+//! long as nobody gives it up, however many machines run as one of the three. A member never leaves.
+//!
+//! A `NODE` that is another node's, or of another `[cluster]` than the file has, waits for a new founding,
+//! and until then its node writes nothing. Without a list it is as good as blank to the others, so once
+//! the files are right an order is taken. With the list and a whole engine it is held like any other.
 //!
 //! What an answer says stays true, so a late or a doubled one does no harm. It counts only for the
 //! question that is open.
@@ -64,6 +69,14 @@ pub struct Here {
     pub has: bool,
     /// Whether it has given up the cluster that the question names.
     pub given_up: bool,
+}
+
+impl Here {
+    /// Whether the store that `list` has for this node says that it has this same list.
+    fn has_it(&self, list: &List) -> bool {
+        let listed = list.get(&self.node) == Some(&self.store);
+        listed && self.has && self.list.as_ref() == Some(list)
+    }
 }
 
 /// What nodes tell each other about who they are.
@@ -125,19 +138,45 @@ impl State {
         self.is.three.into_iter().map(of).collect()
     }
 
+    /// Whether `node` is of this node, and of the configuration that it has now.
+    pub(super) fn is_of(&self, node: &NodeFile) -> bool {
+        (node.node, node.founding) == (self.is.node, self.is.founding)
+    }
+
+    /// The list that binds this node to its cluster. That of another node, or of another `[cluster]`, does
+    /// so only beside a whole engine: before it has that one, no node tells of a list.
+    fn bound(&self, node: &NodeFile) -> Option<List> {
+        let list = self.list(node);
+        list.filter(|_| self.is_of(node) || self.whole)
+    }
+
+    /// `NODE` as the others know it, under the number that this node has now. One of another node, or of
+    /// another `[cluster]`, counts only with a list that binds.
+    pub(super) fn stands(&self) -> Option<NodeFile> {
+        let node = self.node.as_ref();
+        let node = node.filter(|node| self.is_of(node) || self.bound(node).is_some())?;
+        Some(NodeFile {
+            node: self.is.node,
+            ..node.clone()
+        })
+    }
+
     /// What this node says to a question that names `asker`.
     pub(super) fn here(&self, asker: u64) -> Here {
-        let node = self.node.as_ref();
+        let node = self.stands();
+        let node = node.as_ref();
+        let whole = self.whole || self.variant == Variant::MemberFirst;
         let list = node.and_then(|node| self.list(node));
+        let gave_up = self.node.as_ref().map(|node| &node.gave_up);
         Here {
             node: self.is.node,
             store: node.map_or(0, |node| node.store),
             cluster: node.map_or(0, |node| node.cluster),
             member: node.is_some_and(|node| node.standing == Standing::Member),
             founding: node.map_or(self.is.founding, |node| node.founding),
-            has: list.is_some() && (self.whole || self.variant == Variant::MemberFirst),
+            has: list.is_some() && whole,
             list,
-            given_up: node.is_some_and(|node| node.gave_up.contains(&asker)),
+            given_up: gave_up.is_some_and(|gave_up| gave_up.contains(&asker)),
         }
     }
 
@@ -162,27 +201,35 @@ impl State {
 
     /// Each second a node that is not a member asks the others, while it has something to found.
     pub(super) fn second(&mut self, fresh: u64) -> Vec<Action> {
-        let cluster = self.node.as_ref().map_or(0, |node| node.cluster);
-        if cluster == 0 && self.order.is_none() {
+        let first = self.first() == self.is.node;
+        // Without an order, first goes on only with a founding of the file that it has now.
+        let goes_on = |node: &NodeFile| !first || self.is_of(node);
+        if self.order.is_none() && !self.node.as_ref().is_some_and(goes_on) {
             return Vec::new();
         }
+        let cluster = self.node.as_ref().map_or(0, |node| node.cluster);
         self.silent = self.silent.saturating_add(1);
         let question = *self.question.get_or_insert(fresh);
         let ask = |node| Action::Send(To::Node(node), Packet::Ask(question, cluster));
         let mut actions: Vec<Action> = self.others().map(ask).collect();
-        if self.first() == self.is.node {
+        if first {
             actions.push(Action::Tell(self.waits()));
         }
         actions
     }
 
-    /// For whom first waits: for the answer of each, and once it has the list for theirs.
+    /// For whom first waits: with an order for the answer of each, then for each to join its cluster,
+    /// and once it has the list for theirs.
     fn waits(&self) -> Told {
-        let list = self.node.as_ref().and_then(|node| self.list(node));
-        let list = list.filter(|_| self.order.is_none());
-        let done = |node: &u64| {
-            let here = self.heard.get(node);
-            here.is_some_and(|here| list.is_none() || (here.has && here.list == list))
+        let node = self.node.as_ref().filter(|_| self.order.is_none());
+        let list = node.and_then(|node| self.list(node));
+        let done = |other: &u64| {
+            let here = self.heard.get(other);
+            here.is_some_and(|here| match (&list, node) {
+                (Some(list), _) => here.has_it(list),
+                (None, Some(node)) => here.cluster == node.cluster,
+                (None, None) => true,
+            })
         };
         let mut silent = self.others().filter(|node| !done(node));
         Told::Waits(silent.next().unwrap_or(0), silent.next().unwrap_or(0))
@@ -221,14 +268,18 @@ impl State {
         let Some(node) = self.node.clone() else {
             return self.goes(at, &here, fresh);
         };
-        let list = self.list(&node);
+        // A member's server runs. No word takes it out of its cluster.
+        if node.standing == Standing::Member {
+            return Vec::new();
+        }
+        let list = self.bound(&node);
         if self.is.node != self.first() {
             return self.other(at, node, list, &here, fresh);
         }
-        if here.cluster != node.cluster || node.founding != self.is.founding {
+        if here.cluster != node.cluster || !self.is_of(&node) {
             // The word that it should ask can be lost, so each answer of one that has not come yet gets
             // it again, until the list is written.
-            let calls = list.is_none() && node.founding == self.is.founding && !here.member;
+            let calls = list.is_none() && self.is_of(&node) && !here.member;
             let found = Action::Send(To::Place(at.to_owned()), Packet::Found);
             return Vec::from_iter(calls.then_some(found));
         }
@@ -249,8 +300,7 @@ impl State {
             actions.extend(makes.then_some(Action::MakeEngine(store)));
             return self.does(next, makes, actions);
         };
-        let same = |here: &&Here| here.has && here.list.as_ref() == Some(&list);
-        let all = others.iter().filter(|here| same(here)).count() == 2;
+        let all = others.iter().all(|here| here.has_it(&list)) && others.len() == 2;
         if all || self.variant == Variant::MemberBeforeAllHaveTheList {
             return self.founded(node);
         }
@@ -266,16 +316,22 @@ impl State {
             return Vec::new();
         }
         self.order = None;
+        // These answers were for the order. If it is refused, an older founding goes on, and one that has
+        // not joined that one must not stand in its list.
+        let heard = std::mem::take(&mut self.heard);
         let mut gave_up = self.node.as_ref().map_or(Vec::new(), |n| n.gave_up.clone());
-        let mine = self
-            .node
-            .as_ref()
-            .map(|node| (node.cluster, self.list(node)));
         gave_up.extend(give_up.filter(|cluster| !gave_up.contains(cluster)));
-        if let Some((cluster, Some(_))) = mine {
-            gave_up.push(cluster);
+        let listed = self.node.as_ref().filter(|node| self.bound(node).is_some());
+        let mut held = None;
+        if let Some(node) = listed.filter(|node| !gave_up.contains(&node.cluster)) {
+            // It gives up what this disk drew. The list on the disk of another node is another first's.
+            if node.node == self.is.node {
+                gave_up.push(node.cluster);
+            } else {
+                held = Some(Told::Held(self.is.node, node.cluster));
+            }
         }
-        let refused = self.heard.values().find_map(|here| match here {
+        let refused = heard.values().find_map(|here| match here {
             here if here.member => Some(Told::Member(here.node, here.cluster)),
             here if here.founding != self.is.founding && here.list.is_none() => {
                 Some(Told::OtherFounding(here.node))
@@ -285,6 +341,7 @@ impl State {
             }
             _ => None,
         });
+        let refused = refused.or(held);
         let refused = refused.or((gave_up.len() > GIVEN_UP).then_some(Told::TooMany));
         if let Some(why) = refused {
             return vec![Action::Tell(why)];
@@ -325,7 +382,7 @@ impl State {
             self.silent = 0;
         }
         match list {
-            _ if node.founding != self.is.founding => Vec::new(),
+            _ if !self.is_of(&node) => Vec::new(),
             // W4'
             Some(list) if here.member && here.list.as_ref() == Some(&list) => self.founded(node),
             // W3'
@@ -339,11 +396,13 @@ impl State {
                 for (id, store) in told {
                     next.peers.entry(id).or_insert_with(|| peer(store, ""));
                 }
-                let makes = self.variant != Variant::MemberFirst;
+                // A start that was cut off behind its engine has a whole one, and makes no other.
+                let makes = self.variant != Variant::MemberFirst && !self.whole;
+                let whole = makes || self.whole;
                 let mut actions = Vec::new();
                 actions.extend(makes.then_some(Action::MakeEngine(next.store)));
                 actions.push(Action::Write(next.clone()));
-                self.does(next, makes, actions)
+                self.does(next, whole, actions)
             }
             _ => Vec::new(),
         }

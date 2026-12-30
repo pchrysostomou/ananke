@@ -393,7 +393,8 @@ impl Stage {
                 let made = crate::identity::found(inner.clone(), &config).await;
                 made.unwrap_or_else(|why| panic!("node {id} is not founded: {why}"));
             }
-            crate::identity::founder(inner, config, rules).await;
+            let founding = crate::identity::FOUNDING;
+            crate::identity::founder(inner, config, founding, rules).await;
         });
     }
 
