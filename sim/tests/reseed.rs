@@ -54,6 +54,7 @@ use std::time::Duration;
 
 use ananke_env::{RecoveredAs, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
+use ananke_shard::identity::Variant as Rules;
 use ananke_shard::invariants::{self, Judged};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::far_behind::{self, Order};
@@ -1167,6 +1168,46 @@ fn a_crash_inside_a_reseed_leaves_no_replica_without_its_mark() {
     assert!(
         inside > cleared && cleared > 0,
         "the crashes no longer fall inside the re-seed, or none of them stands alone"
+    );
+}
+
+/// The same crash at three nodes that know who they are (ananke#43). Their engines had the first state
+/// before a server opened them, so none of them founds, and what the re-seed builds is marked with the
+/// store's number. A re-seed that was cut off before that mark is done again by the next start. The
+/// pair takes it for an engine that is gone, and its node ends at each start.
+// D-306
+#[test]
+fn a_reseed_that_was_cut_off_is_no_engine_that_is_gone() {
+    let runs = sweep(HIGH_RATE_SHARE, |seed| {
+        let [right, broken] = [Rules::Correct, Rules::NoMarkerIsGone].map(|rules| {
+            let node = NodeVariants::correct();
+            reseed_cut_short::run_as(seed, Crash::of(seed), node, Some(rules))
+        });
+        let as_it_should = match right.ended() {
+            Some(why) => Err(format!("seed {seed}: the right node ended: {why}")),
+            None => right.check(),
+        };
+        let gone = broken.ended().is_some_and(|why| why.contains("is gone"));
+        (as_it_should, right.whole, gone, broken.check().is_err())
+    });
+    let verdicts: Vec<Result<(), String>> = runs.iter().map(|(v, ..)| v.clone()).collect();
+    let cut = runs.iter().filter(|(_, whole, ..)| !whole).count();
+    let gone = runs.iter().filter(|(_, _, gone, _)| *gone).count();
+    println!(
+        "reseed cut short, nodes with a name: {cut} of {HIGH_RATE_SHARE} crashes came before the \
+         mark, and the pair ended on {gone} of them"
+    );
+    verdict(&verdicts).expect("a node with a name does the re-seed again");
+    for (_, whole, gone, caught) in &runs {
+        assert_eq!(
+            (*gone, *caught),
+            (!whole, !whole),
+            "the pair ends where no mark is"
+        );
+    }
+    assert!(
+        2 * cut > runs.len(),
+        "the crashes no longer fall inside the re-seed"
     );
 }
 

@@ -272,7 +272,11 @@ impl<E: Environment> Disk<E> {
 
     /// Makes the engine of `store` in a directory that is not there or empty: the format's record,
     /// the mark that it is being made, what it begins with, and last the whole mark.
-    async fn make_engine(&self, store: u64) -> io::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// The filesystem's and the engine's.
+    pub async fn make_engine(&self, store: u64) -> io::Result<()> {
         let (env, dir) = (&self.env, &self.engine.dir);
         match check_format(env, dir).await? {
             Verdict::Fresh(fresh) => {

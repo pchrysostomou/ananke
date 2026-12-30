@@ -40,12 +40,14 @@ use std::time::Duration;
 use ananke_env::sim::{Sim, TraceRecord};
 use ananke_env::{Environment, FileSystem, Instant, NodeId, RecoveredAs, TraceEvent};
 use ananke_raft::core::Variants;
-use ananke_raft::store::{Marker, marker_path};
+use ananke_raft::store::{Marker, mark_store_lost, marker_path};
+use ananke_shard::identity::Variant;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_shard::{UNFINISHED_RESEED, generation_dir, generation_of};
 
+use crate::identity::{found, process, store};
 use crate::ranges::{DIR, FIRST_RANGE, HOSTED, RANGES};
-use crate::reseed::{BEFORE, DOWN, GONE, SERVERS, VICTIM, config, spawn, writer};
+use crate::reseed::{BEFORE, DOWN, GONE, SERVERS, VICTIM, config, server_config, spawn, writer};
 
 /// How long the three servers run after the victim's start: longer than the re-seed and the
 /// streams that fill its replicas take.
@@ -142,6 +144,21 @@ impl CutShort {
             .collect()
     }
 
+    /// Why the look of a start ended the victim's process, the last time that it did.
+    // D-306
+    #[must_use]
+    pub fn ended(&self) -> Option<&str> {
+        self.records.iter().rev().find_map(|r| match &r.event {
+            TraceEvent::NodeIs {
+                node: VICTIM,
+                found,
+                does: "ends",
+                ..
+            } => Some(found.as_str()),
+            _ => None,
+        })
+    }
+
     /// The run's verdict (the module's head).
     ///
     /// # Errors
@@ -227,17 +244,57 @@ impl CutShort {
     }
 }
 
+/// How long the nodes of [`run_as`] have to make their disks.
+// D-306
+const FOUNDED: Duration = Duration::from_secs(2);
+
 /// Runs `seed` with the victim crashed as `crash` says.
 #[must_use]
 pub fn run(seed: u64, crash: Crash, node_variants: NodeVariants) -> CutShort {
+    run_as(seed, crash, node_variants, None)
+}
+
+/// [`run`], where `identity` says by which rules the nodes know who they are (ananke#43). Their disks
+/// are made before the first of them starts, and each start looks at its own.
+// D-306
+#[must_use]
+pub fn run_as(
+    seed: u64,
+    crash: Crash,
+    node_variants: NodeVariants,
+    identity: Option<Variant>,
+) -> CutShort {
     let variants = Variants::default();
     let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..SERVERS as usize).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let committed: Arc<Mutex<u64>> = Arc::default();
+    let spawn = |sim: &Sim, at: NodeId, id: u64, loses: bool| {
+        let Some(rules) = identity else {
+            return spawn(sim, at, id, variants, node_variants, loses);
+        };
+        let (env, config) = (sim.env(at), server_config(id, variants, node_variants));
+        env.clone().spawn("node", async move {
+            let lost = "the scenario lost this node's store";
+            if loses && mark_store_lost(&env, Path::new(DIR), lost).await.is_err() {
+                return;
+            }
+            process(env, config, rules).await;
+        });
+    };
+    if identity.is_some() {
+        for id in 1..=SERVERS {
+            let env = sim.env(nodes[id as usize - 1]);
+            let config = server_config(id, variants, node_variants);
+            env.clone().spawn("found", async move {
+                found(env, &config).await.expect("the disk takes it");
+            });
+        }
+        sim.run_for(FOUNDED);
+    }
+    let marked = Marker::Whole(identity.map(|_| store(VICTIM)));
     for id in 1..=SERVERS {
-        let at = nodes[id as usize - 1];
-        spawn(&sim, at, id, variants, node_variants, false);
+        spawn(&sim, nodes[id as usize - 1], id, false);
     }
     for i in 0..RANGES {
         let env = sim.env(client);
@@ -250,12 +307,12 @@ pub fn run(seed: u64, crash: Crash, node_variants: NodeVariants) -> CutShort {
     sim.crash(at);
     sim.run_for(GONE);
     sim.restart(at);
-    spawn(&sim, at, VICTIM, variants, node_variants, true);
+    spawn(&sim, at, VICTIM, true);
     let refused = refusal(&mut sim);
     sim.run_until((refused + crash.after).max(sim.now()));
     sim.crash(at);
     let marker = marker_on_disk(&sim, at, 1);
-    let whole = marker == Marker::Whole(None);
+    let whole = marker == marked;
     let torn = match marker {
         Marker::Lost(why) => Some(why),
         Marker::Whole(_) | Marker::Absent | Marker::Later(_) => None,
@@ -264,7 +321,7 @@ pub fn run(seed: u64, crash: Crash, node_variants: NodeVariants) -> CutShort {
     sim.restart(at);
     let start = sim.trace_len();
     let cleared = crash.cleared && clear(&mut sim, at);
-    spawn(&sim, at, VICTIM, variants, node_variants, false);
+    spawn(&sim, at, VICTIM, false);
     sim.run_for(TOGETHER);
     let alone = sim.trace_len();
     sim.crash(nodes[0]);
@@ -294,8 +351,7 @@ pub fn run(seed: u64, crash: Crash, node_variants: NodeVariants) -> CutShort {
         starved,
         votes,
         elected,
-        whole_at_the_end: newest
-            .is_some_and(|newest| marker_on_disk(&sim, at, newest) == Marker::Whole(None)),
+        whole_at_the_end: newest.is_some_and(|newest| marker_on_disk(&sim, at, newest) == marked),
         records,
     }
 }
