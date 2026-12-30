@@ -13,7 +13,7 @@
 //! order of events. [`mod@disk`] looks for it, and does what it says.
 //!
 //! A server goes by it only where [`ServerConfig::identity`](crate::server::ServerConfig::identity)
-//! is set, and nothing sets it yet but tests.
+//! is set. The program sets it for each node (D-310), and most scenarios of the simulator do not.
 //!
 //! On the wire [`mod@head`] stands in front of each packet and says who sends it and which store it is
 //! for, and [`mod@named`] is the socket that writes and checks it. [`run`] starts a server so.

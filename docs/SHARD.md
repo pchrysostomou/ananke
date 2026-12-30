@@ -262,8 +262,9 @@ Two rare states need more than an order. In the first, two disks have the lists 
 first nodes are both gone, and an order gives up one. In the second, a node became a member of C after it
 had answered the order that gave C up, and the third node has left C. **Look at the other two nodes of
 each list before you touch a disk.** As long as one of them still has that list, the disk stays where it
-is: with the file that it had then it goes on in that cluster, which can have served clients. Only where
-no other node has the list any more is the disk's data directory moved away. Delete nothing.
+is. With the file that it had then it goes on in that cluster as soon as one of the two is a member or its
+first node is there, and that cluster can have served clients. Only where no other node has the list any
+more is the disk's data directory moved away. Delete nothing.
 
 **A node that joins.** It starts with no ranges and knows range 0's addresses. It is
 added by an operator's `AddNode`, a write to range 0 (Q8); the rebalancer then moves

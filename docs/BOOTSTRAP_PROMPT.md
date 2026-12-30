@@ -100,6 +100,17 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-30, the nodes of the program know who they are (D-305, D-306, D-308 to D-310).**
+A node on an empty disk waits. Before, it founded anew, and an acknowledged write could be
+lost (#43). A person types `ananke-server init` at the smallest of the three, one list
+names the three stores, and before a node is a member it votes for nobody, holds no range
+and answers no client. Each packet says from which cluster, node and store it comes and
+for which it is, and a node drops what is not for it. What a node finds in its directory
+decides what its start does, and each other state has an exit code and words for it. A
+node whose disk is lost does not come back under its number yet. That is next in #459,
+with the client's own word for its cluster, and then come tests of real processes from
+outside.
+
 **2026-12-30, a program runs a node with ranges (D-298 to D-300, D-302).** It is
 `ananke-server node --config FILE`, with `ananke-client` for the shell. It is to try, on one
 machine or in a trusted network, and not for real data. docs/RUNNING.md starts three nodes by
@@ -108,9 +119,7 @@ hand, kills the one that leads and reads the key back, and
 bound (D-295). Two faults that the work had shown were mended before it: one could lose
 acknowledged writes (D-303), the other gave a sound store up (D-304). The tag `v0.4.0`
 belongs on the merge that has both, 40c1a003. Each log has a bound now, and a leader copies a
-range only for a server that needs it (D-301). A node can write on its disk who it is (D-305,
-D-306), but the program does not ask for that yet. What comes next is in #459: nodes that say
-who they are when they meet (#43), and then tests of real processes from outside.
+range only for a server that needs it (D-301).
 
 **2026-12-29, release 0.4.0 is prepared, and its tag and its publishing are the maintainer's
 (D-290).** The workspace is at 0.4.0, RELEASES.md has the notes, and the tests of

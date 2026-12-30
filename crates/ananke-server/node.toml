@@ -35,8 +35,9 @@ data = "data-1"
 # The address that the node listens on. Without it, the one that [cluster.nodes] has for this node.
 #listen = "127.0.0.1:7101"
 
-# Nothing between the nodes is encrypted and nobody has to log in. So a node takes local addresses only,
-# unless this is true.
+# Nothing between the nodes is encrypted and nobody has to log in. Whoever reaches this address can read and
+# write each key, and give the orders of an operator. So a node takes local addresses only, unless this is
+# true.
 #insecure_network = false
 
 # How long a range waits for a word from its leader before it elects another one, in milliseconds. The wait
