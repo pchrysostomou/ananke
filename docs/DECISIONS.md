@@ -53682,62 +53682,62 @@ watches for the word:* it would move every schedule. *A hand-over of what the no
 
 **Decided 2026-12-29.**
 
-**What was wrong.** A leader answers a read once a majority has confirmed it. Where one follower confirms nothing, since
-its store was lost once (D-129), and the other is silent, the leader stays in office and the reads wait for the silent
-one. It kept each that came, told no client, and above `ServerConfig::reads_outstanding` it traced itself as failed for
-each, which it had not (D-291). The setting bounded nothing.
+**What was wrong.** A leader answers a read once a majority has confirmed it. Where one follower confirms nothing, since its
+store was lost once (D-129), and the other is silent, the leader stays in office and the reads wait for the silent one. It
+kept each that came, told no client, and above `ServerConfig::reads_outstanding` it traced itself as failed for each, which
+it had not (D-291). The setting bounded nothing.
 
 **Decision.**
 - While as many unconfirmed reads of a range wait as the setting allows, the node refuses each further one as it comes:
-  `NotLeader` without a hint, which a read has already that the core gives up. Nothing is new on the wire (D-059). The
-  core hears nothing of that read. The node traces `RaftReadsFull`, and takes the next read once one of those that wait
-  has its answer. A confirmed read does not count, as before (D-279). A node that asks is refused like a client, and
-  asks again (D-166).
-- An install that puts a new core in the place of one that leads refuses the reads that this one held, as at the end of
-  an office. Beside a core that does not lead it takes nothing back.
+  `NotLeader` without a hint, which a read has already that the core gives up. Nothing is new on the wire (D-059). The core
+  hears nothing of that read. The node traces `RaftReadsFull`, and takes the next read once one of those that wait has its
+  answer. A confirmed read does not count, as before (D-279). A node that asks is refused like a client, and asks again
+  (D-166).
+- An install that puts a new core in the place of one that leads refuses the reads that this one held, as at the end of an
+  office. Beside a core that does not lead it takes nothing back.
 - The number of the sweeps is the simulator's now (`sim/reads.rs`). It reads the high-water mark that the node traces,
-  `RaftReadsOutstanding`, and names a run in the node's old words: above 38, or above what the bursts of a run add
-  (D-289). Its nodes have no bound, or the mark would stop there.
+  `RaftReadsOutstanding`, and names a run in the node's old words: above 38, or above what the bursts of a run add (D-289).
+  Its nodes have no bound, or the mark would stop there.
 - `ReadsWaitWithoutABound` and `ReadsOutliveTheirCore` are the node as it was.
 
-**A read that stays registered for good** counts against the setting for good now, and enough of them would close a
-range to reads on that node. So each way by which a read can lose its core was read.
-- Every end of an office drops the reads that the core holds, also where a range moves away, and the host takes each
-  back as it answers it, whether or not the client still listens.
-- A split leaves the core and its reads in place. A replica that is removed or merged away goes with its registrations.
-- An install left them behind where the core that it replaces leads: a replica can win an office while the last chunk of
-  an older leader's stream is written to its disk, and have applied less than the snapshot holds. **The sweeps are blind
-  to this:** of 18,376 installs in 37,000 runs none replaced a core that led (52651290851). Only the test by hand shows
-  it.
-- The simulator names a new one by its mark, once that is above 38, as it does `RefusedReadLeft`, which leaves every
-  refused read behind. One that leaves a few it does not name.
+**A read that stays registered for good** counts against the setting for good now, and enough of them would close a range to
+reads on that node. So each way by which a read can lose its core was read.
+- Every end of an office drops the reads that the core holds, and the host takes each back as it answers it. A split leaves
+  the core and its reads in place. A replica that is removed or merged away goes with its registrations.
+- An install left them behind where the core that it replaces leads: a replica can win an office while the last chunk of an
+  older leader's stream is written to its disk, and have applied less than the snapshot holds. **The sweeps are blind to
+  this:** of 18,376 installs in 37,000 runs none replaced a core that led (52651290851). Only the test by hand shows it.
+- The simulator names a new one by its mark once that is above 38, and not one that leaves a few.
 
 **What it does not do.**
-- A leader still counts a silent follower as one that will confirm. That half of ananke#448 stays open, since it changes
-  every schedule.
-- The server of one group has no such setting. 38 is for the simulator's clients. A program's own will be in the
-  thousands, since without the lease every read waits for a round (ananke#356).
+- A leader still counts a silent follower as one that will confirm. That stays, since to change it moves every schedule.
+- The server of one group has no such setting, and keeps each read that waits.
+
+**The program** (D-299) allows 4,096, a constant with its reason in `Settings::server_config` and no key of the file: nobody
+has measured yet where another number would be right. The trace has each refused read. The log has a warning as a range
+begins to refuse, and a line with how many they were once it has refused none for 10 s, with the node's next event
+(`ReadsRefused`). That needs no new event. The scenario of D-300 runs the program's own settings, so with this number.
 
 **How it is tested.** Each test runs the node as it was beside the right one.
 - By hand, at a setting of three: `a_read_above_the_nodes_setting_is_refused_and_the_node_goes_on` and
-  `an_install_over_a_core_that_leads_gives_its_reads_up`.
-- `a_leader_refuses_the_reads_above_its_setting_and_goes_on`: the case of the issue on 20 seeds, with a setting of ten.
-  One follower is quarantined, the other is gone for 4 s. On 200 seeds (52615769689) ten waited at the most, 418 to 565
-  were refused, ten at the most had no answer, counted off the wire, and writes went on. The node as it was held 94 to
-  103, told nobody, and said 82 to 91 times that it had failed.
+  `an_install_over_a_core_that_leads_gives_its_reads_up`, where the next install finds a follower and takes nothing back.
+  The log's lines: `a_range_that_refuses_reads_is_told_as_it_begins_and_as_it_has_stopped`.
+- `a_leader_refuses_the_reads_above_its_setting_and_goes_on`: the case of the issue on 20 seeds, with a setting of ten. One
+  follower is quarantined, the other is gone for 4 s. On 200 seeds (52615769689) ten waited at the most, 418 to 565 were
+  refused, ten at the most had no answer, counted off the wire, and writes went on. The node as it was held 94 to 103, told
+  nobody, and said 82 to 91 times that it had failed.
 - *The two planted faults* give the same runs and verdicts as before (52616428842, 52649751071). Of 1,000 seeds
   `RefusedReadLeft` is caught on 471 of the sharded sweep, 341 by the number, on 137 of the node's and on none of the
-  ranges' scenario; `UnconfirmableReadKept` on 8 of the sharded sweep, 6 by the number, on none of the node's, and on
-  all 200 of its own scenario.
+  ranges' scenario; `UnconfirmableReadKept` on 8 of the sharded sweep, 6 by the number, on none of the node's, and on all
+  200 of its own scenario.
 - *Plants*: sixteen, each red at the assertion that it is for: seven before the last change of the code (52643440411,
   52647637975), nine after it (52649182592, 52650462438, 52651310185, 52651974306), where both controls pass.
 - *No seed moves:* 185 families of the sweeps with 200 seeds each have the same records (52616445428, 52649165431).
 
-**Rejected.** *To take back every registered read at each install:* so it was first. On a follower those are the reads
-that a fault left behind, so `RefusedReadLeft` was caught on 3 of the first 100 seeds of the node's sweep, for 11
-before, and a test was red (52647637975). *A new answer that says "too many":* a client can do nothing else with it, and
-an older one would not read it. *To drop the read that has waited longest:* it is the one that the next confirmation
-answers first.
+**Rejected.** *To take back every registered read at each install:* so it was first. On a follower those are the reads that
+a fault left behind, so `RefusedReadLeft` was caught on 3 of the first 100 seeds of the node's sweep, for 11 before, and a
+test was red (52647637975). *A new answer that says "too many":* a client can do nothing else with it, and an older one
+would not read it. *To drop the read that has waited longest:* it is the one that the next confirmation answers first.
 
 ---
 
