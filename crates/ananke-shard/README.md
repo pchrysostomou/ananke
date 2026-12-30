@@ -13,8 +13,9 @@ ticker and one storage engine.
 - **A rebalancer** evens out replicas and leaders, empties a node that is to go, and replaces
   what a lost store held, if your program asks for it.
 
-**No program starts such a node yet.** It has run in the simulator only, up to a thousand ranges
-on ten nodes, and some faults are known and open:
+**A program starts such a node,** `ananke-server` in the repository. It is an alpha, to try and
+not for real data. In the simulator the node has run with up to a thousand ranges on ten nodes.
+Some faults are known and open:
 [RELEASES.md](https://github.com/pchrysostomou/ananke/blob/main/RELEASES.md) lists them. The
 design is [SHARD.md](https://github.com/pchrysostomou/ananke/blob/main/docs/SHARD.md).
 

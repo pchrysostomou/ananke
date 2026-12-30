@@ -107,8 +107,10 @@ hand, kills the one that leads and reads the key back, and
 `crates/ananke-server/tests/cluster.rs` does so in each CI run. A node refuses reads above a
 bound (D-295). Two faults that the work had shown were mended before it: one could lose
 acknowledged writes (D-303), the other gave a sound store up (D-304). The tag `v0.4.0`
-belongs on the merge that has both, 40c1a003. What comes next is in #459: a node that knows
-its own disk (#43), logs with a bound (#461), and then tests of real processes from outside.
+belongs on the merge that has both, 40c1a003. Each log has a bound now, and a leader copies a
+range only for a server that needs it (D-301). A node can write on its disk who it is (D-305,
+D-306), but the program does not ask for that yet. What comes next is in #459: nodes that say
+who they are when they meet (#43), and then tests of real processes from outside.
 
 **2026-12-29, release 0.4.0 is prepared, and its tag and its publishing are the maintainer's
 (D-290).** The workspace is at 0.4.0, RELEASES.md has the notes, and the tests of
