@@ -24,7 +24,10 @@ It has two faults that can lose a write that a client was told is done, and each
 
 0.3.0 was never published on crates.io. Whoever has it took it from the tag `v0.3.0`. It is still good for one thing: to
 read what a store of 0.3.0 holds, as the next section says. The versions on crates.io before this one, 0.1.0 and 0.2.0,
-have no Raft in them and neither of these faults.
+have no Raft in them and neither of these faults. But 0.2.0 has one of its own that can lose data, and 0.3.0 has it too: an
+open that cannot read a table once goes on without it, and the next flush loses it for good
+([#468](https://github.com/pchrysostomou/ananke/issues/468)). The issue says what to do with a store of 0.2.0 until you
+change to this release.
 
 ### Before you update
 
