@@ -92,6 +92,7 @@ use ananke_raft::store::LOST_STATE;
 use ananke_raft::{NodeConfig, ServerId, invariants, run as run_server};
 use ananke_shard::client::{Cache, REFUSED_WAIT, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::identity::head::{Head, Kind, Read};
 use ananke_shard::invariants::merge::fence;
 use ananke_shard::invariants::{ClientRefreshes, stall_bound};
 use ananke_shard::once;
@@ -3937,7 +3938,12 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
 #[must_use]
 #[track_caller]
 pub fn messages_of(payload: &Payload) -> Vec<(u64, Message)> {
-    let payload = payload.bytes();
+    // D-309: a node that knows who it is puts a head before the packet. Whether the receiver took it, or
+    // dropped it for what the head says, is not seen here.
+    let payload = &match Head::read(payload.bytes()) {
+        Read::Whole(head, body) if head.kind == Kind::Carried => body,
+        _ => payload.bytes().clone(),
+    };
     // The one-group frame is tried first, and the order is not a preference: the two
     // codecs' first bytes collide. A batch frame's version is 1 and `ananke-raft`'s
     // tag 1 is a pre-vote, so a pre-vote frame — 33 bytes of `1 | from | term |
