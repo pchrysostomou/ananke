@@ -107,6 +107,23 @@ pub fn end_of(who: &str, child: &mut Running) -> Option<i32> {
     code.and_then(|code| code.code())
 }
 
+/// Runs `line` in a shell, where the program is `$0` and `$1` the node's file in `dir`: its exit code and what
+/// it said. It has to end.
+pub fn runs(dir: &Path, line: &str) -> (Option<i32>, String) {
+    let child = Command::new("sh")
+        .args(["-c", line, env!("CARGO_BIN_EXE_ananke-server")])
+        .arg(dir.join("node.toml"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = Running(child.expect("started"));
+    let code = end_of("the node", &mut child);
+    let mut said = String::new();
+    let errors = child.0.stderr.as_mut().expect("a pipe");
+    errors.read_to_string(&mut said).expect("a text");
+    (code, said)
+}
+
 /// Types `ananke-server init` with the file `node.toml` in `dir` and `more`. Gives its exit code and all that
 /// it has said.
 pub fn typed(dir: &Path, more: &[&str]) -> (Option<i32>, String) {

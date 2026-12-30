@@ -17,7 +17,7 @@ use ananke_shard::client::MAX_VALUE_LEN;
 use ananke_shard::identity::{NodeFile, Order, Standing};
 use bytes::Bytes;
 use found::{init, member};
-use support::{KEYS, Running, addresses, ask, end_of, read, start, typed, wait, write};
+use support::{KEYS, Running, addresses, ask, read, runs, start, typed, wait, write};
 
 /// One node with a file of its own and an empty data directory.
 struct Node {
@@ -144,21 +144,9 @@ impl Node {
         Running(child.expect("started"))
     }
 
-    /// Runs `line` in a shell, where the program is `$0` and the node's file `$1`: its exit code and what it
-    /// said. It has to end.
+    /// [`runs`] with this node's file.
     fn runs(&self, line: &str) -> (Option<i32>, String) {
-        let child = Command::new("sh")
-            .args(["-c", line, env!("CARGO_BIN_EXE_ananke-server")])
-            .arg(self.at("node.toml"))
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn();
-        let mut child = Running(child.expect("started"));
-        let code = end_of("the node", &mut child);
-        let mut said = String::new();
-        let errors = child.0.stderr.as_mut().expect("a pipe");
-        errors.read_to_string(&mut said).expect("a text");
-        (code, said)
+        runs(self.dir.path(), line)
     }
 
     /// Starts the node, which has to end with `code` and to say why in its last line: all that it said. That
@@ -337,6 +325,10 @@ fn a_person_founds_a_cluster_with_one_command() {
         said.contains(&format!("cluster {cluster} is founded")),
         "{said}"
     );
+    // The node has said it too, at that step and not only a minute later.
+    let says = format!("node 1 founds cluster {cluster} and waits for an answer of nodes 2 and 3");
+    let log = nodes[0].log();
+    assert!(log.contains(&says), "the node is silent: {log}");
     for (at, node) in nodes.iter().enumerate() {
         wait("a server at each node", || node.log().contains(OPENED));
         let member = format!(

@@ -17,7 +17,7 @@ use ananke_raft::client::Reply;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::RangeId;
 use ananke_shard::system::META_RANGE;
-use support::{KEYS, Running, addresses, ask, end_of, read, start, typed, wait, write};
+use support::{KEYS, Running, addresses, ask, end_of, read, runs, start, typed, wait, write};
 
 /// The exit codes of `ananke-client`: it is done, the key has no value, it has not happened and will not,
 /// and nobody can say.
@@ -343,11 +343,20 @@ fn a_node_that_may_not_read_its_store_gives_nothing_up() {
     let engine = node.dir.join("data/engine");
     RealEnv::run(|env| async move { mark_store_lost(&env, &engine, "given up by hand").await })
         .expect("marked");
-    node.chmod("500", ".");
-    let last = node.ends_at_its_disk();
-    assert!(last.contains("the re-seed's fresh engine: "), "{last}");
-    assert!(last.contains("Permission denied"), "{last}");
-    node.chmod("700", ".");
+    // No file may be longer than a kilobyte or two. `NODE` is not, and the log of the new engine is.
+    let little = "trap '' XFSZ; ulimit -f 2; exec \"$0\" node --config \"$1\"";
+    let (code, said) = runs(&node.dir, little);
+    let last = said.lines().last().unwrap_or_default();
+    assert_eq!(code, Some(21), "{last}");
+    assert!(last.contains("File too large"), "{last}");
+    let begun = Command::new("sh")
+        .args(["-c", "test -s \"$0\"/data/engine-g1/*.wal"])
+        .arg(&node.dir)
+        .status();
+    assert!(
+        begun.expect("a shell").success(),
+        "no new engine was begun: {last}"
+    );
     let copies = node.says("RaftSnapshot {");
     node.running = Some(start(&node.dir));
     let node = &cluster.nodes[away - 1];
