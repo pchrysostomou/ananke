@@ -105,6 +105,16 @@ fn cut(sim: &mut Sim, node: NodeId, power: bool) {
     sim.restart(node);
 }
 
+/// Puts `bytes` into the engine's directory, as they are.
+async fn put(env: &SimEnv, name: &str, bytes: Vec<u8>) {
+    let dir = Path::new(ENGINE);
+    let options = OpenOptions::new().write(true).create(true).truncate(true);
+    let file = env.fs().open(&dir.join(name), options).await.unwrap();
+    file.write_at(0, Bytes::from(bytes)).await.unwrap();
+    file.sync().await.unwrap();
+    env.fs().sync_dir(dir).await.unwrap();
+}
+
 /// Whose engine stands there.
 fn own(sim: &mut Sim, node: NodeId, store: u64) -> Own {
     on(sim, node, move |env| async move {
@@ -210,13 +220,8 @@ fn an_engine_of_another_store_is_left_alone() {
                 mark_store_lost(&env, dir, "to be written over")
                     .await
                     .unwrap();
-                for (name, bytes) in [("RAFT-STORE", bytes), ("000001.sst", b"rows".to_vec())] {
-                    let options = OpenOptions::new().write(true).create(true).truncate(true);
-                    let file = env.fs().open(&dir.join(name), options).await.unwrap();
-                    file.write_at(0, Bytes::from(bytes)).await.unwrap();
-                    file.sync().await.unwrap();
-                }
-                env.fs().sync_dir(dir).await.unwrap();
+                put(&env, "RAFT-STORE", bytes).await;
+                put(&env, "000001.sst", b"rows".to_vec()).await;
             });
             let began = start(&mut sim, node, variant, None);
             let table = sim.durable_contents(node, &Path::new(ENGINE).join("000001.sst"));
@@ -227,6 +232,39 @@ fn an_engine_of_another_store_is_left_alone() {
                 assert_eq!(table, None, "{broken:?} did not touch it");
             }
         }
+    }
+}
+
+/// A byte that the disk has changed in a member's marker is a loss, which the server mends by a
+/// re-seed. Without the sum the engine seems to be another store's, and the node ends for nothing.
+#[test]
+fn a_changed_digit_in_the_marker_is_a_loss_and_makes_no_other_store() {
+    for (variant, expected) in [
+        (Variant::Correct, Began::Runs(Some(STORE))),
+        (
+            Variant::MarkerSumNotCompared,
+            Began::Ends(End::AnotherEngine),
+        ),
+    ] {
+        let (mut sim, node) = machine(30_602);
+        assert_eq!(start(&mut sim, node, Variant::Correct, None), None);
+        cut(&mut sim, node, false);
+        on(&mut sim, node, |env| async move {
+            let (disk, dir) = (disk(&env, Variant::Correct), Path::new(ENGINE));
+            let Some(Read::Whole(there)) = disk.node().await.unwrap() else {
+                panic!("NODE is whole");
+            };
+            let mut member = there.clone();
+            member.standing = Standing::Member;
+            disk.write(Some(&there), &member).await.unwrap();
+            let mark = marker_bytes(&env, dir).await.unwrap().unwrap();
+            let mut mark = mark.to_vec();
+            let digit = "ananke raft store ".len();
+            assert_eq!(mark[digit], b'9');
+            mark[digit] = b'8';
+            put(&env, "RAFT-STORE", mark).await;
+        });
+        assert_eq!(start(&mut sim, node, variant, None), Some(expected));
     }
 }
 

@@ -1,5 +1,6 @@
-//! The marker of a store with a number (D-306, ananke#43): one line, which no cut leaves as another
-//! valid mark; and a mark of a later form, which nobody takes for a loss.
+//! The marker of a store with a number (D-306, ananke#43): one line with a sum, which no cut and no
+//! changed byte leaves as another valid mark; and a mark of a later form, which nobody takes for a
+//! loss.
 
 use std::future::Future;
 use std::path::Path;
@@ -12,6 +13,7 @@ use ananke_raft::store::{
     LaterStore, LostState, Marker, MarkerVariant, joining_mark, mark_store, mark_store_joining,
     mark_store_lost, marker, marker_bytes, marker_path, refuse_lost_store, whole_mark,
 };
+use ananke_storage::crc32c::crc32c;
 use bytes::Bytes;
 
 const DIR: &str = "/engine";
@@ -79,19 +81,53 @@ fn a_mark_with_a_number_cut_at_any_byte_is_no_whole_one() {
     );
 }
 
+/// A line whose sum is wrong is a loss like every other text (D-041), so its node re-seeds by itself.
+/// Without the sum a changed digit is the mark of another store.
 #[test]
-fn only_sixteen_digits_and_the_end_of_the_line_are_a_number() {
-    for line in [
-        "0000000000000000\n",
-        "91AB03C2D4E5F607\n",
-        "+1ab03c2d4e5f607\n",
-        "91ab03c2d4e5f60\n",
-        "91ab03c2d4e5f6071\n",
-        "91ab03c2d4e5f607\n\n",
-        "91ab03c2d4e5f607 \n",
-    ] {
-        let says = Marker::of(Some(format!("ananke raft store {line}").as_bytes()));
-        assert!(matches!(says, Marker::Lost(_)), "{line:?}: {says:?}");
+fn a_mark_with_a_changed_byte_is_a_loss_and_never_another_stores() {
+    let mark = whole_mark(Some(STORE), MarkerVariant::Correct);
+    let mut others = 0;
+    for at in 0..mark.len() {
+        for change in 1..=u8::MAX {
+            let mut harmed = mark.clone();
+            harmed[at] ^= change;
+            let says = Marker::of(Some(&harmed));
+            let lost = matches!(says, Marker::Lost(_));
+            assert!(lost, "byte {at}, changed by {change:02x}: {says:?}");
+            let broken = Marker::of_under(Some(&harmed), MarkerVariant::SumNotCompared);
+            others += u32::from(matches!(broken, Marker::Whole(Some(there)) if there != STORE));
+        }
+    }
+    // Each of the sixteen digits can become any of the fifteen others.
+    assert_eq!(others, 16 * 15);
+}
+
+#[test]
+fn only_sixteen_digits_their_sum_and_the_end_of_the_line_are_a_number() {
+    let line = |digits: &str| {
+        let text = format!("ananke raft store {digits}");
+        let sum = crc32c(text.as_bytes());
+        format!("{text} crc {sum:08x}\n").into_bytes()
+    };
+    let right = line("91ab03c2d4e5f607");
+    assert_eq!(right, whole_mark(Some(STORE), MarkerVariant::Correct));
+    let mut lines: Vec<Vec<u8>> = [
+        "0000000000000000",
+        "91AB03C2D4E5F607",
+        "+1ab03c2d4e5f607",
+        "91ab03c2d4e5f60",
+        "91ab03c2d4e5f6071",
+        "91ab03c2d4e5f607 ",
+    ]
+    .map(line)
+    .into();
+    lines.push(b"ananke raft store 91ab03c2d4e5f607\n".to_vec());
+    lines.push([right.as_slice(), b"\n"].concat());
+    lines.push(right.to_ascii_uppercase());
+    for line in lines {
+        let says = Marker::of(Some(&line));
+        let text = String::from_utf8_lossy(&line);
+        assert!(matches!(says, Marker::Lost(_)), "{text:?}: {says:?}");
     }
 }
 

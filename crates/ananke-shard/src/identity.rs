@@ -40,6 +40,8 @@ pub enum Variant {
     LaterIsDamaged,
     /// Known-buggy: a marker that a later version has written counts as one of a loss.
     LaterIsLost,
+    /// Known-buggy: nobody compares the sum in the engine's marker ([`MarkerVariant::SumNotCompared`]).
+    MarkerSumNotCompared,
     /// Known-buggy: an engine whose making was cut off before its mark was whole is taken for
     /// somebody else's.
     CutEngineIsForeign,
@@ -61,6 +63,7 @@ impl Variant {
         match self {
             Variant::NumberInTheSecondLine => MarkerVariant::NumberInTheSecondLine,
             Variant::LaterIsLost => MarkerVariant::LaterIsLost,
+            Variant::MarkerSumNotCompared => MarkerVariant::SumNotCompared,
             _ => MarkerVariant::Correct,
         }
     }

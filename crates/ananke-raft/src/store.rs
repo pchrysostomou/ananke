@@ -71,6 +71,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ananke_env::{Environment, File, FileSystem, OpenOptions, WalStop, WalStopReason};
+use ananke_storage::crc32c::crc32c;
 use ananke_storage::damage::Malformed;
 use ananke_storage::manifest;
 use ananke_storage::{Engine, EngineConfig, EngineRecovery, Snapshot, WriteBatch};
@@ -582,10 +583,17 @@ async fn read_whole<E: Environment>(env: &E, path: &Path) -> io::Result<Option<B
 const MARKER_WHOLE: &[u8] = b"ananke raft store\n";
 
 /// How the one line of a marker begins that names its store. The number follows, in sixteen
-/// digits, and the end of the line. So a marker that is cut anywhere is none of the forms, and
-/// never one of a store without a number.
+/// digits, then ` crc ` with the CRC-32C of all before it, and the end of the line. So a marker that
+/// is cut anywhere is none of the forms, and never one of a store without a number. And one with a
+/// changed byte names no other store: it says nothing that a start can go by, which is a loss.
 // D-306
 const MARKER_NAMED: &[u8] = b"ananke raft store ";
+
+/// How many digits a store's number has there.
+const MARKER_DIGITS: usize = 16;
+
+/// How many bytes stand at the end behind ` crc `: the sum's digits and the end of the line.
+const MARKER_SUM: usize = 9;
 
 /// How a marker begins that a later version of this program has written. The number of its form
 /// follows.
@@ -628,6 +636,19 @@ pub enum MarkerVariant {
     NumberInTheSecondLine,
     /// Known-buggy: what a later version has written counts as a loss, as it did before D-306.
     LaterIsLost,
+    /// Known-buggy: the sum behind the store's number is written and nobody compares it. A changed
+    /// byte in the number makes the engine another store's.
+    SumNotCompared,
+}
+
+impl MarkerVariant {
+    /// What stands before a store's number.
+    fn named(self) -> &'static [u8] {
+        match self {
+            MarkerVariant::NumberInTheSecondLine => MARKER_WHOLE,
+            _ => MARKER_NAMED,
+        }
+    }
 }
 
 /// The marker of a whole store, with its number where it has one.
@@ -637,11 +658,10 @@ pub fn whole_mark(store: Option<u64>, variant: MarkerVariant) -> Vec<u8> {
     let Some(store) = store else {
         return MARKER_WHOLE.to_vec();
     };
-    let before = match variant {
-        MarkerVariant::NumberInTheSecondLine => MARKER_WHOLE,
-        MarkerVariant::Correct | MarkerVariant::LaterIsLost => MARKER_NAMED,
-    };
-    [before, format!("{store:016x}\n").as_bytes()].concat()
+    let mut mark = [variant.named(), format!("{store:016x}").as_bytes()].concat();
+    let sum = crc32c(&mark);
+    mark.extend_from_slice(format!(" crc {sum:08x}\n").as_bytes());
+    mark
 }
 
 /// The marker of the engine that a joining node is making for the store of this number, until
@@ -657,11 +677,18 @@ fn joining(store: u64) -> String {
     format!("joining {store:016x}")
 }
 
-/// The number that stands in `digits` as [`whole_mark`] writes it.
-fn store_number(digits: &[u8]) -> Option<u64> {
-    let digits = std::str::from_utf8(digits.strip_suffix(b"\n")?).ok()?;
-    let store = u64::from_str_radix(digits, 16).ok()?;
-    (store != 0 && digits == format!("{store:016x}")).then_some(store)
+/// The number of the store that `bytes` name, if they are what [`whole_mark`] writes for it, to the
+/// last byte.
+fn named_store(bytes: &[u8], variant: MarkerVariant) -> Option<u64> {
+    let digits = bytes.strip_prefix(variant.named())?.get(..MARKER_DIGITS)?;
+    let store = u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+    let mark = whole_mark(Some(store), variant);
+    let compared = match variant {
+        MarkerVariant::SumNotCompared => mark.len() - MARKER_SUM,
+        _ => mark.len(),
+    };
+    let same = bytes.len() == mark.len() && bytes[..compared] == mark[..compared];
+    (store != 0 && same).then_some(store)
 }
 
 /// The number at the beginning of `text`, the highest one where it is higher still, or `None`
@@ -703,11 +730,7 @@ impl Marker {
         if bytes == MARKER_WHOLE {
             return Marker::Whole(None);
         }
-        let named = match variant {
-            MarkerVariant::NumberInTheSecondLine => MARKER_WHOLE,
-            MarkerVariant::Correct | MarkerVariant::LaterIsLost => MARKER_NAMED,
-        };
-        if let Some(store) = bytes.strip_prefix(named).and_then(store_number) {
+        if let Some(store) = named_store(bytes, variant) {
             return Marker::Whole(Some(store));
         }
         if variant != MarkerVariant::LaterIsLost
