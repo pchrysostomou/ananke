@@ -70,6 +70,9 @@ pub enum Mishap {
     AfterMember,
 }
 
+/// One write of `NODE`: the cluster, the store, whether it says `member`, and the stores of the list.
+type Wrote = (u64, u64, bool, Vec<u64>);
+
 /// What a run has shown.
 #[derive(Debug)]
 pub struct Report {
@@ -78,7 +81,7 @@ pub struct Report {
     shape: Shape,
     mishap: Mishap,
     /// What each disk had in `NODE`, in order: its cluster, store, whether a member, and the list.
-    disks: BTreeMap<(usize, u32), Vec<(u64, u64, bool, Vec<u64>)>>,
+    disks: BTreeMap<(usize, u32), Vec<Wrote>>,
     /// The disks that are there at the end.
     living: BTreeSet<(usize, u32)>,
     ends: Vec<String>,
@@ -156,10 +159,11 @@ impl Report {
         };
         let waits = self.shape != Shape::Three && {
             let firsts: BTreeSet<usize> = self.told.iter().map(|(at, _)| *at).collect();
-            let of = |first: &usize| self.told.iter().filter(move |(at, _)| at == first);
-            firsts
-                .iter()
-                .all(|first| of(first).any(|(_, told)| says(told)))
+            let said = |first: usize| {
+                let mut words = self.told.iter().filter(|(at, _)| *at == first);
+                words.any(|(_, told)| says(told))
+            };
+            firsts.into_iter().all(said)
         };
         if !self.ended() && !waits {
             let what = format!("clusters {clusters:x?}, told {:?}", self.told);
@@ -307,7 +311,7 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
     }
     sim.run_for(Duration::from_millis(100));
     let mut told = Vec::new();
-    let mut types = |sim: &Sim, to: SocketAddr, from: u8| {
+    let types = |sim: &Sim, to: SocketAddr, from: u8| {
         let last = Arc::new(Mutex::new(None));
         let env = sim.env(people);
         let from = SocketAddr::from(([10, 0, 9, from], 7000));
