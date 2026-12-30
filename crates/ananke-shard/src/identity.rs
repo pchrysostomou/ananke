@@ -9,12 +9,17 @@
 //! so and no such engine is there, the engine is lost and never new. Where there is no `NODE`, the
 //! node waits for an operator, and founds and votes for nothing.
 //!
+//! [`step`] decides what a start does, without touching anything, so that a model can try every
+//! order of events.
+//!
 //! No server goes by any of it yet.
 // D-306
 
 pub mod file;
+pub mod step;
 
 pub use file::{NodeFile, Order, Peer, Run, Standing};
+pub use step::{Action, Configured, End, Event, Failure, State};
 
 use ananke_raft::store::MarkerVariant;
 
