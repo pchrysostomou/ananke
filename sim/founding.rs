@@ -3,8 +3,8 @@
 //! some moment, and with more than one machine for a number of the three.
 //!
 //! A *person* types `init` at a first node and reads what it is told. It types again only
-//! where the node there is blank, or where a disk was lost and nothing comes of it. It gives a founding
-//! up only where the disk that drew it was lost, but in [`Mishap::WrongWord`].
+//! where the node there is blank, or where a disk was lost or a file corrected and nothing comes of it. It
+//! gives a founding up only where the disk that drew it was lost, but in [`Mishap::WrongWord`].
 //!
 //! What each run has to show ([`Report::check`]):
 //! - No disk leaves a cluster that has a member and names this disk in its list, unless a person has given
@@ -74,7 +74,7 @@ pub enum Mishap {
     /// The first member loses it directly behind that write. With two machines as node 1 it is away for
     /// longer than the others wait for a silent first node.
     AfterMember,
-    /// A machine loses it directly behind one of the founding's [`WRITES`], each seed behind another one.
+    /// A machine loses it directly behind one of the founding's twelve writes, each seed behind another.
     AfterAWrite,
     /// Behind one of the writes that come before the first member, a person corrects `[cluster]` in the
     /// three files, one after another, and types `init` again.
@@ -87,6 +87,11 @@ pub enum Mishap {
 impl Mishap {
     fn loses_a_disk(self) -> bool {
         matches!(self, Mishap::DiskLost | Mishap::WrongWord)
+    }
+
+    /// Whether a person has a reason to type `init` again.
+    fn needs_another_order(self) -> bool {
+        self.loses_a_disk() || matches!(self, Mishap::Corrected | Mishap::Exchanged)
     }
 
     /// Behind which of the founding's writes it comes, where the seed says that.
@@ -135,6 +140,8 @@ pub struct Report {
     /// The foundings that persons gave up, and those that the lost disk had drawn.
     given_up: BTreeSet<u64>,
     gone: BTreeSet<u64>,
+    /// Those that were begun with the `[cluster]` that a person then corrected.
+    old: BTreeSet<u64>,
 }
 
 impl Report {
@@ -213,6 +220,11 @@ impl Report {
             return Err(format!("a node ends on its own disk: {why}"));
         }
         let clusters = self.clusters();
+        if let Some(old) = clusters.keys().find(|cluster| self.old.contains(cluster)) {
+            return Err(format!(
+                "a founding went on under another `[cluster]`: {old:x}"
+            ));
+        }
         let six = self.shape == Shape::TwoOfTwo && self.mishap.loses_a_disk();
         if !six && clusters.values().filter(|living| **living >= 2).count() > 1 {
             return Err(format!("two clusters with two members each: {clusters:x?}"));
@@ -286,6 +298,18 @@ fn start(sim: &Sim, machine: &Machine, rules: Variant) {
     env.spawn("node", founder);
 }
 
+/// The foundings in what the machine of `node` has written, or in what any machine has.
+fn foundings(sim: &Sim, node: Option<NodeId>) -> BTreeSet<u64> {
+    let records = sim.trace_from(0);
+    let of = records.iter();
+    let of = of.filter(|record| node.is_none() || record.node == node);
+    let of = of.filter_map(|record| match &record.event {
+        TraceEvent::NodeWritten { cluster, .. } => Some(*cluster),
+        _ => None,
+    });
+    of.collect()
+}
+
 /// Runs until `it` holds of a record, for [`LONGEST`] at most. The machine whose record that is.
 fn until(
     sim: &mut Sim,
@@ -342,7 +366,7 @@ async fn person<E: Environment>(
     (mishap, gone): (Mishap, Gone),
     last: Arc<Mutex<Option<Told>>>,
 ) {
-    let again = mishap.loses_a_disk();
+    let again = mishap.needs_another_order();
     let gives_up = |cluster: &u64| match mishap {
         Mishap::DiskLost => gone.lock().expect("no person panics").contains(cluster),
         _ => mishap == Mishap::WrongWord,
@@ -455,6 +479,7 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         down += Duration::from_secs(12);
     }
     let within = draw.below(MAKING);
+    let mut old = BTreeSet::new();
     let since = sim.now();
     match (mishap, mishap.behind(seed)) {
         (Mishap::AfterTheList | Mishap::AfterMember, _) => {
@@ -483,13 +508,14 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
             }
         }
         Mishap::Corrected => {
-            for at in 0..machines.len() {
-                sim.crash(machines[at].node);
+            old = foundings(&sim, None);
+            for (at, machine) in machines.iter_mut().enumerate() {
+                sim.crash(machine.node);
                 sim.run_for(down);
-                machines[at].founding = CORRECTED;
-                start(&sim, &machines[at], rules);
+                machine.founding = CORRECTED;
+                start(&sim, machine, rules);
                 if at == 0 {
-                    told.push((at, types(&sim, machines[at].config.listen, 100)));
+                    told.push((at, types(&sim, machine.config.listen, 100)));
                 }
             }
         }
@@ -510,15 +536,8 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
                 sim.put_disk(machines[which].node, Disk::empty());
                 machines[which].disk = 1;
                 if machines[which].config.id == ServerId(1) {
-                    let drew = |record: &TraceRecord| match &record.event {
-                        TraceEvent::NodeWritten { cluster, .. } => Some(*cluster),
-                        _ => None,
-                    };
-                    let its = Some(machines[which].node);
-                    let records = sim.trace_from(0);
-                    let of_it = records.iter().filter(|record| record.node == its);
-                    let mut gone = gone.lock().expect("no person panics");
-                    gone.extend(of_it.filter_map(drew));
+                    let its = foundings(&sim, Some(machines[which].node));
+                    gone.lock().expect("no person panics").extend(its);
                 }
             }
             sim.run_for(down);
@@ -539,6 +558,7 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         orders: 0,
         given_up: BTreeSet::new(),
         gone: gone.lock().expect("no person panics").clone(),
+        old,
     };
     let mut seen = 0;
     let mut look = |sim: &Sim, report: &mut Report| {
@@ -633,6 +653,7 @@ mod tests {
             orders: 1,
             given_up: BTreeSet::new(),
             gone: BTreeSet::new(),
+            old: BTreeSet::new(),
         }
     }
 
