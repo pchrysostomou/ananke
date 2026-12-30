@@ -110,7 +110,7 @@ These can give wrong data, each in a rare case:
   starts. Give a server whose disk is gone a new id, and take the old one out. One of the first three nodes cannot be
   taken out yet, since the cluster's own two ranges stay on those three. If its disk is gone, the cluster goes on without
   it, but not without a second of the three (#426, below).
-- An older copy of a server's disk does the same harm ([#43](https://github.com/pchrysostomou/ananke/issues/43)), be it a
+- An older copy of a server's disk does the same harm ([#460](https://github.com/pchrysostomou/ananke/issues/460)), be it a
   backup or an earlier snapshot of a virtual machine. The server has forgotten what it acknowledged since, and nothing
   notices. Never let it go on from such a copy, and treat it as one whose disk is gone. Copies of all servers fit together
   only if none of them ran while the copies were made.
@@ -118,6 +118,12 @@ These can give wrong data, each in a rare case:
   memory alone which writes it has taken. So a copy that comes late, after a restart or at another server, can be taken for
   a new write, or be refused although the write was done. A client that hears nothing of a write must not send it again,
   under any number: it may have taken effect, or may do so yet.
+- A server whose disk says that it has synced and has not can forget its vote, or an entry that it acknowledged, in a loss
+  of power, and nothing notices ([#23](https://github.com/pchrysostomou/ananke/issues/23)). A cluster can lose an
+  acknowledged write by it. Use disks that keep what they have synced, without a write cache that a loss of power empties.
+- With `lease_reads` on, a node whose machine was suspended can tell another one that it has left a range when it has not,
+  and that one deletes a replica that counts ([#470](https://github.com/pchrysostomou/ananke/issues/470)). It was found by
+  reading and never seen. Leave `lease_reads` off wherever a machine can be suspended or paused.
 - `ananke-storage`, on a disk that says that it has synced and has not: a loss of power can take an acknowledged write, and
   the open does not report it ([#61](https://github.com/pchrysostomou/ananke/issues/61)). It was seen once, in 30,000 runs
   of September.
