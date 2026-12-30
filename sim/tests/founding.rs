@@ -49,10 +49,21 @@ fn three_nodes_found_one_cluster_whatever_is_lost_or_late() {
         Mishap::SecondInit,
         Mishap::Crash,
         Mishap::DiskLost,
+        Mishap::LostAtMember,
     ] {
         let orders: usize = right(Shape::Three, mishap).iter().map(|r| r.orders).sum();
         println!("{mishap:?}: {orders} orders taken");
     }
+    // Two disks have the list of a member that is gone, and nobody but its person knows of it. So they found
+    // nothing before that person has given it up.
+    let lost = right(Shape::Three, Mishap::MemberLost);
+    let gave_up = lost.iter().filter(|r| r.gave_up() == Some(true)).count();
+    assert_eq!(gave_up, lost.len(), "a cluster without a person's word");
+    // A first node that is a member before the others have the list is caught here too, when it is given up.
+    let rules = Variant::MemberBeforeAllHaveTheList;
+    let (caught, why) = broken(Shape::Three, Mishap::MemberLost, rules);
+    assert!(caught > 0, "MemberBeforeAllHaveTheList is caught");
+    assert!(why.is_some_and(|why| why.contains("a disk has left a cluster that has a member")));
 }
 
 #[test]
