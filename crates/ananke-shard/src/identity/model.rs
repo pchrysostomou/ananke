@@ -521,7 +521,7 @@ fn a_founding_with_a_list_ends_by_itself() {
         let seen = explore(scene, Some(Help::Nobody));
         println!("{variant:?}, by itself: {seen:?}");
         assert_eq!((seen.fault, seen.stuck > 0), (None, stops), "{variant:?}");
-        assert!(seen.worlds > 3_000, "{seen:?}");
+        assert!(seen.worlds >= 38_000, "{seen:?}");
     }
 }
 
