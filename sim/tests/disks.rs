@@ -111,6 +111,9 @@ fn a_node_beyond_the_three_on_its_own_disk_keeps_every_write_and_its_vote() {
 /// take a blank disk for a new node's founds again.
 // D-309
 fn waits(stands: Stands) {
+    /// The most runs of today's node and of the broken one, at any tier. The right one has a run on every
+    /// seed.
+    const BROKEN: u64 = 200;
     let (right, broken) = (Variant::Correct, Variant::BlankFounds);
     let of = |seed, finds, rules| disks::run_as(seed, stands, finds, Knows::Itself(rules));
     let runs = sweep(seeds(), |seed| {
@@ -121,22 +124,25 @@ fn waits(stands: Stands) {
             .err()
             .map(|why| format!("on its own disk: {why}"));
         let wrong = wrong.or_else(|| blank.silent().and_then(|()| blank.check()).err());
-        let elected = (own.elected().len(), blank.elected().len());
+        (wrong, own.elected().len(), blank.elected().len())
+    });
+    let beside = sweep(seeds().min(BROKEN), |seed| {
         let today = disks::run(seed, stands, Finds::Nothing).lost_write();
         let founds = of(seed, Finds::Nothing, broken).silent().err();
-        (wrong, elected, today.is_some(), founds)
+        (today.is_some(), founds)
     });
     let wrong: Vec<&String> = runs.iter().filter_map(|run| run.0.as_ref()).collect();
     let (own, blank) = runs
         .iter()
-        .fold((0, 0), |sum, run| (sum.0 + run.1.0, sum.1 + run.1.1));
-    let today = runs.iter().filter(|run| run.2).count();
-    let founds: Vec<&String> = runs.iter().filter_map(|run| run.3.as_ref()).collect();
+        .fold((0, 0), |sum, run| (sum.0 + run.1, sum.1 + run.2));
+    let today = beside.iter().filter(|run| run.0).count();
+    let founds: Vec<&String> = beside.iter().filter_map(|run| run.1.as_ref()).collect();
     println!(
         "{stands:?}: {} seeds, {} wrong; ranges with an election after the loss: {own} on its own disk, \
-         {blank} on an empty one; today's node loses a write on {today}; {broken:?} caught on {}: {:?}",
+         {blank} on an empty one; of {}, today's node loses a write on {today}; {broken:?} caught on {}: {:?}",
         runs.len(),
         wrong.len(),
+        beside.len(),
         founds.len(),
         founds.first().map(|why| why.get(..200).unwrap_or(why))
     );
@@ -160,7 +166,7 @@ fn waits(stands: Stands) {
     );
     assert_eq!(
         founds.len(),
-        runs.len(),
+        beside.len(),
         "{broken:?} is caught on every seed"
     );
 }

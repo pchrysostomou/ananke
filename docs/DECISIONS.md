@@ -54545,7 +54545,7 @@ three disks have to agree on it once, whatever is lost, late or doubled on the w
 **Shown.**
 - *The model* of the six writes with a disk lost at any moment, late and old answers, a second `init`, and up to five machines for
   the three numbers: no two clusters with two living members, no disk of a cluster that has a member in another one, and a way on
-  from each state. Six broken nodes are caught (run 52765882382).
+  from each state. Its tests catch four broken nodes, and six plants are red beside them (run 52765882382).
 - *Over the wire* (`sim/founding.rs`), 20 seeds each, with a tenth of the packets lost, a tenth doubled and each up to 1.5 s late:
   nothing else, a second `init`, a crash, a lost disk, a crash behind the list and behind the first `member`; two machines as
   node 1; two as node 1 and two as node 2. Green on every seed (run 52769443269). On the same seeds `ListAlone` and `MemberFirst`

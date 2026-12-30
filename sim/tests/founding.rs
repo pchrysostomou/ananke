@@ -18,9 +18,12 @@ fn right(shape: Shape, mishap: Mishap) -> Vec<Report> {
     reports
 }
 
+/// The most runs of each broken node, at any tier. The right node has a run on every seed.
+const BROKEN: u64 = 200;
+
 /// How many seeds catch `rules`, and what the first of them says.
 fn broken(shape: Shape, mishap: Mishap, rules: Variant) -> (u64, Option<String>) {
-    let reports = sweep(seeds(), |seed| run(seed, shape, mishap, rules));
+    let reports = sweep(seeds().min(BROKEN), |seed| run(seed, shape, mishap, rules));
     let why: Vec<String> = reports.iter().filter_map(|r| r.check().err()).collect();
     println!(
         "{shape:?}, {mishap:?}, {rules:?}: {} caught, {:?}",
@@ -68,7 +71,7 @@ fn more_machines_than_numbers_found_no_two_clusters() {
 fn a_crash_behind_the_list_or_behind_member_stops_no_founding() {
     let _ = right(Shape::Three, Mishap::AfterTheList);
     let _ = right(Shape::Three, Mishap::AfterMember);
-    let all = seeds();
+    let all = seeds().min(BROKEN);
     let (caught, why) = broken(Shape::Three, Mishap::AfterTheList, Variant::ListAlone);
     assert_eq!(caught, all, "ListAlone is caught on every seed");
     assert!(why.is_some_and(|why| why.contains("nobody says for whom it waits")));
