@@ -287,8 +287,13 @@ fn an_engine_of_another_store_is_left_alone() {
 /// re-seed. Without the sum the engine seems to be another store's, and the node ends for nothing.
 #[test]
 fn a_changed_digit_in_the_marker_is_a_loss_and_makes_no_other_store() {
+    // D-309: what the re-seed builds is an engine that was built after a loss.
+    let rebuilt = Identity {
+        rebuilt: true,
+        ..FOUNDED
+    };
     for (variant, expected) in [
-        (Variant::Correct, Began::Runs(Some(FOUNDED))),
+        (Variant::Correct, Began::Runs(Some(rebuilt))),
         (
             Variant::MarkerSumNotCompared,
             Began::Ends(End::AnotherEngine),
@@ -409,12 +414,7 @@ fn a_disk_that_is_mounted_while_the_node_waits_is_found_within_a_minute() {
             let found = Some(Began::Ends(End::AnotherDisk));
             assert_eq!(*began.lock().unwrap(), found, "mounted after {after} s");
             let next = start(&mut sim, node, variant, None);
-            // D-309: what a re-seed builds is an engine that was built after a loss.
-            let rebuilt = true;
-            assert_eq!(
-                next,
-                Some(Began::Runs(Some(Identity { rebuilt, ..FOUNDED })))
-            );
+            assert_eq!(next, Some(Began::Runs(Some(FOUNDED))));
         }
     }
 }

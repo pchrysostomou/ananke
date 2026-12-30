@@ -3152,10 +3152,11 @@ fn move_the_rebuilt(sim: &mut Sim, at: NodeId, x: u64) -> Option<String> {
     sim.crash(at);
     sim.run_for(GONE);
     sim.restart(at);
-    let moved: Arc<Mutex<bool>> = Arc::default();
-    let (done, env) = (moved.clone(), sim.env(at));
+    // What went wrong, once the operator is through: each call that failed, and what was left behind.
+    let ended: Arc<Mutex<Option<Vec<String>>>> = Arc::default();
+    let (says, env) = (ended.clone(), sim.env(at));
     env.clone().spawn("operator", async move {
-        let fs = env.fs();
+        let (fs, mut wrong) = (env.fs(), Vec::new());
         let mut dirs = vec![base.clone()];
         while let Some(dir) = dirs.pop() {
             for name in fs.read_dir(&dir).await.unwrap_or_default() {
@@ -3167,18 +3168,33 @@ fn move_the_rebuilt(sim: &mut Sim, at: NodeId, x: u64) -> Option<String> {
             let _ = fs.sync_dir(&dir).await;
         }
         for name in fs.read_dir(&built).await.unwrap_or_default() {
-            let _ = fs.rename(&built.join(&name), &base.join(&name)).await;
+            if let Err(error) = fs.rename(&built.join(&name), &base.join(&name)).await {
+                wrong.push(format!("rename of {name:?}: {error}"));
+            }
         }
-        let synced = [fs.sync_dir(&base).await, fs.sync_dir(&built).await];
-        let left = fs.read_dir(&built).await.unwrap_or_default();
-        *done.lock().expect("the word") = left.is_empty() && synced.iter().all(Result::is_ok);
+        for dir in [&base, &built] {
+            if let Err(error) = fs.sync_dir(dir).await {
+                wrong.push(format!("sync of {dir:?}: {error}"));
+            }
+        }
+        for name in fs.read_dir(&built).await.unwrap_or_default() {
+            let holds = fs.read_dir(&built.join(&name)).await;
+            wrong.push(format!(
+                "{name:?} was left in {built:?}, and holds {holds:?}"
+            ));
+        }
+        *says.lock().expect("the word") = Some(wrong);
     });
-    let deadline = sim.now() + AUDIT_BUDGET;
-    while sim.now() < deadline && !*moved.lock().expect("the word") {
-        sim.run_for(AUDIT_STEP);
+    let began = sim.now();
+    while ended.lock().expect("the word").is_none() && sim.now() < began + AUDIT_BUDGET {
+        sim.run_for(ARM_STEP);
     }
-    let moved = *moved.lock().expect("the word");
-    (!moved).then(|| format!("node {x}'s rebuilt engine was not moved in {AUDIT_BUDGET:?}"))
+    let ended = ended.lock().expect("the word").take();
+    let wrong = ended.unwrap_or_else(|| vec![format!("it did not end in {AUDIT_BUDGET:?}")]);
+    (!wrong.is_empty()).then(|| {
+        let wrong = wrong.join("; ");
+        format!("node {x}'s rebuilt engine was not moved: {wrong}")
+    })
 }
 
 /// [`run_after_split`] at three nodes that know who they are and go by `rules`, where the engine that
