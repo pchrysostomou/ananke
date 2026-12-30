@@ -15,7 +15,7 @@ use super::file::{self, FILE, FILE_NEW, Read};
 use super::step::{
     Action, End, EngineDir, EngineSays, Event, Failure, Found, NodeSays, Own, State,
 };
-use super::{NodeFile, Standing, Variant};
+use super::{Identity, NodeFile, Standing, Variant};
 use crate::collection::inventory_dir;
 use crate::reseed::{FIRST_GENERATION, generation_dir, generation_of};
 
@@ -25,8 +25,8 @@ const LOOK: Duration = Duration::from_secs(60);
 /// How a node's start has ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Began {
-    /// A server is to run on the store of this number ([`Action::Run`]).
-    Runs(Option<u64>),
+    /// A server is to run on this store ([`Action::Run`]).
+    Runs(Option<Identity>),
     /// The process ends.
     Ends(End),
 }
@@ -90,7 +90,7 @@ impl<E: Environment> Disk<E> {
                     continue;
                 }
                 Action::Look => return Next::Event(Event::Found(self.look().await)),
-                Action::Run(store) => return Next::Began(Began::Runs(store)),
+                Action::Run(identity) => return Next::Began(Began::Runs(identity)),
                 Action::End(why) => return Next::Began(Began::Ends(why)),
                 Action::Write(node) => {
                     let written = self.write(last.as_ref(), &node).await;
@@ -217,6 +217,7 @@ impl<E: Environment> Disk<E> {
                 Standing::Member => "member",
                 Standing::Joining(order) => order.as_str(),
             },
+            rebuilt: next.rebuilt,
             known: next.peers.keys().copied().collect(),
             counts: next.peers.values().map(|peer| peer.count).collect(),
             stores: next.peers.values().map(|peer| peer.store).collect(),

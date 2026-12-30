@@ -33,6 +33,7 @@ fn node(standing: Standing) -> NodeFile {
         count: 2,
         run,
         standing,
+        rebuilt: false,
         founding: IS.founding,
         peers: BTreeMap::from([(3, itself)]),
         gave_up: Vec::new(),
@@ -268,7 +269,7 @@ fn rows_11_and_12_end_where_the_engine_is_gone_or_another_one() {
     for engine in [whole(OTHER), nameless] {
         assert_eq!(does(member(engine.clone())), ends(End::AnotherEngine));
         let (_, broken) = start(member(engine), Variant::EngineNotCompared);
-        assert_eq!(broken.last(), Some(&Action::Run(Some(STORE))));
+        assert!(matches!(broken.last(), Some(Action::Run(Some(_)))));
     }
 }
 
@@ -280,8 +281,15 @@ fn rows_13_and_14_run_with_the_start_on_the_disk_first() {
         ..engine(Some(b"ananke raft store lost\na hole\n".to_vec()), false)
     };
     let cut_off = later(Marker::Absent);
-    let next = node(Standing::Member).started(7);
-    let runs = [Action::Write(next.clone()), Action::Run(Some(STORE))];
+    let runs = |next: &NodeFile| {
+        let identity = Identity {
+            store: STORE,
+            rebuilt: next.rebuilt,
+        };
+        [Action::Write(next.clone()), Action::Run(Some(identity))]
+    };
+    // Each engine but the first is one that was built after a loss, or that this start will build.
+    let mut next = node(Standing::Member).started(7);
     for engine in [
         whole(STORE),
         engine(Some(b"ananke raft store lost\na hole\n".to_vec()), false),
@@ -289,15 +297,23 @@ fn rows_13_and_14_run_with_the_start_on_the_disk_first() {
         later(Marker::Lost("a table is gone".to_owned())),
         cut_off.clone(),
     ] {
+        next.rebuilt = engine != whole(STORE);
         let found = there(Some(node(Standing::Member)), engine);
         let (mut state, actions) = start(found, Variant::Correct);
-        assert_eq!(actions, runs);
+        assert_eq!(actions, runs(&next));
         // The new run counts once it is on the disk.
         assert_eq!(state.node(), Some(&node(Standing::Member)));
         assert_eq!(state.step(Event::Done), NOTHING);
         assert_eq!(state.node(), Some(&next));
         assert_eq!(state.step(Event::Minute), NOTHING);
     }
+    // Once written down it stays, wherever the engine stands. The name alone forgets it.
+    let mut rebuilt = node(Standing::Member);
+    rebuilt.rebuilt = true;
+    let found = || there(Some(rebuilt.clone()), whole(STORE));
+    assert_eq!(does(found()), runs(&rebuilt.clone().started(7)));
+    let (_, broken) = start(found(), Variant::RebuiltByName);
+    assert_eq!(broken, runs(&node(Standing::Member).started(7)));
     let found = there(Some(node(Standing::Member)), cut_off);
     let (_, broken) = start(found, Variant::NoMarkerIsGone);
     assert_eq!(broken, ends(End::EngineGone));

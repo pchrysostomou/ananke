@@ -6,7 +6,7 @@ use std::io;
 
 use ananke_env::{Environment, Rng};
 use ananke_shard::identity::{
-    Began, Configured, Disk, Identity, NodeFile, Peer, Run, Standing, State, Variant,
+    Began, Configured, Disk, NodeFile, Peer, Run, Standing, State, Variant,
 };
 use ananke_shard::server::{self, Range, ServerConfig, initial_state};
 
@@ -41,6 +41,7 @@ pub fn member(config: &ServerConfig) -> NodeFile {
         count: 1,
         run: Run::default(),
         standing: Standing::Member,
+        rebuilt: false,
         founding: FOUNDING,
         peers: three
             .map(|(id, at)| (id.0, peer(at.to_string(), id.0)))
@@ -85,8 +86,8 @@ pub async fn process<E: Environment>(env: E, mut config: ServerConfig, variant: 
     let random = u32::try_from(env.rng().below(1 << 32)).unwrap_or_default();
     let mut state = State::new(is, random, variant);
     let began = disk(env.clone(), &config, variant).begin(&mut state).await;
-    if let Began::Runs(store) = began {
-        config.identity = store.map(|store| Identity { store });
+    if let Began::Runs(identity) = began {
+        config.identity = identity;
         // Its error is in the trace.
         let _ = server::run(env, config).await;
     }

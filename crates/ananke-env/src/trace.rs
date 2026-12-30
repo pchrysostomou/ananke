@@ -902,6 +902,9 @@ pub enum TraceEvent {
         run: u64,
         /// Whether it is a member, or what order it is carrying out.
         state: &'static str,
+        /// Whether its engine was built after a loss.
+        // D-309
+        rebuilt: bool,
         /// The nodes that it knows, itself too, in order.
         known: Vec<u64>,
         /// For each of them, how many stores its number has had.

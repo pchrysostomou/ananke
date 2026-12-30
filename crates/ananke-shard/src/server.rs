@@ -287,7 +287,9 @@ pub struct ServerConfig {
     pub trace_rounds: bool,
     /// Who the node is, where whoever starts it has read that from the node's disk ([`crate::identity`]).
     /// Such a node founds nothing: its first state was on the disk before it was a member, and an engine
-    /// without one ends the start. Each engine that a re-seed makes is marked with the store's number.
+    /// without one ends the start. Each engine that a re-seed makes is marked with the store's number,
+    /// and [`Identity::rebuilt`](crate::identity::Identity::rebuilt) says whether a re-seed made the
+    /// one that is there.
     /// `None` is a node that takes an empty engine for a new one, as every node did before D-306
     /// (ananke#43).
     // D-306
@@ -6497,6 +6499,15 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         }
     }
 
+    // The node runs on an engine that a re-seed built, this start's or an earlier one's. So a
+    // replica it held before its loss is one it cannot name, and every replica a placeholder's
+    // install creates here is quarantined (D-035; SHARD.md §5's Q26 reason holds only on a node
+    // that lost no engine). A node that knows who it is has that written down. For any other the
+    // name of the engine's directory says it.
+    // D-109, D-309
+    let rebuilt_before = identity.map_or(engine.dir != base_dir, |is| is.rebuilt);
+    let on_a_reseed = reseeded_now || rebuilt_before;
+
     // §2: a fresh bootstrap node writes the initial state, computed from configuration
     // alone, in one synced batch before its tasks run, and its meta replica traces
     // range 1's first record at index 0 (§8). The digest of the bootstrap
@@ -6517,7 +6528,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let local = local.clone();
         move |error| local.push(Local::Failed(error))
     });
-    let founds = is_bootstrap && !reseeded_now && engine.dir == base_dir;
+    let founds = is_bootstrap && !on_a_reseed;
     let founded_with = if founds {
         engine_of_node
             .get(&system::digest_key())
@@ -6570,14 +6581,6 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // D-306
     let made_before = (identity.is_some() && founded_with.is_some())
         .then(|| initial_state(&bootstrap, &servers, &bootstrap_ranges, &hosted).1);
-    // The same two facts read the other way: the node runs on an engine a re-seed
-    // built, this start's or an earlier one's, so a replica it held before its loss is
-    // one it cannot name, and every replica a placeholder's install creates here is
-    // quarantined (D-035; SHARD.md §5's Q26 reason holds only on a node that lost no
-    // engine).
-    // D-109
-    let on_a_reseed = reseeded_now || engine.dir != base_dir;
-
     // The node's stores and replicas, shared by the host, the `apply` task and the
     // `snapshot` task and mutable behind a lock: a split adds a range at its apply
     // (SHARD.md §5; D-100).

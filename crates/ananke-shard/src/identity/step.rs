@@ -33,7 +33,7 @@ use std::fmt;
 use ananke_env::TraceEvent;
 use ananke_raft::store::{Marker, joining_mark};
 
-use super::{NodeFile, Order, Standing, Variant};
+use super::{Identity, NodeFile, Order, Standing, Variant};
 use crate::reseed::FIRST_GENERATION;
 
 /// Who the program's own configuration says that this node is.
@@ -187,9 +187,9 @@ pub enum Action {
     RemoveEngine(u64),
     /// Make the engine of this store, up to its whole mark.
     MakeEngine(u64),
-    /// Run the server on the store of this number. `None` is a server that founds: only
-    /// [`Variant::BlankFounds`] says it.
-    Run(Option<u64>),
+    /// Run the server on this store. `None` is a server that founds: only [`Variant::BlankFounds`]
+    /// says it.
+    Run(Option<Identity>),
     /// End the process.
     End(End),
 }
@@ -400,11 +400,22 @@ impl State {
             Some(_) => "runs",
         };
         self.node = Some(node.clone());
-        let node = node.started(self.random);
+        let mut node = node.started(self.random);
+        // A re-seed builds a generation of its own, and one that this start will see to is known by
+        // the mark. So the start that finds either writes it down, and from then on it stays: an
+        // engine can stand in the configured directory and be one that was built after a loss. A
+        // server that has to re-seed for another reason knows it by itself until the next start.
+        // D-309
+        let built = does != "runs" || !matches!(engine.newest, Some((FIRST_GENERATION, _)));
+        node.rebuilt = built || (node.rebuilt && self.variant != Variant::RebuiltByName);
+        let runs = Identity {
+            store: node.store,
+            rebuilt: node.rebuilt,
+        };
         let actions = vec![
             self.says("member", does, Some(&node)),
             Action::Write(node.clone()),
-            Action::Run(Some(node.store)),
+            Action::Run(Some(runs)),
         ];
         self.at = At::Doing(node);
         actions

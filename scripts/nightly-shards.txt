@@ -381,7 +381,7 @@
 14	shard	0.4	seed_1032_a_retry_another_split_left_outside_its_range_is_answered_truly	6
 14	raft	0.2	seed_1885_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation	1
 14	lean	0.1	a_watcher_that_looks_records_back_refuses_a_lean_run	3
-# shard 15: 15364.3 cpu s
+# shard 15: 15373.4 cpu s
 15	split	3817.7	a_long_right_half_costs_offices_where_an_acknowledged_chunk_keeps_none	2
 15	node	2450.9	a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node	6
 15	ranges	1871.4	a_node_that_leaves_a_refused_reads_registration_behind_is_caught	5
@@ -400,6 +400,7 @@
 15	collection	41.0	a_change_that_leaves_the_read_it_finds_waiting_is_caught	3
 15	node	27.9	the_range_layers_folds_agree_one_by_one_and_check_14_trips_under_collection_answers_named_asker	4
 15	node	19.5	the_range_layers_folds_agree_one_by_one_and_checks_7_8_and_9_trip_under_split_not_atomic	5
+15	reseed	9.1	an_engine_built_after_a_loss_is_one_in_the_configured_directory_too	3
 15	node	3.8	the_node_names_the_same_tied_read_peak_with_one_worker_and_four	3
 15	scale	1.6	a_frame_for_each_message_breaks_the_rule_on_a_round	1
 15	node	0.9	the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_trust_stale_descriptor	6

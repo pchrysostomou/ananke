@@ -86,9 +86,10 @@ use ananke_raft::apply::Command;
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::message::Message;
-use ananke_raft::store::{STORE_MARKER, is_marked_lost, mark_store_lost, marker_path};
+use ananke_raft::store::{Marker, STORE_MARKER, is_marked_lost, mark_store_lost, marker_path};
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::identity;
 use ananke_shard::invariants::{Held, installs_compared};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
@@ -3123,6 +3124,67 @@ enum Again {
     LeftHalf,
     /// A split of a range `x` got back by its log: [`run_split_of_a_replayed_range`].
     Replayed,
+    /// `x` crashes once its re-seed is whole and before anything has come to it, what it rebuilt is
+    /// moved into the configured directory, and it starts again: [`run_moved_after_reseed`].
+    // D-309
+    Moved(identity::Variant),
+}
+
+/// Crashes `x` at the first moment at which the engine that its re-seed builds is marked whole, and
+/// gives every file of it to the configured directory, whose own it takes away: an engine that was
+/// built after a loss, under the name of one that was not. `x` is up again then, with no server. The
+/// answer is why that could not be done.
+// D-309
+fn move_the_rebuilt(sim: &mut Sim, at: NodeId, x: u64) -> Option<String> {
+    let base = PathBuf::from(DIR);
+    let built = generation_dir(&base, 1);
+    let marked = Marker::Whole(Some(crate::identity::store(x)));
+    let marker = marker_path(&built);
+    let deadline = sim.now() + SPLIT_BUDGET;
+    while Marker::of(sim.durable_contents(at, &marker).as_deref()) != marked {
+        if sim.now() >= deadline {
+            return Some(format!(
+                "node {x}'s re-seed was not whole in {SPLIT_BUDGET:?}"
+            ));
+        }
+        sim.run_for(ARM_STEP);
+    }
+    sim.crash(at);
+    sim.run_for(GONE);
+    sim.restart(at);
+    let moved: Arc<Mutex<bool>> = Arc::default();
+    let (done, env) = (moved.clone(), sim.env(at));
+    env.clone().spawn("operator", async move {
+        let fs = env.fs();
+        let mut dirs = vec![base.clone()];
+        while let Some(dir) = dirs.pop() {
+            for name in fs.read_dir(&dir).await.unwrap_or_default() {
+                let path = dir.join(name);
+                if fs.remove_file(&path).await.is_err() {
+                    dirs.push(path);
+                }
+            }
+            let _ = fs.sync_dir(&dir).await;
+        }
+        for name in fs.read_dir(&built).await.unwrap_or_default() {
+            let _ = fs.rename(&built.join(&name), &base.join(&name)).await;
+        }
+        let synced = [fs.sync_dir(&base).await, fs.sync_dir(&built).await];
+        let left = fs.read_dir(&built).await.unwrap_or_default();
+        *done.lock().expect("the word") = left.is_empty() && synced.iter().all(Result::is_ok);
+    });
+    sim.run_for(SPLIT_SLICE);
+    let moved = *moved.lock().expect("the word");
+    (!moved).then(|| format!("node {x}'s rebuilt engine was not moved in {SPLIT_SLICE:?}"))
+}
+
+/// [`run_after_split`] at three nodes that know who they are and go by `rules`, where the engine that
+/// `x` has rebuilt stands in the configured directory from its second start on ([`Again::Moved`]).
+/// The right half comes back to it only then.
+// D-309
+#[must_use]
+pub fn run_moved_after_reseed(seed: u64, rules: identity::Variant) -> AfterSplit {
+    after_split(seed, NodeVariants::correct(), Again::Moved(rules))
 }
 
 /// The runs above; `again` says which.
@@ -3131,15 +3193,33 @@ fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSpl
     let nodes: Vec<NodeId> = (0..SERVERS as usize).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let variants = Variants::default();
+    let start = |sim: &Sim, id: u64, loses: bool| {
+        let at = nodes[id as usize - 1];
+        let Again::Moved(rules) = again else {
+            return spawn(sim, at, id, variants, node_variants, loses);
+        };
+        // D-309: a node with a name.
+        let (env, config) = (sim.env(at), server_config(id, variants, node_variants));
+        env.clone().spawn("node", async move {
+            let lost = "the scenario lost this node's store";
+            if !loses || mark_store_lost(&env, Path::new(DIR), lost).await.is_ok() {
+                crate::identity::process(env, config, rules).await;
+            }
+        });
+    };
+    if let Again::Moved(_) = again {
+        for id in 1..=SERVERS {
+            let env = sim.env(nodes[id as usize - 1]);
+            let config = server_config(id, variants, node_variants);
+            env.clone().spawn("found", async move {
+                let made = crate::identity::found(env, &config).await;
+                made.expect("the disk takes it");
+            });
+        }
+        sim.run_for(SPLIT_SETTLE);
+    }
     for id in 1..=SERVERS {
-        spawn(
-            &sim,
-            nodes[id as usize - 1],
-            id,
-            variants,
-            node_variants,
-            false,
-        );
+        start(&sim, id, false);
     }
     {
         let env = sim.env(client);
@@ -3233,7 +3313,15 @@ fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSpl
     // refusal's own marker is written after it, and nothing else may be (D-117).
     report.refused_before = audit_tree(&mut sim, at, Path::new(DIR));
     sim.restart(at);
-    spawn(&sim, at, x, variants, node_variants, true);
+    start(&sim, x, true);
+    if let Again::Moved(_) = again {
+        report.unbuilt = move_the_rebuilt(&mut sim, at, x);
+        if report.unbuilt.is_some() {
+            report.records = sim.trace();
+            return report;
+        }
+        start(&sim, x, false);
+    }
     sim.run_for(SPLIT_AFTER);
     if again == Again::Replayed {
         // PROPOSED(D-138): a split of a range `x` got back by its log (#199). `x` made no

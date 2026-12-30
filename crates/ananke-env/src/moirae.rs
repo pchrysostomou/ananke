@@ -1190,6 +1190,7 @@ fn convert(
             store,
             run,
             state,
+            rebuilt,
             known,
             counts,
             stores,
@@ -1201,6 +1202,7 @@ fn convert(
                 ("store", drawn(*store)),
                 ("run", int(*run)),
                 ("state", Json::str(state)),
+                ("rebuilt", Json::Bool(*rebuilt)),
                 ("known", ids(known)),
                 ("counts", ids(counts)),
                 (

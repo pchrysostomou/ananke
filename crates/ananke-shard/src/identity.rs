@@ -31,6 +31,9 @@ use ananke_raft::store::MarkerVariant;
 pub struct Identity {
     /// The number of its store, which its engine's marker names.
     pub store: u64,
+    /// Whether its engine was built after a loss ([`NodeFile::rebuilt`]).
+    // D-309
+    pub rebuilt: bool,
 }
 
 /// Which rules a node goes by. The first is right. Each of the others leaves one out, for a test
@@ -62,6 +65,10 @@ pub enum Variant {
     /// Known-buggy: a re-seed that was cut off before its engine was marked counts as an engine
     /// that is gone.
     NoMarkerIsGone,
+    /// Known-buggy: only the name of its directory says whether an engine was built after a loss, as
+    /// before D-309.
+    // D-309
+    RebuiltByName,
 }
 
 impl Variant {
