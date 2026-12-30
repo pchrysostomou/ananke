@@ -35,7 +35,7 @@ use ananke_env::TraceEvent;
 use ananke_raft::store::{Marker, joining_mark};
 
 use super::founding::{Asked, Here, Packet, To, Told};
-use super::{Identity, NodeFile, Order, Standing, Variant};
+use super::{NodeFile, Order, Standing, Variant};
 use crate::reseed::FIRST_GENERATION;
 
 /// Who the program's own configuration says that this node is.
@@ -200,7 +200,7 @@ pub enum Action {
     MakeEngine(u64),
     /// Run the server on this store. `None` is a server that founds: only [`Variant::BlankFounds`]
     /// says it.
-    Run(Option<Identity>),
+    Run(Option<u64>),
     /// Send this.
     // D-309
     Send(To, Packet),
@@ -456,14 +456,10 @@ impl State {
         // D-309
         let built = does != "runs" || !matches!(engine.newest, Some((FIRST_GENERATION, _)));
         node.rebuilt = built || (node.rebuilt && self.variant != Variant::RebuiltByName);
-        let runs = Identity {
-            store: node.store,
-            rebuilt: node.rebuilt,
-        };
         let actions = vec![
             self.says("member", does, Some(&node)),
             Action::Write(node.clone()),
-            Action::Run(Some(runs)),
+            Action::Run(Some(node.store)),
         ];
         self.at = At::Doing(node, true);
         actions

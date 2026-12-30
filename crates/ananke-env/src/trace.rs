@@ -889,6 +889,34 @@ pub enum TraceEvent {
         /// How often the store was started, with this start.
         run: u64,
     },
+    /// A node has taken the first packet of another store since its start (ananke#43).
+    // D-308
+    NodeHears {
+        /// The node.
+        node: u64,
+        /// The node that sent it.
+        from: u64,
+        /// That one's store.
+        store: u64,
+        /// The address that it came from.
+        at: SocketAddr,
+    },
+    /// A node drops packets of an address for this reason. It says so once a minute (ananke#43).
+    // D-308
+    NodeDrops {
+        /// The node.
+        node: u64,
+        /// The address that they come from, or that they were to go to.
+        at: SocketAddr,
+        /// The node that the first one names as its sender, 0 for a client's and for one without a head.
+        from: u64,
+        /// The store that it names.
+        store: u64,
+        /// The cluster that it names.
+        cluster: u64,
+        /// Why.
+        why: &'static str,
+    },
     /// A node has written the file that says who it is, and the file is on its disk (ananke#43).
     // D-306
     NodeWritten {

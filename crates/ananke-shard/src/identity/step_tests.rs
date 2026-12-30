@@ -287,13 +287,7 @@ fn rows_13_and_14_run_with_the_start_on_the_disk_first() {
         ..engine(Some(b"ananke raft store lost\na hole\n".to_vec()), false)
     };
     let cut_off = later(Marker::Absent);
-    let runs = |next: &NodeFile| {
-        let identity = Identity {
-            store: STORE,
-            rebuilt: next.rebuilt,
-        };
-        [Action::Write(next.clone()), Action::Run(Some(identity))]
-    };
+    let runs = |next: &NodeFile| [Action::Write(next.clone()), Action::Run(Some(next.store))];
     // Each engine but the first is one that was built after a loss, or that this start will build.
     let mut next = node(Standing::Member).started(7);
     for engine in [

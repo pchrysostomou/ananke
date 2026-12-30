@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 
 use super::step::{Action, At, State};
-use super::{Identity, NodeFile, Order, Peer, Run, Standing, Variant};
+use super::{NodeFile, Order, Peer, Run, Standing, Variant};
 
 /// For how many seconds first has to be silent before one of the others goes to another first.
 const SILENT: u32 = 10;
@@ -349,10 +349,7 @@ impl State {
         let store = node.store;
         let mut actions = vec![Action::Write(node.clone())];
         actions.extend(late.then_some(Action::MakeEngine(store)));
-        actions.push(Action::Run(Some(Identity {
-            store,
-            rebuilt: node.rebuilt,
-        })));
+        actions.push(Action::Run(Some(store)));
         self.does(node, true, actions)
     }
 

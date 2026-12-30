@@ -15,7 +15,7 @@ use super::file::{self, FILE, FILE_NEW, Read};
 use super::step::{
     Action, End, EngineDir, EngineSays, Event, Failure, Found, NodeSays, Own, State,
 };
-use super::{Identity, NodeFile, Standing, Variant};
+use super::{NodeFile, Standing, Variant};
 use crate::collection::inventory_dir;
 use crate::reseed::{FIRST_GENERATION, generation_dir, generation_of};
 
@@ -26,7 +26,7 @@ const LOOK: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Began {
     /// A server is to run on this store ([`Action::Run`]).
-    Runs(Option<Identity>),
+    Runs(Option<u64>),
     /// The process ends.
     Ends(End),
 }
@@ -92,7 +92,7 @@ impl<E: Environment> Disk<E> {
                 // D-309: they are for the socket that a node waits at, and no node has one yet.
                 Action::Send(..) | Action::Tell(_) => continue,
                 Action::Look => return Next::Event(Event::Found(self.look().await)),
-                Action::Run(identity) => return Next::Began(Began::Runs(identity)),
+                Action::Run(store) => return Next::Began(Began::Runs(store)),
                 Action::End(why) => return Next::Began(Began::Ends(why)),
                 Action::Write(node) => {
                     let written = self.write(last.as_ref(), &node).await;

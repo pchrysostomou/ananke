@@ -6,7 +6,7 @@ use std::io;
 
 use ananke_env::{Environment, Rng};
 use ananke_shard::identity::{
-    Began, Configured, Disk, NodeFile, Peer, Run, Standing, State, Variant,
+    self, Began, Configured, Disk, Identity, NodeFile, Peer, Run, Standing, State, Variant,
 };
 use ananke_shard::server::{self, Range, ServerConfig, initial_state};
 
@@ -55,10 +55,11 @@ pub fn member(config: &ServerConfig) -> NodeFile {
 fn disk<E: Environment>(env: E, config: &ServerConfig, variant: Variant) -> Disk<E> {
     let system = [Range::root(), Range::meta()].into_iter();
     let ranges: Vec<Range> = system.chain(config.ranges.iter().cloned()).collect();
+    let is = Identity::new(config, member(config), variant).expect("three nodes with addresses");
     let first = config
         .bootstrap
         .contains(&config.id)
-        .then(|| initial_state(&config.bootstrap, &config.servers, &ranges, &ranges).0);
+        .then(|| initial_state(&config.bootstrap, &is.founders(), &ranges, &ranges).0);
     Disk::new(env, config.engine.clone(), first, variant)
 }
 
@@ -78,7 +79,7 @@ pub async fn found<E: Environment>(env: E, config: &ServerConfig) -> io::Result<
 }
 
 /// A process of the node of `config`: the look at its disk, and the server behind it if one is to run.
-pub async fn process<E: Environment>(env: E, mut config: ServerConfig, variant: Variant) {
+pub async fn process<E: Environment>(env: E, config: ServerConfig, variant: Variant) {
     let is = Configured {
         node: config.id.0,
         founding: FOUNDING,
@@ -87,9 +88,10 @@ pub async fn process<E: Environment>(env: E, mut config: ServerConfig, variant: 
     let random = u32::try_from(env.rng().below(1 << 32)).unwrap_or_default();
     let mut state = State::new(is, random, variant);
     let began = disk(env.clone(), &config, variant).begin(&mut state).await;
-    if let Began::Runs(identity) = began {
-        config.identity = identity;
-        // Its error is in the trace.
-        let _ = server::run(env, config).await;
-    }
+    // An error of either is in the trace.
+    let _ = match (began, state.node().cloned()) {
+        (Began::Runs(Some(_)), Some(node)) => identity::run(env, config, node, variant).await,
+        (Began::Runs(_), _) => server::run(env, config).await,
+        _ => Ok(()),
+    };
 }

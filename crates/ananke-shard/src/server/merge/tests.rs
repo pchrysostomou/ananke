@@ -219,7 +219,7 @@ async fn run(env: SimEnv, start: Start, payloads: Vec<Payload>) -> Left {
         last_begun: Arc::default(),
         env: env.clone(),
         id: ServerId(1),
-        sock: Arc::new(sock),
+        sock: Arc::new(crate::identity::Named::plain(env.clone(), sock)),
         stores: Arc::new(Mutex::new([(range, store.clone())].into())),
         replicas: Arc::new(Mutex::new([(range, replica.clone())].into())),
         local: Queue::new(),

@@ -17,11 +17,6 @@ use super::*;
 const DATA: &str = "/data";
 const ENGINE: &str = "/data/engine";
 const STORE: u64 = 0x91ab_03c2_d4e5_f607;
-/// The store as a server gets it at a node whose engine is the one of its founding.
-const FOUNDED: Identity = Identity {
-    store: STORE,
-    rebuilt: false,
-};
 const OTHER: u64 = 0x77e0_a1b2_c3d4_e5f6;
 const KIND: io::ErrorKind = io::ErrorKind::Other;
 
@@ -287,13 +282,8 @@ fn an_engine_of_another_store_is_left_alone() {
 /// re-seed. Without the sum the engine seems to be another store's, and the node ends for nothing.
 #[test]
 fn a_changed_digit_in_the_marker_is_a_loss_and_makes_no_other_store() {
-    // D-309: what the re-seed builds is an engine that was built after a loss.
-    let rebuilt = Identity {
-        rebuilt: true,
-        ..FOUNDED
-    };
     for (variant, expected) in [
-        (Variant::Correct, Began::Runs(Some(rebuilt))),
+        (Variant::Correct, Began::Runs(Some(STORE))),
         (
             Variant::MarkerSumNotCompared,
             Began::Ends(End::AnotherEngine),
@@ -318,6 +308,14 @@ fn a_changed_digit_in_the_marker_is_a_loss_and_makes_no_other_store() {
             put(&env, "RAFT-STORE", mark).await;
         });
         assert_eq!(start(&mut sim, node, variant, None), Some(expected));
+        // D-309: what the re-seed builds is an engine that was built after a loss.
+        let there = on(&mut sim, node, |env| async move {
+            disk(&env, Variant::Correct).node().await.unwrap()
+        });
+        let Some(Read::Whole(there)) = there else {
+            panic!("NODE is whole");
+        };
+        assert_eq!(there.rebuilt, variant == Variant::Correct);
     }
 }
 
@@ -355,7 +353,7 @@ fn a_written_file_outlives_a_loss_of_power() {
 /// runs with its own store: `NODE` has counted the two starts that it was there for.
 #[test]
 fn a_member_whose_disk_is_away_for_one_start_waits_and_then_runs_with_its_own_store() {
-    let its_own = Some(Began::Runs(Some(FOUNDED)));
+    let its_own = Some(Began::Runs(Some(STORE)));
     for (variant, without) in [
         (Variant::Correct, None),
         (Variant::BlankFounds, Some(Began::Runs(None))),
@@ -414,7 +412,7 @@ fn a_disk_that_is_mounted_while_the_node_waits_is_found_within_a_minute() {
             let found = Some(Began::Ends(End::AnotherDisk));
             assert_eq!(*began.lock().unwrap(), found, "mounted after {after} s");
             let next = start(&mut sim, node, variant, None);
-            assert_eq!(next, Some(Began::Runs(Some(FOUNDED))));
+            assert_eq!(next, Some(Began::Runs(Some(STORE))));
         }
     }
 }
