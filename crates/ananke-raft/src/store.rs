@@ -556,6 +556,15 @@ pub fn marker_path(engine_dir: &Path) -> PathBuf {
     engine_dir.join(STORE_MARKER)
 }
 
+/// Whether `name` stands in an engine's directory before the engine is opened: the format's record,
+/// the marker, or the unfinished one of either.
+// D-306
+#[must_use]
+pub fn before_the_engine(name: &str) -> bool {
+    use crate::format::{FORMAT_FILE, FORMAT_TMP};
+    [FORMAT_FILE, FORMAT_TMP, STORE_MARKER, MARKER_TMP].contains(&name)
+}
+
 /// Reads a whole file, or `None` if it does not exist.
 async fn read_whole<E: Environment>(env: &E, path: &Path) -> io::Result<Option<Bytes>> {
     let file = match env.fs().open(path, OpenOptions::new().read(true)).await {

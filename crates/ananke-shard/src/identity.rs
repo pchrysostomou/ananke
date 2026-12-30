@@ -4,20 +4,22 @@
 //! votes as if it had never seen anything, and an acknowledged write can be lost. This module tells
 //! the two apart. A disk gets a number once, drawn by the node itself on an operator's word: the
 //! number of the *store*. It stands in two places: in the file `NODE` beside the engine
-//! ([`file`]), and in the engine's own marker ([`ananke_raft::store::Marker::Whole`]). `NODE` says
+//! ([`mod@file`]), and in the engine's own marker ([`ananke_raft::store::Marker::Whole`]). `NODE` says
 //! that the node is a *member* only when the engine is whole, and it says so last. So where it says
 //! so and no such engine is there, the engine is lost and never new. Where there is no `NODE`, the
 //! node waits for an operator, and founds and votes for nothing.
 //!
-//! [`step`] decides what a start does, without touching anything, so that a model can try every
-//! order of events.
+//! [`mod@step`] decides what a start does, without touching anything, so that a model can try every
+//! order of events. [`mod@disk`] looks for it, and does what it says.
 //!
 //! No server goes by any of it yet.
 // D-306
 
+pub mod disk;
 pub mod file;
 pub mod step;
 
+pub use disk::{Began, Disk};
 pub use file::{NodeFile, Order, Peer, Run, Standing};
 pub use step::{Action, Configured, End, Event, Failure, State};
 
