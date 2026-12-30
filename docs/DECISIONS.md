@@ -53916,14 +53916,10 @@ directory,* or to go on without a lock. *A bound on a value as a setting,* for t
   node runs where it has to end.
 - *Two exit codes exchanged,* a value that is too large let through, the two values of a compare-and-set counted apart, a short
   ballast, a line counted from 0, a flusher's failure as a detail, a sample with another default than the program's.
-- *What the review found, as it was:* an address that is not allowed ends with 21 and an error of the disk with 23, a deleted
-  ballast is back, no word of a new store, a line for each try to reach a node, port 0 taken ([52604706373](https://github.com/pchrysostomou/ananke/actions/runs/52604706373)).
-  An error of the disk ends with 23 where a start reads, records or heals the store's format or adopts a snapshot, no word of a
-  store in an empty directory `engine`, no name of a ballast that is a directory ([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)).
-- *A store that cannot be opened for once* (the third test of D-302): the program ends with 23 and not with 21 where the open of
-  the store, or the end of a re-seed, puts words before the error and loses its number. Where the loss of a store is a detail,
-  the log does not say why ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166), [52666292645](https://github.com/pchrysostomou/ananke/actions/runs/52666292645)).
-- *A process's last line is read from a log that a shell writes into all the time:* all of 50 runs fail ([52612081208](https://github.com/pchrysostomou/ananke/actions/runs/52612081208)).
+- *What the reviews found, each as it was:* an error of the disk ends with 23, an address that is not allowed with 21, a deleted
+  ballast is back, no word of a new store, a line for each try to reach a node ([52604706373](https://github.com/pchrysostomou/ananke/actions/runs/52604706373), [52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)).
+- *A store that cannot be opened for once* (third test of D-302): 23 and not 21 where the words before an error cost it
+  its number, and no reason in the log where the loss of a store is a detail ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166), [52666292645](https://github.com/pchrysostomou/ananke/actions/runs/52666292645)).
 
 **No seed moves.** The digests of the sweeps' traces are the same before and after, 1,850 lines of 185 families ([52583578930](https://github.com/pchrysostomou/ananke/actions/runs/52583578930),
 [52604728494](https://github.com/pchrysostomou/ananke/actions/runs/52604728494)), and with D-293 to D-304 ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166)): no sweep writes above the bounds.
@@ -53991,8 +53987,7 @@ writes over it, and reads the key again once the first one has ended.
 
 **Decided 2026-12-29.**
 
-**What was missing.** No two nodes of the program had ever talked to each other. Everything that was known of three nodes came
-from the simulator.
+**What was missing.** No two nodes of the program had ever talked to each other. What was known came from the simulator.
 
 **Decision.** `tests/cluster.rs` starts three nodes with the built `ananke-server` and asks them with the built
 `ananke-client`. Keys are written. Four puts go out at once, and when the first of them has ended the node that leads the keys
@@ -54017,9 +54012,9 @@ starts again on its own disk. Then each of the three is handed the lead, and eve
 (D-015), and it never closed one. After 400 calls of `ananke-client` the three nodes had 343, 479 and 469 files open, all but
 20 of them such connections ([52597146421](https://github.com/pchrysostomou/ananke/actions/runs/52597146421)). Many systems give a process 1,024 files or fewer. Now the task that sends also
 reads. Nothing comes on that connection, so a read ends only when the other side is gone. Then it closes the connection, and
-makes another one when there is something to send. What stays for each client is a task and a place in a table. Where an answer
-still waits for one that is gone, the node tries every two seconds to reach it, for as long as it lives (read, not measured).
-Both end with step 5 of the plan, where an answer goes back on the client's own connection.
+makes another one when there is something to send. What stays for each client is a task and a place in a table, and where an
+answer still waits for one that is gone, a try every two seconds to reach it (read, not measured). Both end with step 5 of the
+plan, where an answer goes back on the client's own connection.
 
 **What it does not show.** A loss of power: a killed process loses nothing that the system has taken from it. A cut network, a
 node that stands still, a disk that fails while a node runs. More than one kill in a run, or a history of concurrent clients
@@ -54029,15 +54024,12 @@ that a checker judges. Those are step 5 of D-292.
 - *Ports from the system.* The connections that a node makes take their own ports from the same ones, so a node that was killed
   can find its port taken.
 - *To ask only a node's log whether it has caught up.* A read from that node alone is what a user would see.
-- *A failure at the first unknown.* It is an answer that the client gives on purpose (D-300).
 
-**How it was tested.** Fifty runs of each test pass, four clusters at a time on a machine with four processors, and one after
-another ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889), [52604784090](https://github.com/pchrysostomou/ananke/actions/runs/52604784090); then the same four at a time, and 25 of
-each in a row, [52613087173](https://github.com/pchrysostomou/ananke/actions/runs/52613087173)). Joined with D-303 and D-304, 25 runs of each of the three tests in a row pass
-([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166)).
-- *How many writes end as unknown* depends on how long a sync of the disk takes: three of the four puts at a kill at most, and
-  between 0 and 163 in a hundred runs. The mend of the connections is not the reason. The old network and the new one had 7 and
-  15 in fifty runs each on one machine, and 7 and 4 on another ([52605713323](https://github.com/pchrysostomou/ananke/actions/runs/52605713323)); with each sync 25 ms longer, 150 and 149 ([52605856791](https://github.com/pchrysostomou/ananke/actions/runs/52605856791)).
+**How it was tested.** Fifty runs of each test pass, four clusters at a time on a machine with four processors, and
+one after another ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889), [52604784090](https://github.com/pchrysostomou/ananke/actions/runs/52604784090), [52613087173](https://github.com/pchrysostomou/ananke/actions/runs/52613087173)). Joined with D-303 and D-304, 25 runs
+of each of the three tests in a row pass ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166)).
+- *How many writes end as unknown* depends on how long a sync of the disk takes: three of the four puts at a kill at most,
+  and 0 to 163 in a hundred runs. The mend of the connections is not the reason ([52605713323](https://github.com/pchrysostomou/ananke/actions/runs/52605713323), [52605856791](https://github.com/pchrysostomou/ananke/actions/runs/52605856791)).
 
 Seven plants, each red for its own reason, read ([52597894020](https://github.com/pchrysostomou/ananke/actions/runs/52597894020)):
 - *A node is killed that does not lead:* nobody has taken its lead ([52612081208](https://github.com/pchrysostomou/ananke/actions/runs/52612081208)).
