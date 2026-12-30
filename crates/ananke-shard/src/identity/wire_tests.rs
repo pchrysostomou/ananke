@@ -125,8 +125,7 @@ fn heard(whole: bool) -> Vec<(Kind, Bytes)> {
     first.clone().spawn("one", waits(first, whole));
     client.clone().spawn("nine", asks(client, heard.clone()));
     sim.run_for(Duration::from_secs(3));
-    let all = heard.lock().expect("no panic").clone();
-    all
+    heard.lock().expect("no panic").clone()
 }
 
 #[test]

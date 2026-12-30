@@ -218,6 +218,21 @@ told that it is done (D-305). What stands on a node's disk can now say who the n
 a start that goes by it founds nothing on an empty one: it waits (D-306). Nothing sets that
 yet but tests.
 
+**A founding.** Where nodes know who they are, a cluster begins with an operator's word and at no other
+time (D-309). `init` goes to the smallest of the three founding nodes, *first*. It asks the two others,
+draws the cluster's number, and collects the store that each of them has drawn. It writes the three stores
+down, the *list*, makes its engine, and waits until both others have said that they have the same list and
+a whole engine. Only then is it a member, and the others become members by a member's word. Until then no
+node votes, holds a range or answers a client, and each second first says for whom it waits. A crash of any
+of them delays that and changes nothing. After a lost disk `init` is typed again.
+
+`--give-up C` with an `init` says that the first node of the founding C is gone *for good*: its disk is
+lost, and no machine will start with it again. First asks for that word where one of the others has the list
+of C from another first node. Who gives it while that other machine still lives says something wrong. If at
+the same time two machines run as node 1 and two as node 2, by copied files with wrong addresses, two
+clusters can come of it, each with its own data. This is an argument from the rules; no run has tried it. So
+look for the other machine first, and stop it.
+
 **A node that joins.** It starts with no ranges and knows range 0's addresses. It is
 added by an operator's `AddNode`, a write to range 0 (Q8); the rebalancer then moves
 replicas to it (§7). It creates a replica when a leader's message first names a range it

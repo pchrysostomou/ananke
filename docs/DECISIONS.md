@@ -54453,4 +54453,58 @@ changes.
 
 ---
 
-_Next entry: D-308. Add one before implementing anything not covered above._
+## D-309 — Three nodes found a cluster once, over the wire, by one of them that is a member last of all it asks for, and a node on an empty disk waits and founds nothing (SHARD.md §2; RAFT.md §3; ananke#43)
+
+**Decided 2026-12-30** as a part of the second half of step 9 of the program that runs real nodes (D-292). It is a part of #43.
+
+**Question.** A start that goes by `NODE` waits on an empty disk (D-306). So somebody has to say when a cluster begins, and the
+three disks have to agree on it once, whatever is lost, late or doubled on the way, and however many machines run as one of them.
+
+**Decided.** The founding is a table of six writes (`identity/founding.rs`, W1 to W4'). *First* is the smallest of the three.
+- An operator's `init` goes to first alone. First asks the two others, and takes the order only where both have answered and
+  neither is a member. It draws the cluster's number and its own store. Each of the others joins with a store that it draws itself.
+- First writes *the list*, the stores of all three, once for each cluster, and tells nobody before. The others make their engines
+  and write the list after it. First is a member only when both have said that they have this same list. The others are members
+  when one that is a member has this same list. That is the moment from which a node votes, holds ranges and answers clients.
+- Without the list one of the others may go to another founding, with a new store. With it, it leaves only on first's word that
+  the cluster is given up. A cluster that has a member is never given up, so its three disks stay with it.
+- A node that waits hears an operator, and the identity's own packets. A client is told that nothing was done.
+- A node beyond the three founds with nobody, also where a wrong address brings it a word of first's. The model has no such node.
+
+**Three things that the design did not have.**
+- *`Found` is said again until the list is written.* First said it once, behind W1, and a blank node asks nobody by itself. So one
+  lost packet stopped the founding until a second `init`: on 8 of 20 seeds first said for good that it waited (run 52769443269,
+  the plant "found is said once"). The model could not see it: there each word can be heard at any later time.
+- *The list goes over the wire only where the engine is whole too.* The answer to a question has no field for "I have it", and the
+  design says that a node that has the list says so only then. So whoever hears a list hears both.
+- *First makes its engine at the start that finds the list and none.* It writes the list before its engine, so a crash between
+  the two is a state of its own. Without this the founding stops there on every seed (`ListAlone`).
+
+**Shown.**
+- *The model* of the six writes with a disk lost at any moment, late and old answers, a second `init`, and up to five machines for
+  the three numbers: no two clusters with two living members, no disk of a cluster that has a member in another one, and a way on
+  from each state. Six broken nodes are caught (run 52765882382).
+- *Over the wire* (`sim/founding.rs`), 20 seeds each, with a tenth of the packets lost, a tenth doubled and each up to 1.5 s late:
+  nothing else, a second `init`, a crash, a lost disk, a crash behind the list and behind the first `member`; two machines as
+  node 1; two as node 1 and two as node 2. Green on every seed (run 52769443269). On the same seeds `ListAlone` and `MemberFirst`
+  are caught on all 20, `LeavesWithTheList` on 10. LATELIST
+- *An empty disk* (`sim/disks.rs`, the shape of D-305), at a node of the three and at one beyond them, while the cluster runs.
+  DISKS
+- *The wire's rules*, each with a plant that is red at its own words beside the green library (run 52772148251): a list shown before
+  the engine is whole, an order that a member does not answer, an answer without an open question, a client's packet that a waiting
+  node takes, a node beyond the three that joins the founding.
+- DIGESTS
+
+**Not shown, and not so.**
+- *Two numbers doubled, and a wrong word.* `--give-up` says that the disk of a first node is gone for good. If two machines run as
+  node 1 and two as node 2, and somebody gives a founding up whose first node still lives, two clusters can come of it. That is an
+  argument from the rules, not tried in a run. With one number doubled the new founding cannot end without a node that the other
+  one has. The words stand in SHARD.md §2 for whoever types it.
+- Nothing sets an identity yet but tests: the program comes with the next piece, and `replace` for a lost disk behind it.
+
+**Not done.** The three do not found by themselves at their first start: whether a disk is new or not mounted cannot be told from
+the disk, so a person says it.
+
+---
+
+_Next entry: D-310. Add one before implementing anything not covered above._
