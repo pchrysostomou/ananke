@@ -1485,6 +1485,40 @@ fn a_kill_leaves_what_was_pending_to_the_next_process() {
     );
 }
 
+/// A socket that ends gives its receiver an error, whether that waits already or asks later, and
+/// what was sent to it meanwhile is lost. The task goes on, and its node can bind the address anew.
+// D-294
+#[test]
+fn a_closed_socket_is_an_error_for_its_receiver_and_no_end_of_its_task() {
+    let mut sim = Sim::new(SimConfig::new(5));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    let said: Arc<Mutex<Vec<String>>> = Arc::default();
+    env.clone().spawn("receiver", {
+        let said = said.clone();
+        async move {
+            for _ in 0..2 {
+                let sock = env.net().bind(addr(1)).await.expect("the address is free");
+                for _ in 0..2 {
+                    let word = match sock.recv().await {
+                        Ok(_) => "a message".to_owned(),
+                        Err(error) => error.to_string(),
+                    };
+                    said.lock().unwrap().push(word);
+                }
+            }
+        }
+    });
+    sim.run_for(Duration::from_millis(1));
+    assert!(said.lock().unwrap().is_empty(), "it waits");
+    sim.close_sockets(node);
+    sim.run_for(Duration::from_millis(1));
+    assert_eq!(*said.lock().unwrap(), ["socket closed", "socket closed"]);
+    sim.close_sockets(node);
+    sim.run_for(Duration::from_millis(1));
+    assert_eq!(said.lock().unwrap().len(), 4, "the second socket was one");
+}
+
 /// A crash after the kill treats what the killed process left as it treats what is pending: the
 /// file keeps its name or not, and with it the synced half or more of the other.
 // D-275
@@ -1588,6 +1622,72 @@ fn a_sync_of_what_nobody_left_takes_no_time_and_draws_nothing() {
     let short = Duration::from_micros(400);
     assert_eq!(ask(&mut sim, short), (Duration::ZERO, true));
     assert_eq!(sim.durable_contents(node, Path::new(LEFT)), before);
+}
+
+/// The disk refuses one listing or one removal, on a path that is meant, and does the next one. The
+/// file whose removal it refused is there until then, also after a loss of power.
+// D-293
+#[test]
+fn a_disk_refuses_a_listing_or_a_removal_once() {
+    const FILE: &str = "/dir/file";
+    for refused in [Refused::ReadDir, Refused::Remove] {
+        let mut sim = Sim::new(SimConfig::new(11));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("asker", async move {
+            let (fs, dir) = (env.fs(), Path::new("/dir"));
+            fs.create_dir_all(dir).await.unwrap();
+            let created = OpenOptions::new().write(true).create_new(true);
+            for name in [FILE, "/dir/other"] {
+                fs.open(Path::new(name), created).await.unwrap();
+            }
+            fs.sync_dir(dir).await.unwrap();
+            fs.refuse_next(refused, |path| {
+                path == Path::new(FILE) || path == Path::new("/dir")
+            });
+            fs.read_dir(Path::new("/")).await.unwrap();
+            fs.remove_file(Path::new("/dir/other")).await.unwrap();
+            assert!(fs.refusal_is_due(), "no path of these is meant");
+            let error = if refused == Refused::ReadDir {
+                fs.read_dir(dir).await.map(drop)
+            } else {
+                fs.remove_file(Path::new(FILE)).await
+            };
+            let error = error.expect_err("the disk refuses it").to_string();
+            assert!(error.starts_with("the disk refused the "), "{error}");
+            assert!(!fs.refusal_is_due());
+            assert_eq!(fs.read_dir(dir).await.unwrap(), [Path::new("file")]);
+            fs.sync_dir(dir).await.unwrap();
+            fs.remove_file(Path::new(FILE)).await.unwrap();
+            assert_eq!(fs.read_dir(dir).await.unwrap().len(), 0);
+        });
+        sim.run_for(ms(1));
+        assert_eq!(sim.durable_names(node, Path::new("/dir")).len(), 1);
+    }
+}
+
+/// A disk refuses one read of the file that is meant, and gives its bytes to the next one.
+// D-294
+#[test]
+fn a_disk_refuses_a_read_once() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    env.clone().spawn("reads", async move {
+        let fs = env.fs();
+        let created = OpenOptions::new().read(true).write(true).create_new(true);
+        let file = fs.open(Path::new("/file"), created).await.unwrap();
+        let other = fs.open(Path::new("/other"), created).await.unwrap();
+        file.write_at(0, Bytes::from_static(b"held")).await.unwrap();
+        fs.refuse_next(Refused::Read, |path| path == Path::new("/file"));
+        other.read_at(0, 4).await.unwrap();
+        file.write_at(4, Bytes::from_static(b" on")).await.unwrap();
+        assert!(fs.refusal_is_due(), "no read of the file has come");
+        let error = file.read_at(0, 9).await.expect_err("the disk refuses it");
+        assert_eq!(error.to_string(), "the disk refused the read");
+        assert_eq!(&file.read_at(0, 9).await.unwrap()[..], b"held on");
+    });
+    sim.run_for(ms(1));
 }
 
 /// The disk refuses one operation of the kind that it was told, on a path that is meant, and does

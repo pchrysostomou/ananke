@@ -777,6 +777,18 @@ fn a_merge_that_cannot_take_r_in_stands_still() {
     }
 }
 
+/// What the `apply` task told the `raft` task of applies that failed, in its order. A node ends at
+/// the first of them. The tests that ask have no `raft` task, which would trace it.
+// D-294: an error of the flusher or of an apply ends the server.
+fn failures(local: &Queue<Local>) -> Vec<String> {
+    let mut said = Vec::new();
+    while let Some(Local::Failed(error)) = local.remove_first(|one| matches!(one, Local::Failed(_)))
+    {
+        said.push(error.to_string());
+    }
+    said
+}
+
 /// Runs every job that the `raft` task has handed over, in its order.
 async fn run_all(host: &ServerHost<SimEnv>, applier: &ServerApplier<SimEnv>) {
     while let Some(next) = host.jobs.remove_first(|_| true) {
@@ -808,7 +820,8 @@ fn a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it() {
     };
     for (in_between, gap) in [(false, false), (true, false), (false, true), (true, true)] {
         let run = move |env: SimEnv| async move {
-            let (host, applier) = holding_both(&env, &Queue::new()).await;
+            let local = Queue::new();
+            let (host, applier) = holding_both(&env, &local).await;
             let store = lock(&host.stores)[&L].clone();
             applier.stands_still_at(L, at, &store);
             host.hand_over(puts(at, at + 1));
@@ -823,22 +836,15 @@ fn a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it() {
             host.installed_past(L, at);
             host.hand_over(puts(at + u64::from(gap), at + 3));
             run_all(&host, &applier).await;
-            store.applied()
+            (store.applied(), failures(&local))
         };
-        let (applied, trace) = crate::install::tests::on_a_node_with_a_disk(run);
-        let said: Vec<&str> = trace
-            .iter()
-            .filter_map(|record| match &record.event {
-                TraceEvent::RaftServerFailed { reason, .. } => Some(reason.as_str()),
-                _ => None,
-            })
-            .collect();
+        let (did, _) = crate::install::tests::on_a_node_with_a_disk(run);
         let missing = format!("range {}: apply of {} after {at}", L.get(), at + 2);
-        let (goes, says) = match gap {
+        let expected = match gap {
             false => (at + 3, vec![]),
-            true => (at, vec![missing.as_str()]),
+            true => (at, vec![missing]),
         };
-        assert_eq!((applied, said), (goes, says), "{in_between}, {gap}");
+        assert_eq!(did, expected, "{in_between}, {gap}");
     }
 }
 
@@ -941,7 +947,8 @@ fn a_merge_behind_an_entry_that_failed_leaves_the_reason_to_it() {
     for (fails, reason) in [(true, why.to_string()), (false, gap)] {
         let torn = torn.clone();
         let run = move |env: SimEnv| async move {
-            let (host, applier) = holding_both(&env, &Queue::new()).await;
+            let local = Queue::new();
+            let (host, applier) = holding_both(&env, &local).await;
             let store = lock(&host.stores)[&L].clone();
             let entry = |index, command: Command| Entry {
                 term: TERM,
@@ -969,18 +976,13 @@ fn a_merge_behind_an_entry_that_failed_leaves_the_reason_to_it() {
                 applier.run(ApplyJob { range: L, work }).await;
             }
             assert_eq!(store.applied(), BEFORE, "nothing applies");
+            failures(&local)
         };
-        let ((), trace) = crate::install::tests::on_a_node_with_a_disk(run);
-        let said = trace.iter().filter_map(|record| match &record.event {
-            TraceEvent::RaftServerFailed { reason, .. } => Some(reason.clone()),
-            TraceEvent::RangeMergeStalled { .. } => Some("stalled".to_owned()),
-            _ => None,
-        });
-        assert_eq!(
-            said.collect::<Vec<_>>(),
-            [reason],
-            "an entry fails: {fails}"
-        );
+        let (said, trace) = crate::install::tests::on_a_node_with_a_disk(run);
+        assert_eq!(said, [reason], "an entry fails: {fails}");
+        let stalls =
+            |record: &TraceRecord| matches!(record.event, TraceEvent::RangeMergeStalled { .. });
+        assert!(!trace.iter().any(stalls), "an entry fails: {fails}");
     }
 }
 
@@ -1015,12 +1017,14 @@ fn an_install_between_an_entry_that_failed_and_a_merge_lets_the_range_go_on() {
         let held = host.local_core(&question, &core(R));
         assert!(matches!(held, CoreWork::Hold(HeldFor::Merge)));
         run_all(&host, &applier).await;
-        store.applied()
+        (store.applied(), failures(&local))
     };
-    let (applied, trace) = crate::install::tests::on_a_node_with_a_disk(run);
-    assert_eq!(applied, LAST_OF_L, "L applies what the new core named");
-    let fails = |record: &TraceRecord| matches!(record.event, TraceEvent::RaftServerFailed { .. });
-    assert!(!trace.iter().any(fails));
+    let (did, _) = crate::install::tests::on_a_node_with_a_disk(run);
+    assert_eq!(
+        did,
+        (LAST_OF_L, vec![]),
+        "L applies what the new core named, and no apply fails"
+    );
 }
 
 /// A split of L stands right before the `Merge` and makes the range that the entry takes in. R's

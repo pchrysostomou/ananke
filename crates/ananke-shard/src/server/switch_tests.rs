@@ -70,7 +70,7 @@ enum End {
     AsTheLeader,
     /// One of the two holds something else.
     Otherwise,
-    /// The range's applies failed.
+    /// An apply of the range failed, and the node ended at that error (D-294).
     Failed,
     /// The next start cannot open the range's store.
     Unopened,
@@ -203,7 +203,7 @@ fn met(
 ) -> Met {
     let mut sim = Sim::new(slow_disk());
     let node = sim.add_node();
-    let (leaders, live) = {
+    let ((leaders, live), ended) = {
         let range = range.clone();
         ran(&mut sim, node, move |env| async move {
             meeting(&env, range, log, left, after, (variants, ranges)).await
@@ -223,9 +223,15 @@ fn met(
             }
         })
     };
-    let failed = |record: &TraceRecord| matches!(record.event, TraceEvent::RaftServerFailed { .. });
+    let failed = |record: &TraceRecord| match &record.event {
+        TraceEvent::RaftServerFailed { reason, .. } => Some(reason.clone()),
+        _ => None,
+    };
+    let failed: Vec<String> = trace.iter().filter_map(failed).collect();
+    let ended: Vec<String> = ended.into_iter().collect();
+    assert_eq!(failed, ended, "the node says once why it ends, and ends");
     let end = match restarted {
-        _ if trace.iter().any(failed) => End::Failed,
+        _ if !failed.is_empty() => End::Failed,
         None => End::Unopened,
         Some(restarted) if live == leaders && restarted == leaders => End::AsTheLeader,
         Some(_) => End::Otherwise,
@@ -233,7 +239,8 @@ fn met(
     summed(&trace, range.id, end)
 }
 
-/// The run of [`met`] up to the crash: what the leader and server 1 hold at the end of it.
+/// The run of [`met`] up to the crash: what the leader and server 1 hold at the end of it, and the
+/// error that server 1's `raft` task ended with.
 async fn meeting(
     env: &SimEnv,
     range: Range,
@@ -241,7 +248,7 @@ async fn meeting(
     left: Left,
     after: Duration,
     (variants, ranges): (NodeVariants, RangeVariants),
-) -> (State, State) {
+) -> ((State, State), Option<String>) {
     let id = range.id;
     let entries = move |from: Index, through: Index| -> Vec<Entry> {
         (from..=through)
@@ -383,14 +390,15 @@ async fn meeting(
         }
     });
     let mut node = running(env, host, core);
-    node.raft(&inbox, &local).await.expect("the raft task ends");
+    let ended = node.raft(&inbox, &local).await;
     if judged(variants, ranges) {
         // D-282: wherever the install came, the records in memory are those of the last entry.
         let kept = kept::index_of_the_kept(&applier, &store).await;
         let reads = ranges.contains(RangeVariant::MetaReadAtEachApply);
         assert_eq!(kept, (id == META_RANGE && !reads).then_some(LAST));
     }
-    (leaders, state_of(&store, &range).await)
+    let held = (leaders, state_of(&store, &range).await);
+    (held, ended.err().map(|error| error.to_string()))
 }
 
 /// Whether each run on this node has to end as the leader stands.

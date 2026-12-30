@@ -636,6 +636,10 @@ pub enum RangeVariant {
     /// Outside §10's count.
     // D-278, D-289: the seed that showed why there is a limit is asked under it.
     WholeLineBeforeATake,
+    /// The `meta` task ends for good at a send that fails, and the node asks for no block of ids
+    /// and tells the meta range of no descriptor any more. Outside §10's count.
+    // D-294
+    MetaEndsAtAFailedSend,
 }
 
 impl RangeVariant {
@@ -709,6 +713,7 @@ impl RangeVariant {
         RangeVariant::MetaReadAtEachApply,
         RangeVariant::MetaRecordsOutliveInstall,
         RangeVariant::WholeLineBeforeATake,
+        RangeVariant::MetaEndsAtAFailedSend,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -830,6 +835,8 @@ impl RangeVariant {
             RangeVariant::MetaRecordsOutliveInstall => 1 << 66,
             // D-289
             RangeVariant::WholeLineBeforeATake => 1 << 67,
+            // D-294
+            RangeVariant::MetaEndsAtAFailedSend => 1 << 68,
         }
     }
 
@@ -906,7 +913,8 @@ impl RangeVariant {
             | RangeVariant::AttemptTakenUpAtOnce
             | RangeVariant::MetaReadAtEachApply
             | RangeVariant::MetaRecordsOutliveInstall
-            | RangeVariant::WholeLineBeforeATake => false,
+            | RangeVariant::WholeLineBeforeATake
+            | RangeVariant::MetaEndsAtAFailedSend => false,
         }
     }
 
@@ -982,6 +990,7 @@ impl RangeVariant {
             RangeVariant::MetaReadAtEachApply => "MetaReadAtEachApply",
             RangeVariant::MetaRecordsOutliveInstall => "MetaRecordsOutliveInstall",
             RangeVariant::WholeLineBeforeATake => "WholeLineBeforeATake",
+            RangeVariant::MetaEndsAtAFailedSend => "MetaEndsAtAFailedSend",
         }
     }
 }
@@ -1140,9 +1149,9 @@ mod tests {
         // its record, D-272's one, by which no merge ends a range for a node that slept through it,
         // D-276's one, by which a server joins a range without its last merge, D-278's one for takes
         // in a row, D-281's one, by which a leader takes up a merge that it may have to give up,
-        // D-282's two for the records of `meta` that the apply task keeps, and D-289's one for a
-        // whole line of jobs before a take.
-        assert_eq!(RangeVariant::BUGS.len(), 68);
+        // D-282's two for the records of `meta` that the apply task keeps, D-289's one for a
+        // whole line of jobs before a take, and D-294's one for a send that fails.
+        assert_eq!(RangeVariant::BUGS.len(), 69);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -1166,8 +1175,8 @@ mod tests {
         // four for a placeholder's vote, D-255's one for a replica in the way of a new one,
         // D-261's for a merge by hand, which breaks no rule, D-267's two for a merge without the
         // fence and for the record of a refused write, D-269's two for what a leader tells the
-        // rebalancer, D-272's for a range that was merged away, D-278's for takes in a row, and
-        // D-289's for a whole line of jobs before a take.
+        // rebalancer, D-272's for a range that was merged away, D-278's for takes in a row,
+        // D-289's for a whole line of jobs before a take, and D-294's for a send that fails.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -1216,6 +1225,7 @@ mod tests {
                 "MetaReadAtEachApply",
                 "MetaRecordsOutliveInstall",
                 "WholeLineBeforeATake",
+                "MetaEndsAtAFailedSend",
             ],
             "the range layer's instruments outside §10's count"
         );
