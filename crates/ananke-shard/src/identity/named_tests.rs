@@ -351,6 +351,74 @@ fn a_yes_under_way_counts_for_nobody_else_when_two_nodes_exchange_addresses() {
     );
 }
 
+/// The kinds that node 1, which is `standing`, sends to node 2's place within three seconds: it sends one
+/// packet of the server there and one question, and it takes `packet` from there every 10 milliseconds.
+fn sent_to_two(standing: Standing, packet: Head) -> Vec<Kind> {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let (one, two) = (sim.add_node(), sim.add_node());
+    let sent = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let (env, kinds) = (sim.env(two), sent.clone());
+    env.clone().spawn("two", async move {
+        let socket = env.net().bind(place(2)).await.expect("a socket");
+        let socket = std::sync::Arc::new(socket);
+        let (says, clock) = (socket.clone(), env.clone());
+        env.spawn("says", async move {
+            loop {
+                says.send(place(1), packet.seal(b"")).await.expect("sent");
+                clock.clock().sleep(Duration::from_millis(10)).await;
+            }
+        });
+        while let Ok((_, packet)) = socket.recv().await {
+            let Read::Whole(head, _) = Head::read(&packet) else {
+                panic!("no head: {packet:?}");
+            };
+            lock(&kinds).push(head.kind);
+        }
+    });
+    let env = sim.env(one);
+    env.clone().spawn("one", async move {
+        let socket = env.net().bind(place(1)).await.expect("a socket");
+        let named = Named::node(env.clone(), socket, is(standing, Variant::Correct));
+        env.clock().sleep(Duration::from_millis(100)).await;
+        let vote = Bytes::from_static(b"a vote");
+        named.send(name(ServerId(2)), vote).await.expect("sent");
+        let question = ask(5);
+        let asked = named.say(place(2), Kind::Ask, 0, &question).await;
+        asked.expect("sent");
+        while named.next().await.is_ok() {}
+    });
+    sim.run_for(Duration::from_secs(3));
+    std::mem::take(&mut *lock(&sent))
+}
+
+/// Rule 5 where a node sends: before it is a member nothing of the server leaves it.
+#[test]
+fn a_joining_node_sends_the_identitys_own_packets_alone() {
+    let quiet = from(2, Kind::Found, 101);
+    let member = sent_to_two(Standing::Member, quiet);
+    assert_eq!(member, [Kind::Carried, Kind::Ask], "a member sends both");
+    let joins = Standing::Joining(super::super::Order::Init);
+    let joining = sent_to_two(joins, quiet);
+    assert_eq!(
+        joining,
+        [Kind::Ask],
+        "a joining node sent a server's packet"
+    );
+}
+
+/// Rule 0: a sender that has the wrong node hears `Found`, and not for each packet.
+#[test]
+fn who_has_the_wrong_node_hears_it_once_a_second() {
+    let mut sent = sent_to_two(Standing::Member, from(2, Kind::Carried, 103));
+    sent.retain(|kind| *kind == Kind::Found);
+    let times = sent.len();
+    assert!(times >= 2, "Found was sent {times} times in three seconds");
+    assert!(
+        times <= 3,
+        "Found more than once a second: {times} times in three seconds"
+    );
+}
+
 /// The plain socket gives and takes the bytes as they are, and a client reads what a node answers.
 #[test]
 fn a_plain_socket_adds_nothing() {

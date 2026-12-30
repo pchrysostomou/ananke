@@ -685,6 +685,7 @@ pub fn run_of(
         nodes,
         operator,
         seq: 0,
+        named: false,
     };
     let rng = faults.then(|| moirae_sched::stream(seed, "balance-faults"));
     let at_first = (1..=AT_FIRST).collect();

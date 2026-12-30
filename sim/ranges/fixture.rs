@@ -16,6 +16,7 @@ use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::Variants;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::identity::Named;
 use ananke_shard::movement::{MoveDriver, MoveStart, PATIENCE};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
@@ -32,6 +33,9 @@ pub(crate) struct Cluster {
     pub(crate) nodes: Vec<(NodeId, ServerConfig)>,
     pub(crate) operator: NodeId,
     pub(crate) seq: u64,
+    /// Whether the nodes know who they are, so that the operator's requests have a head.
+    // D-308
+    pub(crate) named: bool,
 }
 
 /// Runs `node` on what its disk holds, at its first start or after a restart. A node that
@@ -76,6 +80,7 @@ impl Cluster {
             nodes,
             operator,
             seq: 0,
+            named: false,
         }
     }
 
@@ -159,6 +164,7 @@ impl Cluster {
         self.seq += 1;
         let (seq, seed) = (self.seq, self.sim.seed());
         let env = self.sim.env(self.operator);
+        let named = self.named;
         let answer = Arc::new(Mutex::new(None));
         let received = answer.clone();
         let request = RangedRequest {
@@ -173,6 +179,11 @@ impl Cluster {
         env.clone().spawn("operator", async move {
             let asked = async {
                 let socket = env.net().bind(raft::admin_addr(seq)).await?;
+                let socket = if named {
+                    Named::client(env.clone(), socket)
+                } else {
+                    Named::plain(env.clone(), socket)
+                };
                 socket.send(target, request.encode()).await?;
                 let (_, bytes) = socket.recv().await?;
                 RangedResponse::decode(bytes)
