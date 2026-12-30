@@ -80,12 +80,16 @@ fn more_machines_than_numbers_found_no_two_clusters() {
     assert!(why.is_some_and(|why| why.contains("a disk has left a cluster that has a member")));
 }
 
-/// A person corrects the files in the middle of a founding, and types `init` again.
+/// A person corrects the files in the middle of a founding, and types `init` again. As long as two files
+/// differ in `[cluster]`, no order is taken.
 #[test]
 fn files_that_a_person_corrects_stop_no_founding() {
     for mishap in [Mishap::Corrected, Mishap::Exchanged] {
-        let orders: usize = right(Shape::Three, mishap).iter().map(|r| r.orders).sum();
-        println!("{mishap:?}: {orders} orders taken");
+        let reports = right(Shape::Three, mishap);
+        let orders: usize = reports.iter().map(|r| r.orders).sum();
+        let differ = reports.iter().filter(|r| r.differ > 0).count();
+        println!("{mishap:?}: {orders} orders taken, and one refused for a file on {differ} seeds");
+        assert_eq!(differ > 0, mishap == Mishap::Corrected, "{differ} seeds");
     }
 }
 

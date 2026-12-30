@@ -137,6 +137,8 @@ pub struct Report {
     told: Vec<(usize, Option<Told>)>,
     /// How many orders nodes took.
     pub orders: usize,
+    /// How often an order was refused since another node's file has another `[cluster]`.
+    pub differ: usize,
     /// The foundings that persons gave up, and those that the lost disk had drawn.
     given_up: BTreeSet<u64>,
     gone: BTreeSet<u64>,
@@ -556,6 +558,7 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         ends: Vec::new(),
         told: Vec::new(),
         orders: 0,
+        differ: 0,
         given_up: BTreeSet::new(),
         gone: gone.lock().expect("no person panics").clone(),
         old,
@@ -613,6 +616,7 @@ fn reads(
             } => {
                 report.ends.push(format!("machine {at}: {found}"));
             }
+            TraceEvent::NodeTold { told, .. } if *told == "another [cluster]" => report.differ += 1,
             TraceEvent::NodeOrdered { gives_up, .. } => {
                 report.orders += 1;
                 report
@@ -651,6 +655,7 @@ mod tests {
             ends: Vec::new(),
             told: Vec::new(),
             orders: 1,
+            differ: 0,
             given_up: BTreeSet::new(),
             gone: BTreeSet::new(),
             old: BTreeSet::new(),
