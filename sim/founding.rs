@@ -9,8 +9,8 @@
 //! What each run has to show ([`Report::check`]):
 //! - No disk leaves a cluster that has a member and names this disk in its list, unless a person has given
 //!   that cluster up.
-//! - All members of a cluster have one list, each is the node that its machine's file says, and no node ends
-//!   on its own disk.
+//! - All members of a cluster have one list, each write of `NODE` is of the node that the machine's file has
+//!   then, and no node ends on its own disk.
 //! - No two clusters have two living members each. Only six disks are enough for two that share none.
 //! - With one machine for each number: a cluster has two living members at the end, and all three where
 //!   no disk was lost. Else that, or each first node says for whom it waits.
@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::sim::{Disk, FsFaults, NetFaults, Sim, SimConfig, TraceRecord};
-use ananke_env::{Clock, Either, Environment, Network, NodeId, TraceEvent, race};
+use ananke_env::{Clock, Either, Environment, Instant, Network, NodeId, TraceEvent, race};
 use ananke_raft::ServerId;
 use ananke_raft::core::Variants;
 use ananke_shard::identity::head::{Here, Is, Kind, ask};
@@ -79,8 +79,8 @@ pub enum Mishap {
     /// Behind one of the writes that come before the first member, a person corrects `[cluster]` in the
     /// three files, one after another, and types `init` again.
     Corrected,
-    /// In the same moment a person sees that nodes 2 and 3 have each other's number, corrects both files,
-    /// and types `init` again.
+    /// Behind one of these writes or behind the first member's, a person gives nodes 2 and 3 each other's
+    /// number, and types `init` again. Where there is a member, both get their own number back.
     Exchanged,
 }
 
@@ -98,7 +98,8 @@ impl Mishap {
     fn behind(self, seed: u64) -> Option<u64> {
         match self {
             Mishap::AfterAWrite => Some(seed % WRITES + 1),
-            Mishap::Corrected | Mishap::Exchanged => Some(seed % (WRITES - 3) + 1),
+            Mishap::Corrected => Some(seed % (WRITES - 3) + 1),
+            Mishap::Exchanged => Some(seed % (WRITES - 2) + 1),
             _ => None,
         }
     }
@@ -112,6 +113,8 @@ const WRITES: u64 = 12;
 const MAKING: u64 = 14_000;
 /// The digest of `[cluster]` once a person has corrected it.
 const CORRECTED: u32 = 0x5c6d_7e8f;
+/// How long a person needs to see that the numbers were right before.
+const WRONG: Duration = Duration::from_secs(10);
 
 /// The foundings that a lost disk had drawn.
 type Gone = Arc<Mutex<BTreeSet<u64>>>;
@@ -130,9 +133,9 @@ pub struct Report {
     disks: BTreeMap<(usize, u32), Vec<Wrote>>,
     /// The disks that are there at the end.
     living: BTreeSet<(usize, u32)>,
-    /// Which node each machine's file says that it is, at the end.
-    nodes: Vec<u64>,
     ends: Vec<String>,
+    /// What a machine wrote as a node that is not the one of its file.
+    others: Vec<String>,
     /// The last word to each person who typed at a first node, with that machine.
     told: Vec<(usize, Option<Told>)>,
     /// How many orders nodes took.
@@ -206,17 +209,8 @@ impl Report {
                 }
             }
         }
-        for (disk, wrote) in &self.disks {
-            let last = wrote.last().filter(|_| self.living.contains(disk));
-            let Some((_, store, true, list)) = last else {
-                continue;
-            };
-            // The list has the stores of nodes 1, 2 and 3 in this order.
-            let of = list.iter().position(|listed| listed == store);
-            if of.is_none_or(|of| of as u64 + 1 != self.nodes[disk.0]) {
-                let which = format!("machine {} is node {}", disk.0, self.nodes[disk.0]);
-                return Err(format!("a member in another node's place: {which}"));
-            }
+        if let Some(why) = self.others.first() {
+            return Err(format!("a node writes as another one: {why}"));
         }
         if let Some(why) = self.ends.first() {
             return Err(format!("a node ends on its own disk: {why}"));
@@ -260,6 +254,16 @@ struct Machine {
     founding: u32,
     node: NodeId,
     disk: u32,
+    /// Which node its file has said that it is, each from a time on.
+    was: Vec<(Instant, u64)>,
+}
+
+impl Machine {
+    /// Which node its file said that it is at `then`.
+    fn at(&self, then: Instant) -> u64 {
+        let was = self.was.iter().rev().find(|(since, _)| *since <= then);
+        was.map_or(self.config.id.0, |(_, node)| *node)
+    }
 }
 
 fn machines(sim: &mut Sim, shape: Shape) -> Vec<Machine> {
@@ -289,6 +293,7 @@ fn machines(sim: &mut Sim, shape: Shape) -> Vec<Machine> {
             founding: FOUNDING,
             node: sim.add_node(),
             disk: 0,
+            was: vec![(sim.now(), id)],
         }
     });
     of.collect()
@@ -298,6 +303,21 @@ fn start(sim: &Sim, machine: &Machine, rules: Variant) {
     let (env, config) = (sim.env(machine.node), machine.config.clone());
     let founder = crate::identity::founder(env.clone(), config, machine.founding, rules);
     env.spawn("node", founder);
+}
+
+/// Machines 1 and 2 get each other's file, and so each other's number and address.
+fn exchange(sim: &mut Sim, machines: &mut [Machine], down: Duration, rules: Variant) {
+    let [_, one, other, ..] = machines else {
+        return;
+    };
+    sim.crash(one.node);
+    sim.crash(other.node);
+    sim.run_for(down);
+    std::mem::swap(&mut one.config, &mut other.config);
+    for machine in [one, other] {
+        machine.was.push((sim.now(), machine.config.id.0));
+        start(sim, machine, rules);
+    }
 }
 
 /// The foundings in what the machine of `node` has written, or in what any machine has.
@@ -522,14 +542,14 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
             }
         }
         Mishap::Exchanged => {
-            sim.crash(machines[1].node);
-            sim.crash(machines[2].node);
-            sim.run_for(down);
-            let (one, other) = machines.split_at_mut(2);
-            std::mem::swap(&mut one[1].config, &mut other[0].config);
-            start(&sim, &machines[1], rules);
-            start(&sim, &machines[2], rules);
+            let member = |record: &TraceRecord| matches!(record.event, TraceEvent::NodeWritten { state, .. } if state == "member");
+            let founded = sim.trace_from(0).iter().any(member);
+            exchange(&mut sim, &mut machines, down, rules);
             told.push((0, types(&sim, machines[0].config.listen, 100)));
+            if founded {
+                sim.run_for(WRONG);
+                exchange(&mut sim, &mut machines, down, rules);
+            }
         }
         _ => {
             sim.crash(machines[which].node);
@@ -554,8 +574,8 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         mishap,
         disks: BTreeMap::new(),
         living: living.collect(),
-        nodes: machines.iter().map(|m| m.config.id.0).collect(),
         ends: Vec::new(),
+        others: Vec::new(),
         told: Vec::new(),
         orders: 0,
         differ: 0,
@@ -591,7 +611,7 @@ fn reads(
     report: &mut Report,
     records: &[TraceRecord],
     machines: &[Machine],
-    (which, lost_at): (usize, ananke_env::Instant),
+    (which, lost_at): (usize, Instant),
 ) {
     for record in records {
         let Some(at) = machines.iter().position(|m| Some(m.node) == record.node) else {
@@ -600,12 +620,18 @@ fn reads(
         let second = report.mishap.loses_a_disk() && at == which && record.at >= lost_at;
         match &record.event {
             TraceEvent::NodeWritten {
+                node,
                 cluster,
                 store,
                 state,
                 stores,
                 ..
             } => {
+                let is = machines[at].at(record.at);
+                if *node != is {
+                    let what = format!("machine {at} is node {is}, and node {node} is a {state}");
+                    report.others.push(what);
+                }
                 let wrote = report.disks.entry((at, u32::from(second))).or_default();
                 wrote.push((*cluster, *store, *state == "member", stores.clone()));
             }
@@ -651,8 +677,8 @@ mod tests {
             mishap: Mishap::None,
             disks: (0..3).map(disks).collect(),
             living: (0..3).map(|at| (at, 0)).collect(),
-            nodes: vec![1, 2, 3],
             ends: Vec::new(),
+            others: Vec::new(),
             told: Vec::new(),
             orders: 1,
             differ: 0,
@@ -686,13 +712,5 @@ mod tests {
                 "{member}, {gives_up}: {goes:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_member_is_the_node_that_its_file_says() {
-        let mut report = founded();
-        report.nodes = vec![1, 3, 2];
-        let other = "a member in another node's place: machine 1 is node 3";
-        assert_eq!(report.check(), Err(other.to_owned()));
     }
 }

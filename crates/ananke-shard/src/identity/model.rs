@@ -49,7 +49,7 @@ struct World {
     said: BTreeSet<Said>,
     wipes: u8,
     lost: BTreeSet<u64>,
-    swaps: u8,
+    swapped: bool,
     /// What a node has written that no node may write.
     wrote: Option<&'static str>,
 }
@@ -61,8 +61,8 @@ struct Scene {
     orders: u8,
     draws: u64,
     wipes: u8,
-    /// How often two machines get each other's number.
-    swaps: u8,
+    /// Which two machines can get each other's number. One of these pairs does, once.
+    swaps: &'static [(usize, usize)],
     /// Whether a person corrects `[cluster]`, in one file after another.
     corrects: bool,
     variant: Variant,
@@ -134,7 +134,7 @@ impl World {
             said: BTreeSet::new(),
             wipes: scene.wipes,
             lost: BTreeSet::new(),
-            swaps: scene.swaps,
+            swapped: false,
             wrote: None,
         };
         for at in 0..scene.nodes.len() {
@@ -276,7 +276,7 @@ impl World {
 
     /// Every world that one event makes of this one.
     fn next(&self, scene: &Scene) -> Vec<World> {
-        let mut worlds = Vec::new();
+        let mut worlds = self.files(scene);
         for (at, machine) in self.machines.iter().enumerate() {
             if let (Some(node), 1..) = (&machine.disk, self.wipes) {
                 let mut lost = self.clone();
@@ -291,7 +291,6 @@ impl World {
                 };
                 worlds.push(lost);
             }
-            worlds.extend(self.files(scene, at));
             let Some(state) = &machine.up else {
                 if machine.ended.is_none() {
                     worlds.extend(self.starts(scene, at));
@@ -332,24 +331,25 @@ impl World {
         worlds
     }
 
-    /// A person changes the file of the machine `at`: once its `[cluster]`, or its number for that of a
-    /// machine before it. Each process of a changed file has to start again.
-    fn files(&self, scene: &Scene, at: usize) -> Vec<World> {
+    /// A person changes the machines' files: once the `[cluster]` of each, or the numbers of two of them.
+    /// Each process of a changed file has to start again.
+    fn files(&self, scene: &Scene) -> Vec<World> {
         let mut worlds = Vec::new();
         let runs = |at: usize| self.machines[at].ended.is_none();
-        if scene.corrects && self.machines[at].is.1 == 1 && runs(at) {
+        let wrong = |at: &usize| scene.corrects && self.machines[*at].is.1 == 1 && runs(*at);
+        for at in (0..self.machines.len()).filter(wrong) {
             let mut world = self.clone();
             world.machines[at].is.1 = 2;
             world.machines[at].up = None;
             worlds.push(world);
         }
-        let with = (0..at).filter(|with| self.swaps > 0 && runs(at) && runs(*with));
-        for with in with.filter(|with| self.machines[*with].is != self.machines[at].is) {
+        let pairs = scene.swaps.iter().filter(|_| !self.swapped);
+        for &(one, other) in pairs.filter(|(one, other)| runs(*one) && runs(*other)) {
             let mut world = self.clone();
-            world.swaps -= 1;
-            for (one, other) in [(at, with), (with, at)] {
-                world.machines[one].is = self.machines[other].is;
-                world.machines[one].up = None;
+            world.swapped = true;
+            for (at, with) in [(one, other), (other, one)] {
+                world.machines[at].is = self.machines[with].is;
+                world.machines[at].up = None;
             }
             worlds.push(world);
         }
@@ -447,9 +447,10 @@ impl World {
     /// this help.
     fn has_a_way_on(&self, scene: &Scene, help: Help) -> bool {
         let mut world = self.clone();
-        (world.wipes, world.swaps, world.said) = (0, 0, BTreeSet::new());
+        (world.wipes, world.said) = (0, BTreeSet::new());
         let scene = Scene {
             draws: scene.draws + 2,
+            swaps: &[],
             corrects: false,
             // By answers to the open question alone, however old those before were.
             old: false,
@@ -539,7 +540,7 @@ fn scene(nodes: &'static [u64], orders: u8, draws: u64, wipes: u8, variant: Vari
         orders,
         draws,
         wipes,
-        swaps: 0,
+        swaps: &[],
         corrects: false,
         variant,
         gives_up: false,
@@ -554,7 +555,7 @@ fn no_order_of_events_founds_two_clusters() {
     for (nodes, orders, draws, wipes, least) in [
         (&[1, 2, 3][..], 1, 2, 1, 2_300),
         (&[1, 2, 3], 2, 2, 0, 3_700),
-        (&[1, 1, 2, 3], 1, 2, 0, 15_000),
+        (&[1, 1, 2, 3], 1, 2, 0, 14_800),
         (&[1, 2, 2, 3], 1, 1, 0, 1_600),
         (&[1, 1, 2, 2, 3], 1, 1, 0, 36_000),
     ] {
@@ -597,25 +598,29 @@ fn every_founding_has_a_way_on() {
 }
 
 /// A person corrects `[cluster]` in one file after another, or gives two machines each other's number. No
-/// node writes on the disk of another one, no cluster with a member loses a disk, and as long as there is no
-/// member, one more order founds a cluster. Where the number of the first node went to another disk, that
+/// node writes on the disk of another one, and no cluster with a member loses a disk. As long as there is
+/// no member, one more order founds a cluster. Where the number of the first node went to another disk, that
 /// order may have to give a cluster up.
 #[test]
 fn a_changed_file_moves_no_member_and_stops_no_founding() {
-    for (corrects, swaps, help) in [(true, 0, Help::Init), (false, 1, Help::GiveUp)] {
+    let any = &[(0, 1), (0, 2), (1, 2)][..];
+    let three = &[1, 2, 3][..];
+    for (nodes, orders, corrects, swaps, help, least) in [
+        (three, 2, true, &[][..], Some(Help::Init), 2_700),
+        (three, 1, false, any, Some(Help::GiveUp), 7_800),
+        // Of two machines with the number 1, the second one gets node 2's.
+        (&[1, 1, 2, 3], 1, false, &[(1, 2)], None, 14_800),
+    ] {
         let scene = Scene {
             corrects,
             swaps,
-            ..scene(&[1, 2, 3], 1, 2, 0, Variant::Correct)
+            ..scene(nodes, orders, 2, 0, Variant::Correct)
         };
-        let seen = explore(scene, Some(help));
-        println!("[cluster] corrected {corrects}, numbers exchanged {swaps}: {seen:?}");
-        assert_eq!(
-            (seen.fault, seen.left, seen.stuck),
-            (None, 0, 0),
-            "{seen:?}"
-        );
-        assert!(seen.worlds > 2_300, "{seen:?}");
+        let seen = explore(scene, help);
+        println!("{nodes:?}, [cluster] corrected {corrects}, exchanged {swaps:?}: {seen:?}");
+        let wrong = (seen.fault, seen.left, seen.stuck);
+        assert_eq!(wrong, (None, 0, 0), "{seen:?}");
+        assert!(seen.worlds > least, "{seen:?}");
     }
 }
 

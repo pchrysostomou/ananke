@@ -268,10 +268,6 @@ impl State {
         let Some(node) = self.node.clone() else {
             return self.goes(at, &here, fresh);
         };
-        // A member's server runs. No word takes it out of its cluster.
-        if node.standing == Standing::Member {
-            return Vec::new();
-        }
         let list = self.bound(&node);
         if self.is.node != self.first() {
             return self.other(at, node, list, &here, fresh);
