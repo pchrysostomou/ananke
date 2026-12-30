@@ -53895,8 +53895,9 @@ and its default, and the exit codes. A test reads it.
   together, since with 128 KiB each they would be 16.3 MiB. The node refuses a larger write before any replica sees it, with
   `TooLarge`. That answer is final. Both are constants, since an append that one node sends has to fit at every other.
 - *The log,* the standard error output, has a line for each event that an operator needs. A failure of the server or of the
-  flusher is an error in it. A node that cannot be reached is told once, and once more when it is back. A line for a closed
-  output is lost, and the node goes on. With a pipe that is full the node stands until somebody reads.
+  flusher is an error in it, and a store that the node gives up is a warning, with the reason. A node that cannot be reached is
+  told once, and once more when it is back. A line for a closed output is lost, and the node goes on. With a pipe that is full
+  the node stands until somebody reads.
 - *Exit codes.* 10 to 14 need somebody: the file, no data directory, one in use, a full disk, another cluster. After 20 to 23 a
   new start can help: the address, an error of the disk, a disk that hangs, anything else. An error of the disk is told by the
   system's number. A copy keeps it (`copy_of`), and an error that gets a text has the first one as its source (`error_while`).

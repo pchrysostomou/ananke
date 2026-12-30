@@ -24,6 +24,7 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         TraceEvent::LongStep { .. }
         | TraceEvent::PeerUnreachable { .. }
         | TraceEvent::RaftQuorumLost { .. }
+        | TraceEvent::RaftRefused { .. }
         | TraceEvent::RaftReplicaRefused { .. }
         | TraceEvent::RaftReseeded { .. }
         | TraceEvent::OpenRefused { .. }
@@ -31,6 +32,8 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         | TraceEvent::SstDropped { .. } => Level::WARN,
         // A copy of a whole range came from its leader, since this node was away for long.
         TraceEvent::RaftSnapshot { taken: false, .. }
+        // The server answers nobody until its old engine has ended what it was at (D-303).
+        | TraceEvent::EngineRetired { .. }
         | TraceEvent::PeerReached { .. }
         | TraceEvent::RaftLeader { .. }
         | TraceEvent::RaftReseedSettled { .. }
@@ -144,6 +147,14 @@ mod tests {
         let error = String::new();
         let flusher = TraceEvent::FlusherFailed { error };
         assert_eq!(level(&flusher), Level::ERROR);
+        let reason = String::new();
+        let failed = TraceEvent::RaftServerFailed { server: 1, reason };
+        assert_eq!(level(&failed), Level::ERROR);
+        let reason = String::new();
+        let lost = TraceEvent::RaftRefused { server: 1, reason };
+        assert_eq!(level(&lost), Level::WARN);
+        let dir = "engine".into();
+        assert_eq!(level(&TraceEvent::EngineRetired { dir }), Level::INFO);
         let (ranges, departed) = (Vec::new(), Vec::new());
         let restated = TraceEvent::RangesRestated {
             ranges,
