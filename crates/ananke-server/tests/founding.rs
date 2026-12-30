@@ -15,9 +15,11 @@ use support::{
 use three::{Ground, Node, three};
 
 impl Node {
-    /// What `NODE` says behind `word`, for each of its lines that begins with it.
+    /// What `NODE` says behind `word`, for each of its lines that begins with it. The file has the same text
+    /// twice, and each ends with its sum.
     fn stands(&self, word: &str) -> Vec<String> {
         let text = read(&self.dir.join("data/NODE"));
+        let text = text.split("\ncrc ").next().unwrap_or_default();
         let lines = text.lines().filter_map(|line| line.strip_prefix(word));
         lines.map(|rest| rest.trim_start().to_owned()).collect()
     }
@@ -28,13 +30,20 @@ impl Node {
         named.map_or(0, |hex| u64::from_str_radix(&hex, 16).expect("a number"))
     }
 
+    /// The three with the store of each. How often a node has started is only its own to say.
+    fn list(&self) -> Vec<String> {
+        let lines = self.stands("peer ").into_iter();
+        let store = |line: String| line.split(" run ").next().unwrap_or_default().to_owned();
+        lines.map(store).collect()
+    }
+
     fn is_member(&self) -> bool {
         self.stands("state ") == ["member"]
     }
 
     /// Whether the node is on its way into a cluster and has the stores of all three.
     fn has_only_the_list(&self) -> bool {
-        self.stands("state ") == ["joining init"] && self.stands("peer ").len() == 3
+        self.stands("state ") == ["joining init"] && self.list().len() == 3
     }
 
     /// What the node has said since its last start.
@@ -110,10 +119,10 @@ impl Three {
             assert!(answer.is_some(), "{what}: no answer");
         }
         let cluster = self.nodes[0].cluster();
-        let list = self.nodes[0].stands("peer ");
+        let list = self.nodes[0].list();
         assert_eq!(list.len(), 3, "{name}: {list:?}");
         for node in &self.nodes {
-            let stands = (node.cluster(), node.stands("peer "));
+            let stands = (node.cluster(), node.list());
             assert_eq!(stands, (cluster, list.clone()), "{name}: two clusters");
         }
         let member = "is a member of cluster ";
@@ -284,14 +293,15 @@ fn a_cluster_is_founded_whatever_is_killed() {
     println!("{again} of {FOUNDINGS} foundings of {SEED}={seed} needed a second command");
 }
 
-/// Three nodes that found a cluster, up to where node 3 has no room for a file of more than `blocks` times
-/// 512 bytes and ends. The command that began it has ended too.
+/// Three nodes that found a cluster, up to where node 3 can write no file of more than `blocks` times 512
+/// bytes and ends, as at any error of its disk. The command that began it has ended too.
 fn cut_off(blocks: u32) -> Three {
     let three = Three::new(&[1, 2]);
     let _order = types(&three.nodes[0].dir, &["--patience", "50"]);
     let line = format!("trap '' XFSZ; ulimit -f {blocks}; exec \"$0\" node --config \"$1\"");
     let (code, said) = runs(&three.nodes[2].dir, &line);
-    assert_eq!(code, Some(13), "{said}");
+    assert_eq!(code, Some(21), "{said}");
+    assert!(said.contains("File too large"), "{said}");
     println!("{blocks} blocks: {}", said.lines().last().unwrap_or(""));
     three
 }
@@ -330,7 +340,7 @@ fn a_disk_lost_before_the_list_costs_one_more_order() {
         let mut three = cut_off(0);
         let node = &three.nodes[1];
         wait("node 2 joins", || node.stands("state ") == ["joining init"]);
-        let one = three.nodes[0].stands("peer ").len();
+        let one = three.nodes[0].list().len();
         assert!(one < 3, "node 1 has the list: {one}");
         assert!(holds(&three.nodes[2].dir.join("data")).len() == 1);
         three.nodes[lost - 1].loses_its_disk();

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+use ananke_env::RealEnv;
 use ananke_raft::apply::{Command as Asked, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::store::mark_store_lost;

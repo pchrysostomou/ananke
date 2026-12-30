@@ -4,10 +4,9 @@
 mod found;
 mod support;
 
-use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use ananke_env::{Clock, Environment, File, FileSystem, Lock, OpenOptions, RealEnv};
