@@ -54099,12 +54099,12 @@ index of the cut: only at the applied one are the last term and the configuratio
   held 39 entries at most where it is due at 32, and all 800 when the word waited behind the messages.
 - 26 planted faults, each red at the assertion that is meant for it (from [52723187808](https://github.com/pchrysostomou/ananke/actions/runs/52723187808) to [52739017269](https://github.com/pchrysostomou/ananke/actions/runs/52739017269)). *Not seen by
   any test:* a record's word that leaves before the record is written. `Engine::write` gives the record its place in the
-  log in that same step, and the cut comes behind it. 1,000 seeds with a crash at a cut showed nothing ([52736438372](https://github.com/pchrysostomou/ananke/actions/runs/52736438372)).
+  log in that same step, and the cut comes behind it. 487 runs with a crash at a cut showed nothing ([52736438372](https://github.com/pchrysostomou/ananke/actions/runs/52736438372)).
 
 **No seed moves.** The setting is off in every sweep, and the digests of the 185 families are those of the base
-([52653627129](https://github.com/pchrysostomou/ananke/actions/runs/52653627129), [52725871980](https://github.com/pchrysostomou/ananke/actions/runs/52725871980)). With it on everywhere 104 of 369 tests are red, for schedules that move and one for the
-emptied replica above; no write was lost ([52734877240](https://github.com/pchrysostomou/ananke/actions/runs/52734877240), 100 seeds a case). The new rows weigh a tenth: their seeds have
-a cap ([52726665357](https://github.com/pchrysostomou/ananke/actions/runs/52726665357)).
+([52653627129](https://github.com/pchrysostomou/ananke/actions/runs/52653627129), [52725871980](https://github.com/pchrysostomou/ananke/actions/runs/52725871980)). With it on everywhere 104 of 369 tests are red ([52734877240](https://github.com/pchrysostomou/ananke/actions/runs/52734877240), 100 seeds a case):
+schedules that move and checks that do not fit it, most of them told by the line of their failure alone, and one for the
+emptied replica above. No write was lost. The new rows weigh a tenth: their seeds have a cap ([52726665357](https://github.com/pchrysostomou/ananke/actions/runs/52726665357)).
 
 ---
 
