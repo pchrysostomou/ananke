@@ -1,6 +1,7 @@
 //! `ananke-server` assembles one ananke node from the workspace crates.
 //!
-//! `node` runs a node with ranges from its file (D-299).
+//! `node` runs a node with ranges from its file (D-299), and `init` founds a cluster of three of them
+//! (D-310).
 //!
 //! Phase 0: the `echo` subcommand runs the toy echo protocol on `RealEnv`, so the
 //! code exercised under simulation in `sim/echo.rs` also runs as real processes
@@ -34,6 +35,23 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Found a cluster of three nodes that run and wait. The first of the three takes this order.
+    #[command(after_help = ananke_server::init::EXIT_CODES)]
+    Init {
+        /// The file of the first of the three nodes
+        #[arg(long)]
+        config: PathBuf,
+        /// The address that the node answers to. The node has to reach it.
+        #[arg(long, default_value = "127.0.0.1:0")]
+        bind: SocketAddr,
+        /// Give up the cluster of this number, since the disk of its first node is gone for good. This
+        /// command says when it needs that.
+        #[arg(long, value_name = "CLUSTER")]
+        give_up: Option<u64>,
+        /// How many seconds it waits for something new
+        #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        patience: u64,
+    },
 }
 
 #[derive(Args)]
@@ -63,6 +81,12 @@ fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Echo(args) => run_echo(args),
         Command::Node { config } => ananke_server::node::run(&config),
+        Command::Init {
+            config,
+            bind,
+            give_up,
+            patience,
+        } => ananke_server::init::run(&config, bind, give_up, Duration::from_secs(patience)),
     }
 }
 
