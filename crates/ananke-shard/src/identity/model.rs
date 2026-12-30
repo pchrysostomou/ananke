@@ -1,8 +1,11 @@
 //! Every order of events of a founding, on [`State::step`] itself: what was ever said can be heard at
 //! any later time, a process can end between any two actions of a step, and a disk can be lost.
 //!
-//! Left out are time (the ten seconds have always gone by), digests that differ, and the numbers of
-//! the questions, so an answer here is as old as it likes. A test of its own asks for the last one.
+//! Left out are time (the ten seconds have always gone by) and digests that differ. Where the question
+//! is whether something wrong can happen, the numbers of the questions are left out too, so an answer
+//! is as old as it likes. Where it is whether a founding ends, an answer is one to the open question
+//! ([`Scene::old`]). By an older one a node would go back to a cluster that the first node has left,
+//! and that cannot happen.
 // D-309
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,13 +33,18 @@ struct Machine {
     drawn: u64,
     orders: u8,
     ended: Option<End>,
+    /// What the others have said since its question can have been opened, where that counts.
+    open: BTreeSet<Said>,
 }
 
-/// The disks, and everything that was ever said: by which machine, and what it had given up then.
+/// By which machine something was said, what, and what it had given up then.
+type Said = (usize, Here, Vec<u64>);
+
+/// The disks, and everything that was ever said.
 #[derive(Clone, Debug)]
 struct World {
     machines: Vec<Machine>,
-    said: BTreeSet<(usize, Here, Vec<u64>)>,
+    said: BTreeSet<Said>,
     wipes: u8,
     lost: BTreeSet<u64>,
 }
@@ -52,6 +60,9 @@ struct Scene {
     /// Whether an order can give up any cluster whose list somebody has, also one whose first node
     /// lives: then a person's word is wrong.
     gives_up: bool,
+    /// Whether an answer is as old as it likes. Otherwise it is one to the question that is open, so
+    /// it was true at some moment since the hearer's last write, order or start.
+    old: bool,
 }
 
 /// Who helps a founding that has stopped: nobody, an order, or one that can also give a cluster up.
@@ -63,13 +74,14 @@ enum Help {
 }
 
 /// What [`explore`] has seen: how many worlds, the first fault, in how many a disk has left a cluster
-/// that has a member, and how many have no way on.
+/// that has a member, how many have no way on, and the disks of the first of those.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Seen {
     worlds: usize,
     fault: Option<&'static str>,
     left: usize,
     stuck: usize,
+    without: Option<String>,
 }
 
 const BLANK: Machine = Machine {
@@ -79,6 +91,7 @@ const BLANK: Machine = Machine {
     drawn: 0,
     orders: 0,
     ended: None,
+    open: BTreeSet::new(),
 };
 
 /// A store's number says which machine drew it, and how many it had before.
@@ -148,6 +161,7 @@ impl World {
             return Vec::new();
         };
         let mut worlds = Vec::new();
+        let asks_anew = matches!(event, Event::Order(..) | Event::Found(_));
         let actions = state.step(event);
         let mut next = self.clone();
         for action in &actions {
@@ -187,7 +201,8 @@ impl World {
             }
         }
         // Only a step that did something ends with this.
-        if matches!(state.at, At::Doing(..)) {
+        let wrote = matches!(state.at, At::Doing(..));
+        if wrote {
             state.step(Event::Done);
         }
         state.node = state.node.map(plain);
@@ -196,10 +211,30 @@ impl World {
             .node
             .as_ref()
             .map_or(Vec::new(), |n| n.gave_up.clone());
-        next.said.insert((at, state.here(0), gave_up));
+        let says = (at, state.here(0), gave_up);
+        next.said.insert(says.clone());
         next.machines[at].up = Some(state);
+        if !scene.old {
+            if wrote || asks_anew {
+                next.machines[at].open = next.said_now(at);
+            }
+            for (_, other) in (next.machines.iter_mut().enumerate()).filter(|(i, _)| *i != at) {
+                other.open.insert(says.clone());
+            }
+        }
         worlds.push(next);
         worlds
+    }
+
+    /// What the machines beside `at` say now.
+    fn said_now(&self, at: usize) -> BTreeSet<Said> {
+        let others = self.machines.iter().enumerate().filter(|(i, _)| *i != at);
+        let says = |(i, machine): (usize, &Machine)| {
+            let state = machine.up.as_ref()?;
+            let gave_up = state.node.as_ref().map(|n| n.gave_up.clone());
+            Some((i, state.here(0), gave_up.unwrap_or_default()))
+        };
+        others.filter_map(says).collect()
     }
 
     /// Every world that one event makes of this one.
@@ -238,7 +273,8 @@ impl World {
                 }
             }
             let asker = state.node.as_ref().map_or(0, |node| node.cluster);
-            for (from, here, gave_up) in &self.said {
+            let answers = if scene.old { &self.said } else { &machine.open };
+            for (from, here, gave_up) in answers {
                 if *from != at {
                     let given_up = gave_up.contains(&asker);
                     let here = Packet::Here(
@@ -403,6 +439,7 @@ fn explore(scene: Scene, help: Option<Help>) -> Seen {
                 && !world.has_a_way_on(&scene, help)
             {
                 seen.stuck += 1;
+                seen.without.get_or_insert_with(|| format!("{there:?}"));
             }
             next.push(world);
         }
@@ -419,6 +456,7 @@ fn scene(nodes: &'static [u64], orders: u8, draws: u64, wipes: u8, variant: Vari
         wipes,
         variant,
         gives_up: false,
+        old: true,
     }
 }
 
@@ -476,7 +514,11 @@ fn every_founding_has_a_way_on() {
 #[test]
 fn a_founding_with_a_list_ends_by_itself() {
     for (variant, stops) in [(Variant::Correct, false), (Variant::ListAlone, true)] {
-        let seen = explore(scene(&[1, 2, 3], 2, 2, 0, variant), Some(Help::Nobody));
+        let scene = Scene {
+            old: false,
+            ..scene(&[1, 2, 3], 2, 2, 0, variant)
+        };
+        let seen = explore(scene, Some(Help::Nobody));
         println!("{variant:?}, by itself: {seen:?}");
         assert_eq!((seen.fault, seen.stuck > 0), (None, stops), "{variant:?}");
         assert!(seen.worlds > 3_000, "{seen:?}");
