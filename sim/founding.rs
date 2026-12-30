@@ -320,6 +320,16 @@ fn exchange(sim: &mut Sim, machines: &mut [Machine], down: Duration, rules: Vari
     }
 }
 
+/// Which node the disk of `machine` says that it is, and in which state.
+fn stands(sim: &Sim, machine: &Machine) -> Option<(u64, &'static str)> {
+    let records = sim.trace_from(0);
+    let mut of = (records.iter().rev()).filter(|record| record.node == Some(machine.node));
+    of.find_map(|record| match &record.event {
+        TraceEvent::NodeWritten { node, state, .. } => Some((*node, *state)),
+        _ => None,
+    })
+}
+
 /// The foundings in what the machine of `node` has written, or in what any machine has.
 fn foundings(sim: &Sim, node: Option<NodeId>) -> BTreeSet<u64> {
     let records = sim.trace_from(0);
@@ -542,19 +552,16 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
             }
         }
         Mishap::Exchanged => {
-            let begun = foundings(&sim, None);
             exchange(&mut sim, &mut machines, down, rules);
             told.push((0, types(&sim, machines[0].config.listen, 100)));
             sim.run_for(WRONG);
-            // Node 1 can become a member meanwhile, by answers that were on their way. The person hears that
-            // of it, and so that the numbers were right before.
-            let member = |record: &TraceRecord| match &record.event {
-                TraceEvent::NodeWritten { state, cluster, .. } => {
-                    *state == "member" && begun.contains(cluster)
-                }
-                _ => false,
+            // Node 1 can have become a member with the numbers of before, also by answers that were on their
+            // way. Then it says so, and the two others say that their disks are each other's.
+            let founded = stands(&sim, &machines[0]).is_some_and(|(_, state)| state == "member");
+            let another = |machine: &Machine| {
+                stands(&sim, machine).is_some_and(|(node, _)| node != machine.config.id.0)
             };
-            if sim.trace_from(0).iter().any(member) {
+            if founded && machines[1..].iter().any(another) {
                 exchange(&mut sim, &mut machines, down, rules);
             }
         }
