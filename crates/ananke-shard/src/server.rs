@@ -1594,9 +1594,12 @@ impl<E: Environment> ServerHost<E> {
     ///
     /// Only a core that led as the install took hold of its range has any. That takes a replica which
     /// won an office while the last chunk of an older leader's stream was being written to its disk.
+    /// A read that is registered beside any other core was left behind before, and it stays: the sweeps
+    /// find such a fault by the number of the reads that wait ([`NodeVariant::RefusedReadLeft`]).
     // D-295
-    fn give_up_reads(&self, range: RangeId) {
-        if self.node.contains(NodeVariant::ReadsOutliveTheirCore) {
+    fn give_up_reads(&self, range: RangeId, replaced: &Raft) {
+        let keeps_them = self.node.contains(NodeVariant::ReadsOutliveTheirCore);
+        if keeps_them || replaced.role() != Role::Leader {
             return;
         }
         let Some(replica) = self.replica(range) else {
@@ -3287,7 +3290,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     before.as_ref(),
                 ) {
                     Some(installed) => {
-                        self.give_up_reads(*range);
+                        self.give_up_reads(*range, core);
                         CoreWork::Restore(Box::new(installed))
                     }
                     None => self.released(*range, *decided),
