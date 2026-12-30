@@ -52,7 +52,8 @@ use ananke_env::{
     RecoveredAs,
 };
 use ananke_env::{
-    Clock, Decision, Either, Environment, Instant, Network, Rng, Socket, TraceEvent, race,
+    Clock, Decision, Either, Environment, Instant, Network, Rng, Socket, TraceEvent, copy_of,
+    error_while, race,
 };
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
@@ -75,7 +76,7 @@ use bytes::Bytes;
 use self::merge::coordinate::Merges;
 pub use self::merge::coordinate::{merge_client, merge_tick_client};
 pub(crate) use self::merge::joins::JoinLookup;
-use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
+use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged, is_too_large};
 use crate::collection::{
     ASKS_AFTER, Candidate as RemovalCandidate, Collection, Mark, Marks, Observed, Queries,
     QuietRanges, RemovalProof, refusal,
@@ -244,6 +245,20 @@ pub struct ServerConfig {
     /// bound here, and holds what waited to its own number instead ([`READS_OUTSTANDING`]).
     // D-289, D-295
     pub reads_outstanding: usize,
+    /// Whether a leader's lease may answer a client's read (RAFT.md §1). It governs reads alone. A
+    /// server keeps its promise to its leader either way (D-215), since the leader may be one that
+    /// reads by a lease that counts on it.
+    ///
+    /// The lease runs by the leader's clock. Where the machine stands still and its clock with it,
+    /// the lease outlasts the promise behind it, and a read misses what the others have answered
+    /// since. So it has to stay off on every machine that can be put to sleep, paused, moved to
+    /// another host or restored: on a laptop, and on a virtual machine unless its host does none of
+    /// these. No clock inside a paused virtual machine can notice the pause. With it off a read waits
+    /// until a majority has answered a heartbeat that was sent after the read came.
+    ///
+    /// There is no default, since a wrong one would be invisible.
+    // D-296
+    pub lease_reads: bool,
     /// The node's known-buggy variants (the round's and the wire's).
     pub node: NodeVariants,
     /// The range layer's known-buggy variants (SHARD.md §10, Q37), carried beside
@@ -393,18 +408,58 @@ pub fn root_state_into(
             );
         }
     }
-    let spans: Vec<(RangeId, Bytes, Bytes)> = hosted
+    batch.put(system::digest_key(), digest_of(bootstrap, servers, hosted));
+}
+
+/// The digest of the bootstrap configuration as range 0 keeps it, over the `configured` ranges.
+fn digest_of(
+    bootstrap: &[ServerId],
+    servers: &[(ServerId, SocketAddr)],
+    configured: &[Range],
+) -> Bytes {
+    let spans: Vec<(RangeId, Bytes, Bytes)> = configured
         .iter()
         .map(|range| {
             let span = range.span();
             (range.id, span.start, span.end)
         })
         .collect();
-    batch.put(
-        system::digest_key(),
-        system::encode_digest(system::digest(bootstrap, servers, &spans)),
-    );
+    system::encode_digest(system::digest(bootstrap, servers, &spans))
 }
+
+/// Why a node does not start on a store that another configuration has founded: [`run`]'s error holds
+/// it.
+// D-299
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnotherCluster;
+
+impl std::fmt::Display for AnotherCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the store was founded with another configuration of the cluster: its nodes, their \
+             addresses and the three that found it stay as they were at the first start",
+        )
+    }
+}
+
+impl std::error::Error for AnotherCluster {}
+
+/// The address that a node cannot listen on, with the reason: [`run`]'s error holds it.
+// D-299
+#[derive(Debug)]
+pub struct NoAddress {
+    listen: SocketAddr,
+    error: io::Error,
+}
+
+impl std::fmt::Display for NoAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { listen, error } = self;
+        write!(f, "the node cannot listen on {listen}: {error}")
+    }
+}
+
+impl std::error::Error for NoAddress {}
 
 /// Range 1's state at index 0 (SHARD.md §1, §2): a record per user range keyed by its
 /// end key. Returns what `MetaApplied { index: 0 }` names.
@@ -1125,6 +1180,8 @@ pub struct ServerHost<E: Environment> {
     left_records: Mutex<LeftRecords>,
     /// See [`ServerConfig::reads_outstanding`].
     reads_outstanding: usize,
+    /// See [`ServerConfig::lease_reads`].
+    lease_reads: bool,
     /// What waits for the core of the range on the right, by the range on the left. The `raft` task
     /// alone looks here.
     // D-260: a merge gets the core of R from the `raft` task.
@@ -2183,7 +2240,7 @@ impl<E: Environment> Host for ServerHost<E> {
     // D-294: an error of the flusher or of an apply ends the server.
     fn ends(&self, local: &Self::Local) -> Option<io::Error> {
         match local {
-            Local::Failed(error) => Some(io::Error::new(error.kind(), error.to_string())),
+            Local::Failed(error) => Some(copy_of(error)),
             _ => None,
         }
     }
@@ -2908,8 +2965,9 @@ impl<E: Environment> Host for ServerHost<E> {
                 self.answer_later(range, from, request.client, request.seq, reply);
                 None
             }
-            // A read: served by the lease or after a heartbeat round, never through
-            // the log. A lookup is one (SHARD.md §1; D-098). A collector's descriptor read
+            // A read: served by the lease, where that is on (D-296), or after a heartbeat
+            // round, never through the log. A lookup is one (SHARD.md §1; D-098). A collector's
+            // descriptor read
             // takes the round though the lease holds: on its answer a node deletes what it
             // holds, and only a majority may tell it that it is out (SHARD.md §7).
             // D-211: the lease answers no collector.
@@ -2930,10 +2988,11 @@ impl<E: Environment> Host for ServerHost<E> {
                 Some(Input::Read {
                     id,
                     now: now_nanos(&self.env),
-                    by_lease: asker.is_none()
-                        || self
-                            .range_variants
-                            .contains(RangeVariant::LeaseAnswersACollector),
+                    by_lease: self.lease_reads
+                        && (asker.is_none()
+                            || self
+                                .range_variants
+                                .contains(RangeVariant::LeaseAnswersACollector)),
                 })
             }
             // A split's proposal (SHARD.md §5; D-100): the leader's checks,
@@ -3113,9 +3172,7 @@ impl<E: Environment> Host for ServerHost<E> {
         if let Some((range, result, reason)) = ended {
             let removed = match result {
                 Ok(removed) => *removed,
-                Err(error) => {
-                    return CoreWork::Failed(io::Error::new(error.kind(), error.to_string()));
-                }
+                Err(error) => return CoreWork::Failed(copy_of(error)),
             };
             if removed {
                 if let Some(replica) = lock(&self.replicas).remove(range) {
@@ -3436,7 +3493,8 @@ impl<E: Environment> Host for ServerHost<E> {
             .map_or(0, |store| store.incarnation());
         match message {
             Message::AppendEntries { sent, term, .. } => {
-                *sent = now_nanos(&self.env);
+                // D-297: the core has put there what it gave the latest read, which can be ahead.
+                *sent = now_nanos(&self.env).max(*sent);
                 self.took_office(range, *term);
             }
             Message::AppendEntriesResponse {
@@ -5900,6 +5958,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         merge_wait,
         merge_without,
         reads_outstanding,
+        lease_reads,
         node: node_variants,
         range_variants,
         rebalance,
@@ -5910,6 +5969,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     raft.joint_before_caught_up |= range_variants.contains(RangeVariant::JointBeforeCaughtUp);
     // D-223: a configuration carries its voters' addresses, and the joint entry waits for them.
     raft.host_tells_addresses = !range_variants.contains(RangeVariant::EntryLeavesOutAddresses);
+    // D-297: where no lease answers a read, each one needs a round, and they share them.
+    raft.reads_share_rounds = !lease_reads;
     let server = id.0;
     let variants = raft.variants;
     // SHARD.md §2: exactly three bootstrap nodes, the replication factor (Q7, Q32). A
@@ -5986,7 +6047,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             .filter(|_| !range_variants.contains(RangeVariant::MetaReadAtEachApply)),
         ..engine
     };
-    let sock = Arc::new(env.net().bind(listen).await?);
+    let sock = env.net().bind(listen).await;
+    let sock = sock.map_err(|error| io::Error::new(error.kind(), NoAddress { listen, error }));
+    let sock = Arc::new(sock?);
     // The run's nonce (SHARD.md §5, Q17): drawn at every start from the node's own
     // generator, as a re-seed draws a store incarnation, and carried by every refill
     // this run sends, so that a grant to an earlier run is never adopted.
@@ -6042,6 +6105,18 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 if is_ranged(&bytes) {
                     if let Ok(ranged) = RangedRequest::decode(bytes.clone()) {
                         let (range, request) = (ranged.range, ranged.request);
+                        // Before anything else of the node sees it, so no replica has a record of it.
+                        // D-299
+                        if is_too_large(&request.command) {
+                            let response = Response {
+                                client: request.client,
+                                seq: request.seq,
+                                reply: Reply::Outcome(Outcome::Refused(SplitRefusal::TooLarge)),
+                            };
+                            let refusal = RangedResponse { range, response };
+                            let _ = sock.send(from, refusal.encode()).await;
+                            continue;
+                        }
                         // D-267
                         local.push(if once::is_write(&request.command) {
                             Local::Write {
@@ -6213,6 +6288,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             return Err(error);
         }
     };
+    // An error of the disk ends the start wherever it comes from, and the trace has it as the reason.
+    // The store is as it was, and the next start opens it.
+    // D-304
+    let failed = |error: io::Error| {
+        env.trace(TraceEvent::RaftServerFailed {
+            server,
+            reason: error.to_string(),
+        });
+        error
+    };
     let bootstrap_ranges = hosted.clone();
     hosted.retain(|range| marks.of(range.id).is_none());
     let StartDir {
@@ -6293,7 +6378,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 range_variants,
                 &error,
             )
-            .await?;
+            .await
+            .map_err(failed)?;
             reseeded_meta = reseeded.meta;
             // The node hosts what the re-seed made, and no more (D-225). It would do the same with
             // the longer list: whoever reads it below asks a range's mark or its descriptor first.
@@ -6339,14 +6425,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             let discovered = if drops {
                 Vec::new()
             } else {
-                let found = discover_ranges(anchor.engine(), &hosted).await?;
+                let found = discover_ranges(anchor.engine(), &hosted).await;
+                let found = found.map_err(failed)?;
                 (promises, unread) = (found.promises, found.unread);
                 found.ranges
             };
             for range in hosted.iter().skip(1).cloned().chain(discovered) {
                 let (store, recovered) = anchor
                     .open_sibling(KeyPrefix::group(range.id.get()))
-                    .await?;
+                    .await
+                    .map_err(failed)?;
                 opened.push((range, Arc::new(store), recovered));
             }
             (anchor, opened)
@@ -6387,10 +6475,29 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let local = local.clone();
         move |error| local.push(Local::Failed(error))
     });
-    let bootstrapped_now = is_bootstrap
-        && !reseeded_now
-        && engine.dir == base_dir
-        && engine_of_node.get(&system::digest_key()).await?.is_none();
+    let founds = is_bootstrap && !reseeded_now && engine.dir == base_dir;
+    let founded_with = if founds {
+        engine_of_node
+            .get(&system::digest_key())
+            .await
+            .map_err(failed)?
+    } else {
+        None
+    };
+    // Three files that differ found three clusters, each on its own node, and an address that was
+    // changed in one of them later is one that range 0 does not have. A digest says only that they
+    // differ. A store that a re-seed made is not asked: it has none until range 0's stream is in.
+    // D-299
+    if let Some(digest) = &founded_with
+        && *digest != digest_of(&bootstrap, &servers, &bootstrap_ranges)
+    {
+        env.trace(TraceEvent::RaftServerFailed {
+            server,
+            reason: AnotherCluster.to_string(),
+        });
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, AnotherCluster));
+    }
+    let bootstrapped_now = founds && founded_with.is_none();
     // Its `MetaApplied { index: 0 }` is traced after the replicas' creations below,
     // so that check 16 finds every descriptor it names already in check 7's map
     // (SHARD.md §8; D-098).
@@ -6399,7 +6506,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         // D-211: no replica of a range that the node has left. An empty store discovers none, so
         // `hosted` is what configuration places here less those.
         let (batch, descriptors) = initial_state(&bootstrap, &servers, &bootstrap_ranges, &hosted);
-        engine_of_node.write(batch, true).await?;
+        let written = engine_of_node.write(batch, true).await;
+        written.map_err(failed)?;
         bootstrap_meta = Some(descriptors);
     }
     let bootstrapped_before = is_bootstrap && !bootstrapped_now;
@@ -6438,12 +6546,15 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         if let Some(bytes) = store
             .engine()
             .get(&KeyPrefix::group(id_of.get()).descriptor_key())
-            .await?
+            .await
+            .map_err(failed)?
         {
-            lock(&descriptors).insert(id_of, RangeDescriptor::decode(bytes)?);
+            let descriptor = RangeDescriptor::decode(bytes).map_err(failed)?;
+            lock(&descriptors).insert(id_of, descriptor);
         }
         if !range_variants.contains(RangeVariant::OpenSplitsUnnamed) {
-            open.push((id_of, open_splits::recorded(&store).await?));
+            let recorded = open_splits::recorded(&store).await;
+            open.push((id_of, recorded.map_err(failed)?));
         }
         // Q13, D-057: each core seeded from `n{id}/r{range}/protocol`, so two ranges
         // on one node draw different election timeouts — and so that range r's
@@ -6620,6 +6731,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         stores: stores.clone(),
         left_records: Mutex::default(),
         reads_outstanding,
+        lease_reads,
         parked: Mutex::default(),
         last_begun: Arc::default(),
         replicas: replicas.clone(),
@@ -6659,7 +6771,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // D-099
     let root_store = lock(&stores).get(&ROOT_RANGE).cloned();
     if let Some(store) = &root_store
-        && let Some(bytes) = store.engine().get(&system::lease_key(id)).await?
+        && let Some(bytes) = store
+            .engine()
+            .get(&system::lease_key(id))
+            .await
+            .map_err(failed)?
         && let Ok(record) = LeaseRecord::decode(bytes)
     {
         // D-105: `IdBlockResumed` read from the range layer's set.
@@ -7041,11 +7157,7 @@ async fn reseed<E: Environment>(
         // A fresh directory that refuses or fails is not something a second re-seed
         // can mend: the node stops, and says which of the two it was.
         Start::Refused(error) | Start::Failed(error) => {
-            env.trace(TraceEvent::RaftServerFailed {
-                server,
-                reason: format!("the re-seed's fresh engine: {error}"),
-            });
-            return Err(error);
+            return Err(error_while("the re-seed's fresh engine", error));
         }
     };
 
@@ -7577,6 +7689,9 @@ mod votes;
 
 #[cfg(test)]
 mod collection_tests;
+
+#[cfg(test)]
+mod failed_open_tests;
 
 #[cfg(test)]
 mod fence_tests;
@@ -8458,6 +8573,7 @@ mod tests {
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             left_records: Mutex::default(),
             reads_outstanding: READS_OUTSTANDING,
+            lease_reads: true,
             parked: Mutex::default(),
             last_begun: Arc::default(),
             replicas: Arc::default(),
@@ -10088,6 +10204,7 @@ mod tests {
                         merge_wait: None,
                         merge_without: None,
                         reads_outstanding: READS_OUTSTANDING,
+                        lease_reads: true,
                         node: NodeVariants::correct(),
                         range_variants: RangeVariants::correct(),
                         rebalance: None,
@@ -10224,6 +10341,7 @@ mod tests {
                 merge_wait: None,
                 merge_without: None,
                 reads_outstanding: READS_OUTSTANDING,
+                lease_reads: true,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
                 rebalance: None,
@@ -10603,6 +10721,7 @@ mod tests {
             stores: Arc::default(),
             left_records: Mutex::default(),
             reads_outstanding: READS_OUTSTANDING,
+            lease_reads: true,
             parked: Mutex::default(),
             last_begun: Arc::default(),
             replicas: Arc::default(),
@@ -10833,6 +10952,7 @@ mod tests {
             stores: Arc::default(),
             left_records: Mutex::default(),
             reads_outstanding: READS_OUTSTANDING,
+            lease_reads: true,
             parked: Mutex::default(),
             last_begun: Arc::default(),
             replicas: Arc::new(Mutex::new(

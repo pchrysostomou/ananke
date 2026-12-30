@@ -95,13 +95,14 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 use ananke_env::{Environment, File, FileSystem, OpenOptions, TraceEvent, WalStopReason};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 pub use crate::compaction::Compaction;
+use crate::damage::{Malformed, is_damage};
 use crate::ikey;
 use crate::manifest::{
     self, LEVELS, Manifest, SstMeta, current_path, current_tmp_path, manifest_path, sst_path,
@@ -203,6 +204,12 @@ pub enum Variant {
     /// whoever asked for it, and leaves the same behind.
     // D-294: an error of the flusher ends the engine.
     FlusherEndsAlone,
+    /// An open takes a table that it could not read for a damaged one: the engine before D-304. One
+    /// read that the disk refuses drops the table. The next manifest is written without it, and the
+    /// open after that removes its file. With a fallback allowed, an older manifest takes the place
+    /// of the whole one that lists it.
+    // D-304: an error of the disk is no damage.
+    UnreadTableIsDropped,
 }
 
 /// Which tables a read enters: a walk over a range of keys, which is [`Engine::scan`],
@@ -404,7 +411,7 @@ pub fn encode_batch(ops: &[(Bytes, Value)]) -> Bytes {
 ///
 /// `InvalidData` for anything else.
 pub fn decode_record(mut record: Bytes) -> io::Result<Vec<(Bytes, Value)>> {
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed engine record");
+    let bad = || Malformed::error("malformed engine record");
     if record.first() != Some(&2) {
         return decode_op(record).map(|op| vec![op]);
     }
@@ -625,7 +632,7 @@ impl std::error::Error for InstallRefused {}
 ///
 /// `InvalidData` for anything else.
 pub fn decode_op(mut record: Bytes) -> io::Result<(Bytes, Value)> {
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed engine record");
+    let bad = || Malformed::error("malformed engine record");
     if record.len() < 5 {
         return Err(bad());
     }
@@ -721,6 +728,9 @@ pub(crate) struct Shared<E: Environment> {
     /// deleted, from the next step on. It is never unset.
     // D-044: a durable refusal, and a refused engine that does no work.
     quiesced: AtomicBool,
+    /// Set once another store takes the place of this one ([`Engine::retire`]). It is never unset.
+    // D-303: the engine that an install replaces.
+    retired: AtomicBool,
     /// One flush or compaction at a time (D-023).
     turnstile: Turnstile,
     /// The number the next table gets.
@@ -1047,6 +1057,8 @@ async fn never_open<E: Environment>(env: &E, dir: &Path, names: &[PathBuf]) -> i
 ///
 /// Every manifest whose tables a store takes into service or installs from goes through
 /// here: the one in force, one a fallback considers and a span's source.
+///
+/// A read that fails says nothing of the table, so it is the error of the whole call (D-304).
 async fn open_tables<E: Environment>(
     env: &E,
     dir: &Path,
@@ -1055,6 +1067,8 @@ async fn open_tables<E: Environment>(
     report: bool,
 ) -> io::Result<(Vec<(SstMeta, Arc<SstReader<FileOf<E>>>)>, Vec<SstMeta>)> {
     let fs = env.fs();
+    // D-304: an error of the disk is no damage.
+    let unread = |e: &io::Error| variant != Variant::UnreadTableIsDropped && !is_damage(e);
     let mut ssts = Vec::new();
     let mut dropped = Vec::new();
     for meta in &manifest.ssts {
@@ -1067,8 +1081,10 @@ async fn open_tables<E: Environment>(
         let reader = match file {
             None => Err("missing"),
             Some(file) => match SstReader::open(file).await {
+                Err(e) if unread(&e) => return Err(e),
                 Err(_) => Err("unreadable"),
                 Ok(reader) => match reader.verify().await {
+                    Err(e) if unread(&e) => return Err(e),
                     Err(_) => Err("corrupt"),
                     // The bug: an intact table is taken for the one listed.
                     Ok(_) if variant == Variant::OpenIgnoresEntry => Ok(reader),
@@ -1327,6 +1343,7 @@ impl<E: Environment> Engine<E> {
                 tell: None,
             }),
             quiesced: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             turnstile: Turnstile::default(),
             next_sst: AtomicU64::new(next_sst),
             compact_pointer: Mutex::new(vec![None; LEVELS]),
@@ -1548,6 +1565,10 @@ impl<E: Environment> Engine<E> {
             return Ok(None);
         }
         let _turn = self.shared.turnstile.acquire().await;
+        // D-303: nor does an engine whose store is replaced.
+        if self.shared.retired.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         self.shared.compact().await
     }
 
@@ -1568,6 +1589,14 @@ impl<E: Environment> Engine<E> {
     // D-044: a durable refusal, and a refused engine that does no work.
     pub fn quiesce(&self) {
         self.shared.quiesce("the store was refused for lost state");
+    }
+
+    /// [`quiesce`](Self::quiesce) for the engine of a store that did not open and that nobody gives up:
+    /// its start met an error of the disk. What the engine recovered is left to the next start, and the
+    /// trace says nothing of a loss.
+    // D-304: an error of the disk is no damage.
+    pub fn quiesce_unopened(&self) {
+        self.shared.quiesce("the store did not open");
     }
 
     /// Has `tell` called once, with the error, when this engine cannot go on: its one flusher has
@@ -1600,6 +1629,31 @@ impl<E: Environment> Engine<E> {
     #[must_use]
     pub fn quiesced(&self) -> bool {
         self.shared.quiesced.load(Ordering::SeqCst)
+    }
+
+    /// Ends this engine's work for an owner that puts another store into its directory. No flush
+    /// and no compaction begins from here on. One that is under way goes to its end first, and once
+    /// this has returned the engine touches the directory no more: its flusher has ended or finds
+    /// nothing to do, and its log takes no write, each gets an error. The caller has the answer to
+    /// every write, take and install that it asked for before it calls this.
+    ///
+    /// Where the disk fails under what is under way, that ends as a crash there would leave it, and
+    /// this returns; the engine tells its owner as ever ([`on_failure`](Self::on_failure)). A call
+    /// to the disk that never returns holds this up for good.
+    ///
+    /// It is traced as `EngineRetired`, before the wait, where a flush or a compaction was under way
+    /// or a memtable waited for one. An engine with nothing to do ends without a word, and nothing
+    /// is waited for. Reads go on from what is in memory and from the tables that are open.
+    // D-303: the engine that an install replaces.
+    pub async fn retire(&self) {
+        self.shared.retire().await;
+    }
+
+    /// What is left of this engine once it is dropped at work.
+    // D-303
+    #[must_use]
+    pub fn remains(&self) -> Remains<E> {
+        Remains(Arc::downgrade(&self.shared))
     }
 
     /// Writes the state as of the newest write applied into `dir`, which must not
@@ -2196,6 +2250,21 @@ impl<E: Environment> Engine<E> {
     }
 }
 
+/// What an engine leaves behind that is dropped at work: its flusher, which ends what it has begun.
+/// It keeps nothing of the engine alive.
+// D-303: the engine that an install replaces.
+pub struct Remains<E: Environment>(Weak<Shared<E>>);
+
+impl<E: Environment> Remains<E> {
+    /// [`Engine::retire`] for an engine that is dropped. Where nothing of it is left, there is
+    /// nothing to do.
+    pub async fn retire(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.retire().await;
+        }
+    }
+}
+
 impl<E: Environment> Drop for Engine<E> {
     fn drop(&mut self) {
         let waker = {
@@ -2242,6 +2311,26 @@ impl<E: Environment> Shared<E> {
         if let Some(waker) = waker {
             waker.wake();
         }
+    }
+
+    /// See [`Engine::retire`].
+    // D-303: the engine that an install replaces.
+    async fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        if self.turnstile.is_held() || !lock(&self.tables).immutable.is_empty() {
+            self.env.trace(TraceEvent::EngineRetired {
+                dir: self.config.dir.clone(),
+            });
+        }
+        let _turn = self.turnstile.acquire().await;
+        // Not before: a flush asks the log for a sync on its way.
+        let replaced = io::Error::other("another store takes the place of this one");
+        self.wal.end(&Failure::of(&replaced));
+    }
+
+    /// Whether the engine begins no work any more.
+    fn stopped(&self) -> bool {
+        self.quiesced.load(Ordering::SeqCst) || self.retired.load(Ordering::SeqCst)
     }
 
     /// The newest write of `key` at or below `snapshot`: the active memtable first,
@@ -3436,13 +3525,18 @@ async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
         // loss away — a manifest without the dropped table, and the log
         // segments that held the records deleted — so the task stops here and
         // leaves the disk as recovery found it.
-        if shared.quiesced.load(Ordering::SeqCst) {
+        // D-303: nor does one whose store is replaced.
+        if shared.stopped() {
             return;
         }
         let done = async {
             let flushed = match &work {
                 Work::Flush(memtable) => {
                     let _turn = shared.turnstile.acquire().await;
+                    // D-303: the engine can have been retired while this waited for its turn.
+                    if shared.retired.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
                     // PROPOSED(D-054): an install flushes the memtables at or below its
                     // number itself, under the turnstile; one this task was handed
                     // before that is gone from the queue's head by the time it gets in.
@@ -3462,7 +3556,7 @@ async fn flusher<E: Environment>(shared: Arc<Shared<E>>) {
                 loop {
                     let _turn = shared.turnstile.acquire().await;
                     // D-044: an install that this task waited for has quiesced the engine.
-                    if shared.quiesced.load(Ordering::SeqCst) {
+                    if shared.stopped() {
                         break;
                     }
                     if shared.compact().await?.is_none() {

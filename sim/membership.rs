@@ -582,6 +582,7 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
         },
         engine,
         inbox_capacity: 128,
+        lease_reads: true,
     }
 }
 
@@ -651,6 +652,7 @@ pub fn node_server_config(
         merge_without: None,
         // D-295: the number is the scenario's to judge.
         reads_outstanding: crate::reads::NO_BOUND,
+        lease_reads: true,
         node,
         // D-105: the range layer's set beside the node's.
         // PROPOSED(D-108): `AnyFreshNodeBootstraps` is the one range-layer variant this

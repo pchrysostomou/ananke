@@ -368,6 +368,15 @@ pub enum TraceEvent {
         /// Why it was quiesced.
         reason: &'static str,
     },
+    /// Another store takes the place of this engine's, while a flush or a compaction of it was under
+    /// way or a memtable waited for one. The engine begins nothing more, and the owner waits for
+    /// the end of what was under way before it touches the directory. An engine that had nothing to
+    /// do is replaced without this.
+    // D-303: the engine that an install replaces.
+    EngineRetired {
+        /// The store directory.
+        dir: PathBuf,
+    },
     /// Recovery could not read the manifest `CURRENT` names, or `CURRENT` itself, and
     /// used an older manifest whose every table is intact; everything flushed after
     /// it is lost.
@@ -406,9 +415,52 @@ pub enum TraceEvent {
         /// The segment.
         segment: u64,
     },
-    /// The engine's flusher task stopped on an I/O error: nothing is flushed from
-    /// here on, and the log grows until the engine is reopened. Never expected of a
-    /// correct engine in the simulator, where the only I/O errors are its own.
+    /// One step of a task of the real program took longer than its watch lets pass without a word. The
+    /// program has one thread, so nothing else ran meanwhile. Never in the simulator, where a step takes no
+    /// time.
+    // D-298
+    LongStep {
+        /// The task: `main` for the program's own, `net` for one of the transport.
+        name: &'static str,
+        /// How long the step took, or has taken so far.
+        nanos: u64,
+        /// Whether it is over. The watch traces one that goes on, once.
+        ended: bool,
+    },
+    /// A call of the real program to the disk has not returned for longer than its watch allows. The process
+    /// ends after this event. Never in the simulator.
+    // D-298
+    DiskCallHangs {
+        /// What was asked of the disk.
+        call: &'static str,
+        /// The file or the directory that it was about.
+        path: String,
+        /// How long the call has been open.
+        nanos: u64,
+    },
+    /// A node of the cluster cannot be reached. The real transport tries again and again, and says this once,
+    /// until [`PeerReached`](TraceEvent::PeerReached) ends it. Never in the simulator.
+    // D-299
+    PeerUnreachable {
+        /// The node that cannot be reached.
+        node: u64,
+        /// Its address.
+        addr: SocketAddr,
+        /// Why not.
+        error: String,
+    },
+    /// A node that could not be reached is there again. Never in the simulator.
+    // D-299
+    PeerReached {
+        /// The node that is there.
+        node: u64,
+        /// Its address.
+        addr: SocketAddr,
+    },
+    /// The engine's flusher task stopped on an I/O error. The engine takes no write
+    /// from here on, and the server on it ends with that error (D-294). In the
+    /// simulator a correct engine has one only where a run refuses it a call to the
+    /// disk.
     FlusherFailed {
         /// The error's text.
         error: String,
@@ -877,6 +929,19 @@ pub enum TraceEvent {
         follower: u64,
         /// The pending unconfirmed reads this answer dropped.
         dropped: u64,
+    },
+    /// A leader began a round of heartbeats for the reads that wait for one, where reads share
+    /// their rounds (RAFT.md §1).
+    // D-297: reads share a round.
+    RaftReadRound {
+        /// The leader.
+        server: u64,
+        /// The range the replica is of.
+        range: u64,
+        /// The leader's term.
+        term: u64,
+        /// How many reads the round is for.
+        reads: u64,
     },
     /// A leader refused a read no round can ever confirm: no lease held, and it and the
     /// followers able to confirm form no majority of some voter set in force (RAFT.md §1).
@@ -1929,6 +1994,14 @@ pub enum TraceEvent {
     /// (D-013). Its wall clock runs on.
     // D-215
     ClockStarted {
+        /// The node.
+        node: NodeId,
+    },
+    /// A node's clock and its wall clock stand still with its machine from now until `NodeResumed`
+    /// or `NodeCrashed`, and go on then from what they read now. The machine's process stands still
+    /// for as long: a `NodePaused` says so.
+    // D-296
+    ClockStopped {
         /// The node.
         node: NodeId,
     },

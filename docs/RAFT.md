@@ -157,7 +157,22 @@ fence (above), which is what keeps such a leader in office, and nothing but a ch
 membership gets it out of this state: an operator replaces such a follower by a server with
 a new id (§3).
 
-*Lease reads* skip the heartbeat round while a lease holds. The lease is granted by
+*Reads share a round (D-297).* Where no lease may answer a client's read, every read needs a
+round, and one round for reads is under way at a time. A read that comes meanwhile waits, and when
+a majority has answered that round one round begins for all that wait. An answer counts for a read
+only if its append left after the read came. A majority can have answered an earlier append and
+elected another leader since, and that one can have answered a write. The clock's reading does not
+tell the two apart, since the leader's machine can have stood still in between, and its clock with
+it. So the leader gives each read a time of its own: one more than what the clock reads, and than
+the time of every read before. An append carries the latest of these times, or what the clock reads
+when it leaves, whichever is more, and its answer gives that back. The answer counts from the read's
+time on, and an append that left before the read came carries less. Any later append confirms the
+read, a heartbeat or one with entries too, so a round that is lost holds nobody longer than until
+the next heartbeat. The round has no state of its own: it is under way while a read that it was sent
+for has no majority of the voter sets in force. It ends with its leader's office.
+
+*Lease reads* skip the heartbeat round while a lease holds, where the server's
+configuration lets them (`lease_reads`, below). The lease is granted by
 followers, not assumed from the clock alone: every `AppendEntries` response says "I
 will not grant a vote or a pre-vote to anyone before my election timer next fires,
 which is at least `election_timeout_min` after this message's request was sent as I
@@ -169,7 +184,24 @@ before `lease_end` is served at the commit index without the round.
 A read can ask for the round although the lease holds, and one does: the question of a
 replica that deletes itself on the answer (SHARD.md §7, step 5; D-211). The lease runs by
 the leader's own clock, and the guard below is not shown to be sufficient. A stale read is
-one wrong answer. A deletion cannot be undone.
+one wrong answer. A deletion cannot be undone. Where the server's lease answers reads, a read that
+takes a round has what the clock reads as its time, and no more. An append that left at that same
+reading counts for it, though the machine can have stood still in between (D-297).
+
+*What a lease assumes of a machine that stands still (D-296).* The bound on drift is about
+clocks that run. The clock of a machine that sleeps stops with it, and so does the clock of
+a virtual machine that its host has paused. The leader does not know then that time has
+passed. Its lease outlasts the promises behind it, and a read by it can miss a write that
+another leader has answered meanwhile. The guard below comes too late, since only the next
+answer of a follower shows it that something moved, and no clock inside a paused virtual
+machine can notice the pause. So the lease answers a client's read only on a server whose
+configuration says `lease_reads`. It has to stay off on a machine that can be put to sleep,
+paused, moved to another host or restored. Without it a read takes the round, which asks
+nothing of the clock but that it never goes back. The switch is about reads alone. A follower
+keeps its promise whatever its own switch says, since its leader may be a server that reads
+by a lease. A leader that is the only voter answers at once either way. A machine that is set
+back to an earlier state has lost a part of its log, and neither path helps there: it is a
+server whose store lost state (§3).
 
 The lease assumes bounded clock rate drift between the leader and each follower over
 one lease period, and the simulator will run with drift beyond `drift_bound` on some
@@ -530,7 +562,16 @@ before the removal of that `CURRENT` was synced, so the sync that ends the sweep
 succeed. And a segment of the old log that is not removed would be replayed over the
 installed tables.
 
-**On the node, none of the two paragraphs above happens.** An install there is Stage A's
+The engine of the old store has ended its work before that start (D-303). When the install is made
+its flusher can be in a flush or a compaction, and each of these ends with a manifest, a switch
+of `CURRENT` and the removal of old files, segments of the log among them by their numbers. All of
+that would go on in the directory that now belongs to the installed store. So the server retires
+that engine as its incarnation ends: it begins nothing more, what it had begun goes to its end or
+ends at an error of the disk, and its log takes no write from then on. An engine that has nothing
+to do is not waited for. The engine of a store that was refused is retired in the same way, before
+the install that feeds the server again is adopted.
+
+**On the node, none of the three paragraphs above happens.** An install there is Stage A's
 live install into the running engine (D-066), because ending an incarnation and
 reopening the engine would restart every range on it: the completed stream's staged
 directory is opened as a span source — which is also the check that it is whole, so one
@@ -614,12 +655,15 @@ the step-down's `uncounted`; and a leader kept in office by a re-seed stream can
 commit through that follower until its install completes (D-049). A refused server
 answers nothing at all while it verifies, repairs and adopts the install it staged, so a
 leader whose majority needs it can lose its office in that silence under any counting,
-which is the re-seed's own cost (D-049). A server whose timer fires while it may not
-stand — it knows that it is out (above, D-213), or its store is re-seeded (D-035) —
-draws a new timeout and stays a follower. A server that switches to an installed store
-starts its new incarnation with a freshly drawn timeout, as a restart does (D-039). No
-timeout is shorter than the time for which a start keeps a promise, so that promise never
-delays an election of the server's own (D-215).
+which is the re-seed's own cost (D-049). Every server that gets an install is silent in
+the same way while the engine of its old store ends a flush or one round of merging
+(above, D-303): it answers no append, no vote and no client, and what its inbox cannot
+hold is dropped. A server whose timer fires while it may not stand — it knows that it is
+out (above, D-213), or its store is re-seeded (D-035) — draws a new timeout and stays a
+follower. A server that switches to an installed store starts its new incarnation with a
+freshly drawn timeout, as a restart does (D-039). No timeout is shorter than the time
+for which a start keeps a promise, so that promise never delays an election of the
+server's own (D-215).
 A leader's timer runs on in office, where nothing reads it. When a newer term makes the
 leader a follower, the timer starts from zero, with the timeout that was drawn: the server
 that sent the answer may have voted for another one, and that one gets the time that an
@@ -1021,6 +1065,21 @@ whose recovery lost writes never starts its flusher, and one the store refused i
 quiesced, so no flush, manifest switch or deleted log segment can make the lost store
 look whole to the next start (D-044).
 
+Nothing else is lost state (D-304). What the store and its engine recognise has a type of its own in the error: a
+hole as above, a file that is not there though a manifest or the marker says that it must be, bytes that are not what
+was written, a mark of a loss. Every other error of a start is one of the disk or of the process, and leaves open what
+the store holds. It ends the start: the server traces `RaftServerFailed` and stops, and the next start opens the store.
+Two things alone does a start go on without, the sweep of old checkpoint versions (D-043) and the removal of the
+staged files behind an adoption (D-293). Where a first start cannot write its marker, it takes the file away again, since
+one that is cut short would read as a loss; a mark that was there before is never removed.
+
+A disk that gives its error at the same place each time keeps the server from starting, until somebody gives the store
+up. That is `mark_store_lost`, called for the directory while the server does not run: the next start refuses the store and
+waits for a copy from the others, as after any loss. On a node with ranges the directory is the newest one of an
+engine, since a start opens no other (D-066, D-212). The mark does not help where the format record or a staged install
+cannot be read, because a start reads both before it: there the way out is a copy of the directory on a sound disk. A
+store is given up only while others hold what it acknowledged, and its server does not vote again (D-212).
+
 The start runs its checks in this order (D-059, D-060): the format record, read
 before anything writes; a fresh directory's record; the adoption, with the staged
 install's own format checked before its first write; the heal of a record with one
@@ -1236,7 +1295,9 @@ stands still and goes on, `Sim::pause` and `Sim::resume`; another delay for one 
 while a run goes on, `Sim::set_disk_delay`; frames that stay under way until the scenario
 lets them arrive, `Sim::hold_frames` and `Sim::release_frames`; and a node's clock that
 starts again with its process, `Sim::start_clock`. Without that call it runs on over a
-restart. None of them draws.
+restart. A fifth stops a node's process and its clock with it, as a machine stops that sleeps
+or is paused by its host, `Sim::suspend`: a timer that was set before asks the node's clock
+again when it fires (D-296). None of them draws.
 
 ## 4. The linearizability checker
 
@@ -1389,6 +1450,13 @@ no known-buggy variant: its crash test,
 | `StagingSyncErrorIgnored` | §1: a start ends where the sync after its sweep of the staging directory fails (D-293); the variant's start goes on, as the server did before. It is a rule of the start, and the core ignores the variant | directed runs of the start, `crates/ananke-raft/tests/snapshot.rs`: the old install is back over a newer term, vote and entry | a process killed between the removal of the staging `CURRENT` and the sync of that, the next sync of the directory refused, and then a loss of power that takes the removal |
 | `StagingListErrorIgnored` | §1: only a staging directory that is not there holds no install (D-293); the variant's start takes any error of the listing for that, as the server did before. The core ignores the variant | directed runs of the start, `crates/ananke-raft/tests/snapshot.rs`: the store that the install replaced serves, and the start after it puts the install over what was acknowledged since | a complete install, and one refused listing of its directory |
 | `OldLogRemovalErrorIgnored` | §1: an adoption ends the start where it cannot remove a file of the old store (D-293); the variant's goes on, as the server did before. The core ignores the variant | directed runs of the start, `crates/ananke-raft/tests/snapshot.rs`: the installed store opens with the term and the vote of the old one | an old store whose log goes on past the number that the installed tables end with, and one refused removal of a segment |
+| `ApplyFailsAlone` | an apply that fails ends the server with that error, by a word to the `raft` task (D-294); the variant traces it, ends the `apply` task alone and goes on, as the server did before. It is a rule of the loop, and the core ignores the variant. A node with ranges has the same rule under `NodeVariant::ApplyFailsAlone` | directed runs, `crates/ananke-raft/tests/node.rs` and `crates/ananke-shard/src/server/stop_tests.rs`: the server leads on and nobody else does, and after a refused read of an apply commands are without an answer on every seed | one refused write or read of an apply on the leader's disk |
+| `SocketEndsUnsaid` | an error of the socket ends the server with that error (D-294); the variant's `run` returns `Ok(())`, as though somebody had asked it to end, as both servers did before. The core ignores the variant | the same runs: `run` returns no error on every seed | a leader whose socket ends |
+| `ReadTakesTheRoundUnderWay` | §1: where reads share rounds, a read that comes while one is under way waits for the next (D-297); the variant lets it take the one under way, whose appends left before the read came | a directed schedule in `crates/ananke-raft/tests/lease.rs` and the random schedules of the cores (`sim/tests/cores.rs`): a stale read | a read that comes between a follower's answer and its arrival, while the others have elected a leader that has committed a write |
+| `HeartbeatAtTheReadsReadingCounts` | §1: a read's time is more than what any append carries that left before the read came (D-297); the variant gives a read that comes while no round is under way what the clock reads, the core as a review found it | linearizability: a read misses a write on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::stood_still_after_a_heartbeat`; the random schedules of the cores (`sim/tests/cores.rs`): a stale read; and a directed schedule in `crates/ananke-raft/tests/lease.rs` | a heartbeat that a tick sends, whose answer is late, a leader whose machine and clock stand still from that moment on, and a read at the reading at which they go on, while its successor has answered a write |
+| `ReadMissesItsOwnRound` | §1: an append carries the time of the latest read (D-297); the variant's carries the clock's reading alone, as from a server that puts its clock over what the core said | the time that a read takes: the round that began for it does not confirm it, and the next heartbeat does, on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::read_by_its_round`. No answer is wrong, so no other check of a server's run names it. In a core alone the check `a confirmed read waits` of `sim/cores.rs` does, on 2 292 of 6 000 random schedules | a read that no lease answers, at a leader to which nothing happens |
+| `ReplacedEngineWorksOn` | the engine of a store that an install replaces ends its work before the adoption (§1, D-303, #463); the variant lets it go on in the directory of the new store, as the server of one group did before. It is a rule of the loop, and the core ignores the variant. A node with ranges installs into the engine that it has, and replaces none | directed runs, `crates/ananke-raft/tests/retaken.rs`: the next open refuses the installed store, or `run` ends on a sound disk; and where one operation of the old engine takes long, the installed store lacks what was acknowledged behind it, or the store from before the install is in force, and nothing says so. The engine of a refused store does the same harm. No sweep sees the variant: in none of them is an engine at work at an install (D-303) | a follower whose engine flushes or merges tables when its install is made; for the two silent cases one operation of the disk that takes longer than the others; for a refused store one that the open has written to before it refuses |
+| `FailedOpenIsLoss` | §3: only what the store or its engine recognises is lost state, and every other error ends the start (D-304, #467); the variant takes each error of the open for the loss of the store, and leaves a first marker that is cut short, as both servers did before. It is a rule of the start, and the core ignores the variant | directed runs that refuse each operation of a start once, `crates/ananke-raft/tests/failed_open.rs` and `crates/ananke-shard/src/server/failed_open_tests.rs`: the store is marked lost and refused at the next start too, a node with ranges goes on with an empty engine, and three servers that each meet one refused read lose every write that was acknowledged. No sweep sees the variant, since none refuses an operation of a start (D-304) | a store with tables and a log, and one operation of its open that the disk refuses |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

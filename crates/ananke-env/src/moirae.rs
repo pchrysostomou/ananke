@@ -16,7 +16,7 @@
 //! | `NodePaused` / `NodeResumed`             | `log` `ananke.node.paused` / `.resumed`       |
 //! | `NodeKilled`                             | `log` `ananke.node.killed`                    |
 //! | `DiskDelaySet`                           | `log` `ananke.fs.delay-set`                   |
-//! | `ClockStarted`                           | `log` `ananke.clock.started`                  |
+//! | `ClockStarted` / `ClockStopped`          | `log` `ananke.clock.started` / `.stopped`     |
 //! | `FramesHeld` / `FramesReleased`          | `log` `ananke.link.held` / `.released`        |
 //! | `TaskSpawned` / `TaskPolled` / `TaskCompleted` | `log` `ananke.task.*`; polls are optional |
 //! | `PollBudgetExceeded`                     | `log` `ananke.task.budget-exceeded`           |
@@ -28,6 +28,8 @@
 //! | `WalSuperseded`                          | `log` `ananke.wal.superseded`                 |
 //! | `HeadGap`                                | `log` `ananke.wal.head-gap`                   |
 //! | `MemtableRotated` / `MemtableFlushed`    | `log` `ananke.memtable.rotated` / `.flushed`  |
+//! | `LongStep` / `DiskCallHangs`             | `log` `ananke.task.long-step` / `ananke.fs.call-hangs` |
+//! | `PeerUnreachable` / `PeerReached`        | `log` `ananke.net.peer-unreachable` / `.peer-reached` |
 //! | `FlusherFailed`                          | `log` `ananke.engine.flusher-failed`          |
 //! | `CheckpointWritten`                      | `log` `ananke.engine.checkpoint-written`      |
 //! | `SstWritten` / `SstDropped` / `SstDeleted` | `log` `ananke.sst.written` / `.dropped` / `.deleted` |
@@ -35,13 +37,14 @@
 //! | `SpanInstalled`                          | `log` `ananke.engine.span-installed`          |
 //! | `InstallCleanupFailed`                   | `log` `ananke.engine.install-cleanup-failed`  |
 //! | `ManifestWritten` / `CurrentSwitched` / `ManifestFallback` | `log` `ananke.manifest.written` / `.switched` / `.fallback` |
-//! | `OpenRefused` / `EngineQuiesced`         | `log` `ananke.engine.open-refused` / `.quiesced` |
+//! | `OpenRefused` / `EngineQuiesced` / `EngineRetired` | `log` `ananke.engine.open-refused` / `.quiesced` / `.retired` |
 //! | `OrphanRemoved` / `WalSegmentDeleted`    | `log` `ananke.fs.orphan-removed` / `ananke.wal.segment-deleted` |
 //! | `RaftTerm` / `RaftVote` / `RaftLeader` / `RaftAppend` / `RaftTruncate` / `RaftCommit` / `RaftApply` | `log` `ananke.raft.term` / `.vote` / `.leader` / `.append` / `.truncate` / `.commit` / `.apply` |
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
 //! | `RaftReadsOutstanding` / `RaftReadsFull` | `log` `ananke.raft.reads-outstanding` / `.reads-full` |
 //! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
+//! | `RaftReadRound`                          | `log` `ananke.raft.read-round`                |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
 //! | `RaftHandOver` / `RaftHandOverEnded` | `log` `ananke.raft.hand-over` / `.hand-over-ended` |
 //! | `RaftConfig` / `RaftSnapshot`            | `log` `ananke.raft.config` / `.snapshot`      |
@@ -787,6 +790,14 @@ fn convert(
                 ("reason", Json::str(reason)),
             ])),
         ),
+        // D-303: the engine that an install replaces.
+        TraceEvent::EngineRetired { dir } => log(
+            "ananke.engine.retired",
+            Some(Json::obj(vec![(
+                "path",
+                Json::str(&dir.display().to_string()),
+            )])),
+        ),
         TraceEvent::ManifestFallback { from, to } => log(
             "ananke.manifest.fallback",
             Some(Json::obj(vec![("from", int(*from)), ("to", int(*to))])),
@@ -1202,6 +1213,21 @@ fn convert(
                 ("confirmable", Json::Bool(*confirmable)),
                 ("follower", int(*follower)),
                 ("dropped", int(*dropped)),
+            ])),
+        ),
+        // D-297: reads share a round.
+        TraceEvent::RaftReadRound {
+            server,
+            range,
+            term,
+            reads,
+        } => log(
+            "ananke.raft.read-round",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("reads", int(*reads)),
             ])),
         ),
         // D-129: a leader refuses a read it can never confirm.
@@ -2162,6 +2188,37 @@ fn convert(
                 ("tables", int(*tables)),
             ])),
         ),
+        TraceEvent::LongStep { name, nanos, ended } => log(
+            "ananke.task.long-step",
+            Some(Json::obj(vec![
+                ("name", Json::str(name)),
+                ("nanos", int(*nanos)),
+                ("ended", Json::Bool(*ended)),
+            ])),
+        ),
+        TraceEvent::DiskCallHangs { call, path, nanos } => log(
+            "ananke.fs.call-hangs",
+            Some(Json::obj(vec![
+                ("call", Json::str(call)),
+                ("path", Json::str(path)),
+                ("nanos", int(*nanos)),
+            ])),
+        ),
+        TraceEvent::PeerUnreachable { node, addr, error } => log(
+            "ananke.net.peer-unreachable",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("addr", Json::str(&addr.to_string())),
+                ("error", Json::str(error)),
+            ])),
+        ),
+        TraceEvent::PeerReached { node, addr } => log(
+            "ananke.net.peer-reached",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("addr", Json::str(&addr.to_string())),
+            ])),
+        ),
         TraceEvent::FlusherFailed { error } => log(
             "ananke.engine.flusher-failed",
             Some(Json::obj(vec![("error", Json::str(error))])),
@@ -2228,6 +2285,12 @@ fn convert(
             t,
             node: node.get(),
             event: "ananke.clock.started".to_owned(),
+            data: None,
+        }),
+        TraceEvent::ClockStopped { node } => Some(Event::Log {
+            t,
+            node: node.get(),
+            event: "ananke.clock.stopped".to_owned(),
             data: None,
         }),
         TraceEvent::FramesHeld { from, to, frames } => {
@@ -2455,6 +2518,7 @@ mod tests {
         sim.kill(node);
         sim.crash(node);
         sim.start_clock(node);
+        sim.suspend(node);
         let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
         let has = |needle: &str| jsonl.contains(needle);
         assert!(
@@ -2481,10 +2545,10 @@ mod tests {
             );
             assert!(has(&line), "{jsonl}");
         }
-        assert!(
-            has("\"node\":2,\"event\":\"ananke.clock.started\""),
-            "{jsonl}"
-        );
+        for clock in ["ananke.clock.started", "ananke.clock.stopped"] {
+            let line = format!("\"node\":2,\"event\":\"{clock}\"");
+            assert!(has(&line), "{jsonl}");
+        }
     }
 
     #[test]

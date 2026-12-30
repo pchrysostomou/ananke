@@ -45,6 +45,38 @@ use crate::range::RangeId;
 // D-259
 pub const REFUSED_WAIT: Duration = Duration::from_millis(20);
 
+/// The longest key that a node takes in a write, in bytes.
+// D-299
+pub const MAX_KEY_LEN: usize = 4 << 10;
+
+/// The most that a write carries beside its key, in bytes: its value, and in a compare-and-set the
+/// value that it expects as well.
+///
+/// An append has up to 64 entries (`max_batch`) and nothing cuts it by its bytes. A message above
+/// [`MAX_FRAME_LEN`](ananke_env::MAX_FRAME_LEN), 16 MiB, is never sent, so a follower that needs such
+/// an append gets nothing until the log is compacted. With these two bounds the largest append has
+/// 8.3 MiB. With 128 KiB for each value of a compare-and-set it would have more than a frame.
+// D-299
+pub const MAX_VALUE_LEN: usize = 128 << 10;
+
+/// Whether `command` is a write whose key or value is larger than a node takes. A node refuses it
+/// before it proposes it ([`SplitRefusal::TooLarge`](ananke_raft::apply::SplitRefusal::TooLarge)),
+/// and a client does not send it.
+// D-299
+#[must_use]
+pub fn is_too_large(command: &Command) -> bool {
+    let (key, value) = match command {
+        Command::Put { key, value } => (key, value.len()),
+        Command::Delete { key } => (key, 0),
+        Command::Cas { key, expect, value } => {
+            (key, expect.as_ref().map_or(0, Bytes::len) + value.len())
+        }
+        Command::WriteAt { write, .. } => return is_too_large(write),
+        _ => return false,
+    };
+    key.len() > MAX_KEY_LEN || value > MAX_VALUE_LEN
+}
+
 /// The first byte of a ranged request: above [`ananke_raft::client::RESPONSE_TAG`]
 /// and above every message tag, so a node tells the three apart by the first byte as
 /// a server does today.
@@ -535,6 +567,8 @@ impl Cache {
 mod tests {
     use ananke_raft::apply::Outcome;
     use ananke_raft::client::{Reply, is_client};
+    use ananke_raft::types::{Entry, Payload};
+    use ananke_raft::{Frame, Message};
 
     use super::*;
 
@@ -547,6 +581,73 @@ mod tests {
                 value: Bytes::from_static(b"v"),
             },
         }
+    }
+
+    /// Whether an append with as many entries as a leader sends at a time, each with `command`, fits a
+    /// frame.
+    fn a_full_append_fits(command: &Command) -> bool {
+        let batch = ananke_raft::RaftConfig::default().max_batch as u64;
+        let entry = |index| Entry {
+            term: 1,
+            index,
+            payload: Payload::Command(command.encode()),
+        };
+        let frame = Frame {
+            from: ServerId(1),
+            message: Message::AppendEntries {
+                term: 1,
+                prev_index: 0,
+                prev_term: 0,
+                entries: (1..=batch).map(entry).collect(),
+                commit: 0,
+                sent: 0,
+                settled: false,
+            },
+        };
+        crate::outbox::Outbox::new()
+            .push(ServerId(2), RangeId(2), &frame)
+            .is_ok()
+    }
+
+    #[test]
+    fn a_full_append_of_the_largest_writes_fits_a_frame() {
+        let bytes = |len: usize| Bytes::from(vec![7; len]);
+        let put = |key, value| Command::Put {
+            key: bytes(key),
+            value: bytes(value),
+        };
+        let cas = |expect, value| Command::Cas {
+            key: bytes(MAX_KEY_LEN),
+            expect: Some(bytes(expect)),
+            value: bytes(value),
+        };
+        let at = |write| Command::WriteAt {
+            generation: u64::MAX,
+            write: Box::new(write),
+        };
+        let (half, whole) = (MAX_VALUE_LEN / 2, MAX_VALUE_LEN);
+        for largest in [
+            put(MAX_KEY_LEN, whole),
+            at(put(MAX_KEY_LEN, whole)),
+            cas(half, half),
+            at(cas(0, whole)),
+        ] {
+            assert!(!is_too_large(&largest));
+            assert!(a_full_append_fits(&largest));
+        }
+        for larger in [
+            put(MAX_KEY_LEN + 1, 0),
+            put(1, whole + 1),
+            at(put(1, whole + 1)),
+            cas(half, half + 1),
+            Command::Delete {
+                key: bytes(MAX_KEY_LEN + 1),
+            },
+        ] {
+            assert!(is_too_large(&larger));
+        }
+        // Why both values of a compare-and-set count together.
+        assert!(!a_full_append_fits(&cas(whole, whole)));
     }
 
     #[test]

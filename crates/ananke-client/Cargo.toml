@@ -1,0 +1,21 @@
+[package]
+name = "ananke-client"
+description = "A client of ananke, as a library and as a small program: put, get and delete"
+# No release has it yet. The first one that does gives it a readme and takes this line away.
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ananke-env = { path = "../ananke-env" }
+ananke-raft = { path = "../ananke-raft" }
+ananke-shard = { path = "../ananke-shard" }
+bytes.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

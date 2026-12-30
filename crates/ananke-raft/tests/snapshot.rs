@@ -2295,6 +2295,7 @@ fn cluster_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
         },
         engine,
         inbox_capacity: 64,
+        lease_reads: true,
     }
 }
 
@@ -2811,5 +2812,78 @@ fn a_stream_to_a_server_that_is_gone_holds_no_snapshot_back() {
         feeding.grows_to(FIRST_SNAPSHOT + 100);
         let last = feeding.leader().last_index();
         assert_eq!(last - FIRST_SNAPSHOT, ends * FED_THRESHOLD + 1);
+    }
+}
+
+/// Each operation of a start that adopts an install, refused once. The start ends with the disk's error,
+/// or it has the installed store where only the sweep of the staged files is left. The next one has it in
+/// any case, also after a loss of power: no start opens the old store, none takes the directory for a
+/// fresh one, and none gives the installed store up. The old store is a whole one, or one that was marked
+/// lost: then the adoption alone writes over that mark. [`start_on_a_refusal`] has three of the places.
+// D-304
+#[test]
+fn an_operation_that_is_refused_to_an_adoption_costs_the_start_and_not_the_install() {
+    let start = |env: SimEnv, refuse: Option<u64>| async move {
+        if let Some(skip) = refuse {
+            let kind = std::io::ErrorKind::InvalidData;
+            env.fs().refuse_after(skip, kind);
+        }
+        let config = engine_config("/follower");
+        let (variants, order) = (Variants::correct(), StartOrder::Correct);
+        let started = start_store(&env, 2, &config, variants, &prefix(), order).await;
+        let refused = env.fs().refused();
+        let ended = match started {
+            Start::Opened { store, .. } => Ok(held(&store)),
+            Start::Failed(error) => Err(error.to_string()),
+            Start::Refused(error) => panic!("given up after the {refused:?}: {error}"),
+        };
+        (ended, refused)
+    };
+    for lost in [false, true] {
+        let mut went_on = BTreeSet::new();
+        let mut operations = 0;
+        'each: for skip in 0.. {
+            for power in [false, true] {
+                let mut sim = Sim::new(SimConfig::new(30_409));
+                let node = sim.add_node();
+                on_node(&mut sim, node, move |env| async move {
+                    install_staged(&env).await;
+                    if lost {
+                        let marked = mark_store_lost(&env, Path::new("/follower"), "a hole");
+                        marked.await.unwrap();
+                    }
+                });
+                let (first, refused) = on_node(&mut sim, node, move |env| start(env, Some(skip)));
+                let Some(what) = refused else {
+                    assert_eq!(first, Ok(INSTALLED));
+                    break 'each;
+                };
+                match first {
+                    Ok(held) => {
+                        assert_eq!(held, INSTALLED, "the {what}");
+                        went_on.insert(what.clone());
+                    }
+                    Err(error) => {
+                        assert!(error.contains("the disk refused the"), "{what}: {error}")
+                    }
+                }
+                if power {
+                    sim.crash(node);
+                } else {
+                    sim.kill(node);
+                }
+                sim.restart(node);
+                let (next, _) = on_node(&mut sim, node, move |env| start(env, None));
+                assert_eq!(next, Ok(INSTALLED), "after the {what}, power {power}");
+            }
+            operations += 1;
+        }
+        println!("lost {lost}: {operations} operations of a start that adopts an install");
+        println!("it goes on without: {went_on:?}");
+        assert!(operations >= 40, "{operations}");
+        // The staged files, once the adoption has no more use for them.
+        let staged = |what: &String| what.contains("/follower/install");
+        assert!(went_on.iter().all(staged), "{went_on:?}");
+        assert!(!went_on.is_empty());
     }
 }

@@ -1207,6 +1207,9 @@ fn ticks_and_frames(got: &Log<(&'static str, u64, Instant)>) -> (Sim, NodeId) {
     (sim, a)
 }
 
+/// A call that stops a node: [`Sim::pause`] or [`Sim::suspend`].
+type Stop = fn(&mut Sim, NodeId);
+
 /// A process that stands still runs nothing, and it loses nothing. Its clock goes on, so when
 /// it runs again it finds every tick that fell due and every frame that came, each kind in its
 /// order, and all of them at once.
@@ -1291,20 +1294,21 @@ fn a_pause_keeps_what_was_ready_to_run() {
 }
 
 /// A pause of a node that has nothing to run leaves the run as it is, record for record, so
-/// neither a pause nor its end draws from a stream or moves another node's schedule.
-// D-215
+/// neither a pause nor its end draws from a stream or moves another node's schedule. Nor does a
+/// standstill of its clock.
+// D-215, D-296
 #[test]
 fn a_pause_draws_nothing() {
-    let run = |pauses: bool| {
+    let run = |stop: Option<Stop>| {
         let got = log();
         let (mut sim, _) = ticks_and_frames(&got);
         let idle = sim.add_node();
         sim.run_until(at_ms(20));
-        if pauses {
-            sim.pause(idle);
+        if let Some(stop) = stop {
+            stop(&mut sim, idle);
         }
         sim.run_until(at_ms(40));
-        if pauses {
+        if stop.is_some() {
             sim.resume(idle);
         }
         sim.run_until(at_ms(80));
@@ -1312,12 +1316,76 @@ fn a_pause_draws_nothing() {
         trace.retain(|r| {
             !matches!(
                 r.event,
-                TraceEvent::NodePaused { .. } | TraceEvent::NodeResumed { .. }
+                TraceEvent::NodePaused { .. }
+                    | TraceEvent::NodeResumed { .. }
+                    | TraceEvent::ClockStopped { .. }
             )
         });
         trace
     };
-    assert_eq!(run(true), run(false));
+    assert_eq!(run(Some(Sim::pause)), run(None));
+    assert_eq!(run(Some(Sim::suspend)), run(None));
+}
+
+/// A machine that is suspended runs nothing, and its clock and its wall clock stand still with it.
+/// They go on from what they read, and a timer that was set before fires when the node's clock
+/// reads what it was set for, however often the machine stood still on the way. The process of a
+/// machine whose clock runs on finds the same timers due. The run's header says what the clock read.
+// D-296
+#[test]
+fn a_suspended_node_finds_its_clocks_where_they_stood() {
+    let run = |stop: Stop| {
+        let mut sim = Sim::new(SimConfig::new(9));
+        // 7 ms ahead and a tenth fast. The other node's clock is the global one.
+        let node = sim.add_node_with_clock(7_000_000, 100_000);
+        let other = sim.add_node();
+        let (env, peer) = (sim.env(node), sim.env(other));
+        let woke = log();
+        for deadlines in [&[29, 84, 106][..], &[139]] {
+            let (env, global, woke) = (env.clone(), peer.clone(), woke.clone());
+            env.clone().spawn("sleeper", async move {
+                for &local in deadlines {
+                    env.clock().sleep_until(at_ms(local)).await;
+                    let now = [env.clock().now(), global.clock().now()];
+                    woke.lock().unwrap().push(now);
+                }
+            });
+        }
+        let mut walls = Vec::new();
+        for (from, to) in [(50, 80), (90, 130)] {
+            sim.run_until(at_ms(from));
+            let stopped = env.clock().wall();
+            stop(&mut sim, node);
+            sim.run_until(at_ms(to));
+            walls.push(env.clock().wall() == stopped);
+            sim.resume(node);
+        }
+        sim.run_until(at_ms(200));
+        let read = |global| sim.run_header().node_time(node, at_ms(global)).unwrap();
+        let reads = [50, 60, 80, 90, 110, 130, 200].map(read);
+        assert_eq!(env.clock().now(), reads[6]);
+        let stops = events(&sim)
+            .iter()
+            .filter(|e| **e == TraceEvent::ClockStopped { node })
+            .count();
+        let woke = woke.lock().unwrap().clone();
+        (woke, reads, walls, stops)
+    };
+    let (woke, reads, walls, stops) = run(Sim::suspend);
+    assert_eq!(
+        woke,
+        [[29, 20], [84, 140], [106, 160], [139, 190]].map(|both| both.map(at_ms)),
+        "each timer fires at its own time by the node's clock"
+    );
+    assert_eq!(reads, [62, 62, 62, 73, 73, 73, 150].map(at_ms));
+    assert_eq!((walls, stops), (vec![true, true], 2));
+    let (woke, reads, walls, stops) = run(Sim::pause);
+    assert_eq!(
+        woke,
+        [[29, 20], [95, 80], [106, 90], [150, 130]].map(|both| both.map(at_ms)),
+    );
+    assert_eq!(reads, [62, 73, 95, 106, 128, 150, 227].map(at_ms));
+    assert_eq!((walls, stops), (vec![false, false], 0));
 }
 
 /// A crash ends the process, and its pause with it: what is started on the node afterwards
@@ -1620,6 +1688,86 @@ fn a_disk_refuses_a_read_once() {
         assert_eq!(&file.read_at(0, 9).await.unwrap()[..], b"held on");
     });
     sim.run_for(ms(1));
+}
+
+/// The disk does as many operations as it was told and refuses the next one, of whatever kind that is.
+/// Nothing of it takes place, and the same one is done when it is asked for again. So a test that goes
+/// through a course by [`SimFs::refuse_after`] passes over no operation.
+// D-304
+#[test]
+fn a_disk_refuses_the_operation_behind_so_many_others_whatever_it_is() {
+    const COURSE: [&str; 11] = [
+        "creation of /dir",
+        "opening of /dir/file",
+        "write of /dir/file",
+        "sync of /dir/file",
+        "size of /dir/file",
+        "read of /dir/file",
+        "cut of /dir/file",
+        "renaming of /dir/file",
+        "listing of /dir",
+        "sync of /dir",
+        "removal of /dir/moved",
+    ];
+    for (skip, asked) in COURSE.into_iter().enumerate() {
+        let mut sim = Sim::new(SimConfig::new(1));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("course", async move {
+            let fs = env.fs();
+            let (dir, path) = (Path::new("/dir"), Path::new("/dir/file"));
+            let moved = Path::new("/dir/moved");
+            let created = OpenOptions::new().read(true).write(true).create_new(true);
+            let held = Bytes::from_static(b"held");
+            let mut opened = None;
+            fs.refuse_after(skip as u64, std::io::ErrorKind::PermissionDenied);
+            for (at, what) in COURSE.into_iter().enumerate() {
+                for refused in [true, false] {
+                    if refused && at != skip {
+                        continue;
+                    }
+                    let file = opened.as_ref();
+                    let done = match at {
+                        0 => fs.create_dir_all(dir).await,
+                        1 => fs.open(path, created).await.map(|file| {
+                            opened = Some(file);
+                        }),
+                        2 => file.unwrap().write_at(0, held.clone()).await,
+                        3 => file.unwrap().sync().await,
+                        4 => file.unwrap().size().await.map(|size| assert_eq!(size, 4)),
+                        5 => file.unwrap().read_at(0, 9).await.map(|read| {
+                            assert_eq!(read, held);
+                        }),
+                        6 => file.unwrap().set_size(2).await,
+                        7 => fs.rename(path, moved).await,
+                        8 => fs.read_dir(dir).await.map(|names| {
+                            assert_eq!(names, [Path::new("moved")]);
+                        }),
+                        9 => fs.sync_dir(dir).await,
+                        _ => fs.remove_file(moved).await,
+                    };
+                    if !refused {
+                        done.unwrap();
+                        continue;
+                    }
+                    let error = done.expect_err(what).to_string();
+                    assert!(error.starts_with("the disk refused the "), "{error}");
+                    assert_eq!(fs.refused().as_deref(), Some(what));
+                    // What a second time does not show of the first one.
+                    match at {
+                        0 => assert!(fs.read_dir(dir).await.is_err()),
+                        2 => assert_eq!(opened.as_ref().unwrap().size().await.unwrap(), 0),
+                        6 => assert_eq!(opened.as_ref().unwrap().size().await.unwrap(), 4),
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(opened.unwrap().size().await.unwrap(), 2);
+            assert_eq!(fs.read_dir(dir).await.unwrap().len(), 0);
+        });
+        sim.run_for(ms(1));
+        assert_eq!(sim.env(node).fs().refused().as_deref(), Some(asked));
+    }
 }
 
 /// The disk refuses one operation of the kind that it was told, on a path that is meant, and does
@@ -1933,6 +2081,91 @@ fn a_clock_that_starts_again_reads_from_zero_and_the_wall_clock_runs_on() {
         .filter(|e| **e == TraceEvent::ClockStarted { node })
         .count();
     assert_eq!(started, 1);
+}
+
+/// A crash of a machine that was suspended ends the standstill of its clock too, and the clock
+/// goes on from there. So does what is spawned afterwards.
+// D-296
+#[test]
+fn a_crash_ends_a_standstill_of_the_clock() {
+    let mut sim = Sim::new(SimConfig::new(9));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    sim.run_until(at_ms(25));
+    // It stood still before its machine did, and is suspended once however often it is asked for.
+    sim.pause(node);
+    sim.run_until(at_ms(30));
+    sim.suspend(node);
+    sim.suspend(node);
+    sim.run_until(at_ms(45));
+    assert_eq!(env.clock().now(), at_ms(30));
+    sim.crash(node);
+    sim.restart(node);
+    let woke = log();
+    let (clock, seen) = (env.clone(), woke.clone());
+    env.clone().spawn("restarted", async move {
+        clock.clock().sleep(ms(11)).await;
+        seen.lock().unwrap().push(clock.clock().now());
+    });
+    sim.run_until(at_ms(55));
+    let early = woke.lock().unwrap().len();
+    assert_eq!(early, 0, "ten of its eleven milliseconds have passed");
+    sim.run_until(at_ms(56));
+    assert_eq!(*woke.lock().unwrap(), [at_ms(41)]);
+    let told: Vec<TraceEvent> = events(&sim)
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                TraceEvent::NodePaused { .. } | TraceEvent::ClockStopped { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            TraceEvent::NodePaused { node },
+            TraceEvent::ClockStopped { node }
+        ]
+    );
+}
+
+/// A machine stands still, its clock starts again at zero under a new process, and it stands still
+/// a second time. The clock has counted neither standstill, and a timer that the new process set
+/// waits for the second one alone.
+// D-296
+#[test]
+fn a_clock_that_starts_again_after_a_standstill_and_stands_still_once_more_counts_neither() {
+    let mut sim = Sim::new(SimConfig::new(9));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    sim.run_until(at_ms(10));
+    sim.suspend(node);
+    sim.run_until(at_ms(30));
+    sim.resume(node);
+    sim.run_until(at_ms(40));
+    assert_eq!(env.clock().now(), at_ms(20));
+    sim.crash(node);
+    sim.start_clock(node);
+    sim.restart(node);
+    assert_eq!(env.clock().now(), Instant::ZERO);
+    let woke = log();
+    let (clock, seen) = (env.clone(), woke.clone());
+    env.clone().spawn("restarted", async move {
+        clock.clock().sleep(ms(11)).await;
+        seen.lock().unwrap().push(clock.clock().now());
+    });
+    sim.run_until(at_ms(45));
+    assert_eq!(env.clock().now(), at_ms(5));
+    sim.suspend(node);
+    sim.run_until(at_ms(65));
+    assert_eq!(env.clock().now(), at_ms(5), "it stands still");
+    sim.resume(node);
+    sim.run_until(at_ms(70));
+    let early = woke.lock().unwrap().len();
+    assert_eq!(early, 0, "ten of its eleven milliseconds have passed");
+    sim.run_until(at_ms(71));
+    assert_eq!(*woke.lock().unwrap(), [at_ms(11)]);
 }
 
 // D-215

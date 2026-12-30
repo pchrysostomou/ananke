@@ -176,6 +176,7 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
             }],
             bootstrap: [1, 2, 3].map(ServerId).to_vec(),
             raft,
+            lease_reads: true,
             engine,
             inbox_bytes: 1 << 20,
             snapshot_cap: 4,

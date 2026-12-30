@@ -111,9 +111,9 @@ use std::time::Duration;
 
 use ananke_env::{
     ApplyEffect, Clock, Decision, Either, Environment, Instant, Network, RecoveredAs, Rng, Socket,
-    TraceEvent, race,
+    TraceEvent, error_while, race,
 };
-use ananke_storage::{Engine, EngineConfig};
+use ananke_storage::{Engine, EngineConfig, Remains};
 
 use crate::apply::{Command, Outcome, apply_command, user_key};
 use crate::client::{self, Reply, Request, Response};
@@ -124,7 +124,7 @@ use crate::queue::Queue;
 use crate::snapshot::{self, Assembler, Feed, Repair, Sender, Staged};
 use crate::store::{
     Damage, FIRST_INCARNATION, KeyPrefix, LostState, RaftStore, Recovered, SnapshotRecord,
-    mark_store, mark_store_lost, refuse_lost_store,
+    mark_store_lost, mark_store_under, refuse_lost_store, says_lost,
 };
 use crate::ticker::Ticker;
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
@@ -152,6 +152,20 @@ pub struct NodeConfig {
     pub engine: EngineConfig,
     /// How many messages the inbox holds before it drops.
     pub inbox_capacity: usize,
+    /// Whether a leader's lease may answer a client's read (RAFT.md §1). It governs reads alone. A
+    /// server keeps its promise to its leader either way (D-215), since the leader may be one that
+    /// reads by a lease that counts on it.
+    ///
+    /// The lease runs by the leader's clock. Where the machine stands still and its clock with it,
+    /// the lease outlasts the promise behind it, and a read misses what the others have answered
+    /// since. So it has to stay off on every machine that can be put to sleep, paused, moved to
+    /// another host or restored: on a laptop, and on a virtual machine unless its host does none of
+    /// these. No clock inside a paused virtual machine can notice the pause. With it off a read waits
+    /// until a majority has answered a heartbeat that was sent after the read came.
+    ///
+    /// There is no default, since a wrong one would be invisible.
+    // D-296
+    pub lease_reads: bool,
 }
 
 /// The server's clock in nanoseconds: what the core's lease arithmetic runs on.
@@ -304,7 +318,8 @@ async fn send_message<E: Environment>(
     incarnation: u64,
 ) {
     match &mut message {
-        Message::AppendEntries { sent, .. } => *sent = now_nanos(env),
+        // D-297: the core has put there what it gave the latest read, which can be ahead.
+        Message::AppendEntries { sent, .. } => *sent = now_nanos(env).max(*sent),
         Message::AppendEntriesResponse {
             local,
             incarnation: mine,
@@ -355,13 +370,23 @@ pub enum Start<E: Environment> {
         /// Whether a completed install was adopted first.
         adopted: bool,
     },
-    /// Lost state or damage (D-022, D-041, D-044): the caller marks the loss and
-    /// re-seeds.
+    /// Lost state or damage (D-022, D-041, D-044), recognised by the store or by its engine
+    /// ([`says_lost`]): the caller marks the loss and re-seeds.
     Refused(io::Error),
-    /// A format refusal (D-059) or an I/O error that is not a refusal: nothing
-    /// was written after the failure, and the caller traces `RaftServerFailed`
-    /// and stops.
+    /// A format refusal (D-059) or any other error: nothing was written after the
+    /// failure, and the caller traces `RaftServerFailed` and stops. The store may be whole, and
+    /// the next start opens it (D-304).
     Failed(io::Error),
+}
+
+/// How a start ends at `error`, which it met while it did `what`: refused where the store or its engine
+/// says that state is lost, and failed at everything else, with nothing said of the store.
+// D-304: an error of the disk is no damage.
+fn ended_at<E: Environment>(what: &'static str, error: io::Error, variants: Variants) -> Start<E> {
+    if says_lost(&error) || variants.contains(Variant::FailedOpenIsLoss) {
+        return Start::Refused(error);
+    }
+    Start::Failed(error_while(what, error))
 }
 
 /// The order a start runs its checks in: the correct one, or a known-buggy one a
@@ -419,6 +444,23 @@ pub async fn start_store<E: Environment>(
     prefix: &KeyPrefix,
     order: StartOrder,
 ) -> Start<E> {
+    start_leaving(env, server, engine, variants, prefix, order, &mut None).await
+}
+
+/// [`start_store`], and what a refused store's engine leaves behind goes into `left`. The replay of its
+/// log can fill a memtable, and the first write behind that has the flusher put it into a table. The open
+/// of a store writes where its incarnation is missing or its log holds entries below the snapshot, and it
+/// can refuse the store after that.
+// D-303: the engine that an install replaces.
+async fn start_leaving<E: Environment>(
+    env: &E,
+    server: u64,
+    engine: &EngineConfig,
+    variants: Variants,
+    prefix: &KeyPrefix,
+    order: StartOrder,
+    left: &mut Option<Remains<E>>,
+) -> Start<E> {
     if order == StartOrder::LostStateBeforeFormat {
         return start_lost_state_first(env, server, engine, variants, prefix).await;
     }
@@ -430,10 +472,7 @@ pub async fn start_store<E: Environment>(
         Ok(verdict) => verdict,
         Err(error) if FormatRefused::from_io(&error).is_some() => return Start::Failed(error),
         Err(error) => {
-            return Start::Failed(io::Error::new(
-                error.kind(),
-                format!("reading the store's format: {error}"),
-            ));
+            return Start::Failed(error_while("reading the store's format", error));
         }
     };
     // 2. A fresh directory's first write is its record, before the engine or
@@ -450,10 +489,7 @@ pub async fn start_store<E: Environment>(
                 match format::record_format(env, fresh).await {
                     Ok(checked) => checked,
                     Err(error) => {
-                        return Start::Failed(io::Error::new(
-                            error.kind(),
-                            format!("recording the store's format: {error}"),
-                        ));
+                        return Start::Failed(error_while("recording the store's format", error));
                     }
                 }
             }
@@ -500,10 +536,7 @@ pub async fn start_store<E: Environment>(
         Err(error) if LostState::from_io(&error).is_some() => return Start::Refused(error),
         Err(error) if FormatRefused::from_io(&error).is_some() => return Start::Failed(error),
         Err(error) => {
-            return Start::Failed(io::Error::new(
-                error.kind(),
-                format!("adopting an installed snapshot: {error}"),
-            ));
+            return Start::Failed(error_while("adopting an installed snapshot", error));
         }
     };
     if adopted {
@@ -527,10 +560,7 @@ pub async fn start_store<E: Environment>(
             format::heal_format(env, &checked, len).await
         };
         if let Err(error) = healed {
-            return Start::Failed(io::Error::new(
-                error.kind(),
-                format!("healing the store's format record: {error}"),
-            ));
+            return Start::Failed(error_while("healing the store's format record", error));
         }
     }
     // 5. A record that cannot be read beside a store is lost state (D-044),
@@ -543,14 +573,16 @@ pub async fn start_store<E: Environment>(
     if !variants.contains(Variant::AdoptionAsBuilt)
         && let Err(error) = refuse_lost_store(env, &dir).await
     {
-        return Start::Refused(error);
+        return ended_at("reading the store's marker", error, variants);
     }
     // 7. The engine, then the store.
-    open_engine_and_store(env, engine, variants, prefix, checked, adopted, late).await
+    open_engine_and_store(env, engine, variants, prefix, checked, adopted, late, left).await
 }
 
 /// Steps 7 and 8 of [`start_store`]: the engine, the store, and — for the
-/// known-buggy order that records a fresh directory's format last — the record.
+/// known-buggy order that records a fresh directory's format last — the record. `left` gets
+/// what is left of the engine where the store refuses.
+#[expect(clippy::too_many_arguments, reason = "a start names its world")]
 async fn open_engine_and_store<E: Environment>(
     env: &E,
     engine: &EngineConfig,
@@ -559,10 +591,15 @@ async fn open_engine_and_store<E: Environment>(
     checked: FormatChecked,
     adopted: bool,
     late: Option<format::FreshDir>,
+    left: &mut Option<Remains<E>>,
 ) -> Start<E> {
-    let (opened, recovery) = match Engine::open(env.clone(), engine.clone()).await {
+    let mut engine = engine.clone();
+    if variants.contains(Variant::FailedOpenIsLoss) {
+        engine.variant = ananke_storage::engine::Variant::UnreadTableIsDropped;
+    }
+    let (opened, recovery) = match Engine::open(env.clone(), engine).await {
         Ok(opened) => opened,
-        Err(error) => return Start::Refused(error),
+        Err(error) => return ended_at("opening the store's engine", error, variants),
     };
     let opened = Arc::new(opened);
     let (store, recovered) =
@@ -571,20 +608,24 @@ async fn open_engine_and_store<E: Environment>(
             Err(error) => {
                 // D-044: the engine that recovered the hole does no more work. It
                 // started quiesced when the recovery itself reported the loss; this
-                // is the refusal the store alone can see.
+                // is the refusal the store alone can see. Nor does one whose start
+                // failed: that start writes nothing more, and says nothing of a loss (D-304).
+                let ended = ended_at("opening the store", error, variants);
                 if !variants.contains(Variant::RefusalNotDurable) {
-                    opened.quiesce();
+                    if matches!(ended, Start::Failed(_)) {
+                        opened.quiesce_unopened();
+                    } else {
+                        opened.quiesce();
+                    }
                 }
-                return Start::Refused(error);
+                *left = Some(opened.remains());
+                return ended;
             }
         };
     if let Some(fresh) = late
         && let Err(error) = format::record_format(env, fresh).await
     {
-        return Start::Failed(io::Error::new(
-            error.kind(),
-            format!("recording the store's format: {error}"),
-        ));
+        return Start::Failed(error_while("recording the store's format", error));
     }
     Start::Opened {
         store,
@@ -611,10 +652,7 @@ async fn start_lost_state_first<E: Environment>(
         Ok(adopted) => adopted,
         Err(error) if LostState::from_io(&error).is_some() => return Start::Refused(error),
         Err(error) => {
-            return Start::Failed(io::Error::new(
-                error.kind(),
-                format!("adopting an installed snapshot: {error}"),
-            ));
+            return Start::Failed(error_while("adopting an installed snapshot", error));
         }
     };
     if adopted {
@@ -623,7 +661,7 @@ async fn start_lost_state_first<E: Environment>(
     if !variants.contains(Variant::AdoptionAsBuilt)
         && let Err(error) = refuse_lost_store(env, &dir).await
     {
-        return Start::Refused(error);
+        return ended_at("reading the store's marker", error, variants);
     }
     let started = open_engine_and_store(
         env,
@@ -633,6 +671,7 @@ async fn start_lost_state_first<E: Environment>(
         FormatChecked::new(&dir),
         adopted,
         None,
+        &mut None,
     )
     .await;
     let Start::Opened {
@@ -665,6 +704,9 @@ async fn start_lost_state_first<E: Environment>(
 /// `Environment::spawn`; spawn it again after a crash to restart the server on what
 /// its disk kept.
 ///
+/// After an error end the process, and do not call it again in the same one: tasks of this run can
+/// still be at work in the store's directory then.
+///
 /// # Errors
 ///
 /// The bind, or an I/O error of the disk or of the socket while running; each of the last two is
@@ -677,10 +719,13 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
         listen,
         servers,
         initial_voters,
-        raft,
+        mut raft,
         engine,
         inbox_capacity,
+        lease_reads,
     } = config;
+    // D-297: where no lease answers a read, each one needs a round, and they share them.
+    raft.reads_share_rounds = !lease_reads;
     let server = id.0;
     // D-041: the as-built adoption is the server before the store
     // marker existed: it neither checks nor writes one, lost mark included, so
@@ -695,6 +740,7 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
     // server before either half of the fix.
     let durable_refusal = !as_built && !raft.variants.contains(Variant::RefusalNotDurable);
     let quiesce_refused = !raft.variants.contains(Variant::RefusalNotDurable);
+    let replaces = !raft.variants.contains(Variant::ReplacedEngineWorksOn);
     // The store's recovery must never hand back a state with a hole (RAFT.md §3):
     // no fallback, no discarded head, and a damaged log refused before it is cut.
     let engine = EngineConfig {
@@ -771,13 +817,15 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
         // The start, in the order of D-059 and PROPOSED D-060: the format read
         // before anything writes, the adoption (D-041), the marker (D-044), the
         // engine and the store.
-        let started = start_store(
+        let mut left = None;
+        let started = start_leaving(
             &env,
             server,
             &engine,
             raft.variants,
             &prefix,
             StartOrder::Correct,
+            &mut left,
         )
         .await;
         let (store, recovered) = match started {
@@ -837,7 +885,14 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
                 .await
                 {
                     Next::Closed => return closed(),
-                    Next::Reinstall => continue,
+                    Next::Reinstall => {
+                        // D-303: a flush that the refused engine had begun ends before the
+                        // adoption. Not earlier: the mark that the store lost state does not wait.
+                        if let Some(left) = left.filter(|_| replaces) {
+                            left.retire().await;
+                        }
+                        continue;
+                    }
                 }
             }
             Start::Opened {
@@ -846,7 +901,7 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
         };
         // D-041: the marker, written once the directory has opened as a
         // store — a fresh directory at its first open — and kept for good.
-        if !as_built && let Err(error) = mark_store(&env, &engine.dir).await {
+        if !as_built && let Err(error) = mark_store_under(&env, &engine.dir, raft.variants).await {
             env.trace(TraceEvent::RaftServerFailed {
                 server,
                 reason: format!("marking the store: {error}"),
@@ -865,6 +920,7 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
             Arc::new(store),
             recovered,
             prefix.clone(),
+            lease_reads,
         )
         .await?;
         match next {
@@ -921,6 +977,7 @@ async fn incarnation<E: Environment>(
     store: Arc<RaftStore<E>>,
     recovered: Recovered,
     prefix: KeyPrefix,
+    lease_reads: bool,
 ) -> io::Result<Next> {
     let server = id.0;
     let tick = Duration::from_nanos(raft.tick_nanos);
@@ -1330,8 +1387,8 @@ async fn incarnation<E: Environment>(
                     let _ = node.sock.send(from, response.encode()).await;
                     continue;
                 } else if matches!(request.command, Command::Get { .. }) {
-                    // A read: served by the lease or after a heartbeat round, never
-                    // through the log.
+                    // A read: served by the lease, where that is on, or after a heartbeat
+                    // round, never through the log.
                     let id = node.next_read;
                     node.next_read += 1;
                     node.reads.insert(id, (from, request));
@@ -1339,7 +1396,7 @@ async fn incarnation<E: Environment>(
                         Input::Read {
                             id,
                             now: now_nanos(env),
-                            by_lease: true,
+                            by_lease: lease_reads,
                         },
                         None,
                         Some(id),
@@ -1442,6 +1499,12 @@ async fn incarnation<E: Environment>(
     // D-294: the store of this incarnation is replaced, and what its engine says of itself does
     // not hold for the next one.
     store.engine().on_failure(drop);
+    // D-303: the adoption puts another store into this one's directory. So the engine ends its work
+    // first, where a flush or a compaction is under way. It is asked for nothing else any more: the
+    // `apply` task has ended, and the `snapshot` task writes nothing to it.
+    if matches!(next, Next::Reinstall) && !variants.contains(Variant::ReplacedEngineWorksOn) {
+        store.engine().retire().await;
+    }
     while inbox
         .remove_first(|event| matches!(event, Event::Failed(_)))
         .is_some()

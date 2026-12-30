@@ -43,7 +43,7 @@ fn election(message: &Message) -> bool {
 
 impl Group {
     fn new(voters: &[u64], spares: &[u64], variants: Variants) -> Self {
-        Self::numbered(voters, spares, variants, 1)
+        Self::numbered(voters, spares, variants, false, 1)
     }
 
     /// Whether `id` leads and has committed its whole log.

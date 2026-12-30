@@ -1,5 +1,7 @@
 //! `ananke-server` assembles one ananke node from the workspace crates.
 //!
+//! `node` runs a node with ranges from its file (D-299).
+//!
 //! Phase 0: the `echo` subcommand runs the toy echo protocol on `RealEnv`, so the
 //! code exercised under simulation in `sim/echo.rs` also runs as real processes
 //! (SPEC.md §1.6).
@@ -25,6 +27,12 @@ struct Cli {
 enum Command {
     /// Run the Phase 0 echo protocol against a set of peers.
     Echo(EchoArgs),
+    /// Run a node from its file. It runs until it cannot go on, and its exit code says why.
+    Node {
+        /// The file. crates/ananke-server/node.toml is a sample that says what is in it.
+        #[arg(long)]
+        config: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -53,6 +61,7 @@ struct EchoArgs {
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Echo(args) => run_echo(args),
+        Command::Node { config } => ananke_server::node::run(&config),
     }
 }
 

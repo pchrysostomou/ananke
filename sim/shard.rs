@@ -838,6 +838,7 @@ pub fn server_config(
         merge_without: None,
         // D-295: the number is the run's to judge.
         reads_outstanding: crate::reads::NO_BOUND,
+        lease_reads: true,
         node,
         range_variants,
         rebalance: None,
@@ -1261,7 +1262,8 @@ fn asks_again(reason: SplitRefusal, opened: bool) -> bool {
         | SplitRefusal::NotLive
         | SplitRefusal::SystemRange
         | SplitRefusal::NoMergeWait
-        | SplitRefusal::SplitOpen => false,
+        | SplitRefusal::SplitOpen
+        | SplitRefusal::TooLarge => false,
     }
 }
 

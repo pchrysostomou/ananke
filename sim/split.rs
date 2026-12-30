@@ -316,6 +316,7 @@ pub fn server_config_with(
         merge_without: None,
         // D-295: the number is the scenario's to judge.
         reads_outstanding: crate::reads::NO_BOUND,
+        lease_reads: true,
         node,
         range_variants,
         rebalance: None,

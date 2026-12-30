@@ -445,20 +445,17 @@ impl Cluster {
         }
     }
 
-    /// Spawns server `id` on its node, as a start or as a restart.
-    pub(crate) fn spawn(
-        self,
-        sim: &Sim,
-        id: u64,
-        variants: Variants,
-        node: NodeVariants,
-        range: RangeVariants,
-    ) {
+    /// Spawns a server without any known bug but `variants` on its node, as a start or as a restart.
+    /// `lease_reads` says whether its lease answers a client's read.
+    // D-296
+    pub(crate) fn spawn(self, sim: &Sim, id: u64, variants: Variants, lease_reads: bool) {
         let storage = EngineVariant::Correct.into();
-        self.spawn_on(storage, sim, id, variants, node, range);
+        let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+        self.spawn_as(storage, sim, id, variants, node, range, lease_reads);
     }
 
-    /// [`Cluster::spawn`], with `storage` under the server's store ([`run_on_engine`]).
+    /// A server as every sweep runs one, by its lease, with `storage` under its store
+    /// ([`run_on_engine`]).
     // D-233
     fn spawn_on(
         self,
@@ -469,12 +466,27 @@ impl Cluster {
         node: NodeVariants,
         range: RangeVariants,
     ) {
+        self.spawn_as(storage, sim, id, variants, node, range, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_as(
+        self,
+        storage: Storage,
+        sim: &Sim,
+        id: u64,
+        variants: Variants,
+        node: NodeVariants,
+        range: RangeVariants,
+        lease_reads: bool,
+    ) {
         let env = sim.env(node_of_server(id));
         let inner = env.clone();
         match self {
             Self::OneGroup => {
                 env.spawn("raft", async move {
                     let mut config = node_config(id, variants);
+                    config.lease_reads = lease_reads;
                     storage.put_under(&mut config.engine);
                     crate::store_of(range, &mut config.engine);
                     let _ = run_server(inner, config).await;
@@ -484,6 +496,7 @@ impl Cluster {
                 env.spawn("node", async move {
                     let mut config =
                         node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD);
+                    config.lease_reads = lease_reads;
                     storage.put_under(&mut config.engine);
                     let _ = ananke_shard::server::run(inner, config).await;
                 });
@@ -6976,9 +6989,11 @@ impl Report {
     /// may be no longer than an install's (D-247), and it has to be the only one in that silence.
     /// Any other hold counts as silence. A hold of that kind that neither of the two ends is a gap
     /// itself too, once it is past the bound from its turn, or past an install's in all (D-166,
-    /// D-247). The first
-    /// gap [`Report::replay_timers`] finds under every reset arm, in a range whose unimpaired
-    /// replicas form a majority (SHARD.md §8), is the violation.
+    /// D-247). The bound is by the node's own clock. While that stands still with its machine
+    /// (`ClockStopped`) no timer on the node can fall due, so this time is no part of a silence
+    /// there. A process that stands still while its clock runs is measured as one that runs
+    /// (D-296). The first gap [`Report::replay_timers`] finds under every reset arm, in a range
+    /// whose unimpaired replicas form a majority (SHARD.md §8), is the violation.
     ///
     /// The check is per (range, server) (SHARD.md §8): a replica's timer is its
     /// own, reset by what reaches *it*, so one range's heartbeats must not stand in
@@ -7195,18 +7210,22 @@ impl Report {
     }
 
     /// How long the replica, as (range, server), was silent from `since` to `at`, as the timer check
-    /// counts it: without the hold for its deletion that [`CollectionHolds::left_out`] names.
-    // D-166
+    /// counts it: without the hold for its deletion that [`CollectionHolds::left_out`] names, and
+    /// without the time for which its node's clock stood still. One can lie within the other, so
+    /// the longer of the two is left out, and never their sum.
+    // D-166, D-296
     fn silence(
         &self,
         holds: &CollectionHolds,
+        stops: &ClockStops,
         replica: (u64, u64),
         since: Instant,
         at: Instant,
     ) -> Duration {
         let bound = self.collection_hold_bound(replica.1);
         let held = holds.left_out(replica, since, at, bound);
-        at.duration_since(since).saturating_sub(held)
+        let stood = stops.within(replica.1, since, at);
+        at.duration_since(since).saturating_sub(held.max(stood))
     }
 
     /// The timer check's replay, with the reset arms `resets` names switched on,
@@ -7373,6 +7392,8 @@ impl Report {
             CollectionHolds::default()
         };
         let endless = holds.endless();
+        // D-296: no arm below reads these either.
+        let stops = ClockStops::of(&self.records);
         // The placeholders, from each `RangeReplicaCreated` to its replica's
         // `RangeCreated` (SHARD.md §8): a placeholder has no core and so no election
         // timer, and the check skips it. A crash forgets every placeholder on the node,
@@ -7936,8 +7957,9 @@ impl Report {
                     .map(|hold| hold.from)
                     .or_else(|| clocks.last_reset.get(&(range, server)).copied())
                     .unwrap_or(at);
-                // D-166: the one place that leaves a hold for a deletion out. Asked only past the
-                // bound, since the silence is no longer without it.
+                // D-166, D-296: the one place that leaves out a hold for a deletion, or a
+                // standstill of the clock. Asked only past the bound, since the silence is no
+                // longer without it.
                 let bound = bound_for(server);
                 // D-247: a hold that nothing ends has the bound from its turn on, and may be no
                 // longer in all than a hold that excuses.
@@ -7948,7 +7970,7 @@ impl Report {
                     }
                     None => {
                         at.duration_since(since) > bound
-                            && self.silence(&holds, (range, server), since, at) > bound
+                            && self.silence(&holds, &stops, (range, server), since, at) > bound
                     }
                 };
                 if hold.is_none() && !past {
@@ -8624,6 +8646,46 @@ struct HoldLength {
     from_its_turn: Duration,
 }
 
+/// When the clock of each server stood still with its machine: from each `ClockStopped` to the
+/// node's resume or its crash, or to the end of the trace. A process that stands still while its
+/// clock runs has no entry here. Only the silence of a replica reads this: a hold and a stall are
+/// measured as if the clock ran.
+// D-296
+#[derive(Default)]
+struct ClockStops(BTreeMap<u64, Vec<(Instant, Option<Instant>)>>);
+
+impl ClockStops {
+    fn of(records: &[TraceRecord]) -> Self {
+        let mut stops = Self::default();
+        for record in records {
+            match &record.event {
+                TraceEvent::ClockStopped { node } => {
+                    let of = stops.0.entry(u64::from(node.get())).or_default();
+                    of.push((record.at, None));
+                }
+                TraceEvent::NodeResumed { node } | TraceEvent::NodeCrashed { node } => {
+                    let of = stops.0.get_mut(&u64::from(node.get()));
+                    if let Some((_, until @ None)) = of.and_then(|of| of.last_mut()) {
+                        *until = Some(record.at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        stops
+    }
+
+    /// For how long the clock of `server` stood still between `since` and `at`.
+    fn within(&self, server: u64, since: Instant, at: Instant) -> Duration {
+        let of = self.0.get(&server).into_iter().flatten();
+        of.map(|&(from, until)| {
+            let until = until.map_or(at, |until| until.min(at));
+            until.duration_since(from.max(since))
+        })
+        .sum()
+    }
+}
+
 /// The holds of a trace, in its order, by replica as (range, server).
 ///
 /// An install's hold is none of these. It has a record where it begins, leaves its replica out
@@ -9145,7 +9207,8 @@ impl Report {
             }
             // D-166: measured as the check measures it.
             let holds = CollectionHolds::of(&self.records);
-            let silence = self.silence(&holds, (range, server), gap.since, x.decided);
+            let stops = ClockStops::of(&self.records);
+            let silence = self.silence(&holds, &stops, (range, server), gap.since, x.decided);
             if x.decided < x.at && silence <= self.timer_bound(server) {
                 reasons.push(TimerRemoval::FlagMovedBack { flag });
             }
@@ -10845,6 +10908,7 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
         },
         engine,
         inbox_capacity: 128,
+        lease_reads: true,
     }
 }
 
@@ -10907,6 +10971,7 @@ pub fn node_server_config(
         merge_without: None,
         // D-295: the number is the scenario's to judge.
         reads_outstanding: crate::reads::NO_BOUND,
+        lease_reads: true,
         node,
         range_variants,
         rebalance: None,
@@ -14157,6 +14222,107 @@ mod tests {
         assert_eq!(run(ms(100)).timers_fire(), Ok(()));
         let gaps = run(ms(150)).timer_gaps(TimerResets::ALL);
         assert_eq!((gaps.len(), gaps[0].since), (1, ms(150)), "{gaps:?}");
+    }
+
+    /// A clock that stands still with its machine measures nothing. So a replica there owes its
+    /// election that much later, and one millisecond after that the check names it: a node that
+    /// campaigns too late after its clock went on is found. A process that stands still alone owes
+    /// its election as if it ran, and so does a replica beside the node that stood. A crash ends
+    /// the standstill. Two of them add up, and of a hold and a standstill in it the longer counts.
+    // D-296
+    #[test]
+    fn a_silence_is_measured_by_a_clock_that_can_stand_still() {
+        let (server, range) = (1, SINGLE_GROUP);
+        let on = |node: u64, millis: u64, event| record(ms(millis), ms(millis), Some(node), event);
+        let stops = |node: u64, millis: u64| {
+            let of = NodeId::new(u32::try_from(node).expect("small"));
+            on(node, millis, TraceEvent::ClockStopped { node: of })
+        };
+        let node = NodeId::new(1);
+        let paused = |millis: u64| on(1, millis, TraceEvent::NodePaused { node });
+        let resumed = |millis: u64| on(1, millis, TraceEvent::NodeResumed { node });
+        let starts = |millis: u64| on(1, millis, term(server, 1, "follower", None));
+        let held = on(1, 250, TraceEvent::RangeCollectionHeld { server, range });
+        let let_go = on(
+            1,
+            450,
+            TraceEvent::RangeCollectionReleased { server, range },
+        );
+        let resumed_beside = TraceEvent::NodeResumed {
+            node: NodeId::new(2),
+        };
+        let crash = on(1, 200, TraceEvent::NodeCrashed { node });
+
+        let quiet = |millis: u64| silence(ms(millis));
+        // What happens, since when the replica is silent, and the last moment at which it may be.
+        let cases = [
+            ("nothing", vec![], 0, 400),
+            (
+                "its clock stands",
+                vec![stops(1, 100), paused(100), resumed(350)],
+                0,
+                650,
+            ),
+            (
+                "its process stands",
+                vec![paused(100), resumed(350)],
+                0,
+                400,
+            ),
+            (
+                "its process, then its clock",
+                vec![paused(100), stops(1, 200), resumed(350)],
+                0,
+                550,
+            ),
+            (
+                "another's clock",
+                vec![stops(2, 100), on(2, 350, resumed_beside)],
+                0,
+                400,
+            ),
+            (
+                "a crash ends it",
+                vec![stops(1, 100), crash, starts(300)],
+                300,
+                700,
+            ),
+            (
+                "twice",
+                vec![stops(1, 100), resumed(200), stops(1, 300), resumed(400)],
+                0,
+                600,
+            ),
+            (
+                "in a hold",
+                vec![held, stops(1, 300), resumed(400), let_go],
+                0,
+                600,
+            ),
+        ];
+        for (what, events, since, last) in cases {
+            let gaps = |until: &[u64]| -> Vec<_> {
+                let rest = until.iter().map(|&millis| quiet(millis));
+                let records = [vec![starts(0)], events.clone(), rest.collect()].concat();
+                let mut run = report(records, Vec::new());
+                run.schedule.drifts.fill(0);
+                let found = run.timer_gaps(TimerResets::ALL);
+                found.iter().map(|gap| (gap.since, gap.at)).collect()
+            };
+            assert_eq!(gaps(&[last]), [], "{what}");
+            assert_eq!(
+                gaps(&[last, last + 1]),
+                [(ms(since), ms(last + 1))],
+                "{what}"
+            );
+        }
+
+        let still = report(vec![starts(0), stops(1, 100), quiet(3_000)], Vec::new());
+        assert_eq!(
+            still.timer_gaps(TimerResets::ALL).len(),
+            0,
+            "it stands still yet"
+        );
     }
 
     /// Holds that follow each other at once are one hold. The first case is a correct node: two

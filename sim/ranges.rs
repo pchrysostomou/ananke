@@ -770,6 +770,7 @@ pub fn server_config_of(
         merge_without: None,
         // D-295: the number is the scenario's to judge.
         reads_outstanding: crate::reads::NO_BOUND,
+        lease_reads: true,
         node,
         // D-105: the range layer's set beside the node's.
         // PROPOSED(D-108): the sweep and the scenarios beside it run none; the

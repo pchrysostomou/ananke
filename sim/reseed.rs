@@ -1217,6 +1217,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         merge_without: None,
         // D-295: the number is the scenario's to judge.
         reads_outstanding: crate::reads::NO_BOUND,
+        lease_reads: true,
         node,
         // D-105: no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),

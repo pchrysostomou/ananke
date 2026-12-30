@@ -103,7 +103,9 @@ struct Waiting {
     read: u64,
     /// The leader's term when it was asked. A leader of a later term knows nothing of it.
     term: Term,
-    /// When it was asked. An answer to an append that was sent then or later confirms it.
+    /// When it was asked. An answer to an append that was sent then or later confirms it. Where
+    /// reads share rounds the clock can have stood still, so there it is later than every reading
+    /// that an append carries which had left by then.
     at: u64,
     /// The servers whose answers have confirmed it.
     acks: Vec<ServerId>,
@@ -112,6 +114,8 @@ struct Waiting {
 /// The servers of one group and what is under way between them.
 struct Group {
     variants: Variants,
+    /// Whether no lease answers a read and reads share their rounds (D-297).
+    shares: bool,
     /// How many voters the group starts with: servers 1 to this.
     voters: usize,
     cores: BTreeMap<u64, Raft>,
@@ -145,6 +149,13 @@ struct Group {
     /// it brought in a server that had given it the mark and had not been told since.
     hasty: Option<String>,
     clock: u64,
+    /// Whether the clock stands still, as that of a machine does which is suspended. Ticks go by all
+    /// the same.
+    // D-297
+    stands: bool,
+    /// The latest reading with which each server's process has stamped an append.
+    // D-297
+    stamped: BTreeMap<u64, u64>,
     /// Counts the starts and the rebuilt stores, which gives each a number of its own.
     numbers: u64,
     /// A server that crashes before its next batch is durable.
@@ -154,9 +165,16 @@ struct Group {
 impl Group {
     /// A group of voters 1 to n on fresh stores, and `spares`, which run and belong to no
     /// configuration yet. The election timeouts follow from `numbers`.
-    fn numbered(voters: &[u64], spares: &[u64], variants: Variants, numbers: u64) -> Self {
+    fn numbered(
+        voters: &[u64],
+        spares: &[u64],
+        variants: Variants,
+        shares: bool,
+        numbers: u64,
+    ) -> Self {
         let mut group = Self {
             variants,
+            shares,
             voters: voters.len(),
             cores: BTreeMap::new(),
             stores: BTreeMap::new(),
@@ -174,6 +192,8 @@ impl Group {
             marked: BTreeMap::new(),
             hasty: None,
             clock: 1_000_000_000,
+            stands: false,
+            stamped: BTreeMap::new(),
             numbers,
             crashes: None,
         };
@@ -195,12 +215,16 @@ impl Group {
     // D-237
     fn start(&mut self, id: u64) {
         let store = self.stores[&id].clone();
+        // A new process serves no read that the last one was asked for.
+        self.waiting.retain(|waiting| waiting.server != id);
+        self.stamped.remove(&id);
         self.numbers += 1;
         let mut core = Raft::restore_compacted(
             ServerId(id),
             Configuration::of(&ids(&store.initial)),
             RaftConfig {
                 variants: self.variants,
+                reads_share_rounds: self.shares,
                 ..RaftConfig::default()
             },
             id * 7919 + self.numbers,
@@ -355,7 +379,11 @@ impl Group {
     /// Puts a message on the wire with the stamps that a server gives it.
     fn send(&mut self, from: u64, to: u64, mut message: Message) {
         match &mut message {
-            Message::AppendEntries { sent, .. } => *sent = self.clock,
+            Message::AppendEntries { sent, .. } => {
+                *sent = self.clock.max(*sent);
+                let last = self.stamped.entry(from).or_default();
+                *last = (*last).max(*sent);
+            }
             Message::AppendEntriesResponse {
                 incarnation, local, ..
             } => {
@@ -508,6 +536,11 @@ impl Group {
         }
     }
 
+    /// The clock goes on by so much, unless it stands still.
+    fn time(&mut self, nanos: u64) {
+        self.clock += if self.stands { 0 } else { nanos };
+    }
+
     fn tick(&mut self, id: u64, ticks: u64) {
         for _ in 0..ticks {
             self.step(id, Input::Tick);
@@ -524,12 +557,15 @@ impl Group {
         self.asked
             .push(self.committed.keys().next_back().copied().unwrap_or(0));
         let now = self.clock;
+        // D-297: an answer to an append that had left by now says nothing about this read.
+        let left = self.stamped.get(&id).filter(|_| self.shares);
+        let at = left.map_or(now, |&last| now.max(last + 1));
         if self.leads(id) {
             self.waiting.push(Waiting {
                 server: id,
                 read,
                 term: self.core(id).term(),
-                at: now,
+                at,
                 acks: Vec::new(),
             });
         }
@@ -538,7 +574,7 @@ impl Group {
             Input::Read {
                 id: read,
                 now,
-                by_lease: true,
+                by_lease: !self.shares,
             },
         );
     }
