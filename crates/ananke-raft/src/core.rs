@@ -408,6 +408,11 @@ pub enum Variant {
     /// is the business of the start (`node.rs`), which both servers make, and the core ignores it.
     // D-304: an error of the disk is no damage.
     FailedOpenIsLoss,
+    /// With [`RaftConfig::copies_on_demand`], a leader cuts its log by a record and takes no copy
+    /// when a follower needs one. It has nothing to send then, and the follower never comes back.
+    /// Without that setting nothing differs.
+    // D-301: a copy is taken when one has to be sent.
+    CutsAndHasNothingToSend,
 }
 
 impl Variant {
@@ -470,6 +475,7 @@ impl Variant {
         Variant::ReadMissesItsOwnRound,
         Variant::ReplacedEngineWorksOn,
         Variant::FailedOpenIsLoss,
+        Variant::CutsAndHasNothingToSend,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -533,6 +539,7 @@ impl Variant {
             Variant::ReadMissesItsOwnRound => 1 << 51,
             Variant::ReplacedEngineWorksOn => 1 << 52,
             Variant::FailedOpenIsLoss => 1 << 53,
+            Variant::CutsAndHasNothingToSend => 1 << 54,
         }
     }
 }
@@ -678,9 +685,16 @@ impl fmt::Debug for Variants {
 pub const SILENT_TIMEOUTS: u64 = 10;
 
 /// How many times `snapshot_threshold` entries a leader's log may hold behind a snapshot that it
-/// is streaming before it takes the next one, and cuts its log to it, all the same.
+/// is streaming before it takes the next one, and cuts its log to it, all the same. With
+/// [`RaftConfig::copies_on_demand`] this is the room for a follower that is fed entries too, and
+/// [`RaftConfig::log_bytes`] has the same.
 // D-250: a leader does not outrun the snapshot that it streams.
 pub const STREAM_ROOM: u64 = 4;
+
+/// What an entry of the log costs in memory besides its command: its place in the log and the
+/// allocation under the command. An estimate, on the safe side.
+// D-301: a bound on the bytes of the log.
+pub const ENTRY_COST: u64 = 128;
 
 /// The core's parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -710,8 +724,23 @@ pub struct RaftConfig {
     pub lease_margin_nanos: u64,
     /// A leader takes a snapshot when its log holds more than this many entries
     /// past the last snapshot it took (RAFT.md §1). While it streams that snapshot to a
-    /// server, it waits for [`STREAM_ROOM`] times as many.
+    /// server, it waits for [`STREAM_ROOM`] times as many. With
+    /// [`copies_on_demand`](Self::copies_on_demand) it cuts its log there and takes nothing.
     pub snapshot_threshold: u64,
+    /// Whether a leader copies what its range holds only when a follower needs the copy (RAFT.md
+    /// §1). Off, it takes a snapshot each time that its log has grown by `snapshot_threshold`
+    /// entries, whether anybody needs it or not. On, every server cuts its log by a record
+    /// ([`SnapshotAction::Record`]) once it holds more than `snapshot_threshold` entries or
+    /// [`log_bytes`](Self::log_bytes), a leader as far as its followers have come, and a follower
+    /// down to half of these bounds.
+    // D-301: a copy is taken when one has to be sent.
+    pub copies_on_demand: bool,
+    /// How many bytes the log may hold in memory before it is cut, beside the entries of
+    /// `snapshot_threshold`. An entry counts its command and [`ENTRY_COST`]. No write is refused
+    /// for it. It is looked at only with [`copies_on_demand`](Self::copies_on_demand): a leader that
+    /// copies its range at each threshold would copy it more often for it.
+    // D-301: a bound on the bytes of the log.
+    pub log_bytes: u64,
     /// How many bytes of a checkpoint's file one InstallSnapshot chunk carries;
     /// must stay under `ananke_env::MAX_FRAME_LEN` with the frame's own fields.
     pub snapshot_chunk: usize,
@@ -769,6 +798,8 @@ impl Default for RaftConfig {
             guard_window_nanos: 400_000_000,
             lease_margin_nanos: 10_000_000,
             snapshot_threshold: 4096,
+            copies_on_demand: false,
+            log_bytes: u64::MAX,
             snapshot_chunk: 256 * 1024,
             variants: Variants::correct(),
             range: crate::node::SINGLE_GROUP,
@@ -877,6 +908,16 @@ pub enum Input {
     /// `index`, whose entry has `term`, is on disk and recorded (RAFT.md §1).
     SnapshotTaken {
         /// The checkpoint's applied index.
+        index: Index,
+        /// That entry's term.
+        term: Term,
+    },
+    /// The `apply` task completed a [`SnapshotAction::Record`]: the record at `index`, whose entry
+    /// has `term`, is on disk, and no copy is under it. Only with
+    /// [`RaftConfig::copies_on_demand`] does it differ from [`Input::SnapshotTaken`].
+    // D-301: a copy is taken when one has to be sent.
+    SnapshotRecorded {
+        /// The applied index that the record names.
         index: Index,
         /// That entry's term.
         term: Term,
@@ -1026,8 +1067,8 @@ pub enum SnapshotAction {
     /// [`Input::SnapshotTaken`].
     Take,
     /// Write a snapshot record at the applied index with *no checkpoint under
-    /// it*, and answer with [`Input::SnapshotTaken`]: a follower's compaction
-    /// point (D-065). The record is written in the `apply` task between applies,
+    /// it*, and answer with [`Input::SnapshotRecorded`]: a follower's compaction
+    /// point (D-065), and with [`RaftConfig::copies_on_demand`] a leader's (D-301). The record is written in the `apply` task between applies,
     /// as a take's is, so its last term and configuration are exact (D-036).
     /// A record with no local checkpoint is a shape the store already holds —
     /// an install's repair writes one, and a crash between a take's record and
@@ -1266,6 +1307,16 @@ struct HandOver {
     until: u64,
 }
 
+/// What an entry costs in memory, by the measure of [`RaftConfig::log_bytes`].
+// D-301: a bound on the bytes of the log.
+fn weight(entry: &Entry) -> u64 {
+    let command = match &entry.payload {
+        Payload::Command(command) => command.len() as u64,
+        Payload::Noop | Payload::Config(_) => 0,
+    };
+    ENTRY_COST + command
+}
+
 /// What a leader knows about a follower.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Progress {
@@ -1322,6 +1373,13 @@ struct Progress {
     needs_snapshot: bool,
     /// Ticks since the follower last answered anything.
     quiet_ticks: u64,
+    /// How many ticks after its install a refusal of the follower still counts for nothing: one
+    /// interval between heartbeats. The heartbeats that came while it installed are answered when
+    /// that is over, and by then the entries behind the copy are under way to it. Their answers say
+    /// nothing of those entries. Where the log has been cut behind the copy meanwhile, one of them
+    /// would cost another copy. Looked at only with [`RaftConfig::copies_on_demand`].
+    // D-301: a copy is taken when one has to be sent.
+    settles: u64,
     /// The store incarnation the follower last answered with, once it has
     /// answered (RAFT.md §3): an answer carrying a different one means the
     /// follower runs on a rebuilt store whose log may have lost entries it once
@@ -1411,6 +1469,17 @@ pub struct Raft {
     /// next tick ask for a take.
     // PROPOSED(D-078): a follower compacts its log to its own applied index.
     taken: Option<(Index, Term)>,
+    /// The last copy that this server took, for as long as no stream has found it unusable. It can
+    /// be sent while the log still joins it. Only with [`RaftConfig::copies_on_demand`], where
+    /// `taken` says how far the log may be cut and nothing of a copy.
+    // D-301: a copy is taken when one has to be sent.
+    copy: Option<(Index, Term)>,
+    /// What each entry of `log` weighs together with all before it, counted from this core's start:
+    /// so what the log holds behind any index is one subtraction.
+    // D-301: a bound on the bytes of the log.
+    held: Vec<u64>,
+    /// The same for the compacted prefix's last entry.
+    held_before: u64,
     /// A [`SnapshotAction::Take`] or [`SnapshotAction::Record`] is with the
     /// `apply` task. One flag for both: they are jobs of the same task, and a
     /// server that changes role with one in flight must not queue the other
@@ -1570,6 +1639,11 @@ impl Raft {
             log.first().is_none_or(|e| e.index == snap_index + 1),
             "the log is the tail past the snapshot"
         );
+        let held = log.iter().scan(0, |sum, entry| {
+            *sum += weight(entry);
+            Some(*sum)
+        });
+        let held = held.collect();
         let (membership_index, in_force) =
             log.iter()
                 .fold((0, None), |kept, entry| match &entry.payload {
@@ -1607,6 +1681,9 @@ impl Raft {
             snap_term,
             snap_config,
             taken: (snap_index > 0).then_some((snap_index, snap_term)),
+            copy: None,
+            held,
+            held_before: 0,
             take_pending: false,
             quarantined,
             settled: false,
@@ -1710,6 +1787,13 @@ impl Raft {
     #[must_use]
     pub fn log(&self) -> &[Entry] {
         &self.log
+    }
+
+    /// How many bytes the log holds in memory, by the measure of [`RaftConfig::log_bytes`].
+    // D-301: a bound on the bytes of the log.
+    #[must_use]
+    pub fn log_bytes(&self) -> u64 {
+        self.bytes_behind(self.snap_index)
     }
 
     /// The compacted prefix's (last index, last term): the snapshot the log starts
@@ -2033,6 +2117,7 @@ impl Raft {
             }
             Input::Campaign => self.on_campaign(),
             Input::SnapshotTaken { index, term } => self.on_snapshot_taken(index, term),
+            Input::SnapshotRecorded { index, term } => self.on_snapshot_recorded(index, term),
             Input::SnapshotInstalled {
                 to,
                 index,
@@ -2733,51 +2818,15 @@ impl Raft {
                 if self.heartbeat_elapsed >= self.config.heartbeat_ticks {
                     self.heartbeat_to_all();
                 }
-                // A snapshot when the log has outgrown the last one (RAFT.md §1).
-                // A fresh leader holds off for two minimum election timeouts: its
-                // first duty is its no-op and its followers, and a checkpoint
-                // stalls applies for its duration (D-030, D-036); a
-                // follower that needs the snapshot sooner gets one on demand
-                // through `replicate`.
-                let taken = self.taken.map_or(0, |(i, _)| i);
-                // D-254: below zero only where the group has lost committed entries. A server
-                // takes a snapshot of what it has applied, and what it applied stays in its
-                // log, unless a later leader without those entries makes it cut them off. If it
-                // then leads again, its log can end before its own last snapshot. The checks
-                // name what lost the entries, and the node goes on, for it hosts other ranges.
-                let past_the_take = self.last_index().saturating_sub(taken);
-                if self.leader_ticks >= 2 * self.config.election_ticks.0
-                    && !self.take_pending
-                    && self.applied > taken
-                    && past_the_take > self.config.snapshot_threshold
-                    // D-250: the server that is being fed the last one needs the entries
-                    // behind it next.
-                    && !self.waits_for_a_stream(|streamed| streamed == taken)
-                {
-                    self.take_pending = true;
-                    self.outputs.push(Output::Snapshot(SnapshotAction::Take));
-                }
-                // Designation (RAFT.md §1's "being replaced by the snapshot"): a
-                // follower far behind and quiet for two minimum election timeouts
-                // no longer blocks compaction; when it comes back it is fed the
-                // snapshot, since its entries are gone.
-                // D-037: the compaction trigger for unresponsive followers.
-                let threshold = self.config.snapshot_threshold;
-                let quiet = 2 * self.config.election_ticks.0;
-                let last = self.last_index();
-                let mut designated = false;
-                for progress in self.progress.values_mut() {
-                    progress.quiet_ticks += 1;
-                    if !progress.needs_snapshot
-                        && last - progress.matched > threshold
-                        && progress.quiet_ticks >= quiet
-                    {
-                        progress.needs_snapshot = true;
-                        designated = true;
+                // D-301: a copy is taken when one has to be sent.
+                if self.config.copies_on_demand {
+                    for progress in self.progress.values_mut() {
+                        progress.quiet_ticks += 1;
+                        progress.settles = progress.settles.saturating_sub(1);
                     }
-                }
-                if designated {
-                    self.maybe_compact();
+                    self.bound_the_log();
+                } else {
+                    self.snapshot_at_the_threshold();
                 }
                 // Check quorum (RAFT.md §1): a leader that heard from no majority
                 // within the minimum election timeout has lost its followers to
@@ -2804,6 +2853,10 @@ impl Raft {
                 }
             }
             Role::Follower | Role::PreCandidate | Role::Candidate => {
+                // D-301: a follower keeps some entries for the one that lags when it leads.
+                if self.config.copies_on_demand {
+                    self.bound_the_log();
+                }
                 // A follower compacts its log to its own applied index once the
                 // log has outgrown the prefix by `snapshot_threshold` (D-065).
                 // It asks for a record, not a take: a checkpoint is paid for
@@ -2819,10 +2872,11 @@ impl Raft {
                 // this server never took.
                 // PROPOSED(D-078): a follower compacts its log to its own applied
                 // index.
-                if !self
-                    .config
-                    .variants
-                    .contains(Variant::FollowerNeverCompacts)
+                if !self.config.copies_on_demand
+                    && !self
+                        .config
+                        .variants
+                        .contains(Variant::FollowerNeverCompacts)
                     && !self.take_pending
                     && self.applied > self.snap_index
                     && self.last_index() - self.snap_index > self.config.snapshot_threshold
@@ -3026,6 +3080,7 @@ impl Raft {
                         given_up: false,
                         needs_snapshot: false,
                         quiet_ticks: 0,
+                        settles: 0,
                         incarnation: None,
                         match_started: false,
                         echoed_zero: false,
@@ -3073,6 +3128,8 @@ impl Raft {
                 Payload::Config(config) => Some((entry.index, config.clone())),
                 _ => None,
             };
+            let before = self.held_through(self.last_index());
+            self.held.push(before + weight(&entry));
             self.log.push(entry.clone());
             self.appended.push(entry);
             if let Some((index, config)) = config {
@@ -3116,6 +3173,7 @@ impl Raft {
             return;
         }
         self.log.truncate((from - self.snap_index) as usize - 1);
+        self.held.truncate((from - self.snap_index) as usize - 1);
         self.appended.retain(|e| e.index < from);
         self.truncate_from = Some(self.truncate_from.map_or(from, |f| f.min(from)));
         self.trace(TraceEvent::RaftTruncate {
@@ -3149,7 +3207,49 @@ impl Raft {
         if self.taken.is_none_or(|(i, _)| i < index) {
             self.taken = Some((index, term));
         }
-        self.maybe_compact();
+        if self.config.copies_on_demand {
+            self.copy = Some((index, term));
+            self.feed_who_waits();
+        } else {
+            self.maybe_compact();
+        }
+    }
+
+    /// The record that this server asked for is on disk, so its log may be cut that far. Without
+    /// [`RaftConfig::copies_on_demand`] it is what the end of a take is.
+    // D-301: a copy is taken when one has to be sent.
+    fn on_snapshot_recorded(&mut self, index: Index, term: Term) {
+        if !self.config.copies_on_demand {
+            self.on_snapshot_taken(index, term);
+            return;
+        }
+        self.take_pending = false;
+        if self.taken.is_none_or(|(i, _)| i < index) {
+            self.taken = Some((index, term));
+        }
+        // The `apply` task has written the record behind what it has applied. This word can come before
+        // those that said so (SHARD.md §4), and the log never starts behind what is applied.
+        self.applied = self.applied.max(index);
+        self.serve_reads();
+        if self.is_beyond(self.snap_index, 1) {
+            self.cut_through(self.needed_by_nobody().min(index));
+        }
+    }
+
+    /// Streams the copy that has just been taken to every follower that waits for one. It cannot
+    /// wait for their next answers: the log holds nothing back for a follower without a stream, so a
+    /// record could cut it past the copy before.
+    // D-301: a copy is taken when one has to be sent.
+    fn feed_who_waits(&mut self) {
+        let waiting: Vec<ServerId> = self
+            .progress
+            .iter()
+            .filter(|(_, progress)| self.waits_for_a_copy(progress))
+            .map(|(&to, _)| to)
+            .collect();
+        for to in waiting {
+            self.replicate(to, false);
+        }
     }
 
     /// Records the store incarnation `from` answered with and, when it differs
@@ -3391,6 +3491,7 @@ impl Raft {
         // D-049: a refused follower counts for check quorum only while its re-seed
         // stream progresses.
         progress.stream_acked = true;
+        progress.settles = self.config.heartbeat_ticks;
         let before = progress.matched;
         progress.matched = progress.matched.max(index);
         progress.next = progress.next.max(progress.matched + 1);
@@ -3418,7 +3519,12 @@ impl Raft {
     /// pending take, so the next tick may ask again.
     fn on_snapshot_failed(&mut self, to: ServerId, retake: bool) {
         if retake {
-            self.taken = None;
+            if self.config.copies_on_demand {
+                // D-301: the record stands, and with it how far the log may be cut.
+                self.copy = None;
+            } else {
+                self.taken = None;
+            }
             self.take_pending = false;
         }
         if let Some(progress) = self.progress.get_mut(&to) {
@@ -3443,6 +3549,58 @@ impl Raft {
         if let Some(progress) = self.progress.get_mut(&to) {
             progress.stream_acked = true;
             progress.given_up = false;
+        }
+    }
+
+    /// What a leader does for its snapshots in a tick, without
+    /// [`RaftConfig::copies_on_demand`]: it takes one when its log has outgrown the last one, and
+    /// designates the followers that are too far behind to wait for.
+    fn snapshot_at_the_threshold(&mut self) {
+        // A snapshot when the log has outgrown the last one (RAFT.md §1).
+        // A fresh leader holds off for two minimum election timeouts: its
+        // first duty is its no-op and its followers, and a checkpoint
+        // stalls applies for its duration (D-030, D-036); a
+        // follower that needs the snapshot sooner gets one on demand
+        // through `replicate`.
+        let taken = self.taken.map_or(0, |(i, _)| i);
+        // D-254: below zero only where the group has lost committed entries. A server
+        // takes a snapshot of what it has applied, and what it applied stays in its
+        // log, unless a later leader without those entries makes it cut them off. If it
+        // then leads again, its log can end before its own last snapshot. The checks
+        // name what lost the entries, and the node goes on, for it hosts other ranges.
+        let past_the_take = self.last_index().saturating_sub(taken);
+        if self.leader_ticks >= 2 * self.config.election_ticks.0
+            && !self.take_pending
+            && self.applied > taken
+            && past_the_take > self.config.snapshot_threshold
+            // D-250: the server that is being fed the last one needs the entries
+            // behind it next.
+            && !self.waits_for_a_stream(|streamed| streamed == taken)
+        {
+            self.take_pending = true;
+            self.outputs.push(Output::Snapshot(SnapshotAction::Take));
+        }
+        // Designation (RAFT.md §1's "being replaced by the snapshot"): a
+        // follower far behind and quiet for two minimum election timeouts
+        // no longer blocks compaction; when it comes back it is fed the
+        // snapshot, since its entries are gone.
+        // D-037: the compaction trigger for unresponsive followers.
+        let threshold = self.config.snapshot_threshold;
+        let quiet = 2 * self.config.election_ticks.0;
+        let last = self.last_index();
+        let mut designated = false;
+        for progress in self.progress.values_mut() {
+            progress.quiet_ticks += 1;
+            if !progress.needs_snapshot
+                && last - progress.matched > threshold
+                && progress.quiet_ticks >= quiet
+            {
+                progress.needs_snapshot = true;
+                designated = true;
+            }
+        }
+        if designated {
+            self.maybe_compact();
         }
     }
 
@@ -3478,9 +3636,12 @@ impl Raft {
     /// take can have been under way when the stream began. A follower has no follower
     /// to wait for and compacts at once, to the record it just wrote at its own
     /// applied index (D-065).
+    ///
+    /// With [`RaftConfig::copies_on_demand`] the log is cut in a tick alone
+    /// ([`Raft::bound_the_log`]).
     // PROPOSED(D-078): a follower compacts its log to its own applied index.
     fn maybe_compact(&mut self) {
-        let Some((index, term)) = self.taken else {
+        let Some((index, term)) = self.taken.filter(|_| !self.config.copies_on_demand) else {
             return;
         };
         if index <= self.snap_index {
@@ -3509,15 +3670,129 @@ impl Raft {
                 return;
             }
         }
+        self.cut(index, term);
+    }
+
+    /// Whether the log holds more behind `index` than `times` one of its two bounds.
+    // D-301: a bound on the bytes of the log.
+    fn is_beyond(&self, index: Index, times: u64) -> bool {
+        let entries = self.last_index().saturating_sub(index.max(self.snap_index));
+        entries > self.config.snapshot_threshold.saturating_mul(times)
+            || self.bytes_behind(index) > self.config.log_bytes.saturating_mul(times)
+    }
+
+    /// How many bytes the log holds behind `index`, by the measure of [`RaftConfig::log_bytes`].
+    fn bytes_behind(&self, index: Index) -> u64 {
+        self.held_through(self.last_index()) - self.held_through(index)
+    }
+
+    /// What the entries through `index` weigh, counted from this core's start.
+    fn held_through(&self, index: Index) -> u64 {
+        match index.checked_sub(self.snap_index + 1) {
+            Some(at) => self.held.get(at as usize).or(self.held.last()),
+            None => None,
+        }
+        .copied()
+        .unwrap_or(self.held_before)
+    }
+
+    /// Keeps the log within its bounds, with [`RaftConfig::copies_on_demand`]: once it holds more,
+    /// it is cut as far as nobody needs it any more ([`Raft::needed_by_nobody`]). What is cut has
+    /// to be behind a record on disk, so a record comes first, and only where the one that is there
+    /// does not reach that far.
+    ///
+    /// What is committed counts here, and not what this core has heard to be applied. The `apply`
+    /// task writes the record behind all that was committed when it was asked for, and a follower
+    /// that is sent entries without a pause may hear from that task about nothing but its records.
+    // D-301: a copy is taken when one has to be sent.
+    fn bound_the_log(&mut self) {
+        let variants = self.config.variants;
+        let never = self.role != Role::Leader && variants.contains(Variant::FollowerNeverCompacts);
+        if never || self.take_pending || !self.is_beyond(self.snap_index, 1) {
+            return;
+        }
+        let through = self.needed_by_nobody().min(self.commit.max(self.applied));
+        if through <= self.snap_index {
+            return;
+        }
+        if self.taken.is_some_and(|(recorded, _)| through <= recorded) {
+            self.cut_through(through);
+        } else {
+            self.take_pending = true;
+            self.outputs.push(Output::Snapshot(SnapshotAction::Record));
+        }
+    }
+
+    /// The last index whose entry nobody needs any more, with [`RaftConfig::copies_on_demand`].
+    ///
+    /// A follower of this leader needs what is behind its match, and one that is fed a copy what is
+    /// behind that copy (D-250). Neither holds the log for longer than [`STREAM_ROOM`] times its
+    /// bounds: one that is further behind is fed a copy when it answers. A follower that waits for a
+    /// copy needs nothing yet, and neither does one whose stream was given up.
+    ///
+    /// A server that does not lead has nobody to look after today. It keeps half of the bounds, for
+    /// it may lead next, and a follower that lacks a few entries then would need a whole copy.
+    // D-301: a copy is taken when one has to be sent.
+    fn needed_by_nobody(&self) -> Index {
+        if self.role != Role::Leader {
+            let (last, half) = (self.last_index(), self.config.log_bytes / 2);
+            let all = self.held_through(last);
+            let heavy = self.held.partition_point(|&through| all - through > half);
+            let by_bytes = self.snap_index + heavy as Index + 1;
+            return by_bytes.max(last.saturating_sub(self.config.snapshot_threshold / 2));
+        }
+        let streams = !self.config.variants.contains(Variant::TakesWhileItStreams);
+        self.progress
+            .values()
+            .filter_map(|progress| {
+                if progress.installing {
+                    (streams && !progress.given_up).then_some(progress.streamed)
+                } else {
+                    (!self.waits_for_a_copy(progress)).then_some(progress.matched)
+                }
+            })
+            .filter(|&needed| !self.is_beyond(needed, STREAM_ROOM))
+            .min()
+            .unwrap_or(Index::MAX)
+    }
+
+    /// Whether the follower can go on by a copy alone: the log starts behind what it needs next, or
+    /// it has nothing at all.
+    fn waits_for_a_copy(&self, progress: &Progress) -> bool {
+        progress.needs_snapshot || progress.next <= self.snap_index
+    }
+
+    /// Whether the follower has answered this leader, and lately, so that a copy can be streamed to it.
+    // D-301: a copy is taken when one has to be sent.
+    fn is_there(&self, progress: &Progress) -> bool {
+        progress.incarnation.is_some() && progress.quiet_ticks < 2 * self.config.election_ticks.0
+    }
+
+    /// Cuts the log through the entry at `through`, if it holds it.
+    // D-301: a copy is taken when one has to be sent.
+    fn cut_through(&mut self, through: Index) {
+        if through <= self.snap_index {
+            return;
+        }
+        if let Some(term) = self.term_at(through) {
+            self.cut(through, term);
+        }
+    }
+
+    /// Drops the log through `index`, whose entry has `term`. A record on disk stands in for it.
+    fn cut(&mut self, index: Index, term: Term) {
+        let gone = (index - self.snap_index) as usize;
+        self.held_before = self.held_through(index);
+        self.held.drain(..gone);
         // The prefix may swallow the configuration entry in force: keep the
         // configuration at the new prefix's end as the revert floor (D-029).
-        let drained =
-            self.log
-                .drain(..(index - self.snap_index) as usize)
-                .fold(None, |kept, entry| match entry.payload {
-                    Payload::Config(config) => Some(config),
-                    _ => kept,
-                });
+        let drained = self
+            .log
+            .drain(..gone)
+            .fold(None, |kept, entry| match entry.payload {
+                Payload::Config(config) => Some(config),
+                _ => kept,
+            });
         if drained.is_some() {
             self.snap_config = drained;
         }
@@ -3636,6 +3911,7 @@ impl Raft {
                         given_up: false,
                         needs_snapshot: false,
                         quiet_ticks: 0,
+                        settles: 0,
                         incarnation: None,
                         match_started: false,
                         echoed_zero: false,
@@ -4018,9 +4294,20 @@ impl Raft {
         let settled = progress
             .fence
             .is_some_and(|fence| at_once || commit >= fence);
-        if progress.installing || progress.needs_snapshot || progress.next <= self.snap_index {
-            if !progress.installing {
-                match self.taken {
+        if progress.installing || self.waits_for_a_copy(progress) {
+            // D-301: a copy is taken when one has to be sent. The log is cut in a tick, so an answer
+            // that came since the last one is of a follower that is there and needs the copy. One that
+            // fell silent just before the cut asks for nothing until it is back.
+            let on_demand = self.config.copies_on_demand;
+            let none_to_send =
+                on_demand && (progress.quiet_ticks > 0 || has(Variant::CutsAndHasNothingToSend));
+            if !progress.installing && (!on_demand || self.is_there(progress)) {
+                let there = if on_demand {
+                    self.copy.filter(|&(index, _)| index >= self.snap_index)
+                } else {
+                    self.taken
+                };
+                match there {
                     Some((index, snap_term)) => {
                         if let Some(progress) = self.progress.get_mut(&to) {
                             progress.installing = true;
@@ -4032,7 +4319,7 @@ impl Raft {
                             term: snap_term,
                         }));
                     }
-                    None if !self.take_pending && self.applied > 0 => {
+                    None if !self.take_pending && self.applied > 0 && !none_to_send => {
                         self.take_pending = true;
                         self.outputs.push(Output::Snapshot(SnapshotAction::Take));
                     }
@@ -4077,10 +4364,15 @@ impl Raft {
             next = end + 1;
         }
         if sends.is_empty() && heartbeat {
+            // D-301: a heartbeat to a follower that is probed asks for the same entry again. One for
+            // the log's end would take the probe's place, and a follower whose answers need longer
+            // than the time between heartbeats would never be heard on the entry at the log's start.
+            let probe = progress.probe.filter(|_| self.config.copies_on_demand);
+            let prev = probe.map_or(next - 1, |probe| probe.max(self.snap_index));
             sends.push(Message::AppendEntries {
                 term,
-                prev_index: next - 1,
-                prev_term: self.term_at(next - 1).unwrap_or(0),
+                prev_index: prev,
+                prev_term: self.term_at(prev).unwrap_or(0),
                 entries: Vec::new(),
                 commit,
                 sent,
@@ -4795,9 +5087,27 @@ impl Raft {
                 return;
             };
             if progress.probe.is_some_and(|probe| probe != prev_index) {
+                // D-301: a follower that waits for a copy is sent no probe. What it answers to a
+                // heartbeat says that it is there, and that is what a copy is taken at.
+                let waits = |progress: &Progress| self.waits_for_a_copy(progress);
+                if self.config.copies_on_demand && self.progress.get(&from).is_some_and(waits) {
+                    self.replicate(from, false);
+                }
+                return;
+            }
+            // D-301: this can be of a heartbeat from before the copy, see `Progress::settles`.
+            if self.config.copies_on_demand && progress.settles > 0 && progress.probe.is_none() {
                 return;
             }
             progress.next = hint.max(1).max(progress.matched + 1);
+            // D-301: the hint is the first index of the whole term that conflicts. A log that is cut
+            // often can start behind that index though the follower lacks no more than the last entry.
+            // So it is asked for the entry at the log's start before it is fed a copy. Only one that
+            // has another entry there, or none, can go on by a copy alone.
+            let before = progress.next <= self.snap_index && prev_index > self.snap_index;
+            if self.config.copies_on_demand && before {
+                progress.next = self.snap_index + 1;
+            }
             progress.probe = Some(progress.next - 1);
             progress.inflight.clear();
         }

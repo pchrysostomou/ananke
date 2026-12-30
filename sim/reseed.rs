@@ -1235,6 +1235,17 @@ pub(crate) async fn writer<E: Environment>(
     range: u64,
     committed: Arc<Mutex<u64>>,
 ) {
+    padded_writer(env, client, range, committed, 0).await;
+}
+
+/// The same with values of `size` bytes, or as long as their number is.
+pub(crate) async fn padded_writer<E: Environment>(
+    env: E,
+    client: u64,
+    range: u64,
+    committed: Arc<Mutex<u64>>,
+    size: usize,
+) {
     let Ok(sock) = env.net().bind(client_addr(client)).await else {
         return;
     };
@@ -1245,7 +1256,7 @@ pub(crate) async fn writer<E: Environment>(
         // same rate and no range is left short of the threshold.
         let key = Bytes::from(format!("k{}", (range - FIRST_RANGE) * 2 + seq % 2));
         debug_assert_eq!(range_of_key(&key), range, "a client writes its own range");
-        let value = Bytes::from(format!("v{seq}"));
+        let value = Bytes::from(format!("{:.<size$}", format!("v{seq}")));
         seq += 1;
         let target = leaders
             .get(&range)

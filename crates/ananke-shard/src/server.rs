@@ -2611,6 +2611,9 @@ impl<E: Environment> Host for ServerHost<E> {
                     SnapAnswer::Taken { index, term, .. } => {
                         Some(Input::SnapshotTaken { index, term })
                     }
+                    SnapAnswer::Recorded { index, term, .. } => {
+                        Some(Input::SnapshotRecorded { index, term })
+                    }
                     SnapAnswer::Installed {
                         to,
                         index,
@@ -3168,6 +3171,10 @@ impl<E: Environment> Host for ServerHost<E> {
         }
     }
 
+    fn local_records(&self, local: &Self::Local) -> bool {
+        matches!(local, Local::Snapshot(SnapAnswer::Recorded { .. }))
+    }
+
     fn local_releases(&self, local: &Self::Local) -> bool {
         matches!(
             local,
@@ -3393,6 +3400,7 @@ impl<E: Environment> Host for ServerHost<E> {
             }
             SnapAnswer::Abandoned { range, decided } => self.released(*range, *decided),
             SnapAnswer::Taken { .. }
+            | SnapAnswer::Recorded { .. }
             | SnapAnswer::Installed { .. }
             | SnapAnswer::Failed { .. }
             | SnapAnswer::Acked { .. } => CoreWork::Step,
@@ -4715,10 +4723,12 @@ impl<E: Environment> ServerApplier<E> {
         // installed, and a compaction point is neither. Tracing it moved the one-group
         // sweep's count of installs by a factor of four, which is how it was found
         // (node.rs, `Job::Record`).
-        self.local.push(Local::Snapshot(SnapAnswer::Taken {
-            range,
-            index: state.index,
-            term: state.term,
+        // The core has to know the two apart, for a leader streams from a copy alone (D-301).
+        let (index, term) = (state.index, state.term);
+        self.local.push(Local::Snapshot(if checkpoint {
+            SnapAnswer::Taken { range, index, term }
+        } else {
+            SnapAnswer::Recorded { range, index, term }
         }));
     }
 

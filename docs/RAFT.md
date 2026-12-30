@@ -635,6 +635,32 @@ reported. The leader's own
 rules are unchanged: its threshold take, its hold-off, and D-037's condition for
 compacting.
 
+*Copies on demand* (D-301). A take copies all that the group holds, and nothing is applied
+meanwhile. With `copies_on_demand` no leader takes one by the threshold. It is off by
+default, and the program `ananke-server` has it on. Then:
+
+- Every server cuts its log by records, a leader too. The log is due once it holds more than
+  `snapshot_threshold` entries or more than `log_bytes`, where an entry counts its command
+  and 128 bytes. No write is refused for a bound. The record is asked for in a tick, by what is
+  committed: the `apply` task writes it behind that.
+- A leader keeps what a follower has not matched, and what is behind a snapshot that it
+  streams, up to four times the bounds. Past that it cuts the log, and that follower needs a
+  copy. There is no designation by silence.
+- A follower keeps the newest half of the bounds. It may lead next, and the one that lacks a
+  few entries then gets them.
+- A follower whose hint lies before the start of the leader's log is asked for the entry at
+  that start first. The hint is the first index of a whole term, and the follower may lack no
+  more than its last entry. Only one that has another entry there, or none, needs a snapshot.
+  Until it has answered, each heartbeat to it asks for the same entry again. One whose answers
+  take longer than the time between two heartbeats is heard that way too.
+- For one interval between heartbeats after a follower's install its refusals count for nothing.
+  They are answers to heartbeats that came while it installed, and the entries behind the
+  snapshot are under way to it by then.
+- A leader takes a snapshot at the answer of a follower that needs one, if that answer came
+  after the cut, and streams it to every follower that waits for one. It takes none for a
+  server that is away. A take that fails is asked for again at the next answer. A server that
+  starts again knows only of its record, and takes a copy when one is needed.
+
 **Timing.** Election timeouts are drawn per node per election from the node's
 protocol stream over `[election_timeout_min, 2 × election_timeout_min)`; heartbeats
 every `election_timeout_min / 5`. The simulator's clocks skew and drift per node, so
@@ -1463,6 +1489,7 @@ no known-buggy variant: its crash test,
 | `ReadTakesTheRoundUnderWay` | §1: where reads share rounds, a read that comes while one is under way waits for the next (D-297); the variant lets it take the one under way, whose appends left before the read came | a directed schedule in `crates/ananke-raft/tests/lease.rs` and the random schedules of the cores (`sim/tests/cores.rs`): a stale read | a read that comes between a follower's answer and its arrival, while the others have elected a leader that has committed a write |
 | `HeartbeatAtTheReadsReadingCounts` | §1: a read's time is more than what any append carries that left before the read came (D-297); the variant gives a read that comes while no round is under way what the clock reads, the core as a review found it | linearizability: a read misses a write on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::stood_still_after_a_heartbeat`; the random schedules of the cores (`sim/tests/cores.rs`): a stale read; and a directed schedule in `crates/ananke-raft/tests/lease.rs` | a heartbeat that a tick sends, whose answer is late, a leader whose machine and clock stand still from that moment on, and a read at the reading at which they go on, while its successor has answered a write |
 | `ReadMissesItsOwnRound` | §1: an append carries the time of the latest read (D-297); the variant's carries the clock's reading alone, as from a server that puts its clock over what the core said | the time that a read takes: the round that began for it does not confirm it, and the next heartbeat does, on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::read_by_its_round`. No answer is wrong, so no other check of a server's run names it. In a core alone the check `a confirmed read waits` of `sim/cores.rs` does, on 2 292 of 6 000 random schedules | a read that no lease answers, at a leader to which nothing happens |
+| `CutsAndHasNothingToSend` | §1, copies on demand (D-301): a leader takes a snapshot when a follower needs one; the variant cuts its log by a record and takes none | a follower that was away for longer than the log reaches never comes back: `crates/ananke-raft/tests/copies.rs` on cores, `tests/snapshot.rs` beside it on the server of one group, and `sim/tests/copies.rs` on the node | with `copies_on_demand` off, where nothing differs |
 | `ReplacedEngineWorksOn` | the engine of a store that an install replaces ends its work before the adoption (§1, D-303, #463); the variant lets it go on in the directory of the new store, as the server of one group did before. It is a rule of the loop, and the core ignores the variant. A node with ranges installs into the engine that it has, and replaces none | directed runs, `crates/ananke-raft/tests/retaken.rs`: the next open refuses the installed store, or `run` ends on a sound disk; and where one operation of the old engine takes long, the installed store lacks what was acknowledged behind it, or the store from before the install is in force, and nothing says so. The engine of a refused store does the same harm. No sweep sees the variant: in none of them is an engine at work at an install (D-303) | a follower whose engine flushes or merges tables when its install is made; for the two silent cases one operation of the disk that takes longer than the others; for a refused store one that the open has written to before it refuses |
 | `FailedOpenIsLoss` | §3: only what the store or its engine recognises is lost state, and every other error ends the start (D-304, #467); the variant takes each error of the open for the loss of the store, and leaves a first marker that is cut short, as both servers did before. It is a rule of the start, and the core ignores the variant | directed runs that refuse each operation of a start once, `crates/ananke-raft/tests/failed_open.rs` and `crates/ananke-shard/src/server/failed_open_tests.rs`: the store is marked lost and refused at the next start too, a node with ranges goes on with an empty engine, and three servers that each meet one refused read lose every write that was acknowledged. No sweep sees the variant, since none refuses an operation of a start (D-304) | a store with tables and a log, and one operation of its open that the disk refuses |
 

@@ -43,9 +43,13 @@ data = "data-1"
 # them would have to be the same, is off in this program.
 #election_timeout_ms = 1000
 
-# How many writes a range keeps in memory and in its log before it takes a snapshot. Each snapshot copies
-# the whole range, and the node applies nothing meanwhile. So a large range with small values wants more.
-#snapshot_threshold = 1024
+# How many writes a range keeps in memory and in its log before it cuts the log. For a node that is away it
+# keeps up to four times as many. If that node comes back later, its ranges are copied to it whole, and the
+# node that makes the copy applies nothing meanwhile.
+#snapshot_threshold = 4096
+
+# The same bound in MiB, for large values. It is for each range, and a node may have many.
+#log_mib = 8
 
 # How much the node collects in memory before it writes a table, in MiB. Everything else waits while the
 # table is made.

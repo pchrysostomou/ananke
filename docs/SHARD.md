@@ -589,7 +589,11 @@ groups (Q2, Q14):
   falls due meanwhile is held as one tick. Once the persist resolves, the held messages
   and ticks are stepped in the order they arrived or fell due, every missed tick
   stepped, none collapsed, as today's loop steps each tick it missed while `execute`
-  awaited a persist ([node.rs:1032–1044][single-group-ticker]). The task itself is late if
+  awaited a persist ([node.rs:1032–1044][single-group-ticker]). With `copies_on_demand` one word
+  goes before all of them: that a record of the range is on the disk, so that its log may be cut
+  (RAFT.md §1, D-301). Each append that was held persists again, and a leader has the next one on
+  its way. Behind them that word would wait for as long as entries come in at the speed of the
+  disk, and the log would grow meanwhile. The task itself is late if
   its process did not run for a while. Then a round waits for the ticks that were due when the
   task took it, all but the last, if an append in it is of its core's own term or of a later
   one (RAFT.md §1, D-215). Before a tick that would end the office of a range which the node
@@ -803,6 +807,7 @@ Phase 3 (Q12):
   (Q33, issue #44).
 - In-memory logs: about 594 MiB per node for its leader replicas at the snapshot
   threshold (four times as much for each that streams its last snapshot meanwhile, D-250), and its 2 000 follower replicas' logs unbounded under writes.
+  With `copies_on_demand` each log has a bound on its bytes too, a follower's as well (RAFT.md §1, D-301). There is none for the node.
 - The simulator: 2.7 GB of payload per run. SPEC asks the simulator for 1 000 ranges
   (SPEC §4); no scenario runs 10 000 (Q12).
 
