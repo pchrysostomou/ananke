@@ -111,7 +111,7 @@ use std::time::Duration;
 
 use ananke_env::{
     ApplyEffect, Clock, Decision, Either, Environment, Instant, Network, RecoveredAs, Rng, Socket,
-    TraceEvent, race,
+    TraceEvent, error_while, race,
 };
 use ananke_storage::{Engine, EngineConfig, Remains};
 
@@ -382,11 +382,11 @@ pub enum Start<E: Environment> {
 /// How a start ends at `error`, which it met while it did `what`: refused where the store or its engine
 /// says that state is lost, and failed at everything else, with nothing said of the store.
 // D-304: an error of the disk is no damage.
-fn ended_at<E: Environment>(what: &str, error: io::Error, variants: Variants) -> Start<E> {
+fn ended_at<E: Environment>(what: &'static str, error: io::Error, variants: Variants) -> Start<E> {
     if says_lost(&error) || variants.contains(Variant::FailedOpenIsLoss) {
         return Start::Refused(error);
     }
-    Start::Failed(io::Error::new(error.kind(), format!("{what}: {error}")))
+    Start::Failed(error_while(what, error))
 }
 
 /// The order a start runs its checks in: the correct one, or a known-buggy one a
@@ -472,10 +472,7 @@ async fn start_leaving<E: Environment>(
         Ok(verdict) => verdict,
         Err(error) if FormatRefused::from_io(&error).is_some() => return Start::Failed(error),
         Err(error) => {
-            return Start::Failed(io::Error::new(
-                error.kind(),
-                format!("reading the store's format: {error}"),
-            ));
+            return Start::Failed(error_while("reading the store's format", error));
         }
     };
     // 2. A fresh directory's first write is its record, before the engine or
@@ -492,10 +489,7 @@ async fn start_leaving<E: Environment>(
                 match format::record_format(env, fresh).await {
                     Ok(checked) => checked,
                     Err(error) => {
-                        return Start::Failed(io::Error::new(
-                            error.kind(),
-                            format!("recording the store's format: {error}"),
-                        ));
+                        return Start::Failed(error_while("recording the store's format", error));
                     }
                 }
             }
@@ -542,10 +536,7 @@ async fn start_leaving<E: Environment>(
         Err(error) if LostState::from_io(&error).is_some() => return Start::Refused(error),
         Err(error) if FormatRefused::from_io(&error).is_some() => return Start::Failed(error),
         Err(error) => {
-            return Start::Failed(io::Error::new(
-                error.kind(),
-                format!("adopting an installed snapshot: {error}"),
-            ));
+            return Start::Failed(error_while("adopting an installed snapshot", error));
         }
     };
     if adopted {
@@ -569,10 +560,7 @@ async fn start_leaving<E: Environment>(
             format::heal_format(env, &checked, len).await
         };
         if let Err(error) = healed {
-            return Start::Failed(io::Error::new(
-                error.kind(),
-                format!("healing the store's format record: {error}"),
-            ));
+            return Start::Failed(error_while("healing the store's format record", error));
         }
     }
     // 5. A record that cannot be read beside a store is lost state (D-044),
@@ -637,10 +625,7 @@ async fn open_engine_and_store<E: Environment>(
     if let Some(fresh) = late
         && let Err(error) = format::record_format(env, fresh).await
     {
-        return Start::Failed(io::Error::new(
-            error.kind(),
-            format!("recording the store's format: {error}"),
-        ));
+        return Start::Failed(error_while("recording the store's format", error));
     }
     Start::Opened {
         store,
@@ -667,10 +652,7 @@ async fn start_lost_state_first<E: Environment>(
         Ok(adopted) => adopted,
         Err(error) if LostState::from_io(&error).is_some() => return Start::Refused(error),
         Err(error) => {
-            return Start::Failed(io::Error::new(
-                error.kind(),
-                format!("adopting an installed snapshot: {error}"),
-            ));
+            return Start::Failed(error_while("adopting an installed snapshot", error));
         }
     };
     if adopted {

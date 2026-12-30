@@ -28,6 +28,8 @@
 //! | `WalSuperseded`                          | `log` `ananke.wal.superseded`                 |
 //! | `HeadGap`                                | `log` `ananke.wal.head-gap`                   |
 //! | `MemtableRotated` / `MemtableFlushed`    | `log` `ananke.memtable.rotated` / `.flushed`  |
+//! | `LongStep` / `DiskCallHangs`             | `log` `ananke.task.long-step` / `ananke.fs.call-hangs` |
+//! | `PeerUnreachable` / `PeerReached`        | `log` `ananke.net.peer-unreachable` / `.peer-reached` |
 //! | `FlusherFailed`                          | `log` `ananke.engine.flusher-failed`          |
 //! | `CheckpointWritten`                      | `log` `ananke.engine.checkpoint-written`      |
 //! | `SstWritten` / `SstDropped` / `SstDeleted` | `log` `ananke.sst.written` / `.dropped` / `.deleted` |
@@ -2171,6 +2173,37 @@ fn convert(
                 ("dir", Json::str(&dir.display().to_string())),
                 ("version", int(*version)),
                 ("tables", int(*tables)),
+            ])),
+        ),
+        TraceEvent::LongStep { name, nanos, ended } => log(
+            "ananke.task.long-step",
+            Some(Json::obj(vec![
+                ("name", Json::str(name)),
+                ("nanos", int(*nanos)),
+                ("ended", Json::Bool(*ended)),
+            ])),
+        ),
+        TraceEvent::DiskCallHangs { call, path, nanos } => log(
+            "ananke.fs.call-hangs",
+            Some(Json::obj(vec![
+                ("call", Json::str(call)),
+                ("path", Json::str(path)),
+                ("nanos", int(*nanos)),
+            ])),
+        ),
+        TraceEvent::PeerUnreachable { node, addr, error } => log(
+            "ananke.net.peer-unreachable",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("addr", Json::str(&addr.to_string())),
+                ("error", Json::str(error)),
+            ])),
+        ),
+        TraceEvent::PeerReached { node, addr } => log(
+            "ananke.net.peer-reached",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("addr", Json::str(&addr.to_string())),
             ])),
         ),
         TraceEvent::FlusherFailed { error } => log(

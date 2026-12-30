@@ -52,7 +52,8 @@ use ananke_env::{
     RecoveredAs,
 };
 use ananke_env::{
-    Clock, Decision, Either, Environment, Instant, Network, Rng, Socket, TraceEvent, race,
+    Clock, Decision, Either, Environment, Instant, Network, Rng, Socket, TraceEvent, copy_of,
+    error_while, race,
 };
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
@@ -75,7 +76,7 @@ use bytes::Bytes;
 use self::merge::coordinate::Merges;
 pub use self::merge::coordinate::{merge_client, merge_tick_client};
 pub(crate) use self::merge::joins::JoinLookup;
-use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
+use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged, is_too_large};
 use crate::collection::{
     ASKS_AFTER, Candidate as RemovalCandidate, Collection, Mark, Marks, Observed, Queries,
     QuietRanges, RemovalProof, refusal,
@@ -406,18 +407,58 @@ pub fn root_state_into(
             );
         }
     }
-    let spans: Vec<(RangeId, Bytes, Bytes)> = hosted
+    batch.put(system::digest_key(), digest_of(bootstrap, servers, hosted));
+}
+
+/// The digest of the bootstrap configuration as range 0 keeps it, over the `configured` ranges.
+fn digest_of(
+    bootstrap: &[ServerId],
+    servers: &[(ServerId, SocketAddr)],
+    configured: &[Range],
+) -> Bytes {
+    let spans: Vec<(RangeId, Bytes, Bytes)> = configured
         .iter()
         .map(|range| {
             let span = range.span();
             (range.id, span.start, span.end)
         })
         .collect();
-    batch.put(
-        system::digest_key(),
-        system::encode_digest(system::digest(bootstrap, servers, &spans)),
-    );
+    system::encode_digest(system::digest(bootstrap, servers, &spans))
 }
+
+/// Why a node does not start on a store that another configuration has founded: [`run`]'s error holds
+/// it.
+// D-299
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnotherCluster;
+
+impl std::fmt::Display for AnotherCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the store was founded with another configuration of the cluster: its nodes, their \
+             addresses and the three that found it stay as they were at the first start",
+        )
+    }
+}
+
+impl std::error::Error for AnotherCluster {}
+
+/// The address that a node cannot listen on, with the reason: [`run`]'s error holds it.
+// D-299
+#[derive(Debug)]
+pub struct NoAddress {
+    listen: SocketAddr,
+    error: io::Error,
+}
+
+impl std::fmt::Display for NoAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { listen, error } = self;
+        write!(f, "the node cannot listen on {listen}: {error}")
+    }
+}
+
+impl std::error::Error for NoAddress {}
 
 /// Range 1's state at index 0 (SHARD.md §1, §2): a record per user range keyed by its
 /// end key. Returns what `MetaApplied { index: 0 }` names.
@@ -2167,7 +2208,7 @@ impl<E: Environment> Host for ServerHost<E> {
     // D-294: an error of the flusher or of an apply ends the server.
     fn ends(&self, local: &Self::Local) -> Option<io::Error> {
         match local {
-            Local::Failed(error) => Some(io::Error::new(error.kind(), error.to_string())),
+            Local::Failed(error) => Some(copy_of(error)),
             _ => None,
         }
     }
@@ -3079,9 +3120,7 @@ impl<E: Environment> Host for ServerHost<E> {
         if let Some((range, result, reason)) = ended {
             let removed = match result {
                 Ok(removed) => *removed,
-                Err(error) => {
-                    return CoreWork::Failed(io::Error::new(error.kind(), error.to_string()));
-                }
+                Err(error) => return CoreWork::Failed(copy_of(error)),
             };
             if removed {
                 if let Some(replica) = lock(&self.replicas).remove(range) {
@@ -5953,7 +5992,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             .filter(|_| !range_variants.contains(RangeVariant::MetaReadAtEachApply)),
         ..engine
     };
-    let sock = Arc::new(env.net().bind(listen).await?);
+    let sock = env.net().bind(listen).await;
+    let sock = sock.map_err(|error| io::Error::new(error.kind(), NoAddress { listen, error }));
+    let sock = Arc::new(sock?);
     // The run's nonce (SHARD.md §5, Q17): drawn at every start from the node's own
     // generator, as a re-seed draws a store incarnation, and carried by every refill
     // this run sends, so that a grant to an earlier run is never adopted.
@@ -6009,6 +6050,18 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 if is_ranged(&bytes) {
                     if let Ok(ranged) = RangedRequest::decode(bytes.clone()) {
                         let (range, request) = (ranged.range, ranged.request);
+                        // Before anything else of the node sees it, so no replica has a record of it.
+                        // D-299
+                        if is_too_large(&request.command) {
+                            let response = Response {
+                                client: request.client,
+                                seq: request.seq,
+                                reply: Reply::Outcome(Outcome::Refused(SplitRefusal::TooLarge)),
+                            };
+                            let refusal = RangedResponse { range, response };
+                            let _ = sock.send(from, refusal.encode()).await;
+                            continue;
+                        }
                         // D-267
                         local.push(if once::is_write(&request.command) {
                             Local::Write {
@@ -6367,14 +6420,29 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let local = local.clone();
         move |error| local.push(Local::Failed(error))
     });
-    let bootstrapped_now = is_bootstrap
-        && !reseeded_now
-        && engine.dir == base_dir
-        && engine_of_node
+    let founds = is_bootstrap && !reseeded_now && engine.dir == base_dir;
+    let founded_with = if founds {
+        engine_of_node
             .get(&system::digest_key())
             .await
             .map_err(failed)?
-            .is_none();
+    } else {
+        None
+    };
+    // Three files that differ found three clusters, each on its own node, and an address that was
+    // changed in one of them later is one that range 0 does not have. A digest says only that they
+    // differ. A store that a re-seed made is not asked: it has none until range 0's stream is in.
+    // D-299
+    if let Some(digest) = &founded_with
+        && *digest != digest_of(&bootstrap, &servers, &bootstrap_ranges)
+    {
+        env.trace(TraceEvent::RaftServerFailed {
+            server,
+            reason: AnotherCluster.to_string(),
+        });
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, AnotherCluster));
+    }
+    let bootstrapped_now = founds && founded_with.is_none();
     // Its `MetaApplied { index: 0 }` is traced after the replicas' creations below,
     // so that check 16 finds every descriptor it names already in check 7's map
     // (SHARD.md §8; D-098).
@@ -7034,8 +7102,7 @@ async fn reseed<E: Environment>(
         // A fresh directory that refuses or fails is not something a second re-seed
         // can mend: the node stops, and says which of the two it was.
         Start::Refused(error) | Start::Failed(error) => {
-            let reason = format!("the re-seed's fresh engine: {error}");
-            return Err(io::Error::new(error.kind(), reason));
+            return Err(error_while("the re-seed's fresh engine", error));
         }
     };
 

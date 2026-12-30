@@ -3,6 +3,17 @@
 What each release changes for whoever uses it. Why it was built so is in [docs/DECISIONS.md](docs/DECISIONS.md), and the
 story of each phase in its [devlog](docs/devlog).
 
+## The next release
+
+- **A program runs a node with ranges.** `ananke-server node --config FILE` runs one from a file, and `ananke-client` writes,
+  reads or deletes one key from a shell. [docs/RUNNING.md](docs/RUNNING.md) starts three nodes by hand on one machine, and
+  `crates/ananke-server/node.toml` is the sample file: each key with its default, and what each exit code means. It is to try,
+  and not for real data. Nothing on the way between nodes is encrypted, and a node asks nobody who he is. So it takes local
+  addresses only, unless its file says otherwise.
+- **A node refuses a key above 4 KiB and a value above 128 KiB,** with the new answer `SplitRefusal::TooLarge`. That holds for
+  each program that runs `ananke_shard::server::run`
+  ([#454](https://github.com/pchrysostomou/ananke/issues/454)).
+
 ## 0.4.0: many ranges on one cluster
 
 This release ends Phase 3. Up to 0.3.0 the key-value store was one Raft group. Now the keyspace is cut into ranges, each

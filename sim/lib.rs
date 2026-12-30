@@ -33,6 +33,7 @@ use bytes::Bytes;
 
 pub mod answers;
 pub mod balance;
+pub mod client;
 pub mod collection;
 pub mod cores;
 pub mod echo;

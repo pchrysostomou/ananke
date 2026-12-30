@@ -3,3 +3,6 @@
 //! `ananke-server` runs on `RealEnv` (BOOTSTRAP_PROMPT.md, principle 1).
 
 pub mod echo;
+pub mod file;
+pub mod node;
+pub mod settings;

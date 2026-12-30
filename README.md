@@ -394,6 +394,8 @@ cargo test --profile sweep -p ananke-sim --all-features --test shard seeds_3870 
 npx moirae replay sim/out/raft-42.jsonl                                           # open a trace in the studio
 ```
 
+Three real nodes on one machine, a key, and a kill, by hand: [docs/RUNNING.md](docs/RUNNING.md).
+
 The three-process echo cluster on real sockets, one process per node:
 
 ```sh

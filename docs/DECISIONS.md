@@ -53804,6 +53804,248 @@ either server's clock over it (run 52611024483), a joint change confirmed by the
 
 ---
 
+## D-298 — A program can run on one thread, and a second one watches its disk and its steps (`crates/ananke-env/src/real/watch.rs`; follows D-200 and D-292)
+
+**Decided 2026-12-29.**
+
+**What was missing.** `RealEnv::run` builds a runtime with as many threads as the machine has cores. A node's code counts on
+an order of events in which one task runs at a time, since the simulator draws no other (D-110, D-114, D-251, D-261). And an
+error of the disk comes back to the task that made the call, but a disk that hangs gives none. The node's loop does not wait
+for its disk between two rounds (`crates/ananke-shard/src/node.rs`), so such a node would lead its ranges and store nothing.
+Its program could not end either: a runtime that is dropped waits for its open calls without a bound.
+
+**Decision.** `RealEnv::run_on_one_thread` runs everything on the thread that calls it. `RealEnv::run` stays as it is, and
+`ananke-server echo` with it.
+- *A second thread watches.* It wakes at half of `Watch::step`, or at a tenth of `Watch::disk_call` if that is shorter. Every
+  call of `RealFs` and `RealFile` is noted from the moment it is handed over until it has returned, also where nobody waits
+  for it any more. If the oldest has been open for longer than `Watch::disk_call`, the watch writes a line with the call and
+  its path, traces `DiskCallHangs` and ends the process with `Watch::exit_code`.
+- *The watch waits for nobody.* The log can stand on the disk that hangs, or go into a pipe that nobody reads. So a third
+  thread writes the watch's lines, and at the end the watch waits a second for the last one. That thread is there from the
+  start, since a disk that hangs can hold every thread that the system gives. Without the two threads nothing starts:
+  `run_on_one_thread` gives an error, and a node ends with 23 and says why.
+- *A call's age is counted in time that the watch has seen pass.* What lies between two looks counts as two pauses at most.
+  A process that was stopped for a minute, or a machine that slept, does not take a healthy call for one that hangs.
+- *A step of a task that holds the thread for longer than `Watch::step`* is traced as `LongStep`, with the task's name and the
+  length, once it is over. One that goes on for twenty times as long is traced meanwhile, once.
+- *The end does not wait for a call that hangs.* What it was to write is written or not, as after a kill.
+
+**What it does not do.** Where the kernel holds a thread in a call that nothing can interrupt, it keeps the process and its
+sockets until the call returns, also after a SIGKILL (from the kernel's design; not tried here). No other thread of it runs.
+
+**Rejected.**
+- *One thread for `RealEnv::run` too.* The echo runs have nothing to gain, and their tests would have to be read again.
+- *A beat that a task gives and the watch misses.* It needs a hundred wake-ups a second and cannot name the task.
+- *To end the process also where the one thread stands still.* A long step is a matter of speed until a run shows more. It
+  stands too where its own line goes into a full pipe. A queue for the log would end that, and lose the last lines of a
+  process that is killed.
+
+**How it was tested.** `crates/ananke-env/tests/real_watch.rs` starts itself again as a process for each case. A named pipe
+that nobody opens for writing plays the disk that hangs.
+- *The control* passes on the last code with all tests of `ananke-env` and `ananke-server`, the three processes of the echo
+  among them ([52612081208](https://github.com/pchrysostomou/ananke/actions/runs/52612081208)).
+- *No call is seen as hanging, the end waits for the open calls, no long step is told:* two children "have not ended after 90 s",
+  and the trace has one line of the long step in place of two ([52581006903](https://github.com/pchrysostomou/ananke/actions/runs/52581006903)).
+- *The watch writes its own lines, or starts a thread for its last one:* with a log that nobody reads, and with no thread left,
+  the child has not ended after 90 s either ([52604706373](https://github.com/pchrysostomou/ananke/actions/runs/52604706373)). The review of this change found both.
+- *The watch counts by the clock, and does not tell of a step while it goes on:* a process that was stopped for six seconds is
+  ended after "7005 ms" with the watch's exit code, and again a line of the long step is missing.
+- *A call may take a twentieth of its bound, and the runtime has many threads:* the slow call ends its process after "200 ms",
+  and a task runs on another thread than the one that called. These two plants and the control on the final code are in
+  [52586545517](https://github.com/pchrysostomou/ananke/actions/runs/52586545517).
+- The last two stood still in the first run, for as long as it lasted. The tests let a call return by opening its pipe for
+  writing. That waits for a reader, and the plants had ended theirs. They open it for both ways now and fail within seconds.
+
+**No seed moves.** The change is in `ananke-env`'s `real` module, in two trace events that only it emits, and in their lines of
+the bridge. The digests of the sweeps' traces are the same before and after, 1,850 lines of 185 families
+([52583578930](https://github.com/pchrysostomou/ananke/actions/runs/52583578930) and
+[52583614322](https://github.com/pchrysostomou/ananke/actions/runs/52583614322)).
+
+---
+
+## D-299 — `ananke-server node` runs a node from a file, and each way in which it ends has an exit code of its own (`crates/ananke-server`; follows D-292 and D-298)
+
+**Decided 2026-12-29.**
+
+**What was missing.** The simulator alone called `server::run`. Nothing read a configuration, wrote a log or said why it ended.
+
+**Decision.** `ananke-server node --config FILE`. `crates/ananke-server/node.toml` is the sample: each key with what it is for
+and its default, and the exit codes. A test reads it.
+- *The settings.* `Settings::server_config` makes the `ServerConfig`, and the sweeps can call it too. Nine numbers can be
+  changed, each with bounds and the reason for its default. An election waits for one to two seconds, ten times as long as in
+  the simulator, since a table is made in one step and nobody hears from a leader meanwhile. The memtable has 4 MiB instead of
+  64 for the same reason. The other times keep their proportion to the election.
+- *An error names the line and the key.* A key that nobody knows is one, since a misspelt one would leave a default in force.
+- *The data directory has to exist,* and the node does not make it: below the place where a disk is mounted it is missing while
+  the disk is. That place itself is there and empty then, and the node cannot tell it from the directory of a new node. So it
+  warns where it finds no store there, and says what to do if it has run before.
+- *The ballast,* 512 MiB that hold nothing, is for an operator to delete when the disk is full. A compaction writes its result
+  before it deletes what it has read, up to 256 MiB of the engine's first level and more, and the ballast is twice that. The
+  node makes it at its first start. Later it only fills a file of that name that is there, so one that was deleted stays away
+  until somebody asks for it with an empty file. The log says so.
+- *A founder's store and its file have to agree.* The founding writes a digest of the nodes, their addresses and the three
+  founders. Each later start compares it with the file and ends where they differ. *Not compared:* a node that is no founder, a
+  store that a re-seed made, which has no digest until range 0 is back, and the node's own number. Two nodes whose directories
+  were exchanged would vote with each other's memory. That ends when a node knows who it is (step 4 of D-292).
+- *A call to the disk may take 20 s,* then D-298's watch ends the process (CockroachDB: [`storage.max_sync_duration`](https://www.cockroachlabs.com/docs/stable/cluster-settings)).
+- *Local addresses only,* unless the file says `insecure_network = true`. Then each start says what that means. Port 0,
+  `0.0.0.0` and `[::]` are refused on any network, since no other node can reach them.
+- *A key has up to 4 KiB and a value up to 128 KiB* (ananke#454). An append has up to 64 entries and nothing cuts it by its
+  bytes, and a message above 16 MiB is never sent. 64 of the largest writes are 8.3 MiB. In a compare-and-set both values count
+  together, since with 128 KiB each they would be 16.3 MiB. The node refuses a larger write before any replica sees it, with
+  `TooLarge`. That answer is final. Both are constants, since an append that one node sends has to fit at every other.
+- *The log,* the standard error output, has a line for each event that an operator needs. A failure of the server or of the
+  flusher is an error in it, and a store that the node gives up is a warning, with the reason. A node that cannot be reached is
+  told once, and once more when it is back. A line for a closed output is lost, and the node goes on. With a pipe that is full
+  the node stands until somebody reads.
+- *Exit codes.* 10 to 14 need somebody: the file, no data directory, one in use, a full disk, another cluster. After 20 to 23 a
+  new start can help: the address, an error of the disk, a disk that hangs, anything else. An error of the disk is told by the
+  system's number. A copy keeps it (`copy_of`), and an error that gets a text has the first one as its source (`error_while`).
+
+**New dependencies.** `toml` with `parse` and `std` alone, which gives each key its place in the text. It brings four packages
+and no `serde`. `rustix`, which `tempfile` had already brought into Cargo.lock: its `statvfs` tells the free space.
+
+**Rejected.** *`tracing-subscriber` for the log:* it keeps a registry of spans, and the program has none. *To make the data
+directory,* or to go on without a lock. *A bound on a value as a setting,* for the reason above.
+
+**How it was tested.** `tests/node.rs` starts the program and looks at its exit code and its last line. The control passes
+([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)), and each check, taken out or bent, makes a test fail ([52586545517](https://github.com/pchrysostomou/ananke/actions/runs/52586545517), [52587910608](https://github.com/pchrysostomou/ananke/actions/runs/52587910608)):
+- *The store is not compared, or every store is refused:* the node goes on where it has to end with 14, and one with its own
+  file does not open its store within a minute. *The lock is given to everybody:* the second process ends with 20, since the
+  address is taken, and not with 12. *No look at the free space, no word on a key that nobody knows, any address taken:* the
+  node runs where it has to end.
+- *Two exit codes exchanged,* a value that is too large let through, the two values of a compare-and-set counted apart, a short
+  ballast, a line counted from 0, a flusher's failure as a detail, a sample with another default than the program's.
+- *What the reviews found, each as it was:* an error of the disk ends with 23, an address that is not allowed with 21, a deleted
+  ballast is back, no word of a new store, a line for each try to reach a node ([52604706373](https://github.com/pchrysostomou/ananke/actions/runs/52604706373), [52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)).
+- *A store that cannot be opened for once* (third test of D-302): 23 and not 21 where the words before an error cost it
+  its number, and no reason in the log where the loss of a store is a detail ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166), [52666292645](https://github.com/pchrysostomou/ananke/actions/runs/52666292645)).
+
+**No seed moves.** The digests of the sweeps' traces are the same before and after, 1,850 lines of 185 families ([52583578930](https://github.com/pchrysostomou/ananke/actions/runs/52583578930),
+[52604728494](https://github.com/pchrysostomou/ananke/actions/runs/52604728494)), and with D-293 to D-304 ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166)): no sweep writes above the bounds.
+
+---
+
+## D-300 — A client as a library and a small program, which never sends a write again after a silence (`crates/ananke-client`; follows D-249 and D-299)
+
+**Decided 2026-12-29.**
+
+**What was missing.** Only the simulator's scenarios had a client. Nobody could write a key to a node that `ananke-server node`
+runs.
+
+**Decision.** `Client` has `get`, `put` and `delete`, and is generic over the environment, so the simulator runs the same code.
+`ananke-client --nodes 1=ADDRESS,2=ADDRESS,... put KEY VALUE`, or `get KEY`, or `delete KEY`, is the program.
+- *A write is never sent again after a silence.* Its request can have arrived and only the answer be lost, and no node can tell
+  a second request from the first once another server leads (ananke#21). It ends as *unknown*, with an exit code of its own and
+  a sentence that says what that means: it can have happened, it can still happen, and a second one can happen after it, also
+  over a value that somebody else wrote meanwhile. A read changes nothing and goes on to the next server after 500 ms.
+- *Nothing is sent to a server that may be dead.* A server gets an operation only if it has answered as the leader of the range
+  within the last second. Otherwise the client asks first who leads (`DescribeRange`). Every replica answers that at once, where
+  a follower lets a read go by without a word. So a write that comes while a leader is missing has not been sent, and ends as
+  *not done*. Without the question, a program that starts with an empty cache would send every third write to a dead node of
+  three, and could say no more than *unknown* of it.
+- *Where the key is* the client asks the meta range, and again when a server refuses what it was told.
+- *Which answers count, and when a write may take a new number,* are the rules of D-249 and D-267. The client takes the careful
+  side: after a refusal that is not final it sends nothing more and waits for the outcome. That is so for a range that is frozen
+  for a merge, where D-259's client goes back. The nodes of the program merge no ranges.
+- *After "not the leader" the write stays open.* It keeps its number and goes to the next leader. If none is found in time it is
+  *unknown* and not *not done*, since a network that doubles a message could still bring the first one.
+- *Exit codes:* 0 done, 1 no such key, 2 a wrong call, 3 not done, 4 unknown. The standard output has one line, for `get` the
+  value alone.
+
+**Rejected.**
+- *To send a write again under the same number.* A node remembers which writes it has proposed, but the next leader does not
+  know them. A record that travels with the range would close that (ananke#21).
+- *To read the key after a silence and tell the caller what it has.* The write can still come after the read.
+- *The nodes from the file of a node.* The client would need a file that belongs to a machine it may not be on.
+
+**How it was tested.** `tests/rules.rs` plays two servers for the client, and `tests/program.rs` one for the program. `sim/client.rs` runs
+the client against three nodes with the program's settings: the answer to its put is lost, another client reads the value and
+writes over it, and reads the key again once the first one has ended.
+- *The controls* pass: the crate's 12 tests ([52593745086](https://github.com/pchrysostomou/ananke/actions/runs/52593745086)), and the two
+  sweeps on 1,000 seeds ([52592733942](https://github.com/pchrysostomou/ananke/actions/runs/52592733942)).
+- *The known-buggy client* writes again under a new number after a silence. It puts the old value over the new one on each of
+  the 1,000 seeds, and the right client on none. In the same run: made right, it fails its sweep ("the put took effect once"),
+  and a right client that sends again under the same number fails the other (18 sends on seed 0, where one is expected).
+- *Nobody is asked who leads:* the write goes out although nobody leads. *A refusal that is not final counts as final:* the
+  write is sent a second time. Both are in the run of the control.
+- *A new number after "not the leader", the old one after a final refusal, no look at the size, a read that waits for good:*
+  four tests fail, each for its own reason ([52594160093](https://github.com/pchrysostomou/ananke/actions/runs/52594160093)).
+- *Two exit codes exchanged, a missing key that ends well, a write that says nothing:* the program's four tests fail.
+- *Three rules had no test until the review* ([52612081208](https://github.com/pchrysostomou/ananke/actions/runs/52612081208)). After "not the leader" the write is not open any more: it
+  ends as *not done* where it is unknown. The answer to an earlier request counts: on each of 20 seeds a second operation gets
+  the answer to a read of the first one. A refusal counts from any server: on a network that brings each message twice the
+  write is sent again on 12 of 20. That a refusal counts only for the range that was named, no test of this crate shows.
+- In the first trial three tests of the control failed, and the fault was the test's: the meta range that it played had the
+  users' keys, so the client sent its put there. A real one has none of them.
+
+**No seed moves.** No code of the nodes or of the simulator changes, and no scenario that was there before runs the new crate.
+
+---
+
+## D-302 — Three nodes as processes: a key outlives the node that leads, and a node closes the connection of a client that is gone (`crates/ananke-server/tests/cluster.rs`; follows D-292, D-299 and D-300)
+
+**Decided 2026-12-29.**
+
+**What was missing.** No two nodes of the program had ever talked to each other. What was known came from the simulator.
+
+**Decision.** `tests/cluster.rs` starts three nodes with the built `ananke-server` and asks them with the built
+`ananke-client`. Keys are written. Four puts go out at once, and when the first of them has ended the node that leads the keys
+is killed (`SIGKILL`). All keys are read, and by the logs another node has begun to lead. More are written, and the node
+starts again on its own disk. Then each of the three is handed the lead, and every key is read from it alone.
+- *What a key can have* is written down with each write. One that is done leaves its value alone, so a node that comes back
+  must not give the old value that it has on its disk. One that ends as *unknown* leaves the old value and the new one, and
+  nobody writes that key again. That is no failure of the test.
+- *A second test* sets `snapshot_threshold = 16` and writes forty keys while the node is away, so that it gets a copy of the
+  whole range. A line of the log says so. `RaftSnapshot` with `taken: false` is shown to the operator for it, since such a node
+  is busy for a while.
+- *A third test* takes from that node, once it has ended, the right to read its tables, and then its log. Each start ends with
+  21 and gives nothing up: once it may read them, the node leads and has every key. Then the store is given up by hand, in a
+  directory that takes no new one beside it. That start ends with 21 too, and the next one fills the node again (D-304).
+- *It waits for states,* each for a minute at most, and kills its nodes also where it fails. Then it shows each node's log.
+- *Its ports* lie below those that a system gives to whoever asks for any, and a lock in the directory for temporary files
+  keeps them for one run. The tests of `tests/node.rs` had ports that somebody else could get between two starts of a node.
+- *Where only `ananke-server` is tested,* cargo does not build the client, so the test does. One that is there is taken.
+- `docs/RUNNING.md` says how a person does the same by hand.
+
+**What real nodes showed that the simulator could not.** A node answers a client by a connection to the client's own address
+(D-015), and it never closed one. After 400 calls of `ananke-client` the three nodes had 343, 479 and 469 files open, all but
+20 of them such connections ([52597146421](https://github.com/pchrysostomou/ananke/actions/runs/52597146421)). Many systems give a process 1,024 files or fewer. Now the task that sends also
+reads. Nothing comes on that connection, so a read ends only when the other side is gone. Then it closes the connection, and
+makes another one when there is something to send. What stays for each client is a task and a place in a table, and where an
+answer still waits for one that is gone, a try every two seconds to reach it (read, not measured). Both end with step 5 of the
+plan, where an answer goes back on the client's own connection.
+
+**What it does not show.** A loss of power: a killed process loses nothing that the system has taken from it. A cut network, a
+node that stands still, a disk that fails while a node runs. More than one kill in a run, or a history of concurrent clients
+that a checker judges. Those are step 5 of D-292.
+
+**Rejected.**
+- *Ports from the system.* The connections that a node makes take their own ports from the same ones, so a node that was killed
+  can find its port taken.
+- *To ask only a node's log whether it has caught up.* A read from that node alone is what a user would see.
+
+**How it was tested.** Fifty runs of each of the first two tests pass, four clusters at a time on a machine with four processors, and
+one after another ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889), [52604784090](https://github.com/pchrysostomou/ananke/actions/runs/52604784090), [52613087173](https://github.com/pchrysostomou/ananke/actions/runs/52613087173)). Joined with D-303 and D-304, 25 runs
+of each of the three tests in a row pass ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166)).
+- *How many writes end as unknown* depends on how long a sync of the disk takes: three of the four puts at a kill at most,
+  and 0 to 163 in a hundred runs. The mend of the connections is not the reason ([52605713323](https://github.com/pchrysostomou/ananke/actions/runs/52605713323), [52605856791](https://github.com/pchrysostomou/ananke/actions/runs/52605856791)).
+
+Seven plants, each red for its own reason, read ([52597894020](https://github.com/pchrysostomou/ananke/actions/runs/52597894020)):
+- *A node is killed that does not lead:* nobody has taken its lead ([52612081208](https://github.com/pchrysostomou/ananke/actions/runs/52612081208)).
+- *A write is acknowledged and not applied:* the key has "before" where it can have only "at".
+- *Nobody stands for election after the first writes:* no key can be read within a minute of the kill.
+- *A node does not start where it has been before:* no key can be read from it.
+- *A copied range has no line in the log,* as it was: the second test fails. *An error in a node's log:* both fail.
+- *The connection of a client that is gone stays open,* as it was: the test of the network waits ten seconds for its end
+  ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889)). In the same run each node has 20 files open after 400 calls.
+- The commands of `docs/RUNNING.md` ran on Linux as they stand there, in one shell (52597146421).
+
+**No seed moves.** The simulator uses neither the real network nor the log, and the digests of the sweeps' traces are the same
+as the base's ([52604728494](https://github.com/pchrysostomou/ananke/actions/runs/52604728494)).
+
+---
+
 ## D-303 — The engine of a store that an install replaces ends its work first (ananke#463)
 
 **Decided 2026-12-30.**

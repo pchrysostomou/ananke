@@ -12,6 +12,65 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 
+/// `error` once more, for one more of those who asked for what it refused: an [`io::Error`] has no clone.
+///
+/// Where the system gave it, its number stays with it. The program tells an error of the disk by that number
+/// from all others (D-299), and a copy of the text alone has none.
+#[must_use]
+pub fn copy_of(error: &io::Error) -> io::Error {
+    let inner = error.get_ref();
+    if let Some(&ErrorWhile { doing, ref error }) = inner.and_then(|inner| inner.downcast_ref()) {
+        return error_while(doing, copy_of(error));
+    }
+    match error.raw_os_error() {
+        Some(number) => io::Error::from_raw_os_error(number),
+        None => io::Error::new(error.kind(), error.to_string()),
+    }
+}
+
+/// `error`, and before its text what it ended: `doing`, as in "reading the store's format".
+///
+/// It has the kind of `error` and keeps it as its source, so [`system_number`] still finds the number.
+// D-299
+#[must_use]
+pub fn error_while(doing: &'static str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), ErrorWhile { doing, error })
+}
+
+/// The number that the system gave `error`, or gave one that `error` was made from and keeps as its source.
+// D-299
+#[must_use]
+pub fn system_number(error: &io::Error) -> Option<i32> {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = next {
+        let given = error.downcast_ref().and_then(io::Error::raw_os_error);
+        if given.is_some() {
+            return given;
+        }
+        next = error.source();
+    }
+    None
+}
+
+/// What [`error_while`] makes.
+#[derive(Debug)]
+struct ErrorWhile {
+    doing: &'static str,
+    error: io::Error,
+}
+
+impl std::fmt::Display for ErrorWhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.doing, self.error)
+    }
+}
+
+impl std::error::Error for ErrorWhile {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// How to open a file. The subset of `std::fs::OpenOptions` ananke uses.
 ///
 /// `create`, `create_new` and `truncate` require `write`, as in `std`.

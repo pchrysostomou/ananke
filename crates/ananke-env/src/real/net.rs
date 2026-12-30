@@ -13,17 +13,17 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use super::emit;
+use super::watch::Runs;
 use crate::{DropReason, MAX_FRAME_LEN, MessageId, Network, Socket, TraceEvent};
 
 /// Frames queued per destination before the oldest is dropped.
@@ -37,17 +37,27 @@ const RECONNECT_MAX: Duration = Duration::from_secs(2);
 /// Real sockets over TCP.
 #[derive(Clone, Debug)]
 pub struct RealNet {
-    handle: Handle,
+    runs: Runs,
     /// Message ids, unique within this environment across every socket.
     next_message: Arc<AtomicU64>,
+    nodes: Arc<OnceLock<BTreeMap<SocketAddr, u64>>>,
 }
 
 impl RealNet {
-    pub(super) fn new(handle: Handle) -> Self {
+    pub(super) fn new(runs: Runs) -> Self {
         Self {
-            handle,
+            runs,
             next_message: Arc::new(AtomicU64::new(0)),
+            nodes: Arc::default(),
         }
+    }
+
+    /// Names the nodes of the cluster by their addresses. From now on the trace says of each of them when it
+    /// cannot be reached ([`TraceEvent::PeerUnreachable`]). A client that is gone before its answer is none
+    /// of them, and nothing is said. Only the first call counts.
+    // D-299
+    pub fn name(&self, nodes: BTreeMap<SocketAddr, u64>) {
+        let _ = self.nodes.set(nodes);
     }
 }
 
@@ -55,18 +65,20 @@ impl Network for RealNet {
     type Socket = RealSocket;
 
     fn bind(&self, addr: SocketAddr) -> impl Future<Output = io::Result<RealSocket>> + Send {
-        let handle = self.handle.clone();
+        let runs = self.runs.clone();
         let next_message = self.next_message.clone();
+        let nodes = self.nodes.clone();
         async move {
             let listener = TcpListener::bind(addr).await?;
             let local = listener.local_addr()?;
             let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE_LEN);
-            let accept = handle.spawn(accept_loop(listener, local, inbound_tx, handle.clone()));
+            let accept = runs.spawn(accept_loop(listener, local, inbound_tx, runs.clone()));
             Ok(RealSocket {
                 inner: Arc::new(SocketInner {
-                    handle,
+                    runs,
                     local,
                     next_message,
+                    nodes,
                     inbound: tokio::sync::Mutex::new(inbound_rx),
                     peers: Mutex::new(BTreeMap::new()),
                     accept,
@@ -84,9 +96,10 @@ pub struct RealSocket {
 }
 
 struct SocketInner {
-    handle: Handle,
+    runs: Runs,
     local: SocketAddr,
     next_message: Arc<AtomicU64>,
+    nodes: Arc<OnceLock<BTreeMap<SocketAddr, u64>>>,
     inbound: tokio::sync::Mutex<mpsc::Receiver<(SocketAddr, Bytes)>>,
     peers: Mutex<BTreeMap<SocketAddr, Peer>>,
     accept: JoinHandle<()>,
@@ -154,6 +167,17 @@ impl SendQueue {
             }
         }
     }
+
+    /// Waits until there is a frame, and leaves it where it is.
+    async fn filled(&self) {
+        let empty = || {
+            let frames = self.frames.lock();
+            frames.unwrap_or_else(PoisonError::into_inner).is_empty()
+        };
+        while empty() {
+            self.notify.notified().await;
+        }
+    }
 }
 
 impl Socket for RealSocket {
@@ -189,7 +213,9 @@ impl SocketInner {
             let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
             let peer = peers.entry(to).or_insert_with(|| {
                 let queue = Arc::new(SendQueue::default());
-                let task = self.handle.spawn(peer_loop(self.local, to, queue.clone()));
+                let node = self.nodes.get().and_then(|nodes| nodes.get(&to)).copied();
+                let task = peer_loop(self.local, to, node, queue.clone());
+                let task = self.runs.spawn(task);
                 Peer { queue, task }
             });
             peer.queue.clone()
@@ -213,20 +239,42 @@ impl SocketInner {
 }
 
 /// Drains one destination's queue over a connection that is rebuilt whenever it breaks.
-async fn peer_loop(local: SocketAddr, peer: SocketAddr, queue: Arc<SendQueue>) {
+///
+/// A connection that the other side has closed is closed here too, and there is another one when there is
+/// something to send. A node answers each client at an address of its own, so without this it would keep one
+/// open file for every client that ever asked it something, until it has no more files (D-302).
+///
+/// If the peer is a `node` of the cluster, the first try that fails is traced and the ones after it are not,
+/// until there is a connection again.
+async fn peer_loop(local: SocketAddr, peer: SocketAddr, node: Option<u64>, queue: Arc<SendQueue>) {
     let mut backoff = RECONNECT_MIN;
+    let mut lost = false;
     loop {
+        queue.filled().await;
         let mut stream = match connect(peer, local).await {
             Ok(stream) => stream,
-            Err(_) => {
+            Err(error) => {
+                if let Some(node) = node.filter(|_| !lost) {
+                    let (addr, error) = (peer, error.to_string());
+                    emit(TraceEvent::PeerUnreachable { node, addr, error });
+                }
+                lost = true;
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(RECONNECT_MAX);
                 continue;
             }
         };
         backoff = RECONNECT_MIN;
+        if let Some(node) = node.filter(|_| lost) {
+            emit(TraceEvent::PeerReached { node, addr: peer });
+        }
+        lost = false;
         loop {
-            let (id, frame) = queue.pop().await;
+            let (id, frame) = tokio::select! {
+                frame = queue.pop() => frame,
+                // Nothing comes on this connection, so a read ends only once the other side is gone.
+                _ = stream.read_u8() => break,
+            };
             // A failed write loses this frame; nothing is retried (D-015).
             if write_frame(&mut stream, id, &frame).await.is_err() {
                 break;
@@ -250,12 +298,12 @@ async fn accept_loop(
     listener: TcpListener,
     local: SocketAddr,
     inbound: mpsc::Sender<(SocketAddr, Bytes)>,
-    handle: Handle,
+    runs: Runs,
 ) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                handle.spawn(reader_loop(stream, local, inbound.clone()));
+                runs.spawn(reader_loop(stream, local, inbound.clone()));
             }
             // Transient failures such as running out of descriptors: back off briefly.
             Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
@@ -318,4 +366,31 @@ async fn write_frame(stream: &mut TcpStream, id: MessageId, frame: &[u8]) -> io:
     stream.write_u32(len).await?;
     stream.write_u64(id.get()).await?;
     stream.write_all(frame).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Environment, RealEnv};
+
+    #[test]
+    fn a_connection_that_the_other_side_has_closed_is_closed_here_too() {
+        RealEnv::run(|env| async move {
+            let any: SocketAddr = "127.0.0.1:0".parse().expect("an address");
+            let other = TcpListener::bind(any).await.expect("a listener");
+            let to = other.local_addr().expect("an address");
+            let sock = env.net().bind(any).await.expect("a socket");
+            for sent in ["one", "two"] {
+                sock.send(to, sent.into()).await.expect("sent");
+                let (mut stream, _) = other.accept().await.expect("a connection");
+                read_frame(&mut stream).await.expect("the hello");
+                let (_, frame) = read_frame(&mut stream).await.expect("a frame");
+                assert_eq!(frame, sent);
+                // This side says that it is done. A read ends once the socket has closed the other one.
+                stream.shutdown().await.expect("shut down");
+                let end = tokio::time::timeout(Duration::from_secs(10), stream.read_u8()).await;
+                assert!(end.expect("still open after ten seconds").is_err());
+            }
+        });
+    }
 }

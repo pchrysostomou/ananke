@@ -1261,7 +1261,8 @@ fn asks_again(reason: SplitRefusal, opened: bool) -> bool {
         | SplitRefusal::NotLive
         | SplitRefusal::SystemRange
         | SplitRefusal::NoMergeWait
-        | SplitRefusal::SplitOpen => false,
+        | SplitRefusal::SplitOpen
+        | SplitRefusal::TooLarge => false,
     }
 }
 
