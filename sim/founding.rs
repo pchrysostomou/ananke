@@ -4,7 +4,7 @@
 //!
 //! A *person* types `init` at a first node and reads what it is told. It types again only
 //! where the node there is blank, or where a disk was lost or a file corrected and nothing comes of it.
-//! Whoever puts a new disk into a first node types it there as well, also where the command before has ended.
+//! Where a first node has a new disk and each command there has ended, somebody types it once more.
 //! It gives a founding up only where the disk that drew it was lost, but in [`Mishap::WrongWord`].
 //!
 //! What each run has to show ([`Report::check`]):
@@ -73,7 +73,10 @@ pub enum Mishap {
     DiskLost,
     /// The same at the first member, once its person has heard that it is one and before another node has.
     MemberLost,
-    /// The same, and each person gives up whatever founding a node names, also one whose first node lives.
+    /// The same directly behind the first member's write, with its words still on their way.
+    LostAtMember,
+    /// As [`Mishap::DiskLost`], and each person gives up whatever founding a node names, also one whose first
+    /// node lives.
     WrongWord,
     /// Node 1 loses its power directly behind the write of the list.
     AfterTheList,
@@ -94,7 +97,7 @@ impl Mishap {
     fn loses_a_disk(self) -> bool {
         matches!(
             self,
-            Mishap::DiskLost | Mishap::MemberLost | Mishap::WrongWord
+            Mishap::DiskLost | Mishap::MemberLost | Mishap::LostAtMember | Mishap::WrongWord
         )
     }
 
@@ -411,7 +414,7 @@ async fn person<E: Environment>(
 ) {
     let again = mishap.needs_another_order();
     let gives_up = |cluster: &u64| match mishap {
-        Mishap::DiskLost | Mishap::MemberLost => {
+        Mishap::DiskLost | Mishap::MemberLost | Mishap::LostAtMember => {
             gone.lock().expect("no person panics").contains(cluster)
         }
         _ => mishap == Mishap::WrongWord,
@@ -485,10 +488,10 @@ struct Typed {
     over: Arc<AtomicBool>,
 }
 
-impl Typed {
-    fn is_over(&self) -> bool {
-        self.over.load(Ordering::Relaxed)
-    }
+/// Whether each command that was typed at machine `which` has ended.
+fn is_silent(told: &[(usize, Typed)], which: usize) -> bool {
+    let mut there = told.iter().filter(|(at, _)| *at == which);
+    there.all(|(_, typed)| typed.over.load(Ordering::Relaxed))
 }
 
 /// The founding of `seed` with `rules` in every node.
@@ -546,10 +549,15 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
     let mut old = BTreeSet::new();
     let since = sim.now();
     match (mishap, mishap.behind(seed)) {
-        (Mishap::AfterTheList | Mishap::AfterMember | Mishap::MemberLost, _) => {
+        (
+            Mishap::AfterTheList | Mishap::AfterMember | Mishap::MemberLost | Mishap::LostAtMember,
+            _,
+        ) => {
             let it = |at: usize, record: &TraceRecord| match &record.event {
                 TraceEvent::NodeWritten { state, known, .. } => match mishap {
-                    Mishap::AfterMember | Mishap::MemberLost => *state == "member",
+                    Mishap::AfterMember | Mishap::MemberLost | Mishap::LostAtMember => {
+                        *state == "member"
+                    }
                     _ => *state == "init" && known.len() == 3 && at == 0,
                 },
                 _ => false,
@@ -561,7 +569,7 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
                 let others: Vec<NodeId> = others.filter(|node| *node != member).collect();
                 sim.partition(&[member], &others);
                 let written = sim.now();
-                while !told[0].1.is_over()
+                while !is_silent(&told, which)
                     && sim.now().duration_since(written) < Duration::from_secs(LONGEST)
                 {
                     sim.run_for(Duration::from_millis(50));
@@ -625,14 +633,6 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
                 sim.heal();
             }
             start(&sim, &machines[which], rules);
-            let to = &machines[which].config;
-            let mut before = told.iter().filter(|(at, _)| *at == which);
-            if mishap.loses_a_disk()
-                && to.id == ServerId(1)
-                && before.all(|(_, typed)| typed.is_over())
-            {
-                told.push((which, types(&sim, to.listen, 100)));
-            }
         }
     }
     let lost_at = sim.now();
@@ -653,7 +653,7 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         old,
     };
     let mut seen = 0;
-    let mut look = |sim: &Sim, report: &mut Report| {
+    let mut look = |sim: &Sim, told: &[(usize, Typed)], report: &mut Report| {
         let fresh = sim.trace_from(seen);
         seen += fresh.len();
         reads(report, &fresh, &machines, (which, lost_at));
@@ -662,19 +662,26 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         };
         report.told = told.iter().map(word).collect();
     };
+    let to = &machines[which].config;
+    let mut comes_back = mishap.loses_a_disk() && to.id == ServerId(1);
     loop {
         sim.run_for(Duration::from_secs(1));
         let long = sim.now().duration_since(since) > Duration::from_secs(LONGEST);
-        look(&sim, &mut report);
+        look(&sim, &told, &mut report);
+        // The last word of the old disk can come late, and end a command that waited at the new one.
+        if comes_back && !report.ended() && is_silent(&told, which) {
+            told.push((which, types(&sim, to.listen, 100)));
+            comes_back = false;
+        }
         if report.ended() || long {
             sim.run_for(AFTER);
-            look(&sim, &mut report);
+            look(&sim, &told, &mut report);
             // An order can be taken at this very end, and `Founds` be overtaken by the word that follows it.
             // So a node has a moment to say again for whom it waits.
             let until = sim.now() + SAYS;
             while shape != Shape::Three && !report.ended() && !report.waits() && sim.now() < until {
                 sim.run_for(Duration::from_secs(1));
-                look(&sim, &mut report);
+                look(&sim, &told, &mut report);
             }
             return report;
         }
