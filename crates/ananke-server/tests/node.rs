@@ -170,6 +170,12 @@ fn a_data_directory_that_is_missing_or_taken_or_full_is_told() {
     let file = node.at("node.toml");
     write(&file, read(&file).replace("/data\"", "/unmounted\""));
     node.has_to_end_with(11, &["is not there. Is its disk mounted?"]);
+    // The line names what in it cannot be used.
+    let node = Node::new();
+    let ballast = node.at("data/ballast");
+    RealEnv::run(|env| async move { env.fs().create_dir_all(&ballast).await }).expect("made");
+    node.file("ballast_mib = 2", &node.ports);
+    node.has_to_end_with(11, &["cannot be used: ballast: Is a directory"]);
 }
 
 /// The first start founds the cluster alone. The second one has another address for node 3, and the third
@@ -213,7 +219,7 @@ fn a_ballast_is_made_where_there_is_room_for_it() {
 }
 
 /// A disk that is not mounted leaves an empty directory where the data was, and the node cannot tell it from
-/// that of a new node.
+/// that of a new node. It can be the store's own directory that is empty, below that of the data.
 #[test]
 fn a_node_warns_each_time_that_it_founds_a_store() {
     let mut node = Node::new();
@@ -236,6 +242,16 @@ fn a_node_warns_each_time_that_it_founds_a_store() {
     node.run_until(OPENED);
     let log = node.log();
     assert_eq!(log.matches("founds a new one there").count(), 2, "{log}");
+    node.kill();
+    let (engine, kept) = (node.at("data/engine"), node.at("engine"));
+    RealEnv::run(|env| async move {
+        env.fs().rename(&engine, &kept).await?;
+        env.fs().create_dir_all(&engine).await
+    })
+    .expect("moved away");
+    node.run_until(OPENED);
+    let log = node.log();
+    assert_eq!(log.matches("founds a new one there").count(), 3, "{log}");
 }
 
 /// Its operator has deleted it to get the room, so the next start must not take the room again.

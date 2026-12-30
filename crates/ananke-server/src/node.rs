@@ -10,7 +10,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use ananke_env::{Environment, File, FileSystem, Lock, OpenOptions, RealEnv, Rng, Watch};
-use ananke_env::{say, start_log, system_number};
+use ananke_env::{error_while, say, start_log, system_number};
+use ananke_raft::format::{FORMAT_FILE, FORMAT_TMP};
 use ananke_shard::server::{self, AnotherCluster, NoAddress};
 use bytes::Bytes;
 use tracing::Level;
@@ -196,12 +197,13 @@ async fn take(env: &RealEnv, file: &NodeFile) -> Result<(Lock, bool), Ended> {
         );
         return Err((Exit::DiskFull, reason));
     }
-    let founds = !holds(&file.settings.engine_dir());
+    let engine = file.settings.engine_dir();
+    let first = !holds(&engine);
     let path = data.join("ballast");
     let size = file.ballast_mib << 20;
     // Whoever has deleted it needs the room for longer than until the next start. An empty file asks for it
     // again, and so does one that was not finished.
-    if !founds && !holds(&path) {
+    if !first && !holds(&path) {
         if size > 0 {
             let text = format!(
                 "there is no ballast, and the node makes none again by itself. To have one, make an empty \
@@ -211,8 +213,15 @@ async fn take(env: &RealEnv, file: &NodeFile) -> Result<(Lock, bool), Ended> {
         }
     } else {
         let made = ballast(env, &path, size, free - least).await;
-        made.map_err(unusable)?;
+        made.map_err(|error| unusable(error_while("ballast", error)))?;
     }
+    // The server founds one in an empty directory too, and in one that has nothing but the format.
+    let founds = first || {
+        let held = env.fs().read_dir(&engine).await;
+        let held = held.map_err(|error| unusable(error_while("engine", error)))?;
+        let format = [FORMAT_FILE, FORMAT_TMP].map(Path::new);
+        held.iter().all(|name| format.contains(&name.as_path()))
+    };
     Ok((lock, founds))
 }
 
@@ -251,7 +260,7 @@ async fn ballast(env: &RealEnv, path: &Path, size: u64, room: u64) -> io::Result
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::{copy_of, error_while};
+    use ananke_env::copy_of;
 
     use super::*;
 
