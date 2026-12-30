@@ -11,6 +11,7 @@ use ananke_env::{Clock, Environment, RealEnv, Rng};
 use ananke_raft::apply::Command as Asked;
 use support::{
     KEYS, OPENED, Running, WAITS, ask, heard, holds, moves, read, runs, start, typed, types, wait,
+    write,
 };
 use three::{Ground, Node, three};
 
@@ -110,8 +111,9 @@ impl Three {
         three
     }
 
-    /// The number of the one cluster of which all three are members, each with a server, once they are.
-    fn is_one_cluster(&self, name: &str) -> u64 {
+    /// The number of the one cluster of which all three are members, each with a server, once they are. None
+    /// was ever a member of another one, but for `gone`, whose only member has lost its disk.
+    fn is_one_cluster(&self, name: &str, gone: Option<u64>) -> u64 {
         for (at, node) in self.nodes.iter().enumerate() {
             let what = format!("{name}: node {} is a member and has a server", at + 1);
             wait(&what, || node.is_member() && node.says().contains(OPENED));
@@ -129,8 +131,8 @@ impl Three {
         let logs = self.nodes.iter().map(Node::log).collect::<String>();
         let of = logs.split(member).skip(1);
         let of: BTreeSet<&str> = of.filter_map(|rest| rest.split(' ').next()).collect();
-        let only = BTreeSet::from([cluster.to_string()]);
-        let only = only.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        let only: Vec<String> = gone.iter().chain([&cluster]).map(u64::to_string).collect();
+        let only: BTreeSet<&str> = only.iter().map(String::as_str).collect();
         assert_eq!(of, only, "{name}: a node was a member of another cluster");
         cluster
     }
@@ -234,7 +236,7 @@ impl Disturbed {
         match code {
             Some(0) => self.said = Some(said),
             Some(1 | 3) if self.orders == 1 => {
-                self.order = Some(types(&self.three.nodes[0].dir, &["--patience", "50"]));
+                self.order = Some(types(&self.three.nodes[0].dir, &["--patience", "40"]));
                 self.orders = 2;
             }
             _ => panic!(
@@ -248,7 +250,7 @@ impl Disturbed {
     /// The founding has ended with one cluster, and it is the one that the command has named.
     fn is_founded(self) -> usize {
         let name = format!("{} after {:?}", self.name, self.kills);
-        let cluster = self.three.is_one_cluster(&name);
+        let cluster = self.three.is_one_cluster(&name, None);
         let said = self.said.expect("a command that ended");
         let names = format!("of cluster {cluster} already");
         let founded = format!("cluster {cluster} is founded");
@@ -293,17 +295,38 @@ fn a_cluster_is_founded_whatever_is_killed() {
     println!("{again} of {FOUNDINGS} foundings of {SEED}={seed} needed a second command");
 }
 
-/// Three nodes that found a cluster, up to where node 3 can write no file of more than `blocks` times 512
-/// bytes and ends, as at any error of its disk. The command that began it has ended too.
-fn cut_off(blocks: u32) -> Three {
+/// Three nodes that found a cluster, up to where node 3 cannot write a byte of `NODE` and ends, as at any error
+/// of its disk. So no node has the list. The command that began it has ended too.
+fn without_the_list() -> Three {
     let three = Three::new(&[1, 2]);
     let _order = types(&three.nodes[0].dir, &["--patience", "50"]);
-    let line = format!("trap '' XFSZ; ulimit -f {blocks}; exec \"$0\" node --config \"$1\"");
-    let (code, said) = runs(&three.nodes[2].dir, &line);
+    let line = "trap '' XFSZ; ulimit -f 0; exec \"$0\" node --config \"$1\"";
+    let (code, said) = runs(&three.nodes[2].dir, line);
     assert_eq!(code, Some(21), "{said}");
     assert!(said.contains("File too large"), "{said}");
-    println!("{blocks} blocks: {}", said.lines().last().unwrap_or(""));
+    assert!(three.nodes[2].stands("node ").is_empty(), "node 3 has NODE");
+    let node = &three.nodes[1];
+    wait("node 2 joins", || node.stands("state ") == ["joining init"]);
+    assert!(three.nodes[0].list().len() < 3, "node 1 has the list");
     three
+}
+
+/// Three nodes that found a cluster, up to where nodes 1 and 2 have the list. Node 3 is killed before it has
+/// it, so nobody is a member.
+fn with_the_list() -> Three {
+    for _ in 0..5 {
+        let mut three = Three::new(&[1, 2, 3]);
+        let _order = types(&three.nodes[0].dir, &["--patience", "50"]);
+        wait("node 1 has the list", || three.nodes[0].list().len() == 3);
+        three.nodes[2].running = None;
+        if three.nodes[2].list().len() < 3 {
+            for node in &three.nodes[..2] {
+                wait("two nodes have the list", || node.has_only_the_list());
+            }
+            return three;
+        }
+    }
+    panic!("node 3 had the list each time");
 }
 
 /// The words with which `init` says that node `node` has the list of `cluster` from a lost disk.
@@ -315,8 +338,9 @@ fn held(node: u64, cluster: u64) -> [String; 2] {
 }
 
 /// Node 1 has an empty disk, and the others have the list of `cluster` from it. Its `init` says so and founds
-/// nothing, also with a wrong number. With the right one it founds another cluster.
-fn is_given_up(three: &Three, node: u64, cluster: u64) {
+/// nothing, also with a wrong number. With the right one it founds another cluster. `gone` is `cluster` where
+/// node 1 was a member of it.
+fn is_given_up(three: &Three, node: u64, cluster: u64, gone: Option<u64>) {
     let first = &three.nodes[0];
     let words = held(node, cluster);
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -328,44 +352,35 @@ fn is_given_up(three: &Three, node: u64, cluster: u64) {
     }
     let right = cluster.to_string();
     first.init(&["--give-up", &right], 0, &["is founded"]);
-    let another = three.is_one_cluster("given up");
+    let another = three.is_one_cluster("given up", gone);
     assert_ne!(another, cluster, "the cluster that was given up");
 }
 
-/// Node 3 has no room for `NODE`, so no node has the list. With an empty disk at node 1 or at node 2 one more
-/// `init` founds a cluster.
+/// No node has the list when node 1 or node 2 loses its disk. One more `init` founds a cluster then.
 #[test]
 fn a_disk_lost_before_the_list_costs_one_more_order() {
     for lost in [1, 2] {
-        let mut three = cut_off(0);
-        let node = &three.nodes[1];
-        wait("node 2 joins", || node.stands("state ") == ["joining init"]);
-        let one = three.nodes[0].list().len();
-        assert!(one < 3, "node 1 has the list: {one}");
-        assert!(holds(&three.nodes[2].dir.join("data")).len() == 1);
+        let mut three = without_the_list();
         three.nodes[lost - 1].loses_its_disk();
         three.nodes[2].starts(WAITS);
         three.nodes[0].init(&[], 0, &["is founded"]);
-        three.is_one_cluster(&format!("without the disk of node {lost}"));
+        three.is_one_cluster(&format!("without the disk of node {lost}"), None);
     }
 }
 
-/// Node 3 has room for `NODE` and none for an engine, so nodes 1 and 2 have the list and are no members.
+/// Nodes 1 and 2 have the list and are no members when one of them loses its disk.
 #[test]
 fn a_disk_lost_with_the_list_says_how_to_go_on() {
     for lost in [1, 2] {
-        let mut three = cut_off(1);
-        for node in &three.nodes[..2] {
-            wait("two nodes have the list", || node.has_only_the_list());
-        }
+        let mut three = with_the_list();
         let cluster = three.nodes[0].cluster();
         three.nodes[lost - 1].loses_its_disk();
         three.nodes[2].starts("starts on");
         if lost == 1 {
-            is_given_up(&three, 2, cluster);
+            is_given_up(&three, 2, cluster, None);
         } else {
             three.nodes[0].init(&[], 0, &["is founded"]);
-            let another = three.is_one_cluster("without the disk of node 2");
+            let another = three.is_one_cluster("without the disk of node 2", None);
             assert_ne!(another, cluster, "a list with a disk that is gone");
         }
     }
@@ -395,7 +410,7 @@ fn a_disk_lost_at_a_first_member_says_how_to_go_on() {
     three.nodes[0].loses_its_disk();
     three.nodes[1].starts("starts on");
     three.nodes[2].starts("starts on");
-    is_given_up(&three, 2, cluster);
+    is_given_up(&three, 2, cluster, Some(cluster));
 
     let mut three = a_first_member();
     let cluster = three.nodes[0].cluster();
@@ -436,8 +451,43 @@ fn stays(three: &Three, lost: usize, code: i32, cluster: u64, says: &str) {
 fn a_cluster_with_a_member_is_not_given_up() {
     let mut three = Three::new(&[1, 2, 3]);
     three.nodes[0].init(&[], 0, &["is founded"]);
-    let cluster = three.is_one_cluster("founded");
+    let cluster = three.is_one_cluster("founded", None);
+    // The node that runs says what it is, also to the file of another cluster at its address.
+    let file = three.nodes[0].dir.join("node.toml");
+    let own = read(&file);
+    write(&file, own.replace("\n3 = ", "\n4 = "));
+    let already = format!("node 1 was a member of cluster {cluster} already, and nothing was done");
+    three.nodes[0].init(&[], 0, &[&already]);
+    write(&file, own);
     three.nodes[0].loses_its_disk();
     let says = "belongs to cluster {}, so no other one is founded with it";
     stays(&three, 0, 1, cluster, says);
+}
+
+/// The disk of node 2, which has the list, is mounted at node 1. `init` there says that it belongs to that
+/// founding and may have the wrong file, and founds nothing.
+#[test]
+fn init_on_the_disk_of_another_node_founds_nothing() {
+    let mut three = with_the_list();
+    let cluster = three.nodes[0].cluster();
+    three.nodes[0].running = None;
+    three.nodes[1].running = None;
+    let data = |at: usize| three.nodes[at].dir.join("data");
+    let (first, second) = (data(0), data(1));
+    moves(&first, &three.nodes[0].dir.join("kept"), false);
+    moves(&second, &first, true);
+    let before = holds(&first);
+    three.nodes[0].starts("starts on");
+    three.nodes[1].starts(WAITS);
+    three.nodes[2].starts("starts on");
+    let says = format!(
+        "the disk of node 1 at {} belongs to cluster {cluster}, which another node has begun to found",
+        first.display()
+    );
+    three.nodes[0].init(&[], 1, &[&says, "may be the wrong file"]);
+    assert_eq!(
+        holds(&first),
+        before,
+        "init has changed another node's disk"
+    );
 }
