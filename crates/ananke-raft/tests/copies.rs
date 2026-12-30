@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ananke_raft::core::{
     ENTRY_COST, Input, Output, Raft, RaftConfig, Role, STREAM_ROOM, SnapshotAction, Variant,
 };
-use ananke_raft::types::{Configuration, Index, ServerId, Term};
+use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use bytes::Bytes;
 
 /// How many entries a log may hold before it is cut.
@@ -42,11 +42,15 @@ fn broken(variant: Variant) -> RaftConfig {
     }
 }
 
-/// Three servers and their host.
+/// The servers of one group and their host.
 struct Group {
     servers: BTreeMap<u64, Raft>,
     /// The servers that hear nothing and are not heard.
     silent: BTreeSet<u64>,
+    /// A server that hears every message this many ticks after it was sent.
+    late: Option<(u64, u64)>,
+    under_way: VecDeque<(u64, Input)>,
+    now: u64,
     /// How many of the next takes fail.
     failing: usize,
     /// Whether a stream waits until [`Group::end_streams`].
@@ -54,32 +58,49 @@ struct Group {
     /// The takes asked for, and the copies made: whose, and at which index.
     asked: usize,
     copies: Vec<(u64, Index)>,
+    /// What each server has on disk beside its log: its last record, and the copy under it, if that
+    /// record is a take's. A node keeps no copy whose record was replaced.
+    records: BTreeMap<u64, (Index, Term)>,
+    on_disk: BTreeMap<u64, Index>,
     /// The streams under way: from whom, to whom, and of which copy.
     streams: Vec<(u64, ServerId, Index, Term)>,
     /// The copies that a follower has installed.
     installs: Vec<(u64, Index)>,
     /// The most that the log of any server has held, in entries and in bytes.
     most: (u64, u64),
+    /// What the log of each server held at the end of each tick, in bytes.
+    held: BTreeMap<u64, Vec<u64>>,
 }
 
 impl Group {
-    /// The group, with server 1 as its leader.
+    /// Three servers, with server 1 as their leader.
     fn new(config: &RaftConfig) -> Self {
-        let voters = Configuration::of(&[1, 2, 3].map(ServerId));
+        Self::of(3, config)
+    }
+
+    /// `servers` of them, with server 1 as their leader.
+    fn of(servers: u64, config: &RaftConfig) -> Self {
+        let voters = Configuration::of(&(1..=servers).map(ServerId).collect::<Vec<_>>());
         let core = |id| Raft::new(ServerId(id), voters.clone(), config.clone(), 40 + id);
         let mut group = Self {
-            servers: (1..=3).map(|id| (id, core(id))).collect(),
+            servers: (1..=servers).map(|id| (id, core(id))).collect(),
             silent: BTreeSet::new(),
+            late: None,
+            under_way: VecDeque::new(),
+            now: 0,
             failing: 0,
             slow: false,
             asked: 0,
             copies: Vec::new(),
+            records: BTreeMap::new(),
+            on_disk: BTreeMap::new(),
             streams: Vec::new(),
             installs: Vec::new(),
             most: (0, 0),
+            held: BTreeMap::new(),
         };
         // The promise that a server keeps from its start holds nobody back after this (D-215).
-        for id in [2, 3] {
+        for id in 2..=servers {
             for _ in 0..10 {
                 group.step(id, Input::Tick);
             }
@@ -102,30 +123,21 @@ impl Group {
     /// Steps `id`, and then everything that follows from it.
     fn step(&mut self, id: u64, input: Input) {
         let mut todo = VecDeque::from([(id, input)]);
+        // What the caller gives has come, also at a server that is late.
+        let mut has_come = true;
         while let Some((id, input)) = todo.pop_front() {
-            let unheard = self.silent.contains(&id) && matches!(input, Input::Message { .. });
-            if unheard {
+            let message = matches!(input, Input::Message { .. });
+            let has_come = std::mem::take(&mut has_come);
+            if message && self.silent.contains(&id) {
                 continue;
             }
-            let core = self.servers.get_mut(&id).unwrap();
-            let outputs = core.step(input);
-            self.most.0 = self.most.0.max(core.log().len() as u64);
-            self.most.1 = self.most.1.max(core.log_bytes());
-            let counted: u64 = core
-                .log()
-                .iter()
-                .map(|entry| match &entry.payload {
-                    ananke_raft::types::Payload::Command(command) => {
-                        ENTRY_COST + command.len() as u64
-                    }
-                    _ => ENTRY_COST,
-                })
-                .sum();
-            assert_eq!(
-                core.log_bytes(),
-                counted,
-                "server {id} knows what its log holds"
-            );
+            let late = self.late.filter(|&(late, _)| late == id && message);
+            if let Some((_, ticks)) = late.filter(|_| !has_come) {
+                self.under_way.push_back((self.now + ticks, input));
+                continue;
+            }
+            let outputs = self.hears(id, input);
+            let core = &self.servers[&id];
             if core.commit() > core.applied() {
                 todo.push_front((id, Input::Applied(core.commit())));
             }
@@ -149,6 +161,18 @@ impl Group {
         }
     }
 
+    /// Steps the core of `id`, and looks at its log.
+    fn hears(&mut self, id: u64, input: Input) -> Vec<Output> {
+        let core = self.servers.get_mut(&id).unwrap();
+        let outputs = core.step(input);
+        self.most.0 = self.most.0.max(core.log().len() as u64);
+        self.most.1 = self.most.1.max(core.log_bytes());
+        let counted: u64 = core.log().iter().map(weight).sum();
+        let says = "a server knows what its log holds";
+        assert_eq!(core.log_bytes(), counted, "{says}: {id}");
+        outputs
+    }
+
     /// What the host of `id` does for its core, and the answer.
     fn does(&mut self, id: u64, action: SnapshotAction) -> Option<Input> {
         let core = &self.servers[&id];
@@ -157,7 +181,11 @@ impl Group {
             .term_at(index)
             .expect("the log holds what was applied last");
         match action {
-            SnapshotAction::Record => Some(Input::SnapshotRecorded { index, term }),
+            SnapshotAction::Record => {
+                self.records.insert(id, (index, term));
+                self.on_disk.remove(&id);
+                Some(Input::SnapshotRecorded { index, term })
+            }
             SnapshotAction::Take => {
                 self.asked += 1;
                 if self.failing > 0 {
@@ -166,10 +194,12 @@ impl Group {
                     return Some(Input::SnapshotFailed { to, retake });
                 }
                 self.copies.push((id, index));
+                self.records.insert(id, (index, term));
+                self.on_disk.insert(id, index);
                 Some(Input::SnapshotTaken { index, term })
             }
             SnapshotAction::Install { to, index, term } => {
-                if !self.copies.contains(&(id, index)) {
+                if self.on_disk.get(&id) != Some(&index) {
                     let retake = true;
                     return Some(Input::SnapshotFailed { to, retake });
                 }
@@ -195,6 +225,7 @@ impl Group {
             to, voters, config, seed, term, None, index, term, None, log, false,
         );
         self.servers.insert(to.0, core);
+        self.records.insert(to.0, (index, term));
         self.installs.push((to.0, index));
         let incarnation = 0;
         Input::SnapshotInstalled {
@@ -202,6 +233,28 @@ impl Group {
             index,
             incarnation,
         }
+    }
+
+    /// Starts `id` again from what is on its disk. A store that opens drops the entries that its
+    /// last record stands for.
+    fn restart(&mut self, id: u64) {
+        let old = &self.servers[&id];
+        let (index, term) = self.records.get(&id).copied().unwrap_or((0, 0));
+        let behind = old.log().iter().filter(|entry| entry.index > index);
+        let core = Raft::restore_compacted(
+            ServerId(id),
+            old.membership().clone(),
+            old.config().clone(),
+            70 + id,
+            old.term(),
+            old.vote(),
+            index,
+            term,
+            None,
+            behind.cloned().collect(),
+            false,
+        );
+        self.servers.insert(id, core);
     }
 
     /// Ends the streams that were held back.
@@ -224,16 +277,69 @@ impl Group {
     }
 
     fn ticks(&mut self, ticks: u64) {
+        let ids: Vec<u64> = self.servers.keys().copied().collect();
         for _ in 0..ticks {
-            for id in 1..=3 {
+            self.now += 1;
+            while self
+                .under_way
+                .front()
+                .is_some_and(|&(at, _)| at <= self.now)
+            {
+                let (_, message) = self.under_way.pop_front().unwrap();
+                let (late, _) = self.late.expect("only a late server's messages wait");
+                self.step(late, message);
+            }
+            for &id in &ids {
                 self.step(id, Input::Tick);
+                let held = self.servers[&id].log_bytes();
+                self.held.entry(id).or_default().push(held);
             }
         }
     }
 
     fn all_have(&self, leader: u64) -> bool {
+        self.have(&self.servers.keys().copied().collect::<Vec<_>>(), leader)
+    }
+
+    /// Whether these servers have all that `leader` has.
+    fn have(&self, servers: &[u64], leader: u64) -> bool {
         let last = self.servers[&leader].last_index();
-        self.servers.values().all(|core| core.last_index() == last)
+        servers
+            .iter()
+            .all(|id| self.servers[id].last_index() == last)
+    }
+
+    /// How many ticks it takes until all have what `leader` has, `most` at most.
+    fn ticks_until_all_have(&mut self, leader: u64, most: u64) -> Option<u64> {
+        (0..=most).find(|&ticks| {
+            if ticks > 0 {
+                self.ticks(1);
+            }
+            self.all_have(leader)
+        })
+    }
+
+    /// Lets 1 fall silent and 2 lead the servers that hear, which are 2 and 3.
+    fn two_leads_three(&mut self) {
+        self.silent.insert(1);
+        self.silent.remove(&3);
+        for _ in 0..200 {
+            if self.servers[&2].role() == Role::Leader {
+                break;
+            }
+            self.step(2, Input::Tick);
+            self.step(3, Input::Tick);
+        }
+        assert_eq!(self.servers[&2].role(), Role::Leader);
+        self.ticks(10);
+    }
+}
+
+/// What an entry counts for, by the text of [`RaftConfig::log_bytes`].
+fn weight(entry: &Entry) -> u64 {
+    match &entry.payload {
+        Payload::Command(command) => ENTRY_COST + command.len() as u64,
+        Payload::Noop | Payload::Config(_) => ENTRY_COST,
     }
 }
 
@@ -265,14 +371,18 @@ fn a_follower_that_was_away_gets_a_copy_when_it_answers() {
         group.writes(1, 40, 8);
         group.silent.insert(3);
         group.writes(1, 1_000, 8);
-        let (while_away, at) = (group.copies.len(), group.servers[&1].applied());
+        let (while_away, at) = (group.asked, group.servers[&1].applied());
         group.silent.remove(&3);
-        group.ticks(10);
+        let took = group.ticks_until_all_have(1, 100);
         group.writes(1, 8, 8);
-        (while_away, at, group)
+        (while_away, at, took, group)
     };
-    let (while_away, at, group) = run(&on());
-    assert_eq!(while_away, 0);
+    let (while_away, at, took, group) = run(&on());
+    assert_eq!(while_away, 0, "nobody asked for a copy");
+    // It answers the next heartbeat, and here a take and a stream need no time.
+    let heartbeat = on().heartbeat_ticks;
+    let took = took.expect("it comes back");
+    assert!(took <= heartbeat, "it took {took} ticks");
     assert_eq!(
         group.copies,
         [(1, at)],
@@ -281,12 +391,81 @@ fn a_follower_that_was_away_gets_a_copy_when_it_answers() {
     assert_eq!(group.installs, [(3, at)]);
     assert!(group.all_have(1));
 
-    let (while_away, _, group) = run(&broken(Variant::CutsAndHasNothingToSend));
-    assert_eq!((while_away, group.copies.len()), (0, 0));
+    let (while_away, _, took, group) = run(&broken(Variant::CutsAndHasNothingToSend));
+    assert_eq!((while_away, took, group.asked), (0, None, 0));
     assert!(!group.all_have(1), "nobody can send server 3 what it lacks");
 
-    let (while_away, _, _) = run(&off());
+    let (while_away, _, _, _) = run(&off());
     assert!(while_away >= 40, "{while_away} copies without the setting");
+}
+
+/// Two followers that were away get the same copy.
+#[test]
+fn one_copy_serves_every_follower_that_waits() {
+    let mut group = Group::of(5, &on());
+    group.silent.extend([4, 5]);
+    group.writes(1, 200, 8);
+    assert_eq!(group.asked, 0);
+    let at = group.servers[&1].applied();
+    group.silent.clear();
+    group.ticks(10);
+    assert_eq!(group.copies, [(1, at)]);
+    group.installs.sort_unstable();
+    assert_eq!(group.installs, [(4, at), (5, at)]);
+    assert!(group.all_have(1));
+}
+
+/// A follower whose answers come late lacks more than the bound at every moment. The leader cuts its
+/// log to what this follower has, and copies nothing. Without the setting it cuts to its last
+/// snapshot or not at all, and by the time the follower has that one there is a later one: the log
+/// keeps everything.
+#[test]
+fn a_follower_that_is_always_a_little_behind_does_not_keep_the_log() {
+    let run = |config: &RaftConfig| {
+        let mut group = Group::new(config);
+        group.late = Some((3, 8));
+        group.writes(1, 1_000, 8);
+        let behind = group.servers[&1].last_index() - group.servers[&3].last_index();
+        assert!(behind > THRESHOLD, "server 3 lacks {behind} entries");
+        println!(
+            "server 3 lacks {behind} entries, a log held {} at most, {} copies",
+            group.most.0,
+            group.copies.len()
+        );
+        (group.most.0, group.copies.len(), group)
+    };
+    let (most, copies, mut group) = run(&on());
+    assert!(most <= STREAM_ROOM * THRESHOLD, "a log held {most} entries");
+    assert_eq!(copies, 0);
+    group.ticks(20);
+    assert!(group.all_have(1));
+    let (most, _, _) = run(&off());
+    assert!(most > 900, "a log held {most} entries without the setting");
+}
+
+/// A server that starts again has a record on disk and no copy that it knows of. When it leads, and
+/// a follower needs a copy, it takes one.
+#[test]
+fn a_leader_with_a_record_alone_takes_a_copy_when_it_is_needed() {
+    let run = |config: &RaftConfig| {
+        let mut group = Group::new(config);
+        group.silent.insert(3);
+        group.writes(1, 200, 8);
+        assert!(group.records.contains_key(&2) && !group.on_disk.contains_key(&2));
+        group.restart(2);
+        group.ticks(2);
+        assert_eq!(group.asked, 0);
+        group.two_leads_three();
+        group
+    };
+    let group = run(&on());
+    assert!(group.have(&[3], 2));
+    let [(2, at)] = group.copies[..] else {
+        panic!("the copies are {:?}", group.copies);
+    };
+    assert_eq!(group.installs, [(3, at)]);
+    let group = run(&broken(Variant::CutsAndHasNothingToSend));
+    assert!(!group.have(&[3], 2));
 }
 
 /// A take that cannot be made is asked for again when the follower answers next, until one is made.
@@ -345,24 +524,8 @@ fn a_new_leader_has_the_entries_that_another_lacks() {
         group.copies.clear();
         group.silent.insert(3);
         group.writes(1, 4, 8);
-        group.silent.insert(1);
-        group.silent.remove(&3);
-        for _ in 0..200 {
-            if group.servers[&2].role() == Role::Leader {
-                break;
-            }
-            group.step(2, Input::Tick);
-            group.step(3, Input::Tick);
-        }
-        for _ in 0..10 {
-            group.step(2, Input::Tick);
-            group.step(3, Input::Tick);
-        }
-        assert_eq!(group.servers[&2].role(), Role::Leader);
-        assert_eq!(
-            group.servers[&3].last_index(),
-            group.servers[&2].last_index()
-        );
+        group.two_leads_three();
+        assert!(group.have(&[3], 2));
         group.copies.len()
     };
     let copies = |config: &RaftConfig| (40..80).map(|writes| run(config, writes)).sum::<usize>();
@@ -374,27 +537,45 @@ fn a_new_leader_has_the_entries_that_another_lacks() {
     );
 }
 
-/// With the longest values the log is cut by its bytes. The bound on entries alone lets it grow to
-/// all that is written here, sixteen times as much.
+/// With the longest values the log is cut by its bytes, to one bound while all followers are there
+/// and to four while one is away. The bound on entries alone lets it grow to all that is written
+/// here, sixteen times as much. The test prints what the logs hold on average.
 #[test]
 fn a_log_of_large_values_stays_within_its_bytes() {
-    let run = |log_bytes| {
+    let run = |log_bytes, away: bool| {
         let config = RaftConfig {
             snapshot_threshold: 1_024,
             log_bytes,
             ..on()
         };
         let mut group = Group::new(&config);
+        group.writes(1, 100, LARGE);
+        if away {
+            group.silent.insert(3);
+        }
+        group.held.clear();
         group.writes(1, 1_000, LARGE);
-        assert!(group.all_have(1));
+        assert!(group.have(&[2], 1));
         assert!(group.copies.is_empty());
+        for (id, held) in &group.held {
+            let (least, sum) = (held.iter().min().unwrap(), held.iter().sum::<u64>());
+            println!(
+                "bound {log_bytes}, server 3 away: {away}: the log of server {id} holds {least} \
+                 bytes at least and {} on average",
+                sum / held.len() as u64
+            );
+        }
+        println!("the longest log held {} bytes", group.most.1);
         group.most.1
     };
     let entry = LARGE as u64 + ENTRY_COST;
-    let most = run(LOG_BYTES);
+    let most = run(LOG_BYTES, false);
     // The bound, and the four writes of one tick.
     assert!(most <= LOG_BYTES + 4 * entry, "a log held {most} bytes");
-    let without = run(u64::MAX);
+    let most = run(LOG_BYTES, true);
+    let room = STREAM_ROOM * LOG_BYTES;
+    assert!(most <= room + 4 * entry, "a log held {most} bytes");
+    let without = run(u64::MAX, false);
     assert!(
         without >= 15 * LOG_BYTES,
         "{without} bytes without the bound"
