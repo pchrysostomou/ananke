@@ -54487,13 +54487,19 @@ three disks have to agree on it once, whatever is lost, late or doubled on the w
 - *Over the wire* (`sim/founding.rs`), 20 seeds each, with a tenth of the packets lost, a tenth doubled and each up to 1.5 s late:
   nothing else, a second `init`, a crash, a lost disk, a crash behind the list and behind the first `member`; two machines as
   node 1; two as node 1 and two as node 2. Green on every seed (run 52769443269). On the same seeds `ListAlone` and `MemberFirst`
-  are caught on all 20, `LeavesWithTheList` on 10. LATELIST
-- *An empty disk* (`sim/disks.rs`, the shape of D-305), at a node of the three and at one beyond them, while the cluster runs.
-  DISKS
+  are caught on all 20, `LeavesWithTheList` on 10. Where the first member is away for 12 seconds and
+  another machine is node 1 too, the others stay with it on all 20; with `MemberBeforeAllHaveTheList` one of them leaves on 2
+  (run 52772148251).
+- *An empty disk* (`sim/disks.rs`, the shape of D-305), at a node of the three and at one beyond them, while the cluster runs
+  (run 52774071212, 20 seeds each). The right node waits and takes no step in any range, no range elects on its word, and every
+  check of the sweep holds. On its own disk it votes, in 120 and in 20 ranges. Today's node loses an acknowledged write on 20 and on 9
+  of the same seeds, and a node that takes a blank disk for a new node's (`BlankFounds`) is caught on all.
+- *What the checks see.* A packet with a head was no message to the sweep's checks (`messages_of`), so the check of the timers failed
+  on 10 of 20 seeds for a node on its own disk (run 52772856284), and any other check that reads messages would have seen none. Now
+  they read behind the head. They still count a packet that the receiver drops for its head as one that arrived.
 - *The wire's rules*, each with a plant that is red at its own words beside the green library (run 52772148251): a list shown before
   the engine is whole, an order that a member does not answer, an answer without an open question, a client's packet that a waiting
   node takes, a node beyond the three that joins the founding.
-- DIGESTS
 
 **Not shown, and not so.**
 - *Two numbers doubled, and a wrong word.* `--give-up` says that the disk of a first node is gone for good. If two machines run as
