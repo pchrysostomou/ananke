@@ -1033,6 +1033,14 @@ whose recovery lost writes never starts its flusher, and one the store refused i
 quiesced, so no flush, manifest switch or deleted log segment can make the lost store
 look whole to the next start (D-044).
 
+Nothing else is lost state (D-304). What the store and its engine recognise has a type of its own in the error: a
+hole as above, a file that is not there though a manifest or the marker says that it must be, bytes that are not what
+was written, a mark of a loss. Every other error of a start is one of the disk or of the process, and leaves open what
+the store holds. It ends the start: the server traces `RaftServerFailed` and stops, and the next start opens the store.
+Two things alone does a start go on without, the sweep of old checkpoint versions (D-043) and the removal of the
+staged files behind an adoption (D-293). Where a first start cannot write its marker, it takes the file away again, since
+one that is cut short would read as a loss; a mark that was there before is never removed.
+
 The start runs its checks in this order (D-059, D-060): the format record, read
 before anything writes; a fresh directory's record; the adoption, with the staged
 install's own format checked before its first write; the heal of a record with one
@@ -1402,6 +1410,7 @@ no known-buggy variant: its crash test,
 | `ApplyFailsAlone` | an apply that fails ends the server with that error, by a word to the `raft` task (D-294); the variant traces it, ends the `apply` task alone and goes on, as the server did before. It is a rule of the loop, and the core ignores the variant. A node with ranges has the same rule under `NodeVariant::ApplyFailsAlone` | directed runs, `crates/ananke-raft/tests/node.rs` and `crates/ananke-shard/src/server/stop_tests.rs`: the server leads on and nobody else does, and after a refused read of an apply commands are without an answer on every seed | one refused write or read of an apply on the leader's disk |
 | `SocketEndsUnsaid` | an error of the socket ends the server with that error (D-294); the variant's `run` returns `Ok(())`, as though somebody had asked it to end, as both servers did before. The core ignores the variant | the same runs: `run` returns no error on every seed | a leader whose socket ends |
 | `ReplacedEngineWorksOn` | the engine of a store that an install replaces ends its work before the adoption (§1, D-303, #463); the variant lets it go on in the directory of the new store, as the server of one group did before. It is a rule of the loop, and the core ignores the variant. A node with ranges installs into the engine that it has, and replaces none | directed runs, `crates/ananke-raft/tests/retaken.rs`: the next open refuses the installed store, or `run` ends on a sound disk; and where one operation of the old engine takes long, the installed store lacks what was acknowledged behind it, or the store from before the install is in force, and nothing says so. The engine of a refused store does the same harm. No sweep sees the variant: in none of them is an engine at work at an install (D-303) | a follower whose engine flushes or merges tables when its install is made; for the two silent cases one operation of the disk that takes longer than the others; for a refused store one that the open has written to before it refuses |
+| `FailedOpenIsLoss` | §3: only what the store or its engine recognises is lost state, and every other error ends the start (D-304, #467); the variant takes each error of the open for the loss of the store, and leaves a first marker that is cut short, as both servers did before. It is a rule of the start, and the core ignores the variant | directed runs that refuse each operation of a start once, `crates/ananke-raft/tests/failed_open.rs` and `crates/ananke-shard/src/server/failed_open_tests.rs`: the store is marked lost and refused at the next start too, a node with ranges goes on with an empty engine, and three servers that each meet one refused read lose every write that was acknowledged. No sweep sees the variant, since none refuses an operation of a start (D-304) | a store with tables and a log, and one operation of its open that the disk refuses |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's
