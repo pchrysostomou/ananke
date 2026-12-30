@@ -1,5 +1,6 @@
 //! The making and the removal of a joining node's engine, cut at every operation of the disk. The
-//! next start goes on by itself, and an engine of another store is never touched.
+//! next start goes on by itself, and an engine of another store is never touched. A member's disk
+//! that is not mounted is waited for, and found when it comes.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -13,6 +14,7 @@ use ananke_raft::store::{joining_mark, mark_store_lost};
 use super::super::{Configured, Order, Run};
 use super::*;
 
+const DATA: &str = "/data";
 const ENGINE: &str = "/data/engine";
 const STORE: u64 = 0x91ab_03c2_d4e5_f607;
 const OTHER: u64 = 0x77e0_a1b2_c3d4_e5f6;
@@ -79,18 +81,50 @@ fn machine(seed: u64) -> (Sim, NodeId) {
     (sim, node)
 }
 
-/// Starts the node and gives it ten seconds. How it ended, or `None` where it waits.
-fn start(sim: &mut Sim, node: NodeId, variant: Variant, refuse: Option<u64>) -> Option<Began> {
+/// A machine whose node is a member: its engine is whole, and `NODE` says so.
+fn member(seed: u64) -> (Sim, NodeId) {
+    let mut sim = Sim::new(SimConfig::new(seed));
+    let node = sim.add_node();
+    on(&mut sim, node, |env| async move {
+        let disk = disk(&env, Variant::Correct);
+        disk.make_engine(STORE).await.unwrap();
+        let mut member = joining(STORE);
+        member.standing = Standing::Member;
+        disk.write(None, &member).await.unwrap();
+    });
+    (sim, node)
+}
+
+/// Takes the node's disk away with a loss of power. What the next start has is the empty directory
+/// that the disk was mounted over.
+fn away(sim: &mut Sim, node: NodeId) -> ananke_env::sim::Disk {
+    sim.crash(node);
+    let own = sim.take_disk(node);
+    sim.restart(node);
+    on(sim, node, |env| async move {
+        env.fs().create_dir_all(Path::new(DATA)).await.unwrap();
+    });
+    own
+}
+
+/// Starts the node. How the start ended is there once it has, and `None` while it waits.
+fn begins(sim: &mut Sim, node: NodeId, variant: Variant) -> Arc<Mutex<Option<Began>>> {
     let env = sim.env(node);
-    if let Some(skip) = refuse {
-        env.fs().refuse_after(skip, KIND);
-    }
     let ended = Arc::new(Mutex::new(None));
     let result = ended.clone();
     env.clone().spawn("start", async move {
         let began = disk(&env, variant).begin(&mut state(variant)).await;
         *result.lock().unwrap() = Some(began);
     });
+    ended
+}
+
+/// Starts the node and gives it ten seconds. How it ended, or `None` where it waits.
+fn start(sim: &mut Sim, node: NodeId, variant: Variant, refuse: Option<u64>) -> Option<Began> {
+    if let Some(skip) = refuse {
+        sim.env(node).fs().refuse_after(skip, KIND);
+    }
+    let ended = begins(sim, node, variant);
     sim.run_for(Duration::from_secs(10));
     ended.lock().unwrap().take()
 }
@@ -294,5 +328,74 @@ fn a_written_file_outlives_a_loss_of_power() {
             disk(&env, Variant::Correct).node().await.unwrap()
         });
         assert_eq!(left, Some(Read::Whole(joining(STORE))), "seed {seed}");
+    }
+}
+
+/// A member's disk is not mounted at one start. The node waits at the empty directory and leaves
+/// it empty, where one that takes itself for new founds. At the next start its disk is back, and it
+/// runs with its own store: `NODE` has counted the two starts that it was there for.
+#[test]
+fn a_member_whose_disk_is_away_for_one_start_waits_and_then_runs_with_its_own_store() {
+    let its_own = Some(Began::Runs(Some(STORE)));
+    for (variant, without) in [
+        (Variant::Correct, None),
+        (Variant::BlankFounds, Some(Began::Runs(None))),
+    ] {
+        let (mut sim, node) = member(30_603);
+        assert_eq!(start(&mut sim, node, variant, None), its_own);
+        let own = away(&mut sim, node);
+        assert_eq!(start(&mut sim, node, variant, None), without, "{variant:?}");
+        if variant == Variant::BlankFounds {
+            continue;
+        }
+        sim.run_for(3 * LOOK);
+        let names = on(&mut sim, node, |env| async move {
+            env.fs().read_dir(Path::new(DATA)).await.unwrap()
+        });
+        assert!(names.is_empty(), "{names:?}");
+        sim.crash(node);
+        sim.put_disk(node, own);
+        sim.restart(node);
+        assert_eq!(start(&mut sim, node, variant, None), its_own);
+        let there = on(&mut sim, node, |env| async move {
+            disk(&env, Variant::Correct).node().await.unwrap()
+        });
+        let Some(Read::Whole(there)) = there else {
+            panic!("{there:?}");
+        };
+        assert_eq!((there.standing, there.run.count), (Standing::Member, 2));
+    }
+}
+
+/// A member's disk is mounted while the node waits for it. The next look finds it, so within a
+/// minute whenever that was, and ends the process: what it looked at is not there any more. The
+/// next start runs with the node's own store. One that takes itself for new has founded by then,
+/// on the empty directory.
+#[test]
+fn a_disk_that_is_mounted_while_the_node_waits_is_found_within_a_minute() {
+    for (after, looks) in [(1, 1), (30, 1), (59, 1), (61, 2), (150, 3)] {
+        for variant in [Variant::Correct, Variant::BlankFounds] {
+            let (mut sim, node) = member(after);
+            let own = away(&mut sim, node);
+            let began = begins(&mut sim, node, variant);
+            sim.run_for(Duration::from_secs(after));
+            if variant == Variant::BlankFounds {
+                assert_eq!(*began.lock().unwrap(), Some(Began::Runs(None)));
+                continue;
+            }
+            assert_eq!(*began.lock().unwrap(), None, "after {after} s");
+            let trace = sim.trace();
+            let waits = trace.iter().filter(|record| {
+                matches!(&record.event, TraceEvent::NodeIs { found, does, .. }
+                    if *found == "blank" && *does == "waits")
+            });
+            assert_eq!(waits.count(), looks, "after {after} s");
+            sim.put_disk(node, own);
+            sim.run_for(LOOK);
+            let found = Some(Began::Ends(End::AnotherDisk));
+            assert_eq!(*began.lock().unwrap(), found, "mounted after {after} s");
+            let next = start(&mut sim, node, variant, None);
+            assert_eq!(next, Some(Began::Runs(Some(STORE))));
+        }
     }
 }
