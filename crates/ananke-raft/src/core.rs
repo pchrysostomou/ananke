@@ -5055,6 +5055,14 @@ impl Raft {
                 return;
             }
             progress.next = hint.max(1).max(progress.matched + 1);
+            // D-301: the hint is the first index of the whole term that conflicts. A log that is cut
+            // often can start behind that index though the follower lacks no more than the last entry.
+            // So it is asked for the entry at the log's start before it is fed a copy. Only one that
+            // has another entry there, or none, can go on by a copy alone.
+            let before = progress.next <= self.snap_index && prev_index > self.snap_index;
+            if self.config.copies_on_demand && before {
+                progress.next = self.snap_index + 1;
+            }
             progress.probe = Some(progress.next - 1);
             progress.inflight.clear();
         }

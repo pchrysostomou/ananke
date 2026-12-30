@@ -1,6 +1,6 @@
 //! A leader copies its range only when a follower needs the copy, and no log outgrows its bounds
-//! (RAFT.md §1, D-301). Cores alone, under a host that does at once what they ask for: it writes the
-//! record, takes the copy, or streams it and lets the follower begin behind it.
+//! (RAFT.md §1, D-301). Cores alone, under a host that does at once what they ask for: it writes
+//! the record, takes the copy, or streams it and lets the follower begin behind it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -368,8 +368,8 @@ fn weight(entry: &Entry) -> u64 {
     }
 }
 
-/// However much is written, a leader whose followers are all there copies nothing, and its log stays
-/// at its bound. The core without the setting copies its range at each threshold.
+/// However much is written, a leader whose followers are all there copies nothing, and its log
+/// stays at its bound. The core without the setting copies its range at each threshold.
 #[test]
 fn a_leader_whose_followers_are_all_there_copies_nothing() {
     let run = |config: &RaftConfig| {
@@ -579,6 +579,63 @@ fn a_new_leader_has_the_entries_that_another_lacks() {
         without >= 4,
         "{without} copies in forty runs without the setting"
     );
+}
+
+/// A server that led has entries at its end that nobody else got, `alone` of them, and all that
+/// its log holds is of one term. So what it answers to the next leader is the start of its own log.
+/// Where the leader's log starts behind that, the leader asks for the entry at the start of its log
+/// before it copies anything. With one entry of its own the server has that one, and goes on by
+/// entries. With a hundred it has another entry there, and gets one copy.
+#[test]
+fn a_server_that_led_goes_on_by_entries_where_its_end_alone_conflicts() {
+    let run = |before: u64, alone: u64, writes: u64| {
+        let mut group = Group::new(&on());
+        group.writes(1, before, 8);
+        // Server 3 lacks the last of these, so it is 2 that leads next.
+        group.silent.insert(3);
+        group.writes(1, 4, 8);
+        group.silent.insert(2);
+        let end = group.servers[&1].last_index();
+        for _ in 0..alone {
+            group.step(1, Input::Propose(Bytes::from_static(b"of nobody else")));
+        }
+        group.silent.clear();
+        group.two_leads_three();
+        let terms = |group: &Group, at| [1, 2].map(|id| group.servers[&id].term_at(at));
+        let [led, leads] = terms(&group, end + 1);
+        assert!(led < leads, "an entry of another term behind {end}");
+        group.writes(2, writes, 8);
+        assert_eq!(group.asked, 0, "nobody that is there needs a copy");
+
+        let (starts, term) = group.servers[&2].snapshot();
+        let led = &group.servers[&1];
+        let reaches_further_back = led.snapshot().0 < starts;
+        let has_that_entry = led.term_at(starts) == Some(term);
+        group.silent.clear();
+        group.ticks(20);
+        assert!(group.all_have(2));
+        let [led, leads] = terms(&group, group.servers[&2].last_index());
+        assert_eq!(led, leads);
+        (
+            reaches_further_back,
+            has_that_entry,
+            group.asked,
+            group.installs.len(),
+        )
+    };
+    let one: Vec<_> = (40..120).map(|before| run(before, 1, 4)).collect();
+    let further = one.iter().filter(|run| run.0 && run.1).count();
+    assert!(further >= 4, "it reaches further back in {further} runs");
+    for (before, run) in (40..).zip(one) {
+        assert_eq!(
+            (run.2, run.3),
+            (0, 0),
+            "a copy for one entry, {before} writes"
+        );
+    }
+    for before in 40..60 {
+        assert_eq!(run(before, 100, 80), (true, false, 1, 1), "{before} writes");
+    }
 }
 
 /// What a log holds is known also where a later leader replaces its end. The host counts it in each
