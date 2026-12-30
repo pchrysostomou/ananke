@@ -614,7 +614,7 @@ fn a_changed_file_moves_no_member_and_stops_no_founding() {
     for (nodes, orders, corrects, swaps, spare, help, least) in [
         (three, 2, true, &[][..], None, Some(Help::Init), 48_000),
         (three, 1, false, any, None, Some(Help::GiveUp), 7_800),
-        (&[1, 1, 2, 3], 1, false, &[(1, 2)], Some(1), None, 7_800),
+        (&[1, 1, 2, 3], 1, false, &[(1, 2)], Some(1), None, 63_000),
     ] {
         let scene = Scene {
             spare,
