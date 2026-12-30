@@ -59,6 +59,8 @@ struct World {
 struct Scene {
     nodes: &'static [u64],
     orders: u8,
+    /// The machine that nobody orders anything.
+    spare: Option<usize>,
     draws: u64,
     wipes: u8,
     /// Which two machines can get each other's number. One of these pairs does, once.
@@ -301,7 +303,8 @@ impl World {
                 continue;
             }
             let mine = store(at, machine.drawn);
-            if machine.is.0 == 1 && machine.orders < scene.orders {
+            let ordered = machine.is.0 == 1 && scene.spare != Some(at);
+            if ordered && machine.orders < scene.orders {
                 let mut world = self.clone();
                 world.machines[at].orders += 1;
                 for give_up in self.words(scene.gives_up) {
@@ -538,6 +541,7 @@ fn scene(nodes: &'static [u64], orders: u8, draws: u64, wipes: u8, variant: Vari
     Scene {
         nodes,
         orders,
+        spare: None,
         draws,
         wipes,
         swaps: &[],
@@ -605,13 +609,15 @@ fn every_founding_has_a_way_on() {
 fn a_changed_file_moves_no_member_and_stops_no_founding() {
     let any = &[(0, 1), (0, 2), (1, 2)][..];
     let three = &[1, 2, 3][..];
-    for (nodes, orders, corrects, swaps, help, least) in [
-        (three, 2, true, &[][..], Some(Help::Init), 48_000),
-        (three, 1, false, any, Some(Help::GiveUp), 7_800),
-        // Of two machines with the number 1, the second one gets node 2's.
-        (&[1, 1, 2, 3], 1, false, &[(1, 2)], None, 14_800),
+    // The last is that of a disk of node 2 in a second machine for node 1. There the first machine for it
+    // can found its cluster meanwhile.
+    for (nodes, orders, corrects, swaps, spare, help, least) in [
+        (three, 2, true, &[][..], None, Some(Help::Init), 48_000),
+        (three, 1, false, any, None, Some(Help::GiveUp), 7_800),
+        (&[1, 1, 2, 3], 1, false, &[(1, 2)], Some(1), None, 7_800),
     ] {
         let scene = Scene {
+            spare,
             corrects,
             swaps,
             ..scene(nodes, orders, 2, 0, Variant::Correct)
