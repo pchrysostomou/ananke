@@ -48,14 +48,27 @@ fn three_nodes_found_one_cluster_whatever_is_lost_or_late() {
 
 #[test]
 fn more_machines_than_numbers_found_no_two_clusters() {
-    for shape in [Shape::TwoFirsts, Shape::TwoOfTwo] {
-        for mishap in [Mishap::None, Mishap::DiskLost, Mishap::SecondInit] {
-            let reports = right(shape, mishap);
+    let any: &[Mishap] = &[Mishap::None, Mishap::DiskLost, Mishap::SecondInit];
+    // A wrong word where two numbers have two machines each can make two clusters (D-309).
+    let one = [any, &[Mishap::WrongWord]].concat();
+    for (shape, mishaps) in [(Shape::TwoFirsts, &*one), (Shape::TwoOfTwo, any)] {
+        for mishap in mishaps {
+            let reports = right(shape, *mishap);
             let founded = reports.iter().filter(|r| !r.clusters().is_empty()).count();
+            let gave_up = |rightly| {
+                let gave = reports.iter().filter_map(Report::gave_up);
+                gave.filter(|word| *word == rightly).count()
+            };
+            let (rightly, wrongly) = (gave_up(true), gave_up(false));
             println!(
-                "{shape:?}, {mishap:?}: {founded} of {} founded",
+                "{shape:?}, {mishap:?}: {founded} of {} founded, a founding was given up rightly on \
+                 {rightly} and wrongly on {wrongly}",
                 reports.len()
             );
+            assert!(wrongly == 0 || *mishap == Mishap::WrongWord, "a wrong word");
+            if *mishap == Mishap::WrongWord {
+                assert!(wrongly > 0, "nobody said a wrong word");
+            }
         }
     }
     let (caught, why) = broken(

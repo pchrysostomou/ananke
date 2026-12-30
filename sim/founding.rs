@@ -3,13 +3,14 @@
 //! some moment, and with more than one machine for a number of the three.
 //!
 //! A *person* types `init` at a first node and reads what it is told. It types again only
-//! where the node there is blank, or where a disk was lost and nothing comes of it, and it gives a
-//! founding up only where a disk was lost.
+//! where the node there is blank, or where a disk was lost and nothing comes of it. It gives a founding
+//! up only where the disk that drew it was lost, but in [`Mishap::WrongWord`].
 //!
 //! What each run has to show ([`Report::check`]):
-//! - No disk is in another cluster once one has a member that names this disk in its list.
+//! - No disk leaves a cluster that has a member and names this disk in its list, unless a person has given
+//!   that cluster up.
 //! - All members of a cluster have one list, and no node ends on its own disk.
-//! - No two clusters have two living members each.
+//! - No two clusters have two living members each. Only six disks are enough for two that share none.
 //! - With one machine for each number: a cluster has two living members at the end, and all three where
 //!   no disk was lost. Else that, or each first node says for whom it waits.
 // D-309
@@ -64,12 +65,23 @@ pub enum Mishap {
     Crash,
     /// It comes back with an empty disk.
     DiskLost,
+    /// The same, and each person gives up whatever founding a node names, also one whose first node lives.
+    WrongWord,
     /// Node 1 loses its power directly behind the write of the list.
     AfterTheList,
     /// The first member loses it directly behind that write. With two machines as node 1 it is away for
     /// longer than the others wait for a silent first node.
     AfterMember,
 }
+
+impl Mishap {
+    fn loses_a_disk(self) -> bool {
+        matches!(self, Mishap::DiskLost | Mishap::WrongWord)
+    }
+}
+
+/// The foundings that a lost disk had drawn.
+type Gone = Arc<Mutex<BTreeSet<u64>>>;
 
 /// One write of `NODE`: the cluster, the store, whether it says `member`, and the stores of the list.
 type Wrote = (u64, u64, bool, Vec<u64>);
@@ -90,6 +102,9 @@ pub struct Report {
     told: Vec<(usize, Option<Told>)>,
     /// How many orders nodes took.
     pub orders: usize,
+    /// The foundings that persons gave up, and those that the lost disk had drawn.
+    given_up: BTreeSet<u64>,
+    gone: BTreeSet<u64>,
 }
 
 impl Report {
@@ -110,12 +125,15 @@ impl Report {
             .collect()
     }
 
+    /// Whether a person gave a founding up, and whether each of these had lost its first node.
+    #[must_use]
+    pub fn gave_up(&self) -> Option<bool> {
+        (!self.given_up.is_empty()).then(|| self.given_up.is_subset(&self.gone))
+    }
+
     /// Whether this run needs nothing more.
     fn ended(&self) -> bool {
-        let all = match self.mishap {
-            Mishap::DiskLost => 2,
-            _ => 3,
-        };
+        let all = if self.mishap.loses_a_disk() { 2 } else { 3 };
         self.clusters().values().any(|living| *living >= all)
     }
 
@@ -138,7 +156,8 @@ impl Report {
         for (disk, wrote) in &self.disks {
             for (at, (cluster, store, ..)) in wrote.iter().enumerate() {
                 let named = lists.get(cluster).is_some_and(|list| list.contains(store));
-                if named && wrote[at..].iter().any(|(later, ..)| later != cluster) {
+                let stays = named && !self.given_up.contains(cluster);
+                if stays && wrote[at..].iter().any(|(later, ..)| later != cluster) {
                     let which = format!("machine {} with cluster {cluster:x}", disk.0);
                     return Err(format!(
                         "a disk has left a cluster that has a member: {which}"
@@ -150,7 +169,8 @@ impl Report {
             return Err(format!("a node ends on its own disk: {why}"));
         }
         let clusters = self.clusters();
-        if clusters.values().filter(|living| **living >= 2).count() > 1 {
+        let six = self.shape == Shape::TwoOfTwo && self.mishap.loses_a_disk();
+        if !six && clusters.values().filter(|living| **living >= 2).count() > 1 {
             return Err(format!("two clusters with two members each: {clusters:x?}"));
         }
         let says = |told: &Option<Told>| match told {
@@ -219,14 +239,20 @@ fn start(sim: &Sim, machine: &Machine, rules: Variant) {
         .spawn("node", crate::identity::founder(env, config, rules));
 }
 
-/// Types `init` at the first node `first` whose place is `to`, until it is a member or refuses for good.
+/// Types `init` at the first node whose place is `to`, until it is a member or refuses for good. Where a
+/// disk is lost it knows which foundings are `gone` with it, but in [`Mishap::WrongWord`].
 async fn person<E: Environment>(
     env: E,
     from: SocketAddr,
     to: SocketAddr,
-    gives_up: bool,
+    (mishap, gone): (Mishap, Gone),
     last: Arc<Mutex<Option<Told>>>,
 ) {
+    let again = mishap.loses_a_disk();
+    let gives_up = |cluster: &u64| match mishap {
+        Mishap::DiskLost => gone.lock().expect("no person panics").contains(cluster),
+        _ => mishap == Mishap::WrongWord,
+    };
     let Ok(sock) = env.net().bind(from).await else {
         return;
     };
@@ -249,7 +275,7 @@ async fn person<E: Environment>(
                 Either::Right(()) => {
                     let _ = sock.say(to, Kind::Ask, 0, &ask(7)).await;
                     quiet = env.clock().now() + QUIET;
-                    if gives_up && env.clock().now().duration_since(typed) > PATIENCE {
+                    if again && env.clock().now().duration_since(typed) > PATIENCE {
                         break;
                     }
                     continue;
@@ -270,7 +296,7 @@ async fn person<E: Environment>(
             quiet = env.clock().now() + QUIET;
             match told {
                 Told::Member(..) => return,
-                Told::Held(_, cluster) if gives_up => {
+                Told::Held(_, cluster) if gives_up(&cluster) => {
                     asked.give_up = Some(cluster);
                     break;
                 }
@@ -280,7 +306,7 @@ async fn person<E: Environment>(
                     break;
                 }
             }
-            if gives_up && env.clock().now().duration_since(typed) > PATIENCE {
+            if again && env.clock().now().duration_since(typed) > PATIENCE {
                 break;
             }
         }
@@ -312,12 +338,13 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
     }
     sim.run_for(Duration::from_millis(100));
     let mut told = Vec::new();
+    let gone = Gone::default();
     let types = |sim: &Sim, to: SocketAddr, from: u8| {
         let last = Arc::new(Mutex::new(None));
         let env = sim.env(people);
         let from = SocketAddr::from(([10, 0, 9, from], 7000));
-        let gives_up = mishap == Mishap::DiskLost;
-        let person = person(env.clone(), from, to, gives_up, last.clone());
+        let knows = (mishap, gone.clone());
+        let person = person(env.clone(), from, to, knows, last.clone());
         env.spawn("person", person);
         last
     };
@@ -377,10 +404,21 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         }
         _ => {
             sim.crash(machines[which].node);
-            if mishap == Mishap::DiskLost {
+            if mishap.loses_a_disk() {
                 let _ = sim.take_disk(machines[which].node);
                 sim.put_disk(machines[which].node, Disk::empty());
                 machines[which].disk = 1;
+                if machines[which].config.id == ServerId(1) {
+                    let drew = |record: &TraceRecord| match &record.event {
+                        TraceEvent::NodeWritten { cluster, .. } => Some(*cluster),
+                        _ => None,
+                    };
+                    let its = Some(machines[which].node);
+                    let records = sim.trace_from(0);
+                    let of_it = records.iter().filter(|record| record.node == its);
+                    let mut gone = gone.lock().expect("no person panics");
+                    gone.extend(of_it.filter_map(drew));
+                }
             }
             sim.run_for(down);
             start(&sim, &machines[which], rules);
@@ -397,6 +435,8 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         ends: Vec::new(),
         told: Vec::new(),
         orders: 0,
+        given_up: BTreeSet::new(),
+        gone: gone.lock().expect("no person panics").clone(),
     };
     let mut seen = 0;
     let mut look = |sim: &Sim, report: &mut Report| {
@@ -432,7 +472,7 @@ fn reads(
         let Some(at) = machines.iter().position(|m| Some(m.node) == record.node) else {
             continue;
         };
-        let second = report.mishap == Mishap::DiskLost && at == which && record.at >= lost_at;
+        let second = report.mishap.loses_a_disk() && at == which && record.at >= lost_at;
         match &record.event {
             TraceEvent::NodeWritten {
                 cluster,
@@ -451,7 +491,12 @@ fn reads(
             } => {
                 report.ends.push(format!("machine {at}: {found}"));
             }
-            TraceEvent::NodeOrdered { .. } => report.orders += 1,
+            TraceEvent::NodeOrdered { gives_up, .. } => {
+                report.orders += 1;
+                report
+                    .given_up
+                    .extend(Some(*gives_up).filter(|cluster| *cluster != 0));
+            }
             _ => {}
         }
     }
