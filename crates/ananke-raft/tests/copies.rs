@@ -64,6 +64,10 @@ struct Group {
     /// index. A server that takes a copy applies nothing.
     slow_takes: bool,
     takes: Vec<(u64, Index, Term)>,
+    /// A server that hears from its `apply` task about nothing but its records (SHARD.md §4).
+    unheard: Option<u64>,
+    /// The reads that were served: whose, and by which id.
+    served: Vec<(u64, u64)>,
     /// The takes asked for, and the copies made: whose, and at which index.
     asked: usize,
     copies: Vec<(u64, Index)>,
@@ -101,6 +105,8 @@ impl Group {
             slow: false,
             slow_takes: false,
             takes: Vec::new(),
+            unheard: None,
+            served: Vec::new(),
             asked: 0,
             copies: Vec::new(),
             records: BTreeMap::new(),
@@ -156,7 +162,7 @@ impl Group {
             let outputs = self.hears(id, input);
             let core = &self.servers[&id];
             let takes = self.takes.iter().any(|&(taker, ..)| taker == id);
-            if core.commit() > core.applied() && !takes {
+            if core.commit() > core.applied() && !takes && self.unheard != Some(id) {
                 todo.push_front((id, Input::Applied(core.commit())));
             }
             for output in outputs {
@@ -173,6 +179,7 @@ impl Group {
                     Output::Snapshot(action) => {
                         todo.extend(self.does(id, action).map(|answer| (id, answer)));
                     }
+                    Output::ReadReady { id: read, .. } => self.served.push((id, read)),
                     _ => {}
                 }
             }
@@ -568,6 +575,40 @@ fn a_log_is_cut_no_further_than_its_record_reaches() {
     }
 }
 
+/// The word of a record says what the `apply` task had applied when it wrote the record, and nothing of
+/// what was committed since. A read waits for the writes that were committed when it came. So that word
+/// serves the read that waits for no more than the record has, and none that waits for more.
+#[test]
+fn the_word_of_a_record_serves_no_read_that_waits_for_more() {
+    let mut group = Group::new(&on());
+    group.writes(1, THRESHOLD / 2, 8);
+    group.unheard = Some(1);
+    // Two writes and a read behind them, twice. The record is written between the two.
+    let ask = |group: &mut Group, id: u64| {
+        for _ in 0..2 {
+            group.step(1, Input::Propose(Bytes::from_static(b"write")));
+        }
+        let (now, by_lease) = (0, false);
+        group.step(1, Input::Read { id, now, by_lease });
+        group.ticks(on().heartbeat_ticks);
+        group.servers[&1].commit()
+    };
+    let index = ask(&mut group, 1);
+    let committed = ask(&mut group, 2);
+    assert_eq!(committed, index + 2);
+    assert_eq!(
+        group.served,
+        [],
+        "nobody has said that the writes are applied"
+    );
+    let term = group.servers[&1].term_at(index).unwrap();
+    group.step(1, Input::SnapshotRecorded { index, term });
+    assert_eq!(group.served, [(1, 1)], "the record is at {index}");
+    // The second one was confirmed long ago, and waited for its writes alone.
+    group.step(1, Input::Applied(committed));
+    assert_eq!(group.served, [(1, 1), (1, 2)]);
+}
+
 /// While the leader streams a copy, its log keeps what the follower needs behind that copy, up to
 /// four times the bound (D-250). Past that it is cut, and the follower gets another copy.
 #[test]
@@ -731,6 +772,35 @@ fn late_answers_of_a_server_that_has_just_got_its_copy_cost_no_other() {
         let copies = (group.asked, group.installs.len());
         assert_eq!(copies, (1, 1), "{written} entries behind the copy");
     }
+}
+
+/// For one interval between heartbeats after an install the leader does not listen to that follower's
+/// refusals. They are all that it can say where the entries behind its copy were lost. So the interval
+/// ends, also if nothing more is written, and the follower gets those entries and no other copy.
+#[test]
+fn a_server_gets_the_entries_that_were_lost_behind_its_copy() {
+    let mut group = Group::new(&on());
+    group.silent.insert(3);
+    group.writes(1, 200, 8);
+    group.slow = true;
+    group.silent.remove(&3);
+    group.ticks(10);
+    let [(1, to, copy, term)] = group.streams[..] else {
+        panic!("the streams are {:?}", group.streams);
+    };
+    group.writes(1, 8, 8);
+    let answer = group.installs(to, copy, term);
+    // The leader sends what is behind the copy when it hears of the install.
+    group.silent.insert(3);
+    group.step(1, answer);
+    group.silent.remove(&3);
+    assert!(!group.all_have(1), "the entries were lost");
+    // The interval, and the next heartbeat.
+    let most = 2 * on().heartbeat_ticks;
+    let took = group.ticks_until_all_have(1, 100);
+    let in_time = took.is_some_and(|took| took <= most);
+    assert!(in_time, "it lacks them after {took:?} ticks, of {most}");
+    assert_eq!((group.asked, group.installs.len()), (1, 1));
 }
 
 /// A follower that is sent entries without a pause may hear from its own `apply` task about nothing
