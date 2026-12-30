@@ -542,12 +542,19 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
             }
         }
         Mishap::Exchanged => {
-            let member = |record: &TraceRecord| matches!(record.event, TraceEvent::NodeWritten { state, .. } if state == "member");
-            let founded = sim.trace_from(0).iter().any(member);
+            let begun = foundings(&sim, None);
             exchange(&mut sim, &mut machines, down, rules);
             told.push((0, types(&sim, machines[0].config.listen, 100)));
-            if founded {
-                sim.run_for(WRONG);
+            sim.run_for(WRONG);
+            // Node 1 can become a member meanwhile, by answers that were on their way. The person hears that
+            // of it, and so that the numbers were right before.
+            let member = |record: &TraceRecord| match &record.event {
+                TraceEvent::NodeWritten { state, cluster, .. } => {
+                    *state == "member" && begun.contains(cluster)
+                }
+                _ => false,
+            };
+            if sim.trace_from(0).iter().any(member) {
                 exchange(&mut sim, &mut machines, down, rules);
             }
         }
