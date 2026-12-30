@@ -53663,8 +53663,11 @@ millisecond. How often a program would meet each row on a real disk is not known
   wait.
 - Where the disk fails under the flush that is waited for, the wait is over and the adoption goes on. A call to the disk
   that never returns holds the server up, as anywhere else (ananke#455).
+- *What it costs.* For the rest of a flush or of one round of merging the server answers no append, no vote and no
+  client, and a leader whose majority needs it can lose its office.
 
-By reading: nothing else of the old life writes there, and the node with ranges replaces no engine (D-066).
+By reading: of the rest of the old life only the `snapshot` task can still be at work there. It deletes old checkpoints,
+which the adoption does not touch. The node with ranges replaces no engine (D-066).
 
 **Turned down.** `quiesce` (D-044) does not wait, and says that the store lost state. To drop the engine does not stop
 it. A strong handle on a refused engine moves the moments at which its tasks wake, and so the seeds.
@@ -53674,16 +53677,13 @@ it. A strong handle on a refused engine moves the moments at which its tasks wak
   compaction on 31; the server as it was is refused on 51 and ends on 8. With a long operation it lacks silently on 17
   of 40, and has the old store on 8 of 40. A refused store's engine: silently on 6 of 200, refused on 99.
 - `crates/ananke-storage/tests/engine.rs`, `retire` alone: at 60 places each it ends one flush or one round at most and
-  leaves what waits, also where the flusher waited behind a checkpoint and gets its turn afterwards. Each of 60 engines
-  that were only dropped went on.
+  leaves what waits, also where the flusher waited behind a checkpoint.
 - Plants, runs 52634144460, 52635038605 and 52637019808: each wait, the flag, the end of the log, the word in the trace
-  and each look at the flag, left out or put in the wrong place. All are caught. The flusher's first look is not tried
-  alone: by reading, the flusher would go round for ever without it.
+  and the looks at the flag, left out or put in the wrong place. All are caught.
 - No seed moves: 185 families of the sweeps have the same digests as before (runs 52630490072 and 52630508365).
 - **The sweeps are blind to this fault.** Those of the server of one group make 16,845 installs at 1,000 seeds each, and
   none meets an engine at work (run 52631862819). A leader sends a follower no entries while it streams to it, and in
-  the raft and membership sweeps the engine's last work ends 18 ms or more before each install (run 52636215813). That
-  is an issue of its own.
+  the raft and membership sweeps the engine's last work ends 18 ms or more before each install (run 52636215813).
 
 ---
 

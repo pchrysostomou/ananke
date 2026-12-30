@@ -72,8 +72,9 @@ and each time every node is back within 10 % of its share of replicas and leader
   storage engine of the store that the snapshot replaced. If that was writing or merging tables just then, it went on in
   the directory of the new store. So the server could find the new copy damaged and ask for it once more, or end
   although its disk was sound. Where one operation of the disk took long, it could also lose writes that it had
-  acknowledged since, or go on with the store from before the snapshot, and nothing said so. The old engine ends its
-  work first now.
+  acknowledged since, or go on with the store from before the snapshot, and nothing said so. A group can lose in that
+  way a write that a client was told is done. The old engine ends its work first now. 0.3.0 has this fault too, and
+  each server of 0.3.0 is one of these.
 - **An old copy could come back over newer writes** ([#435](https://github.com/pchrysostomou/ananke/issues/435)). A
   server of `ananke-raft` alone passed over two errors of its disk at a start. Such a start ends with the error now.
 - **A server went on leading after an apply that failed, and answered no more**

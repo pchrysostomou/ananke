@@ -539,7 +539,7 @@ ends at an error of the disk, and its log takes no write from then on. An engine
 to do is not waited for. The engine of a store that was refused is retired in the same way, before
 the install that feeds the server again is adopted.
 
-**On the node, none of the two paragraphs above happens.** An install there is Stage A's
+**On the node, none of the three paragraphs above happens.** An install there is Stage A's
 live install into the running engine (D-066), because ending an incarnation and
 reopening the engine would restart every range on it: the completed stream's staged
 directory is opened as a span source — which is also the check that it is whole, so one
@@ -623,12 +623,15 @@ the step-down's `uncounted`; and a leader kept in office by a re-seed stream can
 commit through that follower until its install completes (D-049). A refused server
 answers nothing at all while it verifies, repairs and adopts the install it staged, so a
 leader whose majority needs it can lose its office in that silence under any counting,
-which is the re-seed's own cost (D-049). A server whose timer fires while it may not
-stand — it knows that it is out (above, D-213), or its store is re-seeded (D-035) —
-draws a new timeout and stays a follower. A server that switches to an installed store
-starts its new incarnation with a freshly drawn timeout, as a restart does (D-039). No
-timeout is shorter than the time for which a start keeps a promise, so that promise never
-delays an election of the server's own (D-215).
+which is the re-seed's own cost (D-049). Every server that gets an install is silent in
+the same way while the engine of its old store ends a flush or one round of merging
+(above, D-303): it answers no append, no vote and no client, and what its inbox cannot
+hold is dropped. A server whose timer fires while it may not stand — it knows that it is
+out (above, D-213), or its store is re-seeded (D-035) — draws a new timeout and stays a
+follower. A server that switches to an installed store starts its new incarnation with a
+freshly drawn timeout, as a restart does (D-039). No timeout is shorter than the time
+for which a start keeps a promise, so that promise never delays an election of the
+server's own (D-215).
 A leader's timer runs on in office, where nothing reads it. When a newer term makes the
 leader a follower, the timer starts from zero, with the timeout that was drawn: the server
 that sent the answer may have voted for another one, and that one gets the time that an
