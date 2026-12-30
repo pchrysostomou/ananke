@@ -107,6 +107,27 @@ pub fn end_of(who: &str, child: &mut Running) -> Option<i32> {
     code.and_then(|code| code.code())
 }
 
+/// Types `ananke-server init` with the file `node.toml` in `dir` and `more`. Gives its exit code and all that
+/// it has said.
+pub fn typed(dir: &Path, more: &[&str]) -> (Option<i32>, String) {
+    let child = Command::new(env!("CARGO_BIN_EXE_ananke-server"))
+        .args(["init", "--config"])
+        .arg(dir.join("node.toml"))
+        .args(more)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = Running(child.expect("started"));
+    let code = end_of("init", &mut child);
+    let mut said = String::new();
+    let answers = child.0.stdout.as_mut().expect("a pipe");
+    answers.read_to_string(&mut said).expect("a text");
+    let errors = child.0.stderr.as_mut().expect("a pipe");
+    errors.read_to_string(&mut said).expect("a text");
+    (code, said)
+}
+
 /// What the node at `to` answers to `command` for `range`, if it does within ten seconds.
 pub fn ask(to: SocketAddr, range: RangeId, command: Asked) -> Option<Reply> {
     RealEnv::run(|env| async move {

@@ -17,7 +17,7 @@ use ananke_shard::client::MAX_VALUE_LEN;
 use ananke_shard::identity::{NodeFile, Order, Standing};
 use bytes::Bytes;
 use found::{init, member};
-use support::{KEYS, Running, addresses, ask, end_of, read, start, wait, write};
+use support::{KEYS, Running, addresses, ask, end_of, read, start, typed, wait, write};
 
 /// One node with a file of its own and an empty data directory.
 struct Node {
@@ -295,23 +295,99 @@ fn a_ballast_is_made_where_there_is_room_for_it() {
     assert_eq!(size(&node.at("data/ballast")), Some(2 << 20));
 }
 
+/// Three nodes of one cluster on empty disks, with `first` in each of their files. None of them runs yet.
+fn three(first: &str) -> Vec<Node> {
+    let nodes = vec![Node::new(), Node::new(), Node::new()];
+    for (id, node) in (1..).zip(&nodes) {
+        node.file(first, &nodes[0].ports);
+        let file = node.at("node.toml");
+        let own = format!("id = {id}\n");
+        write(&file, read(&file).replace("id = 1\n", &own));
+    }
+    nodes
+}
+
+/// Asks that `init` with the file of `node` ends with `code` and says each of `says`.
+fn init_ends(node: &Node, more: &[&str], code: i32, says: &[&str]) -> String {
+    let (ended, said) = typed(node.dir.path(), more);
+    assert_eq!(ended, Some(code), "{said}");
+    for word in says {
+        assert!(said.contains(word), "{word}: {said}");
+    }
+    said
+}
+
+/// A person founds a cluster with one command at the first of its nodes. It ends once that one is a member,
+/// and it has begun one founding, whose number it says as the nodes' logs do.
+#[test]
+fn a_person_founds_a_cluster_with_one_command() {
+    let mut nodes = three("");
+    nodes.iter_mut().for_each(|node| node.run_until(WAITS));
+    let patient = ["--patience", "50"];
+    let first = format!(
+        "Ask node 1 at {}, with the file of node 1",
+        nodes[0].ports[0]
+    );
+    init_ends(&nodes[1], &patient, 1, &[&first]);
+    let said = init_ends(&nodes[0], &patient, 0, &["and node 1 is a member of it"]);
+    let begun: Vec<&str> = said.split("node 1 founds cluster ").skip(1).collect();
+    assert_eq!(begun.len(), 1, "one founding: {said}");
+    let cluster = begun[0].lines().next().expect("a number");
+    assert!(
+        said.contains(&format!("cluster {cluster} is founded")),
+        "{said}"
+    );
+    for node in &nodes {
+        wait("a server at each node", || node.log().contains(OPENED));
+        let member = format!("cluster: {cluster},");
+        assert!(node.log().contains(&member), "{cluster}: {}", node.log());
+    }
+    let before = format!("was a member of cluster {cluster} already, and nothing was done");
+    init_ends(&nodes[0], &patient, 0, &[&before]);
+}
+
+/// The command ends where it hears nothing new, and the founding goes on without it.
+#[test]
+fn a_founding_goes_on_by_itself_when_the_command_has_ended() {
+    let mut nodes = three("");
+    nodes[..2].iter_mut().for_each(|node| node.run_until(WAITS));
+    let says = [
+        "node 1 waits for an answer of nodes 2 and 3",
+        "The last was: node 1 waits for an answer of node 3",
+        "goes on with the founding by itself",
+        "can be typed again",
+    ];
+    init_ends(&nodes[0], &["--patience", "3"], 3, &says);
+    nodes[2].run_until(WAITS);
+    for node in &nodes {
+        wait("a server at each node", || node.log().contains(OPENED));
+    }
+}
+
+/// What nobody but a person can set right: another part `[cluster]` at a node, an address that somebody has,
+/// and a file that is not right.
+#[test]
+fn init_says_what_a_person_has_to_set_right() {
+    let mut nodes = three("");
+    nodes[1].names_another_three();
+    nodes.iter_mut().for_each(|node| node.run_until(WAITS));
+    let another = ["the file of node 2 has another part [cluster] than the one of node 1"];
+    init_ends(&nodes[0], &["--patience", "50"], 1, &another);
+    let taken = nodes[0].ports[0].to_string();
+    init_ends(&nodes[0], &["--bind", &taken], 20, &[&taken]);
+    nodes[0].file("colour = 1", &nodes[0].ports);
+    init_ends(&nodes[0], &[], 10, &["node.toml: ", "colour"]);
+}
+
 /// Three processes on empty disks get the order to found a cluster. Each makes its ballast then, unasked.
 #[test]
 fn three_nodes_found_a_cluster_and_each_makes_its_ballast() {
-    let first = Node::new();
-    let mut nodes = vec![first, Node::new(), Node::new()];
-    let ports = nodes[0].ports.clone();
-    for (id, node) in (1..).zip(&mut nodes) {
-        node.file("ballast_mib = 2", &ports);
-        let file = node.at("node.toml");
-        write(
-            &file,
-            read(&file).replace("id = 1\n", &format!("id = {id}\n")),
-        );
+    let mut nodes = three("ballast_mib = 2");
+    for node in &mut nodes {
         node.run_until(WAITS);
         assert_eq!(size(&node.at("data/ballast")), None);
     }
-    init(ports[0]);
+    init(nodes[0].ports[0]);
     for node in &nodes {
         wait("a server at each node", || node.log().contains(OPENED));
         assert_eq!(size(&node.at("data/ballast")), Some(2 << 20));

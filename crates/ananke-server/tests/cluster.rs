@@ -17,7 +17,7 @@ use ananke_raft::client::Reply;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::RangeId;
 use ananke_shard::system::META_RANGE;
-use support::{KEYS, Running, addresses, ask, end_of, read, start, wait, write};
+use support::{KEYS, Running, addresses, ask, end_of, read, start, typed, wait, write};
 
 /// The exit codes of `ananke-client`: it is done, the key has no value, it has not happened and will not,
 /// and nobody can say.
@@ -83,7 +83,7 @@ impl Node {
 }
 
 impl Cluster {
-    /// `first` stands at the top of each node's file.
+    /// `first` stands at the top of each node's file. A person founds the cluster, with one command.
     fn new(first: &str) -> Self {
         let dir = tempfile::tempdir().expect("a directory");
         let (ports, lock) = addresses();
@@ -104,12 +104,15 @@ impl Cluster {
             let running = Some(start(&dir));
             Node { running, dir, addr }
         };
-        Self {
+        let cluster = Self {
             nodes: ports.into_iter().enumerate().map(node).collect(),
             keys: BTreeMap::new(),
             _dir: dir,
             _ports: lock,
-        }
+        };
+        let (code, said) = typed(&cluster.nodes[0].dir, &["--patience", "50"]);
+        assert_eq!(code, Some(0), "{said}");
+        cluster
     }
 
     /// The nodes `ids` as the client takes them.
