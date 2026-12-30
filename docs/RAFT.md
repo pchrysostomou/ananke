@@ -157,7 +157,22 @@ fence (above), which is what keeps such a leader in office, and nothing but a ch
 membership gets it out of this state: an operator replaces such a follower by a server with
 a new id (§3).
 
-*Lease reads* skip the heartbeat round while a lease holds. The lease is granted by
+*Reads share a round (D-297).* Where no lease may answer a client's read, every read needs a
+round, and one round for reads is under way at a time. A read that comes meanwhile waits, and when
+a majority has answered that round one round begins for all that wait. An answer counts for a read
+only if its append left after the read came. A majority can have answered an earlier append and
+elected another leader since, and that one can have answered a write. The clock's reading does not
+tell the two apart, since the leader's machine can have stood still in between, and its clock with
+it. So the leader gives each read a time of its own: one more than what the clock reads, and than
+the time of every read before. An append carries the latest of these times, or what the clock reads
+when it leaves, whichever is more, and its answer gives that back. The answer counts from the read's
+time on, and an append that left before the read came carries less. Any later append confirms the
+read, a heartbeat or one with entries too, so a round that is lost holds nobody longer than until
+the next heartbeat. The round has no state of its own: it is under way while a read that it was sent
+for has no majority of the voter sets in force. It ends with its leader's office.
+
+*Lease reads* skip the heartbeat round while a lease holds, where the server's
+configuration lets them (`lease_reads`, below). The lease is granted by
 followers, not assumed from the clock alone: every `AppendEntries` response says "I
 will not grant a vote or a pre-vote to anyone before my election timer next fires,
 which is at least `election_timeout_min` after this message's request was sent as I
@@ -169,7 +184,24 @@ before `lease_end` is served at the commit index without the round.
 A read can ask for the round although the lease holds, and one does: the question of a
 replica that deletes itself on the answer (SHARD.md §7, step 5; D-211). The lease runs by
 the leader's own clock, and the guard below is not shown to be sufficient. A stale read is
-one wrong answer. A deletion cannot be undone.
+one wrong answer. A deletion cannot be undone. Where the server's lease answers reads, a read that
+takes a round has what the clock reads as its time, and no more. An append that left at that same
+reading counts for it, though the machine can have stood still in between (D-297).
+
+*What a lease assumes of a machine that stands still (D-296).* The bound on drift is about
+clocks that run. The clock of a machine that sleeps stops with it, and so does the clock of
+a virtual machine that its host has paused. The leader does not know then that time has
+passed. Its lease outlasts the promises behind it, and a read by it can miss a write that
+another leader has answered meanwhile. The guard below comes too late, since only the next
+answer of a follower shows it that something moved, and no clock inside a paused virtual
+machine can notice the pause. So the lease answers a client's read only on a server whose
+configuration says `lease_reads`. It has to stay off on a machine that can be put to sleep,
+paused, moved to another host or restored. Without it a read takes the round, which asks
+nothing of the clock but that it never goes back. The switch is about reads alone. A follower
+keeps its promise whatever its own switch says, since its leader may be a server that reads
+by a lease. A leader that is the only voter answers at once either way. A machine that is set
+back to an earlier state has lost a part of its log, and neither path helps there: it is a
+server whose store lost state (§3).
 
 The lease assumes bounded clock rate drift between the leader and each follower over
 one lease period, and the simulator will run with drift beyond `drift_bound` on some
@@ -1234,7 +1266,9 @@ stands still and goes on, `Sim::pause` and `Sim::resume`; another delay for one 
 while a run goes on, `Sim::set_disk_delay`; frames that stay under way until the scenario
 lets them arrive, `Sim::hold_frames` and `Sim::release_frames`; and a node's clock that
 starts again with its process, `Sim::start_clock`. Without that call it runs on over a
-restart. None of them draws.
+restart. A fifth stops a node's process and its clock with it, as a machine stops that sleeps
+or is paused by its host, `Sim::suspend`: a timer that was set before asks the node's clock
+again when it fires (D-296). None of them draws.
 
 ## 4. The linearizability checker
 
@@ -1389,6 +1423,9 @@ no known-buggy variant: its crash test,
 | `OldLogRemovalErrorIgnored` | §1: an adoption ends the start where it cannot remove a file of the old store (D-293); the variant's goes on, as the server did before. The core ignores the variant | directed runs of the start, `crates/ananke-raft/tests/snapshot.rs`: the installed store opens with the term and the vote of the old one | an old store whose log goes on past the number that the installed tables end with, and one refused removal of a segment |
 | `ApplyFailsAlone` | an apply that fails ends the server with that error, by a word to the `raft` task (D-294); the variant traces it, ends the `apply` task alone and goes on, as the server did before. It is a rule of the loop, and the core ignores the variant. A node with ranges has the same rule under `NodeVariant::ApplyFailsAlone` | directed runs, `crates/ananke-raft/tests/node.rs` and `crates/ananke-shard/src/server/stop_tests.rs`: the server leads on and nobody else does, and after a refused read of an apply commands are without an answer on every seed | one refused write or read of an apply on the leader's disk |
 | `SocketEndsUnsaid` | an error of the socket ends the server with that error (D-294); the variant's `run` returns `Ok(())`, as though somebody had asked it to end, as both servers did before. The core ignores the variant | the same runs: `run` returns no error on every seed | a leader whose socket ends |
+| `ReadTakesTheRoundUnderWay` | §1: where reads share rounds, a read that comes while one is under way waits for the next (D-297); the variant lets it take the one under way, whose appends left before the read came | a directed schedule in `crates/ananke-raft/tests/lease.rs` and the random schedules of the cores (`sim/tests/cores.rs`): a stale read | a read that comes between a follower's answer and its arrival, while the others have elected a leader that has committed a write |
+| `HeartbeatAtTheReadsReadingCounts` | §1: a read's time is more than what any append carries that left before the read came (D-297); the variant gives a read that comes while no round is under way what the clock reads, the core as a review found it | linearizability: a read misses a write on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::stood_still_after_a_heartbeat`; the random schedules of the cores (`sim/tests/cores.rs`): a stale read; and a directed schedule in `crates/ananke-raft/tests/lease.rs` | a heartbeat that a tick sends, whose answer is late, a leader whose machine and clock stand still from that moment on, and a read at the reading at which they go on, while its successor has answered a write |
+| `ReadMissesItsOwnRound` | §1: an append carries the time of the latest read (D-297); the variant's carries the clock's reading alone, as from a server that puts its clock over what the core said | the time that a read takes: the round that began for it does not confirm it, and the next heartbeat does, on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::read_by_its_round`. No answer is wrong, so no other check of a server's run names it. In a core alone the check `a confirmed read waits` of `sim/cores.rs` does, on 2 292 of 6 000 random schedules | a read that no lease answers, at a leader to which nothing happens |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

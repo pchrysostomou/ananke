@@ -161,6 +161,7 @@ pub(super) async fn server_over(
         stores: applier.stores.clone(),
         left_records: Mutex::default(),
         reads_outstanding: READS_OUTSTANDING,
+        lease_reads: true,
         parked: Mutex::default(),
         last_begun: applier.last_begun.clone(),
         replicas: applier.replicas.clone(),
@@ -577,17 +578,19 @@ fn with_a_lease(core: &mut Raft, now: u64) {
 
 /// The leader holds a lease, and answers a collector only once a majority has acknowledged a
 /// round that began after the question (SHARD.md §7). The lease answers every other read at
-/// once: an operator's descriptor read, a collector's location read and a client's get.
+/// once: an operator's descriptor read, a collector's location read and a client's get. Where the
+/// lease is off ([`ServerConfig::lease_reads`]) it answers none of them (D-296).
 ///
 /// The pair is [`RangeVariant::LeaseAnswersACollector`], whose lease answers the collector too.
 /// The trace says what each answer rested on.
 #[test]
 fn a_lease_answers_every_read_but_the_one_that_proves_a_removal() {
-    let asked = |range_variants: RangeVariants| {
+    let asked = |range_variants: RangeVariants, lease_reads: bool| {
         let ((), trace) = on_a_node(move |env| async move {
             let held = described(1, &[1, 2, 5]);
             let (mut host, _) = server_one(&env, &held, &Queue::new()).await;
             host.range_variants = range_variants;
+            host.lease_reads = lease_reads;
             env.clock().sleep(Duration::from_secs(1)).await;
             let now = now_nanos(&env);
             let mut core = leading(&[1, 2, 5]);
@@ -620,6 +623,7 @@ fn a_lease_answers_every_read_but_the_one_that_proves_a_removal() {
                 let Some(input @ Input::Read { id, .. }) = input else {
                     panic!("{what} is stepped, not {input:?}")
                 };
+                let by_lease = lease_reads && by_lease;
                 assert_eq!(
                     input,
                     Input::Read { id, now, by_lease },
@@ -649,8 +653,10 @@ fn a_lease_answers_every_read_but_the_one_that_proves_a_removal() {
         assert_eq!(leases.next(), None, "the collector is answered once");
         answered_by_lease
     };
-    assert_eq!(asked(RangeVariants::correct()), Some(false));
-    assert_eq!(asked(ANSWERS_BY_LEASE), Some(true));
+    assert_eq!(asked(RangeVariants::correct(), true), Some(false));
+    assert_eq!(asked(ANSWERS_BY_LEASE, true), Some(true));
+    assert_eq!(asked(RangeVariants::correct(), false), Some(false));
+    assert_eq!(asked(ANSWERS_BY_LEASE, false), Some(false));
 }
 
 /// Nor does a lease answer where the replica's own range has ended. X took in the range 7, which began at
@@ -2399,6 +2405,7 @@ fn left_by_the_start_after_a_cut_removal(never: bool) -> Vec<PathBuf> {
         merge_wait: None,
         merge_without: None,
         reads_outstanding: READS_OUTSTANDING,
+        lease_reads: true,
         node: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
         rebalance: None,
@@ -2546,6 +2553,7 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
                 merge_wait: None,
                 merge_without: None,
                 reads_outstanding: READS_OUTSTANDING,
+                lease_reads: true,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
                 rebalance: None,

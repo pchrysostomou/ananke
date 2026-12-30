@@ -315,6 +315,7 @@ pub fn server_config_with(
         merge_wait: None,
         merge_without: None,
         reads_outstanding: READS_OUTSTANDING,
+        lease_reads: true,
         node,
         range_variants,
         rebalance: None,

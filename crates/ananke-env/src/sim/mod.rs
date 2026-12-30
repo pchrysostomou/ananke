@@ -308,9 +308,9 @@ impl RunHeader {
 
     /// The clock the run gave `node`: its offset in nanoseconds and its rate error in parts
     /// per million. `None` for a node the run never added. The rate is the clock's for the
-    /// whole run. The offset is its own until it starts again ([`Sim::start_clock`]):
-    /// [`node_time`](Self::node_time) knows the starts, and this does not say them.
-    // D-166, D-215
+    /// whole run. The offset is its own until it starts again ([`Sim::start_clock`]) or stands
+    /// still ([`Sim::suspend`]): [`node_time`](Self::node_time) knows both, and this says neither.
+    // D-166, D-215, D-296
     #[must_use]
     pub fn clock_of(&self, node: NodeId) -> Option<(i64, i64)> {
         self.clocks
@@ -446,6 +446,7 @@ impl Sim {
                     skew_nanos,
                     drift_ppm,
                     starts: Vec::new(),
+                    stood: Vec::new(),
                 },
                 protocol,
                 sched,
@@ -710,9 +711,10 @@ impl Sim {
         st.record(Some(node), TraceEvent::ClockStarted { node });
     }
 
-    /// Stops `node`'s process, as a stopped machine or a process that gets no processor does:
-    /// none of its tasks runs until [`resume`](Self::resume), or until a
-    /// [`crash`](Self::crash) ends the process.
+    /// Stops `node`'s process, as one that gets no processor stands still, or as a machine does
+    /// whose clock counts the time for which it sleeps: none of its tasks runs until
+    /// [`resume`](Self::resume), or until a [`crash`](Self::crash) ends the process. Where the
+    /// clock stops too, [`suspend`](Self::suspend) is the call.
     ///
     /// Everything outside the process goes on. The node's clock runs, so its timers fall due.
     /// What its peers send is delivered and waits at its sockets, and what it sent before is
@@ -734,11 +736,40 @@ impl Sim {
         }
     }
 
-    /// Lets `node`'s process run again after a [`pause`](Self::pause). Every task whose timer
-    /// fell due or whose message came meanwhile is runnable now, and the scheduling policy
-    /// says which of them runs first, as it does for any others. Recorded as `NodeResumed`. A
-    /// node that does not stand still is left as it is.
-    // D-215: a server whose process stood still.
+    /// Stops `node`'s machine: its process as a [`pause`](Self::pause) does, and its clock with
+    /// it, the wall clock too. So does a machine that sleeps, or a virtual one that its host has
+    /// paused. After [`resume`](Self::resume) both clocks go on from what they read now, and
+    /// nothing on the node can tell that time has passed. A timer that was set before fires once
+    /// the node's clock reads what it was set for. The other nodes' clocks run on.
+    ///
+    /// This draws nothing either. Recorded as `ClockStopped`, and then as `NodePaused`, so
+    /// whoever takes the second for a process that stands still takes this for one too. The clock
+    /// of a node that is paused already stops now. A [`crash`](Self::crash) ends the standstill of
+    /// both, and the clock goes on from there.
+    ///
+    /// # Panics
+    ///
+    /// If `node` was not added to this simulation.
+    // D-296: a machine that stands still with its clock.
+    pub fn suspend(&mut self, node: NodeId) {
+        {
+            let mut st = self.shared.lock();
+            let now = st.now;
+            let Some(of) = st.nodes.get_mut(&node) else {
+                panic!("unknown node {node}");
+            };
+            if of.clock.stop(now) {
+                st.record(Some(node), TraceEvent::ClockStopped { node });
+            }
+        }
+        self.pause(node);
+    }
+
+    /// Lets `node`'s process run again after a [`pause`](Self::pause), and its clock too after a
+    /// [`suspend`](Self::suspend). Every task whose timer fell due or whose message came meanwhile
+    /// is runnable now, and the scheduling policy says which of them runs first, as it does for any
+    /// others. Recorded as `NodeResumed`. A node that does not stand still is left as it is.
+    // D-215, D-296
     pub fn resume(&mut self, node: NodeId) {
         let mut st = self.shared.lock();
         if st.resume(node) {

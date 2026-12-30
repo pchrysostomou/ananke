@@ -313,6 +313,9 @@ impl Settings {
             }],
             bootstrap,
             raft,
+            // The leader asks the others before each answer. A lease counts on a clock that goes on, and the
+            // clock of a machine that sleeps or is paused stands still (D-296).
+            lease_reads: false,
             engine,
             inbox_bytes: size(INBOX_MIB.check(self.inbox_mib)? << 20),
             snapshot_cap: size(SNAPSHOT_CAP.check(self.snapshot_cap)?),
