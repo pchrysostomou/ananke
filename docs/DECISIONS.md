@@ -54541,8 +54541,7 @@ the three disks have to agree on it once, whatever is lost, late or doubled, how
 - *`Found` is said again until the list is written.* First said it once, and a blank node asks nobody by itself. So one
   lost packet stopped the founding until a second `init`, on 8 of 20 seeds (run 52769443269).
 - *The list goes over the wire only where the engine is whole too*, so a node that tells its list has both.
-- *First makes its engine at the start that finds the list and none*, since it writes the list first. Without this the
-  founding stops there on every seed (`ListAlone`).
+- *First makes its engine at a start that finds the list and none.* Else each seed's founding stops (`ListAlone`).
 - *A node that was cut off behind its engine makes no second one.* `Disk::make_engine` refuses that at each start.
 
 **Shown.**
@@ -54553,15 +54552,16 @@ the three disks have to agree on it once, whatever is lost, late or doubled, how
   put back, two machines for a number beside a corrected file or a lost disk, and right words (run 52807715580).
 - *Over the wire* (`sim/founding.rs`), with a tenth of the packets lost, a tenth doubled and each up to 1.5 s late: a
   second `init`, a crash, one behind each of the twelve writes, a lost disk, a corrected `[cluster]`, corrected numbers,
-  and a second machine as node 1, or as node 1 and as node 2. Green on every seed, also at 1,000 (run 52805981468).
-- *Broken nodes.* On 200 seeds each, `ListAlone` and `MemberFirst` are caught on all, `LeavesWithTheList` on 81 and
-  `MemberBeforeAllHaveTheList` on 20. Each rule has a planted fault that is red at its own words (runs 52765882382,
-  52772148251, 52806003240, 52810780910).
-- *An empty disk* at a node of the three and at one beyond them, while the cluster runs (`sim/disks.rs`, same run). The
-  right node waits and takes no step in any range, and the sweep's checks hold. Today's node loses an acknowledged write
-  on 199 and on 93 of 200 seeds. `BlankFounds`, for which a blank disk is a new node's, is caught on all.
-- The digests of the 185 families are what they were (run 52790426308). The night's seven rows are weighed at 1,000
-  seeds, with the broken nodes on all and on 200 (runs 52794613650, 52794636816, 52796930214, 52796956448).
+  and a second machine as node 1, or as node 1 and as node 2. Green on every seed, also at 1,000 (run 52828834584).
+- *A first member loses its disk before the others hear of it.* All waited so on seed 2021 of the night (run
+  52817190535): the scenario's person typed nothing at the new disk. Now they do, on each seed of a mishap of its own.
+- *Broken nodes.* On 200 seeds, `ListAlone` and `MemberFirst` are caught on all, `LeavesWithTheList` on 81 and
+  `MemberBeforeAllHaveTheList` on 20. Planted faults are red (runs 52765882382, 52772148251, 52806003240, 52810780910).
+- *An empty disk* at one of the three and at a fourth node, while the cluster runs (`sim/disks.rs`, run 52805981468).
+  The right node waits and takes no step in any range, and the sweep's checks hold. Today's node loses an acknowledged
+  write on 199 and on 93 of 200 seeds. `BlankFounds`, for which a blank disk is a new node's, is caught on all.
+- The digests of the 185 families are what they were (run 52790426308). The rows are weighed at 1,000 seeds, broken
+  nodes also on 200, the first row without that mishap (runs 52794613650, 52794636816, 52796930214, 52796956448).
 
 **Not shown, and not so.**
 - *A wrong word.* `--give-up` says that the disk of a first node is gone for good. If that node lives, the others leave
