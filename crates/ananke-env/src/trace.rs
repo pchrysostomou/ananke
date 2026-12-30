@@ -1990,6 +1990,22 @@ pub enum TraceEvent {
         /// The most time an operation takes.
         max: Duration,
     },
+    /// The disk of a node without power was taken out. The node has an empty one now.
+    // D-305
+    DiskTaken {
+        /// The node.
+        node: NodeId,
+        /// How many files the disk has.
+        files: usize,
+    },
+    /// A disk was put into a node without power, in place of the one that it had.
+    // D-305
+    DiskPut {
+        /// The node.
+        node: NodeId,
+        /// How many files the disk has. None: it is empty.
+        files: usize,
+    },
     /// A node's clock starts again from zero, as the clock of a process that starts does
     /// (D-013). Its wall clock runs on.
     // D-215

@@ -16,6 +16,7 @@
 //! | `NodePaused` / `NodeResumed`             | `log` `ananke.node.paused` / `.resumed`       |
 //! | `NodeKilled`                             | `log` `ananke.node.killed`                    |
 //! | `DiskDelaySet`                           | `log` `ananke.fs.delay-set`                   |
+//! | `DiskTaken` / `DiskPut`                  | `log` `ananke.fs.disk-taken` / `.disk-put`    |
 //! | `ClockStarted` / `ClockStopped`          | `log` `ananke.clock.started` / `.stopped`     |
 //! | `FramesHeld` / `FramesReleased`          | `log` `ananke.link.held` / `.released`        |
 //! | `TaskSpawned` / `TaskPolled` / `TaskCompleted` | `log` `ananke.task.*`; polls are optional |
@@ -2281,6 +2282,12 @@ fn convert(
                 ),
             ])),
         }),
+        TraceEvent::DiskTaken { node, files } => {
+            Some(disk_of("ananke.fs.disk-taken", t, *node, *files))
+        }
+        TraceEvent::DiskPut { node, files } => {
+            Some(disk_of("ananke.fs.disk-put", t, *node, *files))
+        }
         TraceEvent::ClockStarted { node } => Some(Event::Log {
             t,
             node: node.get(),
@@ -2344,6 +2351,20 @@ fn convert(
                 ("to", node_json(*to)),
             ])),
         }),
+    }
+}
+
+/// A disk with `files` files, taken out of `node` or put into it.
+// D-305
+fn disk_of(event: &str, t: u64, node: NodeId, files: usize) -> Event {
+    Event::Log {
+        t,
+        node: node.get(),
+        event: event.to_owned(),
+        data: Some(Json::obj(vec![(
+            "files",
+            int(u64::try_from(files).unwrap_or(u64::MAX)),
+        )])),
     }
 }
 

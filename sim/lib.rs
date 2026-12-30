@@ -36,6 +36,7 @@ pub mod balance;
 pub mod client;
 pub mod collection;
 pub mod cores;
+pub mod disks;
 pub mod echo;
 pub mod engine;
 pub mod far_behind;

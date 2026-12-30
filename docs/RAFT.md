@@ -1144,7 +1144,11 @@ every later one says that it is a later one. A server that starts on an empty di
 id that has been in use breaks it. It is a first start to itself, it votes, and nothing
 tells the leader that it voted before. So an operator who empties a disk or replaces it
 gives the server a new id, and brings it into the group by a change of the voters, as any
-new server (D-212; #43 asks how a cluster could see to it).
+new server (D-212; #43 asks how a cluster could see to it). The scenarios of `sim/disks.rs`
+show what follows where nobody does: two servers lead one term, and a write is gone although
+a client was told that it is done (D-305). An older copy of the server's own disk, such as a
+restored backup, is no better: what the server voted and acknowledged after the copy was
+taken is not on it.
 
 **The message codec.** `Message` is `PreVote`, `PreVoteResponse`, `RequestVote`,
 `RequestVoteResponse`, `AppendEntries`, `AppendEntriesResponse`, `InstallSnapshot`,
