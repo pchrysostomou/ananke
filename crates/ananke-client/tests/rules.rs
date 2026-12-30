@@ -558,14 +558,21 @@ fn a_late_refusal_of_a_node_without_a_cluster_counts_for_nothing() {
     }
 }
 
-/// Nothing was sent, and the last refusal says why. A silent server beside it says nothing.
+/// Nothing was sent, and the last refusal says why. A silent server beside it says nothing. A server of
+/// another cluster stays the reason, whatever the others say after it.
 #[test]
 fn what_is_not_done_says_that_no_cluster_takes_it() {
     let none: Says = |_, _, _| at_once(NO_MEMBER);
     let another: Says = |server, _, _| at_once(if server == 1 { ANOTHER } else { None });
+    let beside_a_follower: Says =
+        |server, _, _| at_once(if server == 1 { ANOTHER } else { names(1) });
+    let beside_one_that_waits: Says =
+        |server, _, _| at_once(if server == 1 { ANOTHER } else { NO_MEMBER });
     for (says, why) in [
         (none, Reason::NoMemberYet),
         (another, Reason::AnotherCluster),
+        (beside_a_follower, Reason::AnotherCluster),
+        (beside_one_that_waits, Reason::AnotherCluster),
     ] {
         for seed in SEEDS {
             let (ended, puts) = run(seed, Variant::Correct, says, put);

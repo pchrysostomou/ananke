@@ -119,8 +119,8 @@ pub enum Reason {
     NoLeader,
     /// As [`Reason::NoLeader`], and the last server that refused is no member of a cluster yet.
     NoMemberYet,
-    /// As [`Reason::NoLeader`], and the last server that refused is of another cluster than the one that
-    /// answered first.
+    /// As [`Reason::NoLeader`], and a server that was asked is of another cluster than the one that answered
+    /// first.
     AnotherCluster,
     /// The cluster has no range for the key.
     NoRange,
@@ -314,7 +314,8 @@ impl<E: Environment> Client<E> {
         let mut moved = false;
         let mut leader = None;
         let mut refusals = 0;
-        // Why the operation is not done if it ends now: what the last refusal says.
+        // Why the operation is not done if it ends now: what the last refusal says. But a server of another
+        // cluster stays the reason, since nobody but a person corrects an address.
         let mut why = Reason::NoLeader;
         loop {
             // The first refusal is followed at once. Servers that send the client to each other get a pause.
@@ -368,7 +369,9 @@ impl<E: Environment> Client<E> {
             let reply = self.hear(Some((seq, to, range)), late, until).await;
             if let Some(says) = reply.as_ref().and_then(|(_, reply)| of_itself(reply)) {
                 refusals += 1;
-                why = says;
+                if why != Reason::AnotherCluster {
+                    why = says;
+                }
                 // It leads nothing, whatever it led before.
                 self.leads.retain(|_, (leads, _)| *leads != to);
                 if writes {
@@ -392,7 +395,9 @@ impl<E: Environment> Client<E> {
                 }
             };
             let heard = self.env.clock().now();
-            why = Reason::NoLeader;
+            if why != Reason::AnotherCluster {
+                why = Reason::NoLeader;
+            }
             match reply {
                 Reply::Outcome(Outcome::Value(value)) if asks == Asks::Operation => {
                     self.leads.insert(range, (to, heard));

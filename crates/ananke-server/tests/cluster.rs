@@ -407,3 +407,32 @@ fn a_node_that_finds_an_empty_disk_waits_and_has_no_vote() {
     });
     cluster.read_all(&[2]);
 }
+
+/// The file of a client names nodes of two clusters. The one that answers first gives it the number of its
+/// cluster, and the other one does nothing under that number. Neither of them leads, so nobody else answers.
+#[test]
+fn a_client_with_the_nodes_of_two_clusters_is_told_and_does_nothing() {
+    let clusters = [Cluster::new(""), Cluster::new("")];
+    let [one, other] = clusters.each_ref().map(|cluster| {
+        let mut follows = None;
+        wait("a node that leads nothing", || {
+            let leads = [META_RANGE, KEYS].map(|range| cluster.leader(range));
+            follows =
+                (1..=3).find(|id| leads.iter().all(|leads| leads.is_some_and(|it| it != *id)));
+            follows.is_some()
+        });
+        cluster.nodes[follows.expect("a node") - 1].addr
+    });
+    let nodes = format!("1={one},2={other}");
+    let says = "not done: a node belongs to another cluster than the node that answered first";
+    is_not_done(&nodes, &["get", "key"], says);
+    is_not_done(&nodes, &["put", "key", "x"], says);
+    for cluster in &clusters {
+        let mut code = NOT_DONE;
+        wait("the key is read", || {
+            code = end(begin(&cluster.named(&[1, 2, 3]), &["get", "key"])).0;
+            code != NOT_DONE
+        });
+        assert_eq!(code, NO_VALUE, "a write that was not done is there");
+    }
+}
