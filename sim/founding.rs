@@ -20,7 +20,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::sim::{Disk, FsFaults, NetFaults, Sim, SimConfig};
+use ananke_env::sim::{Disk, FsFaults, NetFaults, Sim, SimConfig, TraceRecord};
 use ananke_env::{Clock, Either, Environment, Network, NodeId, TraceEvent, race};
 use ananke_raft::ServerId;
 use ananke_raft::core::Variants;
@@ -387,64 +387,52 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         }
     }
     let lost_at = sim.now();
-    loop {
-        sim.run_for(Duration::from_secs(1));
-        let long = sim.now().duration_since(since) > Duration::from_secs(LONGEST);
-        let report = judge(
-            seed,
-            shape,
-            mishap,
-            &sim,
-            &machines,
-            &told,
-            (which, lost_at),
-        );
-        if report.ended() || long {
-            sim.run_for(AFTER);
-            return judge(
-                seed,
-                shape,
-                mishap,
-                &sim,
-                &machines,
-                &told,
-                (which, lost_at),
-            );
-        }
-    }
-}
-
-fn judge(
-    seed: u64,
-    shape: Shape,
-    mishap: Mishap,
-    sim: &Sim,
-    machines: &[Machine],
-    told: &[(usize, Arc<Mutex<Option<Told>>>)],
-    (which, lost_at): (usize, ananke_env::Instant),
-) -> Report {
+    let living = machines.iter().enumerate().map(|(at, m)| (at, m.disk));
     let mut report = Report {
         seed,
         shape,
         mishap,
         disks: BTreeMap::new(),
-        living: machines
-            .iter()
-            .enumerate()
-            .map(|(at, m)| (at, m.disk))
-            .collect(),
+        living: living.collect(),
         ends: Vec::new(),
-        told: told
-            .iter()
-            .map(|(at, told)| (*at, told.lock().expect("no person panics").clone()))
-            .collect(),
+        told: Vec::new(),
         orders: 0,
     };
-    for record in sim.trace() {
+    let mut seen = 0;
+    let mut look = |sim: &Sim, report: &mut Report| {
+        let fresh = sim.trace_from(seen);
+        seen += fresh.len();
+        reads(report, &fresh, &machines, (which, lost_at));
+        let word = |(at, told): &(usize, Arc<Mutex<Option<Told>>>)| {
+            (*at, told.lock().expect("no person panics").clone())
+        };
+        report.told = told.iter().map(word).collect();
+    };
+    loop {
+        sim.run_for(Duration::from_secs(1));
+        let long = sim.now().duration_since(since) > Duration::from_secs(LONGEST);
+        look(&sim, &mut report);
+        if report.ended() || long {
+            sim.run_for(AFTER);
+            look(&sim, &mut report);
+            return report;
+        }
+    }
+}
+
+/// Puts what `records` say of the machines into `report`. The disk of machine `which` is its second one
+/// from `lost_at` on, where the first was lost.
+fn reads(
+    report: &mut Report,
+    records: &[TraceRecord],
+    machines: &[Machine],
+    (which, lost_at): (usize, ananke_env::Instant),
+) {
+    for record in records {
         let Some(at) = machines.iter().position(|m| Some(m.node) == record.node) else {
             continue;
         };
-        let second = mishap == Mishap::DiskLost && at == which && record.at >= lost_at;
+        let second = report.mishap == Mishap::DiskLost && at == which && record.at >= lost_at;
         match &record.event {
             TraceEvent::NodeWritten {
                 cluster,
@@ -467,5 +455,4 @@ fn judge(
             _ => {}
         }
     }
-    report
 }
