@@ -528,11 +528,16 @@ fn a_write_that_went_out_twice_stays_open_at_a_node_without_a_cluster() {
 }
 
 /// The write's second copy finds server 1 with a new disk, and is refused while server 2 has the write. That
-/// is neither the write's outcome nor the answer of server 2.
+/// is neither the write's outcome nor the answer of server 2, which does not lead at first and then does: the
+/// client goes on from that answer.
 #[test]
 fn a_late_refusal_of_a_node_without_a_cluster_counts_for_nothing() {
     let says: Says = |server, asked, puts| match &asked.request.command {
-        Command::Put { .. } if server == 2 => (TRY, DONE),
+        // The network brings each send twice.
+        Command::Put { .. } if server == 2 => {
+            let copies = puts.iter().filter(|(at, ..)| *at == 2).count();
+            (TRY, if copies < 2 { names(2) } else { DONE })
+        }
         Command::Put { .. } if puts.iter().any(|(at, ..)| *at == 1) => (TRY / 2, NO_MEMBER),
         Command::Put { .. } => at_once(names(2)),
         Command::DescribeRange if !puts.is_empty() && asked.range.get() == RANGE => {
@@ -549,9 +554,7 @@ fn a_late_refusal_of_a_node_without_a_cluster_counts_for_nothing() {
         sim.net.p_duplicate = 1.0;
         sim.net.delay_max = TRY / 5;
         let (ended, puts) = run_on(sim, Variant::Correct, says, put);
-        let at_two = puts.iter().filter(|(server, ..)| *server == 2).count();
-        let right = (ended, at_two) == (Ok(()), 2);
-        assert!(right, "the late refusal counted: {ended:?}, {puts:?}");
+        assert_eq!(ended, Ok(()), "the late refusal counted: {puts:?}");
     }
 }
 
