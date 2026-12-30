@@ -54046,6 +54046,69 @@ writes over it, and reads the key again once the first one has ended.
 
 ---
 
+## D-301 — A leader copies its range only when it has to send the copy, every server cuts its log by a record, and a log has a bound on its bytes (RAFT.md §1; ananke#461; after D-036, D-065 and D-250)
+
+**Decided 2026-12-30.**
+
+**What was wrong.** At each `snapshot_threshold` entries a leader copied all that its range holds, whether anybody needed the
+copy or not. While it copies, no range of that node applies anything, and the engine neither flushes nor compacts. A new
+cluster has one range for all keys. The threshold counted entries alone, so 1,024 values of 128 KiB were 128 MiB in the
+memory of one range. A follower that was always more than one threshold behind kept its leader's log for ever. And a follower
+cut its own log at its applied index, so when it led next, a server that lacked a few entries needed a copy of everything.
+
+**Decision.** `RaftConfig::copies_on_demand`, off by default and on in `ananke-server`, and with it `RaftConfig::log_bytes`.
+- *Every server cuts its log by records.* The log is due at `snapshot_threshold` entries or `log_bytes`, whichever comes
+  first. An entry counts its command and 128 bytes.
+- *A leader waits for its followers,* and for a copy that it streams, up to four times the bounds. Past that it cuts, and the
+  follower needs a copy. *A follower keeps the newest half of the bounds,* for the one that lags when it leads next.
+- *A copy is taken at an answer of a follower that needs it,* when the answer came after the cut, and goes to every follower
+  that waits. A take that fails is asked for again at the next answer.
+- *A follower is first asked for the entry at the log's start.* Its hint is the first index of the whole term that conflicts,
+  and it may lack no more than its last entry: a server that led and started again got a whole copy for one entry in 17 of
+  1,000 runs ([52695503343](https://github.com/pchrysostomou/ananke/actions/runs/52695503343)). Until it has answered, each heartbeat to it names that entry. A heartbeat that named the
+  log's end was taken for the probe that is out, and a follower whose answers are late got no copy, ever.
+- *For one interval between heartbeats after an install the refusals of that follower count for nothing.* It holds the
+  heartbeats that come while it installs and refuses them all when it is done. A leader that had just cut its log took that
+  for the need of a second copy ([52712105695](https://github.com/pchrysostomou/ananke/actions/runs/52712105695)). The interval ends by the ticks alone, so nobody waits for ever.
+- *The word that a record is on the disk goes before all that a persist held back* (SHARD.md §4). Behind it that word waited
+  for as long as a stream keeps the disk busy, and the log of a follower that catches up under load grew without a bound. An
+  append from before the log's new start is answered for what it carries up to there. The core asks for a record by what is
+  committed, for the word of what is applied waits in the same way. The other words of a node wait as before (an issue).
+- *The program keeps* 4,096 entries instead of 1,024, and 8 MiB (`log_mib`), which are 64 values of 128 KiB. Four times as
+  many for a node that is away are 16 seconds at 1,000 writes a second to one range, so a restart costs no copy. 16,384 were
+  turned down: a range that is written no more keeps its entries, and with a thousand such ranges that counts.
+
+**What it costs in memory.** There is no bound for a node (an issue): with 1,000 ranges of large values it may hold 8 GiB,
+and 32 if it leads them all while another is away. While it makes a copy it cuts no log, and one held 267 entries.
+
+**Turned down**
+- *A copy for a follower that was there lately,* the first form: one copy for nobody each time a node went away
+  ([52656084572](https://github.com/pchrysostomou/ananke/actions/runs/52656084572)).
+- *A copy at the first answer alone.* After a take that failed none was asked for again ([52658125837](https://github.com/pchrysostomou/ananke/actions/runs/52658125837)).
+- *A record at the index of the cut.* Only at the applied one are the last term and the configuration exact (D-036).
+- *The setting for all.* Every pinned seed of today would move.
+
+**How it is tested,** each beside what it has to catch, on the same seeds
+- Cores alone (`crates/ananke-raft/tests/copies.rs`), 16 tests ([52730047656](https://github.com/pchrysostomou/ananke/actions/runs/52730047656)). With a follower that is always 33 entries
+  behind the log held 57 at most and no copy was made. Without the setting it held 1,001, with 47 copies.
+- One group (`tests/snapshot.rs`), five servers of which two are away, 20 seeds: one copy when they are back, which both
+  install. Without the setting there are five meanwhile.
+- The node (`sim/copies.rs`), three servers with values of 4 KiB, one away for six seconds, 1,000 seeds ([52723187808](https://github.com/pchrysostomou/ananke/actions/runs/52723187808)). It
+  had everything within 3.9 seconds, after 2,857 copies in all, each for a server that lacked the range. A log that is due
+  has 50 ms for the asking, and is cut no later than the end of the one persist that is out when the first entry committed
+  after that begins to be applied. The check counts values and not entries, for the bound is on bytes and the first entry of
+  a term has none ([52719745692](https://github.com/pchrysostomou/ananke/actions/runs/52719745692)). Caught on each of 20 seeds: `CutsAndHasNothingToSend` (bit 54), the setting off, no
+  bound on bytes.
+- One node under a leader that always has eight appends on their way to it (`node/tests/stream.rs`), 20 seeds: its log held
+  39 entries at most where it is due at 32, and all 800 when the word waited behind the messages.
+- 23 planted faults, each red at the assertion that is meant for it ([52723187808](https://github.com/pchrysostomou/ananke/actions/runs/52723187808), [52724464908](https://github.com/pchrysostomou/ananke/actions/runs/52724464908), [52724905966](https://github.com/pchrysostomou/ananke/actions/runs/52724905966),
+  [52725839283](https://github.com/pchrysostomou/ananke/actions/runs/52725839283), [52727295894](https://github.com/pchrysostomou/ananke/actions/runs/52727295894), [52728003190](https://github.com/pchrysostomou/ananke/actions/runs/52728003190), [52730047656](https://github.com/pchrysostomou/ananke/actions/runs/52730047656)).
+
+**No seed moves.** The setting is off in every sweep, and the digests of the 185 families are those of the base
+([52653627129](https://github.com/pchrysostomou/ananke/actions/runs/52653627129), [52725871980](https://github.com/pchrysostomou/ananke/actions/runs/52725871980)). The new rows weigh a tenth, for their seeds have a cap ([52726665357](https://github.com/pchrysostomou/ananke/actions/runs/52726665357)).
+
+---
+
 ## D-302 — Three nodes as processes: a key outlives the node that leads, and a node closes the connection of a client that is gone (`crates/ananke-server/tests/cluster.rs`; follows D-292, D-299 and D-300)
 
 **Decided 2026-12-29.**
