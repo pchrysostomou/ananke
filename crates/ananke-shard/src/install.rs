@@ -62,8 +62,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ananke_env::{
-    Clock, Decision, Either, Environment, File, FileSystem, MAX_FRAME_LEN, OpenOptions, Socket,
-    StartOver, TraceEvent, race,
+    Clock, Decision, Either, Environment, File, FileSystem, OpenOptions, Socket, StartOver,
+    TraceEvent, race,
 };
 use ananke_raft::core::{RaftConfig, SnapshotAction};
 use ananke_raft::message::{Frame, Message, SnapshotStatus, take_mark};
@@ -4322,7 +4322,7 @@ impl<E: Environment> Task<E> {
             message,
         };
         if let Some(addr) = self.route(asker.id) {
-            let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
+            let mut builder = crate::frame::Builder::new(self.sock.largest());
             let encoded = answer.encode();
             if builder.fits(encoded.len()) {
                 builder.push(range, &encoded);
@@ -4333,7 +4333,7 @@ impl<E: Environment> Task<E> {
         // No route: back to the sender of the chunk's frame. The question about the route has
         // range 0 asked, and the next answer goes over the route once there is one.
         // D-230: an answer without a route goes back to its request's sender.
-        let mut returns = crate::returned::Returns::new(MAX_FRAME_LEN);
+        let mut returns = crate::returned::Returns::new(self.sock.largest());
         if returns.push((asker.sender, asker.id), range, &answer) {
             self.env
                 .trace(crate::returned::event(asker.id, range, &answer));
@@ -4620,7 +4620,7 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 pub(crate) mod tests {
     use super::*;
     use crate::snapshot::ONCE;
-    use ananke_env::Network;
+    use ananke_env::{MAX_FRAME_LEN, Network};
 
     /// A snapshot from before the last merge of its range.
     // D-272, D-208

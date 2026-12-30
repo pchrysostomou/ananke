@@ -1200,6 +1200,8 @@ a `u8` flag with the new voters when joint, and the learners, each list
 `count: u32 | ids`. A configuration that carries addresses has a payload tag of its own,
 and after the lists `count: u32` and for each address `id: u64 | len: u32 | bytes`
 (D-223). Everything is little-endian like the engine's records, under `MAX_FRAME_LEN`. A
+node of the sharded server that knows who it is puts a head of its own in front of the packet
+(SHARD.md §2, D-308); a message is the same behind it. A
 `decode` that fails is a dropped message, not a panic. The moirae bridge takes a
 `Decoder`, and `ananke-raft` provides one, `message::studio`, that turns a frame into
 `{"type": "raft.append-entries", "from": …, "term": …, "prevIndex": …, "entries": n}`

@@ -3938,7 +3938,7 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
 #[must_use]
 #[track_caller]
 pub fn messages_of(payload: &Payload) -> Vec<(u64, Message)> {
-    // D-309: a node that knows who it is puts a head before the packet. Whether the receiver took it, or
+    // D-308: a node that knows who it is puts a head before the packet. Whether the receiver took it, or
     // dropped it for what the head says, is not seen here.
     let payload = &match Head::read(payload.bytes()) {
         Read::Whole(head, body) if head.kind == Kind::Carried => body,

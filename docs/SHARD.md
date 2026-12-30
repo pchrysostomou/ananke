@@ -218,6 +218,27 @@ told that it is done (D-305). What stands on a node's disk can now say who the n
 a start that goes by it founds nothing on an empty one: it waits (D-306). Nothing sets that
 yet but tests.
 
+**Who a packet is from, and whom it is for.** A node that knows who it is puts a head of 52
+bytes in front of each packet: the cluster, the node, its store and its start, and the store
+that the packet is for (D-308). One for another store is dropped before anything else is
+looked at. So a yes to a vote that is still under way counts for nobody when two nodes have
+exchanged their addresses: without that rule both lead one term. A node that is no member yet
+neither sends nor takes a packet of the server, and it refuses a client in words, as every
+node does with a client of another cluster.
+
+Inside such a node the three bootstrap nodes have names in place of addresses, `0.0.0.N:0`
+for node N. Range 0's first state, its digest and the routes hold the names, so two files
+that differ in an address alone found the same cluster. The socket turns a name into the
+place where that node was last heard. A node beyond the three, and a client, keep their
+addresses. Where the node's identity is not set, nothing of this is there: no head, and
+addresses everywhere.
+
+Three things are missing there. Nobody compares the store that sends a packet with the one on
+file, so a second store of a node would be taken for the first; nothing makes one yet. A
+sender whose packet was for another store is told so and does nothing with it. And range 0 no
+longer refuses a new node that gives the address of one of the three, whose records hold
+names: nobody reaches that node, and it needs a new number.
+
 **A founding.** Where nodes know who they are, a cluster begins with an operator's word and at no other
 time (D-309). `init` goes to the smallest of the three founding nodes, *first*. It asks the two others,
 draws the cluster's number, and collects the store that each of them has drawn. It writes the three stores
@@ -615,7 +636,8 @@ groups (Q2, Q14):
   leads, for want of answers, the task steps the answers to that office which wait: those in
   the round in hand first, and then those in the inbox (D-279). A range that is held keeps its
   order, and nothing is taken for it. Sends leave through a per-peer outbox, one frame
-  per peer per flush, cut under `MAX_FRAME_LEN`. Figure 2's discipline (RAFT.md §1)
+  per peer per flush, cut under `MAX_FRAME_LEN`, less the head of a node that knows who it is
+  (§2, D-308). Figure 2's discipline (RAFT.md §1)
   holds per group: no output of a core is executed before a persist that precedes it
   in that core's outputs is durable, and no step of a core runs on state its own disk
   does not yet hold. No output of a core that persisted nothing waits on a sync. Each
