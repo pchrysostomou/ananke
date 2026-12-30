@@ -326,9 +326,11 @@ impl Settings {
             // measured.
             merge_wait: None,
             merge_without: None,
-            // The bound is there against reads that nobody will ever answer, and it is no knob. In the
-            // simulator 38 is more than its clients can have in flight (D-076). How many clients a real node
-            // has is not known beforehand. 4,096 reads that wait 10 ms each are 400,000 a second for a range.
+            // While so many reads of a range wait for their confirmation, the node refuses the next one
+            // (D-295). In good order a read waits for two rounds at most (D-297), and 4,096 that wait 10 ms each
+            // are 400,000 a second for one range. Where nobody confirms the leader, they are what it keeps: with
+            // keys of 4 KiB, the longest that it stores, 16 MiB for each range. It is no knob, since nobody has
+            // measured yet where another number would be right.
             reads_outstanding: 4_096,
             // No known-buggy variant, in a node that a file describes.
             node: NodeVariants::correct(),
@@ -407,6 +409,7 @@ mod tests {
         assert_eq!(config.engine.dir, PathBuf::from("data/engine"));
         assert_eq!(config.engine.memtable_bytes, 4 << 20);
         assert_eq!((config.inbox_bytes, config.snapshot_cap), (16 << 20, 2));
+        assert_eq!(config.reads_outstanding, 4_096);
         // The sample promises that no read depends on the time of an election (D-296).
         assert!(!config.lease_reads);
         assert!(config.raft.variants == RaftConfig::default().variants);
