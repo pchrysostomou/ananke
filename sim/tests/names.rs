@@ -10,6 +10,7 @@ use ananke_raft::store::{KeyPrefix, PURPOSE_CONFIG, PURPOSE_META};
 use ananke_shard::identity::Variant;
 use ananke_shard::invariants::all_for_moves;
 use ananke_sim::{names, raft, seeds, sweep};
+use bytes::Bytes;
 
 /// How many of the tier's seeds fail `check`, and what the first of them says.
 fn failing(check: impl Fn(u64) -> Result<(), String> + Sync + Send) -> (usize, usize, String) {
@@ -99,7 +100,7 @@ fn the_first_state_has_no_address_of_a_file() {
                 .filter(|(key, value)| than.get(*key) != Some(*value));
             differs.map(|(key, _)| key.clone()).collect::<Vec<_>>()
         });
-        let missing = |key| brought.contains(key) && !ran.again.contains_key(key);
+        let missing = |key: &Bytes| brought.contains(key) && !ran.again.contains_key(key);
         again.retain(|key| !drawn.contains(key) && !missing(key));
         [founding, again]
     };
@@ -140,7 +141,7 @@ fn a_collection_and_a_lookup_end_where_nodes_have_names() {
         }
         // The checks go by the messages too, so they have to see them behind the heads.
         let read = ran.records.iter().any(|record| match &record.event {
-            TraceEvent::MessageDelivered { payload, .. } => !raft::messages_of(payload).is_empty(),
+            TraceEvent::MessageSent { payload, .. } => !raft::messages_of(payload).is_empty(),
             _ => false,
         });
         if !read {

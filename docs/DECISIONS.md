@@ -54510,7 +54510,8 @@ outside a node and does not know the names.
   `RealAddressAsFrom` ends neither, on every seed. *Range 0's first state is the same for two files that differ in
   addresses alone,* at a founding and at a re-seed: `AddressInTheFirstState` shows on every seed.
 - The sweep's checks read a packet behind its head. One that is dropped for its head still counts as arrived.
-- The digests of the 185 families are what they were.
+- The digests of the 185 families are what they were. The three rows of the night's table are weighed by D-206's recipe
+  (run 52772860654), and all rows but those of shard 27 are divided again.
 
 ---
 
