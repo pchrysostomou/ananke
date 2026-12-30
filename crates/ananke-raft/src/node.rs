@@ -1236,7 +1236,8 @@ async fn incarnation<E: Environment>(
                 // PROPOSED(D-078): a follower compacts its log to its own applied
                 // index.
                 node.take_in_flight = false;
-                (Input::SnapshotTaken { index, term }, None, None, None)
+                // D-301: the core hears that no copy is under it.
+                (Input::SnapshotRecorded { index, term }, None, None, None)
             }
             Some(Event::TakeFailed) => {
                 node.take_in_flight = false;
