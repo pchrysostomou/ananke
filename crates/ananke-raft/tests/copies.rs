@@ -648,6 +648,22 @@ fn a_server_that_led_goes_on_by_entries_where_its_end_alone_conflicts() {
     }
 }
 
+/// A follower whose answers need longer than the time between two heartbeats gets its copy too, when
+/// it was away and the leader has cut its log behind it.
+#[test]
+fn a_late_follower_that_was_away_gets_its_copy() {
+    for ticks in 1..=8 {
+        let mut group = Group::new(&on());
+        group.silent.insert(3);
+        group.writes(1, 200, 8);
+        group.silent.remove(&3);
+        group.late = Some((3, ticks));
+        group.ticks(60);
+        assert!(group.all_have(1), "it hears {ticks} ticks late");
+        assert_eq!((group.asked, group.installs.len()), (1, 1));
+    }
+}
+
 /// A server that installs a copy answers the heartbeats of that time when it has the copy. The
 /// entries behind it are under way by then, and the leader may have cut its log behind them. Those
 /// answers say nothing of the entries, so nobody asks for another copy.

@@ -4339,10 +4339,15 @@ impl Raft {
             next = end + 1;
         }
         if sends.is_empty() && heartbeat {
+            // D-301: a heartbeat to a follower that is probed asks for the same entry again. One for
+            // the log's end would take the probe's place, and a follower whose answers need longer
+            // than the time between heartbeats would never be heard on the entry at the log's start.
+            let probe = progress.probe.filter(|_| self.config.copies_on_demand);
+            let prev = probe.map_or(next - 1, |probe| probe.max(self.snap_index));
             sends.push(Message::AppendEntries {
                 term,
-                prev_index: next - 1,
-                prev_term: self.term_at(next - 1).unwrap_or(0),
+                prev_index: prev,
+                prev_term: self.term_at(prev).unwrap_or(0),
                 entries: Vec::new(),
                 commit,
                 sent,
