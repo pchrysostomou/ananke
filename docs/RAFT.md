@@ -641,6 +641,9 @@ default, and the program `ananke-server` has it on. Then:
 - A follower whose hint lies before the start of the leader's log is asked for the entry at
   that start first. The hint is the first index of a whole term, and the follower may lack no
   more than its last entry. Only one that has another entry there, or none, needs a snapshot.
+- For one interval between heartbeats after a follower's install its refusals count for nothing.
+  They are answers to heartbeats that came while it installed, and the entries behind the
+  snapshot are under way to it by then.
 - A leader takes a snapshot at the answer of a follower that needs one, if that answer came
   after the cut, and streams it to every follower that waits for one. It takes none for a
   server that is away. A take that fails is asked for again at the next answer. A server that

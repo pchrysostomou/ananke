@@ -1356,6 +1356,13 @@ struct Progress {
     needs_snapshot: bool,
     /// Ticks since the follower last answered anything.
     quiet_ticks: u64,
+    /// How many ticks after its install a refusal of the follower still counts for nothing: one
+    /// interval between heartbeats. The heartbeats that came while it installed are answered when
+    /// that is over, and by then the entries behind the copy are under way to it. Their answers say
+    /// nothing of those entries. Where the log has been cut behind the copy meanwhile, one of them
+    /// would cost another copy. Looked at only with [`RaftConfig::copies_on_demand`].
+    // D-301: a copy is taken when one has to be sent.
+    settles: u64,
     /// The store incarnation the follower last answered with, once it has
     /// answered (RAFT.md §3): an answer carrying a different one means the
     /// follower runs on a rebuilt store whose log may have lost entries it once
@@ -2798,6 +2805,7 @@ impl Raft {
                 if self.config.copies_on_demand {
                     for progress in self.progress.values_mut() {
                         progress.quiet_ticks += 1;
+                        progress.settles = progress.settles.saturating_sub(1);
                     }
                     self.bound_the_log();
                 } else {
@@ -3055,6 +3063,7 @@ impl Raft {
                         given_up: false,
                         needs_snapshot: false,
                         quiet_ticks: 0,
+                        settles: 0,
                         incarnation: None,
                         match_started: false,
                         echoed_zero: false,
@@ -3461,6 +3470,7 @@ impl Raft {
         // D-049: a refused follower counts for check quorum only while its re-seed
         // stream progresses.
         progress.stream_acked = true;
+        progress.settles = self.config.heartbeat_ticks;
         let before = progress.matched;
         progress.matched = progress.matched.max(index);
         progress.next = progress.next.max(progress.matched + 1);
@@ -3876,6 +3886,7 @@ impl Raft {
                         given_up: false,
                         needs_snapshot: false,
                         quiet_ticks: 0,
+                        settles: 0,
                         incarnation: None,
                         match_started: false,
                         echoed_zero: false,
@@ -5052,6 +5063,10 @@ impl Raft {
                 if self.config.copies_on_demand && self.progress.get(&from).is_some_and(waits) {
                     self.replicate(from, false);
                 }
+                return;
+            }
+            // D-301: this can be of a heartbeat from before the copy, see `Progress::settles`.
+            if self.config.copies_on_demand && progress.settles > 0 && progress.probe.is_none() {
                 return;
             }
             progress.next = hint.max(1).max(progress.matched + 1);

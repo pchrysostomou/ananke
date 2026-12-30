@@ -17,6 +17,10 @@ const THRESHOLD: u64 = 16;
 const LARGE: usize = 128 << 10;
 const LOG_BYTES: u64 = 8 << 20;
 
+/// How many inputs may follow from one. No message needs time here, so two servers that ask and
+/// answer the same again and again would never come to the next tick.
+const FOLLOW: usize = 10_000;
+
 /// The setting, on.
 fn on() -> RaftConfig {
     RaftConfig {
@@ -131,7 +135,13 @@ impl Group {
         let mut todo = VecDeque::from([(id, input)]);
         // What the caller gives has come, also at a server that is late.
         let mut has_come = true;
+        let mut inputs = 0;
         while let Some((id, input)) = todo.pop_front() {
+            inputs += 1;
+            assert!(
+                inputs <= FOLLOW,
+                "there is no end of what follows from one input"
+            );
             let message = matches!(input, Input::Message { .. });
             let has_come = std::mem::take(&mut has_come);
             if message && self.silent.contains(&id) {
@@ -635,6 +645,42 @@ fn a_server_that_led_goes_on_by_entries_where_its_end_alone_conflicts() {
     }
     for before in 40..60 {
         assert_eq!(run(before, 100, 80), (true, false, 1, 1), "{before} writes");
+    }
+}
+
+/// A server that installs a copy answers the heartbeats of that time when it has the copy. The
+/// entries behind it are under way by then, and the leader may have cut its log behind them. Those
+/// answers say nothing of the entries, so nobody asks for another copy.
+#[test]
+fn late_answers_of_a_server_that_has_just_got_its_copy_cost_no_other() {
+    // One entry fewer than a log keeps for a stream, as many, and one more.
+    let room = STREAM_ROOM * THRESHOLD;
+    for (written, ticks) in [room - 1, room, room + 1]
+        .map(|n| [(n, 10), (n, 11)])
+        .concat()
+    {
+        let mut group = Group::new(&on());
+        group.silent.insert(3);
+        group.writes(1, 200, 8);
+        group.slow = true;
+        group.silent.remove(&3);
+        // What is sent to server 3 comes one interval between heartbeats later.
+        group.late = Some((3, on().heartbeat_ticks));
+        group.ticks(ticks);
+        let [(1, ServerId(3), copy, _)] = group.streams[..] else {
+            panic!("the streams are {:?}", group.streams);
+        };
+        group.writes(1, room - 2, 8);
+        group.writes(1, written - (room - 2), 8);
+        assert!(group.servers[&1].first_index() <= copy + 1);
+        group.end_streams();
+        group.ticks(1);
+        let cut = group.servers[&1].first_index() > copy + 1;
+        assert_eq!(cut, written > room, "{written} entries behind the copy");
+        group.ticks(20);
+        assert!(group.all_have(1));
+        let copies = (group.asked, group.installs.len());
+        assert_eq!(copies, (1, 1), "{written} entries behind the copy");
     }
 }
 
