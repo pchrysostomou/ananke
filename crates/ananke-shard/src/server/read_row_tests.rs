@@ -269,6 +269,72 @@ fn a_read_above_the_nodes_setting_is_refused_and_the_node_goes_on() {
     }
 }
 
+/// An install takes the place of a core that leads: its replica has won an office while the last chunk
+/// of an older leader's stream was being written. The reads that this core had not confirmed are
+/// refused then, each client once, as at the end of an office. When the replica leads again, it takes
+/// as many reads as its setting allows.
+///
+/// `ReadsOutliveTheirCore`, the node before D-295, tells nobody and keeps them registered. Nothing takes
+/// them back any more, so with as many as its setting allows it refuses every read of the range for good.
+// D-295
+#[test]
+fn an_install_over_a_core_that_leads_gives_its_reads_up() {
+    for given_up in [true, false] {
+        let (_sim, mut host, core, own) = led_host();
+        host.reads_outstanding = 3;
+        if !given_up {
+            host.node = NodeVariants::of(&[NodeVariant::ReadsOutliveTheirCore]);
+        }
+        let ask = |seq| {
+            let key = Bytes::from_static(b"k1");
+            asked_of(&host, &core, own.range, seq, Command::Get { key })
+        };
+        let taken = (true, None);
+        for seq in 0..3 {
+            assert_eq!(ask(seq), taken, "read {seq}, {given_up}");
+        }
+        let switched = SnapAnswer::Switched {
+            range: own.range,
+            at: Identity {
+                term: 2,
+                last_index: 30,
+                last_term: 2,
+                take: 0,
+            },
+            config: Box::new(Configuration::of(&host.initial)),
+            descriptor: Some(Box::new(own.clone())),
+            before: Some(Box::new(own.clone())),
+            decided: host.env.decision(),
+        };
+        let work = host.local_core(&Local::Snapshot(switched), &core);
+        let CoreWork::Restore(installed) = work else {
+            panic!("an install puts a core of its own there, {given_up}");
+        };
+        assert_eq!(installed.role(), Role::Follower, "{given_up}");
+        let mut told = Vec::new();
+        while let Some((to, bytes)) = host.answers.remove_first(|_| true) {
+            let answer = RangedResponse::decode(bytes).expect("the answer decodes");
+            assert_eq!((to, answer.range), (client_addr(), own.range));
+            told.push((answer.response.seq, answer.response.reply));
+        }
+        let refused = Reply::NotLeader { leader: None };
+        let expected: Vec<_> = (0..3).map(|seq| (seq, refused.clone())).collect();
+        let expected = if given_up { expected } else { Vec::new() };
+        assert_eq!(told, expected, "{given_up}");
+        // The core that led stands here for the replica's next office.
+        for seq in 3..6 {
+            let next = if given_up {
+                taken.clone()
+            } else {
+                (false, Some(refused.clone()))
+            };
+            assert_eq!(ask(seq), next, "read {seq}, {given_up}");
+        }
+        let above = (false, Some(refused));
+        assert_eq!(ask(6), above, "one above the setting, {given_up}");
+    }
+}
+
 /// A confirmed read that stays registered after its turn counts against no bound, and nothing takes
 /// it back. So the host looks for one whenever the loop takes an event behind a row, and fails its
 /// node if there is one. It names no read that was served, and none that is not confirmed yet.

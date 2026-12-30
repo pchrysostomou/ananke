@@ -746,7 +746,8 @@ impl LeftRecords {
 /// serves other clients: that is [`ServerConfig::reads_outstanding`].
 ///
 /// A registration lives from the step that hands the read to the core until that
-/// core answers it (`read_ready`, `read_dropped`) or refuses it at the step, so what
+/// core answers it (`read_ready`, `read_dropped`) or refuses it at the step, or until an
+/// install or a removal takes the core away (`ServerHost::give_up_reads`), so what
 /// stands here at any moment is the reads the clients of this range have in flight
 /// with this replica — and, since a client's retry is registered again beside its
 /// first registration (issue #125), as many of them as its clients retried while the
@@ -1583,6 +1584,28 @@ impl<E: Environment> ServerHost<E> {
             });
             let descriptors = vec![by.encode()];
             self.answer_later(range, to, client, seq, Reply::RangeMismatch { descriptors });
+        }
+    }
+
+    /// Refuses the reads that `range`'s core held when an install replaced it, as that core does
+    /// with its reads at the end of its office. The core in its place knows none of them. So nothing
+    /// would ever take them back, and each would count against [`ServerConfig::reads_outstanding`] for
+    /// good.
+    ///
+    /// Only a core that led as the install took hold of its range has any. That takes a replica which
+    /// won an office while the last chunk of an older leader's stream was being written to its disk.
+    // D-295
+    fn give_up_reads(&self, range: RangeId) {
+        if self.node.contains(NodeVariant::ReadsOutliveTheirCore) {
+            return;
+        }
+        let Some(replica) = self.replica(range) else {
+            return;
+        };
+        let given_up = lock(&replica).reads.take(|_| true);
+        for WaitingRead { from, request, .. } in given_up {
+            let reply = Reply::NotLeader { leader: None };
+            self.answer_later(range, from, request.client, request.seq, reply);
         }
     }
 
@@ -3263,7 +3286,10 @@ impl<E: Environment> Host for ServerHost<E> {
                     descriptor.as_deref(),
                     before.as_ref(),
                 ) {
-                    Some(installed) => CoreWork::Restore(Box::new(installed)),
+                    Some(installed) => {
+                        self.give_up_reads(*range);
+                        CoreWork::Restore(Box::new(installed))
+                    }
                     None => self.released(*range, *decided),
                 };
                 // The range's applied index is restated, in the store and in the `apply`

@@ -648,6 +648,11 @@ pub enum NodeVariant {
     /// itself as failed, which it has not.
     // D-295
     ReadsWaitWithoutABound,
+    /// The reads that wait on a core stay registered when an install replaces it: the node before
+    /// D-295. The core in its place knows none of them, so their clients hear nothing, and each one
+    /// counts for good against what the node lets wait.
+    // D-295
+    ReadsOutliveTheirCore,
 }
 
 impl NodeVariant {
@@ -721,6 +726,7 @@ impl NodeVariant {
         NodeVariant::ApplyFailsAlone,
         NodeVariant::SocketEndsUnsaid,
         NodeVariant::ReadsWaitWithoutABound,
+        NodeVariant::ReadsOutliveTheirCore,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -982,6 +988,7 @@ impl NodeVariant {
             NodeVariant::SocketEndsUnsaid => 1 << 66,
             // D-295
             NodeVariant::ReadsWaitWithoutABound => 1 << 67,
+            NodeVariant::ReadsOutliveTheirCore => 1 << 68,
         }
     }
 
@@ -1057,6 +1064,7 @@ impl NodeVariant {
             NodeVariant::ApplyFailsAlone => "ApplyFailsAlone",
             NodeVariant::SocketEndsUnsaid => "SocketEndsUnsaid",
             NodeVariant::ReadsWaitWithoutABound => "ReadsWaitWithoutABound",
+            NodeVariant::ReadsOutliveTheirCore => "ReadsOutliveTheirCore",
         }
     }
 }
@@ -1188,7 +1196,9 @@ mod tests {
         // D-274: one is a frame for each message.
         // D-294: one is an apply that fails and does not end the node, and one a socket whose error
         // is not said.
-        assert_eq!(NodeVariant::BUGS.len(), 68);
+        // D-295: one lets reads wait without a bound, and one leaves them registered when an install
+        // replaces their core.
+        assert_eq!(NodeVariant::BUGS.len(), 69);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
