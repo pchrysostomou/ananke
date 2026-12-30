@@ -54577,4 +54577,55 @@ the three disks have to agree on it once, whatever is lost, late or doubled, how
 
 ---
 
-_Next entry: D-310. Add one before implementing anything not covered above._
+## D-310 — A node starts by who it is, a person founds its cluster with one command, and a client hears what that means
+
+**Decided 2026-12-30** as the last part of step 9 of the program that runs real nodes (D-292). It closes #43 (SHARD.md
+§2).
+
+**Question.** The file `NODE` (D-306), the head of each packet (D-308) and the founding (D-309) were there, and only
+tests used them. The program still founded a store wherever it found none: a node with a new disk voted as if it had
+never seen anything, and an acknowledged write could be lost. What does it do with each state of its directory, how does
+a person say that a cluster begins, and what does a client hear from a node without one?
+
+**Decided.**
+- *A start goes by `NODE`.* A member goes on. Without `NODE` and without an engine the node waits, says so at once and
+  each minute, and writes nothing. Every other state ends the start, with a code and words, and is left as it is: 11 no
+  directory, 12 taken, 13 no room, 14 founded with another `[cluster]`, 15 not this node's or not whole, 17 written by a
+  later version. No text tells a person to empty or to delete anything.
+- *`[cluster]` in `NODE`* is the three numbers and the first ranges, and no address. So a node may move to another
+  address, and 14 means what it says.
+- *One socket* serves the waiting node and then its server, so no packet is lost between the two and no other process
+  gets the address.
+- *The ballast* is made once this process has become a member. A waiting node makes none.
+- *`ananke-server init --config FILE`* gives the order to the node of the file and says each second for whom that waits.
+  It ends with 0 once the node is a member, also where it was one before, with 1 where the node refuses for good, and
+  with 3 where it hears nothing new for a minute (`--patience`); the founding then goes on without it. `--give-up C` is
+  the person's word of D-309.
+- *The order is typed again only while nobody answers,* or after three seconds of silence, and never once the node has
+  said that it founds: each order that a founding node takes begins a new founding.
+- *A file with a fourth node is refused* (10). Nothing in the program could add one yet, and it would wait for good.
+- *A client hears `NoMemberYet`, and `AnotherCluster` where it names one.* A node says that of itself alone, so the
+  client asks the next one and forgets that this one leads. A read, and a write that no node has taken, end as *not
+  done* (3). A write that was sent stays open until the patience ends and is then *unknown* (4): another node can have
+  it, or a late packet still bring it. It is not sent again.
+
+**What the design did not have.**
+- *The client's care.* The design let such a refusal end a write as not done. That would be wrong where the write had
+  gone to another node before.
+- *The words of a waiting node,* for whom it waits and what a person types, come at each step and not only each minute.
+
+**Shown.**
+- *The digests* of the 185 families are what they were (runs 52818489518, 52826577923).
+- *By processes:* RUNPROC
+- *Planted faults* are red at their words beside a green control: four of the start (run 52824518648), six of `init`
+  (runs 52829406483, 52829700271, RUNSEVEN), five of the client (run 52829431173).
+
+*No check got weaker:* PLACE
+
+**What this does not do.** A node whose disk is lost stays out: its number gets no new store yet (#457, step 11 of
+#459). A directory from an older copy is not noticed (#460). A client names no cluster yet (step 10). Nothing is
+encrypted, and whoever reaches the port can give an order (`insecure_network`).
+
+---
+
+_Next entry: D-311. Add one before implementing anything not covered above._
