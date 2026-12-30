@@ -53730,9 +53730,9 @@ begins to refuse, and a line with how many they were once it has refused none fo
   `RefusedReadLeft` is caught on 471 of the sharded sweep, 341 by the number, on 137 of the node's and on none of the
   ranges' scenario; `UnconfirmableReadKept` on 8 of the sharded sweep, 6 by the number, on none of the node's, and on all
   200 of its own scenario.
-- *Plants*: sixteen, each red at the assertion that it is for: seven before the last change of the code (52643440411,
-  52647637975), nine after it (52649182592, 52650462438, 52651310185, 52651974306), where both controls pass.
-- *No seed moves:* 185 families of the sweeps with 200 seeds each have the same records (52616445428, 52649165431).
+- *Plants*: twenty, each red at the assertion that it is for (52643440411, 52647637975, 52649182592, 52650462438,
+  52651310185, 52651974306; the log, the number and the follower: 52694242018).
+- *No seed moves:* 185 families of sweeps at 200 seeds each have the same records (52616445428, 52649165431, 52694242018).
 
 **Rejected.** *To take back every registered read at each install:* so it was first. On a follower those are the reads that
 a fault left behind, so `RefusedReadLeft` was caught on 3 of the first 100 seeds of the node's sweep, for 11 before, and a
