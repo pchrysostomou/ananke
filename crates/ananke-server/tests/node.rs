@@ -17,7 +17,10 @@ use ananke_shard::client::MAX_VALUE_LEN;
 use ananke_shard::identity::{NodeFile, Order, Standing};
 use bytes::Bytes;
 use found::{init, member};
-use support::{KEYS, Running, addresses, ask, read, runs, start, typed, wait, write};
+use support::{
+    KEYS, OPENED, Running, WAITS, addresses, ask, holds, moves, read, runs, start, typed, wait,
+    write,
+};
 
 /// One node with a file of its own and an empty data directory.
 struct Node {
@@ -64,39 +67,13 @@ impl Node {
 
     /// Everything in the data directory but the lock, with its bytes.
     fn holds(&self) -> Vec<(std::path::PathBuf, Option<Bytes>)> {
-        let mut left = vec![self.at("data")];
-        let mut held = Vec::new();
-        RealEnv::run(|env| async move {
-            while let Some(path) = left.pop() {
-                if let Ok(names) = env.fs().read_dir(&path).await {
-                    left.extend(names.iter().map(|name| path.join(name)));
-                    held.push((path, None));
-                } else if !path.ends_with("LOCK") {
-                    let file = env.fs().open(&path, OpenOptions::new().read(true)).await?;
-                    let size = usize::try_from(file.size().await?).expect("small");
-                    held.push((path, Some(file.read_at(0, size).await?)));
-                }
-            }
-            held.sort();
-            Ok::<_, std::io::Error>(held)
-        })
-        .expect("read")
+        holds(&self.at("data"))
     }
 
     /// Moves `from` in the node's directory to `kept`, and makes an empty directory in its place if `empty`.
     fn moves(&self, from: &str, empty: bool) {
-        let (from, kept) = (
-            self.at(from),
-            self.at(&format!("kept-{}", from.replace('/', "-"))),
-        );
-        RealEnv::run(|env| async move {
-            env.fs().rename(&from, &kept).await?;
-            match empty {
-                true => env.fs().create_dir_all(&from).await,
-                false => Ok(()),
-            }
-        })
-        .expect("moved away");
+        let kept = self.at(&format!("kept-{}", from.replace('/', "-")));
+        moves(&self.at(from), &kept, empty);
     }
 
     fn at(&self, name: &str) -> std::path::PathBuf {
@@ -179,12 +156,6 @@ fn size(path: &Path) -> Option<u64> {
 
 /// The node says it before it looks at its store.
 const RUNS: &str = "node 1 starts on";
-
-/// The node traces it once at each start. By then it listens, and its store has been compared with its file.
-const OPENED: &str = "RangesRestated";
-
-/// The node says it at its start and each minute while its directory is empty.
-const WAITS: &str = "found: \"blank\", does: \"waits\"";
 
 #[test]
 fn a_file_that_is_not_right_is_named_with_its_line() {

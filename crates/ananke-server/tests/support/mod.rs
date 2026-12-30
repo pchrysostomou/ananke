@@ -2,7 +2,7 @@
 
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -19,6 +19,12 @@ use bytes::Bytes;
 
 /// The range that has every key of a user, until somebody splits it.
 pub const KEYS: RangeId = RangeId(2);
+
+/// The node traces it once at each start. By then it listens, and its store has been compared with its file.
+pub const OPENED: &str = "RangesRestated";
+
+/// The node says it at its start and each minute while its directory is empty.
+pub const WAITS: &str = "found: \"blank\", does: \"waits\"";
 
 /// A process of the program. It is killed when this is dropped, also where a test fails: one that is left
 /// over keeps the output of the tests open, and whoever reads that waits for good.
@@ -127,6 +133,11 @@ pub fn runs(dir: &Path, line: &str) -> (Option<i32>, String) {
 /// Types `ananke-server init` with the file `node.toml` in `dir` and `more`. Gives its exit code and all that
 /// it has said.
 pub fn typed(dir: &Path, more: &[&str]) -> (Option<i32>, String) {
+    heard(types(dir, more))
+}
+
+/// [`typed`] up to the start of the command.
+pub fn types(dir: &Path, more: &[&str]) -> Running {
     let child = Command::new(env!("CARGO_BIN_EXE_ananke-server"))
         .args(["init", "--config"])
         .arg(dir.join("node.toml"))
@@ -135,7 +146,11 @@ pub fn typed(dir: &Path, more: &[&str]) -> (Option<i32>, String) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn();
-    let mut child = Running(child.expect("started"));
+    Running(child.expect("started"))
+}
+
+/// The rest of [`typed`]: the exit code of the command and all that it has said.
+pub fn heard(mut child: Running) -> (Option<i32>, String) {
     let code = end_of("init", &mut child);
     let mut said = String::new();
     let answers = child.0.stdout.as_mut().expect("a pipe");
@@ -194,4 +209,38 @@ pub fn read(path: &Path) -> String {
         let bytes = file.read_at(0, size).await.expect("read");
         String::from_utf8_lossy(&bytes).into_owned()
     })
+}
+
+/// Everything in the directory `dir` but the lock, with its bytes.
+pub fn holds(dir: &Path) -> Vec<(PathBuf, Option<Bytes>)> {
+    let mut left = vec![dir.to_path_buf()];
+    let mut held = Vec::new();
+    RealEnv::run(|env| async move {
+        while let Some(path) = left.pop() {
+            if let Ok(names) = env.fs().read_dir(&path).await {
+                left.extend(names.iter().map(|name| path.join(name)));
+                held.push((path, None));
+            } else if !path.ends_with("LOCK") {
+                let file = env.fs().open(&path, OpenOptions::new().read(true)).await?;
+                let size = usize::try_from(file.size().await?).expect("small");
+                held.push((path, Some(file.read_at(0, size).await?)));
+            }
+        }
+        held.sort();
+        Ok::<_, std::io::Error>(held)
+    })
+    .expect("read")
+}
+
+/// Moves `from` to `to`, and makes an empty directory in its place if `empty`: a disk that is not mounted
+/// any more.
+pub fn moves(from: &Path, to: &Path, empty: bool) {
+    RealEnv::run(|env| async move {
+        env.fs().rename(from, to).await?;
+        match empty {
+            true => env.fs().create_dir_all(from).await,
+            false => Ok(()),
+        }
+    })
+    .expect("moved away");
 }

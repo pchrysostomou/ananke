@@ -3,21 +3,22 @@
 //! them.
 
 mod support;
+#[path = "support/three.rs"]
+mod three;
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use ananke_env::{Environment, FileSystem, Lock, RealEnv};
 use ananke_raft::apply::{Command as Asked, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::RangeId;
 use ananke_shard::system::META_RANGE;
-use support::{KEYS, Running, addresses, ask, end_of, read, runs, start, typed, wait, write};
+use support::{KEYS, OPENED, Running, WAITS, ask, end_of, holds, moves, runs, start, typed, wait};
+use three::{Ground, Node, three};
 
 /// The exit codes of `ananke-client`: it is done, the key has no value, it has not happened and will not,
 /// and nobody can say.
@@ -26,21 +27,13 @@ const NO_VALUE: i32 = 1;
 const NOT_DONE: i32 = 3;
 const UNKNOWN: i32 = 4;
 
-struct Node {
-    /// It stands first, so that it is killed before its directory goes.
-    running: Option<Running>,
-    dir: PathBuf,
-    addr: SocketAddr,
-}
-
 /// Three nodes that found a cluster, and what each key can have. Node 1 is the first of them.
 struct Cluster {
     nodes: Vec<Node>,
     /// A write that is done leaves its value alone. One that ended as unknown may have happened, or may still
     /// happen, so it leaves two: the key has the old value or the new one.
     keys: BTreeMap<String, Vec<Option<String>>>,
-    _dir: tempfile::TempDir,
-    _ports: Lock,
+    _ground: Ground,
 }
 
 impl Drop for Cluster {
@@ -55,10 +48,6 @@ impl Drop for Cluster {
 }
 
 impl Node {
-    fn log(&self) -> String {
-        read(&self.dir.join("log"))
-    }
-
     /// How often the node says `what`.
     fn says(&self, what: &str) -> usize {
         self.log().matches(what).count()
@@ -85,30 +74,14 @@ impl Node {
 impl Cluster {
     /// `first` stands at the top of each node's file. A person founds the cluster, with one command.
     fn new(first: &str) -> Self {
-        let dir = tempfile::tempdir().expect("a directory");
-        let (ports, lock) = addresses();
-        let mut nodes = String::new();
-        for (at, addr) in ports.iter().enumerate() {
-            nodes += &format!("{} = \"{addr}\"\n", at + 1);
+        let (mut nodes, ground) = three(first);
+        for node in &mut nodes {
+            node.running = Some(start(&node.dir));
         }
-        let node = |(at, addr)| {
-            let dir = dir.path().join(format!("node-{}", at + 1));
-            let data = dir.join("data");
-            let made = data.clone();
-            RealEnv::run(|env| async move { env.fs().create_dir_all(&made).await }).expect("made");
-            let own = format!("{first}\nballast_mib = 0\nid = {}\ndata = {data:?}", at + 1);
-            write(
-                &dir.join("node.toml"),
-                format!("{own}\n[cluster.nodes]\n{nodes}"),
-            );
-            let running = Some(start(&dir));
-            Node { running, dir, addr }
-        };
         let cluster = Self {
-            nodes: ports.into_iter().enumerate().map(node).collect(),
+            nodes,
             keys: BTreeMap::new(),
-            _dir: dir,
-            _ports: lock,
+            _ground: ground,
         };
         let (code, said) = typed(&cluster.nodes[0].dir, &["--patience", "50"]);
         assert_eq!(code, Some(0), "{said}");
@@ -255,6 +228,22 @@ fn end(mut client: Running) -> (i32, String) {
     (code, out)
 }
 
+/// Asks that the client with the nodes `nodes` says `says` and that nothing was done.
+fn is_not_done(nodes: &str, args: &[&str], says: &str) {
+    let client = Command::new(client())
+        .args(["--nodes", nodes, "--timeout", "3"])
+        .args(args)
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut client = Running(client.expect("started"));
+    let code = end_of("the client", &mut client);
+    let mut said = String::new();
+    let errors = client.0.stderr.as_mut().expect("a pipe");
+    errors.read_to_string(&mut said).expect("a text");
+    assert_eq!(code, Some(NOT_DONE), "{args:?}: {said}");
+    assert!(said.contains(says), "{args:?}: {says}: {said}");
+}
+
 /// The keys are written before the kill, at the kill and while the node is away. Some of them have an old
 /// value on the disk of the node that was killed, which it must not give any more. That node is told too.
 fn a_cluster_loses_the_node_that_leads(first: &str, meanwhile: usize) -> (Cluster, usize) {
@@ -365,4 +354,55 @@ fn a_node_that_may_not_read_its_store_gives_nothing_up() {
     });
     assert!(node.log().contains(" WARN  RaftRefused {"), "it says why");
     cluster.read_all(&[1, 2, 3]);
+}
+
+/// ananke#43: the disk of node 2 is not mounted at its start, so it finds an empty directory. As a voter with
+/// no memory it could make a majority for a second leader or lose a write that is done. So it waits and says
+/// so, and has no vote: without node 3 nothing is written. With its own disk it is the voter that it was.
+#[test]
+fn a_node_that_finds_an_empty_disk_waits_and_has_no_vote() {
+    let mut cluster = Cluster::new("");
+    cluster.put("before", 2);
+    let dir = cluster.nodes[1].dir.clone();
+    let (data, kept) = (dir.join("data"), dir.join("kept"));
+    cluster.nodes[1].running = None;
+    moves(&data, &kept, true);
+    let before = cluster.nodes[1].log().len();
+    cluster.nodes[1].running = Some(start(&dir));
+    let now = |cluster: &Cluster| cluster.nodes[1].log()[before..].to_owned();
+    wait("node 2 waits on its empty disk", || {
+        now(&cluster).contains(WAITS)
+    });
+
+    cluster.put("meanwhile", 2);
+    cluster.read_all(&[1, 3]);
+    let alone = cluster.named(&[2]);
+    let says = "not done: the node that was asked is in no cluster yet";
+    is_not_done(&alone, &["get", "before-0"], says);
+    is_not_done(&alone, &["put", "nowhere", "x"], says);
+
+    cluster.nodes[2].running = None;
+    let (code, _) = end(begin(
+        &cluster.named(&[1, 2]),
+        &["--timeout", "8", "put", "alone", "x"],
+    ));
+    assert!(
+        !cluster.ended("alone", "x", code),
+        "node 2 has a vote on an empty disk"
+    );
+    let dir = cluster.nodes[2].dir.clone();
+    cluster.nodes[2].running = Some(start(&dir));
+    cluster.put("again", 1);
+    let said = now(&cluster);
+    assert!(!said.contains(OPENED), "a server on an empty disk: {said}");
+    assert_eq!(holds(&data), [(data.clone(), None)], "node 2 has a store");
+
+    cluster.nodes[1].running = None;
+    moves(&data, &cluster.nodes[1].dir.join("empty"), false);
+    moves(&kept, &data, false);
+    cluster.nodes[1].running = Some(start(&cluster.nodes[1].dir));
+    wait("node 2 runs with its own disk", || {
+        now(&cluster).contains(OPENED)
+    });
+    cluster.read_all(&[2]);
 }
