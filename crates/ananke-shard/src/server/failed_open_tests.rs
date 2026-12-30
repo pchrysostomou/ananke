@@ -12,6 +12,7 @@ use ananke_raft::store::Marker;
 
 use super::collection_tests::{at, servers};
 use super::*;
+use crate::open_splits::{OpenSplit, record_into, record_key};
 
 const DIR: &str = "/n";
 /// The ranges that configuration names beside the two of the system.
@@ -89,6 +90,8 @@ struct Course {
     /// Why it gave up its engine, if it did.
     gave_up: Option<String>,
     held: Held,
+    /// Whether it had restated all that it holds. What it still reads then is its lease.
+    restated: bool,
 }
 
 /// One start. With `refuse` the disk refuses the operation behind so many others, unless the start has
@@ -101,16 +104,16 @@ fn one_start(sim: &mut Sim, node: NodeId, variants: Variants, refuse: Option<u64
     }
     let error = starts(sim, node, variants);
     let mut from = begin;
-    let mut over = false;
-    while !over {
+    let mut restated = false;
+    while !restated && error.lock().expect("the error").is_none() {
         sim.run_steps(1);
         let trace = sim.trace_from(from);
         from += trace.len();
-        // The last word of a start: all that the node holds is restated.
         let last = |event: &TraceEvent| matches!(event, TraceEvent::RangesRestated { .. });
-        over = trace.iter().any(|record| last(&record.event));
-        over |= error.lock().expect("the error").is_some();
+        restated = trace.iter().any(|record| last(&record.event));
     }
+    // The lease is read behind that word, and long before the first election.
+    sim.run_for(Duration::from_millis(1));
     let refused = sim.env(node).fs().refused();
     if refused.is_some() {
         // A task of the engine can have met it, and the node ends a little later.
@@ -141,6 +144,7 @@ fn one_start(sim: &mut Sim, node: NodeId, variants: Variants, refuse: Option<u64
         traced,
         gave_up,
         held,
+        restated,
     }
 }
 
@@ -186,7 +190,8 @@ fn value(index: Index) -> Bytes {
 }
 
 /// A node that has founded its four ranges, with entries in both that clients write to: its engine has
-/// tables and a log of several segments.
+/// tables and a log of several segments. The oldest writes by hand, which are in tables by now, are an
+/// open split of L and the node's lease.
 fn machine() -> (Sim, NodeId) {
     let mut sim = Sim::new(SimConfig::new(30_420));
     let node = sim.add_node();
@@ -199,6 +204,18 @@ fn machine() -> (Sim, NodeId) {
         let (left, _) = opened.expect("L's store opens");
         let opened = left.open_sibling(KeyPrefix::group(R.get())).await;
         let (right, _) = opened.expect("R's store opens");
+        let mut oldest = WriteBatch::new();
+        let split = OpenSplit {
+            right: RangeId(9),
+            index: 1,
+            term: 3,
+        };
+        record_into(&KeyPrefix::group(L.get()), &[split], &mut oldest);
+        let (run, first, last) = (1, 9, 16);
+        let lease = LeaseRecord { run, first, last };
+        oldest.put(system::lease_key(ServerId(1)), lease.encode());
+        let written = left.engine().write(oldest, true).await;
+        written.expect("a write");
         for index in 1..=ENTRIES {
             for (range, store) in [(L, &left), (R, &right)] {
                 let command = Command::Put {
@@ -264,7 +281,7 @@ fn an_error_of_the_disk_at_a_nodes_start_costs_the_start_and_no_range() {
     }
     let as_it_was = Variants::of(&[Variant::FailedOpenIsLoss]);
     let (mut given_up, mut ended_as_it_was) = (BTreeMap::new(), BTreeSet::new());
-    let mut went_on = Vec::new();
+    let (mut went_on, mut behind) = (Vec::new(), Vec::new());
     let (mut operations, mut cost) = (0, 0);
     for skip in 0.. {
         let (mut sim, node) = machine();
@@ -278,6 +295,9 @@ fn an_error_of_the_disk_at_a_nodes_start_costs_the_start_and_no_range() {
         if let Some(reason) = first.ended {
             assert!(reason.contains("the disk refused the"), "{what}: {reason}");
             assert_eq!(first.traced, [reason], "operation {skip}, the {what}");
+            if first.restated {
+                behind.push(what.clone());
+            }
         } else {
             assert_eq!(first.held, whole, "operation {skip}, the {what}");
             went_on.push(what.clone());
@@ -319,12 +339,102 @@ fn an_error_of_the_disk_at_a_nodes_start_costs_the_start_and_no_range() {
         println!("  the {what}: {reason}");
     }
     println!("ended as it was: {ended_as_it_was:?}");
+    println!("ended with every range restated: {behind:?}");
     println!("the node goes on without: {went_on:?}");
     for file in ["CURRENT", ".sst", ".wal"] {
         let costs = |what: &String| what.starts_with("read of") && what.ends_with(file);
         assert!(given_up.keys().any(costs), "{file}: {given_up:?}");
     }
     assert!(went_on.is_empty(), "{went_on:?}");
+    let of_a_table = |what: &String| what.starts_with("read of") && what.ends_with(".sst");
+    assert!(behind.iter().any(of_a_table), "the lease: {behind:?}");
+}
+
+/// Each operation of a node's first start, refused once: the write of what its ranges begin with is one
+/// of them. The start ends with the disk's error and says so, and the next one founds the same ranges.
+/// The node as it was gives up the engine that it has only begun, and has no range for clients then.
+#[test]
+fn an_error_of_the_disk_at_a_nodes_first_start_costs_the_start_and_the_next_founds_its_ranges() {
+    let fresh = || {
+        let mut sim = Sim::new(SimConfig::new(30_421));
+        let node = sim.add_node();
+        (sim, node)
+    };
+    let has = |held: &Held| held.keys().copied().collect::<Vec<_>>();
+    let (mut sim, node) = fresh();
+    let founded = one_start(&mut sim, node, Variants::correct(), None).held;
+    assert_eq!(has(&founded), [0, 1, 2, 3]);
+    let as_it_was = Variants::of(&[Variant::FailedOpenIsLoss]);
+    let (mut refused, mut given_up, mut went_on) = (Vec::new(), Vec::new(), Vec::new());
+    for skip in 0.. {
+        let (mut sim, node) = fresh();
+        let first = one_start(&mut sim, node, Variants::correct(), Some(skip));
+        assert_eq!(first.gave_up, None, "operation {skip}: {first:?}");
+        let Some(what) = first.refused.clone() else {
+            assert_eq!((first.ended, first.held), (None, founded));
+            break;
+        };
+        if let Some(reason) = first.ended {
+            assert!(reason.contains("the disk refused the"), "{what}: {reason}");
+            assert_eq!(first.traced, [reason], "operation {skip}, the {what}");
+        } else {
+            went_on.push(what.clone());
+        }
+        stop(&mut sim, node, skip % 2 == 1);
+        let next = one_start(&mut sim, node, Variants::correct(), None);
+        assert_eq!(
+            (next.ended, next.gave_up, next.held),
+            (None, None, founded.clone()),
+            "after operation {skip}, the {what}"
+        );
+
+        let (mut sim, node) = fresh();
+        let first = one_start(&mut sim, node, as_it_was, Some(skip));
+        if first.gave_up.is_some() {
+            stop(&mut sim, node, false);
+            let next = one_start(&mut sim, node, as_it_was, None);
+            assert_eq!(
+                has(&next.held),
+                [0, 1],
+                "after operation {skip}, the {what}"
+            );
+            given_up.push(what.clone());
+        }
+        refused.push(what);
+    }
+    println!(
+        "{} operations of a node's first start, each refused once",
+        refused.len()
+    );
+    println!(
+        "{} of them cost the node as it was its engine: {given_up:?}",
+        given_up.len()
+    );
+    println!("the node goes on without: {went_on:?}");
+    let of_a_log = |what: &String| what.starts_with("sync of") && what.ends_with(".wal");
+    assert!(refused.iter().any(of_a_log), "{refused:?}");
+    assert!(!given_up.is_empty(), "{refused:?}");
+    assert!(went_on.is_empty(), "{went_on:?}");
+}
+
+/// A record of a range that is none ends the start as an error of the disk does: with its reason in the
+/// trace, and with nothing given up.
+#[test]
+fn a_record_of_a_range_that_is_none_ends_the_start_and_the_trace_has_the_reason() {
+    let prefix = KeyPrefix::group(L.get());
+    for key in [prefix.descriptor_key(), record_key(&prefix)] {
+        let (mut sim, node) = machine();
+        let env = sim.env(node);
+        by_hand(&mut sim, node, async move {
+            let opened = RaftStore::open_dir(env, engine(), KeyPrefix::group(L.get())).await;
+            let (store, _) = opened.expect("L's store opens");
+            let written = store.engine().put(key, Bytes::from_static(b"none")).await;
+            written.expect("a write");
+        });
+        let start = one_start(&mut sim, node, Variants::correct(), None);
+        let reason = start.ended.expect("the start ends");
+        assert_eq!((start.traced, start.gave_up), (vec![reason], None));
+    }
 }
 
 /// Flips a bit in the middle of the engine's oldest table.
