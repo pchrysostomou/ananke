@@ -28,6 +28,7 @@ fn is(standing: Standing, rules: Variant) -> Identity {
             count: 1,
             run: Run::default(),
             standing,
+            rebuilt: false,
             founding: 9,
             peers: (1..=3).map(|id| (id, peer(id))).collect(),
             gave_up: vec![49],

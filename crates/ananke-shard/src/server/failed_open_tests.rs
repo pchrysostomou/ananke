@@ -46,6 +46,7 @@ fn member(config: &ServerConfig, store: u64) -> identity::Identity {
         count: 1,
         run: Run::default(),
         standing: Standing::Member,
+        rebuilt: false,
         founding: 0,
         peers: BTreeMap::new(),
         gave_up: Vec::new(),
