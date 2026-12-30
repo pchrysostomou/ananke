@@ -32,6 +32,12 @@ impl Turnstile {
     pub fn acquire(&self) -> Acquire<'_> {
         Acquire(self)
     }
+
+    /// Whether somebody is through it now.
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        lock(&self.state).held
+    }
 }
 
 /// The future [`Turnstile::acquire`] returns.

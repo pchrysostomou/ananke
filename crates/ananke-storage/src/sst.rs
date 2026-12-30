@@ -39,6 +39,7 @@ use ananke_env::File;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::crc32c;
+use crate::damage::Malformed;
 use crate::ikey;
 use crate::memtable::Value;
 use crate::wal::Seq;
@@ -58,7 +59,7 @@ const MAGIC: u64 = u64::from_le_bytes(*b"ANANKSST");
 const TOMBSTONE: u32 = u32::MAX;
 
 fn invalid(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
+    Malformed::error(what)
 }
 
 /// FNV-1a over `bytes`, the bloom filter's hash.

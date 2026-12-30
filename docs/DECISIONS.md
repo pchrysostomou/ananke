@@ -54046,4 +54046,130 @@ as the base's ([52604728494](https://github.com/pchrysostomou/ananke/actions/run
 
 ---
 
-_Next entry: D-303. Add one before implementing anything not covered above._
+## D-303 — The engine of a store that an install replaces ends its work first (ananke#463)
+
+**Decided 2026-12-30.**
+
+**What was wrong.** The server of one group adopts an install at a new start: it puts the installed files into the
+directory of the old store and switches `CURRENT` to them. Nobody had stopped the old store's engine. Its flusher went
+on there: it wrote manifests, switched `CURRENT` and deleted segments of the log by their numbers, and the new store's
+log begins at segment 1 again. In two surveys (runs 52624812221 and 52627916825) a server is fed by hand on a disk that
+refuses nothing, and then its machine loses power or its process ends; both ends gave the same numbers.
+
+| the old engine at the install | seeds | whole | lacks, silent | old store, silent | refused | `run` ended |
+|---|---|---|---|---|---|---|
+| in a flush, the sync behind its switch takes long | 300 | 32 | **63** | 0 | 196 | 9 |
+| in a flush, the creation of its table takes long | 300 | 54 | 0 | **64** | 147 | 35 |
+| in a flush | 329 | 56 | 0 | 0 | 226 | 47 |
+| in a compaction | 174 | 92 | 0 | 0 | 68 | 14 |
+| with nothing to do | 97 | 97 | 0 | 0 | 0 | 0 |
+
+- *Lacks, silent:* the old engine deletes a segment of the new log. At the next open entries are gone that the server
+  had acknowledged behind the snapshot, and nothing says so.
+- *Old store, silent:* the old engine switches `CURRENT` to its own manifest before the new store is opened. The server
+  goes on from the state before the install that it had confirmed, and nothing says so.
+- *Refused:* the manifest in force names tables that the adoption removed, or the log lacks its beginning.
+- *`run` ended:* both write `CURRENT.tmp`, one renames the other's, and the start fails on a sound disk.
+
+In the first two rows one operation lasts until 100 to 200 ms, or 4 to 32 ms, behind the install, and each other one a
+millisecond. How often a program would meet each row on a real disk is not known.
+
+**Decision.** The old engine ends its work before the adoption.
+- `Engine::retire` is for an owner that puts another store into the engine's directory. No flush and no compaction
+  begins from then on, the one that is under way goes to its end, and then the log takes no write. The server calls it
+  where an incarnation ends for an install. An engine at work says `EngineRetired`; one with nothing to do is not waited
+  for.
+- The engine of a refused store can be at work too, where the store's open writes before it refuses. By reading, that
+  takes a store that something else has written, so the test makes one by hand. `Engine::remains` is a weak handle on
+  that engine. The server retires it before the adoption, but after the mark that the store is lost, which must not
+  wait.
+- Where the disk fails under the flush that is waited for, the wait is over and the adoption goes on. A call to the disk
+  that never returns holds the server up, as anywhere else (ananke#455).
+- *What it costs.* For the rest of a flush or of one round of merging the server answers no append, no vote and no
+  client, and a leader whose majority needs it can lose its office.
+
+By reading: of the rest of the old life only the `snapshot` task can still be at work there. It deletes old checkpoints,
+which the adoption does not touch. The node with ranges replaces no engine (D-066).
+
+**Turned down.** `quiesce` (D-044) does not wait, and says that the store lost state. To drop the engine does not stop
+it. A strong handle on a refused engine moves the moments at which its tasks wake, and so the seeds.
+
+**Tested.** `ReplacedEngineWorksOn` is the server as it was. The right one has all that it acknowledged on every seed.
+- `crates/ananke-raft/tests/retaken.rs`, run 52637019808. On 100 seeds the engine is in a flush on 53 and in a
+  compaction on 31; the server as it was is refused on 51 and ends on 8. With a long operation it lacks silently on 17
+  of 40, and has the old store on 8 of 40. A refused store's engine: silently on 6 of 200, refused on 99.
+- `crates/ananke-storage/tests/engine.rs`, `retire` alone: at 60 places each it ends one flush or one round at most and
+  leaves what waits, also where the flusher waited behind a checkpoint.
+- Plants, runs 52634144460, 52635038605 and 52637019808: each wait, the flag, the end of the log, the word in the trace
+  and the looks at the flag, left out or put in the wrong place. All are caught.
+- No seed moves: 185 families of the sweeps have the same digests as before (runs 52630490072 and 52630508365).
+- **The sweeps are blind to this fault.** Those of the server of one group make 16,845 installs at 1,000 seeds each, and
+  none meets an engine at work (run 52631862819). A leader sends a follower no entries while it streams to it, and in
+  the raft and membership sweeps the engine's last work ends 18 ms or more before each install (run 52636215813).
+
+---
+
+## D-304 — A store that does not open once is not a lost store (ananke#467, ananke#468)
+
+**Decided 2026-12-30.**
+
+**What was wrong.** A start took every error of its store's open for the loss of the store. The server marked it so for
+good (D-044) and waited for a copy from the others; a node with ranges began a new engine (D-212). One read that fails
+once is enough, or a file that may not be opened at that moment. The storage engine did the same with a table: it opened
+without one that it could not read, the next flush wrote a manifest that does not list it, and the open after that
+removed its file. In the tests each operation of an open is refused once, with everything as it was before:
+
+| what opens | operations | what they cost |
+|---|---|---|
+| a server of one group | 61 | at 53 its store |
+| a node with four ranges | 84 | at 41 its engine, and both ranges that clients write to |
+| the same at its first start | 36 | at 18 the engine it had begun, and the same two ranges |
+| an engine alone, with six tables of 25 keys | 51 | at a size or a read of any table its 25 keys, and the next open says nothing |
+| the same, `CURRENT` damaged and an older manifest allowed | 56 | at the same places the store: it does not open again |
+
+Three servers of one group that each meet one refused read at their start lose all 80 acknowledged writes, on each of 20
+seeds, since nobody has a copy left to give. For nodes with ranges only the loss of a node's own engine is shown.
+
+**Decision.** Lost state is what the store or its engine recognises, and nothing else is.
+- It is told by the type of the error (`says_lost`): `LostState` of the store; `OpenRefused`, `HeadGap` and `LogDamaged`
+  of the engine; and `Malformed`, which is new, for bytes that were read and are not what was written. Every other error
+  is `Start::Failed`. The server traces it and ends, and the next start opens the store.
+- So a kind of damage that somebody adds and does not name there costs a start, and not a store.
+- The engine's open ends at an error of the disk while it reads a table, too. It drops a table only where the file is
+  not there or its bytes are wrong.
+- The engine of a start that fails at its store's open rests as after a loss (D-044). The trace does not call it one.
+- The marker of a first start is written in place. Where that fails, the file is taken away again, and the next start
+  finds none, as after a crash before the mark. A mark that was there is never removed. Where the removal fails as well,
+  the store counts as lost, and not as fresh (D-041).
+- Two things only does a start go on without, as before: the sweep of old checkpoint versions (D-043), and the removal
+  of the staged files behind an adoption (D-293).
+- The node with ranges opens its store by the same code. Nine more errors of its start are traced now; before, they
+  ended it without a word in the trace.
+
+A disk that fails at the same place each time keeps its server from starting now. `mark_store_lost` gives such a store
+up (RAFT.md §3; the program has no command for it yet). It does not help where the format record or a staged install
+cannot be read, since a start reads both before the mark. The way out there is a copy of the directory on a sound disk.
+
+**Left as it is.** A range whose store does not open after its install on a running node (ananke#466). A loss of power
+before the first marker is synced, which leaves a store that counts as lost (D-044): nothing was acknowledged by then.
+
+**Turned down.** To go by `ErrorKind::InvalidData`: a disk or a later change can give it for something else, and nobody
+would notice. The tests refuse with that kind too. A marker written beside and renamed: that is one operation more at
+each first start, and moves the seeds.
+
+**Tested.** `FailedOpenIsLoss` is both servers as they were, and `UnreadTableIsDropped` the engine.
+- `failed_open.rs` of `ananke-raft` and `failed_open_tests.rs` of `ananke-shard`, run 52658245763: at each operation the
+  right server ends with the disk's error, and the next start has all that it had. Damage of each kind is refused as
+  before. A descriptor or a list of open splits that is none ends the start, and the trace says why.
+- `unread.rs` of `ananke-storage`, run 52650206288: the next open has all 150 keys. `snapshot.rs`: after a start that
+  adopts an install, over a whole store and over a lost one, the next start has the install.
+- Each of 25 planted faults is caught by the test that is named for it (runs 52654394577, 52654513065, 52654530580,
+  52658245763, 52658263769). No test caught six of them at first; the last tests are for those.
+- The digests of the sweeps are as before (runs 52630508365, 52658294945), so no seed moves. All tests at 20 seeds: run
+  52658279491.
+- No sweep saw the fault, since none refuses an operation of a start. One that does would need an oracle too: a server
+  whose store is whole traces no `RaftRefused`. It would move schedules, and is not part of this.
+
+---
+
+_Next entry: D-305. Add one before implementing anything not covered above._

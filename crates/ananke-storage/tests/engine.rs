@@ -4042,3 +4042,215 @@ fn an_install_whose_own_flush_fails_ends_the_engine() {
         });
     }
 }
+
+// ---- An engine whose store is replaced ends its work first (D-303) ----
+
+/// How the owner of an engine at work lets go of it before it puts another store into the directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LetsGo {
+    /// It drops the engine: the server of one group as it was (#463).
+    Drops,
+    /// It retires the engine.
+    Retires,
+    /// It drops the engine, and retires what is left of that.
+    RetiresWhatIsLeft,
+    /// It has a checkpoint made while the engine takes writes, and retires the engine as soon as it
+    /// has the answer. The flusher waited behind the checkpoint, and its turn comes after that.
+    RetiresBehindACheckpoint,
+}
+
+/// What came of an engine that its owner let go of after some writes.
+struct LetGo {
+    /// The names in the directory once the owner had let go, and those a second later.
+    names: [BTreeSet<std::path::PathBuf>; 2],
+    /// The memtables that waited for a flush when the owner let go.
+    waited: usize,
+    /// What the owner found of a retired engine that it still had.
+    retired: Option<Retired>,
+    /// How often the engine said that it is retired with work under way.
+    said: usize,
+    /// Whether a flush and whether a compaction came to its end after it had said so.
+    ended: [bool; 2],
+}
+
+/// A retired engine as its owner finds it.
+struct Retired {
+    /// The memtables that wait for a flush.
+    waiting: usize,
+    /// Whether a round of compaction is due.
+    due: bool,
+    /// What came of the round that the owner asks for then.
+    round: Option<ananke_storage::Compaction>,
+    /// What the engine says to a write.
+    refuses: String,
+}
+
+/// An engine that takes `writes` records on a slow disk, each acknowledged before the next. Its
+/// flusher falls behind, so with the number of records it changes what is under way when the owner
+/// lets go. One that `rests` first has nothing to do then. What is under way comes to its end, and
+/// never to an error. Then the process or the machine ends, and the next open has every record.
+fn let_go(writes: usize, rests: Duration, how: LetsGo, end: End) -> LetGo {
+    let mut sim = Sim::new(SimConfig::new(writes as u64));
+    let node = sim.add_node();
+    sim.set_disk_delay(node, MILLISECOND, MILLISECOND * 2);
+    let store = EngineConfig {
+        background_compaction: true,
+        refuse_log_damage: true,
+        ..config(700)
+    };
+    let next = store.clone();
+    let behind = how == LetsGo::RetiresBehindACheckpoint;
+    let all = if behind { writes + 4 } else { writes };
+    let (names, waited, retired) = on_node_for(&mut sim, node, MILLISECOND * 5_000, |env| {
+        Box::pin(async move {
+            let limit = store.l0_trigger;
+            let (db, _) = Engine::open(env.clone(), store).await.unwrap();
+            let db = Arc::new(db);
+            for write in 0..writes {
+                ask(&db, write, 200, true).await.unwrap();
+            }
+            env.clock().sleep(rests).await;
+            if behind {
+                let (writer, written) = (db.clone(), Arc::new(Mutex::new(writes)));
+                let counts = written.clone();
+                env.spawn("writer", async move {
+                    for write in writes..all {
+                        ask(&writer, write, 200, true).await.unwrap();
+                        *counts.lock().unwrap() += 1;
+                    }
+                });
+                db.checkpoint(Path::new("/taken")).await.unwrap();
+                while *written.lock().unwrap() < all {
+                    env.clock().sleep(MILLISECOND).await;
+                }
+            }
+            let waited = db.immutable_memtables();
+            let (remains, mut retired) = (db.remains(), None);
+            if behind || how == LetsGo::Retires {
+                db.retire().await;
+                let (waiting, due) = (db.immutable_memtables(), db.levels()[0].len() >= limit);
+                let round = db.compact_once().await.unwrap();
+                let refuses = ask(&db, all, 200, true).await.unwrap_err().to_string();
+                retired = Some(Retired {
+                    waiting,
+                    due,
+                    round,
+                    refuses,
+                });
+            }
+            drop(db);
+            if how == LetsGo::RetiresWhatIsLeft {
+                remains.retire().await;
+            }
+            let mut names = Vec::new();
+            for later in [0, 1_000] {
+                env.clock().sleep(MILLISECOND * later).await;
+                let there = env.fs().read_dir(Path::new("/db")).await.unwrap();
+                names.push(there.into_iter().collect());
+            }
+            (<[_; 2]>::try_from(names).unwrap(), waited, retired)
+        })
+    });
+    let events: Vec<TraceEvent> = sim.trace().into_iter().map(|record| record.event).collect();
+    let fails = |event: &TraceEvent| matches!(event, TraceEvent::FlusherFailed { .. });
+    let failed = events.iter().any(fails);
+    assert!(!failed, "{writes} writes, {how:?}: the disk is sound");
+    let says = |event: &TraceEvent| matches!(event, TraceEvent::EngineRetired { .. });
+    let said = events.iter().position(says).unwrap_or(events.len());
+    let ended = [
+        |event: &TraceEvent| matches!(event, TraceEvent::MemtableFlushed { .. }),
+        |event: &TraceEvent| matches!(event, TraceEvent::CompactionWritten { .. }),
+    ];
+    match end {
+        End::LosesPower => sim.crash(node),
+        End::Killed | End::ByItself => sim.kill(node),
+    }
+    sim.restart(node);
+    let there = on_node_for(&mut sim, node, MILLISECOND * 5_000, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, next).await.unwrap();
+            there(&db, 0, all).await
+        })
+    });
+    assert!(there.into_iter().eq(0..all), "{writes} writes, {how:?}");
+    LetGo {
+        names,
+        waited,
+        retired,
+        said: events.iter().filter(|event| says(event)).count(),
+        ended: ended.map(|ends| events[said..].iter().any(ends)),
+    }
+}
+
+/// An engine that is retired ends the flush or the compaction that it had begun, and begins
+/// nothing more. When its owner has the answer, at most one of the memtables that waited is gone,
+/// and a round of compaction that is due is made neither then nor by hand. From then on a write
+/// gets an error, and no file of the directory comes or goes, also where the flusher waited behind
+/// a checkpoint and gets its turn only now. An engine that has nothing to do says nothing. What it
+/// had acknowledged is there at the next open.
+///
+/// The pair is an owner that only drops the engine: that goes on, and the directory changes under
+/// whatever the owner puts there.
+// D-303: the engine that an install replaces.
+#[test]
+fn a_retired_engine_ends_its_work_and_leaves_the_directory_alone() {
+    let (mut ended, mut left, mut due, mut behind, mut changed) = ([0, 0], 0, 0, 0, 0);
+    let long = MILLISECOND * 1_000;
+    for writes in 5..=64 {
+        let end = [End::LosesPower, End::Killed][writes % 2];
+        for (how, rests) in [
+            (LetsGo::Retires, Duration::ZERO),
+            (LetsGo::RetiresWhatIsLeft, Duration::ZERO),
+            (LetsGo::RetiresBehindACheckpoint, long),
+        ] {
+            let after = let_go(writes, rests, how, end);
+            let of = format!("{writes} writes, {how:?}, {end:?}");
+            assert_eq!(after.names[0], after.names[1], "{of}: it went on");
+            assert!(after.said == 1 || after.said + after.waited == 0, "{of}");
+            let is_there = how != LetsGo::RetiresWhatIsLeft;
+            assert_eq!(after.retired.is_some(), is_there, "{of}");
+            if let Some(found) = after.retired {
+                let (waited, waiting) = (after.waited, found.waiting);
+                assert!(waiting + 1 >= waited, "{of}: {waiting} of {waited} wait");
+                assert_eq!(found.round, None, "{of}: a round began");
+                let says = "another store takes the place of this one";
+                assert_eq!(found.refuses, says, "{of}");
+                if rests == long {
+                    behind += usize::from(waited > 0 && waiting == waited);
+                } else {
+                    due += usize::from(found.due);
+                }
+            }
+            if rests == long {
+                continue;
+            }
+            let rested = let_go(writes, long, how, end);
+            assert_eq!(
+                (rested.waited, rested.said),
+                (0, 0),
+                "{of}: it had nothing to do"
+            );
+            assert_eq!(rested.names[0], rested.names[1], "{of}");
+            left += usize::from(after.waited > 1);
+            for (count, ended) in ended.iter_mut().zip(after.ended) {
+                *count += usize::from(ended);
+            }
+        }
+        let old = let_go(writes, Duration::ZERO, LetsGo::Drops, end);
+        assert_eq!(old.said, 0, "{writes} writes");
+        changed += usize::from(old.names[0] != old.names[1]);
+    }
+    println!(
+        "120 engines were retired at work: {} ended a flush first, {} a compaction, and in {left} more \
+         than one memtable waited; {due} of 60 had a round of compaction due; the flusher of {behind} of 60 \
+         waited behind a checkpoint; {changed} of 60 that were dropped went on",
+        ended[0], ended[1]
+    );
+    assert!(
+        ended[0] > 20 && ended[1] > 5 && left > 5,
+        "{ended:?}, {left}"
+    );
+    assert!(due > 1, "only {due} had a round of compaction left to make");
+    assert!(behind > 30, "only {behind} flushers waited");
+    assert!(changed > 30, "only {changed} went on");
+}

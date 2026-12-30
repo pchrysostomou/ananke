@@ -15,6 +15,7 @@
 
 pub mod compaction;
 pub mod crc32c;
+pub mod damage;
 pub mod engine;
 pub mod ikey;
 pub mod manifest;
@@ -25,9 +26,10 @@ pub mod turnstile;
 pub mod wal;
 
 pub use compaction::Compaction;
+pub use damage::is_damage;
 pub use engine::{
     CheckpointInfo, Engine, EngineConfig, EngineRecovery, InstallInfo, InstallRefused, OpenRefused,
-    Rejected, Snapshot, SpanInstall, SpanSource, Write, WriteBatch,
+    Rejected, Remains, Snapshot, SpanInstall, SpanSource, Write, WriteBatch,
 };
 pub use memtable::{Memtable, Value};
 pub use wal::{
