@@ -54550,20 +54550,19 @@ the three disks have to agree on it once, whatever is lost, late or doubled, how
   number, and two such things at once. No two clusters with two living members, no disk of a cluster that has a member
   in another one, and a way on from each state. Tried once besides, up to 1,710,151 worlds and without a fault: files
   put back, two machines for a number beside a corrected file or a lost disk, and right words (run 52807715580).
-- *Over the wire* (`sim/founding.rs`), with a tenth of the packets lost, a tenth doubled and each up to 1.5 s late: a
-  second `init`, a crash, one behind each of the twelve writes, a lost disk, a corrected `[cluster]`, corrected numbers,
-  and a second machine as node 1, or as node 1 and as node 2. Green on every seed, also at 1,000 (run 52833251897).
-- *The night was red on nine seeds of two rows* (run 52817190535). The first of each was the scenario's fault. On 2021
-  the first member lost its disk before the others had heard of it, and nobody typed at the new one. Now a person does,
-  on each seed of a mishap of its own. On 1875 a run ended at a late `Founds`. Now the next word has ten seconds to
-  come.
+- *Over the wire* (`sim/founding.rs`), a tenth of the packets lost, a tenth doubled, each up to 1.5 s late: a second
+  `init`, a crash, one behind each of the twelve writes, a lost disk, a corrected `[cluster]`, corrected numbers, and a
+  second machine as node 1, or as node 1 and as node 2. Green, also at 1,000 seeds (runs 52837397662, 52838042659).
+- *The night was red on nine seeds of two rows* (run 52817190535), the first of each by the scenario: nobody typed at a
+  first member's new disk (2021), and a run ended at a late `Founds` (1875). Both are mended.
 - *Broken nodes.* On 200 seeds, `ListAlone` and `MemberFirst` are caught on all, `LeavesWithTheList` on 81 and
-  `MemberBeforeAllHaveTheList` on 20. Planted faults are red (runs 52765882382, 52772148251, 52806003240, 52810780910).
+  `MemberBeforeAllHaveTheList` on 20, and on 25 where the first member's disk is lost. Planted faults are red (runs
+  52765882382, 52772148251, 52806003240, 52810780910).
 - *An empty disk* at one of the three and at a fourth node, while the cluster runs (`sim/disks.rs`, run 52805981468).
   The right node waits and takes no step in any range, and the sweep's checks hold. Today's node loses an acknowledged
   write on 199 and on 93 of 200 seeds. `BlankFounds`, for which a blank disk is a new node's, is caught on all.
-- The digests of the 185 families are what they were (run 52790426308). The rows are weighed at 1,000 seeds, broken
-  nodes also on 200, the first row without that mishap (runs 52794613650, 52794636816, 52796930214, 52796956448).
+- The digests of the 185 families are what they were (run 52790426308). The rows are weighed at 1,000 seeds, the first
+  without its last two mishaps (runs 52794613650, 52794636816, 52796930214, 52796956448).
 
 **Not shown, and not so.**
 - *A wrong word.* `--give-up` says that the disk of a first node is gone for good. If that node lives, the others leave
