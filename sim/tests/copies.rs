@@ -1,6 +1,8 @@
 //! A range is copied when a server needs the copy, and not before (`sim/copies.rs`; RAFT.md §1).
 // D-301
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use ananke_raft::core::Variant;
 use ananke_sim::copies::{Copies, Setup, run};
 use ananke_sim::{seeds, sweep, verdict};
@@ -20,15 +22,24 @@ fn of(name: &str, seed: u64, setup: Setup) -> Copies {
 }
 
 /// While a server is away, however long, no range is copied. When it is back, each range that it
-/// needs is copied then, and it has everything soon, whether the leader stayed or started again
-/// with a record alone. No log outgrows its bound, and none more than four times that while a
-/// server is away.
+/// needs is copied then and no other, and it has everything soon, whether the leader stayed or
+/// started again with a record alone. No log outgrows its bound, and none more than four times that
+/// while a server is away.
 #[test]
 fn a_server_that_is_away_costs_no_copy_and_gets_its_copies_when_it_is_back() {
+    let copied = AtomicUsize::new(0);
     let runs = sweep(seeds().min(CAP), |seed| {
-        of("correct", seed, Setup::correct()).check()
+        let run = of("correct", seed, Setup::correct());
+        copied.fetch_add(run.late.len(), Ordering::Relaxed);
+        run.check()
     });
     verdict(&runs).expect("a copy is taken when one has to be sent, on every seed");
+    let copied = copied.into_inner();
+    assert!(
+        copied >= runs.len(),
+        "{copied} copies in {} runs",
+        runs.len()
+    );
 }
 
 /// Each of these is caught on every seed: a leader that cuts its log and has nothing to send, one
@@ -50,7 +61,7 @@ fn the_known_broken_ways_to_copy_a_range_are_caught() {
         (
             "no bound on the bytes",
             unbounded,
-            "a log outgrew its bound",
+            "a log outgrew its bound while every server was there",
         ),
     ] {
         let runs = sweep(seeds().min(BROKEN), |seed| {
