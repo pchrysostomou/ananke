@@ -9,7 +9,7 @@ use ananke_sim::{seeds, sweep, verdict};
 
 /// The most runs of the sweep, at any tier. A run is about twelve simulated seconds, and what it
 /// asks holds on every run by itself.
-const CAP: u64 = 200;
+const CAP: u64 = 1_000;
 /// The runs of each known-broken setup.
 const BROKEN: u64 = 20;
 
@@ -23,8 +23,8 @@ fn of(name: &str, seed: u64, setup: Setup) -> Copies {
 
 /// While a server is away, however long, no range is copied. When it is back, each range that it
 /// needs is copied then and no other, and it has everything soon, whether the leader stayed or
-/// started again with a record alone. No log outgrows its bound, and none more than four times that
-/// while a server is away.
+/// started again with a record alone. A log that is over its bound is cut in time, and while a server
+/// is away one that is over four times the bound.
 #[test]
 fn a_server_that_is_away_costs_no_copy_and_gets_its_copies_when_it_is_back() {
     let copied = AtomicUsize::new(0);
@@ -61,7 +61,7 @@ fn the_known_broken_ways_to_copy_a_range_are_caught() {
         (
             "no bound on the bytes",
             unbounded,
-            "a log outgrew its bound while every server was there",
+            "did not cut its log of range",
         ),
     ] {
         let runs = sweep(seeds().min(BROKEN), |seed| {

@@ -14,11 +14,12 @@
 // D-301: a copy is taken when one has to be sent.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::sim::{Sim, TraceRecord};
-use ananke_env::{Environment, NodeId, TraceEvent};
+use ananke_env::{Environment, Instant, NodeId, TraceEvent};
 use ananke_raft::core::{ENTRY_COST, STREAM_ROOM, Variant, Variants};
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
@@ -39,10 +40,13 @@ pub const BOUND: u64 = LOG_BYTES / (VALUE as u64 + ENTRY_COST);
 /// log is. In [`mod@crate::reseed`] that is 16 KiB, which four of these values fill. The flusher would
 /// have work without a pause then, and a take waits for a pause.
 pub const MEMTABLE: u64 = 256 << 10;
-/// How many entries may come between the moment at which a log passes a bound and its cut: a record
-/// is written first, and the leader keeps what a follower has not acknowledged yet. In 100 runs these
-/// were eleven.
-pub const MEANWHILE: u64 = BOUND;
+/// How many of them are four times that bound, which is what a leader holds for a server that is away.
+pub const BOUND_FOR_ONE_AWAY: u64 = STREAM_ROOM * LOG_BYTES / (VALUE as u64 + ENTRY_COST);
+/// How long it takes at most until a server asks for the record behind which it cuts a log that is
+/// due. It looks at its logs in a tick, which is 10 ms. A leader has to know by then what its
+/// followers have, and an answer of theirs that is lost is made good by the one to the next
+/// heartbeat: that comes within two ticks, and a message needs up to 8 ms for each way.
+pub const SOON: Duration = Duration::from_millis(50);
 /// The longest that the server which came back may need for all its ranges. In 100 runs it needed 4.6
 /// seconds, most of them for a disk that has much else to do.
 pub const BACK: Duration = Duration::from_secs(6);
@@ -119,6 +123,9 @@ pub struct Copies {
     /// The copies whose range no server lacked when they were taken: whose, and of which range. A
     /// server lacks a range that it can get by a copy alone, for the taker's log starts behind its end.
     pub for_nobody: Vec<(u64, u64)>,
+    /// The logs that were due and were not cut in time before the server came back: whose, and of
+    /// which range. `Logs::not_cut` says what in time means.
+    pub overdue: Vec<(u64, u64)>,
     /// The most entries that a log of a user range held while every server was there, while one was
     /// away, and in the whole run. While a server makes a copy it cuts nothing.
     pub most: (u64, u64, u64),
@@ -158,11 +165,10 @@ impl Copies {
         if let Some((server, range)) = self.early.first() {
             return fail(format!("server {server} copied range {range} for nobody"));
         }
-        if self.most.0 > BOUND + MEANWHILE {
-            return fail("a log outgrew its bound while every server was there".to_owned());
-        }
-        if self.most.1 > STREAM_ROOM * BOUND + MEANWHILE {
-            return fail("a log outgrew four times its bound".to_owned());
+        if let Some((server, range)) = self.overdue.first() {
+            return fail(format!(
+                "server {server} did not cut its log of range {range} in time"
+            ));
         }
         let slow = |back: &Option<Duration>| back.is_none_or(|took| took > BACK);
         if let Some((range, _)) = self.back.iter().find(|(_, back)| slow(back)) {
@@ -297,6 +303,7 @@ pub fn run(seed: u64, setup: Setup, restarted: bool) -> Copies {
         installed: installs.collect(),
         back,
         for_nobody: all.for_nobody,
+        overdue: before.not_cut(),
         most: (while_there.most, before.most, all.most),
         records,
     }
@@ -313,13 +320,79 @@ struct Logs {
     most: u64,
     /// See [`Copies::for_nobody`].
     for_nobody: Vec<(u64, u64)>,
+    /// What each server has applied of each range, and whether every server is there still.
+    applied: BTreeMap<(u64, u64), u64>,
+    one_is_away: bool,
+    /// Since when the logs are due that are due now, and since when each was that was due once.
+    due: BTreeMap<(u64, u64), Instant>,
+    were_due: Vec<((u64, u64), Instant)>,
+    /// What each core did, and when it decided so.
+    did: BTreeMap<(u64, u64), Did>,
+}
+
+/// What one core did, in the order of the trace. Of each thing: when it was decided.
+#[derive(Clone, Debug, Default)]
+struct Did {
+    /// And when the persist behind which it was traced had ended.
+    steps: Vec<(Instant, Instant)>,
+    cuts: Vec<(Instant, Instant)>,
+    /// And the index.
+    commits: Vec<(Instant, u64)>,
+    /// And the index. These are of the `apply` task and not of the core.
+    applies: Vec<(Instant, u64)>,
+}
+
+impl Did {
+    /// Whether the log that was due at `since` was cut in time ([`Logs::not_cut`]), or the trace
+    /// does not say so.
+    fn cut_in_time(&self, since: Instant) -> bool {
+        let asked = since + SOON;
+        let by_then = self.commits.iter().filter(|&&(at, _)| at <= asked);
+        let committed = by_then.map(|&(_, index)| index).max().unwrap_or(0);
+        let mut applies = self.applies.iter();
+        let Some(&(begins, _)) = applies.find(|&&(_, index)| index > committed) else {
+            return true;
+        };
+        let out = |&&(from, until): &&(Instant, Instant)| from <= begins && begins < until;
+        let ends = self.steps.iter().filter(out).map(|&(_, until)| until).max();
+        let ends = ends.unwrap_or(begins);
+        // A core writes one thing after the other. So once it has written what it decided later, the
+        // trace has everything that it decided until then.
+        let mut cuts = self.cuts.iter().filter(|&&(_, at)| at > since);
+        cuts.any(|&(decided, _)| decided <= ends)
+            || self.steps.iter().all(|&(from, _)| from <= ends)
+    }
 }
 
 impl Logs {
     fn of(records: &[TraceRecord]) -> Self {
         let mut logs = Self::default();
         for record in records {
+            let step = (record.decided, record.at);
             let (server, range, cut, last) = match record.event {
+                TraceEvent::NodeCrashed { .. } => {
+                    logs.one_is_away = true;
+                    logs.due.clear();
+                    continue;
+                }
+                TraceEvent::RaftApply {
+                    server,
+                    range,
+                    index,
+                    ..
+                } => {
+                    logs.applied.insert((server, range), index);
+                    let did = logs.did.entry((server, range)).or_default();
+                    did.applies.push((record.decided, index));
+                    logs.look(range, record.at);
+                    continue;
+                }
+                TraceEvent::RaftTerm { server, range, .. }
+                | TraceEvent::RaftVote { server, range, .. } => {
+                    let did = logs.did.entry((server, range)).or_default();
+                    did.steps.push(step);
+                    continue;
+                }
                 TraceEvent::RaftAppend {
                     server,
                     range,
@@ -356,7 +429,15 @@ impl Logs {
                     }
                     continue;
                 }
-                TraceEvent::RaftCommit { range, index, .. } if range >= FIRST_RANGE => {
+                TraceEvent::RaftCommit {
+                    server,
+                    range,
+                    index,
+                    ..
+                } if range >= FIRST_RANGE => {
+                    let did = logs.did.entry((server, range)).or_default();
+                    did.steps.push(step);
+                    did.commits.push((record.decided, index));
                     let committed = logs.committed.entry(range).or_default();
                     *committed = index.max(*committed);
                     continue;
@@ -370,8 +451,57 @@ impl Logs {
             log.0 = log.0.max(cut);
             log.1 = last.unwrap_or(log.1).max(log.0);
             logs.most = logs.most.max(log.1 - log.0);
+            let did = logs.did.entry((server, range)).or_default();
+            did.steps.push(step);
+            if cut > 0 {
+                did.cuts.push(step);
+                // What is over the bound behind a cut needs a record of its own.
+                logs.due.remove(&(server, range));
+            }
+            logs.look(range, record.at);
         }
         logs
+    }
+
+    /// Looks which logs of `range` are due to be cut at `now`: those that hold more than [`BOUND`] and
+    /// of which every server has applied something, for nobody needs that any more. While a server
+    /// is away they are those that hold more than [`BOUND_FOR_ONE_AWAY`].
+    fn look(&mut self, range: u64, now: Instant) {
+        let applied = |server| self.applied.get(&(server, range)).copied().unwrap_or(0);
+        let by_all = (1..=SERVERS).map(applied).min().unwrap_or(0);
+        for server in 1..=SERVERS {
+            let key = (server, range);
+            let (cut, last) = self.of.get(&key).copied().unwrap_or_default();
+            let (bound, passed) = if self.one_is_away {
+                (BOUND_FOR_ONE_AWAY, applied(server))
+            } else {
+                (BOUND, by_all)
+            };
+            if last - cut <= bound {
+                self.due.remove(&key);
+            } else if passed > cut
+                && let Entry::Vacant(free) = self.due.entry(key)
+            {
+                free.insert(now);
+                self.were_due.push((key, now));
+            }
+        }
+    }
+
+    /// The logs that were due and were not cut in time.
+    ///
+    /// The server asks for a record [`SOON`]. The record is a job of the `apply` task behind what
+    /// was committed by then. So it is on the disk once the first entry that was committed later begins
+    /// to be applied, and the core has the word of it. It steps that word first when the one persist
+    /// ends that can be out then (SHARD.md §4), and cuts the log in that step. How long all this
+    /// takes is the disk's affair, and so is what comes in meanwhile: the check has no number for it.
+    fn not_cut(&self) -> Vec<(u64, u64)> {
+        let late = |&&(key, since): &&((u64, u64), Instant)| !self.did[&key].cut_in_time(since);
+        self.were_due
+            .iter()
+            .filter(late)
+            .map(|&(key, _)| key)
+            .collect()
     }
 
     /// The last index that `server` holds of `range`.

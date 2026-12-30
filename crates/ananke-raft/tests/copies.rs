@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ananke_raft::core::{
     ENTRY_COST, Input, Output, Raft, RaftConfig, Role, STREAM_ROOM, SnapshotAction, Variant,
 };
+use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use bytes::Bytes;
 
@@ -698,6 +699,51 @@ fn late_answers_of_a_server_that_has_just_got_its_copy_cost_no_other() {
         let copies = (group.asked, group.installs.len());
         assert_eq!(copies, (1, 1), "{written} entries behind the copy");
     }
+}
+
+/// A follower that is sent entries without a pause may hear from its own `apply` task about nothing
+/// but its records (SHARD.md §4). It asks for the next one all the same, and what a record says to
+/// be applied counts.
+#[test]
+fn a_follower_that_hears_of_its_records_alone_cuts_its_log() {
+    let voters: Vec<ServerId> = (1..=3).map(ServerId).collect();
+    let mut follower = Raft::new(ServerId(1), Configuration::of(&voters), on(), 7);
+    let mut records = 0;
+    for index in 1..=10 * THRESHOLD {
+        let entry = Entry {
+            index,
+            term: 1,
+            payload: Payload::Command(Bytes::from_static(b"entry")),
+        };
+        let append = Message::AppendEntries {
+            term: 1,
+            prev_index: index - 1,
+            prev_term: u64::from(index > 1),
+            entries: vec![entry],
+            commit: index,
+            sent: 0,
+            settled: false,
+        };
+        follower.step(Input::Message {
+            from: ServerId(2),
+            message: append,
+            now: 0,
+        });
+        let asks = |output: &Output| matches!(output, Output::Snapshot(SnapshotAction::Record));
+        if follower.step(Input::Tick).iter().any(asks) {
+            follower.step(Input::SnapshotRecorded { index, term: 1 });
+            assert_eq!(follower.applied(), index, "what the record says is applied");
+            records += 1;
+        }
+        let (start, _) = follower.snapshot();
+        assert!(start <= follower.applied(), "the log starts behind {start}");
+        let holds = follower.last_index() - start;
+        assert!(
+            holds <= THRESHOLD,
+            "{holds} entries after {records} records"
+        );
+    }
+    assert!(records > 10, "{records} records");
 }
 
 /// What a log holds is known also where a later leader replaces its end. The host counts it in each

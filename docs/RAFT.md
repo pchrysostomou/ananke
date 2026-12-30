@@ -632,7 +632,8 @@ default, and the program `ananke-server` has it on. Then:
 
 - Every server cuts its log by records, a leader too. The log is due once it holds more than
   `snapshot_threshold` entries or more than `log_bytes`, where an entry counts its command
-  and 128 bytes. No write is refused for a bound.
+  and 128 bytes. No write is refused for a bound. The record is asked for in a tick, by what is
+  committed: the `apply` task writes it behind that.
 - A leader keeps what a follower has not matched, and what is behind a snapshot that it
   streams, up to four times the bounds. Past that it cuts the log, and that follower needs a
   copy. There is no designation by silence.
@@ -641,6 +642,8 @@ default, and the program `ananke-server` has it on. Then:
 - A follower whose hint lies before the start of the leader's log is asked for the entry at
   that start first. The hint is the first index of a whole term, and the follower may lack no
   more than its last entry. Only one that has another entry there, or none, needs a snapshot.
+  Until it has answered, each heartbeat to it asks for the same entry again. One whose answers
+  take longer than the time between two heartbeats is heard that way too.
 - For one interval between heartbeats after a follower's install its refusals count for nothing.
   They are answers to heartbeats that came while it installed, and the entries behind the
   snapshot are under way to it by then.

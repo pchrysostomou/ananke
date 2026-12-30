@@ -3088,6 +3088,10 @@ impl<E: Environment> Host for ServerHost<E> {
         }
     }
 
+    fn local_records(&self, local: &Self::Local) -> bool {
+        matches!(local, Local::Snapshot(SnapAnswer::Recorded { .. }))
+    }
+
     fn local_releases(&self, local: &Self::Local) -> bool {
         matches!(
             local,

@@ -3210,6 +3210,10 @@ impl Raft {
         if self.taken.is_none_or(|(i, _)| i < index) {
             self.taken = Some((index, term));
         }
+        // The `apply` task has written the record behind what it has applied. This word can come before
+        // those that said so (SHARD.md §4), and the log never starts behind what is applied.
+        self.applied = self.applied.max(index);
+        self.serve_reads();
         if self.is_beyond(self.snap_index, 1) {
             self.cut_through(self.needed_by_nobody().min(index));
         }
@@ -3679,6 +3683,10 @@ impl Raft {
     /// it is cut as far as nobody needs it any more ([`Raft::needed_by_nobody`]). What is cut has
     /// to be behind a record on disk, so a record comes first, and only where the one that is there
     /// does not reach that far.
+    ///
+    /// What is committed counts here, and not what this core has heard to be applied. The `apply`
+    /// task writes the record behind all that was committed when it was asked for, and a follower
+    /// that is sent entries without a pause may hear from that task about nothing but its records.
     // D-301: a copy is taken when one has to be sent.
     fn bound_the_log(&mut self) {
         let variants = self.config.variants;
@@ -3686,7 +3694,7 @@ impl Raft {
         if never || self.take_pending || !self.is_beyond(self.snap_index, 1) {
             return;
         }
-        let through = self.needed_by_nobody().min(self.applied);
+        let through = self.needed_by_nobody().min(self.commit.max(self.applied));
         if through <= self.snap_index {
             return;
         }
