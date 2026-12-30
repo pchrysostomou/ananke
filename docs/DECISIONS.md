@@ -54510,8 +54510,8 @@ outside a node and does not know the names.
   that differ in addresses alone,* at a founding and at a re-seed: `AddressInTheFirstState` always shows.
 - `raft::messages_of` reads a packet behind its head, also one that is dropped for it. About a dozen places in `sim`
   take the raw bytes. No run with such nodes uses them yet.
-- The digests of the 185 families are what they were. The three rows of the night's table are weighed by D-206's recipe
-  (run 52772860654), and all rows but those of shard 27 are divided again.
+- The digests of the 185 families are what they were. The night's three rows are weighed by D-206's recipe, with the
+  broken nodes on all seeds and on 200 (runs 52772860654, 52780406524). All but shard 27's are divided again.
 
 ---
 
