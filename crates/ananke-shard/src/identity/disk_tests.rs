@@ -51,6 +51,7 @@ fn joining(store: u64) -> NodeFile {
         count: 1,
         run: Run::default(),
         standing: Standing::Joining(Order::Init),
+        rebuilt: false,
         founding: 0x1a2b_3c4d,
         peers: BTreeMap::new(),
         gave_up: Vec::new(),

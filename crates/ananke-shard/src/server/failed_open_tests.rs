@@ -453,7 +453,10 @@ fn an_error_of_the_disk_at_a_nodes_first_start_costs_the_start_and_the_next_foun
 fn a_node_that_knows_who_it_is_founds_nothing_where_its_first_state_is_gone() {
     let mut sim = Sim::new(SimConfig::new(30_601));
     let node = sim.add_node();
-    let who = Some(NodeIdentity { store: 7 });
+    let who = Some(NodeIdentity {
+        store: 7,
+        rebuilt: false,
+    });
     for start in 1..=2 {
         let known = one_start_as(&mut sim, node, Variants::correct(), None, who);
         let why = NoFirstState.to_string();
