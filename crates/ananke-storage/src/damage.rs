@@ -51,3 +51,36 @@ pub fn is_damage(error: &io::Error) -> bool {
             || inner.is::<Malformed>()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::engine::{decode_op, decode_record};
+    use crate::ikey;
+
+    /// What the log and the tables are read by calls bytes of no form damage. An error of the disk is
+    /// none, also where it has the kind that damage has.
+    #[test]
+    fn damage_is_told_by_its_type_and_not_by_its_kind() {
+        for error in [
+            decode_record(Bytes::from_static(&[2, 1, 0, 0, 0])).unwrap_err(),
+            decode_op(Bytes::from_static(&[0, 9, 0, 0, 0])).unwrap_err(),
+            ikey::decode(&[0; 9]).unwrap_err(),
+        ] {
+            assert!(is_damage(&error), "{error}");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        for kind in [
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Other,
+        ] {
+            assert!(!is_damage(&kind.into()), "{kind}");
+            let refused = io::Error::new(kind, "the disk refused the read");
+            assert!(!is_damage(&refused), "{kind}");
+        }
+    }
+}

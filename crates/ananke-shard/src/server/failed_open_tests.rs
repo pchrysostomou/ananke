@@ -265,7 +265,7 @@ fn an_error_of_the_disk_at_a_nodes_start_costs_the_start_and_no_range() {
     let as_it_was = Variants::of(&[Variant::FailedOpenIsLoss]);
     let (mut given_up, mut ended_as_it_was) = (BTreeMap::new(), BTreeSet::new());
     let mut went_on = Vec::new();
-    let mut operations = 0;
+    let (mut operations, mut cost) = (0, 0);
     for skip in 0.. {
         let (mut sim, node) = machine();
         let first = one_start(&mut sim, node, Variants::correct(), Some(skip));
@@ -307,14 +307,16 @@ fn an_error_of_the_disk_at_a_nodes_start_costs_the_start_and_no_range() {
             let second = crate::reseed::generation_dir(Path::new(DIR), 1);
             assert_eq!(values_in(&mut sim, node, second), 0, "the {what}");
             given_up.insert(what, reason);
+            cost += 1;
         } else {
             assert_eq!(next.held, whole, "after operation {skip}, the {what}");
             ended_as_it_was.insert(what);
         }
     }
     println!("{operations} operations of a node's start, each refused once");
+    println!("{cost} of them cost the node as it was its engine:");
     for (what, reason) in &given_up {
-        println!("gave up its engine as it was: the {what}: {reason}");
+        println!("  the {what}: {reason}");
     }
     println!("ended as it was: {ended_as_it_was:?}");
     println!("the node goes on without: {went_on:?}");
