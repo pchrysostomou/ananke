@@ -56,6 +56,12 @@ impl Node {
         member(self.dir.path(), change);
     }
 
+    /// Writes 4 in place of 3 in the node's file, so that nodes 1, 2 and 4 found its cluster.
+    fn names_another_three(&self) {
+        let file = self.at("node.toml");
+        write(&file, read(&file).replace("\n3 = ", "\n4 = "));
+    }
+
     /// Everything in the data directory but the lock, with its bytes.
     fn holds(&self) -> Vec<(std::path::PathBuf, Option<Bytes>)> {
         let mut left = vec![self.at("data")];
@@ -231,6 +237,16 @@ fn a_data_directory_that_is_missing_or_taken_or_full_is_told() {
     node.has_to_end_with(11, &["cannot be used: ballast: Is a directory"]);
 }
 
+/// A fourth node comes with a later version, and a file that has one now is refused.
+#[test]
+fn a_file_with_a_fourth_node_is_refused() {
+    let node = Node::new();
+    let mut four = node.ports.clone();
+    four.push("127.0.0.1:1".parse().expect("an address"));
+    node.file("", &four);
+    node.has_to_end_with(10, &["cluster.nodes.4", "takes no fourth one"]);
+}
+
 /// Row 10. `NODE` has the three that founded the cluster and no address, so a node may get another one.
 #[test]
 fn a_store_that_another_cluster_founded_is_refused() {
@@ -238,12 +254,7 @@ fn a_store_that_another_cluster_founded_is_refused() {
     node.run_until(OPENED);
     node.kill();
     let held = node.holds();
-    let mut four = node.ports.clone();
-    four.push("127.0.0.1:1".parse().expect("an address"));
-    node.file("", &four);
-    let file = node.at("node.toml");
-    let another = "[cluster]\nbootstrap = [1, 2, 4]\n[cluster.nodes]";
-    write(&file, read(&file).replace("[cluster.nodes]", another));
+    node.names_another_three();
     let says = [
         "data/NODE was founded with another part [cluster]",
         "nodes 1, 2, 3 found",

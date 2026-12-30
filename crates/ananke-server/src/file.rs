@@ -224,6 +224,11 @@ pub fn read(text: &str) -> Result<NodeFile, Wrong> {
             .map_err(|_| entry.wrong("this is no node's number"))?;
         addresses.push((ServerId(id), entry.address()?, entry));
     }
+    // A node comes to a cluster that runs with a later version (ananke#43).
+    // D-310
+    if let Some((_, _, fourth)) = addresses.get(3) {
+        return Err(fourth.wrong("a cluster has three nodes, and this version takes no fourth one"));
+    }
     // With three nodes there is no choice.
     let founders = shared.may("bootstrap");
     let bootstrap = match &founders {
