@@ -53908,8 +53908,8 @@ and no `serde`. `rustix`, which `tempfile` had already brought into Cargo.lock: 
 **Rejected.** *`tracing-subscriber` for the log:* it keeps a registry of spans, and the program has none. *To make the data
 directory,* or to go on without a lock. *A bound on a value as a setting,* for the reason above.
 
-**How it was tested.** `tests/node.rs` starts the program and looks at its exit code and its last line. The control passes on
-the last code ([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)), and each check, taken out or bent, makes a test fail ([52586545517](https://github.com/pchrysostomou/ananke/actions/runs/52586545517), [52587910608](https://github.com/pchrysostomou/ananke/actions/runs/52587910608)):
+**How it was tested.** `tests/node.rs` starts the program and looks at its exit code and its last line. The control passes
+([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)), and each check, taken out or bent, makes a test fail ([52586545517](https://github.com/pchrysostomou/ananke/actions/runs/52586545517), [52587910608](https://github.com/pchrysostomou/ananke/actions/runs/52587910608)):
 - *The store is not compared, or every store is refused:* the node goes on where it has to end with 14, and one with its own
   file does not open its store within a minute. *The lock is given to everybody:* the second process ends with 20, since the
   address is taken, and not with 12. *No look at the free space, no word on a key that nobody knows, any address taken:* the
@@ -53920,10 +53920,13 @@ the last code ([52643035879](https://github.com/pchrysostomou/ananke/actions/run
   ballast is back, no word of a new store, a line for each try to reach a node, port 0 taken ([52604706373](https://github.com/pchrysostomou/ananke/actions/runs/52604706373)).
   An error of the disk ends with 23 where a start reads, records or heals the store's format or adopts a snapshot, no word of a
   store in an empty directory `engine`, no name of a ballast that is a directory ([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)).
+- *A store that cannot be opened for once* (the third test of D-302): the program ends with 23 and not with 21 where the open of
+  the store, or the end of a re-seed, puts words before the error and loses its number. Where the loss of a store is a detail,
+  the log does not say why ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166), [52666292645](https://github.com/pchrysostomou/ananke/actions/runs/52666292645)).
 - *A process's last line is read from a log that a shell writes into all the time:* all of 50 runs fail ([52612081208](https://github.com/pchrysostomou/ananke/actions/runs/52612081208)).
 
 **No seed moves.** The digests of the sweeps' traces are the same before and after, 1,850 lines of 185 families ([52583578930](https://github.com/pchrysostomou/ananke/actions/runs/52583578930),
-[52604728494](https://github.com/pchrysostomou/ananke/actions/runs/52604728494)), and with D-293 to D-297 ([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)): no sweep writes above the bounds.
+[52604728494](https://github.com/pchrysostomou/ananke/actions/runs/52604728494)), and with D-293 to D-304 ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166)): no sweep writes above the bounds.
 
 ---
 
@@ -54029,7 +54032,9 @@ that a checker judges. Those are step 5 of D-292.
 - *A failure at the first unknown.* It is an answer that the client gives on purpose (D-300).
 
 **How it was tested.** Fifty runs of each test pass, four clusters at a time on a machine with four processors, and one after
-another ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889), [52604784090](https://github.com/pchrysostomou/ananke/actions/runs/52604784090); on the last code the same four at a time, and 25 of each in a row, [52613087173](https://github.com/pchrysostomou/ananke/actions/runs/52613087173)).
+another ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889), [52604784090](https://github.com/pchrysostomou/ananke/actions/runs/52604784090); then the same four at a time, and 25 of
+each in a row, [52613087173](https://github.com/pchrysostomou/ananke/actions/runs/52613087173)). Joined with D-303 and D-304, 25 runs of each of the three tests in a row pass
+([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166)).
 - *How many writes end as unknown* depends on how long a sync of the disk takes: three of the four puts at a kill at most, and
   between 0 and 163 in a hundred runs. The mend of the connections is not the reason. The old network and the new one had 7 and
   15 in fifty runs each on one machine, and 7 and 4 on another ([52605713323](https://github.com/pchrysostomou/ananke/actions/runs/52605713323)); with each sync 25 ms longer, 150 and 149 ([52605856791](https://github.com/pchrysostomou/ananke/actions/runs/52605856791)).
