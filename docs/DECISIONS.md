@@ -54422,4 +54422,35 @@ as before (runs 52658294945, 52734249041). The new row of the night's table has 
 
 ---
 
-_Next entry: D-307. Add one before implementing anything not covered above._
+## D-307 — A frame that is still queued when its connection ends goes out on the next one, and the test of a killed connection no longer asks for its loss (`crates/ananke-env/tests/real_env.rs`; ananke#498; follows D-015 and D-302)
+
+**Decided 2026-12-30.**
+
+**What was wrong.** `killed_connection_recovers_without_duplicates` drops the socket that receives, sends frames 10 to
+19 at once, binds the address again, and asked that frame 10 never arrives. That held for as long as a sender noticed
+the end of a connection only by a write that fails: the first frame after the end went into the dead connection. Since
+D-302 the task that sends also reads, so it may see the end before it writes. Then frame 10 is still in the queue and
+arrives. The test was red for that in the gate of a change that does not touch the network ([52743995000](https://github.com/pchrysostomou/ananke/actions/runs/52743995000)). Of 1,000
+rounds in a row frame 10 arrived in two ([52747208236](https://github.com/pchrysostomou/ananke/actions/runs/52747208236)).
+
+**Decision.** The code stays. D-015 loses the frames in flight on a broken connection and never sends them again. A
+frame that is still queued is not in flight: it goes out once, in order, on the next connection. The test now asks that
+nothing that the first socket had comes again, and that what arrives is one run of numbers without a gap or a repeat. It
+still allows the loss, for a frame that was written is gone.
+
+**What holds a sender to D-015** are two tests beside the code.
+`a_connection_that_the_other_side_has_closed_is_closed_here_too` (D-302) reads a frame, ends the connection, and asks
+that the next one begins with the next frame: what was written does not come again.
+`a_frame_whose_write_fails_is_not_sent_again` is new. It breaks the connection while a frame of `MAX_FRAME_LEN` is on
+its way, which is more than the two sides hold, so that write fails for certain, and asks the same. In the test of a
+killed connection it was chance which of the two happened to frame 10.
+
+**How it is tested.** Three planted faults, each a sender that puts frames back into its queue when a connection ends.
+Where it puts back all that it wrote, the changed test is red ("b1 had frame 0 already"), and where it puts back the
+last frame alone, the first test beside the code ([52746704015](https://github.com/pchrysostomou/ananke/actions/runs/52746704015)). Where it puts back the frame whose write failed, only
+the new test is red ([52749308653](https://github.com/pchrysostomou/ananke/actions/runs/52749308653)). That one held in 100 rounds in a row. No other bound and no number of seeds
+changes.
+
+---
+
+_Next entry: D-308. Add one before implementing anything not covered above._
