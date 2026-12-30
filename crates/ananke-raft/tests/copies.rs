@@ -55,6 +55,10 @@ struct Group {
     failing: usize,
     /// Whether a stream waits until [`Group::end_streams`].
     slow: bool,
+    /// Whether a take waits until [`Group::end_takes`], and those that wait: whose, and at which
+    /// index. A server that takes a copy applies nothing.
+    slow_takes: bool,
+    takes: Vec<(u64, Index, Term)>,
     /// The takes asked for, and the copies made: whose, and at which index.
     asked: usize,
     copies: Vec<(u64, Index)>,
@@ -90,6 +94,8 @@ impl Group {
             now: 0,
             failing: 0,
             slow: false,
+            slow_takes: false,
+            takes: Vec::new(),
             asked: 0,
             copies: Vec::new(),
             records: BTreeMap::new(),
@@ -138,7 +144,8 @@ impl Group {
             }
             let outputs = self.hears(id, input);
             let core = &self.servers[&id];
-            if core.commit() > core.applied() {
+            let takes = self.takes.iter().any(|&(taker, ..)| taker == id);
+            if core.commit() > core.applied() && !takes {
                 todo.push_front((id, Input::Applied(core.commit())));
             }
             for output in outputs {
@@ -193,10 +200,11 @@ impl Group {
                     let (to, retake) = (ServerId(id), true);
                     return Some(Input::SnapshotFailed { to, retake });
                 }
-                self.copies.push((id, index));
-                self.records.insert(id, (index, term));
-                self.on_disk.insert(id, index);
-                Some(Input::SnapshotTaken { index, term })
+                if self.slow_takes {
+                    self.takes.push((id, index, term));
+                    return None;
+                }
+                Some(self.taken(id, index, term))
             }
             SnapshotAction::Install { to, index, term } => {
                 if self.on_disk.get(&id) != Some(&index) {
@@ -210,6 +218,23 @@ impl Group {
                 Some(self.installs(to, index, term))
             }
             SnapshotAction::Stop { .. } => None,
+        }
+    }
+
+    /// The copy of `id` is on its disk.
+    fn taken(&mut self, id: u64, index: Index, term: Term) -> Input {
+        self.copies.push((id, index));
+        self.records.insert(id, (index, term));
+        self.on_disk.insert(id, index);
+        Input::SnapshotTaken { index, term }
+    }
+
+    /// Ends the takes that were held back.
+    fn end_takes(&mut self) {
+        self.slow_takes = false;
+        for (id, index, term) in std::mem::take(&mut self.takes) {
+            let answer = self.taken(id, index, term);
+            self.step(id, answer);
         }
     }
 
@@ -478,6 +503,24 @@ fn a_take_that_fails_is_asked_for_again() {
     group.silent.remove(&3);
     group.ticks(20);
     assert_eq!((group.asked, group.copies.len()), (6, 1));
+    assert!(group.all_have(1));
+}
+
+/// A take lasts long and the log grows meanwhile past its bound. The copy goes to the follower at
+/// once, before a record can cut the log past it.
+#[test]
+fn a_copy_that_took_long_is_sent_before_the_log_is_cut() {
+    let mut group = Group::new(&on());
+    group.silent.insert(3);
+    group.writes(1, 200, 8);
+    group.slow_takes = true;
+    group.silent.remove(&3);
+    group.ticks(4);
+    assert_eq!((group.asked, group.takes.len()), (1, 1));
+    group.writes(1, 100, 8);
+    group.end_takes();
+    group.ticks(20);
+    assert_eq!((group.asked, group.copies.len()), (1, 1));
     assert!(group.all_have(1));
 }
 
