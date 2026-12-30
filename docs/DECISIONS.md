@@ -53867,8 +53867,7 @@ the bridge. The digests of the sweeps' traces are the same before and after, 1,8
 
 **Decided 2026-12-29.**
 
-**What was missing.** `ananke_shard::server::run` was called by the simulator alone. Nothing read a configuration, looked at
-the data directory, wrote a log or said why it ended.
+**What was missing.** The simulator alone called `server::run`. Nothing read a configuration, wrote a log or said why it ended.
 
 **Decision.** `ananke-server node --config FILE`. `crates/ananke-server/node.toml` is the sample: each key with what it is for
 and its default, and the exit codes. A test reads it.
@@ -53879,7 +53878,7 @@ and its default, and the exit codes. A test reads it.
 - *An error names the line and the key.* A key that nobody knows is one, since a misspelt one would leave a default in force.
 - *The data directory has to exist,* and the node does not make it: below the place where a disk is mounted it is missing while
   the disk is. That place itself is there and empty then, and the node cannot tell it from the directory of a new node. So it
-  warns each time that it founds a store, and says what to do if it has run before.
+  warns where it finds no store there, and says what to do if it has run before.
 - *The ballast,* 512 MiB that hold nothing, is for an operator to delete when the disk is full. A compaction writes its result
   before it deletes what it has read, up to 256 MiB of the engine's first level and more, and the ballast is twice that. The
   node makes it at its first start. Later it only fills a file of that name that is there, so one that was deleted stays away
@@ -53895,12 +53894,12 @@ and its default, and the exit codes. A test reads it.
   bytes, and a message above 16 MiB is never sent. 64 of the largest writes are 8.3 MiB. In a compare-and-set both values count
   together, since with 128 KiB each they would be 16.3 MiB. The node refuses a larger write before any replica sees it, with
   `TooLarge`. That answer is final. Both are constants, since an append that one node sends has to fit at every other.
-- *The log* has a line for each event that an operator needs, on the standard error output. A failure of the server or of the
-  flusher is an error in it. A node of the cluster that cannot be reached is told once, and once more when it is back. A line
-  for a closed output is lost, and the node goes on. With a pipe that is full the node stands until somebody reads.
+- *The log,* the standard error output, has a line for each event that an operator needs. A failure of the server or of the
+  flusher is an error in it. A node that cannot be reached is told once, and once more when it is back. A line for a closed
+  output is lost, and the node goes on. With a pipe that is full the node stands until somebody reads.
 - *Exit codes.* 10 to 14 need somebody: the file, no data directory, one in use, a full disk, another cluster. After 20 to 23 a
   new start can help: the address, an error of the disk, a disk that hangs, anything else. An error of the disk is told by the
-  system's number, so a copy of it keeps the number (`copy_of`), and the error of an address has a type of its own.
+  system's number. A copy keeps it (`copy_of`), and an error that gets a text has the first one as its source (`error_while`).
 
 **New dependencies.** `toml` with `parse` and `std` alone, which gives each key its place in the text. It brings four packages
 and no `serde`. `rustix`, which `tempfile` had already brought into Cargo.lock: its `statvfs` tells the free space.
@@ -53909,7 +53908,7 @@ and no `serde`. `rustix`, which `tempfile` had already brought into Cargo.lock: 
 directory,* or to go on without a lock. *A bound on a value as a setting,* for the reason above.
 
 **How it was tested.** `tests/node.rs` starts the program and looks at its exit code and its last line. The control passes on
-the last code ([52612081208](https://github.com/pchrysostomou/ananke/actions/runs/52612081208)), and each check, taken out or bent, makes a test fail ([52586545517](https://github.com/pchrysostomou/ananke/actions/runs/52586545517), [52587910608](https://github.com/pchrysostomou/ananke/actions/runs/52587910608)):
+the last code ([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)), and each check, taken out or bent, makes a test fail ([52586545517](https://github.com/pchrysostomou/ananke/actions/runs/52586545517), [52587910608](https://github.com/pchrysostomou/ananke/actions/runs/52587910608)):
 - *The store is not compared, or every store is refused:* the node goes on where it has to end with 14, and one with its own
   file does not open its store within a minute. *The lock is given to everybody:* the second process ends with 20, since the
   address is taken, and not with 12. *No look at the free space, no word on a key that nobody knows, any address taken:* the
@@ -53918,10 +53917,12 @@ the last code ([52612081208](https://github.com/pchrysostomou/ananke/actions/run
   ballast, a line counted from 0, a flusher's failure as a detail, a sample with another default than the program's.
 - *What the review found, as it was:* an address that is not allowed ends with 21 and an error of the disk with 23, a deleted
   ballast is back, no word of a new store, a line for each try to reach a node, port 0 taken ([52604706373](https://github.com/pchrysostomou/ananke/actions/runs/52604706373)).
+  An error of the disk ends with 23 where a start reads, records or heals the store's format or adopts a snapshot, no word of a
+  store in an empty directory `engine`, no name of a ballast that is a directory ([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)).
 - *A process's last line is read from a log that a shell writes into all the time:* all of 50 runs fail ([52612081208](https://github.com/pchrysostomou/ananke/actions/runs/52612081208)).
 
 **No seed moves.** The digests of the sweeps' traces are the same before and after, 1,850 lines of 185 families ([52583578930](https://github.com/pchrysostomou/ananke/actions/runs/52583578930),
-[52604728494](https://github.com/pchrysostomou/ananke/actions/runs/52604728494)): the store's digest was read before too, and no sweep writes above the bounds.
+[52604728494](https://github.com/pchrysostomou/ananke/actions/runs/52604728494)), and with D-293 to D-297 ([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)): no sweep writes above the bounds.
 
 ---
 
