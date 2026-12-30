@@ -211,7 +211,10 @@ state again with no vote recorded, and can vote a second time in a term its old 
 voted in. D-041's `RAFT-STORE` marker was on the lost disk, and D-042 leaves a wiped
 server outside Phase 2's model (DECISIONS.md:2064-2067). This is not accepted silently:
 it is issue #43, which asks for a rule that tells such a node from one bootstrapping a
-new cluster (Q7).
+new cluster (Q7). The scenarios of `sim/disks.rs` show it on this node and on one that
+bootstraps nothing: there the placeholder of a range that the node held votes with an
+empty log. On both, two servers lead one term, and a write is gone although a client was
+told that it is done (D-305).
 
 **A node that joins.** It starts with no ranges and knows range 0's addresses. It is
 added by an operator's `AddNode`, a write to range 0 (Q8); the rebalancer then moves
