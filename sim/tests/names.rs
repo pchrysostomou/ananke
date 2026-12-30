@@ -52,10 +52,14 @@ fn a_yes_under_way_elects_nobody_else_when_two_nodes_exchange_addresses() {
     );
     let (caught, all, first) = failing(|seed| {
         let ran = course(seed, Variant::NoReceiver);
-        ran.two_leaders().map_or(Ok(()), Err)
+        if let Some(why) = ran.two_leaders() {
+            return Err(why);
+        }
+        let (before, late, alone) = (&ran.before, ran.late, &ran.alone);
+        println!("seed {seed}: one leader in each term: {before:?}, {late} packets, {alone:?}");
+        Ok(())
     });
     println!("nobody asks for whom a packet is: two leaders on {caught} of {all} seeds: {first}");
-    // Now and then the first leader has its yes for another range alone when the course goes on.
     let most = caught * 10 >= all * 9;
     assert!(
         most,
