@@ -170,8 +170,9 @@ fn row_7_goes_on_with_its_own_engine_and_ends_on_any_other() {
         Action::MakeEngine(STORE),
     ];
     let own = |engine: EngineSays| does(there(Some(began.clone()), engine));
-    assert_eq!(own(EngineSays::default()), [written.clone()]);
-    assert_eq!(own(whole(STORE)), [written.clone()]);
+    for engine in [EngineSays::default(), whole(STORE)] {
+        assert_eq!(own(engine), std::slice::from_ref(&written));
+    }
     assert_eq!(own(engine(None, true)), anew);
     let joining = joining_mark(STORE);
     for cut in 0..=joining.len() {

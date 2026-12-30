@@ -71,8 +71,10 @@ fn machine(seed: u64) -> (Sim, NodeId) {
     let node = sim.add_node();
     on(&mut sim, node, |env| async move {
         env.fs().create_dir_all(Path::new(ENGINE)).await.unwrap();
-        let written = disk(&env, Variant::Correct).write(None, &joining(STORE));
-        written.await.unwrap();
+        disk(&env, Variant::Correct)
+            .write(None, &joining(STORE))
+            .await
+            .unwrap();
     });
     (sim, node)
 }
