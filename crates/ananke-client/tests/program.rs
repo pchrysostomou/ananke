@@ -11,7 +11,7 @@ use ananke_raft::client::{Reply, Response};
 use ananke_raft::types::ServerId;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::RangeDescriptor;
-use ananke_shard::identity::{Identity, Named, NodeFile, Peer, Run, Standing, Variant};
+use ananke_shard::identity::{Identity, Named, NodeFile, Order, Peer, Run, Standing, Variant};
 
 /// A server that leads the one range of all texts. It has a value under "k", takes a put of "v" and says
 /// nothing to any other.
@@ -180,5 +180,18 @@ fn what_is_not_done_and_a_wrong_call_have_codes_of_their_own() {
         &[],
     ] {
         assert_eq!(client(args).0, 2, "{args:?}");
+    }
+}
+
+/// The node's own socket refuses here (`Named`), and nothing of the server is asked.
+#[test]
+fn a_node_without_a_cluster_says_how_to_found_one() {
+    for args in [&["put", "k", "v"][..], &["get", "k"]] {
+        let (code, out, err) = client_of(Standing::Joining(Order::Init), args);
+        assert_eq!((code, out.as_str()), (3, ""), "{err}");
+        assert!(
+            err.starts_with("not done: ") && err.contains("ananke-server init"),
+            "{err}"
+        );
     }
 }

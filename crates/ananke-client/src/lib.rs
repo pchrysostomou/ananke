@@ -14,6 +14,11 @@
 //! [`ananke_shard::once`]. A client takes the careful side of them: where a refusal does not say for good
 //! that the write will never take effect, it sends nothing more and waits for the outcome.
 //!
+//! **What a node says of itself is no outcome.** One that is no member yet, or of another cluster, has taken
+//! no copy of the request that it refuses, and it knows nothing of a copy that went elsewhere or came there
+//! earlier. So the client goes on to the next server. A write is over with it only if this was its one send
+//! ([`Sends::went_once_to`]).
+//!
 //! The client asks its [`Environment`] for time, randomness and sockets, as a node does, so the simulator
 //! runs this code (`sim/client.rs`).
 // D-300
@@ -111,6 +116,11 @@ pub enum Failed {
 pub enum Reason {
     /// No server answered as the leader of the key's range in time. A write has not been sent.
     NoLeader,
+    /// As [`Reason::NoLeader`], and the last server that refused is no member of a cluster yet.
+    NoMemberYet,
+    /// As [`Reason::NoLeader`], and the last server that refused is of another cluster than the one that
+    /// answered first.
+    AnotherCluster,
     /// The cluster has no range for the key.
     NoRange,
     /// The key or the value is longer than a node takes.
@@ -133,6 +143,13 @@ impl fmt::Display for Failed {
         };
         match reason {
             Reason::NoLeader => f.write_str("not done: no server answered as the leader in time"),
+            Reason::NoMemberYet => f.write_str(
+                "not done: the node that was asked is in no cluster yet. `ananke-server init` founds one",
+            ),
+            Reason::AnotherCluster => f.write_str(
+                "not done: a node belongs to another cluster than the node that answered first. Look at the \
+                 addresses",
+            ),
             Reason::NoRange => f.write_str("not done: the cluster has no range for this key"),
             Reason::TooLarge => write!(
                 f,
@@ -296,6 +313,8 @@ impl<E: Environment> Client<E> {
         let mut moved = false;
         let mut leader = None;
         let mut refusals = 0;
+        // Why the operation is not done if it ends now: what the last refusal says.
+        let mut why = Reason::NoLeader;
         loop {
             // The first refusal is followed at once. Servers that send the client to each other get a pause.
             if refusals > 1 {
@@ -304,7 +323,7 @@ impl<E: Environment> Client<E> {
             }
             let now = self.env.clock().now();
             if now >= deadline {
-                return Err(ended_early(open, Reason::NoLeader));
+                return Err(ended_early(open, why));
             }
             let at = self.cache.lookup(&encoded);
             let (range, generation, asks) = match at.map(|at| (at.range, at.generation)) {
@@ -345,7 +364,21 @@ impl<E: Environment> Client<E> {
                 _ => deadline.min(now + TRY),
             };
             let late = open.then_some(write);
-            let reply = match self.hear(Some((seq, to, range)), late, until).await {
+            let reply = self.hear(Some((seq, to, range)), late, until).await;
+            if let Some(says) = reply.as_ref().and_then(|(_, reply)| of_itself(reply)) {
+                refusals += 1;
+                why = says;
+                // It leads nothing, whatever it led before.
+                self.leads.retain(|_, (leads, _)| *leads != to);
+                if writes && sends.went_once_to(to.0) {
+                    // The one copy of it was refused, so it goes on as a new write.
+                    write = self.number();
+                    named = 0;
+                    open = false;
+                }
+                continue;
+            }
+            let reply = match reply {
                 // The outcome of the write counts also where the client has gone on to ask who leads.
                 Some((of, Reply::Outcome(outcome))) if late == Some(of) => {
                     return outcome_of(outcome);
@@ -361,6 +394,7 @@ impl<E: Environment> Client<E> {
                 }
             };
             let heard = self.env.clock().now();
+            why = Reason::NoLeader;
             match reply {
                 Reply::Outcome(Outcome::Value(value)) if asks == Asks::Operation => {
                     self.leads.insert(range, (to, heard));
@@ -429,6 +463,9 @@ impl<E: Environment> Client<E> {
 
     /// The first answer until `until` that counts: one to `request`, which is its number, the server that it
     /// went to and the range that it named, or the outcome of the write `late` from any server.
+    ///
+    /// What a node says of itself ([`of_itself`]) is no such outcome. It counts only as the answer to
+    /// `request`, from the server that was asked.
     async fn hear(
         &self,
         request: Option<(u64, ServerId, RangeId)>,
@@ -447,13 +484,16 @@ impl<E: Environment> Client<E> {
                     if response.client != self.client {
                         continue;
                     }
+                    let of_itself = of_itself(&response.reply).is_some();
                     let counts = request.is_some_and(|(seq, to, named)| {
                         let from_target = self.address(to) == Some(from);
                         response.seq == seq
                             && once::counts(&response.reply, from_target, range == named)
+                            && (from_target || !of_itself)
                     });
-                    let late =
-                        late == Some(response.seq) && matches!(response.reply, Reply::Outcome(_));
+                    let late = late == Some(response.seq)
+                        && matches!(response.reply, Reply::Outcome(_))
+                        && !of_itself;
                     if counts || late {
                         return Some((response.seq, response.reply));
                     }
@@ -513,6 +553,19 @@ impl<E: Environment> Client<E> {
 /// A number for a client. The three highest bits say which of a node's own tasks asks, so it has none of them.
 fn client_number<E: Environment>(env: &E) -> u64 {
     env.rng().next_u64() >> 3
+}
+
+/// What a node says of itself where it refuses a request in place of the range's leader. It has taken no copy
+/// of this one.
+// D-308, D-310
+fn of_itself(reply: &Reply) -> Option<Reason> {
+    match reply {
+        Reply::Outcome(Outcome::Refused(SplitRefusal::NoMemberYet)) => Some(Reason::NoMemberYet),
+        Reply::Outcome(Outcome::Refused(SplitRefusal::AnotherCluster)) => {
+            Some(Reason::AnotherCluster)
+        }
+        _ => None,
+    }
 }
 
 fn command(op: &ClientOp) -> Command {
