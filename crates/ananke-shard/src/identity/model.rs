@@ -571,7 +571,9 @@ fn an_answer_counts_for_the_open_question_and_a_list_once_it_is_on_the_disk() {
         give_up: None,
     };
     assert_eq!(first.step(Event::Order(order, 11)), quiet);
-    assert_eq!(first.step(Event::Second(7)).len(), 2);
+    let asks = first.step(Event::Second(7));
+    assert!(matches!(asks[..2], [Action::Send(..), Action::Send(..)]));
+    assert_eq!(asks[2..], [Action::Tell(Told::Waits(2, 3))]);
     assert_eq!(hear(&mut first, 7, second.here(0)), quiet);
     // The third one's answer to a question that is not open.
     assert_eq!(hear(&mut first, 8, waits(3).here(0)), quiet);

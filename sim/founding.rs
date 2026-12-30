@@ -20,7 +20,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::sim::{Disk, NetFaults, Sim, SimConfig};
+use ananke_env::sim::{Disk, FsFaults, NetFaults, Sim, SimConfig};
 use ananke_env::{Clock, Either, Environment, Network, NodeId, TraceEvent, race};
 use ananke_raft::ServerId;
 use ananke_raft::core::Variants;
@@ -82,8 +82,8 @@ pub struct Report {
     /// The disks that are there at the end.
     living: BTreeSet<(usize, u32)>,
     ends: Vec<String>,
-    /// What the last word to a person was, for each first node.
-    told: Vec<Option<Told>>,
+    /// The last word to each person who typed at a first node, with that machine.
+    told: Vec<(usize, Option<Told>)>,
     /// How many orders nodes took.
     pub orders: usize,
 }
@@ -154,7 +154,13 @@ impl Report {
             Some(Told::Held(..) | Told::Member(..)) => true,
             _ => false,
         };
-        let waits = self.shape != Shape::Three && self.told.iter().all(says);
+        let waits = self.shape != Shape::Three && {
+            let firsts: BTreeSet<usize> = self.told.iter().map(|(at, _)| *at).collect();
+            let of = |first: &usize| self.told.iter().filter(move |(at, _)| at == first);
+            firsts
+                .iter()
+                .all(|first| of(first).any(|(_, told)| says(told)))
+        };
         if !self.ended() && !waits {
             let what = format!("clusters {clusters:x?}, told {:?}", self.told);
             return Err(format!(
@@ -287,6 +293,12 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         delay_max: Duration::from_millis(1_500),
         ..config.net
     };
+    // Each call of the disk takes its time, so a loss of power can come between any two of them.
+    config.fs = FsFaults {
+        latency_min: Duration::from_micros(200),
+        latency_max: Duration::from_millis(2),
+        ..config.fs
+    };
     let mut sim = Sim::new(config);
     let mut machines = machines(&mut sim, shape);
     let people = sim.add_node();
@@ -306,7 +318,7 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
     };
     for (at, machine) in machines.iter().enumerate() {
         if machine.config.id == ServerId(1) {
-            told.push(types(&sim, machine.config.listen, at as u8 + 1));
+            told.push((at, types(&sim, machine.config.listen, at as u8 + 1)));
         }
     }
     let mut draw = moirae_sched::stream(seed, "founding");
@@ -349,7 +361,10 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         Mishap::None => {}
         Mishap::SecondInit => {
             for (at, machine) in machines.iter().enumerate() {
-                types(&sim, machine.config.listen, at as u8 + 100);
+                let last = types(&sim, machine.config.listen, at as u8 + 100);
+                if machine.config.id == ServerId(1) {
+                    told.push((at, last));
+                }
             }
         }
         _ => {
@@ -397,7 +412,7 @@ fn judge(
     mishap: Mishap,
     sim: &Sim,
     machines: &[Machine],
-    told: &[Arc<Mutex<Option<Told>>>],
+    told: &[(usize, Arc<Mutex<Option<Told>>>)],
     (which, lost_at): (usize, ananke_env::Instant),
 ) -> Report {
     let mut report = Report {
@@ -413,7 +428,7 @@ fn judge(
         ends: Vec::new(),
         told: told
             .iter()
-            .map(|told| told.lock().expect("no person panics").clone())
+            .map(|(at, told)| (*at, told.lock().expect("no person panics").clone()))
             .collect(),
         orders: 0,
     };
