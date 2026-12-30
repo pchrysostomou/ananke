@@ -874,6 +874,19 @@ pub enum TraceEvent {
         /// The pending unconfirmed reads this answer dropped.
         dropped: u64,
     },
+    /// A leader began a round of heartbeats for the reads that wait for one, where reads share
+    /// their rounds (RAFT.md §1).
+    // D-297: reads share a round.
+    RaftReadRound {
+        /// The leader.
+        server: u64,
+        /// The range the replica is of.
+        range: u64,
+        /// The leader's term.
+        term: u64,
+        /// How many reads the round is for.
+        reads: u64,
+    },
     /// A leader refused a read no round can ever confirm: no lease held, and it and the
     /// followers able to confirm form no majority of some voter set in force (RAFT.md §1).
     // D-129: a leader refuses a read it can never confirm.
@@ -1926,6 +1939,14 @@ pub enum TraceEvent {
     /// (D-013). Its wall clock runs on.
     // D-215
     ClockStarted {
+        /// The node.
+        node: NodeId,
+    },
+    /// A node's clock and its wall clock stand still with its machine from now until `NodeResumed`
+    /// or `NodeCrashed`, and go on then from what they read now. The machine's process stands still
+    /// for as long: a `NodePaused` says so.
+    // D-296
+    ClockStopped {
         /// The node.
         node: NodeId,
     },

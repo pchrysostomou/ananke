@@ -389,6 +389,7 @@ fn node_config() -> NodeConfig {
         raft: RaftConfig::default(),
         engine: engine_config(),
         inbox_capacity: 64,
+        lease_reads: true,
     }
 }
 

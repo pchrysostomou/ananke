@@ -1216,6 +1216,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         merge_wait: None,
         merge_without: None,
         reads_outstanding: READS_OUTSTANDING,
+        lease_reads: true,
         node,
         // D-105: no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),
