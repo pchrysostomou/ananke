@@ -392,6 +392,8 @@ fn what_no_node_takes_is_not_sent() {
 /// What a node says that is in no cluster yet, and what one of another cluster says.
 const NO_MEMBER: Option<Reply> = refused(SplitRefusal::NoMemberYet);
 const ANOTHER: Option<Reply> = refused(SplitRefusal::AnotherCluster);
+/// Of a server that knows no leader.
+const NOBODY: Option<Reply> = Some(Reply::NotLeader { leader: None });
 
 const fn refused(why: SplitRefusal) -> Option<Reply> {
     Some(Reply::Outcome(Outcome::Refused(why)))
@@ -565,7 +567,7 @@ fn what_is_not_done_says_that_no_cluster_takes_it() {
     let none: Says = |_, _, _| at_once(NO_MEMBER);
     let another: Says = |server, _, _| at_once(if server == 1 { ANOTHER } else { None });
     let beside_a_follower: Says =
-        |server, _, _| at_once(if server == 1 { ANOTHER } else { names(1) });
+        |server, _, _| at_once(if server == 1 { ANOTHER } else { NOBODY });
     let beside_one_that_waits: Says =
         |server, _, _| at_once(if server == 1 { ANOTHER } else { NO_MEMBER });
     for (says, why) in [
