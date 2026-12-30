@@ -38,3 +38,18 @@ kill $(cat node-*.pid)
 
 `client --help` lists the client's exit codes. After 4, *unknown*, a write may have happened or may still happen: read the key
 before you write again. To begin anew, delete the directory `three-nodes`.
+
+## When a node ends with exit code 21
+
+**21: the disk gave an error.** The last line says which operation failed. The node has given nothing up: its store is as it
+was, and the next start opens it. Put right what the line names, and start the node again. Mostly it is one of these: a file of
+the store that this user may not read, a limit of open files that is too low (`ulimit -n`), or a disk that has gone read-only
+while the node ran.
+
+**If several nodes end so at the same time,** look for one cause that they share. Nothing is lost by that. Do not empty a
+directory and do not start a node on a new one: put the cause right first.
+
+**If it is the same file each time and the disk itself is broken,** this copy of the data does not come back by a start. As long
+as the other nodes are a majority they go on without this one. Keep the disk as it is. *Never start the node on an empty
+directory under its old number:* it would take itself for new and could vote as if it had never seen anything, and writes that
+were done can be lost ([#43](https://github.com/pchrysostomou/ananke/issues/43)).
