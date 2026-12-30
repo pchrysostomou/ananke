@@ -54025,7 +54025,7 @@ that a checker judges. Those are step 5 of D-292.
   can find its port taken.
 - *To ask only a node's log whether it has caught up.* A read from that node alone is what a user would see.
 
-**How it was tested.** Fifty runs of each test pass, four clusters at a time on a machine with four processors, and
+**How it was tested.** Fifty runs of each of the first two tests pass, four clusters at a time on a machine with four processors, and
 one after another ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889), [52604784090](https://github.com/pchrysostomou/ananke/actions/runs/52604784090), [52613087173](https://github.com/pchrysostomou/ananke/actions/runs/52613087173)). Joined with D-303 and D-304, 25 runs
 of each of the three tests in a row pass ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166)).
 - *How many writes end as unknown* depends on how long a sync of the disk takes: three of the four puts at a kill at most,
