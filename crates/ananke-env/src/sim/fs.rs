@@ -195,6 +195,32 @@ impl Disk {
         }
     }
 
+    /// Takes the directory `to` away with everything in it, and gives its name to `from`: what a
+    /// person does to the disk of a node that is off. A process has no way to do it, since a rename
+    /// of a directory is not modelled there.
+    ///
+    /// # Panics
+    ///
+    /// If one of the two lies in the other, or if there is no directory `from`.
+    // D-309
+    pub fn move_dir(&mut self, from: &Path, to: &Path) {
+        let apart = !from.starts_with(to) && !to.starts_with(from);
+        assert!(apart, "{from:?} and {to:?} lie in one another");
+        assert!(self.dirs.contains(from), "there is no directory {from:?}");
+        let moved = |path: &Path| match path.strip_prefix(from) {
+            Ok(rest) => to.components().chain(rest.components()).collect(),
+            Err(_) => path.to_path_buf(),
+        };
+        self.dirs.retain(|path| !path.starts_with(to));
+        self.dirs = self.dirs.iter().map(|path| moved(path)).collect();
+        self.names.retain(|path, _| !path.starts_with(to));
+        let names = self.names.iter();
+        self.names = names.map(|(path, file)| (moved(path), *file)).collect();
+        for (path, _) in self.files.values_mut() {
+            *path = moved(path);
+        }
+    }
+
     /// How many files have a name on it.
     pub(super) fn files(&self) -> usize {
         self.names.len()

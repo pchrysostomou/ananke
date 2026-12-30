@@ -3130,10 +3130,10 @@ enum Again {
     Moved(identity::Variant),
 }
 
-/// Crashes `x` at the first moment at which the engine that its re-seed builds is marked whole, and
-/// gives every file of it to the configured directory, whose own it takes away: an engine that was
-/// built after a loss, under the name of one that was not. `x` is up again then, with no server. The
-/// answer is why that could not be done.
+/// Crashes `x` at the first moment at which the engine that its re-seed builds is marked whole. While
+/// `x` is down a person gives that engine's directory the name of the configured one, whose own is
+/// taken away: an engine that was built after a loss, under the name of one that was not. `x` is up
+/// again then, with no server. The answer is why that could not be done.
 // D-309
 fn move_the_rebuilt(sim: &mut Sim, at: NodeId, x: u64) -> Option<String> {
     let base = PathBuf::from(DIR);
@@ -3150,51 +3150,12 @@ fn move_the_rebuilt(sim: &mut Sim, at: NodeId, x: u64) -> Option<String> {
         sim.run_for(ARM_STEP);
     }
     sim.crash(at);
+    let mut disk = sim.take_disk(at);
+    disk.move_dir(&built, &base);
+    sim.put_disk(at, disk);
     sim.run_for(GONE);
     sim.restart(at);
-    // What went wrong, once the operator is through: each call that failed, and what was left behind.
-    let ended: Arc<Mutex<Option<Vec<String>>>> = Arc::default();
-    let (says, env) = (ended.clone(), sim.env(at));
-    env.clone().spawn("operator", async move {
-        let (fs, mut wrong) = (env.fs(), Vec::new());
-        let mut dirs = vec![base.clone()];
-        while let Some(dir) = dirs.pop() {
-            for name in fs.read_dir(&dir).await.unwrap_or_default() {
-                let path = dir.join(name);
-                if fs.remove_file(&path).await.is_err() {
-                    dirs.push(path);
-                }
-            }
-            let _ = fs.sync_dir(&dir).await;
-        }
-        for name in fs.read_dir(&built).await.unwrap_or_default() {
-            if let Err(error) = fs.rename(&built.join(&name), &base.join(&name)).await {
-                wrong.push(format!("rename of {name:?}: {error}"));
-            }
-        }
-        for dir in [&base, &built] {
-            if let Err(error) = fs.sync_dir(dir).await {
-                wrong.push(format!("sync of {dir:?}: {error}"));
-            }
-        }
-        for name in fs.read_dir(&built).await.unwrap_or_default() {
-            let holds = fs.read_dir(&built.join(&name)).await;
-            wrong.push(format!(
-                "{name:?} was left in {built:?}, and holds {holds:?}"
-            ));
-        }
-        *says.lock().expect("the word") = Some(wrong);
-    });
-    let began = sim.now();
-    while ended.lock().expect("the word").is_none() && sim.now() < began + AUDIT_BUDGET {
-        sim.run_for(ARM_STEP);
-    }
-    let ended = ended.lock().expect("the word").take();
-    let wrong = ended.unwrap_or_else(|| vec![format!("it did not end in {AUDIT_BUDGET:?}")]);
-    (!wrong.is_empty()).then(|| {
-        let wrong = wrong.join("; ");
-        format!("node {x}'s rebuilt engine was not moved: {wrong}")
-    })
+    None
 }
 
 /// [`run_after_split`] at three nodes that know who they are and go by `rules`, where the engine that
