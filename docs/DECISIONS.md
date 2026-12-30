@@ -54251,14 +54251,18 @@ frame that is still queued is not in flight: it goes out once, in order, on the 
 nothing that the first socket had comes again, and that what arrives is one run of numbers without a gap or a repeat. It
 still allows the loss, for a frame that was written is gone.
 
-**What holds a sender to D-015.** The test of D-302 beside the code
-(`a_connection_that_the_other_side_has_closed_is_closed_here_too`) reads a frame, ends the connection, and asks that the
-next one begins with the next frame. There the old frame was written for certain, which the test of a killed connection
-could never say of its frame 10.
+**What holds a sender to D-015** are two tests beside the code.
+`a_connection_that_the_other_side_has_closed_is_closed_here_too` (D-302) reads a frame, ends the connection, and asks
+that the next one begins with the next frame: what was written does not come again.
+`a_frame_whose_write_fails_is_not_sent_again` is new. It breaks the connection while a frame of `MAX_FRAME_LEN` is on
+its way, which is more than the two sides hold, so that write fails for certain, and asks the same. In the test of a
+killed connection it was chance which of the two happened to frame 10.
 
-**How it is tested.** Two planted faults ([52746704015](https://github.com/pchrysostomou/ananke/actions/runs/52746704015)). A sender that puts all that it wrote back into its queue when
-a connection ends is caught by the changed test ("b1 had frame 0 already"). One that puts back the last frame alone is
-caught by the test beside the code. No other bound or number of seeds changes.
+**How it is tested.** Three planted faults, each a sender that puts frames back into its queue when a connection ends.
+Where it puts back all that it wrote, the changed test is red ("b1 had frame 0 already"), and where it puts back the
+last frame alone, the first test beside the code ([52746704015](https://github.com/pchrysostomou/ananke/actions/runs/52746704015)). Where it puts back the frame whose write failed, only
+the new test is red ([52749308653](https://github.com/pchrysostomou/ananke/actions/runs/52749308653)). That one held in 100 rounds in a row. No other bound and no number of seeds
+changes.
 
 ---
 

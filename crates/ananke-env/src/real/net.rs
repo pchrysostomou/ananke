@@ -393,4 +393,32 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn a_frame_whose_write_fails_is_not_sent_again() {
+        RealEnv::run(|env| async move {
+            let any: SocketAddr = "127.0.0.1:0".parse().expect("an address");
+            let other = TcpListener::bind(any).await.expect("a listener");
+            let to = other.local_addr().expect("an address");
+            let sock = env.net().bind(any).await.expect("a socket");
+            // More than the two sides of a connection hold, so the write is under way when it breaks.
+            let long = vec![0_u8; MAX_FRAME_LEN];
+            sock.send(to, long.into()).await.expect("sent");
+            let (mut stream, _) = other.accept().await.expect("a connection");
+            read_frame(&mut stream).await.expect("the hello");
+            let begun = stream.read_u32().await.expect("a length");
+            assert_eq!(begun as usize, MAX_FRAME_LEN);
+            drop(stream);
+            sock.send(to, "two".into()).await.expect("sent");
+            let next = tokio::time::timeout(Duration::from_secs(10), other.accept()).await;
+            let (mut stream, _) = next.expect("none in ten seconds").expect("a connection");
+            read_frame(&mut stream).await.expect("the hello");
+            let (_, frame) = read_frame(&mut stream).await.expect("a frame");
+            assert!(
+                frame == "two",
+                "a frame of {} bytes came first",
+                frame.len()
+            );
+        });
+    }
 }
