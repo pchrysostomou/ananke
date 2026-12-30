@@ -8,8 +8,7 @@ use ananke_env::{Environment, Rng};
 use ananke_shard::identity::{
     Began, Configured, Disk, Identity, NodeFile, Peer, Run, Standing, State, Variant,
 };
-use ananke_shard::range::Range;
-use ananke_shard::server::{self, ServerConfig, initial_state};
+use ananke_shard::server::{self, Range, ServerConfig, initial_state};
 
 /// The number of the cluster in these runs.
 pub const CLUSTER: u64 = 0x5f3a_9c0d_11e2_b7a4;
