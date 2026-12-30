@@ -62,8 +62,9 @@ impl<E: Environment> Disk<E> {
     pub async fn begin(&self, state: &mut State) -> Began {
         let mut event = Event::Start;
         loop {
-            let last = state.node().cloned();
             let actions = state.step(event);
+            // What the step has read counts for its own writes. What it writes counts once it is done.
+            let last = state.node().cloned();
             event = match self.perform(last, actions).await {
                 Next::Event(event) => event,
                 Next::Waits => {
