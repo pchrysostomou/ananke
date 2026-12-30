@@ -317,13 +317,14 @@ impl State {
         let heard = std::mem::take(&mut self.heard);
         let mut gave_up = self.node.as_ref().map_or(Vec::new(), |n| n.gave_up.clone());
         gave_up.extend(give_up.filter(|cluster| !gave_up.contains(cluster)));
-        let listed = self.node.as_ref().filter(|node| self.bound(node).is_some());
+        let listed = self.node.as_ref().filter(|node| self.list(node).is_some());
         let mut held = None;
         if let Some(node) = listed.filter(|node| !gave_up.contains(&node.cluster)) {
-            // It gives up what this disk drew. The list on the disk of another node is another first's.
+            // It gives up what this disk drew, also where a crash has left no engine beside that list: the
+            // others can have it by then. The list on the disk of another node is another first's.
             if node.node == self.is.node {
                 gave_up.push(node.cluster);
-            } else {
+            } else if self.bound(node).is_some() {
                 held = Some(Told::Held(self.is.node, node.cluster));
             }
         }

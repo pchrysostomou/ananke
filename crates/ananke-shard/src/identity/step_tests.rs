@@ -566,8 +566,7 @@ fn a_refused_order_leaves_the_older_founding_as_it_was() {
 // D-309
 #[test]
 fn an_order_gives_up_what_this_disk_drew_and_nothing_else() {
-    let orders = |began: NodeFile, give_up| {
-        let engine = whole(began.store);
+    let orders = |began: NodeFile, engine, give_up| {
         let mut state = waiting(FIRST, began, engine);
         let asked = Asked {
             order: Order::Init,
@@ -587,18 +586,26 @@ fn an_order_gives_up_what_this_disk_drew_and_nothing_else() {
         }
         does
     };
-    let refused = orders(joined(2, true), None);
+    let of = |node: u64| whole(list()[&node]);
+    let refused = orders(joined(2, true), of(2), None);
     assert_eq!(refused, [Action::Tell(Told::Held(1, CLUSTER))]);
-    let founds = |actions: &[Action]| match actions {
-        [Action::RemoveEngine(_), Action::Write(node), ..] => {
-            node.node == 1 && node.gave_up == [CLUSTER]
-        }
-        _ => false,
+    // The others can have a list whose engine first has removed, and then a crash came.
+    let older = NodeFile {
+        founding: 5,
+        ..joined(1, true)
     };
-    for actions in [
-        orders(joined(2, true), Some(CLUSTER)),
-        orders(joined(1, true), None),
+    for (began, engine, give_up, gave_up) in [
+        (joined(2, true), of(2), Some(CLUSTER), &[CLUSTER][..]),
+        (joined(1, true), of(1), None, &[CLUSTER]),
+        (older.clone(), of(1), None, &[CLUSTER]),
+        (older, EngineSays::default(), None, &[CLUSTER]),
+        (joined(2, true), EngineSays::default(), None, &[]),
+        (joined(1, false), EngineSays::default(), None, &[]),
     ] {
-        assert!(founds(&actions), "{actions:?}");
+        let does = orders(began, engine, give_up);
+        let [Action::RemoveEngine(_), Action::Write(node), ..] = &does[..] else {
+            panic!("{does:?}");
+        };
+        assert_eq!((node.node, &node.gave_up[..]), (1, gave_up), "{does:?}");
     }
 }

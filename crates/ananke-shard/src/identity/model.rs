@@ -557,7 +557,7 @@ fn no_order_of_events_founds_two_clusters() {
         (&[1, 2, 3], 2, 2, 0, 3_700),
         (&[1, 1, 2, 3], 1, 2, 0, 14_800),
         (&[1, 2, 2, 3], 1, 1, 0, 1_600),
-        (&[1, 1, 2, 2, 3], 1, 1, 0, 36_000),
+        (&[1, 1, 2, 2, 3], 1, 1, 0, 34_000),
     ] {
         let seen = explore(scene(nodes, orders, draws, wipes, Variant::Correct), None);
         println!("{nodes:?}, {orders} orders, {draws} stores, {wipes} disks lost, whole: {seen:?}");
@@ -606,7 +606,7 @@ fn a_changed_file_moves_no_member_and_stops_no_founding() {
     let any = &[(0, 1), (0, 2), (1, 2)][..];
     let three = &[1, 2, 3][..];
     for (nodes, orders, corrects, swaps, help, least) in [
-        (three, 2, true, &[][..], Some(Help::Init), 2_700),
+        (three, 2, true, &[][..], Some(Help::Init), 48_000),
         (three, 1, false, any, Some(Help::GiveUp), 7_800),
         // Of two machines with the number 1, the second one gets node 2's.
         (&[1, 1, 2, 3], 1, false, &[(1, 2)], None, 14_800),
