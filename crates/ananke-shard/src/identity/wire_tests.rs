@@ -121,9 +121,9 @@ fn heard(whole: bool) -> Vec<(Kind, Bytes)> {
     let mut sim = Sim::new(SimConfig::new(1));
     let (nine, one) = (sim.add_node(), sim.add_node());
     let heard = Arc::new(Mutex::new(Vec::new()));
-    let (env, to) = (sim.env(nine), heard.clone());
-    env.clone().spawn("one", waits(sim.env(one), whole));
-    env.clone().spawn("nine", asks(env, to));
+    let (first, client) = (sim.env(one), sim.env(nine));
+    first.clone().spawn("one", waits(first, whole));
+    client.clone().spawn("nine", asks(client, heard.clone()));
     sim.run_for(Duration::from_secs(3));
     let all = heard.lock().expect("no panic").clone();
     all
