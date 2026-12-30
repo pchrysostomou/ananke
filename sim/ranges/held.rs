@@ -381,15 +381,14 @@ impl Beside {
     /// case says.
     ///
     /// On a voter of P the split makes R. Where R is there, that is a second time, and the
-    /// created-twice clause names it. What comes next goes by the log that R had there
-    /// (`given_up`). If it had none, the node refuses every entry that R commits from
-    /// there on. If it had one, the store that the split made does not open, and R goes on in the
-    /// one that the install made. Where P splits twice, the first split does the same with its own
-    /// right half, and leaves the overlap that [`Beside::check`] asserts. If the node takes both
-    /// splits together and that right half does not open, the second split does not come.
-    /// Where a part of R is there, R lies over it, and the overlap clause names the two. On a node
-    /// that was no voter the split removes every key that was there, and the install clause names
-    /// it.
+    /// created-twice clause names it. The node ends at the first thing that it refuses then
+    /// (`given_up`): the store that the split made, or the next entry that R commits. It says so
+    /// once, commits nothing after that, and never has the key that is written after the split.
+    /// Where P splits twice, the first split does the same with its own right half, and leaves
+    /// the overlap that [`Beside::check`] asserts. If that right half does not open, the second
+    /// split does not come. Where a part of R is there, R lies over it, and the overlap clause
+    /// names the two. On a node that was no voter the split removes every key that was there, and
+    /// the install clause names it. In both the node refuses nothing and goes on.
     ///
     /// # Errors
     ///
@@ -414,21 +413,19 @@ impl Beside {
         }
         let found = self.found();
         let votes = self.case.votes();
-        let refused = if votes && !self.case.in_part() {
-            self.given_up()
+        let refused: Vec<String> = if votes && !self.case.in_part() {
+            self.given_up().into_iter().collect()
         } else {
             Vec::new()
         };
-        // The range that the node holds goes on where nothing of it was refused.
-        let of_the_held = format!("range {}: ", self.held);
+        // The range that the node holds goes on where the node does.
+        // D-294
         let left = Found {
             ahead: found.ahead,
             kept: if votes { self.case.keys().len() } else { 0 },
-            follows: !refused.iter().any(|why| why.starts_with(&of_the_held)),
+            follows: refused.is_empty(),
         };
-        let mut said = self.refused();
-        said.sort();
-        let did = (self.made(), found, said);
+        let did = (self.made(), found, self.refused());
         let again = |of: &u64| votes && (self.case.in_part() || self.split_of(*of).is_some());
         let made: Vec<usize> = self
             .installed
@@ -439,6 +436,10 @@ impl Beside {
             wrong.push(format!(
                 "the replicas made, what is left, what is refused: {did:?}"
             ));
+        }
+        let after = self.committed_after_its_end();
+        if after > 0 {
+            wrong.push(format!("the node committed {after} times after its end"));
         }
         self.verdict(wrong, found)
     }
@@ -474,77 +475,74 @@ impl Beside {
         self.installed.iter().map(made).collect()
     }
 
-    /// What the node's `apply` task gives up where the planted split makes a right half a second
-    /// time, under the core that an install gave it. The second store begins at the split's index.
-    /// If the right half's log had an entry by then, it lies past that index with a gap between:
-    /// the store does not open, and the first core goes on with the first one. The leader's no-op
-    /// for a voter that comes back from a loss is such an entry (D-212). If the log had none, the
-    /// second store opens, and the task refuses what the right half commits from there on.
+    /// What ends the node where the planted split makes a right half a second time, under the core
+    /// that an install gave it. The second store begins at the split's index. If the right half's
+    /// log had an entry by then, it lies past that index with a gap between, and the store does
+    /// not open. The leader's no-op for a voter that comes back from a loss is such an entry
+    /// (D-212). If the log had none, the second store opens, and the `apply` task refuses the
+    /// next entry that the right half commits. That task has one job at a time, and the job that
+    /// makes a second store opens it. So a store that does not open comes before each entry that
+    /// waits behind that job.
     // D-214
-    fn given_up(&self) -> Vec<String> {
-        let mut given_up = Vec::new();
-        let mut closed = Vec::new();
+    // D-294: the node ends at the first. It went on before, and this was a list.
+    fn given_up(&self) -> Option<String> {
+        let end = self.end();
+        let mut entries = Vec::new();
         for &range in self.installed.keys() {
-            let Some((at, split)) = self.split_of(range) else {
+            // The jobs that wait at the node's end are still done, so a split can come after it.
+            let Some((at, split)) = self.split_of(range).filter(|(at, _)| *at < end) else {
                 continue;
             };
             let had_a_log = self.since(range).take_while(|(here, _)| *here < at).any(|(_, record)| {
                 matches!(record.event, TraceEvent::RaftAppend { range: of, .. } if of == range)
             });
             if had_a_log {
-                closed.push(split);
-                given_up.push(DOES_NOT_OPEN.into());
-            } else {
-                given_up.extend(self.refused_of(range, self.reached(range, at), split, &[]));
+                return Some(DOES_NOT_OPEN.into());
             }
+            entries.extend(self.refused_of(range, self.reached(range, at), split));
         }
-        given_up.extend(self.refused_of(PARENT, 0, 0, &closed));
-        given_up.sort();
-        given_up
+        entries.into_iter().min().map(|(_, why)| why)
     }
 
-    /// What the `apply` task refuses of `range`, of which it has seen the entries up to `seen`
-    /// while the range stands at `stands`. It takes the entries of one commit together. It gives
-    /// them up at the first if that is not the next one for the range, and at a split in `closed`,
-    /// whose right half does not open.
+    /// The first entry of `range` that the `apply` task refuses, with the place of its commit. The
+    /// task has seen the entries up to `seen`, and the store that the split made stands at
+    /// `stands`.
     // D-214
-    fn refused_of(
-        &self,
-        range: u64,
-        mut seen: u64,
-        mut stands: u64,
-        closed: &[u64],
-    ) -> Vec<String> {
-        let mut refused = Vec::new();
-        for to in self.committed(range) {
-            if to <= seen {
-                continue;
-            }
-            if seen == stands {
-                let ends = closed.iter().filter(|&&split| seen < split && split <= to);
-                stands = *ends.min().unwrap_or(&to);
-            } else {
-                refused.push(format!(
-                    "range {range}: apply of {} after {stands}",
-                    seen + 1
-                ));
-            }
-            seen = to;
-        }
-        refused
+    fn refused_of(&self, range: u64, seen: u64, stands: u64) -> Option<(usize, String)> {
+        let mut later = (self.committed()).filter(|(_, of, to)| *of == range && *to > seen);
+        let (at, ..) = later.next().filter(|_| seen != stands)?;
+        let why = format!("range {range}: apply of {} after {stands}", seen + 1);
+        Some((at, why))
     }
 
-    /// How far the node's replica of `range` had committed, each time that it went on, from the
-    /// node's first install on.
-    fn committed(&self, range: u64) -> impl Iterator<Item = u64> {
+    /// Each time that a replica of the node had committed more, from its first install on: the
+    /// place in the trace, the range and how far.
+    fn committed(&self) -> impl Iterator<Item = (usize, u64, u64)> {
         let from = *self.installed.values().min().expect("an install");
-        let records = self.records[from..].iter();
-        records.filter_map(move |record| match record.event {
-            TraceEvent::RaftCommit {
-                range: of, index, ..
-            } if of == range && on(record, self.node) => Some(index),
+        let records = self.records.iter().enumerate().skip(from);
+        records.filter_map(|(at, record)| match record.event {
+            TraceEvent::RaftCommit { range, index, .. } if on(record, self.node) => {
+                Some((at, range, index))
+            }
             _ => None,
         })
+    }
+
+    /// Where the node ended, by its first `RaftServerFailed`, or where the trace does.
+    // D-294
+    fn end(&self) -> usize {
+        let failed = |record: &TraceRecord| {
+            on(record, self.node) && matches!(record.event, TraceEvent::RaftServerFailed { .. })
+        };
+        let end = self.records.iter().position(failed);
+        end.unwrap_or(self.records.len())
+    }
+
+    /// How often a replica of the node had committed more after the node's end.
+    // D-294
+    fn committed_after_its_end(&self) -> usize {
+        let end = self.end();
+        self.committed().filter(|(at, ..)| *at > end).count()
     }
 
     /// The node's records from its install of `range` on, each with its place in the trace.
@@ -593,7 +591,7 @@ impl Beside {
         }
     }
 
-    /// Why the node's `apply` task gave an entry up, each time (`RaftServerFailed`).
+    /// Why the node ended, each time that it says so (`RaftServerFailed`).
     fn refused(&self) -> Vec<String> {
         self.records
             .iter()

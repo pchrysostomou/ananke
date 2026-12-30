@@ -566,14 +566,14 @@ struct State {
 
 /// An [`io::Error`] that everybody gets who asked for what it refused.
 #[derive(Clone)]
-struct Failure(Arc<io::Error>);
+pub(crate) struct Failure(Arc<io::Error>);
 
 impl Failure {
-    fn of(error: &io::Error) -> Self {
+    pub(crate) fn of(error: &io::Error) -> Self {
         Self(Arc::new(copy_of(error)))
     }
 
-    fn error(&self) -> io::Error {
+    pub(crate) fn error(&self) -> io::Error {
         copy_of(&self.0)
     }
 
@@ -980,6 +980,14 @@ impl<E: Environment> Wal<E> {
             waker.wake();
         }
         Append { seq, slot }
+    }
+
+    /// Ends the log for an owner that cannot go on: whatever is asked of it from here on gets
+    /// `failure`, as after a write that failed. What is queued already is written and acknowledged.
+    // D-294: an engine whose flusher has ended takes no write.
+    pub(crate) fn end(&self, failure: &Failure) {
+        let mut st = lock(&self.shared.state);
+        st.ended.get_or_insert_with(|| failure.clone());
     }
 
     /// Resolves once every record numbered `seq` or below is on the disk. Where a sync has

@@ -225,6 +225,14 @@ pub trait Host {
         let _ = local;
         false
     }
+    /// The error with which the loop ends, where `local` says that the node cannot go on: an apply
+    /// has failed, or the engine's flusher. It is asked before the input's range is, so a range
+    /// whose core stands still holds no such word back.
+    // D-294: an error of the flusher or of an apply ends the server.
+    fn ends(&self, local: &Self::Local) -> Option<io::Error> {
+        let _ = local;
+        None
+    }
     /// A local input that adds a range to the node: the right half a split's apply
     /// created, with the core the `apply` task built for it and the parent it split
     /// from (SHARD.md §5; D-100), or a replica a placeholder's install created,
@@ -832,6 +840,11 @@ impl<E: Environment, H: Host> Node<E, H> {
     // PROPOSED(D-076): a node-local input is held for a persisting core as a message
     // of its range is.
     async fn local(&mut self, mine: H::Local, persists: &mut Persists) -> io::Result<()> {
+        // D-294: an error of the flusher or of an apply ends the server.
+        if let Some(error) = self.host.ends(&mine) {
+            self.host.failed(error.to_string());
+            return Err(error);
+        }
         let range = self.host.local_range(&mine);
         if self.host.inspect_local(&mine, &self.cores) {
             return Ok(());
@@ -1905,7 +1918,13 @@ mod tests {
         Abandon,
         /// What the server returns for a collection whose switch is durable.
         Remove,
+        /// The word that the node cannot go on.
+        // D-294
+        Ends,
     }
+
+    /// What the probe says for [`Work::Ends`].
+    const REFUSED: &str = "the disk refused the write";
 
     /// The term the replica a switch builds carries, so a check can tell it from the
     /// core it replaced without reaching inside either.
@@ -2047,9 +2066,14 @@ mod tests {
             matches!(mine.work, Work::Restore | Work::Abandon | Work::Remove)
         }
 
+        fn ends(&self, mine: &Self::Local) -> Option<io::Error> {
+            (mine.work == Work::Ends).then(|| io::Error::other(REFUSED))
+        }
+
         fn local_core(&self, mine: &Self::Local, _core: &Raft) -> CoreWork {
             self.note(Note::Asked(mine.range));
             match mine.work {
+                Work::Ends => unreachable!("no core is asked about the node's end"),
                 Work::Step => CoreWork::Step,
                 Work::Hold => {
                     self.note(Note::Held(mine.range));
@@ -2456,6 +2480,9 @@ mod tests {
         /// Whether the node traces its rounds.
         // D-274
         rounds: bool,
+        /// The error at which the node is meant to end before its inbox closes, if at any.
+        // D-294
+        ends: Option<&'a str>,
         /// The simulation's seed, which is also the scheduling stream's.
         seed: u64,
     }
@@ -2479,6 +2506,7 @@ mod tests {
                 raft: Variants::correct(),
                 still: None,
                 rounds: false,
+                ends: None,
                 seed: 11,
             }
         }
@@ -2590,7 +2618,7 @@ mod tests {
         // A run that was not meant to fail is loud about it: `Probe::failed` records
         // rather than panics, so that a check can drive a failure on purpose.
         let failures = failures.lock().expect("the failures").clone();
-        assert!(failures.is_empty(), "the node failed: {failures:?}");
+        assert_eq!(failures, Vec::from_iter(setup.ends), "how the node ended");
         Run {
             log: log.lock().expect("the log").clone(),
             terms,
@@ -3504,6 +3532,38 @@ mod tests {
         assert_eq!(after_the_removal(&buggy), Vec::<Note>::new());
         assert_eq!(buggy.meters.messages_for_ranges_not_held, 3);
         assert!(!buggy.terms.contains_key(&R1));
+    }
+
+    /// The word that the node cannot go on ends the loop at once, though it is read as an input of
+    /// a range that takes none: one that is held for an install or for its removal, or one whose
+    /// persist is under way. Held back as the range's other inputs are, the word would wait for an
+    /// answer that the same disk may never let come, and the node would stay up and useless.
+    // D-294: an error of the flusher or of an apply ends the server.
+    #[test]
+    fn a_range_that_stands_still_does_not_hold_back_the_word_that_ends_the_node() {
+        let mine = |ms, work| {
+            let (range, n) = (R1, ms);
+            (Duration::from_millis(ms), Mine { range, n, work })
+        };
+        // Longer than the run, so that no persist ends in it.
+        let delays = [(R1, Duration::from_secs(60))];
+        for (first, append) in [
+            (Work::Hold, None),
+            (Work::HoldToRemove, None),
+            (Work::Step, Some(arrival(R1, append(1, 1)))),
+        ] {
+            let run = run_with(Setup {
+                arrivals: append.as_slice(),
+                locals: &[mine(5, first), mine(10, Work::Ends), mine(15, Work::Step)],
+                ends: Some(REFUSED),
+                ..Setup::new(NodeVariants::correct(), &delays)
+            });
+            let waits = matches!(first, Work::Step);
+            assert_eq!(run.log.contains(&Note::Submitted(R1)), waits, "{first:?}");
+            assert_eq!(run.log.contains(&Note::Held(R1)), !waits, "{first:?}");
+            let stepped = |note: &Note| matches!(note, Note::Local(..));
+            assert!(!run.log.iter().any(stepped), "{first:?}: {:?}", run.log);
+        }
     }
 
     #[test]

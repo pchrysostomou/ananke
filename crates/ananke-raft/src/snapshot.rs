@@ -314,15 +314,17 @@ fn valid_name(name: &[u8]) -> bool {
 /// `InvalidData` carrying a [`LostState`] when the staging directory is damaged
 /// — its `CURRENT` or the manifest it names cannot be read, or a table it lists
 /// is missing — with nothing touched: the caller should refuse the store the way
-/// it refuses one whose recovery lost state. Otherwise the filesystem's, while
-/// replacing the old store; the caller should not open the engine after one.
+/// it refuses one whose recovery lost state. Otherwise the filesystem's, where it
+/// does not say what is staged, or does not make the sweep durable, or while
+/// replacing the old store; the caller should not open the engine after one (D-293).
 pub async fn adopt_staged<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<bool> {
     adopt_staged_under(env, engine_dir, Variants::correct()).await
 }
 
 /// [`adopt_staged`] under `variants`: [`Variant::AdoptionAsBuilt`] runs the
 /// adoption as it was built under D-038, which the sweep must catch (RAFT.md §5);
-/// every other variant runs the crash-safe order.
+/// every other variant runs the crash-safe order, and three of them drop an error
+/// of the disk on the way (D-293).
 ///
 /// # Errors
 ///
@@ -370,8 +372,14 @@ pub(crate) async fn adopt_checked<E: Environment>(
     }
     let fs = env.fs();
     let staging = staging_dir(engine_dir);
-    let Ok(names) = fs.read_dir(&staging).await else {
-        return Ok(false);
+    let names = match fs.read_dir(&staging).await {
+        Ok(names) => names,
+        // No stream has come yet.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) if variants.contains(Variant::StagingListErrorIgnored) => return Ok(false),
+        // D-293: what is staged can be a complete install, one that the server
+        // acknowledged. The old store does not open before that is known (#435).
+        Err(error) => return Err(error),
     };
     let Some(current) = read_whole(env, &manifest::current_path(&staging)).await? else {
         // No CURRENT at all: an install that never finished. Sweep it so the
@@ -379,7 +387,15 @@ pub(crate) async fn adopt_checked<E: Environment>(
         for name in &names {
             let _ = fs.remove_file(&staging.join(name)).await;
         }
-        let _ = fs.sync_dir(&staging).await;
+        // D-293: or an install that was adopted, by a process that was killed after it
+        // had removed the CURRENT and before the sync of that. The store in this
+        // directory is the adopted one then, and until this sync has succeeded a loss of
+        // power can bring the install back over all that the store takes from now on
+        // (#435).
+        let swept = fs.sync_dir(&staging).await;
+        if !variants.contains(Variant::StagingSyncErrorIgnored) {
+            swept?;
+        }
         return Ok(false);
     };
     // A CURRENT that exists is a completed install, and one that does not parse
@@ -489,10 +505,20 @@ pub(crate) async fn adopt_checked<E: Environment>(
     // The old store's files, only now: everything of the store proper that was
     // on disk before the copies, none of which shares a name with a copy. Their
     // log segments go with them; the adopted store starts with an empty log.
+    // D-293: a segment that stays would not be told from the adopted store's own. The
+    // open replays what it holds past the installed `flushed_seq` over the installed
+    // tables, the old term and vote among it. So a file that cannot be removed ends the
+    // start here, where the staging CURRENT still makes the next one adopt again.
     for name in &old {
         let Some(text) = name.to_str() else { continue };
         if text != "CURRENT" && is_store_file(text) {
-            let _ = fs.remove_file(&engine_dir.join(name)).await;
+            match fs.remove_file(&engine_dir.join(name)).await {
+                Ok(()) => {}
+                // A CURRENT.tmp that an earlier start left: the switch above took it.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) if variants.contains(Variant::OldLogRemovalErrorIgnored) => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     fs.sync_dir(engine_dir).await?;

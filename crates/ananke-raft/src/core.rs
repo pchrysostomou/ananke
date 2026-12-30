@@ -350,6 +350,31 @@ pub enum Variant {
     /// core was so before D-158.
     // D-158: a change waits for the first entry of the leader's own term. D-285: the variant.
     ChangeBeforeFirstApply,
+    /// A start that sweeps the rest of an install drops an error of the sync that follows: the
+    /// server before D-293. Where a process was killed after it had retired an adopted install and
+    /// before its sync, a loss of power then brings that install back, and the start after it puts
+    /// the old install over what the server has acknowledged since (#435). This one and the two
+    /// below are the start's business (`snapshot.rs`), and the core ignores them.
+    // D-293: a start does not ignore an error of the disk.
+    StagingSyncErrorIgnored,
+    /// A start takes any error of the listing of the staging directory for "nothing is staged": the
+    /// server before D-293. It opens the store that an acknowledged install replaced, and a later
+    /// start puts the install over what the server has acknowledged since (#435).
+    // D-293: a start does not ignore an error of the disk.
+    StagingListErrorIgnored,
+    /// An adoption goes on where it cannot remove a file of the old store: the server before D-293.
+    /// A segment of the old log that stays is replayed over the installed store.
+    // D-293: a start does not ignore an error of the disk.
+    OldLogRemovalErrorIgnored,
+    /// An apply that fails ends its task, and nobody else hears of it: the server of one group
+    /// before D-294. It goes on leading and answers no client any more (#432). That is the
+    /// server's business (`node.rs`), and the core ignores this variant.
+    // D-294: an error of the flusher or of an apply ends the server.
+    ApplyFailsAlone,
+    /// An error of the socket ends the server as if it had been told to: `run` returns `Ok(())`,
+    /// and nothing says why (`node.rs`). The core ignores it.
+    // D-294
+    SocketEndsUnsaid,
 }
 
 impl Variant {
@@ -402,6 +427,11 @@ impl Variant {
         Variant::ReadsBeforeADueTick,
         Variant::WaitingAnswersDoNotCount,
         Variant::ChangeBeforeFirstApply,
+        Variant::StagingSyncErrorIgnored,
+        Variant::StagingListErrorIgnored,
+        Variant::OldLogRemovalErrorIgnored,
+        Variant::ApplyFailsAlone,
+        Variant::SocketEndsUnsaid,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -455,6 +485,11 @@ impl Variant {
             Variant::ReadsBeforeADueTick => 1 << 39,
             Variant::WaitingAnswersDoNotCount => 1 << 42,
             Variant::ChangeBeforeFirstApply => 1 << 43,
+            Variant::StagingSyncErrorIgnored => 1 << 44,
+            Variant::StagingListErrorIgnored => 1 << 45,
+            Variant::OldLogRemovalErrorIgnored => 1 << 46,
+            Variant::ApplyFailsAlone => 1 << 47,
+            Variant::SocketEndsUnsaid => 1 << 48,
         }
     }
 }

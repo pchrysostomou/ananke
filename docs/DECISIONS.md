@@ -53554,6 +53554,130 @@ unless its file says `insecure_network = true`.
 
 ---
 
+## D-293 — A start of the server ends at an error of the disk that leaves open which store is in force (corrects D-041; ananke#435)
+
+**Decided 2026-12-29.**
+
+**What was wrong.** Before its engine opens, the server of one Raft group puts a completed install in the place of its own
+store (D-041). That start dropped three errors of the disk, and after each of them it served a store that was not the right
+one, or that did not stay the right one. All three were found by reading, two of them in ananke#435.
+
+1. *The sync after a sweep.* An adoption ends with the removal of the staging `CURRENT` and the sync of that. If the process
+   is killed between the two, the next start finds a staging directory without a `CURRENT`, takes it for an install that
+   never finished, removes what is there and syncs the directory. It dropped an error of that sync and served. A loss of
+   power could then bring the staging directory back whole, and the start after it put the old install over all that the
+   server had acknowledged since.
+2. *The listing of the staging directory.* Any error of it counted as "nothing is staged". The store opened that an
+   acknowledged install had replaced, and the next start put the install over what that store had taken.
+3. *The removal of the old store's files,* after the switch. A segment of the old log that stays is not told from one of the
+   installed store. The open replays what it holds past the installed `flushed_seq`, so the server was back in the term of
+   its old store, with the vote that it had there.
+
+**Decision.** Each of them ends the start with the disk's error. The server traces it and stops, as it does for every other
+error on this path, and a later start does the same steps again. In the third place the staging `CURRENT` is still there, so
+the next start adopts again from the beginning. Two answers are no error: a staging directory that is not there, before the
+first stream, and an old `CURRENT.tmp` that is not there any more, because the adoption's own switch has renamed it.
+
+A node with ranges does not pass here: it stages elsewhere and installs into the running engine (D-054).
+
+**The other errors that this path drops** stay dropped, since nothing rests on them: the removals of the swept files, none of
+which counts without a `CURRENT`; the removals and the sync after the staging `CURRENT` is durably gone; the sweep of old
+checkpoints, which the next one does again; and the assembler's sweep, which leaves a `CURRENT` alone. `format.rs` and
+`store.rs` drop none.
+
+**How it is tested.** The simulated disk learns to refuse one listing and one removal (`Refused::ReadDir`, `Refused::Remove`,
+after D-275), and draws nothing for it. In `crates/ananke-raft/tests/snapshot.rs` three tests run a start on such a disk, 100
+seeds each, with the start as it was beside the right one: `StagingSyncErrorIgnored`, `StagingListErrorIgnored` and
+`OldLogRemovalErrorIgnored`. Each compares what the store says of its server, the term, the vote and the last index: when a
+start has got through, and once more after a newer term, vote and entry, a loss of power and another start.
+- The right start fails with the disk's error on every seed. The next one serves the install, and what is acknowledged on it
+  is there after the loss of power.
+- With the first variant the old install is back over the newer state on 12 of 100 seeds. The loss of power has to take the
+  removal of the `CURRENT`, the first of the names that the directory has pending.
+- With the second, the replaced store serves on every seed, and what it acknowledged is gone after the next start.
+- With the third, the server is back in term 20 with the vote of that term on every seed, where the install says 21.
+
+Each assertion was tried by a plant, and each plant failed the test that it aims at for its own reason: runs 52581711029 and
+52582177744, thirteen plants and two controls. One plant, a start that takes a `CURRENT.tmp` that is gone for an error, was
+expected in the third test as well, whose course never comes to it; it was run again with the right expectation (52583718230).
+Another, a start that takes a missing staging directory for an error, never came to its end: the three tests had failed for it,
+and others wait for a server that cannot start.
+
+No seed of a sweep moves, since no sweep refuses a listing, a removal or a sync of a directory: the traces of 185 families of
+runs, 200 seeds each, hash as before (runs 52585635775 and 52589389979). The second tree has the change of D-294 in it too.
+
+**Rejected.**
+- *A start that tries again itself.* It would need a bound and a pause of its own, and whoever starts the process has both.
+- *Letting a table or a manifest of the old store stay, and stopping only for a segment of the log.* The open removes such a
+  file as an orphan, or falls back to it when a later manifest is damaged. One rule for every file is easier to see right.
+- *Going on without the staged install and saying so in the trace.* The old store would take writes that the next start
+  throws away.
+
+---
+
+## D-294 — An error of the flusher, an install, an apply or the socket ends the server (corrects D-054; ananke#432, #455, #55)
+
+**Decided 2026-12-29.**
+
+**What was wrong.** Three errors of the disk left a server up and useless. The engine's one flusher traced
+`FlusherFailed` at its first error and ended, and the engine went on taking writes, which stood in the log and in memory
+for good. A live install whose manifest or switch failed quiesced the engine (D-054), and a node was refused each later
+install then and flushed nothing. An apply that failed ended its task or job, and the server led on, answering nobody.
+
+**Decision.** Each ends the server with that error, as a failed append does. The next start applies from its own index.
+- `Engine::on_failure` takes a function that the engine calls once when it cannot go on, or at once where that has been.
+  The engine is quiesced then and its log is ended, so each later write gets the error, also after an install whose
+  switch failed, where D-054 still took writes.
+- Both servers hear by a word into the inbox of the `raft` task, and `run` returns the error. No task is new, and no
+  range that stands still holds the word back.
+- A new open mends the course of #55: it removes the manifest that was written and not named, or goes by it where
+  `CURRENT` had been renamed.
+- After an error of its socket `run` returned `Ok(())` on both servers; it returns that error now, traced. The node's
+  `meta` task ended for good at a send that failed; that is a lost packet now, and the next round asks again.
+
+| task that `run` starts | what ends it or fails in it | the server |
+|---|---|---|
+| `raft` | a refused write of the log, or the word of this entry | `run` returns the error, traced |
+| `net` | the socket's `recv` returns an error (the real one: nothing takes its connections any more) | the same |
+| `apply` at an entry, the engine's flusher, an install's manifest or its switch | the first error | the same, by the word |
+| an install before its manifest | its error: the stream begins anew, or the removal is asked for again. Where the switch of its own flush failed, the flusher ends next (#55) | goes on |
+| the log's writer | the first refused write or sync, which ends the log (D-275) | ends at its next write |
+| `apply` at a take, `snapshot` at a stream | an error is an answer, and it is asked again | goes on |
+| `snapshot` as a replica goes, with ranges only | the switch that removes it, or the write that closes its split | `run` returns the error, traced |
+| `answers`, `meta`, with ranges only | nothing: a send that fails is a lost packet | goes on |
+| `rebalance`, with ranges only | a send that fails, which its short messages never do (only one above `MAX_FRAME_LEN`) | moves no replica |
+
+**What it does not cover.** A call to the disk that never returns gives no error; the program's watcher takes that one.
+Where a new replica's store does not open after its install, the node serves that range from its next start. After `run`
+has returned its other tasks live on, so a program has to end its process. *A disk that stays full* ends each start
+again, at its open, its next write of the log or its next flush. Until then it can lead, and the others elect anew each
+time that it led. An operator makes room or takes the server out. That is read from the code; no run has such a disk.
+
+**How it is tested.** Each test runs the code as it was beside the right one on the same seeds: `ApplyFailsAlone` and
+`SocketEndsUnsaid` for each server, `FlusherEndsAlone` for the engine, `MetaEndsAtAFailedSend` for that task.
+- The engine, 20 seeds: an error at six places of a flush, a compaction and a switch, a kill or a loss of power, and the
+  next open. Two more tests have an install's switch and its own flush (52587141940).
+- One group, 20 seeds, and a node with ranges, 8: the leader's disk refuses a write or read at each place. Others led
+  after 178 ms at most and on the node after 193; after a loss of power 178 and 179 (52590613095), after an error of the
+  socket 187 and 178 (52596206740). Each command had its answer, and the first server had it at its next start.
+- The server as it was goes on at each place but the socket's, and after a refused read it leaves commands unanswered.
+- A test each for the word that comes as an install is decided or skipped, from a store that is replaced, or while a
+  range stands still, and for `on_failure` after the engine has ended (52617751516, 52620161526).
+- Plants, each output read: 52580803598, 52592663468, 52591356010, 52594410113, 52597884586, 52598140631, 52605684553.
+
+**Five older broken nodes end now where they went on.** `JobsRunInsideTheSwitch` applies an entry that an install has
+overtaken: 97 of 100 seeds lose a key, as before (52589368137, 52589347940). The split of the one before D-214 makes a right
+half over the one it holds: it ends at that second store or at the range's next entry, and check 8 names the fault on 1,000
+of 1,000 seeds, as before (52602480943, 52602502164). Base against head (52611543961, 52611525986): `ApplyBeforeCommit` 1,000
+and 1,000 of 1,000 seeds, on the node 80 and 80 of 100; `StepWhilePersisting` 659 and 659 of 1,000; `IdBlockResumed` 90 and 90
+of 100, but check 9 names it on none now, before on 5. D-275's log that goes on runs in the engine as it was.
+
+**No seed of a sweep moves:** the traces of 185 families of runs hash as before (52585635775 and 52596226216).
+**Rejected.** *A flusher that tries again:* only an open can tell whether `CURRENT` names the new manifest. *A task that
+watches for the word:* it would move every schedule. *A hand-over of what the node leads:* its engine cannot flush.
+
+---
+
 ## D-298 — A program can run on one thread, and a second one watches its disk and its steps (`crates/ananke-env/src/real/watch.rs`; follows D-200 and D-292)
 
 **Decided 2026-12-29.**

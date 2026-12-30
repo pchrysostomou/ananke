@@ -522,6 +522,14 @@ staging. Until the switch is durable the old `CURRENT` names the old store whole
 crash anywhere before the staging `CURRENT` is gone re-runs the adoption on the same
 staged bytes.
 
+An error of the disk on that way ends the start, also where it only leaves open which
+store is in force (D-293). A staging directory that cannot be listed can hold a complete
+install; only one that is not there holds none. The sweep of a directory without a
+`CURRENT` can be the sweep of an install that was adopted, by a process that was killed
+before the removal of that `CURRENT` was synced, so the sync that ends the sweep has to
+succeed. And a segment of the old log that is not removed would be replayed over the
+installed tables.
+
 **On the node, none of the two paragraphs above happens.** An install there is Stage A's
 live install into the running engine (D-066), because ending an incarnation and
 reopening the engine would restart every range on it: the completed stream's staged
@@ -1376,6 +1384,11 @@ no known-buggy variant: its crash test,
 | `ReadsBeforeADueTick` | §3: a tick that is due goes before the next read (D-279); the variant's loop serves every read that an event confirms before it steps a tick, as both servers did before | directed runs of both loops: `crates/ananke-raft/tests/node.rs`, `crates/ananke-shard/src/node/tests/reads.rs`. No check of a sweep names it: no answer is wrong, a node's timers are only late | a row of reads that lasts longer than a tick |
 | `WaitingAnswersDoNotCount` | §1: before a tick ends an office for want of answers, the answers to that office which wait in the inbox are stepped (D-279); the variant's loop steps the tick whatever waits, as both servers did before. It is a rule of the two loops, and the core ignores the variant | directed runs of both loops: `crates/ananke-raft/tests/node.rs`, `crates/ananke-shard/src/node.rs` and `crates/ananke-shard/src/node/tests/reads.rs`. No check of a sweep names it: no answer is wrong, the range only has no leader for a while | a leader whose loop is late by a window of check quorum: a long row of reads, or a process that stood still |
 | `ChangeBeforeFirstApply` | §1: a leader takes a change of voters only once it has applied an entry of its own term (Q23); the variant takes one at once, the core as built before D-158 | check 22's clause on a leader's first entry (SHARD.md §8), on every seed of the directed runs of `sim/merge/early.rs`. In one of them the range is frozen for a merge and its new leader has yet to learn it: no other rule holds the change back there | a change that an operator asks of a server which has just been elected |
+| `StagingSyncErrorIgnored` | §1: a start ends where the sync after its sweep of the staging directory fails (D-293); the variant's start goes on, as the server did before. It is a rule of the start, and the core ignores the variant | directed runs of the start, `crates/ananke-raft/tests/snapshot.rs`: the old install is back over a newer term, vote and entry | a process killed between the removal of the staging `CURRENT` and the sync of that, the next sync of the directory refused, and then a loss of power that takes the removal |
+| `StagingListErrorIgnored` | §1: only a staging directory that is not there holds no install (D-293); the variant's start takes any error of the listing for that, as the server did before. The core ignores the variant | directed runs of the start, `crates/ananke-raft/tests/snapshot.rs`: the store that the install replaced serves, and the start after it puts the install over what was acknowledged since | a complete install, and one refused listing of its directory |
+| `OldLogRemovalErrorIgnored` | §1: an adoption ends the start where it cannot remove a file of the old store (D-293); the variant's goes on, as the server did before. The core ignores the variant | directed runs of the start, `crates/ananke-raft/tests/snapshot.rs`: the installed store opens with the term and the vote of the old one | an old store whose log goes on past the number that the installed tables end with, and one refused removal of a segment |
+| `ApplyFailsAlone` | an apply that fails ends the server with that error, by a word to the `raft` task (D-294); the variant traces it, ends the `apply` task alone and goes on, as the server did before. It is a rule of the loop, and the core ignores the variant. A node with ranges has the same rule under `NodeVariant::ApplyFailsAlone` | directed runs, `crates/ananke-raft/tests/node.rs` and `crates/ananke-shard/src/server/stop_tests.rs`: the server leads on and nobody else does, and after a refused read of an apply commands are without an answer on every seed | one refused write or read of an apply on the leader's disk |
+| `SocketEndsUnsaid` | an error of the socket ends the server with that error (D-294); the variant's `run` returns `Ok(())`, as though somebody had asked it to end, as both servers did before. The core ignores the variant | the same runs: `run` returns no error on every seed | a leader whose socket ends |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

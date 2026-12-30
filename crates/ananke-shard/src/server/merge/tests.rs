@@ -181,7 +181,6 @@ fn applied_payloads(start: Start, entries: Vec<Payload>) -> Left {
                     | TraceEvent::RangeMergeStalled { .. }
                     | TraceEvent::RangeDescriptor { .. }
                     | TraceEvent::RaftApply { .. }
-                    | TraceEvent::RaftServerFailed { .. }
             )
         })
         .collect();
@@ -265,6 +264,11 @@ async fn run(env: SimEnv, start: Start, payloads: Vec<Payload>) -> Left {
             work: ApplyWork::Entries(entries),
         })
         .await;
+    // No apply failed. A node would end at one, and trace it then (D-294).
+    let word = |one: &Local| matches!(one, Local::Failed(_));
+    if let Some(Local::Failed(error)) = applier.local.remove_first(word) {
+        panic!("an apply failed: {error}");
+    }
     let on_disk = store
         .engine()
         .get(&prefix.descriptor_key())
