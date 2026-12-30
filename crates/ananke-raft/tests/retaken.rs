@@ -15,13 +15,16 @@
 //!
 //! And a server that is fed by hand and cannot go on just as it decides on the install, or goes on
 //! over the installed store while the flusher of the one before meets an error (D-294).
+//!
+//! And a server whose engine is at work when an install puts another store into its directory
+//! (D-303).
 
 mod support;
 
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,7 +38,7 @@ use ananke_raft::apply::{Command, apply_command, user_key};
 use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::format::{Verdict, check_format, record_format};
 use ananke_raft::message::{Frame, Message, SIZE_LIMIT, SnapshotStatus};
-use ananke_raft::node::SINGLE_GROUP;
+use ananke_raft::node::{SINGLE_GROUP, Start, StartOrder, start_store};
 use ananke_raft::snapshot::{
     self, Assembler, Feed, Repair, Sender, adopt_staged, parse_version, staging_dir, take_version,
 };
@@ -1634,6 +1637,10 @@ const OF_A_FLUSH: [(Refused, Means); 5] = [
 struct Replaced {
     /// How `run` ended, if it did.
     ended: Option<String>,
+    /// Whether the flusher of the old store met the refusal and failed.
+    failed: bool,
+    /// Whether the server refused a store, and waits to be fed again.
+    refused: bool,
     /// Whether the flusher failed in the very step after the one that made the install. The word of
     /// it was in the inbox then before the server came to replace the store.
     waited: bool,
@@ -1647,11 +1654,16 @@ struct Replaced {
 /// chunk, so the flusher of the old store is at work when the install is made. The disk refuses it
 /// `refused` then. Each operation of the disk takes as long as the other, so some seeds have the
 /// flusher and the task that makes the install end one at the same instant.
-fn a_replaced_stores_flusher_fails(seed: u64, refused: Refused, means: Means) -> Replaced {
+fn a_replaced_stores_flusher_fails(
+    seed: u64,
+    refused: Refused,
+    means: Means,
+    variants: Variants,
+) -> Replaced {
     let (mut sim, server, by_hand) = a_slow_disk(seed, 1, 1);
     let mut config = engine_config(Path::new(SERVER_DIR));
     config.background_compaction = false;
-    let ended = start_with(&sim, server, Variants::correct(), config);
+    let ended = start_with(&sim, server, variants, config);
     let sock = on_node(&mut sim, by_hand, move |env| async move {
         let sock = env.net().bind(addr(2)).await.unwrap();
         let last = all_but_the_last(&env, &sock, Variants::correct()).await;
@@ -1670,7 +1682,16 @@ fn a_replaced_stores_flusher_fails(seed: u64, refused: Refused, means: Means) ->
     sim.run_steps(1);
     let next = sim.trace_from(made);
     let waited = next.iter().any(|record| flusher_failed(&record.event));
-    until(&mut sim, server, made, flusher_failed);
+    let mut failed = waited;
+    for _ in 0..200_000 {
+        if failed || ended.lock().unwrap().is_some() {
+            break;
+        }
+        let from = sim.trace_len();
+        sim.run_steps(1);
+        let next = sim.trace_from(from);
+        failed = next.iter().any(|record| flusher_failed(&record.event));
+    }
     let follows = on_node(&mut sim, by_hand, move |env| async move {
         for _ in 0..40 {
             let next = append(AT, vec![entry(TERM, AT.0 + 1, 20)], AT.0);
@@ -1683,13 +1704,25 @@ fn a_replaced_stores_flusher_fails(seed: u64, refused: Refused, means: Means) ->
         false
     });
     let ended = ended.lock().unwrap().clone();
+    let refuses = |event: &TraceEvent| matches!(event, TraceEvent::RaftRefused { .. });
+    let refused = sim.trace().iter().any(|record| refuses(&record.event));
     sim.crash(server);
     sim.restart(server);
-    let end = on_node(&mut sim, server, |env| async move {
-        held_in(&env, Path::new(SERVER_DIR)).await
-    });
+    // Where an error ended the start, the next one adopts what is staged.
+    let end = if ended.is_none() {
+        on_node(&mut sim, server, |env| async move {
+            held_in(&env, Path::new(SERVER_DIR)).await
+        })
+    } else {
+        match reopened(&mut sim, server, AT.0) {
+            (Found::Whole, _) => End::Installed,
+            (_, says) => End::KeysLost(vec![says]),
+        }
+    };
     Replaced {
         ended,
+        failed,
+        refused,
         waited,
         follows,
         end,
@@ -1700,24 +1733,520 @@ fn a_replaced_stores_flusher_fails(seed: u64, refused: Refused, means: Means) ->
 /// itself does not hold for the server on the next store: that goes on, takes entries and has the
 /// keys of the snapshot. That is so whether the word comes after the replacement or waits in the
 /// inbox when the server comes to it.
+///
+/// Under `ReplacedEngineWorksOn`, the server before D-303 (#463), the old flusher goes on from flush to
+/// flush and meets the refusal in every run. The right server waits for the one flush that is under
+/// way. Where that has no operation of the refused kind left, the disk refuses it to the start: the
+/// adoption's error ends that (D-293), and the next start brings the snapshot in. A read is refused to
+/// the open of the installed store, which then takes a table for unreadable, as any open does.
 // D-294: an error of the flusher or of an apply ends the server.
 #[test]
 fn a_flusher_that_fails_once_its_store_is_replaced_does_not_end_the_server() {
-    let (mut waited, mut ended) = (0, Vec::new());
-    for seed in 0..20 {
-        for (refused, means) in OF_A_FLUSH {
-            let after = a_replaced_stores_flusher_fails(seed, refused, means);
-            waited += usize::from(after.waited);
-            if let Some(error) = after.ended {
-                ended.push((seed, refused, after.waited, error));
-                continue;
+    let as_it_was: Variants = Variant::ReplacedEngineWorksOn.into();
+    let right = Variants::correct();
+    for (server, variants, least) in [("it was", as_it_was, 100), ("it is", right, 40)] {
+        let (mut waited, mut failed, mut late) = (0, 0, 0);
+        for seed in 0..20 {
+            for (refused, means) in OF_A_FLUSH {
+                let after = a_replaced_stores_flusher_fails(seed, refused, means, variants);
+                let of = format!("the server as {server}, seed {seed}, {refused:?}");
+                assert_eq!(after.end, End::Installed, "{of}");
+                waited += usize::from(after.waited);
+                if after.failed {
+                    failed += 1;
+                    assert_eq!(after.ended, None, "{of}: the store before ended it");
+                    assert!(after.follows && !after.refused, "{of}: it takes no entry");
+                } else if matches!(refused, Refused::Read) {
+                    late += 1;
+                    assert_eq!(after.ended, None, "{of}");
+                    assert!(after.refused, "{of}: nothing met the refusal");
+                } else {
+                    late += 1;
+                    let error = after.ended.unwrap_or_default();
+                    let of_the_start = "adopting an installed snapshot: the disk refused";
+                    assert!(error.starts_with(of_the_start), "{of}: {error:?}");
+                }
             }
-            let of = format!("seed {seed}, {refused:?}");
-            assert!(after.follows, "{of}: it takes no entry");
-            assert_eq!(after.end, End::Installed, "{of}");
         }
+        println!(
+            "the server as {server}: the old flusher failed in {failed} of 100 runs, and in {waited} \
+             the word waited in the inbox; {late} times the next start met the refusal"
+        );
+        assert!(failed >= least, "the old flusher failed in {failed} runs");
+        assert!(waited > 0, "the word never came before the replacement");
     }
-    println!("in {waited} of 100 runs the word waited in the inbox");
-    assert!(ended.is_empty(), "the store before ended these: {ended:?}");
-    assert!(waited > 0, "the word never came before the replacement");
+}
+
+/// What the engine of the old store was doing when the install was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Work {
+    Flush,
+    Compaction,
+    Nothing,
+}
+
+/// What the next open finds of a store that an install brought and that the server then used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Found {
+    /// The installed store, with all that the server acknowledged behind it.
+    Whole,
+    /// The installed store, and nothing says that it lacks what the server acknowledged behind it.
+    Lacks,
+    /// The store from before the install, and nothing says so.
+    Old,
+    /// The store is refused: the server has to be fed again.
+    Refused,
+}
+
+/// A server whose store an install replaced, and which then lost its process.
+struct Reopened {
+    work: Work,
+    found: Found,
+    /// The last entry that it acknowledged behind the snapshot, or the snapshot's own index.
+    told: Index,
+    /// How `run` ended before, if it did. Its disk refuses nothing.
+    ended: Option<String>,
+    /// Whether the server refused the store that it started on.
+    refused: bool,
+    /// Whether the server waited for the end of what the old engine did.
+    retired: bool,
+    /// What the open said or found.
+    says: String,
+}
+
+/// The first thing that the old engine did behind the first `made` records, before the new store
+/// was in its place.
+fn work_at(sim: &Sim, node: NodeId, made: usize) -> Work {
+    let mut compacts = false;
+    for (at, record) in sim.trace().iter().enumerate() {
+        if record.node != Some(node) {
+            continue;
+        }
+        let now = match &record.event {
+            TraceEvent::SstWritten { level, .. } => *level > 0,
+            TraceEvent::MemtableFlushed { .. } | TraceEvent::WalSegmentDeleted { .. } => false,
+            TraceEvent::CompactionWritten { .. } | TraceEvent::SstDeleted { .. } => true,
+            TraceEvent::ManifestWritten { .. } | TraceEvent::CurrentSwitched { .. } => compacts,
+            TraceEvent::RaftAdopted { .. } => return Work::Nothing,
+            _ => continue,
+        };
+        if at >= made {
+            return if now { Work::Compaction } else { Work::Flush };
+        }
+        compacts = now;
+    }
+    Work::Nothing
+}
+
+/// Which operation of the old engine takes long, where each other one takes a millisecond.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Long {
+    /// The sync of the directory behind its first switch of `CURRENT`. All that this flush has still
+    /// to do then is to delete the segments of the log that its table covers.
+    Switch,
+    /// The creation of its first table.
+    Table,
+}
+
+/// One operation of the old engine takes `time`: the one of a task that the scheduler polls `step`
+/// steps behind the place where `which` can be issued.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    which: Long,
+    step: u64,
+    time: Duration,
+}
+
+/// A real server that is fed by hand, and whose engine is at work when the install is made.
+struct Course {
+    sim: Sim,
+    server: NodeId,
+    /// The last entry that the server has acknowledged, or the snapshot's own index.
+    told: Arc<AtomicU64>,
+    /// How `run` ended, if it did.
+    ended: Arc<Mutex<Option<String>>>,
+}
+
+/// The leader by hand has a real server write memtables full with `fills` entries just before it
+/// sends the last chunk, so that the engine of the old store is at work when the install is made.
+/// Then it has the server take one entry after the other behind the snapshot. The disk refuses
+/// nothing, and an operation takes it `most` milliseconds at most.
+fn a_course(seed: u64, variants: Variants, fills: u64, most: u64) -> Course {
+    let (sim, server, by_hand) = a_slow_disk(seed, 1, most);
+    let ended = start(&sim, server, variants);
+    fed_by_hand(sim, server, by_hand, ended, fills)
+}
+
+/// The leader by hand of [`a_course`] on the node `by_hand`, once `server` has started.
+fn fed_by_hand(
+    sim: Sim,
+    server: NodeId,
+    by_hand: NodeId,
+    ended: Arc<Mutex<Option<String>>>,
+    fills: u64,
+) -> Course {
+    let told = Arc::new(AtomicU64::new(AT.0));
+    let tells = told.clone();
+    let env = sim.env(by_hand);
+    env.clone().spawn("leader", async move {
+        let sock = env.net().bind(addr(2)).await.unwrap();
+        let last = all_but_the_last(&env, &sock, Variants::correct()).await;
+        for index in 1..=fills {
+            let behind = (index - 1, (index - 1).min(1));
+            let fill = append(behind, vec![entry(1, index, 4096)], 0);
+            sock.send(addr(1), fill).await.unwrap();
+        }
+        sock.send(addr(1), last).await.unwrap();
+        let mut behind = AT;
+        loop {
+            let next = append(behind, vec![entry(TERM, behind.0 + 1, 20)], AT.0);
+            sock.send(addr(1), next).await.unwrap();
+            let answers = sent_within(&env, &sock, Duration::from_millis(5)).await;
+            if let Some(most) = answers.iter().filter_map(taken).max()
+                && most > behind.0
+            {
+                behind = (most, TERM);
+                tells.store(most, Ordering::SeqCst);
+            }
+        }
+    });
+    Course {
+        sim,
+        server,
+        told,
+        ended,
+    }
+}
+
+/// [`a_course`] of a server that starts on a store of which its engine finds nothing lost, and which
+/// is refused all the same. Something else has written it: its log lacks an entry in the middle, and the
+/// number of its incarnation is gone. The log of the engine holds `fills` entries of 4 KiB, none of them
+/// in a table, and its replay puts them into one memtable. The store's open writes the number before it
+/// finds the hole, and with that write the flusher begins on the memtable.
+fn a_refused_course(seed: u64, variants: Variants, fills: u64) -> Course {
+    let (mut sim, server, by_hand) = a_slow_disk(seed, 1, 1);
+    on_node(&mut sim, server, move |env| async move {
+        let config = EngineConfig {
+            memtable_bytes: 1 << 20,
+            ..engine_config(Path::new(SERVER_DIR))
+        };
+        let opened = RaftStore::open_dir(env.clone(), config, prefix()).await;
+        let (store, _) = opened.unwrap();
+        for index in (1..=fills + 1).filter(|index| *index != 2) {
+            let append = vec![entry(1, index, 4096)];
+            store.persist(&persist(1, append, None)).await.unwrap();
+        }
+        let engine = store.engine();
+        let (least, most, now) = ([0; 1], [0xff; 9], engine.snapshot());
+        let all = engine.scan(&least[..]..&most[..], &now).await.unwrap();
+        let keys = all.into_iter().map(|(key, _)| key);
+        let numbers: Vec<_> = keys.filter(|key| key.ends_with(b"incarnation")).collect();
+        assert_eq!(numbers.len(), 1, "a store has one incarnation");
+        engine.delete(numbers[0].clone()).await.unwrap();
+    });
+    sim.crash(server);
+    sim.restart(server);
+    let ended = start(&sim, server, variants);
+    fed_by_hand(sim, server, by_hand, ended, 0)
+}
+
+impl Course {
+    /// Has the operation that `held` names take its time.
+    fn hold(&mut self, held: Held) {
+        let usual = Duration::from_millis(1);
+        match held.which {
+            // The open, the write, the sync and the rename of `CURRENT.tmp` take a millisecond each,
+            // and the step that ends the last of them issues the sync of the directory.
+            Long::Switch => {
+                until(&mut self.sim, self.server, 0, |event| {
+                    matches!(event, TraceEvent::ManifestWritten { number: 2, .. })
+                });
+                self.sim.run_for(usual * 4 - Duration::from_nanos(1));
+            }
+            Long::Table => until(&mut self.sim, self.server, 0, |event| {
+                matches!(event, TraceEvent::MemtableRotated { .. })
+            }),
+        }
+        self.sim.run_steps(held.step);
+        self.sim.set_disk_delay(self.server, held.time, held.time);
+        self.sim.run_steps(1);
+        self.sim.set_disk_delay(self.server, usual, usual);
+    }
+}
+
+/// How many entries of 4 KiB fill the memtables where one operation of the old engine takes long.
+fn fills_of(seed: u64) -> u64 {
+    3 + seed % 4
+}
+
+/// The step of `which` on a seed, and a time for it that ends once the install is made: for a table
+/// about when the adoption lists the directory, for a switch when the new store is in use. A first run of
+/// the seed's `course` finds both. It is the same up to there, for the flusher alone waits for that
+/// operation.
+fn held(seed: u64, which: Long, course: impl Fn(Variants) -> Course) -> Option<Held> {
+    for step in 1..=12 {
+        let mut course = course(Variants::correct());
+        let time = Duration::from_secs(10);
+        course.hold(Held { which, step, time });
+        let from = course.sim.now();
+        course.sim.run_for(Duration::from_millis(12));
+        let ends = |event: &TraceEvent| match which {
+            Long::Switch => matches!(event, TraceEvent::CurrentSwitched { manifest: 2 }),
+            Long::Table => matches!(event, TraceEvent::SstWritten { number: 1, .. }),
+        };
+        let server = Some(course.server);
+        if course
+            .sim
+            .trace()
+            .iter()
+            .any(|record| record.node == server && ends(&record.event))
+        {
+            continue; // The step issued another operation.
+        }
+        until(&mut course.sim, course.server, 0, installed);
+        let more = match which {
+            Long::Switch => 100 + seed % 100,
+            Long::Table => 4 + seed % 28,
+        };
+        let time = course.sim.now() - from + Duration::from_millis(more);
+        return Some(Held { which, step, time });
+    }
+    None
+}
+
+/// What the next open says of a store that an install brought, and what it finds: `told` is the last
+/// entry that the server acknowledged.
+fn reopened(sim: &mut Sim, server: NodeId, told: Index) -> (Found, String) {
+    on_node(sim, server, move |env| async move {
+        let config = EngineConfig {
+            quiesce_on_loss: true,
+            ..engine_config(Path::new(SERVER_DIR))
+        };
+        let right = Variants::correct();
+        let order = StartOrder::Correct;
+        let started = start_store(&env, 1, &config, right, &prefix(), order).await;
+        let (store, recovered) = match started {
+            Start::Opened {
+                store, recovered, ..
+            } => (store, recovered),
+            Start::Refused(error) | Start::Failed(error) => {
+                return (Found::Refused, error.to_string());
+            }
+        };
+        let last = recovered.log.last().map_or(AT.0, |entry| entry.index);
+        let (applied, term) = (store.applied(), store.term());
+        let says = format!("applied {applied}, last {last}, term {term}, told {told}");
+        let mut keys = 0;
+        for index in AT.0 - 7..=AT.0 {
+            let key = user_key(format!("k{}", index % 8).as_bytes());
+            let value = store.engine().get(&key).await.unwrap();
+            keys += usize::from(value == Some(Bytes::from(format!("v{index}"))));
+        }
+        let found = if applied < AT.0 {
+            Found::Old
+        } else if last < told || term < TERM || keys < 8 {
+            Found::Lacks
+        } else {
+            Found::Whole
+        };
+        (found, format!("{says}, {keys} of 8 keys"))
+    })
+}
+
+/// The server of `course`, until its machine loses its `power` or its process alone ends: some time
+/// after it has acknowledged an entry behind the snapshot, and after what was `held` is over.
+fn a_store_replaced_at_work(
+    seed: u64,
+    mut course: Course,
+    held: Option<Held>,
+    power: bool,
+) -> Reopened {
+    if let Some(held) = held {
+        course.hold(held);
+    }
+    let Course {
+        mut sim,
+        server,
+        told,
+        ended,
+    } = course;
+    until(&mut sim, server, 0, installed);
+    let made = sim.trace_len();
+    for _ in 0..400 {
+        if told.load(Ordering::SeqCst) > AT.0 || ended.lock().unwrap().is_some() {
+            break;
+        }
+        sim.run_for(Duration::from_millis(5));
+    }
+    sim.run_for(Duration::from_millis(seed * 13 % 90));
+    if let Some(held) = held {
+        sim.run_for(held.time);
+    }
+    let (told, ended) = (told.load(Ordering::SeqCst), ended.lock().unwrap().clone());
+    let work = work_at(&sim, server, made);
+    let trace = sim.trace();
+    let own = trace.iter().filter(|record| record.node == Some(server));
+    let events: Vec<_> = own.map(|record| &record.event).collect();
+    let refused = events
+        .iter()
+        .take_while(|event| !matches!(event, TraceEvent::RaftAdopted { .. }))
+        .any(|event| matches!(event, TraceEvent::RaftRefused { .. }));
+    let retired = events
+        .iter()
+        .any(|event| matches!(event, TraceEvent::EngineRetired { .. }));
+    if power {
+        sim.crash(server);
+    } else {
+        sim.kill(server);
+    }
+    sim.restart(server);
+    let (found, says) = reopened(&mut sim, server, told);
+    Reopened {
+        work,
+        found,
+        told,
+        ended,
+        refused,
+        retired,
+        says,
+    }
+}
+
+/// Runs `course` for each of `seeds` on the server as it was, and on the right one, which has to have
+/// the installed store with all that it acknowledged, and to stay up. What came of the first.
+fn beside_the_right_one(
+    seeds: std::ops::Range<u64>,
+    course: impl Fn(u64, Variants) -> Reopened,
+) -> Vec<Reopened> {
+    let as_it_was: Variants = Variant::ReplacedEngineWorksOn.into();
+    seeds
+        .map(|seed| {
+            let right = course(seed, Variants::correct());
+            let of = format!("seed {seed}, {:?}: {}", right.work, right.says);
+            assert_eq!((right.found, right.ended), (Found::Whole, None), "{of}");
+            assert!(
+                right.told > AT.0,
+                "{of}: it took nothing behind the snapshot"
+            );
+            let was = course(seed, as_it_was);
+            assert_eq!(right.refused, was.refused, "{of}: the store before");
+            assert!(!was.retired, "{of}: the server as it was waits for nothing");
+            // The flush of a refused store's engine is under way until the server waits for it.
+            assert!(
+                right.retired || !right.refused,
+                "{of}: it waited for nothing"
+            );
+            was
+        })
+        .collect()
+}
+
+/// How many of `runs` meet `what`, printed under `name`.
+fn count(runs: &[Reopened], name: &str, what: impl Fn(&Reopened) -> bool) -> usize {
+    let count = runs.iter().filter(|run| what(run)).count();
+    println!(
+        "the server as it was: {name} on {count} of {} seeds",
+        runs.len()
+    );
+    count
+}
+
+/// An install replaces a store whose engine is in a flush or in a compaction. The server ends that work
+/// before it puts the new store into the directory, and the store is whole afterwards, with all that was
+/// acknowledged behind the snapshot. That holds after a loss of power and after the end of the process
+/// alone.
+///
+/// Under `ReplacedEngineWorksOn`, the server before D-303 (#463), the old engine goes on in the directory
+/// of the new store. The server refuses that store at its next open, since the manifest in force is the
+/// old engine's and lists tables that are gone, or it ends though its disk is sound, since both engines
+/// write `CURRENT.tmp` and one takes the other's.
+// D-303: the engine that an install replaces.
+#[test]
+fn a_store_that_an_install_brings_is_whole_whatever_the_old_engine_was_doing() {
+    let runs = beside_the_right_one(0..100, |seed, variants| {
+        let course = a_course(seed, variants, 1 + seed % 18, 1 + seed % 3);
+        a_store_replaced_at_work(seed, course, None, seed % 2 == 0)
+    });
+    let flushes = count(&runs, "a flush was under way", |run| {
+        run.work == Work::Flush
+    });
+    let compacts = count(&runs, "a compaction was under way", |run| {
+        run.work == Work::Compaction
+    });
+    assert!(flushes > 20 && compacts > 10, "{flushes}, {compacts}");
+    let refused = count(&runs, "the store is refused", |run| {
+        run.found == Found::Refused
+    });
+    let ended = count(&runs, "`run` ended on a sound disk", |run| {
+        run.ended.is_some()
+    });
+    assert!(refused > 20 && ended > 0, "{refused}, {ended}");
+    let idle = |run: &&Reopened| run.work == Work::Nothing;
+    assert!(
+        runs.iter()
+            .filter(idle)
+            .all(|run| run.found == Found::Whole),
+        "an engine with nothing to do harms nothing"
+    );
+}
+
+/// One operation of the old engine takes long, where each other takes a millisecond. The server waits
+/// for it, and the installed store is whole.
+///
+/// The server as it was loses data then and says nothing. Behind a long sync of its switch the old
+/// engine deletes segments of the log by their numbers, and the log is the new store's by then: what that
+/// acknowledged is gone. Behind a long creation of its first table, one that the adoption does not know of,
+/// it switches to a manifest that lists only tables that are there: the store from before the install
+/// is in force again.
+// D-303: the engine that an install replaces.
+#[test]
+fn a_long_operation_of_the_old_engine_costs_the_installed_store_nothing() {
+    for (which, harm) in [(Long::Switch, Found::Lacks), (Long::Table, Found::Old)] {
+        let runs = beside_the_right_one(0..40, |seed, variants| {
+            let course = |variants| a_course(seed, variants, fills_of(seed), 1);
+            let held = held(seed, which, course).expect("a step issues the operation");
+            a_store_replaced_at_work(seed, course(variants), Some(held), seed % 2 == 0)
+        });
+        let name = format!("{which:?}: the next open finds {harm:?} and says nothing");
+        let harmed = count(&runs, &name, |run| run.found == harm);
+        assert!(harmed > 1, "{which:?}: {harmed}");
+    }
+}
+
+/// The engine of a store that is refused can be at work as well. The engine finds nothing lost and
+/// opens, and a flush of what its replay has filled is under way when the store itself refuses. A
+/// refused engine begins nothing more (D-044), and it ends what it has begun. Here the last sync
+/// of that flush lasts until the server has been fed and uses its new store. The server waits for
+/// it before the adoption.
+///
+/// The server as it was does not, and the refused engine deletes segments of the new log. Mostly
+/// the next open refuses that log. On a few seeds what the server acknowledged since then is gone,
+/// and nothing says so.
+///
+/// The seeds are fixed, so the two counts are the same in every run. A change of the schedule
+/// draws them anew. If one of them is too small then, these seeds reach the course no more, and
+/// that is no fault of the server: what it has to do is asserted on each seed.
+// D-303: the engine that an install replaces.
+#[test]
+fn a_long_operation_of_a_refused_stores_engine_costs_the_installed_store_nothing() {
+    let runs = beside_the_right_one(0..200, |seed, variants| {
+        let course = |variants| a_refused_course(seed, variants, fills_of(seed));
+        let held = held(seed, Long::Switch, course).expect("a step issues the operation");
+        let run = a_store_replaced_at_work(seed, course(variants), Some(held), seed % 2 == 0);
+        assert!(
+            run.refused,
+            "seed {seed}: the store it started on is not refused"
+        );
+        run
+    });
+    let harmed = count(&runs, "a refused store's engine: lacks, silent", |run| {
+        run.found == Found::Lacks
+    });
+    let refused = count(&runs, "a refused store's engine: refused", |run| {
+        run.found == Found::Refused
+    });
+    assert!(
+        harmed > 0 && refused > 50,
+        "{harmed} silent, {refused} refused"
+    );
 }

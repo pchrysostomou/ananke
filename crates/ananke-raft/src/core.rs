@@ -395,6 +395,12 @@ pub enum Variant {
     /// stands still none leaves. No answer is wrong.
     // D-297: every append says what the core gave the latest read.
     ReadMissesItsOwnRound,
+    /// An install puts its store into the directory of the old one while the engine of that is at
+    /// work there: the server of one group before D-303 (#463). A flush or a compaction that was
+    /// under way goes on writing manifests, switching `CURRENT` and deleting segments of the log
+    /// by their numbers. That is the server's business (`node.rs`), and the core ignores it.
+    // D-303: the engine that an install replaces.
+    ReplacedEngineWorksOn,
 }
 
 impl Variant {
@@ -455,6 +461,7 @@ impl Variant {
         Variant::ReadTakesTheRoundUnderWay,
         Variant::HeartbeatAtTheReadsReadingCounts,
         Variant::ReadMissesItsOwnRound,
+        Variant::ReplacedEngineWorksOn,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -516,6 +523,7 @@ impl Variant {
             Variant::ReadTakesTheRoundUnderWay => 1 << 49,
             Variant::HeartbeatAtTheReadsReadingCounts => 1 << 50,
             Variant::ReadMissesItsOwnRound => 1 << 51,
+            Variant::ReplacedEngineWorksOn => 1 << 52,
         }
     }
 }

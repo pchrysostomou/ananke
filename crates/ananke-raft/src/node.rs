@@ -113,7 +113,7 @@ use ananke_env::{
     ApplyEffect, Clock, Decision, Either, Environment, Instant, Network, RecoveredAs, Rng, Socket,
     TraceEvent, race,
 };
-use ananke_storage::{Engine, EngineConfig};
+use ananke_storage::{Engine, EngineConfig, Remains};
 
 use crate::apply::{Command, Outcome, apply_command, user_key};
 use crate::client::{self, Reply, Request, Response};
@@ -434,6 +434,23 @@ pub async fn start_store<E: Environment>(
     prefix: &KeyPrefix,
     order: StartOrder,
 ) -> Start<E> {
+    start_leaving(env, server, engine, variants, prefix, order, &mut None).await
+}
+
+/// [`start_store`], and what a refused store's engine leaves behind goes into `left`. The replay of its
+/// log can fill a memtable, and the first write behind that has the flusher put it into a table. The open
+/// of a store writes where its incarnation is missing or its log holds entries below the snapshot, and it
+/// can refuse the store after that.
+// D-303: the engine that an install replaces.
+async fn start_leaving<E: Environment>(
+    env: &E,
+    server: u64,
+    engine: &EngineConfig,
+    variants: Variants,
+    prefix: &KeyPrefix,
+    order: StartOrder,
+    left: &mut Option<Remains<E>>,
+) -> Start<E> {
     if order == StartOrder::LostStateBeforeFormat {
         return start_lost_state_first(env, server, engine, variants, prefix).await;
     }
@@ -561,11 +578,13 @@ pub async fn start_store<E: Environment>(
         return Start::Refused(error);
     }
     // 7. The engine, then the store.
-    open_engine_and_store(env, engine, variants, prefix, checked, adopted, late).await
+    open_engine_and_store(env, engine, variants, prefix, checked, adopted, late, left).await
 }
 
 /// Steps 7 and 8 of [`start_store`]: the engine, the store, and — for the
-/// known-buggy order that records a fresh directory's format last — the record.
+/// known-buggy order that records a fresh directory's format last — the record. `left` gets
+/// what is left of the engine where the store refuses.
+#[expect(clippy::too_many_arguments, reason = "a start names its world")]
 async fn open_engine_and_store<E: Environment>(
     env: &E,
     engine: &EngineConfig,
@@ -574,6 +593,7 @@ async fn open_engine_and_store<E: Environment>(
     checked: FormatChecked,
     adopted: bool,
     late: Option<format::FreshDir>,
+    left: &mut Option<Remains<E>>,
 ) -> Start<E> {
     let (opened, recovery) = match Engine::open(env.clone(), engine.clone()).await {
         Ok(opened) => opened,
@@ -590,6 +610,7 @@ async fn open_engine_and_store<E: Environment>(
                 if !variants.contains(Variant::RefusalNotDurable) {
                     opened.quiesce();
                 }
+                *left = Some(opened.remains());
                 return Start::Refused(error);
             }
         };
@@ -648,6 +669,7 @@ async fn start_lost_state_first<E: Environment>(
         FormatChecked::new(&dir),
         adopted,
         None,
+        &mut None,
     )
     .await;
     let Start::Opened {
@@ -713,6 +735,7 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
     // server before either half of the fix.
     let durable_refusal = !as_built && !raft.variants.contains(Variant::RefusalNotDurable);
     let quiesce_refused = !raft.variants.contains(Variant::RefusalNotDurable);
+    let replaces = !raft.variants.contains(Variant::ReplacedEngineWorksOn);
     // The store's recovery must never hand back a state with a hole (RAFT.md §3):
     // no fallback, no discarded head, and a damaged log refused before it is cut.
     let engine = EngineConfig {
@@ -789,13 +812,15 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
         // The start, in the order of D-059 and PROPOSED D-060: the format read
         // before anything writes, the adoption (D-041), the marker (D-044), the
         // engine and the store.
-        let started = start_store(
+        let mut left = None;
+        let started = start_leaving(
             &env,
             server,
             &engine,
             raft.variants,
             &prefix,
             StartOrder::Correct,
+            &mut left,
         )
         .await;
         let (store, recovered) = match started {
@@ -855,7 +880,14 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
                 .await
                 {
                     Next::Closed => return closed(),
-                    Next::Reinstall => continue,
+                    Next::Reinstall => {
+                        // D-303: a flush that the refused engine had begun ends before the
+                        // adoption. Not earlier: the mark that the store lost state does not wait.
+                        if let Some(left) = left.filter(|_| replaces) {
+                            left.retire().await;
+                        }
+                        continue;
+                    }
                 }
             }
             Start::Opened {
@@ -1462,6 +1494,12 @@ async fn incarnation<E: Environment>(
     // D-294: the store of this incarnation is replaced, and what its engine says of itself does
     // not hold for the next one.
     store.engine().on_failure(drop);
+    // D-303: the adoption puts another store into this one's directory. So the engine ends its work
+    // first, where a flush or a compaction is under way. It is asked for nothing else any more: the
+    // `apply` task has ended, and the `snapshot` task writes nothing to it.
+    if matches!(next, Next::Reinstall) && !variants.contains(Variant::ReplacedEngineWorksOn) {
+        store.engine().retire().await;
+    }
     while inbox
         .remove_first(|event| matches!(event, Event::Failed(_)))
         .is_some()

@@ -27,7 +27,7 @@ pub mod wal;
 pub use compaction::Compaction;
 pub use engine::{
     CheckpointInfo, Engine, EngineConfig, EngineRecovery, InstallInfo, InstallRefused, OpenRefused,
-    Rejected, Snapshot, SpanInstall, SpanSource, Write, WriteBatch,
+    Rejected, Remains, Snapshot, SpanInstall, SpanSource, Write, WriteBatch,
 };
 pub use memtable::{Memtable, Value};
 pub use wal::{

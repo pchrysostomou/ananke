@@ -562,7 +562,16 @@ before the removal of that `CURRENT` was synced, so the sync that ends the sweep
 succeed. And a segment of the old log that is not removed would be replayed over the
 installed tables.
 
-**On the node, none of the two paragraphs above happens.** An install there is Stage A's
+The engine of the old store has ended its work before that start (D-303). When the install is made
+its flusher can be in a flush or a compaction, and each of these ends with a manifest, a switch
+of `CURRENT` and the removal of old files, segments of the log among them by their numbers. All of
+that would go on in the directory that now belongs to the installed store. So the server retires
+that engine as its incarnation ends: it begins nothing more, what it had begun goes to its end or
+ends at an error of the disk, and its log takes no write from then on. An engine that has nothing
+to do is not waited for. The engine of a store that was refused is retired in the same way, before
+the install that feeds the server again is adopted.
+
+**On the node, none of the three paragraphs above happens.** An install there is Stage A's
 live install into the running engine (D-066), because ending an incarnation and
 reopening the engine would restart every range on it: the completed stream's staged
 directory is opened as a span source — which is also the check that it is whole, so one
@@ -646,12 +655,15 @@ the step-down's `uncounted`; and a leader kept in office by a re-seed stream can
 commit through that follower until its install completes (D-049). A refused server
 answers nothing at all while it verifies, repairs and adopts the install it staged, so a
 leader whose majority needs it can lose its office in that silence under any counting,
-which is the re-seed's own cost (D-049). A server whose timer fires while it may not
-stand — it knows that it is out (above, D-213), or its store is re-seeded (D-035) —
-draws a new timeout and stays a follower. A server that switches to an installed store
-starts its new incarnation with a freshly drawn timeout, as a restart does (D-039). No
-timeout is shorter than the time for which a start keeps a promise, so that promise never
-delays an election of the server's own (D-215).
+which is the re-seed's own cost (D-049). Every server that gets an install is silent in
+the same way while the engine of its old store ends a flush or one round of merging
+(above, D-303): it answers no append, no vote and no client, and what its inbox cannot
+hold is dropped. A server whose timer fires while it may not stand — it knows that it is
+out (above, D-213), or its store is re-seeded (D-035) — draws a new timeout and stays a
+follower. A server that switches to an installed store starts its new incarnation with a
+freshly drawn timeout, as a restart does (D-039). No timeout is shorter than the time
+for which a start keeps a promise, so that promise never delays an election of the
+server's own (D-215).
 A leader's timer runs on in office, where nothing reads it. When a newer term makes the
 leader a follower, the timer starts from zero, with the timeout that was drawn: the server
 that sent the answer may have voted for another one, and that one gets the time that an
@@ -1426,6 +1438,7 @@ no known-buggy variant: its crash test,
 | `ReadTakesTheRoundUnderWay` | §1: where reads share rounds, a read that comes while one is under way waits for the next (D-297); the variant lets it take the one under way, whose appends left before the read came | a directed schedule in `crates/ananke-raft/tests/lease.rs` and the random schedules of the cores (`sim/tests/cores.rs`): a stale read | a read that comes between a follower's answer and its arrival, while the others have elected a leader that has committed a write |
 | `HeartbeatAtTheReadsReadingCounts` | §1: a read's time is more than what any append carries that left before the read came (D-297); the variant gives a read that comes while no round is under way what the clock reads, the core as a review found it | linearizability: a read misses a write on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::stood_still_after_a_heartbeat`; the random schedules of the cores (`sim/tests/cores.rs`): a stale read; and a directed schedule in `crates/ananke-raft/tests/lease.rs` | a heartbeat that a tick sends, whose answer is late, a leader whose machine and clock stand still from that moment on, and a read at the reading at which they go on, while its successor has answered a write |
 | `ReadMissesItsOwnRound` | §1: an append carries the time of the latest read (D-297); the variant's carries the clock's reading alone, as from a server that puts its clock over what the core said | the time that a read takes: the round that began for it does not confirm it, and the next heartbeat does, on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::read_by_its_round`. No answer is wrong, so no other check of a server's run names it. In a core alone the check `a confirmed read waits` of `sim/cores.rs` does, on 2 292 of 6 000 random schedules | a read that no lease answers, at a leader to which nothing happens |
+| `ReplacedEngineWorksOn` | the engine of a store that an install replaces ends its work before the adoption (§1, D-303, #463); the variant lets it go on in the directory of the new store, as the server of one group did before. It is a rule of the loop, and the core ignores the variant. A node with ranges installs into the engine that it has, and replaces none | directed runs, `crates/ananke-raft/tests/retaken.rs`: the next open refuses the installed store, or `run` ends on a sound disk; and where one operation of the old engine takes long, the installed store lacks what was acknowledged behind it, or the store from before the install is in force, and nothing says so. The engine of a refused store does the same harm. No sweep sees the variant: in none of them is an engine at work at an install (D-303) | a follower whose engine flushes or merges tables when its install is made; for the two silent cases one operation of the disk that takes longer than the others; for a refused store one that the open has written to before it refuses |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

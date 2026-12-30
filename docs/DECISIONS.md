@@ -53804,4 +53804,67 @@ either server's clock over it (run 52611024483), a joint change confirmed by the
 
 ---
 
-_Next entry: D-298. Add one before implementing anything not covered above._
+## D-303 — The engine of a store that an install replaces ends its work first (ananke#463)
+
+**Decided 2026-12-30.**
+
+**What was wrong.** The server of one group adopts an install at a new start: it puts the installed files into the
+directory of the old store and switches `CURRENT` to them. Nobody had stopped the old store's engine. Its flusher went
+on there: it wrote manifests, switched `CURRENT` and deleted segments of the log by their numbers, and the new store's
+log begins at segment 1 again. In two surveys (runs 52624812221 and 52627916825) a server is fed by hand on a disk that
+refuses nothing, and then its machine loses power or its process ends; both ends gave the same numbers.
+
+| the old engine at the install | seeds | whole | lacks, silent | old store, silent | refused | `run` ended |
+|---|---|---|---|---|---|---|
+| in a flush, the sync behind its switch takes long | 300 | 32 | **63** | 0 | 196 | 9 |
+| in a flush, the creation of its table takes long | 300 | 54 | 0 | **64** | 147 | 35 |
+| in a flush | 329 | 56 | 0 | 0 | 226 | 47 |
+| in a compaction | 174 | 92 | 0 | 0 | 68 | 14 |
+| with nothing to do | 97 | 97 | 0 | 0 | 0 | 0 |
+
+- *Lacks, silent:* the old engine deletes a segment of the new log. At the next open entries are gone that the server
+  had acknowledged behind the snapshot, and nothing says so.
+- *Old store, silent:* the old engine switches `CURRENT` to its own manifest before the new store is opened. The server
+  goes on from the state before the install that it had confirmed, and nothing says so.
+- *Refused:* the manifest in force names tables that the adoption removed, or the log lacks its beginning.
+- *`run` ended:* both write `CURRENT.tmp`, one renames the other's, and the start fails on a sound disk.
+
+In the first two rows one operation lasts until 100 to 200 ms, or 4 to 32 ms, behind the install, and each other one a
+millisecond. How often a program would meet each row on a real disk is not known.
+
+**Decision.** The old engine ends its work before the adoption.
+- `Engine::retire` is for an owner that puts another store into the engine's directory. No flush and no compaction
+  begins from then on, the one that is under way goes to its end, and then the log takes no write. The server calls it
+  where an incarnation ends for an install. An engine at work says `EngineRetired`; one with nothing to do is not waited
+  for.
+- The engine of a refused store can be at work too, where the store's open writes before it refuses. By reading, that
+  takes a store that something else has written, so the test makes one by hand. `Engine::remains` is a weak handle on
+  that engine. The server retires it before the adoption, but after the mark that the store is lost, which must not
+  wait.
+- Where the disk fails under the flush that is waited for, the wait is over and the adoption goes on. A call to the disk
+  that never returns holds the server up, as anywhere else (ananke#455).
+- *What it costs.* For the rest of a flush or of one round of merging the server answers no append, no vote and no
+  client, and a leader whose majority needs it can lose its office.
+
+By reading: of the rest of the old life only the `snapshot` task can still be at work there. It deletes old checkpoints,
+which the adoption does not touch. The node with ranges replaces no engine (D-066).
+
+**Turned down.** `quiesce` (D-044) does not wait, and says that the store lost state. To drop the engine does not stop
+it. A strong handle on a refused engine moves the moments at which its tasks wake, and so the seeds.
+
+**Tested.** `ReplacedEngineWorksOn` is the server as it was. The right one has all that it acknowledged on every seed.
+- `crates/ananke-raft/tests/retaken.rs`, run 52637019808. On 100 seeds the engine is in a flush on 53 and in a
+  compaction on 31; the server as it was is refused on 51 and ends on 8. With a long operation it lacks silently on 17
+  of 40, and has the old store on 8 of 40. A refused store's engine: silently on 6 of 200, refused on 99.
+- `crates/ananke-storage/tests/engine.rs`, `retire` alone: at 60 places each it ends one flush or one round at most and
+  leaves what waits, also where the flusher waited behind a checkpoint.
+- Plants, runs 52634144460, 52635038605 and 52637019808: each wait, the flag, the end of the log, the word in the trace
+  and the looks at the flag, left out or put in the wrong place. All are caught.
+- No seed moves: 185 families of the sweeps have the same digests as before (runs 52630490072 and 52630508365).
+- **The sweeps are blind to this fault.** Those of the server of one group make 16,845 installs at 1,000 seeds each, and
+  none meets an engine at work (run 52631862819). A leader sends a follower no entries while it streams to it, and in
+  the raft and membership sweeps the engine's last work ends 18 ms or more before each install (run 52636215813).
+
+---
+
+_Next entry: D-304. Add one before implementing anything not covered above._
