@@ -338,6 +338,7 @@ impl Settings {
             // Ranges are moved by an operator alone.
             rebalance: None,
             trace_rounds: false,
+            identity: None,
         })
     }
 }

@@ -660,6 +660,7 @@ pub fn node_server_config(
         range_variants: range,
         rebalance: None,
         trace_rounds: false,
+        identity: None,
     }
 }
 

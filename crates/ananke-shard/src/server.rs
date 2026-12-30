@@ -284,6 +284,13 @@ pub struct ServerConfig {
     /// hundred rounds a second with nothing to do, so a run asks for them only to read them.
     // D-274
     pub trace_rounds: bool,
+    /// Who the node is, where whoever starts it has read that from the node's disk ([`crate::identity`]).
+    /// Such a node founds nothing: its first state was on the disk before it was a member, and an engine
+    /// without one ends the start. Each engine that a re-seed makes is marked with the store's number.
+    /// `None` is a node that takes an empty engine for a new one, as every node did before D-306
+    /// (ananke#43).
+    // D-306
+    pub identity: Option<crate::identity::Identity>,
 }
 
 /// How many bootstrap nodes a cluster has: exactly as many as the replication factor,
@@ -448,6 +455,23 @@ impl std::fmt::Display for AnotherCluster {
 }
 
 impl std::error::Error for AnotherCluster {}
+
+/// Why a node that knows who it is does not start on an engine without the first state of its
+/// cluster: [`run`]'s error holds it.
+// D-306
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoFirstState;
+
+impl std::fmt::Display for NoFirstState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the engine has no first state, and this node had one before it was a member: what \
+             the engine held is gone",
+        )
+    }
+}
+
+impl std::error::Error for NoFirstState {}
 
 /// The address that a node cannot listen on, with the reason: [`run`]'s error holds it.
 // D-299
@@ -5968,6 +5992,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         range_variants,
         rebalance,
         trace_rounds,
+        identity,
     } = config;
     // D-169: every core of this server is built from this configuration, at a start, at an
     // install and at a split.
@@ -6382,6 +6407,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 node_variants,
                 range_variants,
                 &error,
+                identity.map(|identity| identity.store),
             )
             .await
             .map_err(failed)?;
@@ -6503,6 +6529,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         return Err(io::Error::new(io::ErrorKind::InvalidInput, AnotherCluster));
     }
     let bootstrapped_now = founds && founded_with.is_none();
+    // A node that knows who it is had its first state before it was a member. So an engine that has
+    // none has lost it, and a first state written now would be the one of a node that has never voted.
+    // D-306
+    if bootstrapped_now && identity.is_some() {
+        env.trace(TraceEvent::RaftServerFailed {
+            server,
+            reason: NoFirstState.to_string(),
+        });
+        return Err(io::Error::new(io::ErrorKind::InvalidData, NoFirstState));
+    }
     // Its `MetaApplied { index: 0 }` is traced after the replicas' creations below,
     // so that check 16 finds every descriptor it names already in check 7's map
     // (SHARD.md §8; D-098).
@@ -7092,6 +7128,8 @@ async fn reseed<E: Environment>(
     // PROPOSED(D-108): the range layer's set, for `IncarnationPerRangeStream`.
     range_variants: RangeVariants,
     error: &io::Error,
+    // D-306: the number that the fresh engine's marker gets, where the node knows who it is.
+    store: Option<u64>,
 ) -> io::Result<Reseeded<E>> {
     // What `MetaApplied { index: 0 }` names for a re-seeded replica of the meta range.
     let mut reseeded_meta: Option<Vec<MetaDescriptor>> = None;
@@ -7236,7 +7274,7 @@ async fn reseed<E: Environment>(
     // 5. The re-seed is whole: from here on a start may open this directory.
     // D-212
     if !node_variants.contains(NodeVariant::UnfinishedReseedOpened) {
-        mark_store(env, &fresh.dir, None).await?;
+        mark_store(env, &fresh.dir, store).await?;
     }
     let anchor = match anchor {
         Some(anchor) => anchor,
@@ -10214,6 +10252,7 @@ mod tests {
                         range_variants: RangeVariants::correct(),
                         rebalance: None,
                         trace_rounds: false,
+                        identity: None,
                     };
                     let (env, stopped) = (sim.env(node), stopped.clone());
                     env.clone().spawn("node", async move {
@@ -10351,6 +10390,7 @@ mod tests {
                 range_variants: RangeVariants::correct(),
                 rebalance: None,
                 trace_rounds: false,
+                identity: None,
             };
             let mut sim = Sim::new(SimConfig::new(7));
             let (node, other) = (sim.add_node(), sim.add_node());

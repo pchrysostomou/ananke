@@ -65,6 +65,7 @@ fn starts(sim: &Sim, node: NodeId, variants: Variants) -> Arc<Mutex<Option<Strin
         range_variants: RangeVariants::correct(),
         rebalance: None,
         trace_rounds: false,
+        identity: None,
     };
     let ended: Arc<Mutex<Option<String>>> = Arc::default();
     let (env, told) = (sim.env(node), ended.clone());

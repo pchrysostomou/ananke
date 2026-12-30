@@ -12,7 +12,8 @@
 //! [`mod@step`] decides what a start does, without touching anything, so that a model can try every
 //! order of events. [`mod@disk`] looks for it, and does what it says.
 //!
-//! No server goes by any of it yet.
+//! A server goes by it only where [`ServerConfig::identity`](crate::server::ServerConfig::identity)
+//! is set, and nothing sets it yet but tests.
 // D-306
 
 pub mod disk;
@@ -24,6 +25,13 @@ pub use file::{NodeFile, Order, Peer, Run, Standing};
 pub use step::{Action, Configured, End, Event, Failure, State};
 
 use ananke_raft::store::MarkerVariant;
+
+/// Who a node is, as its server needs it: what [`Action::Run`] says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// The number of its store, which its engine's marker names.
+    pub store: u64,
+}
 
 /// Which rules a node goes by. The first is right. Each of the others leaves one out, for a test
 /// that has to notice it.
