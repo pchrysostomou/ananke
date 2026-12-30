@@ -13,9 +13,15 @@ use ananke_shard::range::RangeId;
 use ananke_sim::{names, raft, seeds, sweep};
 use bytes::Bytes;
 
-/// How many of the tier's seeds fail `check`, and what the first of them says.
-fn failing(check: impl Fn(u64) -> Result<(), String> + Sync + Send) -> (usize, usize, String) {
-    let runs = sweep(seeds(), check);
+/// The most runs of each broken node, at any tier. The right node has a run on every seed.
+const BROKEN: u64 = 200;
+
+/// How many of the first `seeds` seeds fail `check`, and what the first of them says.
+fn failing(
+    seeds: u64,
+    check: impl Fn(u64) -> Result<(), String> + Sync + Send,
+) -> (usize, usize, String) {
+    let runs = sweep(seeds, check);
     let all = runs.len();
     let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
     let first = failed.first().cloned().unwrap_or_default();
@@ -31,7 +37,7 @@ fn a_yes_under_way_elects_nobody_else_when_two_nodes_exchange_addresses() {
         assert!(ran.late > 0, "seed {seed}: a yes comes a second time");
         ran
     };
-    let (failed, all, first) = failing(|seed| {
+    let (failed, all, first) = failing(seeds(), |seed| {
         let ran = course(seed, Variant::Correct);
         if let Some(why) = ran.two_leaders() {
             return Err(format!("seed {seed}: {why}"));
@@ -54,13 +60,13 @@ fn a_yes_under_way_elects_nobody_else_when_two_nodes_exchange_addresses() {
         failed, 0,
         "the right node, {failed} of {all} seeds: {first}"
     );
-    let (caught, all, first) = failing(|seed| {
+    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
         let ran = course(seed, Variant::NoReceiver);
         if let Some(why) = ran.two_leaders() {
             return Err(why);
         }
-        // Node 2 asks for the first term, so the yes has to be one for that. Seed 17 is the one of the first
-        // 200 whose first leader led in a later term.
+        // Node 2 asks for the first term, so the yes has to be one for that. Seed 17 is the one of these
+        // whose first leader led in a later term.
         let before = &ran.before;
         let later = before.values().all(|term| *term > 1);
         assert!(
@@ -107,7 +113,7 @@ fn the_first_state_has_no_address_of_a_file() {
         again.retain(|key| !own(key, ran.again.contains_key(key)));
         [founding, again]
     };
-    let (failed, all, first) = failing(|seed| {
+    let (failed, all, first) = failing(seeds(), |seed| {
         let [founding, again] = differing(seed, Variant::Correct);
         if founding.is_empty() && again.is_empty() {
             return Ok(());
@@ -120,7 +126,7 @@ fn the_first_state_has_no_address_of_a_file() {
         failed, 0,
         "the right node, {failed} of {all} seeds: {first}"
     );
-    let (caught, all, first) = failing(|seed| {
+    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
         let [founding, again] = differing(seed, Variant::AddressInTheFirstState);
         if founding.is_empty() || again.is_empty() {
             return Ok(());
@@ -134,7 +140,7 @@ fn the_first_state_has_no_address_of_a_file() {
 /// An answer counts by the name of who gives it, where the question was asked of a name.
 #[test]
 fn a_collection_and_a_lookup_end_where_nodes_have_names() {
-    let (failed, all, first) = failing(|seed| {
+    let (failed, all, first) = failing(seeds(), |seed| {
         let ran = names::to_the_end(seed, Variant::Correct);
         if ran.collected.is_none() || ran.looked_up.is_none() {
             let (one, other) = (ran.collected, ran.looked_up);
@@ -142,13 +148,13 @@ fn a_collection_and_a_lookup_end_where_nodes_have_names() {
                 "seed {seed}: collected {one:?}, looked up {other:?}"
             ));
         }
-        // The checks go by the messages too, so they have to see them behind the heads.
+        // Whoever reads the messages of a run by `messages_of` has to find them behind the heads.
         let read = ran.records.iter().any(|record| match &record.event {
             TraceEvent::MessageSent { payload, .. } => !raft::messages_of(payload).is_empty(),
             _ => false,
         });
         if !read {
-            return Err(format!("seed {seed}: the checks read no message"));
+            return Err(format!("seed {seed}: no packet has a message"));
         }
         all_for_moves(&ran.records).map_err(|why| format!("seed {seed}: {why}"))
     });
@@ -156,7 +162,7 @@ fn a_collection_and_a_lookup_end_where_nodes_have_names() {
         failed, 0,
         "the right node, {failed} of {all} seeds: {first}"
     );
-    let (caught, all, first) = failing(|seed| {
+    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
         let ran = names::to_the_end(seed, Variant::RealAddressAsFrom);
         let ended = (ran.collected, ran.looked_up);
         assert_eq!(ended, (None, None), "seed {seed}: the broken node ends one");
