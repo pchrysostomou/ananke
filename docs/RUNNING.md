@@ -29,8 +29,10 @@ client put greeting "hello again"
 ```
 
 Start it again, and it catches up. If it was away for longer than the logs of the others reach, it gets a copy of each such
-range, and the node that makes the copy applies nothing meanwhile (`snapshot_threshold` in the sample file). A node that ends
-by itself says why in its last line, and its exit code says it too.
+range, and the node that makes the copy applies nothing meanwhile (`snapshot_threshold` in the sample file). If its log shows
+`RaftSnapshot {` for the same range again and again, that range is written faster than a copy arrives: raise
+`snapshot_threshold` and `log_mib`, or slow the writes, for it goes on until they slow down. A node that ends by itself says
+why in its last line, and its exit code says it too.
 
 ```sh
 ../target/release/ananke-server node --config node-$leader.toml 2>> node-$leader.log & echo $! > node-$leader.pid
