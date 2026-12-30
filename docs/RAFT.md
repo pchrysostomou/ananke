@@ -1041,6 +1041,13 @@ Two things alone does a start go on without, the sweep of old checkpoint version
 staged files behind an adoption (D-293). Where a first start cannot write its marker, it takes the file away again, since
 one that is cut short would read as a loss; a mark that was there before is never removed.
 
+A disk that gives its error at the same place each time keeps the server from starting, until somebody gives the store
+up. That is `mark_store_lost`, called for the directory while the server does not run: the next start refuses the store and
+waits for a copy from the others, as after any loss. On a node with ranges the directory is the newest one of an
+engine, since a start opens no other (D-066, D-212). The mark does not help where the format record or a staged install
+cannot be read, because a start reads both before it: there the way out is a copy of the directory on a sound disk. A
+store is given up only while others hold what it acknowledged, and its server does not vote again (D-212).
+
 The start runs its checks in this order (D-059, D-060): the format record, read
 before anything writes; a fresh directory's record; the adoption, with the staged
 install's own format checked before its first write; the heal of a record with one

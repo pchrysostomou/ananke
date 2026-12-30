@@ -707,6 +707,9 @@ async fn start_lost_state_first<E: Environment>(
 /// `Environment::spawn`; spawn it again after a crash to restart the server on what
 /// its disk kept.
 ///
+/// After an error end the process, and do not call it again in the same one: tasks of this run can
+/// still be at work in the store's directory then.
+///
 /// # Errors
 ///
 /// The bind, or an I/O error of the disk or of the socket while running; each of the last two is
