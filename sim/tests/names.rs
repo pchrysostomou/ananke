@@ -55,8 +55,15 @@ fn a_yes_under_way_elects_nobody_else_when_two_nodes_exchange_addresses() {
         if let Some(why) = ran.two_leaders() {
             return Err(why);
         }
-        let (before, late, alone) = (&ran.before, ran.late, &ran.alone);
-        println!("seed {seed}: one leader in each term: {before:?}, {late} packets, {alone:?}");
+        // Node 2 asks for the first term, so the yes has to be one for that. Seed 17 is the one of the first
+        // 200 whose first leader led in a later term.
+        let before = &ran.before;
+        let later = before.values().all(|term| *term > 1);
+        assert!(
+            later,
+            "seed {seed}: one leader in each term, after {before:?}"
+        );
+        println!("seed {seed}: one leader in each term, after {before:?}");
         Ok(())
     });
     println!("nobody asks for whom a packet is: two leaders on {caught} of {all} seeds: {first}");
@@ -70,18 +77,22 @@ fn a_yes_under_way_elects_nobody_else_when_two_nodes_exchange_addresses() {
 /// Range 0 begins with the same bytes at each founding and at each re-seed, whatever addresses a file has.
 #[test]
 fn the_first_state_has_no_address_of_a_file() {
-    // The keys whose values a founding by the other file has otherwise, and a re-seed by it.
+    // The keys whose values a founding by the other file has otherwise, and a re-seed by it. What a replica
+    // keeps of itself, its `incarnation` and its `config`, stands in front of every table. The right node
+    // has that otherwise at a re-seed too, and it is no part of range 0's state.
     let differing = |seed, rules| {
         let ran = names::first_states(seed, rules);
         let [one, other] = &ran.founded;
         assert!(!one.is_empty(), "seed {seed}: a founding leaves a state");
         assert_eq!(one.len(), other.len(), "seed {seed}: the keys of both");
-        [other, &ran.again].map(|than| {
+        let [founding, mut again] = [other, &ran.again].map(|than| {
             let differs = one
                 .iter()
                 .filter(|(key, value)| than.get(*key) != Some(*value));
             differs.map(|(key, _)| key.clone()).collect::<Vec<_>>()
-        })
+        });
+        again.retain(|key| !key.starts_with(&[0; 8]));
+        [founding, again]
     };
     let (failed, all, first) = failing(|seed| {
         let [founding, again] = differing(seed, Variant::Correct);
