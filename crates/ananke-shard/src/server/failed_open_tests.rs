@@ -472,13 +472,26 @@ fn a_node_that_knows_who_it_is_founds_nothing_where_its_first_state_is_gone() {
         assert_eq!((next.ended, next.founded), (None, records), "{identity:?}");
         assert_eq!(next.held, unknown.held, "{identity:?}");
     }
-    // Once it has a term it has done something, and its next start restates that alone.
-    sim.run_for(Duration::from_secs(2));
+    // A replica that has voted has done something, and nobody records it as new again.
     stop(&mut sim, node, false);
+    let env = sim.env(node);
+    by_hand(&mut sim, node, async move {
+        let opened = RaftStore::open_dir(env, engine(), KeyPrefix::group(META_RANGE.get())).await;
+        let (store, _) = opened.expect("range 1's store opens");
+        let vote = Persist {
+            term: 3,
+            vote: Some(ServerId(2)),
+            truncate_from: None,
+            append: Vec::new(),
+            config: None,
+            compact_to: None,
+            settled: false,
+        };
+        store.persist(&vote).await.expect("a persist");
+    });
     let later = one_start_as(&mut sim, node, Variants::correct(), None, who);
     assert_eq!((later.ended, later.founded), (None, false));
-    let terms: Vec<Term> = later.held.values().map(|(term, ..)| *term).collect();
-    assert!(terms.iter().all(|term| *term > 0), "{terms:?}");
+    assert_eq!(later.held[&META_RANGE.get()].0, 3);
 }
 
 /// A record of a range that is none ends the start as an error of the disk does: with its reason in the
