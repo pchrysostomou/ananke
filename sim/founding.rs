@@ -2,7 +2,7 @@
 //! [`ananke_shard::identity::founding`] with packets that are lost, late and doubled, with a mishap at
 //! some moment, and with more than one machine for a number of the three.
 //!
-//! A *person* ([`person`]) types `init` at a first node and reads what it is told. It types again only
+//! A *person* types `init` at a first node and reads what it is told. It types again only
 //! where the node there is blank, or where a disk was lost and nothing comes of it, and it gives a
 //! founding up only where a disk was lost.
 //!
