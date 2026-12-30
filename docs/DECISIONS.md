@@ -54589,7 +54589,7 @@ a person say that a cluster begins, and what does a client hear from a node with
 
 **Decided.**
 - *A start goes by `NODE`.* A member goes on. Without `NODE` and without an engine the node waits, says so at once and
-  each minute, and writes nothing. Every other state ends the start, with a code and words, and is left as it is: 11 no
+  each minute, and writes nothing. Every other state ends the start with a code and words, and is left as it is: 11 no
   directory, 12 taken, 13 no room, 14 founded with another `[cluster]`, 15 not this node's or not whole, 17 written by a
   later version. No text tells a person to empty or to delete anything.
 - *`[cluster]` in `NODE`* is the three numbers and the first ranges, and no address. So a node may move to another
@@ -54604,9 +54604,10 @@ a person say that a cluster begins, and what does a client hear from a node with
 - *The order is typed again only while nobody answers,* or after three seconds of silence, and never once the node has
   said that it founds: each order that a founding node takes begins a new founding.
 - *A file with a fourth node is refused* (10). Nothing in the program could add one yet, and it would wait for good.
-- *A client hears `NoMemberYet`, and `AnotherCluster` where it names one.* A node says that of itself alone, so the
-  client asks the next one and forgets that this one leads. A read, and a write that no node has taken, end as *not
-  done* (3). A write that was sent stays open until the patience ends and is then *unknown* (4): another node can have
+- *A client hears `NoMemberYet`, or `AnotherCluster` from a node of another cluster than the first that answered it.* A
+  node says that of itself alone, so the client asks the next one and forgets that this one leads. A read, and a write
+  that no node has taken, end as *not done* (3). Of the two reasons another cluster stays, since only a person corrects
+  an address. A write that was sent stays open until the patience ends and is then *unknown* (4): another node can have
   it, or a late packet still bring it. It is not sent again.
 
 **What the design did not have.**
@@ -54616,15 +54617,23 @@ a person say that a cluster begins, and what does a client hear from a node with
 
 **Shown.**
 - *The digests* of the 185 families are what they were (runs 52818489518, 52826577923).
-- *By processes:* RUNPROC
+- *By processes* (`tests/founding.rs` and `cluster.rs` of the program). Twenty foundings in each CI run, with one or two
+  nodes killed at a drawn moment, and once a hundred, of which 24 needed a second `init` (run 52833033483). A disk lost
+  before the list, with it, and at a first member (runs 52834034195, 52834964876). The fault of #43: a node that finds
+  an empty disk waits, writes nothing and has no vote, and a client that asks it alone is told so. With its own disk it
+  goes on (runs 52833053464, 52835921538).
 - *Planted faults* are red at their words beside a green control: four of the start (run 52824518648), six of `init`
-  (runs 52829406483, 52829700271, RUNSEVEN), five of the client (run 52829431173).
+  (run 52830972809), eight of the client (runs 52829431173, 52835921538, 52836755389), and nine behind the tests by
+  processes.
 
-*No check got weaker:* PLACE
+*No check got weaker.* Tests that founded by a mere start give the order now. A start writes `NODE` first, so a
+directory without the right to write no longer reaches a new engine. That test cuts the engine off by the length of its
+files.
 
 **What this does not do.** A node whose disk is lost stays out: its number gets no new store yet (#457, step 11 of
-#459). A directory from an older copy is not noticed (#460). A client names no cluster yet (step 10). Nothing is
-encrypted, and whoever reaches the port can give an order (`insecure_network`).
+#459). A directory from an older copy is not noticed (#460). Nobody can tell a client yet which cluster is meant (step
+10). Nothing is encrypted, and whoever reaches the port can give an order (`insecure_network`). A disk that is really
+full has its code in a unit test, and no test by processes.
 
 ---
 
