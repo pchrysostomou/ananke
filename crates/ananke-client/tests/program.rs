@@ -11,6 +11,7 @@ use ananke_raft::client::{Reply, Response};
 use ananke_raft::types::ServerId;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::RangeDescriptor;
+use ananke_shard::identity::{Identity, Named, NodeFile, Peer, Run, Standing, Variant};
 
 /// A server that leads the one range of all texts. It has a value under "k", takes a put of "v" and says
 /// nothing to any other.
@@ -34,7 +35,35 @@ fn says(asked: &RangedRequest) -> Option<Outcome> {
     }
 }
 
-async fn serve(sock: <<RealEnv as Environment>::Net as Network>::Socket) {
+/// Node 1 at `at`, whose cluster has the number 77. Its socket hears nobody whose packets have no head.
+fn node(at: SocketAddr, standing: Standing) -> Identity {
+    let peer = |id| Peer {
+        count: 1,
+        store: 100 + id,
+        run: Run::default(),
+        at: at.to_string(),
+    };
+    Identity {
+        node: NodeFile {
+            node: 1,
+            cluster: 77,
+            store: 101,
+            count: 1,
+            run: Run::default(),
+            standing,
+            rebuilt: false,
+            founding: 9,
+            peers: (1..=3).map(|id| (id, peer(id))).collect(),
+            gave_up: Vec::new(),
+        },
+        three: [1, 2, 3],
+        places: (1..=3).map(|id| (id, at)).collect(),
+        listen: at,
+        rules: Variant::Correct,
+    }
+}
+
+async fn serve(sock: Named<RealEnv>) {
     while let Ok((from, bytes)) = sock.recv().await {
         let asked = RangedRequest::decode(bytes).expect("a request");
         let Some(outcome) = says(&asked) else {
@@ -64,10 +93,17 @@ impl Drop for Running {
 /// Runs the program with `args` against such a server: its exit code, its standard output, and its standard
 /// error output.
 fn client(args: &'static [&'static str]) -> (i32, String, String) {
+    client_of(Standing::Member, args)
+}
+
+/// The same where the server's node has this standing.
+fn client_of(standing: Standing, args: &'static [&'static str]) -> (i32, String, String) {
     RealEnv::run(|env| async move {
         let any: SocketAddr = "127.0.0.1:0".parse().expect("an address");
         let sock = env.net().bind(any).await.expect("a socket");
         let nodes = format!("1={}", sock.local_addr());
+        let is = node(sock.local_addr(), standing);
+        let sock = Named::node(env.clone(), sock, is);
         let _server = env.spawn("server", serve(sock));
         let child = Command::new(env!("CARGO_BIN_EXE_ananke-client"))
             .args(["--nodes", &nodes, "--timeout", "2"])

@@ -72,6 +72,8 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let mut config = ClientConfig::new(cli.bind, cli.nodes);
     config.patience = Duration::from_secs(cli.timeout);
+    // Every node of `ananke-server node` goes by its file NODE.
+    config.named = true;
     let ended = RealEnv::run(|env| async move {
         let client = Client::new(env, config).await;
         let mut client = client.map_err(|error| format!("not done: {}: {error}", cli.bind))?;

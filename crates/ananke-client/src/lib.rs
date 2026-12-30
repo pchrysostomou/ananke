@@ -36,6 +36,7 @@ use ananke_shard::client::{
     Cache, MAX_KEY_LEN, MAX_VALUE_LEN, REFUSED_WAIT, RangedRequest, RangedResponse, is_too_large,
 };
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::identity::Named;
 use ananke_shard::once::{self, Sends};
 use ananke_shard::range::RangeId;
 use ananke_shard::system::META_RANGE;
@@ -73,18 +74,23 @@ pub struct ClientConfig {
     pub servers: Vec<(ServerId, SocketAddr)>,
     /// How long one operation may take, its questions included.
     pub patience: Duration,
+    /// Whether the nodes know who they are, as those of `ananke-server node` do. Such a node hears only
+    /// packets with a head, and a node of before only those without one ([`Named`]).
+    // D-308
+    pub named: bool,
     /// [`Variant::Correct`], but in a test.
     pub variant: Variant,
 }
 
 impl ClientConfig {
-    /// A client of `servers`.
+    /// A client of `servers`, which do not know who they are.
     #[must_use]
     pub fn new(bind: SocketAddr, servers: Vec<(ServerId, SocketAddr)>) -> Self {
         Self {
             bind,
             servers,
             patience: PATIENCE,
+            named: false,
             variant: Variant::Correct,
         }
     }
@@ -142,7 +148,7 @@ impl std::error::Error for Failed {}
 /// A client. It does one operation at a time.
 pub struct Client<E: Environment> {
     env: E,
-    sock: <E::Net as Network>::Socket,
+    sock: Named<E>,
     servers: Vec<(ServerId, SocketAddr)>,
     patience: Duration,
     variant: Variant,
@@ -180,6 +186,7 @@ impl<E: Environment> Client<E> {
             bind,
             servers,
             patience,
+            named,
             variant,
         } = config;
         if servers.is_empty() {
@@ -187,6 +194,11 @@ impl<E: Environment> Client<E> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, none));
         }
         let sock = env.net().bind(bind).await?;
+        let sock = if named {
+            Named::client(env.clone(), sock)
+        } else {
+            Named::plain(env.clone(), sock)
+        };
         let client = client_number(&env);
         // The first turn is drawn, so that clients that start together do not all ask the same server.
         let turn = env.rng().below(servers.len() as u64);
