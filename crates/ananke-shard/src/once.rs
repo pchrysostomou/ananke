@@ -255,8 +255,6 @@ pub fn entry(command: &Command, generation: u64, since: u64) -> Bytes {
 pub struct Sends {
     number: u64,
     to: Vec<u64>,
-    /// How many sends the number had, those to the same server too.
-    times: u64,
 }
 
 impl Sends {
@@ -265,9 +263,7 @@ impl Sends {
         if self.number != number {
             self.number = number;
             self.to.clear();
-            self.times = 0;
         }
-        self.times += 1;
         if !self.to.contains(&server) {
             self.to.push(server);
         }
@@ -283,22 +279,6 @@ impl Sends {
     #[must_use]
     pub fn all_went_to(&self, server: u64) -> bool {
         self.to.iter().all(|to| *to == server)
-    }
-
-    /// Whether the current number was sent once, and to `server`.
-    ///
-    /// It is asked when the node at `server` says of itself that it has no place in this cluster
-    /// ([`NoMemberYet`], [`AnotherCluster`]). It took no copy that it refused so, and the network
-    /// brings a send once at most (D-015), so a single send has not happened. Two are another
-    /// matter, also where both went there: the node can have been a member when the first one came,
-    /// and have another disk since.
-    ///
-    /// [`NoMemberYet`]: ananke_raft::apply::SplitRefusal::NoMemberYet
-    /// [`AnotherCluster`]: ananke_raft::apply::SplitRefusal::AnotherCluster
-    // D-310
-    #[must_use]
-    pub fn went_once_to(&self, server: u64) -> bool {
-        self.times == 1 && self.to == [server]
     }
 }
 
@@ -591,20 +571,5 @@ mod tests {
         assert!(!sends.all_went_to(1));
         sends.sent(8, 1);
         assert!(sends.all_went_to(1));
-    }
-
-    #[test]
-    fn a_second_send_to_the_same_server_is_not_one_send() {
-        let mut sends = Sends::default();
-        assert!(!sends.went_once_to(3));
-        sends.sent(7, 3);
-        assert!(sends.went_once_to(3));
-        assert!(!sends.went_once_to(1));
-        sends.sent(7, 3);
-        assert!(!sends.went_once_to(3));
-        sends.sent(8, 3);
-        assert!(sends.went_once_to(3));
-        sends.sent(8, 1);
-        assert!(!sends.went_once_to(3) && !sends.went_once_to(1));
     }
 }

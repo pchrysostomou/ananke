@@ -14,10 +14,11 @@
 //! [`ananke_shard::once`]. A client takes the careful side of them: where a refusal does not say for good
 //! that the write will never take effect, it sends nothing more and waits for the outcome.
 //!
-//! **What a node says of itself is no outcome.** One that is no member yet, or of another cluster, has taken
-//! no copy of the request that it refuses, and it knows nothing of a copy that went elsewhere or came there
-//! earlier. So the client goes on to the next server. A write is over with it only if this was its one send
-//! ([`Sends::went_once_to`]).
+//! **What a node says of itself is no outcome.** One that is no member yet, or of another cluster, has not
+//! taken this copy of the request, and it knows nothing of a copy that went elsewhere, or that came there
+//! before its disk was a new one. So a question goes on to the next server, and a write that was sent stays
+//! open. The client had asked who leads before, so it meets this only where a leader has lost its disk in
+//! between.
 //!
 //! The client asks its [`Environment`] for time, randomness and sockets, as a node does, so the simulator
 //! runs this code (`sim/client.rs`).
@@ -370,11 +371,8 @@ impl<E: Environment> Client<E> {
                 why = says;
                 // It leads nothing, whatever it led before.
                 self.leads.retain(|_, (leads, _)| *leads != to);
-                if writes && sends.went_once_to(to.0) {
-                    // The one copy of it was refused, so it goes on as a new write.
-                    write = self.number();
-                    named = 0;
-                    open = false;
+                if writes {
+                    return self.outcome_until(write, deadline).await;
                 }
                 continue;
             }
@@ -449,15 +447,19 @@ impl<E: Environment> Client<E> {
                             named = 0;
                             open = false;
                         } else {
-                            // It can still take effect. Nothing more is sent, and its outcome can come.
-                            return match self.hear(None, Some(write), deadline).await {
-                                Some((_, Reply::Outcome(outcome))) => outcome_of(outcome),
-                                _ => Err(Failed::Unknown),
-                            };
+                            return self.outcome_until(write, deadline).await;
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// The end of a write that can still take effect. Nothing more is sent, and its outcome can come.
+    async fn outcome_until(&self, write: u64, deadline: Instant) -> Result<Outcome, Failed> {
+        match self.hear(None, Some(write), deadline).await {
+            Some((_, Reply::Outcome(outcome))) => outcome_of(outcome),
+            _ => Err(Failed::Unknown),
         }
     }
 
@@ -555,8 +557,7 @@ fn client_number<E: Environment>(env: &E) -> u64 {
     env.rng().next_u64() >> 3
 }
 
-/// What a node says of itself where it refuses a request in place of the range's leader. It has taken no copy
-/// of this one.
+/// What a node says of itself where it refuses a request in place of the range's leader.
 // D-308, D-310
 fn of_itself(reply: &Reply) -> Option<Reason> {
     match reply {

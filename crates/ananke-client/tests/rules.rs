@@ -156,6 +156,14 @@ async fn get(mut client: Client<SimEnv>) -> Result<Option<Bytes>, Failed> {
     client.get("k".into()).await
 }
 
+/// The number that is the key's value, for a test whose servers answer a read with the number of its request.
+async fn number(client: &mut Client<SimEnv>) -> u64 {
+    let value = client.get("k".into()).await.expect("read");
+    let value = value.expect("a value");
+    let value = std::str::from_utf8(&value).expect("a text");
+    value.parse().expect("a number")
+}
+
 /// Seeds enough for either server to be the first that is asked.
 const SEEDS: std::ops::Range<u64> = 0..20;
 
@@ -324,18 +332,9 @@ fn a_read_without_an_answer_is_asked_again() {
 /// when its answer comes, and waits for a read of the next operation, whose answer this is not.
 #[test]
 fn an_answer_to_an_earlier_read_is_not_taken() {
-    async fn one(client: &mut Client<SimEnv>) -> u64 {
-        let value = client
-            .get("k".into())
-            .await
-            .expect("read")
-            .expect("a value");
-        let value = std::str::from_utf8(&value).expect("a text");
-        value.parse().expect("a number")
-    }
     async fn twice(mut client: Client<SimEnv>) -> (u64, u64) {
-        let first = one(&mut client).await;
-        (first, one(&mut client).await)
+        let first = number(&mut client).await;
+        (first, number(&mut client).await)
     }
     let says: Says = |server, asked, _| match &asked.request.command {
         // As above, a number below 8 is one of the first operation.
@@ -420,10 +419,10 @@ fn a_node_without_a_cluster_is_passed_over() {
     }
 }
 
-/// Server 1 has led, and gets the write with a new disk under it. The one copy was refused, so the write goes
-/// to the new leader at once, under a new number.
+/// Server 1 has said that it leads, and has a new disk when the write comes. A copy can have come there
+/// before, to the disk that is gone. So nothing more of it is sent, although server 2 leads now.
 #[test]
-fn a_write_goes_on_from_a_leader_whose_disk_is_new() {
+fn a_write_that_a_node_without_a_cluster_refuses_stays_open() {
     let says: Says = |server, asked, puts| {
         at_once(match &asked.request.command {
             Command::Put { .. } if server == 1 => NO_MEMBER,
@@ -435,16 +434,67 @@ fn a_write_goes_on_from_a_leader_whose_disk_is_new() {
     };
     for seed in SEEDS {
         let (ended, puts) = run(seed, Variant::Correct, says, put);
-        assert_eq!(ended, Ok(()), "{puts:?}");
-        let [(1, first, RANGE), (2, second, RANGE)] = puts[..] else {
-            panic!("it has not gone on from the old leader at once: {puts:?}");
-        };
-        assert_ne!(first, second);
+        assert_eq!(ended, Err(Failed::Unknown), "it is open: {puts:?}");
+        assert!(matches!(puts[..], [(1, _, RANGE)]), "{puts:?}");
+    }
+}
+
+/// The network brings the write twice. The disk that is gone has the first copy, and its successor refuses
+/// the second. The outcome of the first comes after the refusal, and is the write's.
+#[test]
+fn the_outcome_of_a_write_counts_after_a_node_without_a_cluster_has_refused_it() {
+    let says: Says = |server, asked, puts| match &asked.request.command {
+        Command::Put { .. } if puts.is_empty() => (TRY, DONE),
+        Command::Put { .. } => at_once(NO_MEMBER),
+        _ => at_once(leads(server, asked)),
+    };
+    for seed in SEEDS {
+        let mut sim = SimConfig::new(seed);
+        sim.net.p_duplicate = 1.0;
+        let (ended, puts) = run_on(sim, Variant::Correct, says, put);
+        assert_eq!(ended, Ok(()), "the write has happened: {puts:?}");
+        let twice = matches!(puts[..], [(1, first, RANGE), (1, second, RANGE)] if first == second);
+        assert!(twice, "{puts:?}");
+    }
+}
+
+/// Server 1 has led, and has a new disk when the second read comes. The client forgets that it leads, and does
+/// not ask it until its word is old.
+#[test]
+fn a_read_goes_on_from_a_leader_whose_disk_is_new() {
+    async fn both(mut client: Client<SimEnv>) -> (u64, u64) {
+        let first = number(&mut client).await;
+        client.put("k".into(), "v".into()).await.expect("written");
+        (first, number(&mut client).await)
+    }
+    let says: Says = |server, asked, puts| {
+        at_once(match &asked.request.command {
+            Command::Put { .. } => DONE,
+            // With the write server 1 has a new disk, and server 2 leads.
+            _ if server == 1 && !puts.is_empty() => NO_MEMBER,
+            Command::Get { .. } => {
+                let number = asked.request.seq.to_string();
+                Some(Reply::Outcome(Outcome::Value(Some(number.into()))))
+            }
+            _ if puts.is_empty() => leads(server, asked),
+            _ => leads(1, asked),
+        })
+    };
+    for seed in SEEDS {
+        let ((first, second), puts) = run(seed, Variant::Correct, says, both);
+        assert!(matches!(puts[..], [(1, _, RANGE)]), "{puts:?}");
+        // The write, the read's own number, the read at server 1, who leads (also at server 1, if that is
+        // next), and the read.
+        let numbers = second - first;
+        assert!(
+            numbers <= 6,
+            "it has not gone on from the old leader at once: {numbers}"
+        );
     }
 }
 
 /// The write went to a server that did not lead, and then to one without a cluster. In the second case both
-/// are the same server, which can have been a member at the first copy. It can have happened there.
+/// are the same server.
 #[test]
 fn a_write_that_went_out_twice_stays_open_at_a_node_without_a_cluster() {
     let two: Says = |server, asked, puts| {
