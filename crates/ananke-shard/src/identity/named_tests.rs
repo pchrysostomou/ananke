@@ -307,8 +307,11 @@ fn exchanged(rules: Variant) -> [Vec<(u64, SocketAddr, Bytes)>; 2] {
     start(&sim, 2, 2, None);
     start(&sim, 3, 3, None);
     start(&sim, 1, 1, Some((2, b"yes")));
-    sim.run_for(Duration::from_nanos(1));
-    let under_way = sim.hold_frames(nodes[0], nodes[1]);
+    let mut under_way = 0;
+    while under_way == 0 && sim.now() < Instant::ZERO + Duration::from_secs(5) {
+        sim.run_for(Duration::from_micros(10));
+        under_way = sim.hold_frames(nodes[0], nodes[1]);
+    }
     assert_eq!(under_way, 1, "the yes is under way");
     for node in [nodes[1], nodes[2]] {
         sim.crash(node);
