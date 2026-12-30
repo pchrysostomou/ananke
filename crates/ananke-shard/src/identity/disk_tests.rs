@@ -83,14 +83,13 @@ fn machine(seed: u64) -> (Sim, NodeId) {
 
 /// A machine whose node is a member: its engine is whole, and `NODE` says so.
 fn member(seed: u64) -> (Sim, NodeId) {
-    let mut sim = Sim::new(SimConfig::new(seed));
-    let node = sim.add_node();
+    let (mut sim, node) = machine(seed);
     on(&mut sim, node, |env| async move {
-        let disk = disk(&env, Variant::Correct);
-        disk.make_engine(None, STORE).await.unwrap();
+        let (disk, begun) = (disk(&env, Variant::Correct), joining(STORE));
+        disk.make_engine(Some(&begun), STORE).await.unwrap();
         let mut member = joining(STORE);
         member.standing = Standing::Member;
-        disk.write(None, &member).await.unwrap();
+        disk.write(Some(&begun), &member).await.unwrap();
     });
     (sim, node)
 }
