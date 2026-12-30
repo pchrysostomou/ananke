@@ -227,9 +227,9 @@ fn on_disk(sim: &mut Sim, at: NodeId, dir: &Path) -> State {
     env.clone().spawn("reads the disk", async move {
         let opened = Engine::open(env, EngineConfig::new(dir)).await;
         let (engine, _) = opened.expect("an engine");
-        let all = Bytes::new()..Bytes::from_static(&[0xff; 16]);
-        let scanned = engine.scan(&all.start[..]..&all.end[..], &engine.snapshot());
-        let scanned = scanned.await.expect("it reads");
+        let (version, last) = (engine.snapshot(), [0xff; 16]);
+        let scanned = engine.scan(&[][..]..&last[..], &version).await;
+        let scanned = scanned.expect("it reads");
         let state = scanned.into_iter();
         let state = state.filter(|(key, _)| user_key_of(key).is_some());
         *out.lock().expect("the read") = Some(state.collect());
