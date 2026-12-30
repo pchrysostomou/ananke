@@ -898,7 +898,9 @@ impl Sim {
     /// on it: [`take_disk`](Self::take_disk) is how to keep it. The next process finds what is on
     /// `disk`, under the paths that it had on the node where it was taken.
     ///
-    /// It draws nothing. Recorded as `DiskPut`. What the scenario has set for the node stays.
+    /// It draws nothing. Recorded as `DiskPut`. What the scenario has set for the node stays. A
+    /// [`SimFile`] that is still open from before names no file any more, neither on the new disk
+    /// nor on the node's own once that one is back: each use of it is an error.
     ///
     /// # Panics
     ///

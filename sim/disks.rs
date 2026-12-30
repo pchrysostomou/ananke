@@ -163,10 +163,11 @@ impl Report {
     /// since a write that a client was told is done has gone. A search that ran out of its budget has
     /// found nothing.
     ///
-    /// Only what the clients were told counts here. An operation without an answer may have taken effect
-    /// or not, and stays open. A sweep closes one at the apply of its entry, which it knows by the entry's
-    /// range, index and term. Where two leaders led one term these name two entries, and an operation is
-    /// closed by another one's, even before it was asked for. So the applies are left out.
+    /// An operation without an answer may have taken effect or not, and stays open. One that the trace
+    /// shows no server ever proposed had no effect, and is left out. A sweep also closes an open one at
+    /// the apply of its entry, which it knows by the entry's range, index and term. Where two leaders led
+    /// one term these name two entries, and an operation is closed by another one's, even before it was
+    /// asked for. So the applies are not looked at here.
     #[must_use]
     pub fn lost_write(&self) -> Option<String> {
         let of_a_client = |record: &&TraceRecord| {

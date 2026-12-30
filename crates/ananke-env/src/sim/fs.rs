@@ -177,10 +177,10 @@ fn parent_of(path: &Path) -> PathBuf {
 pub struct Disk {
     dirs: BTreeSet<PathBuf>,
     names: BTreeMap<PathBuf, InodeId>,
-    /// Each file's last known name and its bytes. One that has no name any more is still here: a
-    /// loss of power draws for it, so a disk that comes back whole leaves the draws as they were.
+    /// Each file's last known name and its bytes, in the order in which the files were made. One
+    /// that has no name any more is still here: a loss of power draws for it, so a disk that comes
+    /// back whole leaves the draws as they were.
     files: BTreeMap<InodeId, (PathBuf, Vec<u8>)>,
-    next_inode: InodeId,
 }
 
 impl Disk {
@@ -191,7 +191,6 @@ impl Disk {
             dirs: BTreeSet::from([PathBuf::new(), PathBuf::from("/")]),
             names: BTreeMap::new(),
             files: BTreeMap::new(),
-            next_inode: 1,
         }
     }
 
@@ -276,7 +275,6 @@ impl NodeFs {
             dirs: std::mem::take(&mut self.dirs),
             names: std::mem::take(&mut self.durable_entries),
             files: files.map(|(id, f)| (id, (f.path, f.durable))).collect(),
-            next_inode: self.next_inode,
         };
         self.put_disk(Disk::empty());
         disk
@@ -284,14 +282,19 @@ impl NodeFs {
 
     /// Puts `disk` in, and nothing of the one before stays. What a scenario has set for the node
     /// (a delay, a refusal that has not come yet) does.
+    ///
+    /// Each file on it gets a new number, in the order of the old ones, which is the order that a
+    /// loss of power draws in. A node's numbers only rise. So a file that is made later takes the
+    /// place of none that came with the disk, and one that is still open from before, whose number
+    /// was given long ago, names none on it.
     // D-305
     pub(super) fn put_disk(&mut self, disk: Disk) {
         self.dirs = disk.dirs;
-        self.entries.clone_from(&disk.names);
-        self.durable_entries = disk.names;
         self.pending_dirs.clear();
         self.left_behind.clear();
-        let inode = |(id, (path, bytes)): (InodeId, (PathBuf, Vec<u8>))| {
+        self.inodes.clear();
+        let mut numbers = BTreeMap::new();
+        for (old, (path, bytes)) in disk.files {
             let inode = Inode {
                 path,
                 visible: bytes.clone(),
@@ -300,10 +303,13 @@ impl NodeFs {
                 left_behind: false,
                 gave_up: false,
             };
-            (id, inode)
-        };
-        self.inodes = disk.files.into_iter().map(inode).collect();
-        self.next_inode = disk.next_inode;
+            numbers.insert(old, self.next_inode);
+            self.inodes.insert(self.next_inode, inode);
+            self.next_inode += 1;
+        }
+        let names = disk.names.into_iter();
+        self.durable_entries = names.map(|(path, old)| (path, numbers[&old])).collect();
+        self.entries.clone_from(&self.durable_entries);
         self.durable_version += 1;
     }
 

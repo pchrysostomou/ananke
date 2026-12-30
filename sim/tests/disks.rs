@@ -3,9 +3,9 @@
 //! The node of today cannot tell an empty disk from a new node's. One of the three founding nodes founds
 //! again, and one beyond them keeps a placeholder of the range that it held. Either votes as if it had
 //! never voted, and an acknowledged write can be lost. These tests demand that fault, found by the checks
-//! that every sweep asks: the clients' history and the elections. A write counts as lost only by what the
-//! clients were told. Beside it the same node, on the same seeds, comes back on its own disk, and every
-//! check holds.
+//! that every sweep asks: the clients' history and the elections. A write counts as lost where no order of
+//! the operations explains the clients' answers. Beside it the same node, on the same seeds, comes back on
+//! its own disk, and every check holds.
 // D-305
 
 use ananke_sim::disks::{self, Finds, Report, Stands};
@@ -22,6 +22,7 @@ struct Seen {
 
 /// Runs the tier's seeds for a node that `stands` there and `finds` that disk, and prints how many of them
 /// had an election after the loss. None of the others can show anything, so a family without one fails.
+/// That is also how it ends once a node on an empty disk stays silent, which mends #43.
 fn family<T: Send>(
     stands: Stands,
     finds: Finds,
@@ -39,7 +40,8 @@ fn family<T: Send>(
     );
     assert!(
         elected > 0,
-        "{what}: no seed had an election after the loss"
+        "{what}: no seed had an election after the loss. If a node now stays silent on an empty disk, that \
+         is the mend of #43, and this test is to be turned round: demand the silence"
     );
     runs.into_iter().map(|(_, seen)| seen).collect()
 }
