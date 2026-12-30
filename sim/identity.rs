@@ -68,8 +68,21 @@ fn disk<E: Environment>(env: E, config: &ServerConfig, variant: Variant) -> Disk
 ///
 /// The disk's.
 pub async fn found<E: Environment>(env: E, config: &ServerConfig) -> io::Result<()> {
+    found_by(env, config, Variant::Correct).await
+}
+
+/// [`found`], by `variant`.
+///
+/// # Errors
+///
+/// The disk's.
+pub async fn found_by<E: Environment>(
+    env: E,
+    config: &ServerConfig,
+    variant: Variant,
+) -> io::Result<()> {
     let node = member(config);
-    let disk = disk(env, config, Variant::Correct);
+    let disk = disk(env, config, variant);
     let written = match disk.make_engine(None, node.store).await {
         Ok(()) => disk.write(None, &node).await,
         Err(why) => Err(why),

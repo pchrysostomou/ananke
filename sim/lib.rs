@@ -51,6 +51,7 @@ pub mod lin;
 pub mod membership;
 pub mod merge;
 pub mod r#move;
+pub mod names;
 pub mod parallel;
 pub mod plain;
 #[cfg(test)]
