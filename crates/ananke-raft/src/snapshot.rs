@@ -501,7 +501,7 @@ pub(crate) async fn adopt_checked<E: Environment>(
     // lost mark, and costs another install, is the smallest it can be; before
     // it, a crash would leave the old store in force with nothing saying it lost
     // state, which is what the mark exists to prevent.
-    store::mark_store(env, engine_dir).await?;
+    store::mark_store(env, engine_dir, None).await?;
     // The old store's files, only now: everything of the store proper that was
     // on disk before the copies, none of which shares a name with a copy. Their
     // log segments go with them; the adopted store starts with an empty log.

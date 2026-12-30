@@ -7236,7 +7236,7 @@ async fn reseed<E: Environment>(
     // 5. The re-seed is whole: from here on a start may open this directory.
     // D-212
     if !node_variants.contains(NodeVariant::UnfinishedReseedOpened) {
-        mark_store(env, &fresh.dir).await?;
+        mark_store(env, &fresh.dir, None).await?;
     }
     let anchor = match anchor {
         Some(anchor) => anchor,

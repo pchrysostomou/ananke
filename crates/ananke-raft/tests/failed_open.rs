@@ -98,7 +98,7 @@ async fn build(env: &SimEnv) -> Held {
     let Start::Opened { store, .. } = start(env, Variants::correct()).await else {
         panic!("the first start opens");
     };
-    mark_store(env, Path::new(DIR)).await.unwrap();
+    mark_store(env, Path::new(DIR), None).await.unwrap();
     let mut log = Vec::new();
     for index in 1..=ENTRIES {
         let command = Command::Put {
@@ -221,7 +221,7 @@ fn an_error_of_the_disk_at_a_start_costs_the_start_and_not_the_store() {
             panic!("operation {skip}, the {what}: {ended:?}");
         };
         assert!(reason.contains("the disk refused the"), "{what}: {reason}");
-        assert_eq!(says, Marker::Whole, "operation {skip}, the {what}");
+        assert_eq!(says, Marker::Whole(None), "operation {skip}, the {what}");
         let rests = put_to_rest(&sim, begin);
         if reason.starts_with("opening the store: ") {
             assert_eq!(rests, ["the store did not open"], "{skip}, the {what}");
@@ -664,7 +664,7 @@ fn a_server_whose_start_meets_an_error_of_the_disk_ends_and_serves_at_the_next()
     loop {
         let (refused, first, marker, next, read) = one(Variants::correct(), skip);
         assert_eq!((next, read), (Began::Serves, ENTRIES as usize), "{skip}");
-        assert_eq!(marker, Marker::Whole, "operation {skip}: {refused:?}");
+        assert_eq!(marker, Marker::Whole(None), "operation {skip}: {refused:?}");
         let Some(what) = refused else {
             assert_eq!(first, Began::Serves, "a start without a refusal");
             break;
@@ -780,7 +780,11 @@ fn three_servers_that_each_may_not_read_one_file_once_have_all_that_they_acknowl
                 panic!("seed {seed}, {file}: {first:?}");
             };
             assert!(reason.contains("the disk refused the read"), "{reason}");
-            assert_eq!((next, mark), (Began::Serves, Marker::Whole), "seed {seed}");
+            assert_eq!(
+                (next, mark),
+                (Began::Serves, Marker::Whole(None)),
+                "seed {seed}"
+            );
         }
         let as_it_was = three_servers(seed, Variants::of(&[Variant::FailedOpenIsLoss]));
         println!(
@@ -886,7 +890,7 @@ fn a_mark_of_a_loss_outlives_a_write_of_the_marker_that_fails() {
                     mark_store_lost(&env, dir, "a hole").await.unwrap();
                     env.fs()
                         .refuse_after(skip, KINDS[skip as usize % KINDS.len()]);
-                    let marked = mark_store(&env, dir).await;
+                    let marked = mark_store(&env, dir, None).await;
                     let what = env.fs().refused();
                     assert_eq!(marked.is_err(), what.is_some(), "{what:?}: {marked:?}");
                     what
@@ -901,7 +905,7 @@ fn a_mark_of_a_loss_outlives_a_write_of_the_marker_that_fails() {
             assert_ne!(found, Marker::Absent, "power {power}, the {what}");
             let (_, next, _) = one_start(&mut sim, node, Variants::correct(), None);
             match found {
-                Marker::Whole => assert_eq!(next, Ended::Opened(whole), "the {what}"),
+                Marker::Whole(None) => assert_eq!(next, Ended::Opened(whole), "the {what}"),
                 _ => assert!(matches!(next, Ended::Refused(_)), "the {what}: {next:?}"),
             }
             refused.push(what);
@@ -928,7 +932,7 @@ fn a_marker_that_can_neither_be_written_nor_removed_is_that_of_a_lost_store() {
             env.fs().refuse_next(Refused::Remove, its);
             // Behind the question whether there is one, and its creation.
             env.fs().refuse_after(2, io::ErrorKind::Other);
-            mark_store(&env, Path::new(DIR)).await.unwrap_err();
+            mark_store(&env, Path::new(DIR), None).await.unwrap_err();
             let what = env.fs().refused();
             assert_eq!(what.as_deref(), Some("write of /server/RAFT-STORE"));
             assert!(!env.fs().refusal_is_due(), "the removal is refused too");

@@ -255,10 +255,10 @@ pub fn run(seed: u64, crash: Crash, node_variants: NodeVariants) -> CutShort {
     sim.run_until((refused + crash.after).max(sim.now()));
     sim.crash(at);
     let marker = marker_on_disk(&sim, at, 1);
-    let whole = marker == Marker::Whole;
+    let whole = marker == Marker::Whole(None);
     let torn = match marker {
         Marker::Lost(why) => Some(why),
-        Marker::Whole | Marker::Absent => None,
+        Marker::Whole(_) | Marker::Absent | Marker::Later(_) => None,
     };
     sim.run_for(DOWN);
     sim.restart(at);
@@ -295,7 +295,7 @@ pub fn run(seed: u64, crash: Crash, node_variants: NodeVariants) -> CutShort {
         votes,
         elected,
         whole_at_the_end: newest
-            .is_some_and(|newest| marker_on_disk(&sim, at, newest) == Marker::Whole),
+            .is_some_and(|newest| marker_on_disk(&sim, at, newest) == Marker::Whole(None)),
         records,
     }
 }

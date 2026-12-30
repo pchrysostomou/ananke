@@ -403,6 +403,7 @@ fn is_store_family(name: &str) -> bool {
     name == "CURRENT"
         || name == "CURRENT.tmp"
         || name == crate::store::STORE_MARKER
+        || name == crate::store::MARKER_TMP
         || name == "install"
         || name.starts_with("MANIFEST-")
         || name.starts_with("snap-")

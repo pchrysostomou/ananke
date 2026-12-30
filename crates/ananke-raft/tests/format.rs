@@ -184,7 +184,7 @@ async fn build_store(env: &SimEnv, dir: &str) -> Arc<RaftStore<SimEnv>> {
         .await
         .unwrap();
     }
-    mark_store(env, Path::new(dir)).await.unwrap();
+    mark_store(env, Path::new(dir), None).await.unwrap();
     Arc::new(store)
 }
 
@@ -654,7 +654,7 @@ fn first_start_span() -> Duration {
         Box::pin(async move {
             let started = start(&env, DIR, StartOrder::Correct).await;
             assert!(matches!(started, Start::Opened { .. }), "the start opened");
-            mark_store(&env, Path::new(DIR)).await.unwrap();
+            mark_store(&env, Path::new(DIR), None).await.unwrap();
             env.fs()
                 .read_dir(Path::new(DIR))
                 .await
@@ -690,7 +690,7 @@ fn crash_in_first_start(
     let env = sim.env(node);
     env.clone().spawn("first start", async move {
         if let Start::Opened { .. } = start(&env, DIR, order).await {
-            mark_store(&env, Path::new(DIR)).await.unwrap();
+            mark_store(&env, Path::new(DIR), None).await.unwrap();
         }
     });
     sim.run_for(at);
@@ -1030,7 +1030,7 @@ fn heal_under_crash(order: StartOrder, targeted: bool, seeds: u64) -> (usize, us
                         .await
                         .is_ok()
                     {
-                        mark_store(&env, Path::new(DIR)).await.unwrap();
+                        mark_store(&env, Path::new(DIR), None).await.unwrap();
                     }
                     put_record(&env, DIR, bytes).await;
                 })
@@ -1486,7 +1486,7 @@ fn the_format_record_survives_the_engine_the_adoptions_and_the_sweeps() {
                 );
             }
             // The marker's writes.
-            mark_store(&env, Path::new(DIR)).await.unwrap();
+            mark_store(&env, Path::new(DIR), None).await.unwrap();
             ananke_raft::store::mark_store_lost(&env, Path::new(DIR), "a reason")
                 .await
                 .unwrap();

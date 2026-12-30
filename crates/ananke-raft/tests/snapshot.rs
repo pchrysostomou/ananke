@@ -1238,7 +1238,7 @@ async fn build_follower(env: &SimEnv) {
         };
         apply_command(&store, index, Some(&command)).await.unwrap();
     }
-    mark_store(env, Path::new("/follower")).await.unwrap();
+    mark_store(env, Path::new("/follower"), None).await.unwrap();
 }
 
 /// Opens `/follower` the way the server does — the adoption first, then the
@@ -1857,8 +1857,8 @@ fn a_marked_directory_without_a_valid_current_is_a_lost_store_never_a_fresh_one(
                     .any(|n| n.to_str() == Some(STORE_MARKER)),
                 "not marked before the first open completes"
             );
-            mark_store(&env, dir).await.unwrap();
-            mark_store(&env, dir).await.unwrap();
+            mark_store(&env, dir, None).await.unwrap();
+            mark_store(&env, dir, None).await.unwrap();
             assert!(
                 fs.read_dir(dir)
                     .await

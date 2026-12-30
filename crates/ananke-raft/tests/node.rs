@@ -1076,7 +1076,7 @@ fn a_marker_that_was_read_stays_after_a_loss_of_power() {
         let read = on_node(sim, node, |env| async move {
             marker(&env, Path::new(DIR)).await
         });
-        read.unwrap() == Marker::Whole
+        read.unwrap() == Marker::Whole(None)
     };
     let mut met = 0;
     for (seed, steps) in (0..8).flat_map(|seed| (1..24).map(move |steps| (seed, steps))) {
@@ -1086,13 +1086,13 @@ fn a_marker_that_was_read_stays_after_a_loss_of_power() {
         let env = sim.env(node);
         env.clone().spawn("marks", async move {
             env.fs().create_dir_all(Path::new(DIR)).await.unwrap();
-            mark_store(&env, Path::new(DIR)).await.unwrap();
+            mark_store(&env, Path::new(DIR), None).await.unwrap();
         });
         sim.run_steps(steps);
         sim.kill(node);
         sim.restart(node);
         let on_disk = sim.durable_contents(node, &marker_path(Path::new(DIR)));
-        if on_disk.is_none_or(|bytes| Marker::of(Some(&bytes)) != Marker::Whole)
+        if on_disk.is_none_or(|bytes| Marker::of(Some(&bytes)) != Marker::Whole(None))
             && whole(&mut sim, node)
         {
             met += 1;
@@ -1149,7 +1149,7 @@ fn a_server_that_loses_power_in_its_first_open_starts_for_the_first_time() {
             let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
             let on_disk = sim.durable_contents(node, &marker);
             assert!(
-                on_disk.is_some_and(|bytes| Marker::of(Some(&bytes)) == Marker::Whole)
+                on_disk.is_some_and(|bytes| Marker::of(Some(&bytes)) == Marker::Whole(None))
                     && after.iter().any(|record| leads(&record.event)),
                 "seed {seed}, {steps} steps: the server did not come up"
             );
