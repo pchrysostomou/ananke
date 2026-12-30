@@ -84,6 +84,7 @@ use crate::collection::{
 };
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::frame::decode;
+use crate::identity::Named;
 use crate::ids::{self, IdBlocks};
 use crate::inbox::{Inbox, Received};
 use crate::install::{self, SnapAnswer, SnapJob};
@@ -288,6 +289,8 @@ pub struct ServerConfig {
     /// Who the node is, where whoever starts it has read that from the node's disk ([`crate::identity`]).
     /// Such a node founds nothing: its first state was on the disk before it was a member, and an engine
     /// without one ends the start. Each engine that a re-seed makes is marked with the store's number.
+    /// Its packets have a head, and it knows the three by their names: `crate::identity::run` puts
+    /// these into `servers` and `listen` (D-308).
     /// `None` is a node that takes an empty engine for a new one, as every node did before D-306
     /// (ananke#43).
     // D-306
@@ -1194,7 +1197,7 @@ pub enum Local {
 pub struct ServerHost<E: Environment> {
     env: E,
     id: ServerId,
-    sock: Arc<<E::Net as Network>::Socket>,
+    sock: Arc<Named<E>>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     peer_lookup: Option<PeerLookup>,
     quiet: Option<Arc<Mutex<QuietRanges>>>,
@@ -3912,7 +3915,7 @@ pub struct Applied {
 struct ServerApplier<E: Environment> {
     env: E,
     id: ServerId,
-    sock: Arc<<E::Net as Network>::Socket>,
+    sock: Arc<Named<E>>,
     stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     replicas: Arc<Mutex<BTreeMap<RangeId, Arc<Mutex<Replica>>>>>,
     local: Queue<Local>,
@@ -5684,7 +5687,7 @@ impl Target {
 async fn meta_sender<E: Environment>(
     env: E,
     id: ServerId,
-    sock: Arc<<E::Net as Network>::Socket>,
+    sock: Arc<Named<E>>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     voters: Vec<ServerId>,
     jobs: Queue<MetaJob>,
@@ -6035,6 +6038,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // D-096: the bootstrap nodes host the system ranges.
     // D-109: a node that joins holds nothing.
     let named = bootstrap.contains(&id);
+    // D-308: what range 0's first state and its digest have of the address book. A node that knows
+    // who it is has the names of the three there, and no address.
+    let founders = identity
+        .as_ref()
+        .map_or_else(|| servers.clone(), crate::identity::Identity::founders);
     // `AnyFreshNodeBootstraps`: a node not named takes a fresh store for a bootstrap
     // anyway, with the address book for the voters it was not given (D-096).
     // PROPOSED(D-108): the instrument read from the range layer's set.
@@ -6088,9 +6096,17 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             .filter(|_| !range_variants.contains(RangeVariant::MetaReadAtEachApply)),
         ..engine
     };
-    let sock = env.net().bind(listen).await;
-    let sock = sock.map_err(|error| io::Error::new(error.kind(), NoAddress { listen, error }));
-    let sock = Arc::new(sock?);
+    // D-308: with an identity `listen` can be the node's name, and its place stands in the identity.
+    let place = identity.as_ref().map_or(listen, |identity| identity.listen);
+    let sock = env.net().bind(place).await;
+    let no_address = |error: io::Error| {
+        let listen = place;
+        io::Error::new(error.kind(), NoAddress { listen, error })
+    };
+    let sock = Arc::new(match &identity {
+        Some(identity) => Named::node(env.clone(), sock.map_err(no_address)?, identity.clone()),
+        None => Named::plain(env.clone(), sock.map_err(no_address)?),
+    });
     // The run's nonce (SHARD.md §5, Q17): drawn at every start from the node's own
     // generator, as a re-seed draws a store incarnation, and carried by every refill
     // this run sends, so that a grant to an earlier run is never adopted.
@@ -6261,7 +6277,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         // task is installing.
                         if installing.now()
                             && !node_variants.contains(NodeVariant::SilentWhileInstalling)
-                            && let Some(answer) = install::queued(id, range, &tagged.frame.message)
+                            && let Some(answer) =
+                                install::queued(id, range, &tagged.frame.message, sock.largest())
                         {
                             let _ = sock.send(from, answer).await;
                         }
@@ -6413,12 +6430,12 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 &placed,
                 &bootstrap_ranges,
                 &bootstrap,
-                &servers,
+                &founders,
                 variants,
                 node_variants,
                 range_variants,
                 &error,
-                identity.map(|identity| identity.store),
+                identity.as_ref().map(|identity| identity.node.store),
             )
             .await
             .map_err(failed)?;
@@ -6531,7 +6548,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // differ. A store that a re-seed made is not asked: it has none until range 0's stream is in.
     // D-299
     if let Some(digest) = &founded_with
-        && *digest != digest_of(&bootstrap, &servers, &bootstrap_ranges)
+        && *digest != digest_of(&bootstrap, &founders, &bootstrap_ranges)
     {
         env.trace(TraceEvent::RaftServerFailed {
             server,
@@ -6557,7 +6574,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     if bootstrapped_now {
         // D-211: no replica of a range that the node has left. An empty store discovers none, so
         // `hosted` is what configuration places here less those.
-        let (batch, descriptors) = initial_state(&bootstrap, &servers, &bootstrap_ranges, &hosted);
+        let (batch, descriptors) = initial_state(&bootstrap, &founders, &bootstrap_ranges, &hosted);
         let written = engine_of_node.write(batch, true).await;
         written.map_err(failed)?;
         bootstrap_meta = Some(descriptors);
@@ -6569,7 +6586,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // is the same record. Never said, the ranges would have no first descriptor in the trace.
     // D-306
     let made_before = (identity.is_some() && founded_with.is_some())
-        .then(|| initial_state(&bootstrap, &servers, &bootstrap_ranges, &hosted).1);
+        .then(|| initial_state(&bootstrap, &founders, &bootstrap_ranges, &hosted).1);
     // The same two facts read the other way: the node runs on an engine a re-seed
     // built, this start's or an earlier one's, so a replica it held before its loss is
     // one it cannot name, and every replica a placeholder's install creates here is
@@ -7017,7 +7034,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             ranges: range_variants,
         },
         cores,
-        Outbox::new(),
+        Outbox::with_frame_cap(sock.largest()),
         host,
     )
     .tracing_rounds(trace_rounds);
@@ -7662,7 +7679,7 @@ pub(crate) async fn split_tried<E: Environment>(
         placeholders: Arc::default(),
         env: env.clone(),
         id: by.id,
-        sock: Arc::new(sock),
+        sock: Arc::new(Named::plain(env.clone(), sock)),
         stores: Arc::new(Mutex::new([(parent, store.clone())].into())),
         replicas: Arc::default(),
         local: Queue::new(),
@@ -7715,7 +7732,7 @@ pub(crate) async fn split_tried<E: Environment>(
 pub(crate) async fn take_made<E: Environment>(
     env: E,
     store: Arc<RaftStore<E>>,
-    sock: Arc<<E::Net as Network>::Socket>,
+    sock: Arc<Named<E>>,
     table: Arc<Mutex<BTreeMap<RangeId, RangeDescriptor>>>,
     snaps: Queue<SnapJob>,
     (range, index): (RangeId, Index),
@@ -8042,7 +8059,7 @@ mod tests {
                     placeholders: Arc::default(),
                     env: env.clone(),
                     id,
-                    sock: Arc::new(sock),
+                    sock: Arc::new(Named::plain(env.clone(), sock)),
                     stores: Arc::default(),
                     replicas: Arc::default(),
                     local: Queue::new(),
@@ -8641,7 +8658,7 @@ mod tests {
             marks: Marks::default(),
             env: env.clone(),
             id: ServerId(1),
-            sock: Arc::new(sock),
+            sock: Arc::new(Named::plain(env.clone(), sock)),
             addrs: BTreeMap::new(),
             peer_lookup: None,
             quiet: None,
@@ -10791,7 +10808,7 @@ mod tests {
             marks: Marks::default(),
             env: env.clone(),
             id: ServerId(4),
-            sock: Arc::new(sock),
+            sock: Arc::new(Named::plain(env.clone(), sock)),
             addrs: BTreeMap::new(),
             peer_lookup: None,
             quiet: None,
@@ -11022,7 +11039,7 @@ mod tests {
             marks: Marks::default(),
             env: env.clone(),
             id: ServerId(1),
-            sock: Arc::new(sock),
+            sock: Arc::new(Named::plain(env.clone(), sock)),
             addrs: BTreeMap::new(),
             peer_lookup: None,
             quiet: None,
@@ -11538,7 +11555,7 @@ mod tests {
                     placeholders: Arc::default(),
                     env: env.clone(),
                     id: ServerId(1),
-                    sock: Arc::new(sock),
+                    sock: Arc::new(Named::plain(env.clone(), sock)),
                     stores: Arc::default(),
                     replicas: Arc::default(),
                     local: Queue::new(),
@@ -11909,7 +11926,7 @@ mod tests {
                     placeholders: Arc::default(),
                     env: env.clone(),
                     id,
-                    sock: Arc::new(sock),
+                    sock: Arc::new(Named::plain(env.clone(), sock)),
                     stores: stores.clone(),
                     replicas: Arc::default(),
                     local: Queue::new(),
@@ -13486,7 +13503,7 @@ mod tests {
                     meta_sender(
                         env.clone(),
                         NODE,
-                        Arc::new(sock),
+                        Arc::new(Named::plain(env.clone(), sock)),
                         addrs,
                         (1..=3).map(ServerId).collect(),
                         jobs.clone(),

@@ -128,7 +128,10 @@ pub(super) async fn server_over(
         last_begun: Arc::default(),
         env: env.clone(),
         id: ServerId(id),
-        sock: Arc::new(listening(env, id).await),
+        sock: Arc::new(crate::identity::Named::plain(
+            env.clone(),
+            listening(env, id).await,
+        )),
         stores: Arc::new(Mutex::new([(range, Arc::new(store))].into())),
         replicas: Arc::new(Mutex::new(
             [(range, Arc::new(Mutex::new(Replica::new())))].into(),

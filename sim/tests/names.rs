@@ -1,0 +1,173 @@
+//! Nodes that know each other by names, and packets that say which store they are for
+//! (`ananke_sim::names`; ananke#43). Each course runs with the right node and with a broken one, on the
+//! same seeds.
+// D-308
+
+use std::collections::BTreeSet;
+
+use ananke_env::TraceEvent;
+use ananke_raft::store::{KeyPrefix, PURPOSE_CONFIG, PURPOSE_META};
+use ananke_shard::identity::Variant;
+use ananke_shard::invariants::all_for_moves;
+use ananke_shard::range::RangeId;
+use ananke_sim::{names, raft, seeds, sweep};
+use bytes::Bytes;
+
+/// The most runs of each broken node, at any tier. The right node has a run on every seed.
+const BROKEN: u64 = 200;
+
+/// How many of the first `seeds` seeds fail `check`, and what the first of them says.
+fn failing(
+    seeds: u64,
+    check: impl Fn(u64) -> Result<(), String> + Sync + Send,
+) -> (usize, usize, String) {
+    let runs = sweep(seeds, check);
+    let all = runs.len();
+    let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
+    let first = failed.first().cloned().unwrap_or_default();
+    (failed.len(), all, first)
+}
+
+/// Two nodes exchange their addresses while a yes to a vote is under way. The node that it reaches is not
+/// the one that asked, and it has asked for the same term.
+#[test]
+fn a_yes_under_way_elects_nobody_else_when_two_nodes_exchange_addresses() {
+    let course = |seed, rules| {
+        let ran = names::exchanged(seed, rules);
+        assert!(ran.late > 0, "seed {seed}: a yes comes a second time");
+        ran
+    };
+    let (failed, all, first) = failing(seeds(), |seed| {
+        let ran = course(seed, Variant::Correct);
+        if let Some(why) = ran.two_leaders() {
+            return Err(format!("seed {seed}: {why}"));
+        }
+        if !ran.alone.is_empty() {
+            let led = &ran.alone;
+            return Err(format!(
+                "seed {seed}: node 2 leads with nobody else up: {led:?}"
+            ));
+        }
+        if ran.commit != BTreeSet::from([1, 2, 3]) {
+            let commit = &ran.commit;
+            return Err(format!(
+                "seed {seed}: not all three are found again: {commit:?}"
+            ));
+        }
+        Ok(())
+    });
+    assert_eq!(
+        failed, 0,
+        "the right node, {failed} of {all} seeds: {first}"
+    );
+    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
+        let ran = course(seed, Variant::NoReceiver);
+        if let Some(why) = ran.two_leaders() {
+            return Err(why);
+        }
+        // Node 2 asks for the first term, so the yes has to be one for that. Seed 17 is the one of these
+        // whose first leader led in a later term.
+        let before = &ran.before;
+        let later = before.values().all(|term| *term > 1);
+        assert!(
+            later,
+            "seed {seed}: one leader in each term, after {before:?}"
+        );
+        println!("seed {seed}: one leader in each term, after {before:?}");
+        Ok(())
+    });
+    println!("nobody asks for whom a packet is: two leaders on {caught} of {all} seeds: {first}");
+    let most = caught * 10 >= all * 9;
+    assert!(
+        most,
+        "the broken node has two leaders in one term on {caught} of {all} seeds"
+    );
+}
+
+/// Range 0 begins with the same bytes at each founding and at each re-seed, whatever addresses a file has.
+#[test]
+fn the_first_state_has_no_address_of_a_file() {
+    // A re-seed by the right node is no founding. It draws the `incarnation` of each replica, which is a
+    // number (D-042). And it leaves out what the replica's stream brings: each range's configuration, and
+    // the descriptor of a users' range. Nothing else may differ, and what is there has to be the same.
+    let own = |key: &Bytes, is_there: bool| {
+        let range = u64::from_be_bytes(key[8..16].try_into().expect("a tenant and a table"));
+        let prefix = KeyPrefix::group(range);
+        let config = prefix.key(PURPOSE_CONFIG, b"config");
+        let descriptor = !RangeId(range).is_system() && *key == prefix.descriptor_key();
+        *key == prefix.key(PURPOSE_META, b"incarnation")
+            || !is_there && (*key == config || descriptor)
+    };
+    // The keys whose values a founding by the other file has otherwise, and a re-seed by it.
+    let differing = |seed, rules| {
+        let ran = names::first_states(seed, rules);
+        let [one, other] = &ran.founded;
+        assert!(!one.is_empty(), "seed {seed}: a founding leaves a state");
+        assert_eq!(one.len(), other.len(), "seed {seed}: the keys of both");
+        let [founding, mut again] = [other, &ran.again].map(|than| {
+            let differs = one
+                .iter()
+                .filter(|(key, value)| than.get(*key) != Some(*value));
+            differs.map(|(key, _)| key.clone()).collect::<Vec<_>>()
+        });
+        again.retain(|key| !own(key, ran.again.contains_key(key)));
+        [founding, again]
+    };
+    let (failed, all, first) = failing(seeds(), |seed| {
+        let [founding, again] = differing(seed, Variant::Correct);
+        if founding.is_empty() && again.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "seed {seed}: a founding differs in {founding:?}, a re-seed in {again:?}"
+        ))
+    });
+    assert_eq!(
+        failed, 0,
+        "the right node, {failed} of {all} seeds: {first}"
+    );
+    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
+        let [founding, again] = differing(seed, Variant::AddressInTheFirstState);
+        if founding.is_empty() || again.is_empty() {
+            return Ok(());
+        }
+        Err(format!("in {founding:?}, and at a re-seed in {again:?}"))
+    });
+    println!("a file's addresses in the first state: on {caught} of {all} seeds {first}");
+    assert_eq!(caught, all, "the broken node shows its addresses");
+}
+
+/// An answer counts by the name of who gives it, where the question was asked of a name.
+#[test]
+fn a_collection_and_a_lookup_end_where_nodes_have_names() {
+    let (failed, all, first) = failing(seeds(), |seed| {
+        let ran = names::to_the_end(seed, Variant::Correct);
+        if ran.collected.is_none() || ran.looked_up.is_none() {
+            let (one, other) = (ran.collected, ran.looked_up);
+            return Err(format!(
+                "seed {seed}: collected {one:?}, looked up {other:?}"
+            ));
+        }
+        // Whoever reads the messages of a run by `messages_of` has to find them behind the heads.
+        let read = ran.records.iter().any(|record| match &record.event {
+            TraceEvent::MessageSent { payload, .. } => !raft::messages_of(payload).is_empty(),
+            _ => false,
+        });
+        if !read {
+            return Err(format!("seed {seed}: no packet has a message"));
+        }
+        all_for_moves(&ran.records).map_err(|why| format!("seed {seed}: {why}"))
+    });
+    assert_eq!(
+        failed, 0,
+        "the right node, {failed} of {all} seeds: {first}"
+    );
+    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
+        let ran = names::to_the_end(seed, Variant::RealAddressAsFrom);
+        let ended = (ran.collected, ran.looked_up);
+        assert_eq!(ended, (None, None), "seed {seed}: the broken node ends one");
+        Err("neither ends".to_owned())
+    });
+    println!("a sender by its address: on {caught} of {all} seeds {first}");
+    assert_eq!(caught, all, "the broken node ends neither");
+}

@@ -47,7 +47,9 @@ use ananke_shard::{UNFINISHED_RESEED, generation_dir, generation_of};
 
 use crate::identity::{found, process, store};
 use crate::ranges::{DIR, FIRST_RANGE, HOSTED, RANGES};
-use crate::reseed::{BEFORE, DOWN, GONE, SERVERS, VICTIM, config, server_config, spawn, writer};
+use crate::reseed::{
+    BEFORE, DOWN, GONE, SERVERS, VICTIM, config, named_writer, server_config, spawn, writer,
+};
 
 /// How long the three servers run after the victim's start: longer than the re-seed and the
 /// streams that fill its replicas take.
@@ -303,7 +305,12 @@ pub fn run_as(
         let env = sim.env(client);
         let inner = env.clone();
         let committed = committed.clone();
-        env.spawn("client", writer(inner, i + 1, FIRST_RANGE + i, committed));
+        if identity.is_some() {
+            let writes = named_writer(inner, i + 1, FIRST_RANGE + i, committed);
+            env.spawn("client", writes);
+        } else {
+            env.spawn("client", writer(inner, i + 1, FIRST_RANGE + i, committed));
+        }
     }
     sim.run_for(BEFORE);
     let at = nodes[VICTIM as usize - 1];

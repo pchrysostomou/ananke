@@ -39,11 +39,13 @@ const ENDS: usize = 8 + 8;
 /// The bytes of the packet around an answer: a
 /// [`RangedResponse`](crate::client::RangedResponse) that carries a value.
 const ENVELOPE: usize = 32;
+/// The largest packet that a node sends, whether it knows who it is (D-308) or not.
+const LARGEST: usize = MAX_FRAME_LEN - crate::identity::head::HEAD_LEN;
 
 /// How many replicas one answer can name: as many as fit in the largest frame that a socket
 /// takes. SHARD.md §4's ten thousand ranges need 250 kB of its 16 MiB, and 410 kB if every one of
 /// them changes a voter.
-pub const MOST_REPLICAS: usize = (MAX_FRAME_LEN - ENVELOPE - HEADER) / RECORD;
+pub const MOST_REPLICAS: usize = (LARGEST - ENVELOPE - HEADER) / RECORD;
 
 /// The node's one flag.
 const RESEEDED: u8 = 1;
@@ -218,7 +220,7 @@ impl NodeSummary {
     pub fn encode(&self) -> Option<Bytes> {
         let swaps = self.replicas.iter().filter(|said| said.swaps.is_some());
         let length = HEADER + RECORD * self.replicas.len() + ENDS * swaps.count();
-        if length > MAX_FRAME_LEN - ENVELOPE {
+        if length > LARGEST - ENVELOPE {
             return None;
         }
         let count = u32::try_from(self.replicas.len()).expect("a frame's replicas fit u32");
@@ -495,7 +497,7 @@ mod tests {
             RangedResponse { range, response }.encode()
         };
         let most = packet(MOST_REPLICAS);
-        assert!(most.len() <= MAX_FRAME_LEN && most.len() + RECORD > MAX_FRAME_LEN);
+        assert!(most.len() <= LARGEST && most.len() + RECORD > LARGEST);
         let answered = RangedResponse::decode(most).unwrap().response.reply;
         let Reply::Outcome(Outcome::Value(Some(value))) = answered else {
             panic!("no value");

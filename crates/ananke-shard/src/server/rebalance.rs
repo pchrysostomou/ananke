@@ -55,9 +55,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::{
-    Clock, Either, Environment, Instant, Network, RebalancePhase, Socket, TraceEvent, race,
-};
+use ananke_env::{Clock, Either, Environment, Instant, RebalancePhase, Socket, TraceEvent, race};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::queue::Queue;
@@ -429,7 +427,7 @@ impl Tables {
 pub(super) struct Rebalancer<E: Environment> {
     env: E,
     id: ServerId,
-    sock: Arc<<E::Net as Network>::Socket>,
+    sock: Arc<crate::identity::Named<E>>,
     stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     descriptors: Arc<Mutex<BTreeMap<RangeId, RangeDescriptor>>>,
     office: Office,
@@ -847,6 +845,7 @@ impl<E: Environment> Rebalancer<E> {
 
 #[cfg(test)]
 mod tests {
+    use ananke_env::Network;
     use std::collections::BTreeSet;
 
     use std::path::PathBuf;
@@ -1186,7 +1185,10 @@ mod tests {
         let mut task = Rebalancer {
             env: env.clone(),
             id: ServerId(1),
-            sock: Arc::new(env.net().bind(listen).await.expect("a socket")),
+            sock: Arc::new(crate::identity::Named::plain(
+                env.clone(),
+                env.net().bind(listen).await.expect("a socket"),
+            )),
             stores: Arc::default(),
             descriptors: Arc::default(),
             office: office.clone(),
