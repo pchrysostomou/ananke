@@ -12,6 +12,7 @@ use ananke_raft::store::Marker;
 
 use super::collection_tests::{at, servers};
 use super::*;
+use crate::identity::Identity as NodeIdentity;
 use crate::open_splits::{OpenSplit, record_into, record_key};
 
 const DIR: &str = "/n";
@@ -36,7 +37,12 @@ fn engine() -> EngineConfig {
 }
 
 /// Starts node 1. The error with which its `run` returns goes where this says.
-fn starts(sim: &Sim, node: NodeId, variants: Variants) -> Arc<Mutex<Option<String>>> {
+fn starts(
+    sim: &Sim,
+    node: NodeId,
+    variants: Variants,
+    identity: Option<NodeIdentity>,
+) -> Arc<Mutex<Option<String>>> {
     let span = |id, start: &'static [u8], end: &'static [u8]| Range {
         id,
         start: Bytes::from_static(start),
@@ -65,7 +71,7 @@ fn starts(sim: &Sim, node: NodeId, variants: Variants) -> Arc<Mutex<Option<Strin
         range_variants: RangeVariants::correct(),
         rebalance: None,
         trace_rounds: false,
-        identity: None,
+        identity,
     };
     let ended: Arc<Mutex<Option<String>>> = Arc::default();
     let (env, told) = (sim.env(node), ended.clone());
@@ -91,6 +97,8 @@ struct Course {
     traced: Vec<String>,
     /// Why it gave up its engine, if it did.
     gave_up: Option<String>,
+    /// Whether it wrote the first state of its cluster.
+    founded: bool,
     held: Held,
     /// Whether it had restated all that it holds. What it still reads then is its lease.
     restated: bool,
@@ -99,12 +107,24 @@ struct Course {
 /// One start. With `refuse` the disk refuses the operation behind so many others, unless the start has
 /// come to its end before that.
 fn one_start(sim: &mut Sim, node: NodeId, variants: Variants, refuse: Option<u64>) -> Course {
+    one_start_as(sim, node, variants, refuse, None)
+}
+
+/// [`one_start`], where `identity` says who the node is, if it knows.
+// D-306
+fn one_start_as(
+    sim: &mut Sim,
+    node: NodeId,
+    variants: Variants,
+    refuse: Option<u64>,
+    identity: Option<NodeIdentity>,
+) -> Course {
     let begin = sim.trace_len();
     if let Some(skip) = refuse {
         let kind = KINDS[skip as usize % KINDS.len()];
         sim.env(node).fs().refuse_after(skip, kind);
     }
-    let error = starts(sim, node, variants);
+    let error = starts(sim, node, variants, identity);
     let mut from = begin;
     let mut restated = false;
     while !restated && error.lock().expect("the error").is_none() {
@@ -123,10 +143,12 @@ fn one_start(sim: &mut Sim, node: NodeId, variants: Variants, refuse: Option<u64
     }
     let ended = error.lock().expect("the error").clone();
     let (mut traced, mut gave_up, mut held) = (Vec::new(), None, Held::new());
+    let mut founded = false;
     for record in sim.trace_from(begin) {
         match record.event {
             TraceEvent::RaftServerFailed { reason, .. } => traced.push(reason),
             TraceEvent::RaftRefused { reason, .. } => gave_up = Some(reason),
+            TraceEvent::MetaApplied { index: 0, .. } => founded = true,
             TraceEvent::RaftRecovered {
                 range,
                 term,
@@ -145,6 +167,7 @@ fn one_start(sim: &mut Sim, node: NodeId, variants: Variants, refuse: Option<u64
         ended,
         traced,
         gave_up,
+        founded,
         held,
         restated,
     }
@@ -417,6 +440,36 @@ fn an_error_of_the_disk_at_a_nodes_first_start_costs_the_start_and_the_next_foun
     assert!(refused.iter().any(of_a_log), "{refused:?}");
     assert!(!given_up.is_empty(), "{refused:?}");
     assert!(went_on.is_empty(), "{went_on:?}");
+}
+
+/// A node that knows who it is had its first state before it was a member (ananke#43), so an engine that
+/// has none has lost it. Its start ends, says so, and writes none, however often it is tried. The node
+/// that does not know who it is founds on the same engine, as every node did before D-306, and on what
+/// that one has written both of them run with every range.
+// D-306
+#[test]
+fn a_node_that_knows_who_it_is_founds_nothing_where_its_first_state_is_gone() {
+    let mut sim = Sim::new(SimConfig::new(30_601));
+    let node = sim.add_node();
+    let who = Some(NodeIdentity { store: 7 });
+    for start in 1..=2 {
+        let known = one_start_as(&mut sim, node, Variants::correct(), None, who);
+        let why = NoFirstState.to_string();
+        assert_eq!(known.ended, Some(why.clone()), "start {start}: {known:?}");
+        assert_eq!((known.traced, known.founded), (vec![why], false));
+        stop(&mut sim, node, start == 1);
+    }
+    // Nothing of a first state came onto the disk: this one still finds a fresh engine.
+    let unknown = one_start(&mut sim, node, Variants::correct(), None);
+    assert_eq!((unknown.ended, unknown.founded), (None, true));
+    let ranges: Vec<u64> = unknown.held.keys().copied().collect();
+    assert_eq!(ranges, [0, 1, 2, 3]);
+    for identity in [who, None] {
+        stop(&mut sim, node, false);
+        let next = one_start_as(&mut sim, node, Variants::correct(), None, identity);
+        assert_eq!((next.ended, next.founded), (None, false), "{identity:?}");
+        assert_eq!(next.held, unknown.held, "{identity:?}");
+    }
 }
 
 /// A record of a range that is none ends the start as an error of the disk does: with its reason in the
