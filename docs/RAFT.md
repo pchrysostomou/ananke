@@ -1168,6 +1168,9 @@ core, and a placeholder's on a node whose engine a re-seed built, for the engine
 may have held a replica of that range. A placeholder on any other node carries the refused
 mark and not this one.
 
+A server of a node that knows who it is (SHARD.md §2) is made only once the node is a member. So a node on
+an empty disk runs no server at all: it votes for nobody, and waits for an operator (D-306, D-309).
+
 **A server keeps its id only as long as its disk.** The fence, and D-035 before it, rest
 on one fact: under one server id a group meets one store that can vote, the first, and
 every later one says that it is a later one. A server that starts on an empty disk under an

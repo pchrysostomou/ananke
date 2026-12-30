@@ -1219,6 +1219,63 @@ fn a_reseed_that_was_cut_off_is_no_engine_that_is_gone() {
     );
 }
 
+/// What a node that has lost its store gets later is silent, whatever the directory of its engine is
+/// called (ananke#457). The engine that the re-seed built stands in the configured directory from the
+/// node's second start on, and the right half that its lost store held comes to it only then. The right
+/// node has it in `NODE` that the engine was built after a loss, and states the replica quarantined. The
+/// pair goes by the directory's name, as every node did before D-309, and gives the replica a vote.
+// D-309
+#[test]
+fn an_engine_built_after_a_loss_is_one_in_the_configured_directory_too() {
+    let runs = sweep(HIGH_RATE_SHARE, |seed| {
+        [Rules::Correct, Rules::RebuiltByName].map(|rules| {
+            let report = reseed::run_moved_after_reseed(seed, rules);
+            if let Some(why) = &report.unbuilt {
+                return Err(format!("seed {seed}: the shape was not reached: {why}"));
+            }
+            // The start on what was moved finds an engine in the configured directory, whole and with
+            // its own number, and the newest: it is no re-seed. The one before it was.
+            let records = report.records.iter().enumerate();
+            let starts = records.filter_map(|(at, record)| match &record.event {
+                TraceEvent::NodeIs { node, does, .. } if *node == report.x => Some((at, *does)),
+                _ => None,
+            });
+            let starts: Vec<(usize, &str)> = starts.collect();
+            let [.., (_, "runs and re-seeds"), (second, "runs")] = starts[..] else {
+                return Err(format!(
+                    "seed {seed}: the shape was not reached: the starts of node {} were {starts:?}",
+                    report.x
+                ));
+            };
+            let (_, right) = report.split.expect("a shape that is reached has a split");
+            let installed = report.installed_after_refusal(right).map(|(at, ..)| at);
+            let Some(at) = installed.filter(|at| second < *at) else {
+                return Err(format!(
+                    "seed {seed}: the right half {right} did not come back after the second \
+                     start: {second}, {installed:?}"
+                ));
+            };
+            let granted = report.granted_after(right, at);
+            if !report.quarantined_after(right, at) || granted > 0 {
+                return Err(format!(
+                    "seed {seed}: node {} runs on an engine that was built after a loss, and the \
+                     right half {right} that came to it is not silent ({granted} votes)",
+                    report.x
+                ));
+            }
+            report.sound()
+        })
+    });
+    let right: Vec<Result<(), String>> = runs.iter().map(|[right, _]| right.clone()).collect();
+    verdict(&right).expect("what comes to a node after its loss is silent, on every seed");
+    for (seed, [_, broken]) in runs.iter().enumerate() {
+        let why = broken
+            .as_ref()
+            .expect_err("the pair is caught on every seed");
+        assert!(why.contains("is not silent"), "seed {seed}: {why}");
+    }
+}
+
 /// The pairs: a start that opens the newest directory whatever its marker says, and the node
 /// before D-212, which neither marks the end of a re-seed nor asks for it. Both open what the
 /// crash left. The replicas without a mark are what fails the run, and the vote that such a

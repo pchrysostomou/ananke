@@ -555,8 +555,14 @@ impl Cluster {
     pub(crate) fn decode_ranged(self, bytes: Bytes) -> Option<(Option<u64>, Response)> {
         match self {
             Self::OneGroup => Response::decode(bytes).ok().map(|r| (None, r)),
+            // D-309: a node without a place in a cluster has done nothing, and that is no result. The client
+            // waits as for a lost packet, and asks another node.
             Self::Node => RangedResponse::decode(bytes)
                 .ok()
+                .filter(|r| {
+                    let nowhere = Outcome::Refused(SplitRefusal::NoMemberYet);
+                    r.response.reply != Reply::Outcome(nowhere)
+                })
                 .map(|r| (Some(r.range.get()), r.response)),
         }
     }
@@ -11219,7 +11225,7 @@ const LOOKUP_SEQ_BASE: u64 = 1 << 40;
 async fn route_on<E: Environment>(
     cluster: Cluster,
     env: &E,
-    sock: &<E::Net as Network>::Socket,
+    sock: &impl Socket,
     cache: &mut Cache,
     seq: &mut u64,
     process: u64,
@@ -11259,7 +11265,7 @@ async fn route_on<E: Environment>(
 #[allow(clippy::too_many_arguments)]
 async fn lookup_through<E: Environment>(
     env: &E,
-    sock: &<E::Net as Network>::Socket,
+    sock: &impl Socket,
     cache: &mut Cache,
     seq: &mut u64,
     process: u64,
@@ -11313,7 +11319,7 @@ async fn lookup_through<E: Environment>(
 #[allow(clippy::too_many_arguments)]
 async fn ask<E: Environment>(
     env: &E,
-    sock: &<E::Net as Network>::Socket,
+    sock: &impl Socket,
     cache: &mut Cache,
     seq: &mut u64,
     process: u64,
@@ -11660,7 +11666,7 @@ fn counts_as_found(reply: &Reply, attributed: bool, met: bool, range: u64, as_bu
 async fn wait_out<E: Environment>(
     cluster: Cluster,
     env: &E,
-    sock: &<E::Net as Network>::Socket,
+    sock: &impl Socket,
     (process, seq): (u64, u64),
     (target, range): (u64, u64),
     deadline: Instant,
@@ -11766,6 +11772,33 @@ pub(crate) async fn client_with<E: Environment>(
     let Ok(sock) = env.net().bind(client_addr(n)).await else {
         return;
     };
+    let all = (n, servers);
+    client_at(
+        cluster,
+        (env, sock),
+        all,
+        stats,
+        range_variants,
+        keys,
+        cache,
+        script,
+    )
+    .await;
+}
+
+/// [`client_with`] at a socket that is bound already: one with heads, where the nodes know who they are.
+// D-309
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn client_at<E: Environment, S: Socket>(
+    cluster: Cluster,
+    (env, sock): (E, S),
+    (n, servers): (u64, u64),
+    stats: SharedStats,
+    range_variants: RangeVariants,
+    keys: ClientKeys,
+    cache: Cache,
+    script: Option<Script>,
+) {
     let mut script = script.map(|mut script| {
         script.reverse();
         script

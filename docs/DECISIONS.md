@@ -54515,4 +54515,66 @@ outside a node and does not know the names.
 
 ---
 
-_Next entry: D-309. Add one before implementing anything not covered above._
+## D-309 — Three nodes found a cluster once, over the wire, and a node on an empty disk waits and founds nothing
+
+**Decided 2026-12-30** as the next part of step 9 of the program that runs real nodes (D-292), for #43 (SHARD.md §2).
+
+**Question.** A start that goes by `NODE` waits on an empty disk (D-306). Somebody has to say when a cluster begins, and
+the three disks have to agree on it once, whatever is lost, late or doubled, however many machines run as one of them.
+
+**Decided.** Six writes (`identity/founding.rs`, W1 to W4'). *First* is the smallest of the three.
+- An operator's `init` goes to first alone. First asks the two others, and takes the order only where both answer and
+  neither is a member. It draws the cluster's number and its own store. Each other one joins with its own store.
+- First writes *the list*, the stores of all three, once for each cluster, and tells nobody before. The others make
+  their engines and write the list after it. First is a member only when both have said that they have this same list,
+  and the others when a member has it. From then on a node votes, holds ranges and answers clients.
+- Without the list one of the others may go to another founding, with a new store. With it, it leaves only on the word
+  of a first node that the cluster is given up. First says that of what its own disk drew, and of any other cluster only
+  once a person has said it (`--give-up`). A member never leaves.
+- A `NODE` of another node, or of another `[cluster]` than the file has, is written by a new founding alone. With the
+  list it is held like any other, also where the file names another three now. Without one it is as good as blank to the
+  others, so an order is taken once the files are right.
+- A node that waits hears an operator, and the identity's own packets. A client is told that nothing was done. A node
+  beyond the three founds with nobody, whatever a wrong address brings it.
+
+**What the design did not have.**
+- *`Found` is said again until the list is written.* First said it once, and a blank node asks nobody by itself. So one
+  lost packet stopped the founding until a second `init`, on 8 of 20 seeds (run 52769443269).
+- *The list goes over the wire only where the engine is whole too*, so a node that tells its list has both.
+- *First makes its engine at the start that finds the list and none*, since it writes the list first. Without this the
+  founding stops there on every seed (`ListAlone`).
+- *A node that was cut off behind its engine makes no second one.* `Disk::make_engine` refuses that at each start.
+
+**Shown.**
+- *The model,* each scene tried whole, up to 174,746 worlds: a lost disk, late and old answers, a second `init`, five
+  machines for the three numbers, a corrected `[cluster]`, also with another three, two machines with each other's
+  number, and two such things at once. No two clusters with two living members, no disk of a cluster that has a member
+  in another one, and a way on from each state. Tried once besides, up to 1,710,151 worlds and without a fault: files
+  put back, two machines for a number beside a corrected file or a lost disk, and right words (run 52807715580).
+- *Over the wire* (`sim/founding.rs`), with a tenth of the packets lost, a tenth doubled and each up to 1.5 s late: a
+  second `init`, a crash, one behind each of the twelve writes, a lost disk, a corrected `[cluster]`, corrected numbers,
+  and a second machine as node 1, or as node 1 and as node 2. Green on every seed, also at 1,000 (run 52805981468).
+- *Broken nodes.* On 200 seeds each, `ListAlone` and `MemberFirst` are caught on all, `LeavesWithTheList` on 81 and
+  `MemberBeforeAllHaveTheList` on 20. Each rule has a planted fault that is red at its own words (runs 52765882382,
+  52772148251, 52806003240, 52810780910).
+- *An empty disk* at a node of the three and at one beyond them, while the cluster runs (`sim/disks.rs`, same run). The
+  right node waits and takes no step in any range, and the sweep's checks hold. Today's node loses an acknowledged write
+  on 199 and on 93 of 200 seeds. `BlankFounds`, for which a blank disk is a new node's, is caught on all.
+- The digests of the 185 families are what they were (run 52790426308). The night's seven rows are weighed at 1,000
+  seeds, with the broken nodes on all and on 200 (runs 52794613650, 52794636816, 52796930214, 52796956448).
+
+**Not shown, and not so.**
+- *A wrong word.* `--give-up` says that the disk of a first node is gone for good. If that node lives, the others leave
+  it, but for its members (SHARD.md §2, #502). With one number doubled, on 176 of 1,000 seeds, there were no two
+  clusters with two living members each. With two doubled the rules allow it, though 130 seeds did not show it (run
+  52782715642).
+- *Two rare states have no way on by an order.* Two disks hold the lists of two foundings of other first nodes, and an
+  order gives up one. Or a node became a member after its answer to the order (7 and 6 worlds of run 52807715580). Such
+  a cluster can have served, so a person looks at its other nodes first, as SHARD.md §2 says.
+- Nothing sets an identity yet but tests. The program, and `replace` for a lost disk, come with later pieces.
+
+**Turned down.** A founding at the first start, without a word: no disk says whether it is new or not mounted.
+
+---
+
+_Next entry: D-310. Add one before implementing anything not covered above._

@@ -1,7 +1,7 @@
 //! Simulator unit tests. Scenario-level determinism is covered in `tests/sim_env.rs`.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -3218,6 +3218,48 @@ fn two_disks() -> (Sim, NodeId, NodeId) {
     sim.crash(one);
     sim.crash(two);
     (sim, one, two)
+}
+
+/// A directory to which a person gives the name of another one has all of it from then on: what is on
+/// it is there, also deeper down, nothing of the other one is, and its own name is free.
+// D-309
+#[test]
+fn a_directory_that_is_moved_on_a_disk_has_all_of_the_other_ones_name() {
+    let mut sim = Sim::new(SimConfig::new(7));
+    let node = sim.add_node();
+    let new = [("/d-g1/a", "new"), ("/d-g1/far/in/c", "new")];
+    let old = [("/d/a", "old"), ("/d/in/b", "old"), ("/d-g10/a", "old")];
+    for (path, bytes) in old.into_iter().chain(new) {
+        keeps(&mut sim, node, path, bytes.as_bytes(), 0);
+    }
+    sim.crash(node);
+    let mut disk = sim.take_disk(node);
+    disk.move_dir(Path::new("/d-g1"), Path::new("/d"));
+    sim.put_disk(node, disk);
+    for (path, bytes) in [
+        ("/d/a", Some("new")),
+        ("/d/far/in/c", Some("new")),
+        ("/d/in/b", None),
+        ("/d-g1/a", None),
+        ("/d-g10/a", Some("old")),
+    ] {
+        let there = sim.durable_contents(node, Path::new(path));
+        assert_eq!(there, bytes.map(|b| b.as_bytes().to_vec()), "{path}");
+    }
+    let listed: Log<Vec<PathBuf>> = log();
+    let (env, log) = (sim.env(node), listed.clone());
+    env.clone().spawn("next", async move {
+        for dir in ["/", "/d", "/d/far", "/d/far/in"] {
+            let names = env.fs().read_dir(Path::new(dir)).await;
+            log.lock().unwrap().push(names.expect("it is there"));
+        }
+        let gone = env.fs().read_dir(Path::new("/d-g1")).await;
+        assert_eq!(gone.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    });
+    sim.run_for(ms(1));
+    let names = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(PathBuf::from).collect() };
+    let expected = [&["d", "d-g10"][..], &["a", "far"], &["in"], &["c"]].map(names);
+    assert_eq!(*listed.lock().unwrap(), expected);
 }
 
 /// A disk that goes into a node is all that the node has: nothing of the one before is left, and

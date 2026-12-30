@@ -4,9 +4,10 @@
 
 use std::io;
 
-use ananke_env::{Environment, Rng};
+use ananke_env::{Environment, Network, Rng};
 use ananke_shard::identity::{
-    self, Began, Configured, Disk, Identity, NodeFile, Peer, Run, Standing, State, Variant,
+    self, Began, Configured, Disk, Identity, Named, NodeFile, Peer, Run, Standing, State, Variant,
+    Wire,
 };
 use ananke_shard::server::{self, Range, ServerConfig, initial_state};
 
@@ -41,6 +42,7 @@ pub fn member(config: &ServerConfig) -> NodeFile {
         count: 1,
         run: Run::default(),
         standing: Standing::Member,
+        rebuilt: false,
         founding: FOUNDING,
         peers: three
             .map(|(id, at)| (id.0, peer(at.to_string(), id.0)))
@@ -95,10 +97,48 @@ pub async fn process<E: Environment>(env: E, config: ServerConfig, variant: Vari
     let is = Configured {
         node: config.id.0,
         founding: FOUNDING,
+        three: [1, 2, 3],
     };
     let random = u32::try_from(env.rng().below(1 << 32)).unwrap_or_default();
     let mut state = State::new(is, random, variant);
     let began = disk(env.clone(), &config, variant).begin(&mut state).await;
+    // An error of either is in the trace.
+    let _ = match (began, state.node().cloned()) {
+        (Began::Runs(Some(_)), Some(node)) => identity::run(env, config, node, variant).await,
+        (Began::Runs(_), _) => server::run(env, config).await,
+        _ => Ok(()),
+    };
+}
+
+/// [`process`] of a node that hears the others and its operator while it waits, so three of them can
+/// found a cluster. Its file's `[cluster]` has the digest `founding`. What it hears before its server has
+/// the address again is lost.
+// D-309
+pub async fn founder<E: Environment>(
+    env: E,
+    config: ServerConfig,
+    founding: u32,
+    variant: Variant,
+) {
+    let is = Configured {
+        node: config.id.0,
+        founding,
+        three: [1, 2, 3],
+    };
+    let blank = Wire::<E>::blank(is.node, founding);
+    let (Ok(who), Ok(sock)) = (
+        Identity::new(&config, blank, variant),
+        env.net().bind(config.listen).await,
+    ) else {
+        return;
+    };
+    let sock = Named::node(env.clone(), sock, who.clone());
+    let random = u32::try_from(env.rng().below(1 << 32)).unwrap_or_default();
+    let mut state = State::new(is, random, variant);
+    let disk = disk(env.clone(), &config, variant);
+    let mut wire = Wire::new(env.clone(), &sock, who);
+    let began = disk.begin_at(&mut state, &mut wire).await;
+    drop(sock);
     // An error of either is in the trace.
     let _ = match (began, state.node().cloned()) {
         (Began::Runs(Some(_)), Some(node)) => identity::run(env, config, node, variant).await,

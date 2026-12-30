@@ -889,6 +889,28 @@ pub enum TraceEvent {
         /// How often the store was started, with this start.
         run: u64,
     },
+    /// A node that waits has taken an operator's order (ananke#43).
+    // D-309
+    NodeOrdered {
+        /// The node.
+        node: u64,
+        /// The order.
+        order: &'static str,
+        /// The founding that the operator gives up with it, 0 for none.
+        gives_up: u64,
+    },
+    /// What a node has told who gave it the last order, each time that this is something new.
+    // D-309
+    NodeTold {
+        /// The node.
+        node: u64,
+        /// What the order comes to.
+        told: &'static str,
+        /// The node that it is about, or that the founding waits for. 0 is none.
+        about: u64,
+        /// The cluster that it is about, or the other node that the founding waits for. 0 is none.
+        cluster: u64,
+    },
     /// A node has taken the first packet of another store since its start (ananke#43).
     // D-308
     NodeHears {
@@ -930,6 +952,9 @@ pub enum TraceEvent {
         run: u64,
         /// Whether it is a member, or what order it is carrying out.
         state: &'static str,
+        /// Whether its engine was built after a loss.
+        // D-309
+        rebuilt: bool,
         /// The nodes that it knows, itself too, in order.
         known: Vec<u64>,
         /// For each of them, how many stores its number has had.

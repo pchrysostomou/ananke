@@ -21,14 +21,18 @@
 
 pub mod disk;
 pub mod file;
+pub mod founding;
 pub mod head;
 pub mod named;
 pub mod step;
+pub mod wire;
 
 pub use disk::{Began, Disk};
 pub use file::{NodeFile, Order, Peer, Run, Standing};
+pub use founding::{Asked, Here, Packet, To, Told};
 pub use named::Named;
 pub use step::{Action, Configured, End, Event, Failure, State};
+pub use wire::Wire;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -159,6 +163,23 @@ pub enum Variant {
     /// Known-buggy: a re-seed that was cut off before its engine was marked counts as an engine
     /// that is gone.
     NoMarkerIsGone,
+    /// Known-buggy: only the name of its directory says whether an engine was built after a loss, as
+    /// before D-309.
+    // D-309
+    RebuiltByName,
+    /// Known-buggy: the first of the three is a member as soon as it has the list, and asks nobody
+    /// whether the others have it.
+    // D-309
+    MemberBeforeAllHaveTheList,
+    /// Known-buggy: one of the others leaves a founding for any other one, also with the list.
+    // D-309
+    LeavesWithTheList,
+    /// Known-buggy: `NODE` says `member` before the engine is there.
+    // D-309
+    MemberFirst,
+    /// Known-buggy: a start that finds the list and no engine makes none, and the founding stops.
+    // D-309
+    ListAlone,
     /// Known-buggy: a packet names no store that it is for, and nobody looks. So a yes to a vote counts
     /// for whoever has the address by then.
     // D-308

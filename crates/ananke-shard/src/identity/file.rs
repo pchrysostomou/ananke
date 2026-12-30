@@ -8,6 +8,7 @@
 //! count 2
 //! run 17 9c0d11e2
 //! state member
+//! rebuilt no
 //! founding 1a2b3c4d
 //! peer 1 count 1 store 77e0a1b2c3d4e5f6 run 40 03fa77b1 at 10.0.0.1:7101
 //! gave-up 81c0de5511aa9f02
@@ -126,6 +127,10 @@ pub struct NodeFile {
     pub run: Run,
     /// Whether it is a member.
     pub standing: Standing,
+    /// Whether the engine in use was built after a loss. What the lost one had promised is in none of
+    /// its replicas then, so each one that it has or gets is silent until the loss is settled (D-035).
+    // D-309
+    pub rebuilt: bool,
     /// The digest of the cluster's part of the configuration that it was made with.
     pub founding: u32,
     /// Every node that this one knows, itself too. The counts and the stores of the first three are
@@ -186,7 +191,8 @@ impl NodeFile {
             Standing::Member => writeln!(text, "state member"),
             Standing::Joining(order) => writeln!(text, "state joining {}", order.as_str()),
         };
-        let _ = writeln!(text, "founding {:08x}", self.founding);
+        let rebuilt = if self.rebuilt { "yes" } else { "no" };
+        let _ = writeln!(text, "rebuilt {rebuilt}\nfounding {:08x}", self.founding);
         for (node, peer) in &self.peers {
             let Peer {
                 count,
@@ -230,6 +236,11 @@ impl NodeFile {
                         .find(|order| order.as_str() == name)?;
                     Standing::Joining(order)
                 }
+            },
+            rebuilt: match field("rebuilt")? {
+                "yes" => true,
+                "no" => false,
+                _ => return None,
             },
             founding: u32::from_str_radix(field("founding")?, 16).ok()?,
             peers: BTreeMap::new(),
