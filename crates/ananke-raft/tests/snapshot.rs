@@ -2340,13 +2340,18 @@ async fn put_many(env: SimEnv, count: u64) {
 /// them, then heals and returns the trace: both are designated snapshot-fed and
 /// both must be streamed to.
 fn two_designated_followers(seed: u64, variant: Variant) -> Vec<TraceEvent> {
+    two_cut_off(seed, |id| cluster_config(id, variant)).0
+}
+
+/// The same with the configuration of each server, and how many events came before the heal.
+fn two_cut_off(seed: u64, config: impl Fn(u64) -> NodeConfig) -> (Vec<TraceEvent>, usize) {
     let mut sim = Sim::new(SimConfig::new(seed));
     let servers: Vec<NodeId> = (0..5).map(|_| sim.add_node()).collect();
     sim.partition(&servers[..3], &servers[3..]);
     for (i, &node) in servers.iter().enumerate() {
         let env = sim.env(node);
         let inner = env.clone();
-        let config = cluster_config(i as u64 + 1, variant);
+        let config = config(i as u64 + 1);
         env.spawn("raft", async move {
             let _ = run(inner, config).await;
         });
@@ -2366,9 +2371,11 @@ fn two_designated_followers(seed: u64, variant: Variant) -> Vec<TraceEvent> {
             break;
         }
     }
+    let before = sim.trace().len();
     sim.heal();
     sim.run_for(Duration::from_millis(3000));
-    sim.trace().into_iter().map(|r| r.event).collect()
+    let events = sim.trace().into_iter().map(|r| r.event).collect();
+    (events, before)
 }
 
 /// Two designated followers are streamed to at once and both install
@@ -2406,6 +2413,65 @@ fn two_designated_followers_are_streamed_at_once_and_both_install() {
         .max()
         .unwrap_or(0);
     assert_eq!(most_at_once, 1, "as built, one stream at a time");
+}
+
+/// With [`RaftConfig::copies_on_demand`] the server cuts its log past two followers that are away
+/// and copies nothing for them. When they answer again it takes one copy, and both install it and
+/// have everything. A server that takes none leaves both behind, and today's server copies its
+/// store again and again while nobody is there to read it.
+// D-301: a copy is taken when one has to be sent.
+#[test]
+fn a_server_copies_its_store_only_for_a_follower_that_answers() {
+    // The copies taken before the heal and after it, how far the log was cut before it, how far
+    // the leader applied, and who of 4 and 5 installed a copy and applied as much.
+    let run = |seed, on_demand, variant: Variant| {
+        let (events, heal) = two_cut_off(seed, |id| {
+            let mut config = cluster_config(id, variant);
+            config.raft.copies_on_demand = on_demand;
+            config
+        });
+        invariants::all(&events).unwrap();
+        let takes = |events: &[TraceEvent]| {
+            let taken = |e: &&TraceEvent| matches!(e, TraceEvent::RaftSnapshot { taken: true, .. });
+            events.iter().filter(taken).count()
+        };
+        let cut = events[..heal].iter().filter_map(|e| match e {
+            TraceEvent::RaftCompacted { through, .. } => Some(*through),
+            _ => None,
+        });
+        let cut = cut.max().unwrap_or(0);
+        // A copy that was taken last of all leaves nothing to apply behind it.
+        let reached = |id: u64| {
+            let has = events.iter().filter_map(|e| match e {
+                TraceEvent::RaftApply { server, index, .. }
+                | TraceEvent::RaftSnapshot {
+                    server,
+                    last_index: index,
+                    ..
+                } if *server == id => Some(*index),
+                _ => None,
+            });
+            has.max().unwrap_or(0)
+        };
+        let most = (1..=3).map(reached).max().unwrap();
+        let back = |id: &u64| {
+            let installed = |e: &TraceEvent| matches!(e, TraceEvent::RaftSnapshot { server, taken: false, .. } if server == id);
+            events[heal..].iter().any(installed) && reached(*id) == most
+        };
+        let back = [4, 5].iter().filter(|&id| back(id)).count();
+        (takes(&events[..heal]), takes(&events[heal..]), cut, back)
+    };
+    for seed in 84..104 {
+        let (while_away, then, cut, back) = run(seed, true, Variant::Correct);
+        println!("seed {seed}: {while_away} copies, cut through {cut}, then {then}, {back} back");
+        assert_eq!((while_away, back), (0, 2), "seed {seed}");
+        assert!(cut > 0 && then > 0, "seed {seed}: {cut}, {then}");
+        let (while_away, then, _, back) = run(seed, true, Variant::CutsAndHasNothingToSend);
+        assert_eq!((while_away, then, back), (0, 0, 0), "seed {seed}");
+        let (while_away, _, _, _) = run(seed, false, Variant::Correct);
+        println!("seed {seed}, the server of today: {while_away} copies");
+        assert!(while_away >= 5, "seed {seed}: {while_away} copies");
+    }
 }
 
 /// A refusal is durable (D-044): the store directory's marker records

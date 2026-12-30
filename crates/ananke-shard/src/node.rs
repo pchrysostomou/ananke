@@ -209,6 +209,15 @@ pub trait Host {
         CoreWork::Step
     }
 
+    /// Whether this local input says that a record of its range is on the disk, so that the
+    /// range's log may be cut that far. Where a leader copies its range on demand, that word goes
+    /// before everything else that waited for a persist (SHARD.md §4). The default host writes none.
+    // D-301: a copy is taken when one has to be sent.
+    fn local_records(&self, local: &Self::Local) -> bool {
+        let _ = local;
+        false
+    }
+
     /// Whether this local input is what *releases* a range's hold — a live install's
     /// switch, or its abandonment — and so must be taken while that range is held
     /// rather than queued behind the hold it ends.
@@ -780,7 +789,10 @@ impl<E: Environment, H: Host> Node<E, H> {
                     let resolved = match self.votes.remove(&(range, round)) {
                         // A placeholder's vote, and no core's step (D-251).
                         Some(early) => self.voted(range, early),
-                        None => self.cores.resolved(&self.env, range),
+                        None => {
+                            let record = self.record_of(range);
+                            self.cores.resolved_first(&self.env, range, record)
+                        }
                     };
                     self.drive(resolved, Some(round), &mut persists).await?;
                     // The node's own inputs for that core were held beside its
@@ -803,6 +815,30 @@ impl<E: Environment, H: Host> Node<E, H> {
             // the inbox and is still counted against the node's byte bound (Q14).
             inbox.hold_at(self.cores.held_bytes());
         }
+    }
+
+    /// The word that a record of `range` is on the disk, if it waits for the persist that has just
+    /// ended. It is stepped before the messages that wait and before the node's other words.
+    ///
+    /// Behind them it could wait for ever. Each append that was held persists again, and a leader
+    /// sends a follower the next one for each that it answers. A follower that is sent entries as
+    /// fast as its disk takes them has a message left at the end of every persist, so its log would
+    /// grow for as long as that lasts. No message is judged otherwise for it: what the record allows
+    /// to be cut is committed, and an append from before the log's new start is answered for that.
+    ///
+    /// Only where a leader copies its range on demand
+    /// ([`RaftConfig::copies_on_demand`](ananke_raft::RaftConfig::copies_on_demand)).
+    // D-301: a copy is taken when one has to be sent.
+    fn record_of(&mut self, range: RangeId) -> Option<Input> {
+        let core = self.cores.core(range)?;
+        let waiting = self.deferred.get_mut(&range)?;
+        if !core.config().copies_on_demand {
+            return None;
+        }
+        let at = waiting
+            .iter()
+            .position(|mine| self.host.local_records(mine))?;
+        self.host.local_input(waiting.remove(at)?, core)
     }
 
     /// The inputs held for `range` while its persist was outstanding, stepped in the
@@ -1843,6 +1879,8 @@ mod tests {
 
     // D-279
     mod reads;
+    // D-301
+    mod stream;
 
     const R1: RangeId = RangeId(1);
     const R2: RangeId = RangeId(2);

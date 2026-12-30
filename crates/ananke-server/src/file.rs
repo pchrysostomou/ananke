@@ -15,7 +15,7 @@ use toml::de::{DeTable, DeValue};
 use tracing::Level;
 
 use crate::settings::{
-    Cluster, ELECTION_TIMEOUT_MS, INBOX_MIB, Knob, MEMTABLE_MIB, Refused, SNAPSHOT_CAP,
+    Cluster, ELECTION_TIMEOUT_MS, INBOX_MIB, Knob, LOG_MIB, MEMTABLE_MIB, Refused, SNAPSHOT_CAP,
     SNAPSHOT_THRESHOLD, Settings,
 };
 
@@ -298,6 +298,7 @@ pub fn read(text: &str) -> Result<NodeFile, Wrong> {
     let mut settings = Settings::new(own, bound, data, cluster);
     settings.election_timeout_ms = top.knob(ELECTION_TIMEOUT_MS)?;
     settings.snapshot_threshold = top.knob(SNAPSHOT_THRESHOLD)?;
+    settings.log_mib = top.knob(LOG_MIB)?;
     settings.memtable_mib = top.knob(MEMTABLE_MIB)?;
     settings.inbox_mib = top.knob(INBOX_MIB)?;
     settings.snapshot_cap = top.knob(SNAPSHOT_CAP)?;
@@ -350,6 +351,7 @@ mod tests {
         let knobs = [
             ELECTION_TIMEOUT_MS,
             SNAPSHOT_THRESHOLD,
+            LOG_MIB,
             MEMTABLE_MIB,
             INBOX_MIB,
             SNAPSHOT_CAP,

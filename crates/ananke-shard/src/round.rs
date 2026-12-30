@@ -1010,12 +1010,26 @@ impl Cores {
     /// as that round's. A replay stops at the first step that persists, because that
     /// core steps no further until *that* persist resolves.
     pub fn resolved<E: Environment>(&mut self, env: &E, range: RangeId) -> Round {
+        self.resolved_first(env, range, None)
+    }
+
+    /// [`Cores::resolved`], with one input that is stepped before the work held meanwhile.
+    // D-301
+    pub(crate) fn resolved_first<E: Environment>(
+        &mut self,
+        env: &E,
+        range: RangeId,
+        first: Option<Input>,
+    ) -> Round {
         let mut round = Round::default();
         let Some(slot) = self.slots.get_mut(&range) else {
             return round;
         };
         slot.persisting = false;
         round.early.append(&mut slot.deferred);
+        if let Some(input) = first {
+            self.step(env, range, input, Receipt::default(), &mut round);
+        }
         let mut ticks = 0;
         while let Some(slot) = self.slots.get_mut(&range) {
             // The replay stops where the core does: at a step that persisted again,

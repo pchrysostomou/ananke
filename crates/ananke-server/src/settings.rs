@@ -65,19 +65,36 @@ pub const ELECTION_TIMEOUT_MS: Knob = Knob {
     most: 30_000,
 };
 
-/// How many entries the log of a range holds behind its last snapshot before the leader takes the next one.
+/// How many entries the log of a range holds before it is cut.
 ///
-/// The core keeps these entries in memory, and it counts them and not their bytes. While a follower is fed
-/// a snapshot the leader waits for four times as many. With values of 128 KiB, the largest that a node
-/// takes, 1,024 are 128 MiB for each range, and 4,096, the default of `RaftConfig`, are 512 MiB.
+/// A leader keeps what a node that is away lacks, up to four times as many. A node that comes back before
+/// that gets these entries, and one that comes back later gets a copy of the whole range (D-301). While the
+/// leader makes the copy it applies nothing, for no range. So this number says how long a node may be down
+/// before its return costs copies: with 4,096 a range that takes 1,000 writes a second has them for sixteen
+/// seconds, which is longer than a restart takes.
 ///
-/// A smaller number has a price too. Each snapshot copies everything that the range holds, and the node
-/// applies nothing meanwhile, for no range. For a large range with small values a larger number is right.
+/// The entries are in memory, and a range that is written no more keeps those that it has. A larger number
+/// would cost a node with many ranges more for that, and [`LOG_MIB`] bounds the large values.
 pub const SNAPSHOT_THRESHOLD: Knob = Knob {
     key: "snapshot_threshold",
-    default: 1_024,
+    default: 4_096,
     least: 16,
     most: 1 << 20,
+};
+
+/// How much the log of a range holds in memory before it is cut, in MiB, beside the entries of
+/// [`SNAPSHOT_THRESHOLD`].
+///
+/// 8 MiB are the longest message with entries that a leader sends, 64 values of 128 KiB. With less, a node
+/// that lacks one such message could need a copy. While a node is away, or gets its copy, the leader keeps
+/// four times as much. The bound is for each range and not for the node: 1,000 ranges that all take large
+/// values may hold 8 GiB, and four times that while a node is away.
+// D-301: a bound on the bytes of the log.
+pub const LOG_MIB: Knob = Knob {
+    key: "log_mib",
+    default: 8,
+    least: 1,
+    most: 1_024,
 };
 
 /// How much the memtable of the engine holds before it is written as a table, in MiB.
@@ -222,6 +239,8 @@ pub struct Settings {
     pub election_timeout_ms: u64,
     /// See [`SNAPSHOT_THRESHOLD`].
     pub snapshot_threshold: u64,
+    /// See [`LOG_MIB`].
+    pub log_mib: u64,
     /// See [`MEMTABLE_MIB`].
     pub memtable_mib: u64,
     /// See [`INBOX_MIB`].
@@ -241,6 +260,7 @@ impl Settings {
             cluster,
             election_timeout_ms: ELECTION_TIMEOUT_MS.default,
             snapshot_threshold: SNAPSHOT_THRESHOLD.default,
+            log_mib: LOG_MIB.default,
             memtable_mib: MEMTABLE_MIB.default,
             inbox_mib: INBOX_MIB.default,
             snapshot_cap: SNAPSHOT_CAP.default,
@@ -294,6 +314,9 @@ impl Settings {
             // the simulator, twenty. With its 400 ms there would be two.
             guard_window_nanos: GUARD_TICKS * tick_nanos,
             snapshot_threshold: SNAPSHOT_THRESHOLD.check(self.snapshot_threshold)?,
+            log_bytes: LOG_MIB.check(self.log_mib)? << 20,
+            // At each threshold a leader would copy all that its range holds, for nobody (D-301).
+            copies_on_demand: true,
             // Batches, the drift bound, the chunk of a snapshot, and no variant.
             ..RaftConfig::default()
         };
@@ -405,7 +428,9 @@ mod tests {
             config.raft.election_ticks.0 * config.raft.tick_nanos,
             1_000_000_000
         );
-        assert_eq!(config.raft.snapshot_threshold, 1_024);
+        assert_eq!(config.raft.snapshot_threshold, 4_096);
+        assert!(config.raft.copies_on_demand);
+        assert_eq!(config.raft.log_bytes, 8 << 20);
         assert_eq!(config.engine.dir, PathBuf::from("data/engine"));
         assert_eq!(config.engine.memtable_bytes, 4 << 20);
         assert_eq!((config.inbox_bytes, config.snapshot_cap), (16 << 20, 2));
@@ -466,9 +491,10 @@ mod tests {
             refused(&|s| s.cluster.bootstrap[2] = ServerId(4)),
             bootstrap
         );
-        let set: [(Knob, Field); 5] = [
+        let set: [(Knob, Field); 6] = [
             (ELECTION_TIMEOUT_MS, |s| &mut s.election_timeout_ms),
             (SNAPSHOT_THRESHOLD, |s| &mut s.snapshot_threshold),
+            (LOG_MIB, |s| &mut s.log_mib),
             (MEMTABLE_MIB, |s| &mut s.memtable_mib),
             (INBOX_MIB, |s| &mut s.inbox_mib),
             (SNAPSHOT_CAP, |s| &mut s.snapshot_cap),

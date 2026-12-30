@@ -223,9 +223,18 @@ pub enum SnapJob {
 /// a live install asks of the core itself ([`CoreWork`](crate::node::CoreWork)),
 /// because replacing one range's replica is not a step of it (D-066).
 pub enum SnapAnswer {
-    /// The `apply` task took a checkpoint, or wrote a follower's compaction record,
-    /// at `index`.
+    /// The `apply` task took a checkpoint at `index`.
     Taken {
+        /// The range.
+        range: RangeId,
+        /// The index.
+        index: Index,
+        /// That entry's term.
+        term: Term,
+    },
+    /// The `apply` task wrote a compaction record at `index`, with no copy under it.
+    // D-301: the core hears which of the two it was.
+    Recorded {
         /// The range.
         range: RangeId,
         /// The index.
@@ -316,6 +325,7 @@ impl SnapAnswer {
     pub fn range(&self) -> RangeId {
         match self {
             SnapAnswer::Taken { range, .. }
+            | SnapAnswer::Recorded { range, .. }
             | SnapAnswer::Installed { range, .. }
             | SnapAnswer::Failed { range, .. }
             | SnapAnswer::Acked { range, .. }
