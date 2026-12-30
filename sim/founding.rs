@@ -66,7 +66,8 @@ pub enum Mishap {
     DiskLost,
     /// Node 1 loses its power directly behind the write of the list.
     AfterTheList,
-    /// The first member loses it directly behind that write.
+    /// The first member loses it directly behind that write. With two machines as node 1 it is away for
+    /// longer than the others wait for a silent first node.
     AfterMember,
 }
 
@@ -328,7 +329,10 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
     let mut draw = moirae_sched::stream(seed, "founding");
     let moment = Duration::from_millis(draw.below(MOMENTS));
     let mut which = usize::try_from(draw.below(machines.len() as u64)).expect("small");
-    let down = Duration::from_millis(200 + draw.below(3_000));
+    let mut down = Duration::from_millis(200 + draw.below(3_000));
+    if shape == Shape::TwoFirsts && mishap == Mishap::AfterMember {
+        down += Duration::from_secs(12);
+    }
     let since = sim.now();
     match mishap {
         Mishap::AfterTheList | Mishap::AfterMember => {

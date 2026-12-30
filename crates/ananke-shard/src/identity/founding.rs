@@ -352,7 +352,9 @@ impl State {
     /// W2: to the cluster that first has and has no list for yet.
     fn goes(&mut self, at: &str, here: &Here, fresh: u64) -> Vec<Action> {
         let begun = here.cluster != 0 && here.list.is_none() && !here.member;
-        if self.is.node == self.first() || here.node != self.first() || !begun {
+        // A node beyond the three founds with nobody, whoever told it to ask.
+        let one = self.is.three.contains(&self.is.node) && self.is.node != self.first();
+        if !one || here.node != self.first() || !begun {
             return Vec::new();
         }
         let mut actions = self.leaves();

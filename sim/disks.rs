@@ -25,8 +25,10 @@
 //! one votes with an empty log, since nothing on the empty disk says that the node ever held the range
 //! (D-251). For this place an operator first moves the range from node 3 to node 4.
 //!
-//! The node that runs is chosen in one place, `server_config`.
-// D-305: a node on another disk.
+//! The node that runs is chosen in one place, `Stage::start`, by what each node [`Knows`]: today's knows
+//! nothing of itself. The other one has a `NODE` on its disk, and on an empty one it waits for an order,
+//! silent in every range ([`Report::silent`]).
+// D-305: a node on another disk. D-309: one that knows who it is.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -34,10 +36,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::sim::{Disk, Sim, TraceRecord};
-use ananke_env::{Clock, Environment, Instant, NodeId, RebalancePhase, TraceEvent};
+use ananke_env::{Clock, Environment, Instant, Network, NodeId, RebalancePhase, TraceEvent};
 use ananke_raft::ServerId;
 use ananke_raft::core::Variants;
 use ananke_raft::invariants::election_safety;
+use ananke_shard::identity::{Named, Variant};
 use ananke_shard::movement::{self, MoveDriver, MoveStart};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
@@ -82,6 +85,15 @@ pub enum Finds {
     Nothing,
     /// A copy of its own, taken at a loss of power before the shape began, as a restored backup is.
     AnOlderCopy,
+}
+
+/// What each node of the cluster knows of itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Knows {
+    /// Nothing: the node of today, which goes by its configuration (`identity: None`).
+    Nothing,
+    /// Who it is, by the `NODE` that an `init` has left on its disk, under these rules.
+    Itself(Variant),
 }
 
 /// Where the node stands that loses its power.
@@ -132,6 +144,35 @@ impl Report {
         let moved = crate::r#move::raft_checks(&self.checked.records).verdict();
         moved.map_err(|why| format!("seed {}: {why}", self.checked.seed))?;
         self.checked.no_vote_after_a_loss()
+    }
+
+    /// Whether the node that lost its power waits from its next start on: it says so, takes no step in any
+    /// range, and writes no `NODE`.
+    ///
+    /// # Errors
+    ///
+    /// What it did instead.
+    // D-309
+    pub fn silent(&self) -> Result<(), String> {
+        let (seed, lost) = (self.checked.seed, self.lost);
+        let at = Some(node_of_server(lost));
+        let after = self.checked.records[self.alone.0..].iter();
+        let mut waits = false;
+        for record in after.filter(|record| record.node == at) {
+            waits |= matches!(record.event, TraceEvent::NodeIs { does: "waits", .. });
+            let did = format!("{:?}", record.event);
+            if did.starts_with("Raft") || did.starts_with("NodeWritten") {
+                return Err(format!(
+                    "seed {seed}: node {lost} found nothing on its disk, and did this: {did}"
+                ));
+            }
+        }
+        if waits {
+            return Ok(());
+        }
+        Err(format!(
+            "seed {seed}: node {lost} does not say that it waits"
+        ))
     }
 
     /// The records while the node that came back and the one that was cut off were alone.
@@ -224,8 +265,7 @@ impl Report {
     }
 }
 
-/// The node that every start of this shape runs, the one on the other disk too. Whoever puts another
-/// node beside today's does it here.
+/// The configuration of every start of this shape, the one on the other disk too.
 fn server_config(id: u64) -> ServerConfig {
     ranges::server_config(
         id,
@@ -237,10 +277,14 @@ fn server_config(id: u64) -> ServerConfig {
 
 /// An operator registers node 4 and moves `range` to it from node 3. What the network swallows it asks
 /// for again. It ends once meta says that the range is on node 4.
-async fn moves_beyond<E: Environment>(env: E, range: u64) -> io::Result<()> {
+async fn moves_beyond<E: Environment>(env: E, range: u64, knows: Knows) -> io::Result<()> {
     let roots = (1..=NODES).map(|id| (ServerId(id), raft::server_addr(id)));
     let at = raft::admin_addr(1);
-    let mut driver = MoveDriver::bind(env.clone(), at, OPERATOR, roots.collect(), ANSWER).await?;
+    let (own, roots) = (env.clone(), roots.collect());
+    let mut driver = match knows {
+        Knows::Nothing => MoveDriver::bind(own, at, OPERATOR, roots, ANSWER).await?,
+        Knows::Itself(_) => MoveDriver::bind_named(own, at, OPERATOR, roots, ANSWER).await?,
+    };
     let (from, to) = (ServerId(NODES), ServerId(BEYOND));
     while !driver.register_node(to, raft::server_addr(BEYOND)).await? {}
     let hosted = ranges::ranges();
@@ -265,6 +309,7 @@ async fn moves_beyond<E: Environment>(env: E, range: u64) -> io::Result<()> {
 /// The run while it is driven.
 struct Stage {
     sim: Sim,
+    knows: Knows,
     dice: Pcg32,
     /// How many nodes there are: the three, and node 4 where the shape needs one beyond them.
     nodes: u64,
@@ -278,7 +323,7 @@ struct Stage {
 }
 
 impl Stage {
-    fn new(seed: u64, stands: Stands) -> Self {
+    fn new(seed: u64, stands: Stands, knows: Knows) -> Self {
         let nodes = match stands {
             Stands::AmongTheThree => NODES,
             Stands::Beyond => BEYOND,
@@ -297,6 +342,7 @@ impl Stage {
         let others = (0..CLIENTS).map(|_| sim.add_node()).collect();
         let stage = Self {
             sim,
+            knows,
             dice: moirae_sched::stream(seed, "disks"),
             nodes,
             others,
@@ -304,23 +350,50 @@ impl Stage {
             isolations: Vec::new(),
             cut: None,
         };
-        (1..=nodes).for_each(|id| stage.start(id));
+        (1..=nodes).for_each(|id| stage.starts(id, true));
         for (n, &at) in (1..).zip(&stage.others) {
             let env = stage.sim.env(at);
             let (inner, stats) = (env.clone(), stage.stats.clone());
             let correct = RangeVariants::correct();
-            let client = raft::client_on(Cluster::Node, inner, n, nodes, stats, correct);
-            env.spawn("client", client);
+            if knows == Knows::Nothing {
+                let client = raft::client_on(Cluster::Node, inner, n, nodes, stats, correct);
+                env.spawn("client", client);
+                continue;
+            }
+            env.spawn("client", async move {
+                let bound = inner.net().bind(raft::client_addr(n)).await;
+                let sock = Named::client(inner.clone(), bound.expect("a socket"));
+                let node = Cluster::Node;
+                let (keys, cache) = (node.client_keys(), node.initial_cache(n));
+                let (at, all) = ((inner, sock), (n, nodes));
+                raft::client_at(node, at, all, stats, correct, keys, cache, None).await;
+            });
         }
         stage
     }
 
     /// `id`'s process starts on the disk that the node has.
     fn start(&self, id: u64) {
+        self.starts(id, false);
+    }
+
+    /// [`Self::start`]. The `first` one of a node that knows who it is finds what an `init` leaves.
+    fn starts(&self, id: u64, first: bool) {
         let env = self.sim.env(node_of_server(id));
         let inner = env.clone();
+        let Knows::Itself(rules) = self.knows else {
+            env.spawn("node", async move {
+                let _ = ananke_shard::server::run(inner, server_config(id)).await;
+            });
+            return;
+        };
         env.spawn("node", async move {
-            let _ = ananke_shard::server::run(inner, server_config(id)).await;
+            let config = server_config(id);
+            if first {
+                let made = crate::identity::found(inner.clone(), &config).await;
+                made.unwrap_or_else(|why| panic!("node {id} is not founded: {why}"));
+            }
+            crate::identity::founder(inner, config, rules).await;
         });
     }
 
@@ -376,11 +449,11 @@ impl Stage {
     fn move_beyond(&mut self, range: u64) {
         let operator = self.sim.add_node();
         self.others.push(operator);
-        let (env, seed) = (self.sim.env(operator), self.sim.seed());
+        let (env, seed, knows) = (self.sim.env(operator), self.sim.seed(), self.knows);
         let there = Arc::new(Mutex::new(false));
         let arrived = there.clone();
         env.clone().spawn("operator", async move {
-            let moved = moves_beyond(env, range).await;
+            let moved = moves_beyond(env, range, knows).await;
             moved.unwrap_or_else(|why| panic!("seed {seed}: the move of range {range}: {why}"));
             *arrived.lock().expect("nobody panicked") = true;
         });
@@ -422,15 +495,26 @@ impl Stage {
     }
 }
 
-/// Runs the shape on `seed`, for a node that `stands` where it says, with the disk that `finds` says for
-/// it once it has lost its power.
+/// Runs the shape on `seed` with today's nodes, for a node that `stands` where it says, with the disk that
+/// `finds` says for it once it has lost its power.
 ///
 /// # Panics
 ///
 /// If a step of the shape does not happen. The message names the seed.
 #[must_use]
 pub fn run(seed: u64, stands: Stands, finds: Finds) -> Report {
-    let mut stage = Stage::new(seed, stands);
+    run_as(seed, stands, finds, Knows::Nothing)
+}
+
+/// [`run`] with nodes that each know of themselves what `knows` says.
+///
+/// # Panics
+///
+/// As [`run`].
+// D-309
+#[must_use]
+pub fn run_as(seed: u64, stands: Stands, finds: Finds, knows: Knows) -> Report {
+    let mut stage = Stage::new(seed, stands, knows);
     let range = FIRST_RANGE + stage.dice.below(RANGES);
     stage.sim.run_for(WARMUP);
     if stands == Stands::Beyond {

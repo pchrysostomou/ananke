@@ -460,3 +460,27 @@ fn a_plain_socket_adds_nothing() {
     let most = longest.load(Ordering::Relaxed);
     assert_eq!(most, (MAX_FRAME_LEN - HEAD_LEN) as u64, "all of it ran");
 }
+
+/// A member takes no order. It says itself where it stands, so whoever typed hears it.
+// D-309
+#[test]
+fn a_member_answers_an_order_by_itself() {
+    use super::super::{Asked, Order};
+    let asked = Asked {
+        order: Order::Init,
+        give_up: None,
+    };
+    let judge = |standing| {
+        let head = Head {
+            cluster: 0,
+            store: 0,
+            ..from(0, Kind::Order, 0)
+        };
+        let is = is(standing, Variant::Correct);
+        judged(is, place(9), head, &asked.encode())
+    };
+    let told = Verdict::Answer(Kind::Told, 0, Told::Member(1, CLUSTER).encode());
+    assert_eq!(judge(Standing::Member), told, "a member hears an order");
+    let joins = judge(Standing::Joining(Order::Init));
+    assert_eq!(joins, Verdict::Take(place(9)), "a joining node takes it");
+}

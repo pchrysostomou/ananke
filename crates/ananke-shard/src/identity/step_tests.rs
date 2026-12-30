@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use ananke_raft::store::{MarkerVariant, whole_mark};
 
 use super::super::file::Read;
+use super::super::founding::{Here, Packet, To};
 use super::super::{Peer, Run};
 use super::*;
 
@@ -334,4 +335,47 @@ fn a_step_that_fails_ends_the_start() {
         // What was not written does not count.
         assert_eq!(state.node(), Some(&node(Standing::Member)));
     }
+}
+
+/// What the node `node` with a blank disk does when it is told to ask, and hears an answer to the question
+/// `question`, where 8 is the open one: the first of the three has begun a founding.
+// D-309
+fn hears(node: u64, question: u64) -> [Vec<Action>; 2] {
+    let is = Configured { node, ..IS };
+    let mut state = State::new(is, 7, Variant::Correct);
+    state.step(Event::Start);
+    state.step(Event::Found(there(None, EngineSays::default())));
+    let begun = Here {
+        node: 1,
+        store: OTHER,
+        cluster: 5,
+        member: false,
+        founding: IS.founding,
+        list: None,
+        has: false,
+        given_up: false,
+    };
+    let at = || "10.0.0.1:7000".to_owned();
+    let asks = state.step(Event::Packet(at(), Packet::Found, 8));
+    let goes = state.step(Event::Packet(at(), Packet::Here(question, begun), 9));
+    [asks, goes]
+}
+
+// D-309
+#[test]
+fn an_answer_counts_for_the_open_question_alone() {
+    let ask = Action::Send(To::Place("10.0.0.1:7000".to_owned()), Packet::Ask(8, 0));
+    let [asks, goes] = hears(3, 8);
+    assert_eq!(asks, [ask]);
+    let joins = matches!(goes.as_slice(), [Action::Write(node)] if node.cluster == 5);
+    assert!(joins, "an answer to the open question: {goes:?}");
+    let [_, goes] = hears(3, 7);
+    assert_eq!(goes, NOTHING, "an answer to a question that is not open");
+}
+
+// D-309
+#[test]
+fn a_node_beyond_the_three_founds_with_nobody() {
+    let [_, goes] = hears(4, 8);
+    assert_eq!(goes, NOTHING, "node 4 goes to a founding of the three");
 }

@@ -16,6 +16,7 @@ use bytes::Bytes;
 
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use crate::identity::Named;
 use crate::merge::merged_away;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
@@ -124,7 +125,7 @@ enum Located {
 /// Each attempt has its own identity and deadline and can be polled independently.
 pub struct MoveDriver<E: Environment> {
     env: E,
-    socket: <E::Net as Network>::Socket,
+    socket: Named<E>,
     roots: BTreeMap<ServerId, SocketAddr>,
     client: u64,
     seq: u64,
@@ -145,13 +146,40 @@ impl<E: Environment> MoveDriver<E> {
         roots: BTreeMap<ServerId, SocketAddr>,
         timeout: Duration,
     ) -> io::Result<Self> {
+        Self::bind_as(env, listen, client, roots, timeout, Named::plain).await
+    }
+
+    /// [`Self::bind`], for a cluster whose nodes know who they are: each request has a client's head.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::bind`].
+    // D-309
+    pub async fn bind_named(
+        env: E,
+        listen: SocketAddr,
+        client: u64,
+        roots: BTreeMap<ServerId, SocketAddr>,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::bind_as(env, listen, client, roots, timeout, Named::client).await
+    }
+
+    async fn bind_as(
+        env: E,
+        listen: SocketAddr,
+        client: u64,
+        roots: BTreeMap<ServerId, SocketAddr>,
+        timeout: Duration,
+        speaks: fn(E, <E::Net as Network>::Socket) -> Named<E>,
+    ) -> io::Result<Self> {
         if roots.is_empty() || timeout.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "move driver needs root voters and an RPC timeout",
             ));
         }
-        let socket = env.net().bind(listen).await?;
+        let socket = speaks(env.clone(), env.net().bind(listen).await?);
         Ok(Self {
             env,
             socket,

@@ -76,3 +76,15 @@ fn a_crash_behind_the_list_or_behind_member_stops_no_founding() {
     assert_eq!(caught, all, "MemberFirst is caught on every seed");
     assert!(why.is_some_and(|why| why.contains("a node ends on its own disk")));
 }
+
+/// Two machines are node 1. One of them is a member and loses its power at once, for longer than the others
+/// wait for a silent first node. They have the list by then, so they stay with it. Where the first one asks
+/// nobody whether they have it, one of them goes to the other node 1, out of a cluster that has a member.
+#[test]
+fn a_first_node_is_a_member_only_once_the_others_have_the_list() {
+    let _ = right(Shape::TwoFirsts, Mishap::AfterMember);
+    let rules = Variant::MemberBeforeAllHaveTheList;
+    let (caught, why) = broken(Shape::TwoFirsts, Mishap::AfterMember, rules);
+    assert!(caught > 0, "MemberBeforeAllHaveTheList is caught");
+    assert!(why.is_some_and(|why| why.contains("a disk has left a cluster that has a member")));
+}

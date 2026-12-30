@@ -8,7 +8,8 @@
 //! its own disk, and every check holds.
 // D-305
 
-use ananke_sim::disks::{self, Finds, Report, Stands};
+use ananke_shard::identity::Variant;
+use ananke_sim::disks::{self, Finds, Knows, Report, Stands};
 use ananke_sim::{lin, seeds, sweep};
 
 /// What one seed of the fault shows.
@@ -102,6 +103,76 @@ fn a_node_beyond_the_three_that_votes_on_an_empty_disk_loses_acknowledged_writes
 #[test]
 fn a_node_beyond_the_three_on_its_own_disk_keeps_every_write_and_its_vote() {
     remembers(Stands::Beyond);
+}
+
+/// The same runs with nodes that know who they are (ananke#43). On its own disk the node votes, and every
+/// check holds. On an empty one it waits: it takes no step in any range, no range elects on its word, and
+/// every check holds. Today's node loses an acknowledged write on some of the same seeds, and one whose rules
+/// take a blank disk for a new node's founds again.
+// D-309
+fn waits(stands: Stands) {
+    let (right, broken) = (Variant::Correct, Variant::BlankFounds);
+    let of = |seed, finds, rules| disks::run_as(seed, stands, finds, Knows::Itself(rules));
+    let runs = sweep(seeds(), |seed| {
+        let own = of(seed, Finds::ItsOwn, right);
+        let blank = of(seed, Finds::Nothing, right);
+        let wrong = own
+            .check()
+            .err()
+            .map(|why| format!("on its own disk: {why}"));
+        let wrong = wrong.or_else(|| blank.silent().and_then(|()| blank.check()).err());
+        let elected = (own.elected().len(), blank.elected().len());
+        let today = disks::run(seed, stands, Finds::Nothing).lost_write();
+        let founds = of(seed, Finds::Nothing, broken).silent().err();
+        (wrong, elected, today.is_some(), founds)
+    });
+    let wrong: Vec<&String> = runs.iter().filter_map(|run| run.0.as_ref()).collect();
+    let (own, blank) = runs
+        .iter()
+        .fold((0, 0), |sum, run| (sum.0 + run.1.0, sum.1 + run.1.1));
+    let today = runs.iter().filter(|run| run.2).count();
+    let founds: Vec<&String> = runs.iter().filter_map(|run| run.3.as_ref()).collect();
+    println!(
+        "{stands:?}: {} seeds, {} wrong; ranges with an election after the loss: {own} on its own disk, \
+         {blank} on an empty one; today's node loses a write on {today}; {broken:?} caught on {}: {:?}",
+        runs.len(),
+        wrong.len(),
+        founds.len(),
+        founds.first().map(|why| why.get(..200).unwrap_or(why))
+    );
+    assert!(
+        wrong.is_empty(),
+        "{stands:?}: {} seeds, first {}",
+        wrong.len(),
+        wrong[0]
+    );
+    assert!(
+        own > 0,
+        "{stands:?}: no seed had an election after the loss on its own disk"
+    );
+    assert_eq!(
+        blank, 0,
+        "{stands:?}: ranges elected on the word of an empty disk"
+    );
+    assert!(
+        today > 0,
+        "{stands:?}: today's node lost no write on these seeds"
+    );
+    assert_eq!(
+        founds.len(),
+        runs.len(),
+        "{broken:?} is caught on every seed"
+    );
+}
+
+#[test]
+fn a_node_of_the_three_that_knows_who_it_is_waits_on_an_empty_disk() {
+    waits(Stands::AmongTheThree);
+}
+
+#[test]
+fn a_node_beyond_the_three_that_knows_who_it_is_waits_on_an_empty_disk() {
+    waits(Stands::Beyond);
 }
 
 /// Two seeds of each place, by name. On the first the node helps two leaders into one term: it votes twice

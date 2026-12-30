@@ -1,7 +1,20 @@
-//! The bodies of an order and of its end.
+//! The bodies of an order and of its end, and what a node that waits says of itself and to a client.
 // D-309
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use ananke_env::sim::{Sim, SimConfig};
+use ananke_env::{Network, Socket};
+use ananke_raft::apply::{Command, Outcome, SplitRefusal};
+use ananke_raft::client::{Reply, Request};
+
+use super::super::Variant;
+use super::super::head::{Head, Read};
 use super::*;
+use crate::client::{RangedRequest, RangedResponse};
+use crate::descriptor::FIRST_GENERATION;
+use crate::range::RangeId;
 
 #[test]
 fn an_order_and_what_it_comes_to_are_read_as_they_were_written() {
@@ -33,4 +46,107 @@ fn an_order_and_what_it_comes_to_are_read_as_they_were_written() {
     }
     assert_eq!(Asked::decode(&[4, 0, 0, 0, 0, 0, 0, 0, 0]), None);
     assert_eq!(Told::decode(&[8; 17]), None);
+}
+
+fn place(id: u8) -> SocketAddr {
+    SocketAddr::from(([10, 0, 0, id], 7000))
+}
+
+/// Node 1, which knows the stores of all three and whose engine is whole or not, says to place 9 who it is.
+/// Then it hears what comes.
+async fn waits<E: Environment>(env: E, whole: bool) {
+    let mut node = Wire::<E>::blank(1, 9);
+    (node.cluster, node.store) = (50, 101);
+    let is = Identity {
+        node,
+        three: [1, 2, 3],
+        places: BTreeMap::from([(1, place(1)), (2, place(2)), (3, place(3))]),
+        listen: place(1),
+        rules: Variant::Correct,
+    };
+    let socket = env.net().bind(place(1)).await.expect("a socket");
+    let named = Named::node(env.clone(), socket, is.clone());
+    let mut wire = Wire::new(env, &named, is);
+    let says = Here {
+        node: 1,
+        store: 101,
+        cluster: 50,
+        member: false,
+        founding: 9,
+        list: Some(List::from([(1, 101), (2, 102), (3, 103)])),
+        has: whole,
+        given_up: false,
+    };
+    let to = To::Place(place(9).to_string());
+    wire.send(to, Packet::Here(5, says)).await;
+    loop {
+        wire.next().await;
+    }
+}
+
+/// A client at place 9 asks node 1 for a write. What it hears.
+async fn asks<E: Environment>(env: E, heard: Arc<Mutex<Vec<(Kind, Bytes)>>>) {
+    let socket = env.net().bind(place(9)).await.expect("a socket");
+    let request = RangedRequest {
+        generation: FIRST_GENERATION,
+        range: RangeId(2),
+        request: Request {
+            client: 7,
+            seq: 1,
+            command: Command::Put {
+                key: Bytes::from_static(b"k"),
+                value: Bytes::from_static(b"v"),
+            },
+        },
+    };
+    let head = Head {
+        kind: Kind::Carried,
+        cluster: 0,
+        node: 0,
+        store: 0,
+        run: super::super::Run::default(),
+        to: 0,
+        counts: [0; 3],
+    };
+    let packet = head.seal(&request.encode());
+    socket.send(place(1), packet).await.expect("sent");
+    while let Ok((_, packet)) = socket.recv().await {
+        if let Read::Whole(head, body) = Head::read(&packet) {
+            heard.lock().expect("no panic").push((head.kind, body));
+        }
+    }
+}
+
+fn heard(whole: bool) -> Vec<(Kind, Bytes)> {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let (nine, one) = (sim.add_node(), sim.add_node());
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let (env, to) = (sim.env(nine), heard.clone());
+    env.clone().spawn("one", waits(sim.env(one), whole));
+    env.clone().spawn("nine", asks(env, to));
+    sim.run_for(Duration::from_secs(3));
+    let all = heard.lock().expect("no panic").clone();
+    all
+}
+
+#[test]
+fn a_list_is_shown_only_where_the_engine_is_whole() {
+    let stores = |whole| {
+        let all = heard(whole);
+        let here = all.iter().find(|(kind, _)| *kind == Kind::Here);
+        let here = head::Here::decode(&here.expect("a Here").1).expect("whole");
+        here.list.map(|one| one.store)
+    };
+    assert_eq!(stores(true), [101, 102, 103], "with a whole engine");
+    assert_eq!(stores(false), [101, 0, 0], "a list without a whole engine");
+}
+
+#[test]
+fn a_client_at_a_node_that_waits_is_told_that_nothing_was_done() {
+    let all = heard(true);
+    let answer = all.iter().find(|(kind, _)| *kind == Kind::Carried);
+    let (_, body) = answer.expect("the client hears nothing");
+    let answer = RangedResponse::decode(body.clone()).expect("an answer");
+    let refused = Reply::Outcome(Outcome::Refused(SplitRefusal::NoMemberYet));
+    assert_eq!(answer.response.reply, refused);
 }

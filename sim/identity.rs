@@ -133,8 +133,10 @@ pub async fn founder<E: Environment>(env: E, config: ServerConfig, variant: Vari
     let mut wire = Wire::new(env.clone(), &sock, who);
     let began = disk.begin_at(&mut state, &mut wire).await;
     drop(sock);
-    if let (Began::Runs(Some(_)), Some(node)) = (began, state.node().cloned()) {
-        // Its error is in the trace.
-        let _ = identity::run(env, config, node, variant).await;
-    }
+    // An error of either is in the trace.
+    let _ = match (began, state.node().cloned()) {
+        (Began::Runs(Some(_)), Some(node)) => identity::run(env, config, node, variant).await,
+        (Began::Runs(_), _) => server::run(env, config).await,
+        _ => Ok(()),
+    };
 }
