@@ -260,7 +260,9 @@ fn row_7_only_waits_where_the_file_is_of_another_node_or_founding() {
             assert_eq!(actions, NOTHING);
             assert_eq!(state.node(), Some(&began));
             assert_eq!(state.step(Event::Minute), [Action::Look]);
-            assert_eq!(state.step(Event::Found(found())), NOTHING);
+            // It says for whom it waits, and does nothing.
+            let waits = waits_for(3, (1, 0), began.cluster);
+            assert_eq!(state.step(Event::Found(found())), [waits]);
         }
     }
 }
@@ -472,7 +474,7 @@ fn a_node_that_waits_says_for_whom() {
         let actions = state.step(Event::Found(found));
         assert!(matches!(actions[1..], [Action::Write(_)]), "{actions:?}");
         let waits = waits_for(is.node, whom, CLUSTER);
-        assert_eq!(state.step(Event::Done), [waits.clone()]);
+        assert_eq!(state.step(Event::Done), std::slice::from_ref(&waits));
         let look = |state: &mut State| {
             assert_eq!(state.step(Event::Minute), [Action::Look]);
             let found = there(state.node().cloned(), EngineSays::default());
