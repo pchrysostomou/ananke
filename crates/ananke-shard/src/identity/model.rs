@@ -5,7 +5,7 @@
 //! the questions, so an answer here is as old as it likes. A test of its own asks for the last one.
 // D-309
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use ananke_raft::store::{Marker, MarkerVariant, joining_mark, whole_mark};
@@ -324,7 +324,7 @@ impl World {
                 tried.extend(world.steps(&scene, at, Event::Order(asked, mine)).pop());
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen = BTreeSet::new();
         while let Some(world) = tried.pop() {
             let of = |m: &Machine| {
                 m.disk
@@ -350,8 +350,8 @@ impl World {
 /// Every world of `scene`, the first fault, and how many worlds have no way on, where that is asked.
 fn explore(scene: Scene, ways: bool) -> (usize, Option<&'static str>, usize) {
     let start = World::new(&scene);
-    let (mut seen, mut layer) = (HashSet::from([start.key()]), vec![start]);
-    let (mut stuck, mut disks) = (0, HashSet::new());
+    let (mut seen, mut layer) = (BTreeSet::from([start.key()]), vec![start]);
+    let (mut stuck, mut disks) = (0, BTreeSet::new());
     while !layer.is_empty() {
         let mut next = Vec::new();
         for world in layer.iter().flat_map(|world| world.next(&scene)) {
