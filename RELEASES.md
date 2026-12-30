@@ -3,6 +3,31 @@
 What each release changes for whoever uses it. Why it was built so is in [docs/DECISIONS.md](docs/DECISIONS.md), and the
 story of each phase in its [devlog](docs/devlog).
 
+## The next release
+
+What has changed since 0.4.0. It has no number yet, and it is not published.
+
+### What is mended
+
+- An error of the disk while the engine writes a table, while a snapshot is installed or while an entry is applied ends
+  the server, and `run` returns that error. Up to 0.4.0 it went on. After a failed apply it led and answered nobody
+  ([#432](https://github.com/pchrysostomou/ananke/issues/432)), and after a failed flush it kept every write in the log and in memory alone
+  ([#455](https://github.com/pchrysostomou/ananke/issues/455), [#55](https://github.com/pchrysostomou/ananke/issues/55)). Its next start goes on from
+  the log. `run` returns an error of the server's socket too. Your program has to end its process then, since tasks of
+  the server live on (D-294).
+- A program that uses `ananke-storage` alone can give `Engine::on_failure` a function, which the engine calls once when
+  it cannot go on (D-294).
+- A server of `ananke-raft` alone ends at a start where an error of its disk leaves open which store is in force, and
+  no longer goes on with one of them ([#435](https://github.com/pchrysostomou/ananke/issues/435), D-293).
+- A node with ranges refuses a read while as many of that range wait as its setting `reads_outstanding` allows. The
+  answer is `NotLeader` without a hint: ask again later. Up to 0.4.0 it kept each of them, however many they were, and
+  said in its trace that it had failed ([#448](https://github.com/pchrysostomou/ananke/issues/448), D-295). So look at your
+  number again: it has to be more than the reads that your clients have in flight at once. Where a snapshot replaces a
+  replica that leads its range, the reads that wait on it get the same answer. Before, they got none.
+
+What stays: a leader whose only follower that could confirm a read is down answers none until that one is back, but for
+those that it refuses.
+
 ## 0.4.0: many ranges on one cluster
 
 This release ends Phase 3. Up to 0.3.0 the key-value store was one Raft group. Now the keyspace is cut into ranges, each

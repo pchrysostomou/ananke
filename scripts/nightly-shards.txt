@@ -666,7 +666,8 @@
 26	shard	0.5	seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_applied_twice	4
 26	returning	0.2	a_server_that_holds_the_entry_revives_nothing	4
 26	ranges	0.1	a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_again	2
-# shard 27: 4031.0 cpu s
+# shard 27: 4052.7 cpu s
 27	thousand	3818.4	a_node_joins_a_thousand_ranges_and_one_goes_under_faults	1
 27	thousand	179.8	a_node_joins_a_thousand_ranges_and_one_goes	1
 27	thousand	32.8	a_thousand_ranges_made_by_splits_come_to_rest_on_ten_nodes	1
+27	reseed	21.7	a_leader_refuses_the_reads_above_its_setting_and_goes_on	6
