@@ -1234,17 +1234,26 @@ fn an_engine_built_after_a_loss_is_one_in_the_configured_directory_too() {
                 return Err(format!("seed {seed}: the shape was not reached: {why}"));
             }
             report.sound()?;
-            let runs = |r: &ananke_env::sim::TraceRecord| {
-                matches!(&r.event, TraceEvent::NodeIs { node, does, .. }
-                    if *node == report.x && *does == "runs")
+            // The start on what was moved finds an engine in the configured directory, whole and with
+            // its own number, and the newest: it is no re-seed. The one before it was.
+            let records = report.records.iter().enumerate();
+            let starts = records.filter_map(|(at, record)| match &record.event {
+                TraceEvent::NodeIs { node, does, .. } if *node == report.x => Some((at, *does)),
+                _ => None,
+            });
+            let starts: Vec<(usize, &str)> = starts.collect();
+            let [.., (_, "runs and re-seeds"), (second, "runs")] = starts[..] else {
+                return Err(format!(
+                    "seed {seed}: the shape was not reached: the starts of node {} were {starts:?}",
+                    report.x
+                ));
             };
-            let second = report.records.iter().rposition(runs);
             let (_, right) = report.split.expect("a shape that is reached has a split");
             let installed = report.installed_after_refusal(right).map(|(at, ..)| at);
-            let Some(at) = installed.filter(|at| second.is_some_and(|start| start < *at)) else {
+            let Some(at) = installed.filter(|at| second < *at) else {
                 return Err(format!(
                     "seed {seed}: the right half {right} did not come back after the second \
-                     start: {second:?}, {installed:?}"
+                     start: {second}, {installed:?}"
                 ));
             };
             let granted = report.granted_after(right, at);
