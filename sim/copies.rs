@@ -59,8 +59,8 @@ const GONE: Duration = Duration::from_secs(6);
 /// The longest that the run waits for it, and the slice in which it waits.
 const AFTER: Duration = Duration::from_secs(10);
 const SLICE: Duration = Duration::from_millis(50);
-/// The longest that a run waits for the next cut of a log. Six logs grow while one server is away, and
-/// each is cut several times in a second.
+/// The longest that a run waits for the next cut of a log. While a server is away the logs of each range
+/// that another one leads grow, and each is cut several times in a second.
 const CUTS: Duration = Duration::from_secs(1);
 
 /// How the servers of a run are set up.
@@ -132,6 +132,9 @@ pub struct Copies {
     pub overdue: Vec<(u64, u64)>,
     /// Whether the two others crashed in the step in which one of them cut a log.
     pub at_a_cut: bool,
+    /// Whether a log was cut while the third was away. A client goes on asking the leader that it knows,
+    /// so where the third led every range nobody writes until it is back.
+    pub written: bool,
     /// The logs that had been cut further than the record reached that their server had on its disk
     /// when it started again: whose, and of which range.
     pub unrecorded: Vec<(u64, u64)>,
@@ -184,7 +187,7 @@ impl Copies {
                 "server {server} cut its log of range {range} before the record was on its disk"
             ));
         }
-        if self.restarted && !self.at_a_cut {
+        if self.restarted && self.written && !self.at_a_cut {
             return fail(format!("no server cut a log within {CUTS:?}"));
         }
         let slow = |back: &Option<Duration>| back.is_none_or(|took| took > BACK);
@@ -239,6 +242,7 @@ pub fn run(seed: u64, setup: Setup, restarted: bool) -> Copies {
     let gone = sim.trace_len();
     sim.crash(at(AWAY));
     sim.run_for(GONE);
+    let written = sim.trace_from(gone).iter().any(cuts);
     let at_a_cut = restarted && runs_to_a_cut(&mut sim);
     if restarted {
         sim.crash(at(1));
@@ -323,10 +327,16 @@ pub fn run(seed: u64, setup: Setup, restarted: bool) -> Copies {
         for_nobody: all.for_nobody,
         overdue: before.not_cut(),
         at_a_cut,
+        written,
         unrecorded: unrecorded(&records, start, if restarted { 1 } else { AWAY }),
         most: (while_there.most, before.most, all.most),
         records,
     }
+}
+
+/// Whether a server cuts a log here.
+fn cuts(record: &TraceRecord) -> bool {
+    matches!(record.event, TraceEvent::RaftCompacted { .. })
 }
 
 /// Runs on to the end of the step in which a server cuts a log, for [`CUTS`] at most, and says whether one did.
@@ -336,7 +346,6 @@ fn runs_to_a_cut(sim: &mut Sim) -> bool {
     while sim.now().duration_since(since) < CUTS && sim.run_steps(1) > 0 {
         let came = sim.trace_from(seen);
         seen += came.len();
-        let cuts = |record: &TraceRecord| matches!(record.event, TraceEvent::RaftCompacted { .. });
         if came.iter().any(cuts) {
             return true;
         }
