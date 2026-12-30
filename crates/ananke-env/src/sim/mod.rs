@@ -903,7 +903,9 @@ impl Sim {
     /// such a mount: no file has a name on it, nothing waits for a sync, and no file is open. So
     /// nothing of it can reach the new one.
     ///
-    /// It draws nothing. Recorded as `DiskPut`. What the scenario has set for the node stays.
+    /// It draws nothing. Recorded as `DiskPut`. What the scenario has set for the node stays. A
+    /// [`SimFile`] that is still open from before names no file any more, neither on the new disk
+    /// nor on the node's own once that one is back: each use of it is an error.
     ///
     /// # Panics
     ///

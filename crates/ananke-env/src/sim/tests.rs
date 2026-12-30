@@ -3245,6 +3245,8 @@ fn a_disk_that_is_put_into_a_node_is_all_that_the_node_has() {
         },
     ];
     assert!(events(&sim).ends_with(&moved));
+    let left = sim.durable_contents(two, Path::new("/d/b"));
+    assert_eq!(left, None, "the file stayed behind without its directory");
     assert_eq!(sim.durable_contents(one, Path::new("/d/a")), None);
     assert_eq!(sim.durable_names(one, Path::new("/d")), [Path::new("b")]);
     assert_eq!(finds(&mut sim, one), Some(vec![file("b", b"two")]));
@@ -3282,8 +3284,71 @@ fn a_disk_that_is_taken_or_put_moves_the_number_of_the_names_up() {
     assert!(put > high, "put: {high}, then {put}");
 }
 
+/// A file that is made on a disk that was put in takes the place of none that came with it, also
+/// where more files were made on that disk than its new node has ever made.
+// D-305
+#[test]
+fn a_new_file_takes_the_place_of_none_on_a_disk_that_was_put_in() {
+    let (mut sim, one, two) = two_disks();
+    let disk = sim.take_disk(one);
+    sim.put_disk(two, disk);
+    let mut files = vec![("a".to_owned(), Bytes::from_static(b"one"))];
+    for (path, name) in [("/d/e", "e"), ("/d/f", "f"), ("/d/g", "g")] {
+        keeps(&mut sim, two, path, name.as_bytes(), 0);
+        files.push((name.to_owned(), Bytes::from_static(name.as_bytes())));
+        let found = finds(&mut sim, two);
+        assert_eq!(found.as_ref(), Some(&files), "after {path} was made");
+    }
+}
+
+/// A file that is still open from before its node's disk changed names none afterwards: not one
+/// that came with the new disk, not one that is made on it later, and not itself once its own disk
+/// is back.
+// D-305
+#[test]
+fn a_file_that_is_open_from_before_names_none_on_the_next_disk() {
+    let mut sim = Sim::new(SimConfig::new(5));
+    let (one, two) = (sim.add_node(), sim.add_node());
+    keeps(&mut sim, one, "/d/a", b"one", 0);
+    keeps(&mut sim, two, "/d/b", b"two", 0);
+    let (env, opened) = (sim.env(one), log());
+    let out: Log<SimFile> = opened.clone();
+    env.clone().spawn("opener", async move {
+        let write = OpenOptions::new().write(true);
+        let file = env.fs().open(Path::new("/d/a"), write).await.unwrap();
+        out.lock().unwrap().push(file);
+    });
+    sim.run_for(ms(1));
+    let open = opened.lock().unwrap().pop().unwrap();
+    sim.crash(one);
+    sim.crash(two);
+    let (own, other) = (sim.take_disk(one), sim.take_disk(two));
+    let file = |name: &str, bytes: &'static [u8]| (name.to_owned(), Bytes::from_static(bytes));
+    let disks = [
+        (Disk::empty(), None),
+        (other, Some(file("b", b"two"))),
+        (own, Some(file("a", b"one"))),
+    ];
+    for (disk, came) in disks {
+        sim.put_disk(one, disk);
+        keeps(&mut sim, one, "/d/new", b"new", 0);
+        let (file_before, wrote) = (open.clone(), log());
+        let done: Log<Option<std::io::ErrorKind>> = wrote.clone();
+        sim.env(one).spawn("holder", async move {
+            let written = file_before.write_at(0, Bytes::from_static(b"XX")).await;
+            done.lock().unwrap().push(written.err().map(|e| e.kind()));
+        });
+        sim.run_for(ms(1));
+        let wrote = wrote.lock().unwrap().pop().unwrap();
+        let files: Vec<_> = came.into_iter().chain([file("new", b"new")]).collect();
+        let found = (finds(&mut sim, one), wrote);
+        assert_eq!(found, (Some(files), Some(std::io::ErrorKind::NotFound)));
+        sim.crash(one);
+    }
+}
+
 /// What a scenario has set for a node stays with the node when its disk goes: how long its
-/// operations take, and what it refuses next.
+/// operations take, and what it refuses next, by the kind of the operation or by their count.
 // D-305
 #[test]
 fn a_nodes_delay_and_its_refusals_do_not_go_with_its_disk() {
@@ -3291,6 +3356,7 @@ fn a_nodes_delay_and_its_refusals_do_not_go_with_its_disk() {
     sim.set_disk_delay(one, ms(3), ms(3));
     let fs = sim.env(one).fs().clone();
     fs.refuse_next(Refused::SyncDir, |_| true);
+    fs.refuse_after(3, std::io::ErrorKind::Other);
     let disk = sim.take_disk(one);
     sim.put_disk(two, disk);
     sim.put_disk(one, Disk::empty());
@@ -3311,6 +3377,8 @@ fn a_nodes_delay_and_its_refusals_do_not_go_with_its_disk() {
     };
     let (took, refused) = made(&mut sim, one);
     assert!(refused && ms(5) < took && took < ms(7), "{took:?}");
+    let (_, refused) = made(&mut sim, one);
+    assert!(refused, "the refusal of the fourth operation is gone");
     assert_eq!(made(&mut sim, two), (Duration::ZERO, false));
 }
 
@@ -3519,7 +3587,8 @@ fn no_disk_is_mounted_over_what_waits_for_a_sync() {
 }
 
 /// No disk is mounted over one of which the process has a file open, though that has no name and
-/// nothing waits for a sync: the handle, or a clone of it, would write into another file there.
+/// nothing waits for a sync: the process would go on with it, or with a clone, under a real mount,
+/// and here each use of it would be an error.
 // D-306
 #[test]
 fn no_disk_is_mounted_under_an_open_file() {
