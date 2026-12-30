@@ -41,14 +41,14 @@ before you write again. To begin anew, delete the directory `three-nodes`.
 
 ## When a node ends with exit code 21
 
-**21: the disk gave an error.** The last line has the system's reason, and at a start also what the node was doing. It names no
-file. The node has given nothing up: its store is as it was, and the next start opens it. Put the cause right, and start the
-node again. Mostly it is one of these: a file of the store that this user may not read, a limit of open files that is too low
-(`ulimit -n`), or a disk that has gone read-only while the node ran.
+**21: the disk gave an error.** The last line has the system's reason, and at most places of a start also what the node was doing.
+It names no file. The node has given nothing up: its store is as it was, and the next start opens it. Put the cause right, and
+start the node again. Mostly it is one of these: a file of the store that this user may not read, a limit of open files that is
+too low (`ulimit -n`), or a disk that has gone read-only while the node ran.
 
-**One case is different.** Where the last line has `the re-seed's fresh engine`, something in the store was lost, and the node
-had given it up just before. The warning `RaftRefused` above it says why. Put the cause right and start the node again: the
-others fill it, so keep them running.
+**One case is different.** Where the log has the warning `RaftRefused` since the node's last start, something in the store was
+lost, and the node has given it up. The warning says why. Put the cause right and start the node again: the others fill it, so
+keep them running.
 
 **If several nodes end so at the same time,** look for one cause that they share. Nothing is lost by that, unless a log has
 `RaftRefused`. Do not empty a directory and do not start a node on a new one: put the cause right first.
