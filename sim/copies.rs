@@ -35,6 +35,10 @@ pub const VALUE: usize = 4 << 10;
 pub const LOG_BYTES: u64 = 64 << 10;
 /// How many entries of these values are the bound on the bytes.
 pub const BOUND: u64 = LOG_BYTES / (VALUE as u64 + ENTRY_COST);
+/// How much the engine of a server collects before it writes a table, and how long a segment of its
+/// log is. In [`mod@crate::reseed`] that is 16 KiB, which four of these values fill. The flusher would
+/// have work without a pause then, and a take waits for a pause.
+pub const MEMTABLE: u64 = 256 << 10;
 /// How many entries may come between the moment at which a log passes a bound and its cut: a record
 /// is written first, and a write of each round trip comes meanwhile.
 pub const MEANWHILE: u64 = 8;
@@ -85,6 +89,8 @@ impl Setup {
         server.raft.copies_on_demand = self.on_demand;
         server.raft.log_bytes = self.log_bytes;
         server.raft.snapshot_chunk = VALUE;
+        server.engine.memtable_bytes = MEMTABLE;
+        server.engine.segment_bytes = MEMTABLE;
         server
     }
 }
