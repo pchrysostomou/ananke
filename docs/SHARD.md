@@ -798,6 +798,7 @@ Phase 3 (Q12):
   (Q33, issue #44).
 - In-memory logs: about 594 MiB per node for its leader replicas at the snapshot
   threshold (four times as much for each that streams its last snapshot meanwhile, D-250), and its 2 000 follower replicas' logs unbounded under writes.
+  With `copies_on_demand` each log has a bound on its bytes too, a follower's as well (RAFT.md §1, D-301). There is none for the node.
 - The simulator: 2.7 GB of payload per run. SPEC asks the simulator for 1 000 ranges
   (SPEC §4); no scenario runs 10 000 (Q12).
 

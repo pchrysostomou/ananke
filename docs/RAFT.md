@@ -626,6 +626,23 @@ reported. The leader's own
 rules are unchanged: its threshold take, its hold-off, and D-037's condition for
 compacting.
 
+*Copies on demand* (D-301). A take copies all that the group holds, and nothing is applied
+meanwhile. With `copies_on_demand` no leader takes one by the threshold. It is off by
+default, and the program `ananke-server` has it on. Then:
+
+- Every server cuts its log by records, a leader too. The log is due once it holds more than
+  `snapshot_threshold` entries or more than `log_bytes`, where an entry counts its command
+  and 128 bytes. No write is refused for a bound.
+- A leader keeps what a follower has not matched, and what is behind a snapshot that it
+  streams, up to four times the bounds. Past that it cuts the log, and that follower needs a
+  copy. There is no designation by silence.
+- A follower keeps the newest half of the bounds. It may lead next, and the one that lacks a
+  few entries then gets them.
+- A leader takes a snapshot at the answer of a follower that needs one, if that answer came
+  after the cut, and streams it to every follower that waits for one. It takes none for a
+  server that is away. A take that fails is asked for again at the next answer. A server that
+  starts again knows only of its record, and takes a copy when one is needed.
+
 **Timing.** Election timeouts are drawn per node per election from the node's
 protocol stream over `[election_timeout_min, 2 × election_timeout_min)`; heartbeats
 every `election_timeout_min / 5`. The simulator's clocks skew and drift per node, so
@@ -1426,6 +1443,7 @@ no known-buggy variant: its crash test,
 | `ReadTakesTheRoundUnderWay` | §1: where reads share rounds, a read that comes while one is under way waits for the next (D-297); the variant lets it take the one under way, whose appends left before the read came | a directed schedule in `crates/ananke-raft/tests/lease.rs` and the random schedules of the cores (`sim/tests/cores.rs`): a stale read | a read that comes between a follower's answer and its arrival, while the others have elected a leader that has committed a write |
 | `HeartbeatAtTheReadsReadingCounts` | §1: a read's time is more than what any append carries that left before the read came (D-297); the variant gives a read that comes while no round is under way what the clock reads, the core as a review found it | linearizability: a read misses a write on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::stood_still_after_a_heartbeat`; the random schedules of the cores (`sim/tests/cores.rs`): a stale read; and a directed schedule in `crates/ananke-raft/tests/lease.rs` | a heartbeat that a tick sends, whose answer is late, a leader whose machine and clock stand still from that moment on, and a read at the reading at which they go on, while its successor has answered a write |
 | `ReadMissesItsOwnRound` | §1: an append carries the time of the latest read (D-297); the variant's carries the clock's reading alone, as from a server that puts its clock over what the core said | the time that a read takes: the round that began for it does not confirm it, and the next heartbeat does, on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::read_by_its_round`. No answer is wrong, so no other check of a server's run names it. In a core alone the check `a confirmed read waits` of `sim/cores.rs` does, on 2 292 of 6 000 random schedules | a read that no lease answers, at a leader to which nothing happens |
+| `CutsAndHasNothingToSend` | §1, copies on demand (D-301): a leader takes a snapshot when a follower needs one; the variant cuts its log by a record and takes none | a follower that was away for longer than the log reaches never comes back: `crates/ananke-raft/tests/copies.rs` on cores, `tests/snapshot.rs` beside it on the server of one group, and `sim/tests/copies.rs` on the node | with `copies_on_demand` off, where nothing differs |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's
