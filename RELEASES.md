@@ -75,6 +75,14 @@ and each time every node is back within 10 % of its share of replicas and leader
   acknowledged since, or go on with the store from before the snapshot, and nothing said so. A group can lose in that
   way a write that a client was told is done. The old engine ends its work first now. 0.3.0 has this fault too, and
   each server of 0.3.0 is one of these.
+- **A server whose store did not open once gave it up for good**
+  ([#467](https://github.com/pchrysostomou/ananke/issues/467)). One file that could not be read at that moment was
+  enough, or too low a limit of open files. Where all servers of a group started so, nobody had a copy left, and writes
+  that a client was told are done were gone. Such a start ends with the error now, and the next one has the whole store.
+- **The storage engine went on without a table that it could not read once**
+  ([#468](https://github.com/pchrysostomou/ananke/issues/468)). The next flush lost the table for good, and no later open
+  said so. `Engine::open` returns the error of the disk now, and drops a table only where the table itself is damaged or
+  not there.
 - **An old copy could come back over newer writes** ([#435](https://github.com/pchrysostomou/ananke/issues/435)). A
   server of `ananke-raft` alone passed over two errors of its disk at a start. Such a start ends with the error now.
 - **A server went on leading after an apply that failed, and answered no more**
