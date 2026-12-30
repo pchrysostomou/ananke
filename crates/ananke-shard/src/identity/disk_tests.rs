@@ -409,7 +409,12 @@ fn a_disk_that_is_mounted_while_the_node_waits_is_found_within_a_minute() {
             let found = Some(Began::Ends(End::AnotherDisk));
             assert_eq!(*began.lock().unwrap(), found, "mounted after {after} s");
             let next = start(&mut sim, node, variant, None);
-            assert_eq!(next, Some(Began::Runs(Some(FOUNDED))));
+            // D-309: what a re-seed builds is an engine that was built after a loss.
+            let rebuilt = true;
+            assert_eq!(
+                next,
+                Some(Began::Runs(Some(Identity { rebuilt, ..FOUNDED })))
+            );
         }
     }
 }

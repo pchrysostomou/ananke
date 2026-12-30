@@ -3173,9 +3173,12 @@ fn move_the_rebuilt(sim: &mut Sim, at: NodeId, x: u64) -> Option<String> {
         let left = fs.read_dir(&built).await.unwrap_or_default();
         *done.lock().expect("the word") = left.is_empty() && synced.iter().all(Result::is_ok);
     });
-    sim.run_for(SPLIT_SLICE);
+    let deadline = sim.now() + AUDIT_BUDGET;
+    while sim.now() < deadline && !*moved.lock().expect("the word") {
+        sim.run_for(AUDIT_STEP);
+    }
     let moved = *moved.lock().expect("the word");
-    (!moved).then(|| format!("node {x}'s rebuilt engine was not moved in {SPLIT_SLICE:?}"))
+    (!moved).then(|| format!("node {x}'s rebuilt engine was not moved in {AUDIT_BUDGET:?}"))
 }
 
 /// [`run_after_split`] at three nodes that know who they are and go by `rules`, where the engine that

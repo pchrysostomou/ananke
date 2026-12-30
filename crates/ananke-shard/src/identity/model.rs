@@ -165,7 +165,10 @@ impl World {
                 _ => {}
             }
         }
-        state.step(Event::Done);
+        // Only a step that did something ends with this.
+        if matches!(state.at, At::Doing(..)) {
+            state.step(Event::Done);
+        }
         state.node = state.node.map(plain);
         (state.question, state.silent) = (Some(1), SILENT);
         let gave_up = state
