@@ -9,6 +9,7 @@ use ananke_env::TraceEvent;
 use ananke_raft::store::{KeyPrefix, PURPOSE_CONFIG, PURPOSE_META};
 use ananke_shard::identity::Variant;
 use ananke_shard::invariants::all_for_moves;
+use ananke_shard::range::RangeId;
 use ananke_sim::{names, raft, seeds, sweep};
 use bytes::Bytes;
 
@@ -82,12 +83,15 @@ fn a_yes_under_way_elects_nobody_else_when_two_nodes_exchange_addresses() {
 fn the_first_state_has_no_address_of_a_file() {
     // A re-seed by the right node is no founding. It draws the `incarnation` of each replica, which is a
     // number (D-042). And it leaves out what the replica's stream brings: each range's configuration, and
-    // the descriptor of the users' range. Nothing else may differ, and what is there has to be the same.
-    let ranges = [0, 1, 2].map(KeyPrefix::group);
-    let drawn = ranges.each_ref();
-    let drawn = drawn.map(|range| range.key(PURPOSE_META, b"incarnation"));
-    let mut brought = vec![ranges[2].descriptor_key()];
-    brought.extend(ranges.map(|range| range.key(PURPOSE_CONFIG, b"config")));
+    // the descriptor of a users' range. Nothing else may differ, and what is there has to be the same.
+    let own = |key: &Bytes, is_there: bool| {
+        let range = u64::from_be_bytes(key[8..16].try_into().expect("a tenant and a table"));
+        let prefix = KeyPrefix::group(range);
+        let config = prefix.key(PURPOSE_CONFIG, b"config");
+        let descriptor = !RangeId(range).is_system() && *key == prefix.descriptor_key();
+        *key == prefix.key(PURPOSE_META, b"incarnation")
+            || !is_there && (*key == config || descriptor)
+    };
     // The keys whose values a founding by the other file has otherwise, and a re-seed by it.
     let differing = |seed, rules| {
         let ran = names::first_states(seed, rules);
@@ -100,8 +104,7 @@ fn the_first_state_has_no_address_of_a_file() {
                 .filter(|(key, value)| than.get(*key) != Some(*value));
             differs.map(|(key, _)| key.clone()).collect::<Vec<_>>()
         });
-        let missing = |key: &Bytes| brought.contains(key) && !ran.again.contains_key(key);
-        again.retain(|key| !drawn.contains(key) && !missing(key));
+        again.retain(|key| !own(key, ran.again.contains_key(key)));
         [founding, again]
     };
     let (failed, all, first) = failing(|seed| {
