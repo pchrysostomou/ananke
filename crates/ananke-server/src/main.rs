@@ -9,10 +9,11 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ananke_env::{Clock, Environment, FileSystem, OpenOptions, RealEnv};
+use ananke_env::{Clock, Either, Environment, FileSystem, OpenOptions, RealEnv, race};
 use ananke_server::echo::{self, Echo, Journal, SharedStats, Stats};
 use clap::{Args, Parser, Subcommand};
 
@@ -134,7 +135,8 @@ async fn wait_for_cluster(
 }
 
 /// Runs the echo node for the requested time, prints its stats, and exits non-zero if
-/// the protocol invariants were violated.
+/// the protocol invariants were violated. A node that ends before that, for example since
+/// it cannot listen, ends the program at once, which then says why.
 fn run_echo(args: EchoArgs) -> ExitCode {
     RealEnv::run(|env| async move {
         let stats = SharedStats::default();
@@ -150,21 +152,23 @@ fn run_echo(args: EchoArgs) -> ExitCode {
                 sync_dir_on_rotate: true,
             }),
         };
-        let barrier = args.startup_dir.map(|dir| (dir, config.clone()));
-        let task = env.spawn("echo", echo::node(env.clone(), config, stats.clone()));
-        let startup = match barrier {
-            Some((dir, members)) => wait_for_cluster(&env, &dir, &members, &stats).await,
-            None => Ok(()),
-        };
-        if startup.is_ok() {
-            if args.duration_secs == 0 {
+        let startup_dir = args.startup_dir;
+        let duration = Duration::from_secs(args.duration_secs);
+        let node = pin!(echo::node(env.clone(), config.clone(), stats.clone()));
+        let observation = pin!(async {
+            if let Some(dir) = &startup_dir {
+                wait_for_cluster(&env, dir, &config, &stats).await?;
+            }
+            if duration.is_zero() {
                 std::future::pending::<()>().await;
             }
-            env.clock()
-                .sleep(Duration::from_secs(args.duration_secs))
-                .await;
-        }
-        task.abort();
+            env.clock().sleep(duration).await;
+            Ok::<(), io::Error>(())
+        });
+        let outcome = match race(&env, node, observation).await {
+            Either::Left(error) => Err(error),
+            Either::Right(observed) => observed,
+        };
 
         let stats = echo::lock(&stats).clone();
         println!(
@@ -188,7 +192,7 @@ fn run_echo(args: EchoArgs) -> ExitCode {
                 journal.rotations
             );
         }
-        match startup
+        match outcome
             .map_err(|error| error.to_string())
             .and_then(|()| stats.check())
         {
