@@ -100,6 +100,16 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-30, a program runs a node with ranges (D-298 to D-300, D-302).** It is
+`ananke-server node --config FILE`, with `ananke-client` for the shell. It is to try, on one
+machine or in a trusted network, and not for real data. docs/RUNNING.md starts three nodes by
+hand, kills the one that leads and reads the key back, and
+`crates/ananke-server/tests/cluster.rs` does so in each CI run. A node refuses reads above a
+bound (D-295). Two faults that the work had shown were mended before it: one could lose
+acknowledged writes (D-303), the other gave a sound store up (D-304). The tag `v0.4.0`
+belongs on the merge that has both, 40c1a003. What comes next is in #459: a node that knows
+its own disk (#43), logs with a bound (#461), and then tests of real processes from outside.
+
 **2026-12-29, release 0.4.0 is prepared, and its tag and its publishing are the maintainer's
 (D-290).** The workspace is at 0.4.0, RELEASES.md has the notes, and the tests of
 `ananke-storage` have the store that this release wrote. D-291 corrects the notes. On its
