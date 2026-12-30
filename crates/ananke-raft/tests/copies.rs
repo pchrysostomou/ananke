@@ -493,7 +493,8 @@ fn a_leader_with_a_record_alone_takes_a_copy_when_it_is_needed() {
     assert!(!group.have(&[3], 2));
 }
 
-/// A take that cannot be made is asked for again when the follower answers next, until one is made.
+/// A take that cannot be made is asked for again each time that the follower answers, until one is
+/// made. Its answers are to heartbeats by then and to no probe.
 #[test]
 fn a_take_that_fails_is_asked_for_again() {
     let mut group = Group::new(&on());
@@ -585,8 +586,10 @@ fn a_new_leader_has_the_entries_that_another_lacks() {
 #[test]
 fn a_log_whose_end_is_replaced_is_counted_right() {
     let mut group = Group::new(&on());
+    // Server 3 lacks the last of these, so it is 2 that leads next.
+    group.silent.insert(3);
     group.writes(1, 8, 8);
-    group.silent.extend([2, 3]);
+    group.silent.insert(2);
     group.writes(1, 8, 1_000);
     let alone = group.servers[&1].log_bytes();
     group.silent.clear();

@@ -2440,9 +2440,15 @@ fn a_server_copies_its_store_only_for_a_follower_that_answers() {
             _ => None,
         });
         let cut = cut.max().unwrap_or(0);
+        // A copy that was taken last of all leaves nothing to apply behind it.
         let reached = |id: u64| {
             let has = events.iter().filter_map(|e| match e {
-                TraceEvent::RaftApply { server, index, .. } if *server == id => Some(*index),
+                TraceEvent::RaftApply { server, index, .. }
+                | TraceEvent::RaftSnapshot {
+                    server,
+                    last_index: index,
+                    ..
+                } if *server == id => Some(*index),
                 _ => None,
             });
             has.max().unwrap_or(0)
@@ -2463,6 +2469,7 @@ fn a_server_copies_its_store_only_for_a_follower_that_answers() {
         let (while_away, then, _, back) = run(seed, true, Variant::CutsAndHasNothingToSend);
         assert_eq!((while_away, then, back), (0, 0, 0), "seed {seed}");
         let (while_away, _, _, _) = run(seed, false, Variant::Correct);
+        println!("seed {seed}, the server of today: {while_away} copies");
         assert!(while_away >= 5, "seed {seed}: {while_away} copies");
     }
 }

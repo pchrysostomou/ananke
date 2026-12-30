@@ -5046,6 +5046,12 @@ impl Raft {
                 return;
             };
             if progress.probe.is_some_and(|probe| probe != prev_index) {
+                // D-301: a follower that waits for a copy is sent no probe. What it answers to a
+                // heartbeat says that it is there, and that is what a copy is taken at.
+                let waits = |progress: &Progress| self.waits_for_a_copy(progress);
+                if self.config.copies_on_demand && self.progress.get(&from).is_some_and(waits) {
+                    self.replicate(from, false);
+                }
                 return;
             }
             progress.next = hint.max(1).max(progress.matched + 1);
