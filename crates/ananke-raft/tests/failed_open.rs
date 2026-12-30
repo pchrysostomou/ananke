@@ -728,8 +728,8 @@ fn three_servers_that_each_may_not_read_one_file_once_have_all_that_they_acknowl
 /// place: one that is cut short reads as a lost store's. The server as it was leaves it so.
 #[test]
 fn a_first_start_that_meets_an_error_of_the_disk_leaves_no_store_that_counts_as_lost() {
-    let one = |variants: Variants, skip: u64, power: bool| {
-        let mut sim = Sim::new(SimConfig::new(30_406));
+    let one = |seed: u64, variants: Variants, skip: u64, power: bool| {
+        let mut sim = Sim::new(SimConfig::new(seed));
         let (node, clients) = (sim.add_node(), sim.add_node());
         let kind = KINDS[skip as usize % KINDS.len()];
         sim.env(node).fs().refuse_after(skip, kind);
@@ -750,34 +750,41 @@ fn a_first_start_that_meets_an_error_of_the_disk_leaves_no_store_that_counts_as_
         let read = get(&mut sim, clients, &[1], 0..5, time(&last));
         (refused, first, next, written, last, read)
     };
-    for power in [false, true] {
+    // A loss of power keeps a drawn part of the names that no sync has covered, so it has ten seeds.
+    for (power, seeds) in [(false, 1), (true, 10)] {
         let mut lost_as_it_was = BTreeMap::new();
-        let mut swept = Vec::new();
-        let mut skip = 0;
-        loop {
-            let (refused, first, next, written, last, read) = one(Variants::correct(), skip, power);
-            let at = format!("power {power}, operation {skip}, {refused:?}: {first:?}");
-            assert_eq!((next, written), (Began::Serves, 5), "{at}");
-            assert_eq!((last, read), (Began::Serves, 5), "{at}");
-            let Some(what) = refused else {
-                assert_eq!(first, Began::Serves, "a start without a refusal");
-                break;
-            };
-            if sweep_only(&first, &what, &mut swept) {
-                skip += 1;
-                continue;
-            }
-            assert!(matches!(&first, Began::Ends(_)), "{at}");
+        let mut operations = 0;
+        for seed in 30_406..30_406 + seeds {
+            let mut swept = Vec::new();
+            let mut skip = 0;
+            loop {
+                let (refused, first, next, written, last, read) =
+                    one(seed, Variants::correct(), skip, power);
+                let at =
+                    format!("seed {seed}, power {power}, operation {skip}, {refused:?}: {first:?}");
+                assert_eq!((next, written), (Began::Serves, 5), "{at}");
+                assert_eq!((last, read), (Began::Serves, 5), "{at}");
+                let Some(what) = refused else {
+                    assert_eq!(first, Began::Serves, "a start without a refusal");
+                    break;
+                };
+                if sweep_only(&first, &what, &mut swept) {
+                    skip += 1;
+                    continue;
+                }
+                assert!(matches!(&first, Began::Ends(_)), "{at}");
 
-            let as_it_was = Variants::of(&[Variant::FailedOpenIsLoss]);
-            let (same, first, next, written, last, read) = one(as_it_was, skip, power);
-            assert_eq!(same.as_ref(), Some(&what), "the same operation");
-            if (written, read) != (5, 5) {
-                lost_as_it_was.insert(what, (first, next, written, last, read));
+                let as_it_was = Variants::of(&[Variant::FailedOpenIsLoss]);
+                let (same, first, next, written, last, read) = one(seed, as_it_was, skip, power);
+                assert_eq!(same.as_ref(), Some(&what), "the same operation");
+                if (written, read) != (5, 5) {
+                    lost_as_it_was.insert(what, (first, next, written, last, read));
+                }
+                skip += 1;
             }
-            skip += 1;
+            operations = skip;
         }
-        println!("power {power}: {skip} operations of a first start; as it was:");
+        println!("power {power}: {operations} operations of a first start; as it was:");
         for (what, course) in &lost_as_it_was {
             println!("  the {what}: {course:?}");
         }
@@ -785,7 +792,9 @@ fn a_first_start_that_meets_an_error_of_the_disk_leaves_no_store_that_counts_as_
         let marker =
             |what: &str| lost_as_it_was.contains_key(&format!("{what} of {DIR}/RAFT-STORE"));
         assert!(marker("write"), "power {power}");
-        assert!(marker("sync"), "power {power}");
+        // Where the process alone ends, a sync that was refused costs nothing: the next start reads the
+        // marker whole and puts it on the disk again (D-275).
+        assert_eq!(marker("sync"), power, "power {power}");
     }
 }
 

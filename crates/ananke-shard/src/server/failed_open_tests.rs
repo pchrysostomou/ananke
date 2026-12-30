@@ -388,7 +388,10 @@ fn an_error_of_the_disk_while_a_damaged_engine_is_replaced_ends_the_start_and_th
     println!("{operations} operations of a start that replaces its engine, each refused once");
     println!("what the next start said of the engine that it found: {again:?}");
     println!("the node goes on without: {went_on:?}");
-    assert!(again.contains_key("whole"), "{again:?}");
+    // The mark that the new engine is whole is the last that such a start asks of the disk.
+    assert!(!again.contains_key("whole"), "{again:?}");
     assert!(again.contains_key(UNFINISHED_RESEED), "{again:?}");
+    let marked = |reason: &String| reason.contains("marker says this store lost state");
+    assert!(again.keys().any(marked), "{again:?}");
     assert!(went_on.is_empty(), "{went_on:?}");
 }
