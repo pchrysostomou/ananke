@@ -365,16 +365,24 @@ impl<F: File> OpenJournal<F> {
     }
 }
 
-/// Runs one echo node until its socket closes or the task is aborted. A node that
-/// cannot bind, or cannot open its journal, returns at once.
-pub async fn node<E: Environment>(env: E, echo: Echo, stats: SharedStats) {
-    let Ok(sock) = env.net().bind(echo.listen).await else {
-        return;
+/// Runs one echo node until the task is aborted, or until something fails that the node
+/// cannot go on without. That error is what it gives back: a node that cannot listen names
+/// its address, and one that cannot open its journal names the directory.
+pub async fn node<E: Environment>(env: E, echo: Echo, stats: SharedStats) -> io::Error {
+    let sock = match env.net().bind(echo.listen).await {
+        Ok(sock) => sock,
+        Err(e) => {
+            let what = format!("cannot listen on {}: {e}", echo.listen);
+            return io::Error::new(e.kind(), what);
+        }
     };
     let mut journal = match &echo.journal {
         Some(config) => match open_journal(&env, config, &stats).await {
             Ok(open) => Some(open),
-            Err(_) => return,
+            Err(e) => {
+                let what = format!("cannot open the journal in {}: {e}", config.dir.display());
+                return io::Error::new(e.kind(), what);
+            }
         },
         None => None,
     };
@@ -384,7 +392,7 @@ pub async fn node<E: Environment>(env: E, echo: Echo, stats: SharedStats) {
         let recv = pin!(sock.recv());
         let timer = pin!(env.clock().sleep_until(next_ping));
         match race(&env, recv, timer).await {
-            Either::Left(Err(_)) => return,
+            Either::Left(Err(e)) => return e,
             Either::Left(Ok((from, msg))) => match Message::decode(&msg) {
                 Some(Message::Ping(n)) => {
                     let _ = sock.send(from, Message::Pong(n).encode()).await;
