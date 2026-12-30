@@ -451,6 +451,8 @@ impl World {
         let scene = Scene {
             draws: scene.draws + 2,
             corrects: false,
+            // By answers to the open question alone, however old those before were.
+            old: false,
             ..*scene
         };
         for at in 0..scene.nodes.len() {
