@@ -1,5 +1,6 @@
 //! What the tests share that run the built program as a process (D-299, D-302).
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::pin;
@@ -13,6 +14,7 @@ use ananke_raft::apply::Command as Asked;
 use ananke_raft::client::{Reply, Request};
 use ananke_shard::RangeId;
 use ananke_shard::client::{RangedRequest, RangedResponse};
+use ananke_shard::identity::Named;
 use bytes::Bytes;
 
 /// The range that has every key of a user, until somebody splits it.
@@ -68,22 +70,40 @@ pub fn addresses() -> (Vec<SocketAddr>, Lock) {
 
 /// Asks `done` until it says yes. A minute is far more than any of it takes. `done` can run an environment
 /// of its own, so it is not asked inside of one.
-pub fn wait(what: &str, mut done: impl FnMut() -> bool) {
+pub fn wait(what: &str, done: impl FnMut() -> bool) {
+    assert!(within_a_minute(done), "{what}: not within a minute");
+}
+
+fn within_a_minute(mut done: impl FnMut() -> bool) -> bool {
     let clock = RealEnv::run(|env| std::future::ready(*env.clock()));
     let end = clock.now() + Duration::from_secs(60);
     while !done() {
-        assert!(clock.now() < end, "{what}: not within a minute");
+        if clock.now() >= end {
+            return false;
+        }
         RealEnv::run(|env| async move { env.clock().sleep(Duration::from_millis(5)).await });
     }
+    true
 }
 
-/// The exit code of `child`, which is `who` and has to end.
+/// The exit code of `child`, which is `who` and has to end. Where it does not, its last words are told.
 pub fn end_of(who: &str, child: &mut Running) -> Option<i32> {
     let mut code = None;
-    wait(&format!("the end of {who}"), || {
+    let ended = within_a_minute(|| {
         code = child.0.try_wait().expect("a child");
         code.is_some()
     });
+    if !ended {
+        child.0.kill().expect("killed");
+        let mut said = String::new();
+        if let Some(errors) = child.0.stderr.as_mut() {
+            errors.read_to_string(&mut said).expect("a text");
+        }
+        let last: Vec<&str> = said.lines().rev().take(5).collect();
+        panic!(
+            "the end of {who}: not within a minute. Its last words, the newest first: {last:#?}"
+        );
+    }
     code.and_then(|code| code.code())
 }
 
@@ -92,6 +112,8 @@ pub fn ask(to: SocketAddr, range: RangeId, command: Asked) -> Option<Reply> {
     RealEnv::run(|env| async move {
         let any = "127.0.0.1:0".parse().expect("an address");
         let sock = env.net().bind(any).await.expect("a socket");
+        // A node that knows who it is hears nobody without the head.
+        let sock = Named::client(env.clone(), sock);
         let request = Request {
             client: 9,
             seq: 1,

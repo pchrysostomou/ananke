@@ -461,16 +461,20 @@ fn an_error_of_the_disk_while_the_store_starts_is_told_as_one() {
     let made = |path: std::path::PathBuf| {
         RealEnv::run(|env| async move { env.fs().create_dir_all(&path).await }).expect("made");
     };
-    // `NODE` is written before the format, so a disk without room does not get that far.
-    made(node.at("data/engine/RAFT-FORMAT.tmp"));
+    // `NODE` is written before the format, so a disk without room does not get that far. The format is mended
+    // in its own file, so that file may be read here and not written.
+    let mode = |mode: &str| format!("chmod {mode} \"${{1%/*}}/data/engine/RAFT-FORMAT\";");
     ends(
         &node,
-        "",
-        "healing the store's format record: Is a directory",
+        &mode("400"),
+        "healing the store's format record: Permission denied",
     );
-    node.moves("data/engine/RAFT-FORMAT.tmp", false);
     made(node.at("data/engine/install/CURRENT"));
-    ends(&node, "", "adopting an installed snapshot: Is a directory");
+    ends(
+        &node,
+        &mode("600"),
+        "adopting an installed snapshot: Is a directory",
+    );
     let node = Node::member();
     node.moves("data/engine/RAFT-FORMAT", true);
     ends(&node, "", "reading the store's format: Is a directory");
