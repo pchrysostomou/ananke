@@ -254,8 +254,8 @@ fn a_store_that_another_cluster_founded_is_refused() {
     assert_eq!(node.holds(), held);
     let mut moved = node.ports.clone();
     moved[2].set_port(1);
-    for ports in [&moved, &node.ports] {
-        node.file("", ports);
+    for ports in [moved, node.ports.clone()] {
+        node.file("", &ports);
         node.run_until(OPENED);
         node.kill();
     }
