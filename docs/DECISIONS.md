@@ -54453,4 +54453,62 @@ changes.
 
 ---
 
-_Next entry: D-308. Add one before implementing anything not covered above._
+## D-308 — A packet says which store sends it and which store it is for, and inside a node the three have names
+
+**Decided 2026-12-30** as the next part of step 9 of the program that runs real nodes (D-292), after D-306. It is a part
+of #43.
+
+**Question.** A node knew the others by their addresses alone. A packet said nothing about its sender's store, and
+nothing about whom it was for. So a yes to a vote counted for whoever was at the address when it came, and the first
+state of range 0, which every node writes by itself, held the addresses of that node's own file.
+
+**Decided.**
+- *The head.* 52 bytes stand in front of each packet of a node that knows who it is (D-306): a tag, the kind, the
+  numbers of the cluster, the node, its store and its start, the store that the packet is for, how many stores each of
+  the three has had, and a CRC-32C. Behind kind 0 stands a packet of before, byte for byte. Kinds 1 to 3 are a
+  question, its answer and "ask me"; 4 to 6 have numbers, and this version drops them and says so; 7 and 8 are an
+  operator's. The tags 0x61 to 0x6f are kept for later forms. A packet of one is dropped, and the log names a later
+  version and no stranger.
+- *What is taken* (`Book::judge`). A packet for another store is dropped before anything else is asked, and its sender
+  hears "ask me", once a second at most. One of kind 0 from a node has to name a store. Another cluster's packet is
+  dropped and nobody answers it. A client's request is taken; one that names another cluster is refused in words
+  (`AnotherCluster`), and so is each at a node that is no member yet (`NoMemberYet`). Such a node sends and takes no
+  packet of the server.
+- *Names.* `0.0.0.N:0` stands for node N of the three, in the routes, the lookups, the collector and the records of
+  range 0. `Named` turns it into the place where the node was last heard, at each send, and gives it as the sender of
+  what the node sends. A node beyond the three and a client keep their real addresses.
+- *One bound.* `Named::largest` is the longest packet that fits with the head, and the outbox, the snapshots and the
+  installs go by it. The plans of `summary.rs` count the head always: two replicas fewer of 671,000.
+- *`identity: None`* sends what it sent: no head, no wait and no draw.
+
+**Two things are other than the design has them.**
+- *The sender asks a node beyond the three for its store first,* and drops the packet that it had for it. The design
+  asked this at the receiver alone. But the address of such a node says no store, and a packet for no store is dropped
+  by the first rule, so without the question the first packet to it would never be taken. Raft sends again.
+- *The digest of the bootstrap configuration covers the three names alone.* It covers each entry of `servers`, and a
+  file may name nodes beyond, whose entries are addresses. With them in it two files that differ in an address would
+  found two clusters. The nodes beyond stay in the address book.
+
+**Turned down.** Addresses as they are, with the store in each Raft message: every reader of range 0 would go on
+comparing addresses, and a node that moves would be another one. A head for `None` too: each pinned seed would move.
+
+**What this does not do.** A member that runs takes an operator's order from the wire and does nothing with it; that
+it answers one comes with the founding (D-309). Nothing compares the counts of the head yet (rules 3 and 4 of the
+design), so a store that was replaced is not told so. The place where a node was last heard is kept in memory and not
+on the disk. `movement.rs` reads range 0 from outside a node and does not know the names yet.
+
+**Tests.**
+- `head_tests.rs` and `named_tests.rs`: each byte of the head changed to each other value, and each length that is
+  cut; the later forms and the unknown kinds; the table of what is taken. Red when planted: a client's packet taken by
+  a node that is no member, kind 0 for nobody taken, the sum not compared, "ask me" without its limit, a packet of the
+  server sent by a node that is no member.
+- `sim/names.rs`, at 200 seeds, each beside its broken node. *Two nodes exchange their addresses while a yes to a vote
+  is under way:* `NoReceiver` has two leaders in one term on 199 of 200 seeds; on seed 17 the first leader led in
+  term 2 alone. The course is made by hand, with a second delivery of the packet. *A collection and a lookup end:*
+  `RealAddressAsFrom` ends neither, on every seed. *Range 0's first state is the same for two files that differ in
+  addresses alone,* at a founding and at a re-seed: `AddressInTheFirstState` shows on every seed.
+- The digests of the 185 families are what they were.
+
+---
+
+_Next entry: D-309. Add one before implementing anything not covered above._
