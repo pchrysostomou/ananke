@@ -414,8 +414,8 @@ fn sockets_exchange_messages_both_ways() {
     });
 }
 
-/// D-015: kill the connection mid-traffic; the pair must recover, and frames in flight
-/// must be lost rather than duplicated.
+/// D-015, D-307: kill the connection mid-traffic; the pair must recover. Frames may be lost with
+/// the connection, and none comes twice.
 #[test]
 fn killed_connection_recovers_without_duplicates() {
     RealEnv::run(|env| async move {
@@ -437,9 +437,9 @@ fn killed_connection_recovers_without_duplicates() {
             assert_eq!(number(&msg), n);
         }
 
-        // Kill: dropping b1 closes its listener and the accepted connection. Frame 10
-        // is written into a dead connection and lost; the write error is noticed at
-        // the latest on the next frame, after which frames queue until reconnection.
+        // Kill: dropping b1 closes its listener and the accepted connection. A frame that is
+        // written into the dead connection is lost. The sender sees the end by itself or by a
+        // write that fails, and what is still queued then waits for the next connection.
         drop(b1);
         for n in 10..20 {
             a.send(b_addr, frame(n)).await.unwrap();
@@ -464,12 +464,9 @@ fn killed_connection_recovers_without_duplicates() {
             }
         }
 
-        // Nothing from before the kill is delivered again, frame 10 is gone, and what
-        // survives is one contiguous in-order tail.
-        assert!(
-            got[0] >= 11,
-            "frame 10 was in flight and must be lost: {got:?}"
-        );
+        // Nothing that b1 had is delivered again, and what survives is one contiguous in-order
+        // tail. It begins with frame 10 where the sender saw the end before it wrote that one.
+        assert!(got[0] >= 10, "b1 had frame {} already: {got:?}", got[0]);
         let expected: Vec<u32> = (got[0]..30).collect();
         assert_eq!(got, expected, "tail must be contiguous with no duplicates");
     });
