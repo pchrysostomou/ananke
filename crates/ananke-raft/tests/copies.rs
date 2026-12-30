@@ -537,6 +537,24 @@ fn a_new_leader_has_the_entries_that_another_lacks() {
     );
 }
 
+/// What a log holds is known also where a later leader replaces its end. The host counts it in each
+/// step ([`Group::hears`]).
+#[test]
+fn a_log_whose_end_is_replaced_is_counted_right() {
+    let mut group = Group::new(&on());
+    group.writes(1, 8, 8);
+    group.silent.extend([2, 3]);
+    group.writes(1, 8, 1_000);
+    let alone = group.servers[&1].log_bytes();
+    group.silent.clear();
+    group.two_leads_three();
+    group.silent.clear();
+    group.writes(2, 4, 8);
+    group.ticks(10);
+    assert!(group.all_have(2));
+    assert!(alone > 8_000 && group.servers[&1].log_bytes() < 8_000);
+}
+
 /// With the longest values the log is cut by its bytes, to one bound while all followers are there
 /// and to four while one is away. The bound on entries alone lets it grow to all that is written
 /// here, sixteen times as much. The test prints what the logs hold on average.
