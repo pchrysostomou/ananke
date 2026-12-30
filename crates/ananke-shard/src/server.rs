@@ -243,11 +243,11 @@ pub struct ServerConfig {
     /// counts too that a majority or the lease has confirmed and that waits for its entry to be applied,
     /// and a leader in good order refuses reads where its applies lag far behind.
     ///
-    /// The number bounds the memory that the waiting reads of one range take, so those of a node take
-    /// up to that times the ranges that it leads. It also says how soon a client hears of a leader that
-    /// nobody confirms. So it has to be more than the clients of a range have in flight with it under an
-    /// honest load. Zero refuses every read. The simulator gives its nodes no bound here, and holds what
-    /// waited to its own number instead ([`READS_OUTSTANDING`]).
+    /// The number counts reads and not their bytes: a node keeps up to that many for each range that it
+    /// leads, each with its key. It also says how soon a client hears of a leader that nobody confirms.
+    /// So it has to be more than the clients of a range have in flight with it under an honest load. Zero
+    /// refuses every read. The simulator gives its nodes no bound here, and holds what waited to its own
+    /// number instead ([`READS_OUTSTANDING`]).
     // D-289, D-295
     pub reads_outstanding: usize,
     /// Whether a leader's lease may answer a client's read (RAFT.md §1). It governs reads alone. A

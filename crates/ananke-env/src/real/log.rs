@@ -64,7 +64,8 @@ const QUIET: Duration = Duration::from_secs(10);
 /// The trace has an event for each refused read, and there can be thousands in a second. A line for each
 /// would bury the log and hold up the node, which writes them itself. So the first of a range is a warning,
 /// the ones after it are details, and one line more says how many they were once there has been none for
-/// [`QUIET`]. That line comes with the next event of any kind, so on an idle node it can come late.
+/// [`QUIET`]. That line comes with one of the node's next events, though not with those of the network, so
+/// it can come late. Its seconds are right then too.
 // D-295
 #[derive(Default)]
 pub(super) struct ReadsRefused(Mutex<BTreeMap<(u64, u64), Refused>>);

@@ -44,8 +44,9 @@ before you write again. To begin anew, delete the directory `three-nodes`.
 A leader answers a read once a second node has confirmed that it still leads. In that range 4,096 reads wait for this, so the
 node refuses each further one and tells its client to ask again. The log has this line once, as it begins. A later line, `has
 refused no read of range`, says how many they were. The node is in order and has lost nothing. Mostly one node of the three
-was filled again after a loss (`RaftRefused` in its log), which confirms no read any more, and the other one is away or slow:
-bring that one back.
+was filled again after a loss (its log has `RaftRefused` at the start that found the loss, and `RaftReseeded` at each start
+since). Such a node confirms no read any more. If the other one is away or slow then, bring that one back. It can also be that
+this node is far behind with what it has to apply.
 
 ## When a node ends with exit code 21
 
