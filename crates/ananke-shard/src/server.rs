@@ -239,10 +239,15 @@ pub struct ServerConfig {
     pub merge_without: Option<crate::merge::Rule>,
     /// How many reads of one range may wait on this node for their confirmation. While as many wait
     /// it refuses each further one as it comes, with `NotLeader` and no hint, which tells a client to
-    /// ask again later. It is what bounds the memory that waiting reads take, and how soon a client
-    /// hears of a leader that nobody confirms, so it has to be more than the clients of a range have in
-    /// flight with it under an honest load. Zero refuses every read. The simulator gives its nodes no
-    /// bound here, and holds what waited to its own number instead ([`READS_OUTSTANDING`]).
+    /// ask again later. A read counts from its coming until the core hands it back to be served. So one
+    /// counts too that a majority or the lease has confirmed and that waits for its entry to be applied,
+    /// and a leader in good order refuses reads where its applies lag far behind.
+    ///
+    /// The number bounds the memory that the waiting reads of one range take, so those of a node take
+    /// up to that times the ranges that it leads. It also says how soon a client hears of a leader that
+    /// nobody confirms. So it has to be more than the clients of a range have in flight with it under an
+    /// honest load. Zero refuses every read. The simulator gives its nodes no bound here, and holds what
+    /// waited to its own number instead ([`READS_OUTSTANDING`]).
     // D-289, D-295
     pub reads_outstanding: usize,
     /// Whether a leader's lease may answer a client's read (RAFT.md §1). It governs reads alone. A

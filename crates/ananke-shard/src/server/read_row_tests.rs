@@ -276,6 +276,9 @@ fn a_read_above_the_nodes_setting_is_refused_and_the_node_goes_on() {
 ///
 /// `ReadsOutliveTheirCore`, the node before D-295, tells nobody and keeps them registered. Nothing takes
 /// them back any more, so with as many as its setting allows it refuses every read of the range for good.
+///
+/// A core that does not lead holds no read. What is registered beside one was left behind before, and an
+/// install in its place takes none of it back, so that its number still names the fault.
 // D-295
 #[test]
 fn an_install_over_a_core_that_leads_gives_its_reads_up() {
@@ -293,11 +296,11 @@ fn an_install_over_a_core_that_leads_gives_its_reads_up() {
         for seq in 0..3 {
             assert_eq!(ask(seq), taken, "read {seq}, {given_up}");
         }
-        let switched = SnapAnswer::Switched {
+        let switched = |last_index| SnapAnswer::Switched {
             range: own.range,
             at: Identity {
                 term: 2,
-                last_index: 30,
+                last_index,
                 last_term: 2,
                 take: 0,
             },
@@ -306,7 +309,7 @@ fn an_install_over_a_core_that_leads_gives_its_reads_up() {
             before: Some(Box::new(own.clone())),
             decided: host.env.decision(),
         };
-        let work = host.local_core(&Local::Snapshot(switched), &core);
+        let work = host.local_core(&Local::Snapshot(switched(30)), &core);
         let CoreWork::Restore(installed) = work else {
             panic!("an install puts a core of its own there, {given_up}");
         };
@@ -332,6 +335,13 @@ fn an_install_over_a_core_that_leads_gives_its_reads_up() {
         }
         let above = (false, Some(refused));
         assert_eq!(ask(6), above, "one above the setting, {given_up}");
+        // The next install finds a core that follows, with three reads beside it.
+        let work = host.local_core(&Local::Snapshot(switched(40)), &installed);
+        assert!(matches!(work, CoreWork::Restore(_)), "{given_up}");
+        let answer = host.answers.remove_first(|_| true);
+        assert!(answer.is_none(), "a follower's install, {given_up}");
+        let replica = host.replica(own.range).expect("it holds the range");
+        assert_eq!(lock(&replica).reads.unconfirmed(), 3, "{given_up}");
     }
 }
 
