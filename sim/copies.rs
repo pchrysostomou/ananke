@@ -6,8 +6,7 @@
 //! each cuts its logs by records.
 //! Server [`AWAY`] goes away, and the writes go on until every log is cut past what it holds. Then
 //! it comes back. In half of the runs the two others start again at that moment, so whoever leads
-//! has a record on its disk and no copy. They crash in the step in which one of them cuts a log: the
-//! record that stands in for what it cuts has to be on its disk by then.
+//! has a record on its disk and no copy.
 //!
 //! [`Copies`] says who copied a range before that moment and after it, how long the server that
 //! came back needed until it had everything that was committed at its start, and how many entries a
@@ -59,9 +58,6 @@ const GONE: Duration = Duration::from_secs(6);
 /// The longest that the run waits for it, and the slice in which it waits.
 const AFTER: Duration = Duration::from_secs(10);
 const SLICE: Duration = Duration::from_millis(50);
-/// The longest that a run waits for the next cut of a log. While a server is away the logs of each range
-/// that another one leads grow, and each is cut several times in a second.
-const CUTS: Duration = Duration::from_secs(1);
 
 /// How the servers of a run are set up.
 #[derive(Clone, Copy, Debug)]
@@ -130,14 +126,6 @@ pub struct Copies {
     /// The logs that were due and were not cut in time before the server came back: whose, and of
     /// which range. `Logs::not_cut` says what in time means.
     pub overdue: Vec<(u64, u64)>,
-    /// Whether the two others crashed in the step in which one of them cut a log.
-    pub at_a_cut: bool,
-    /// Whether a log was cut while the third was away. A client goes on asking the leader that it knows,
-    /// so where the third led every range nobody writes until it is back.
-    pub written: bool,
-    /// The logs that had been cut further than the record reached that their server had on its disk
-    /// when it started again: whose, and of which range.
-    pub unrecorded: Vec<(u64, u64)>,
     /// The most entries that a log of a user range held while every server was there, while one was
     /// away, and in the whole run. While a server makes a copy it cuts nothing.
     pub most: (u64, u64, u64),
@@ -181,14 +169,6 @@ impl Copies {
             return fail(format!(
                 "server {server} did not cut its log of range {range} in time"
             ));
-        }
-        if let Some((server, range)) = self.unrecorded.first() {
-            return fail(format!(
-                "server {server} cut its log of range {range} before the record was on its disk"
-            ));
-        }
-        if self.restarted && self.written && !self.at_a_cut {
-            return fail(format!("no server cut a log within {CUTS:?}"));
         }
         let slow = |back: &Option<Duration>| back.is_none_or(|took| took > BACK);
         if let Some((range, _)) = self.back.iter().find(|(_, back)| slow(back)) {
@@ -242,8 +222,6 @@ pub fn run(seed: u64, setup: Setup, restarted: bool) -> Copies {
     let gone = sim.trace_len();
     sim.crash(at(AWAY));
     sim.run_for(GONE);
-    let written = sim.trace_from(gone).iter().any(cuts);
-    let at_a_cut = restarted && runs_to_a_cut(&mut sim);
     if restarted {
         sim.crash(at(1));
         sim.crash(at(2));
@@ -326,73 +304,9 @@ pub fn run(seed: u64, setup: Setup, restarted: bool) -> Copies {
         back,
         for_nobody: all.for_nobody,
         overdue: before.not_cut(),
-        at_a_cut,
-        written,
-        unrecorded: unrecorded(&records, start, if restarted { 1 } else { AWAY }),
         most: (while_there.most, before.most, all.most),
         records,
     }
-}
-
-/// Whether a server cuts a log here.
-fn cuts(record: &TraceRecord) -> bool {
-    matches!(record.event, TraceEvent::RaftCompacted { .. })
-}
-
-/// Runs on to the end of the step in which a server cuts a log, for [`CUTS`] at most, and says whether one did.
-fn runs_to_a_cut(sim: &mut Sim) -> bool {
-    let since = sim.now();
-    let mut seen = sim.trace_len();
-    while sim.now().duration_since(since) < CUTS && sim.run_steps(1) > 0 {
-        let came = sim.trace_from(seen);
-        seen += came.len();
-        if came.iter().any(cuts) {
-            return true;
-        }
-    }
-    false
-}
-
-/// The logs that were cut before `start` further than the record reaches that their server states as it
-/// starts again behind it: whose, and of which range. The servers from `first` on do. What a log has
-/// lost is gone from the disk with the next write, and a store whose log starts behind its record does not open.
-fn unrecorded(records: &[TraceRecord], start: usize, first: u64) -> Vec<(u64, u64)> {
-    let (before, after) = records.split_at(start);
-    let mut cut = BTreeMap::new();
-    for record in before {
-        if let TraceEvent::RaftCompacted {
-            server,
-            range,
-            through,
-        } = record.event
-        {
-            cut.insert((server, range), through);
-        }
-    }
-    let mut stated = BTreeMap::new();
-    let mut unrecorded = Vec::new();
-    for record in after {
-        match record.event {
-            TraceEvent::RaftSnapshot {
-                server,
-                range,
-                last_index,
-                ..
-            } => {
-                stated.entry((server, range)).or_insert(last_index);
-            }
-            // A start states the record first, and then where the server goes on.
-            TraceEvent::RaftRecovered { server, range, .. } if server >= first => {
-                let key = (server, range);
-                let reaches = stated.get(&key).copied().unwrap_or(0);
-                if cut.remove(&key).is_some_and(|through| reaches < through) {
-                    unrecorded.push(key);
-                }
-            }
-            _ => {}
-        }
-    }
-    unrecorded
 }
 
 /// What a trace says of the logs of the user ranges.

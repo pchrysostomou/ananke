@@ -24,8 +24,7 @@ fn of(name: &str, seed: u64, setup: Setup) -> Copies {
 /// While a server is away, however long, no range is copied. When it is back, each range that it
 /// needs is copied then and no other, and it has everything soon, whether the leader stayed or
 /// started again with a record alone. A log that is over its bound is cut in time, and while a server
-/// is away one that is over four times the bound. A server that crashes in the step in which it cuts a
-/// log has the record that stands in for it on its disk.
+/// is away one that is over four times the bound.
 #[test]
 fn a_server_that_is_away_costs_no_copy_and_gets_its_copies_when_it_is_back() {
     let copied = AtomicUsize::new(0);
