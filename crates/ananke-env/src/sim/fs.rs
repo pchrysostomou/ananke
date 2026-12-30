@@ -67,6 +67,15 @@ pub enum Refused {
     },
     /// A sync of a directory. Its names stay as they were, for a later sync or a loss of power.
     SyncDir,
+    /// A listing of a directory. Whoever asked learns none of its names.
+    // D-293
+    ReadDir,
+    /// The removal of a file. It stays, under its name.
+    // D-293
+    Remove,
+    /// A read of a file. Whoever asked gets none of its bytes.
+    // D-294
+    Read,
 }
 
 /// Whether a refusal means the path ([`SimFs::refuse_next`]).
@@ -280,9 +289,12 @@ impl NodeFs {
         Ok(())
     }
 
-    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+    fn read_dir(&mut self, path: &Path) -> io::Result<Vec<PathBuf>> {
         if !self.dirs.contains(path) {
             return Err(not_found());
+        }
+        if self.refuses_now(Refused::ReadDir, path) {
+            return Err(refused("listing"));
         }
         let children = self.entries.keys().chain(self.dirs.iter());
         let mut names: Vec<PathBuf> = children
@@ -328,7 +340,13 @@ impl NodeFs {
                 "is a directory",
             ));
         }
-        self.entries.remove(path).ok_or_else(not_found)?;
+        if !self.entries.contains_key(path) {
+            return Err(not_found());
+        }
+        if self.refuses_now(Refused::Remove, path) {
+            return Err(refused("removal"));
+        }
+        self.entries.remove(path);
         self.pending_dirs
             .entry(parent_of(path))
             .or_default()
@@ -732,12 +750,18 @@ impl SimFile {
 impl File for SimFile {
     fn read_at(&self, offset: u64, len: usize) -> impl Future<Output = io::Result<Bytes>> + Send {
         let readable = self.readable;
-        let read = self.with(move |inode| {
+        let inode = self.inode;
+        let read = self.with_disk(move |fs| {
+            let asked = |next| (next == Refused::Read).then_some(0);
+            if fs.refused_of(inode, asked).is_some() {
+                return Err(refused("read"));
+            }
+            let inode = fs.inode_mut(inode)?;
             let start = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
                 .min(inode.visible.len());
             let end = start.saturating_add(len).min(inode.visible.len());
-            Bytes::copy_from_slice(&inode.visible[start..end])
+            Ok(Bytes::copy_from_slice(&inode.visible[start..end]))
         });
         async move {
             if !readable {

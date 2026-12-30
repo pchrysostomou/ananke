@@ -1095,6 +1095,11 @@ pub enum Local {
         /// Its core, restored from the split's floor.
         core: Box<Raft>,
     },
+    /// The node cannot go on: an apply has failed, or its socket, or the flusher of its engine
+    /// ([`Engine::on_failure`](ananke_storage::engine::Engine::on_failure)). The `raft` task ends
+    /// with this error, whatever range stands still ([`Host::ends`]).
+    // D-294: an error of the flusher or of an apply ends the server.
+    Failed(io::Error),
 }
 
 /// The node's host: its socket, its engine, and a store and a replica per range.
@@ -2138,6 +2143,16 @@ impl<E: Environment> Host for ServerHost<E> {
             | Local::MergeFinished { range, .. }
             | Local::RemovalAppended { range } => *range,
             Local::MergeAsks { right, .. } | Local::InstallAsks { right, .. } => *right,
+            // It is the node's, and the loop ends before it asks for a range (`ends`).
+            Local::Failed(_) => ROOT_RANGE,
+        }
+    }
+
+    // D-294: an error of the flusher or of an apply ends the server.
+    fn ends(&self, local: &Self::Local) -> Option<io::Error> {
+        match local {
+            Local::Failed(error) => Some(io::Error::new(error.kind(), error.to_string())),
+            _ => None,
         }
     }
 
@@ -2466,7 +2481,8 @@ impl<E: Environment> Host for ServerHost<E> {
             | Local::CollectionFinished { .. }
             | Local::MergeAsks { .. }
             | Local::InstallAsks { .. }
-            | Local::MergeFinished { .. } => return None,
+            | Local::MergeFinished { .. }
+            | Local::Failed(_) => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
             // taken by `local_core` before this was reached.
@@ -4680,6 +4696,24 @@ impl<E: Environment> ServerApplier<E> {
     }
 }
 
+impl<E: Environment> ServerApplier<E> {
+    /// An apply has failed at `error`, so the node stops: the `raft` task hears of it and its loop
+    /// ends. The next start applies again from the index that the range's store has. A gap in the
+    /// order of the entries is no error of the disk but a fault of this program, and no later
+    /// entry of the range can be applied behind it either.
+    // D-294: an error of the flusher or of an apply ends the server.
+    fn fails(&self, error: io::Error) {
+        if self.node_variants.contains(NodeVariant::ApplyFailsAlone) {
+            self.env.trace(TraceEvent::RaftServerFailed {
+                server: self.id.0,
+                reason: error.to_string(),
+            });
+        } else {
+            self.local.push(Local::Failed(error));
+        }
+    }
+}
+
 impl<E: Environment> Applier for ServerApplier<E> {
     fn run(&self, job: ApplyJob) -> Boxed<'_, ()> {
         Box::pin(async move {
@@ -4760,15 +4794,11 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         self.stands_still_at(range, applied + 1, &store);
                         return;
                     }
-                    self.env.trace(TraceEvent::RaftServerFailed {
-                        server: self.id.0,
-                        reason: format!(
-                            "range {}: apply of {} after {applied}",
-                            range.get(),
-                            entry.index
-                        ),
-                    });
-                    return;
+                    return self.fails(io::Error::other(format!(
+                        "range {}: apply of {} after {applied}",
+                        range.get(),
+                        entry.index
+                    )));
                 }
                 self.begins(range, entry.index, &store);
                 // D-047: the apply is decided when the task takes the entry; it is
@@ -4800,11 +4830,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         {
                             Ok(held) => held,
                             Err(error) => {
-                                self.env.trace(TraceEvent::RaftServerFailed {
-                                    server: self.id.0,
-                                    reason: error.to_string(),
-                                });
-                                return;
+                                return self.fails(error);
                             }
                         };
                         let encoded = user_key(key);
@@ -4914,11 +4940,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             Outcome::Done
                         }
                         Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
+                            return self.fails(error);
                         }
                     }
                 } else if let Some((node, address, draining, replaces)) = registration {
@@ -4962,11 +4984,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             Outcome::Value(value)
                         }
                         Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
+                            return self.fails(error);
                         }
                     }
                 } else if let Some((key, right)) = split {
@@ -4983,11 +5001,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         // that do not hold P from there (D-220).
                         Ok(None) => continue,
                         Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
+                            return self.fails(error);
                         }
                     }
                 } else if let Some(entry_of_merge) = &state_entry {
@@ -5026,11 +5040,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                                 owed.failed(error);
                                 return;
                             }
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
+                            return self.fails(error);
                         }
                     }
                 } else if let Some((node, run)) = refill {
@@ -5061,11 +5071,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             outcome
                         }
                         Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
+                            return self.fails(error);
                         }
                     }
                 } else if let Some(descriptors) = &meta_update {
@@ -5094,22 +5100,14 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             Outcome::Done
                         }
                         Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
+                            return self.fails(error);
                         }
                     }
                 } else {
                     match apply_command(&store, entry.index, applied_command).await {
                         Ok(outcome) => outcome,
                         Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
+                            return self.fails(error);
                         }
                     }
                 };
@@ -5231,11 +5229,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 let closed =
                     open_splits::close(&self.switching, &self.stores, range, entry.index).await;
                 if let Err(error) = closed {
-                    self.env.trace(TraceEvent::RaftServerFailed {
-                        server: self.id.0,
-                        reason: error.to_string(),
-                    });
-                    return;
+                    return self.fails(error);
                 }
             }
         })
@@ -5560,6 +5554,8 @@ async fn meta_sender<E: Environment>(
         .collect();
     // D-113: `RefillNotResent` read from the range layer's set.
     let resends_refill = !variants.contains(RangeVariant::RefillNotResent);
+    // D-294: a send that fails is a packet that is lost, and the next round sends it again.
+    let ends_at_a_failed_send = variants.contains(RangeVariant::MetaEndsAtAFailedSend);
     // D-209: with both of its instruments on, the task is the one before it. That is the two
     // bugs they name, and five things more that neither has alone: every job and every answer
     // begins the period of both errands again; the two tick together, and the updates' turn
@@ -5789,7 +5785,8 @@ async fn meta_sender<E: Environment>(
                     command: Command::Refill { node: id.0, run },
                 },
             };
-            if sock.send(*addr, request.encode()).await.is_err() {
+            let sent = sock.send(*addr, request.encode()).await;
+            if sent.is_err() && ends_at_a_failed_send {
                 return;
             }
         }
@@ -5814,7 +5811,8 @@ async fn meta_sender<E: Environment>(
                     },
                 },
             };
-            if sock.send(*addr, request.encode()).await.is_err() {
+            let sent = sock.send(*addr, request.encode()).await;
+            if sent.is_err() && ends_at_a_failed_send {
                 return;
             }
         }
@@ -5981,9 +5979,10 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             .collect();
         let installing = installing.clone();
         async move {
-            loop {
-                let Ok((from, bytes)) = sock.recv().await else {
-                    break;
+            let ended = loop {
+                let (from, bytes) = match sock.recv().await {
+                    Ok(received) => received,
+                    Err(error) => break error,
                 };
                 if is_ranged(&bytes) {
                     if let Ok(ranged) = RangedRequest::decode(bytes.clone()) {
@@ -6123,8 +6122,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         });
                     }
                 }
+            };
+            // D-294: an error of the socket ends the node, and says why.
+            if node_variants.contains(NodeVariant::SocketEndsUnsaid) {
+                inbox.close();
+            } else {
+                local.push(Local::Failed(ended));
             }
-            inbox.close();
         }
     });
 
@@ -6323,6 +6327,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // D-096: the initial state, one batch, before the tasks, in the
     // configured directory alone.
     let engine_of_node = anchor.engine().clone();
+    // D-294: the engine tells the `raft` task when it cannot go on, and by no task of its own.
+    engine_of_node.on_failure({
+        let local = local.clone();
+        move |error| local.push(Local::Failed(error))
+    });
     let bootstrapped_now = is_bootstrap
         && !reseeded_now
         && engine.dir == base_dir
@@ -6781,6 +6790,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     if let Some(answers) = rebalance_answers {
         answers.close();
     }
+    // D-294: the engine lets go of the queue, in which an input can hold a store, and so the
+    // engine.
+    engine_of_node.on_failure(drop);
     ran
 }
 
@@ -7522,6 +7534,9 @@ mod read_row_tests;
 
 #[cfg(test)]
 mod split_first_tests;
+
+#[cfg(test)]
+mod stop_tests;
 
 #[cfg(test)]
 mod switch_tests;
@@ -9937,8 +9952,7 @@ mod tests {
     /// for another reason. Then all lose power at once, and every write that was acknowledged is
     /// read, whether before the refusals or after them.
     ///
-    /// Where an apply met the refusal, the node goes on until it has to write again. The last of
-    /// the three, alone, has nothing to write before the others are back.
+    /// The last of the three, alone, can have nothing to write before the others are back.
     // D-275: the first write or sync that fails ends the log.
     #[test]
     fn nodes_whose_disks_refuse_a_write_of_the_log_stop_and_keep_what_they_acknowledged() {
@@ -13295,6 +13309,32 @@ mod tests {
                 leader: leader.map(ServerId),
             },
         )
+    }
+
+    /// A descriptor that is too long for a packet is never sent, and the task goes on with its
+    /// other errands: one that fits is sent in each round, and a refill is asked for. With
+    /// `MetaEndsAtAFailedSend` the task has ended at the first, and the node asks for nothing.
+    // D-294
+    #[test]
+    fn a_send_that_fails_does_not_end_the_meta_task() {
+        let asked = |variants: &[RangeVariant]| {
+            let Does::Job(MetaJob::Send { range, descriptor }) = update(4) else {
+                unreachable!("an update is a job of that kind")
+            };
+            let end = Bytes::from(vec![b'z'; ananke_env::MAX_FRAME_LEN]);
+            let descriptor = RangeDescriptor { end, ..descriptor };
+            let long = Does::Job(MetaJob::Send { range, descriptor });
+            let script = vec![(0, long), (10, update(5)), (20, Does::Refill)];
+            let (asked, _) = meta_task(variants, 350, script);
+            asked.into_iter().map(|(_, _, seq)| seq).collect::<Vec<_>>()
+        };
+        // The numbers follow the run's own, which is 1.
+        let right = asked(&[]);
+        for (seq, least) in [(2, 0), (3, 3), (4, 3)] {
+            let times = right.iter().filter(|asked| **asked == seq).count();
+            assert!(times >= least && (times > 0) == (least > 0), "{right:?}");
+        }
+        assert!(asked(&[RangeVariant::MetaEndsAtAFailedSend]).is_empty());
     }
 
     /// A question about a joining server goes out again under its own number while range 0 is

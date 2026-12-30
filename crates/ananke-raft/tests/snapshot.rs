@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use support::on_node;
 
-use ananke_env::sim::{Sim, SimConfig, SimEnv};
+use ananke_env::sim::{Refused, Sim, SimConfig, SimEnv};
 use ananke_env::{Environment, File, FileSystem, OpenOptions, TraceEvent};
 use ananke_raft::apply::{Command, apply_command, user_key};
 use ananke_raft::core::{
@@ -25,7 +25,9 @@ use ananke_raft::core::{
 use ananke_raft::format::{FORMAT_FILE, Verdict, check_format, record_format};
 use ananke_raft::message::Message;
 use ananke_raft::node::{SINGLE_GROUP, Start, StartOrder, start_store};
-use ananke_raft::snapshot::{Assembler, Feed, Repair, Sender, adopt_staged, staging_dir, take};
+use ananke_raft::snapshot::{
+    Assembler, Feed, Repair, Sender, adopt_staged, adopt_staged_under, staging_dir, take,
+};
 use ananke_raft::store::{
     Damage, KeyPrefix, LostState, PURPOSE_CONFIG, RaftStore, STORE_MARKER, mark_store,
     mark_store_lost, marker_path, refuse_lost_store,
@@ -1386,6 +1388,253 @@ fn a_crash_inside_the_adoption_leaves_a_store_and_the_next_start_adopts() {
         "the adoption's crash windows over {seeds} seeds, (the old CURRENT still named, the \
          staging still there): {counts:?}"
     );
+}
+
+/// What a store says of its server: the term, the vote and the last index of the log.
+type Held = (Term, Option<ServerId>, Index);
+
+/// The follower's own store in the courses below, the install that replaces it, and what the server
+/// acknowledges on top of that: a newer term, a vote in it and an entry.
+const OLD: Held = (20, Some(ServerId(2)), 3);
+const INSTALLED: Held = (21, Some(ServerId(3)), 5);
+const NEWER: Held = (22, Some(ServerId(2)), 6);
+
+fn held(store: &RaftStore<SimEnv>) -> Held {
+    (store.term(), store.vote(), store.last_index())
+}
+
+/// A follower with a complete install that no start has adopted yet. Its own store has written more
+/// than the leader's had at the snapshot: seventeen terms, in the second segment of its log. An
+/// earlier start was killed before a switch of its `CURRENT`, whose `CURRENT.tmp` is still there.
+async fn install_staged(env: &SimEnv) {
+    let (_leader, checkpoint) = build_leader(env).await;
+    build_follower(env).await;
+    let (store, _) = RaftStore::open_dir(env.clone(), engine_config("/follower"), prefix())
+        .await
+        .unwrap();
+    for term in 4..=OLD.0 {
+        let voted = Persist {
+            term,
+            vote: OLD.1,
+            truncate_from: None,
+            append: Vec::new(),
+            config: None,
+            compact_to: None,
+            settled: false,
+        };
+        store.persist(&voted).await.unwrap();
+    }
+    assert_eq!(held(&store), OLD);
+    drop(store);
+    let follower = Path::new("/follower");
+    // No stream has come yet, so there is no staging directory, and that is no error.
+    assert!(!adopt_staged(env, follower).await.unwrap());
+    let tmp = manifest::current_tmp_path(follower);
+    let created = OpenOptions::new().write(true).create(true);
+    let left = env.fs().open(&tmp, created).await.unwrap();
+    left.sync().await.unwrap();
+    env.fs().sync_dir(follower).await.unwrap();
+    let mut assembler = Assembler::new(env.clone(), follower, Variant::Correct, prefix());
+    let staged = stream(env, &checkpoint, &mut assembler).await;
+    let repair = Repair {
+        term: INSTALLED.0,
+        vote: INSTALLED.1,
+        tail: Vec::new(),
+        quarantined: false,
+        incarnation: 1,
+        settled: false,
+    };
+    assembler.finish(&staged, &repair).await.unwrap();
+}
+
+/// A start of the follower: the adoption under `variant`, and then its store.
+async fn start_under(env: &SimEnv, variant: Variant) -> std::io::Result<RaftStore<SimEnv>> {
+    adopt_staged_under(env, Path::new("/follower"), variant).await?;
+    let store = RaftStore::open_dir(env.clone(), engine_config("/follower"), prefix());
+    Ok(store.await?.0)
+}
+
+/// What came of a start to which the disk refused something.
+struct Course {
+    /// What that start said, where it failed. Its process ends then, and the next one finds a disk
+    /// that refuses nothing.
+    error: Option<String>,
+    /// What the server held once a start had got through.
+    served: Held,
+    /// What it held at the start after the next. In between it had acknowledged a term, a vote and
+    /// an entry as in [`NEWER`], and the power had gone.
+    after: Held,
+}
+
+fn in_the_staging(path: &Path) -> bool {
+    path == staging_dir(Path::new("/follower"))
+}
+
+fn the_second_segment(path: &Path) -> bool {
+    path == Path::new("/follower/000002.wal")
+}
+
+/// Runs one course under `variant`: the disk refuses `refused` to the start. `retired` says that a
+/// process had adopted the install before that, and was killed once it had removed the staging
+/// `CURRENT` and before the sync of that removal had reached the disk.
+fn start_on_a_refusal(
+    seed: u64,
+    variant: Variant,
+    retired: bool,
+    refused: Refused,
+    means: fn(&Path) -> bool,
+) -> Course {
+    let mut sim = Sim::new(SimConfig::new(seed));
+    let node = sim.add_node();
+    on_node(
+        &mut sim,
+        node,
+        |env| async move { install_staged(&env).await },
+    );
+    let staging = staging_dir(Path::new("/follower"));
+    if retired {
+        // The refusal marks the moment of the kill, and leaves the names as the kill does: the
+        // `CURRENT` is gone for the next process, and still on the disk.
+        let error = on_node(&mut sim, node, |env| async move {
+            env.fs().refuse_next(Refused::SyncDir, in_the_staging);
+            let adopted = adopt_staged(&env, Path::new("/follower")).await;
+            adopted
+                .expect_err("the sync did not come through")
+                .to_string()
+        });
+        assert_eq!(error, "the disk refused the sync of the directory");
+        let on_disk = sim.durable_names(node, &staging);
+        assert!(on_disk.iter().any(|name| name.ends_with("CURRENT")));
+        sim.kill(node);
+        sim.restart(node);
+    }
+    let start = move |env: SimEnv, refuses: bool| async move {
+        if refuses {
+            env.fs().refuse_next(refused, means);
+        }
+        let started = start_under(&env, variant).await;
+        assert!(!env.fs().refusal_is_due(), "the start came to it");
+        started.map(|store| held(&store)).map_err(|e| e.to_string())
+    };
+    let first = on_node(&mut sim, node, |env| start(env, true));
+    let error = first.clone().err();
+    let served = first.unwrap_or_else(|_| {
+        sim.kill(node);
+        sim.restart(node);
+        on_node(&mut sim, node, |env| start(env, false)).expect("the disk refuses nothing")
+    });
+    on_node(&mut sim, node, |env| async move {
+        let store = RaftStore::open_dir(env.clone(), engine_config("/follower"), prefix());
+        let (store, _) = store.await.unwrap();
+        let newer = Persist {
+            term: NEWER.0,
+            vote: NEWER.1,
+            truncate_from: None,
+            append: vec![entry(NEWER.0, store.last_index() + 1, "newer")],
+            config: None,
+            compact_to: None,
+            settled: false,
+        };
+        store.persist(&newer).await.unwrap();
+    });
+    sim.crash(node);
+    sim.restart(node);
+    let after = on_node(&mut sim, node, |env| start(env, false)).expect("the disk refuses nothing");
+    Course {
+        error,
+        served,
+        after,
+    }
+}
+
+/// On how many seeds each course of the test below runs, both ways.
+const COURSES: u64 = 100;
+
+/// The start as it is now, on every seed: it says what the disk refused and ends, the next one
+/// serves the install, and what is acknowledged on that survives the loss of power.
+fn ends_and_the_next_start_is_right(
+    retired: bool,
+    refused: Refused,
+    means: fn(&Path) -> bool,
+    says: &str,
+) {
+    for seed in 0..COURSES {
+        let course = start_on_a_refusal(seed, Variant::Correct, retired, refused, means);
+        assert_eq!(course.error.as_deref(), Some(says), "seed {seed}");
+        assert_eq!(course.served, INSTALLED, "seed {seed}");
+        assert_eq!(course.after, NEWER, "seed {seed}");
+    }
+}
+
+/// An install that was adopted and retired does not come back over what the server acknowledged
+/// after it (#435). A process was killed between the removal of the staging `CURRENT` and the sync
+/// of that, and the disk refuses that sync to the next start too.
+///
+/// The pair is `StagingSyncErrorIgnored`, the start as it was: it goes on, and where the loss of
+/// power takes the removal, the install is put over a newer term, vote and entry. The removal is
+/// the first of the names that the directory has pending, so that is one seed in about as many as
+/// the install has files.
+// D-293: a start does not ignore an error of the disk.
+#[test]
+fn a_retired_install_does_not_come_back_over_newer_writes() {
+    let sync = Refused::SyncDir;
+    let says = "the disk refused the sync of the directory";
+    ends_and_the_next_start_is_right(true, sync, in_the_staging, says);
+    let mut back = Vec::new();
+    for seed in 0..COURSES {
+        let as_it_was = Variant::StagingSyncErrorIgnored;
+        let course = start_on_a_refusal(seed, as_it_was, true, sync, in_the_staging);
+        assert_eq!((course.error, course.served), (None, INSTALLED));
+        if course.after != NEWER {
+            assert_eq!(course.after, INSTALLED, "seed {seed}");
+            back.push(seed);
+        }
+    }
+    println!(
+        "StagingSyncErrorIgnored: the old install is back on {} of {COURSES} seeds: {back:?}",
+        back.len()
+    );
+    assert!(!back.is_empty(), "the variant is caught");
+}
+
+/// A complete install that cannot be listed once is not taken for none (#435).
+///
+/// The pair is `StagingListErrorIgnored`, the start as it was: the store that the install replaced
+/// opens and takes a newer term, vote and entry, and the next start puts the install over them.
+// D-293: a start does not ignore an error of the disk.
+#[test]
+fn an_install_that_cannot_be_listed_is_not_taken_for_none() {
+    let (list, says) = (Refused::ReadDir, "the disk refused the listing");
+    ends_and_the_next_start_is_right(false, list, in_the_staging, says);
+    for seed in 0..COURSES {
+        let as_it_was = Variant::StagingListErrorIgnored;
+        let course = start_on_a_refusal(seed, as_it_was, false, list, in_the_staging);
+        assert_eq!(course.error, None, "seed {seed}");
+        assert_eq!(
+            (course.served, course.after),
+            (OLD, INSTALLED),
+            "seed {seed}"
+        );
+    }
+}
+
+/// A segment of the old store's log that cannot be removed does not stay beside the installed
+/// store.
+///
+/// The pair is `OldLogRemovalErrorIgnored`, the adoption as it was: the open replays that segment
+/// over the installed tables, and the server is back in the term of its old store with the vote
+/// that it had there.
+// D-293: a start does not ignore an error of the disk.
+#[test]
+fn a_segment_of_the_old_log_does_not_stay_beside_the_installed_store() {
+    let (remove, says) = (Refused::Remove, "the disk refused the removal");
+    ends_and_the_next_start_is_right(false, remove, the_second_segment, says);
+    for seed in 0..COURSES {
+        let as_it_was = Variant::OldLogRemovalErrorIgnored;
+        let course = start_on_a_refusal(seed, as_it_was, false, remove, the_second_segment);
+        assert_eq!(course.error, None, "seed {seed}");
+        assert_eq!(course.served, (OLD.0, OLD.1, INSTALLED.2), "seed {seed}");
+    }
 }
 
 /// A staging directory whose `CURRENT` exists but does not parse is damage, not

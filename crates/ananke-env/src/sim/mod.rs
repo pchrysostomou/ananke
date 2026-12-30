@@ -836,6 +836,18 @@ impl Sim {
         drop(futures);
     }
 
+    /// Ends `node`'s sockets and leaves its tasks: the next `recv` on one of them is an error, as
+    /// the real socket's is once nothing takes its connections any more. What is sent to them from
+    /// here on is lost. Nothing is drawn, and no event names it, since no environment tells one.
+    // D-294
+    pub fn close_sockets(&mut self, node: NodeId) {
+        let mut st = self.shared.lock();
+        let waiting = st.fabric.waiting_at(node);
+        st.fabric.remove_node_sockets(node);
+        drop(st);
+        waiting.into_iter().for_each(std::task::Waker::wake);
+    }
+
     /// What is durably on `node`'s disk at `path`, if the file exists.
     #[must_use]
     pub fn durable_contents(&self, node: NodeId, path: &std::path::Path) -> Option<Vec<u8>> {

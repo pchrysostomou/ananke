@@ -12,6 +12,9 @@
 //! still on their way (D-254). A receiver that lets one of them begin the stream, or takes one
 //! from before the place where it stands, can end up in a circle with its leader. The tests put
 //! each chunk at every place of the pass that is sent anew, and then draw what a bad wire does.
+//!
+//! And a server that is fed by hand and cannot go on just as it decides on the install, or goes on
+//! over the installed store while the flusher of the one before meets an error (D-294).
 
 mod support;
 
@@ -23,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::real::RealEnv;
-use ananke_env::sim::{Sim, SimConfig, SimEnv};
+use ananke_env::sim::{Refused, Sim, SimConfig, SimEnv};
 use ananke_env::{
     Clock, Either, Environment, File, FileSystem, Network, NodeId, OpenOptions, Rng, Socket,
     TraceEvent, race,
@@ -39,7 +42,7 @@ use ananke_raft::snapshot::{
 use ananke_raft::store::{KeyPrefix, RaftStore, mark_store_lost};
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use ananke_raft::{NodeConfig, RaftConfig, run};
-use ananke_storage::EngineConfig;
+use ananke_storage::{EngineConfig, engine};
 use bytes::Bytes;
 use support::on_node;
 
@@ -1052,15 +1055,26 @@ async fn lead<S: Socket>(
 const SERVER_DIR: &str = "/server";
 
 /// A simulator whose wire loses nothing.
-fn a_sound_wire() -> Sim {
-    let mut config = SimConfig::new(381);
+fn a_sound_wire(seed: u64) -> Sim {
+    let mut config = SimConfig::new(seed);
     config.net.p_drop = 0.0;
     config.net.p_duplicate = 0.0;
     Sim::new(config)
 }
 
-/// Starts server 1 of three on `node`, over what is in its directory.
-fn start(sim: &Sim, node: NodeId, variants: Variants) {
+/// Starts server 1 of three on `node`, over what is in its directory. How its `run` ended, once it
+/// has.
+fn start(sim: &Sim, node: NodeId, variants: Variants) -> Arc<Mutex<Option<String>>> {
+    start_with(sim, node, variants, engine_config(Path::new(SERVER_DIR)))
+}
+
+/// [`start`] with the engine that `engine` describes.
+fn start_with(
+    sim: &Sim,
+    node: NodeId,
+    variants: Variants,
+    engine: EngineConfig,
+) -> Arc<Mutex<Option<String>>> {
     let raft = RaftConfig {
         variants,
         ..RaftConfig::default()
@@ -1071,21 +1085,26 @@ fn start(sim: &Sim, node: NodeId, variants: Variants) {
         servers: (1..=3).map(|n| (ServerId(u64::from(n)), addr(n))).collect(),
         initial_voters: (1..=3).map(ServerId).collect(),
         raft,
-        engine: engine_config(Path::new(SERVER_DIR)),
+        engine,
         inbox_capacity: 64,
     };
     let env = sim.env(node);
     let inner = env.clone();
+    let ended: Arc<Mutex<Option<String>>> = Arc::default();
+    let ends = ended.clone();
     env.spawn("raft", async move {
-        let _ = run(inner, config).await;
+        let end = run(inner, config).await;
+        let how = end.map_or_else(|error| error.to_string(), |()| "no error".to_owned());
+        *ends.lock().unwrap() = Some(how);
     });
+    ended
 }
 
 /// A real server on a node of its own, and the node of a leader that is written by hand,
 /// with a wire between them that loses nothing. Where the server `lost` its store, it waits
 /// to be fed it back.
 fn a_real_server(variants: Variants, lost: bool) -> (Sim, NodeId, NodeId) {
-    let mut sim = a_sound_wire();
+    let mut sim = a_sound_wire(381);
     let (server, leader) = (sim.add_node(), sim.add_node());
     start(&sim, server, variants);
     if lost {
@@ -1305,7 +1324,7 @@ fn a_real_server_names_the_take_in_every_answer() {
 #[test]
 fn an_answer_to_another_take_does_not_keep_a_real_servers_stream_alive() {
     let resends = [false, true].map(|answers| {
-        let mut sim = a_sound_wire();
+        let mut sim = a_sound_wire(381);
         let nodes = [(); 3].map(|()| sim.add_node());
         on_node(&mut sim, nodes[0], |env| async move {
             let dir = Path::new(SERVER_DIR);
@@ -1364,4 +1383,340 @@ fn a_checkpoint_with_a_table_that_no_frame_can_name_is_not_streamed() {
         let expected = (!streams).then_some(std::io::ErrorKind::InvalidData);
         assert_eq!(refused, expected, "a table of {size} bytes");
     }
+}
+
+/// What server 1 sends within `time`.
+async fn sent_within<S: Socket>(env: &SimEnv, sock: &S, time: Duration) -> Vec<Message> {
+    let until = env.clock().now() + time;
+    let mut sent = Vec::new();
+    loop {
+        let recv = std::pin::pin!(sock.recv());
+        let timer = std::pin::pin!(env.clock().sleep_until(until));
+        let Either::Left(got) = race(env, recv, timer).await else {
+            return sent;
+        };
+        sent.extend(Frame::decode(got.unwrap().1).map(|frame| frame.message));
+    }
+}
+
+/// A simulator whose wire loses nothing, the node of a real server whose disk takes from `least` to
+/// `most` milliseconds for each operation, and the node of a leader that is written by hand.
+fn a_slow_disk(seed: u64, least: u64, most: u64) -> (Sim, NodeId, NodeId) {
+    let mut sim = a_sound_wire(seed);
+    let (server, by_hand) = (sim.add_node(), sim.add_node());
+    let [least, most] = [least, most].map(Duration::from_millis);
+    sim.set_disk_delay(server, least, most);
+    (sim, server, by_hand)
+}
+
+/// An append of the leader by hand behind the entry `prev`, as it goes on the wire.
+fn append(prev: (Index, Term), entries: Vec<Entry>, commit: Index) -> Bytes {
+    let message = Message::AppendEntries {
+        term: TERM,
+        prev_index: prev.0,
+        prev_term: prev.1,
+        entries,
+        commit,
+        sent: 1,
+        settled: false,
+    };
+    let from = ServerId(2);
+    Frame { from, message }.encode()
+}
+
+/// How far server 1 follows the leader by hand, where `message` says that it took an append.
+fn taken(message: &Message) -> Option<Index> {
+    match message {
+        Message::AppendEntriesResponse {
+            success: true,
+            match_index,
+            ..
+        } => Some(*match_index),
+        _ => None,
+    }
+}
+
+/// Feeds server 1 a stream up to its last chunk, and gives that back as it goes on the wire.
+async fn all_but_the_last<S: Socket>(env: &SimEnv, sock: &S, variants: Variants) -> Bytes {
+    let dir = Path::new("/leader");
+    let store = leader(env, engine_config(dir)).await;
+    let version = take(env, &store, dir).await;
+    let mut parts = chunks(env, &version, variants).await;
+    let message = parts.pop().expect("a stream has chunks");
+    for chunk in &parts {
+        let (status, ..) = answer_to(env, sock, chunk).await;
+        assert_eq!(status, SnapshotStatus::More);
+    }
+    let from = ServerId(2);
+    Frame { from, message }.encode()
+}
+
+/// The leader by hand sends server 1 the last chunk of a stream, and while the server reads the whole
+/// of that once more, it has it hold the entries `held`, all of them committed and each a synced
+/// batch on a slow disk. Then the server closes the queue of its `apply` task and waits for the end
+/// of that, and it answers no heartbeat meanwhile. This returns then.
+async fn until_it_decides(env: &SimEnv, seed: u64, held: Vec<Entry>, variants: Variants) {
+    let sock = env.net().bind(addr(2)).await.unwrap();
+    let last = all_but_the_last(env, &sock, variants).await;
+    let newest = held.last().expect("it holds entries");
+    let newest = (newest.index, newest.term);
+    let took = |answers: &[Message]| answers.iter().any(|answer| taken(answer).is_some());
+    sock.send(addr(1), last).await.unwrap();
+    env.clock().sleep(Duration::from_millis(20)).await;
+    let all = append((0, 0), held, newest.0);
+    sock.send(addr(1), all).await.unwrap();
+    let answers = sent_within(env, &sock, Duration::from_millis(35)).await;
+    assert!(took(&answers), "seed {seed}: {answers:?}");
+    for _ in 0..20 {
+        let heartbeat = append(newest, Vec::new(), newest.0);
+        sock.send(addr(1), heartbeat).await.unwrap();
+        let answers = sent_within(env, &sock, Duration::from_millis(10)).await;
+        if !took(&answers) {
+            return;
+        }
+    }
+    panic!("seed {seed}: it answers every heartbeat");
+}
+
+/// Runs one step after the other until `node` has traced what `seen` looks for, behind the first
+/// `from` records of the trace.
+fn until(sim: &mut Sim, node: NodeId, from: usize, seen: fn(&TraceEvent) -> bool) {
+    let mut from = from;
+    for _ in 0..200_000 {
+        for record in sim.trace_from(from) {
+            from += 1;
+            if record.node == Some(node) && seen(&record.event) {
+                return;
+            }
+        }
+        sim.run_steps(1);
+    }
+    panic!("it was never traced");
+}
+
+/// Whether an install is made: the store that a stream brought is whole and says that it is.
+fn installed(event: &TraceEvent) -> bool {
+    matches!(event, TraceEvent::RaftSnapshot { taken: false, .. })
+}
+
+/// Whether an engine's flusher has met an error of the disk.
+fn flusher_failed(event: &TraceEvent) -> bool {
+    matches!(event, TraceEvent::FlusherFailed { .. })
+}
+
+/// Whether `path` is a file of server 1's store itself, and none of a store that is staged.
+fn of_the_store(path: &Path) -> bool {
+    path.parent() == Some(Path::new(SERVER_DIR))
+}
+
+/// The entries that server 1 has still to apply when the last chunk comes. The snapshot is past
+/// them, so the server switches to it.
+const HELD: Index = AT.0 - 1;
+
+/// An apply of a real server fails while the server decides on an install: it waits for its
+/// `apply` task to drain the queue, and its disk refuses the next write of the log, which is an
+/// apply's. How `run` ended within a second, if it did.
+fn an_apply_fails_under_a_decision(seed: u64, variants: Variants) -> Option<String> {
+    let (mut sim, server, by_hand) = a_slow_disk(seed, 2, 3);
+    let ended = start(&sim, server, variants);
+    let held: Vec<Entry> = (1..=HELD).map(|index| entry(1, index, 20)).collect();
+    on_node(&mut sim, by_hand, move |env| async move {
+        until_it_decides(&env, seed, held, variants).await;
+    });
+    let disk = sim.env(server);
+    let log: fn(&Path) -> bool = |path| path.extension() == Some("wal".as_ref());
+    disk.fs().refuse_next(Refused::Write { kept: 0 }, log);
+    sim.run_for(Duration::from_secs(1));
+    let due = disk.fs().refusal_is_due();
+    assert!(!due, "seed {seed}: no apply met it");
+    assert!(
+        !sim.trace().iter().any(|record| installed(&record.event)),
+        "seed {seed}: the apply failed before the switch"
+    );
+    ended.lock().unwrap().clone()
+}
+
+/// A server that decides on an install waits for its `apply` task to drain the queue, and a task
+/// that has ended at an error drains nothing. So the word that an apply has failed ends the server
+/// there too. Under `ApplyFailsAlone`, the server as it was, nobody tells it: it waits for ever,
+/// up and useless.
+// D-294: an error of the flusher or of an apply ends the server.
+#[test]
+fn an_apply_that_fails_while_an_install_is_decided_ends_the_server() {
+    for seed in 0..20 {
+        let right = an_apply_fails_under_a_decision(seed, Variants::correct());
+        let refused = Some("the disk refused the write");
+        assert_eq!(right.as_deref(), refused, "seed {seed}");
+        let old = an_apply_fails_under_a_decision(seed, Variant::ApplyFailsAlone.into());
+        assert_eq!(old, None, "seed {seed}: it waits for ever");
+    }
+}
+
+/// The flusher of a real server's live engine fails while the server skips an install. The server
+/// holds every entry up to the snapshot's when the last chunk comes, so it has applied them all when
+/// it decides, and its `snapshot` task answers and takes the staged files away. The apply of the
+/// last entry has filled a memtable, and the disk refuses the flusher the table of it. How `run`
+/// ended within a tenth of a second, if it did. `old` is the engine before D-294.
+fn a_flusher_fails_under_a_skip(seed: u64, old: bool) -> Option<String> {
+    let (mut sim, server, by_hand) = a_slow_disk(seed, 2, 3);
+    let mut config = engine_config(Path::new(SERVER_DIR));
+    if old {
+        config.variant = engine::Variant::FlusherEndsAlone;
+    }
+    let ended = start_with(&sim, server, Variants::correct(), config);
+    let fills = Command::Put {
+        key: Bytes::from("k0"),
+        value: Bytes::from(vec![7; 4096]),
+    };
+    let mut held: Vec<Entry> = (1..AT.0).map(|index| entry(1, index, 20)).collect();
+    held.push(Entry {
+        term: 1,
+        index: AT.0,
+        payload: Payload::Command(fills.encode()),
+    });
+    on_node(&mut sim, by_hand, move |env| async move {
+        until_it_decides(&env, seed, held, Variants::correct()).await;
+    });
+    until(
+        &mut sim,
+        server,
+        0,
+        |event| matches!(event, TraceEvent::RaftApply { index, .. } if *index == AT.0),
+    );
+    let disk = sim.env(server);
+    disk.fs().refuse_next(Refused::Create, of_the_store);
+    until(&mut sim, server, 0, flusher_failed);
+    let staged = sim.durable_names(server, &staging_dir(Path::new(SERVER_DIR)));
+    assert!(
+        !staged.is_empty(),
+        "seed {seed}: the `snapshot` task was done before the flusher failed"
+    );
+    sim.run_for(Duration::from_millis(100));
+    assert!(
+        !sim.trace().iter().any(|record| installed(&record.event)),
+        "seed {seed}: the server had applied all that the stream brought"
+    );
+    ended.lock().unwrap().clone()
+}
+
+/// A server that has no use for an install waits for its `snapshot` task to clean up, and keeps its
+/// store. So the word that the engine of that store has failed ends the server there too. A server
+/// that lost it would go on with an engine that makes no table and takes no write. The pair is the
+/// engine as it was, `FlusherEndsAlone`, which tells nobody.
+// D-294: an error of the flusher or of an apply ends the server.
+#[test]
+fn a_flusher_that_fails_while_an_install_is_skipped_ends_the_server() {
+    let ends = |old| (0..20).map(move |seed| a_flusher_fails_under_a_skip(seed, old));
+    let refused = Some("the disk refused the creation".to_owned());
+    assert_eq!(ends(false).collect::<Vec<_>>(), vec![refused; 20]);
+    assert_eq!(ends(true).collect::<Vec<_>>(), vec![None; 20]);
+}
+
+/// Whether a refusal means a path.
+type Means = fn(&Path) -> bool;
+
+/// The operations that a disk refuses the flusher of a store that an install has replaced, each with
+/// the paths that are meant. The adoption reads what is staged first, and it does none of these
+/// there before the flusher has come to its next one of each kind.
+const OF_A_FLUSH: [(Refused, Means); 5] = [
+    (Refused::Create, of_the_store),
+    (Refused::Write { kept: 0 }, of_the_store),
+    (Refused::Sync { kept: 0 }, of_the_store),
+    (Refused::SyncDir, |path| path == Path::new(SERVER_DIR)),
+    (Refused::Read, |path| {
+        of_the_store(path) && path.extension() == Some("sst".as_ref())
+    }),
+];
+
+/// What came of a server whose store an install replaced, and whose disk then refused the flusher of
+/// the old store an operation.
+struct Replaced {
+    /// How `run` ended, if it did.
+    ended: Option<String>,
+    /// Whether the flusher failed in the very step after the one that made the install. The word of
+    /// it was in the inbox then before the server came to replace the store.
+    waited: bool,
+    /// Whether the server took an entry behind the snapshot afterwards.
+    follows: bool,
+    /// What its disk holds at the end.
+    end: End,
+}
+
+/// The leader by hand has a real server write several memtables full just before it sends the last
+/// chunk, so the flusher of the old store is at work when the install is made. The disk refuses it
+/// `refused` then. Each operation of the disk takes as long as the other, so some seeds have the
+/// flusher and the task that makes the install end one at the same instant.
+fn a_replaced_stores_flusher_fails(seed: u64, refused: Refused, means: Means) -> Replaced {
+    let (mut sim, server, by_hand) = a_slow_disk(seed, 1, 1);
+    let mut config = engine_config(Path::new(SERVER_DIR));
+    config.background_compaction = false;
+    let ended = start_with(&sim, server, Variants::correct(), config);
+    let sock = on_node(&mut sim, by_hand, move |env| async move {
+        let sock = env.net().bind(addr(2)).await.unwrap();
+        let last = all_but_the_last(&env, &sock, Variants::correct()).await;
+        for index in 1..=14 + seed % 5 {
+            let behind = (index - 1, (index - 1).min(1));
+            let fills = append(behind, vec![entry(1, index, 4096)], 0);
+            sock.send(addr(1), fills).await.unwrap();
+        }
+        sock.send(addr(1), last).await.unwrap();
+        sock
+    });
+    until(&mut sim, server, 0, installed);
+    let disk = sim.env(server);
+    disk.fs().refuse_next(refused, means);
+    let made = sim.trace_len();
+    sim.run_steps(1);
+    let next = sim.trace_from(made);
+    let waited = next.iter().any(|record| flusher_failed(&record.event));
+    until(&mut sim, server, made, flusher_failed);
+    let follows = on_node(&mut sim, by_hand, move |env| async move {
+        for _ in 0..40 {
+            let next = append(AT, vec![entry(TERM, AT.0 + 1, 20)], AT.0);
+            sock.send(addr(1), next).await.unwrap();
+            let answers = sent_within(&env, &sock, Duration::from_millis(50)).await;
+            if answers.iter().any(|m| taken(m) == Some(AT.0 + 1)) {
+                return true;
+            }
+        }
+        false
+    });
+    let ended = ended.lock().unwrap().clone();
+    sim.crash(server);
+    sim.restart(server);
+    let end = on_node(&mut sim, server, |env| async move {
+        held_in(&env, Path::new(SERVER_DIR)).await
+    });
+    Replaced {
+        ended,
+        waited,
+        follows,
+        end,
+    }
+}
+
+/// The engine of a store that an install has replaced may still be at work, and what it says of
+/// itself does not hold for the server on the next store: that goes on, takes entries and has the
+/// keys of the snapshot. That is so whether the word comes after the replacement or waits in the
+/// inbox when the server comes to it.
+// D-294: an error of the flusher or of an apply ends the server.
+#[test]
+fn a_flusher_that_fails_once_its_store_is_replaced_does_not_end_the_server() {
+    let (mut waited, mut ended) = (0, Vec::new());
+    for seed in 0..20 {
+        for (refused, means) in OF_A_FLUSH {
+            let after = a_replaced_stores_flusher_fails(seed, refused, means);
+            waited += usize::from(after.waited);
+            if let Some(error) = after.ended {
+                ended.push((seed, refused, after.waited, error));
+                continue;
+            }
+            let of = format!("seed {seed}, {refused:?}");
+            assert!(after.follows, "{of}: it takes no entry");
+            assert_eq!(after.end, End::Installed, "{of}");
+        }
+    }
+    println!("in {waited} of 100 runs the word waited in the inbox");
+    assert!(ended.is_empty(), "the store before ended these: {ended:?}");
+    assert!(waited > 0, "the word never came before the replacement");
 }

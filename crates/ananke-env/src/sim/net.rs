@@ -217,6 +217,14 @@ impl Fabric {
         self.forget_queues(&gone);
     }
 
+    /// The wakers of the tasks that wait at `node`'s sockets, which hold them no more.
+    pub(super) fn waiting_at(&mut self, node: NodeId) -> Vec<Waker> {
+        let at = self.sockets.values_mut();
+        at.filter(|socket| socket.node == node)
+            .flat_map(|socket| std::mem::take(&mut socket.wakers))
+            .collect()
+    }
+
     /// Forgets the queues of sockets that are gone. Their frames already in the
     /// queue keep the deliveries they were given, as a frame in flight always has;
     /// no send can add to a queue whose socket is gone, so nothing is dropped from it.
