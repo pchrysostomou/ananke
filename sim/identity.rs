@@ -104,16 +104,16 @@ pub async fn process<E: Environment>(env: E, config: ServerConfig, variant: Vari
     let began = disk(env.clone(), &config, variant).begin(&mut state).await;
     // An error of either is in the trace.
     let _ = match (began, state.node().cloned()) {
-        (Began::Runs(Some(_)), Some(node)) => identity::run(env, config, node, variant).await,
+        (Began::Runs(Some(_)), Some(node)) => identity::run(env, config, node, variant, None).await,
         (Began::Runs(_), _) => server::run(env, config).await,
         _ => Ok(()),
     };
 }
 
 /// [`process`] of a node that hears the others and its operator while it waits, so three of them can
-/// found a cluster. Its file's `[cluster]` has the digest `founding`. What it hears before its server has
-/// the address again is lost.
-// D-309
+/// found a cluster. Its file's `[cluster]` has the digest `founding`. Its server goes on with the socket on
+/// which it waited, as the program's does.
+// D-309, D-310
 pub async fn founder<E: Environment>(
     env: E,
     config: ServerConfig,
@@ -138,11 +138,15 @@ pub async fn founder<E: Environment>(
     let disk = disk(env.clone(), &config, variant);
     let mut wire = Wire::new(env.clone(), &sock, who);
     let began = disk.begin_at(&mut state, &mut wire).await;
-    drop(sock);
     // An error of either is in the trace.
     let _ = match (began, state.node().cloned()) {
-        (Began::Runs(Some(_)), Some(node)) => identity::run(env, config, node, variant).await,
-        (Began::Runs(_), _) => server::run(env, config).await,
+        (Began::Runs(Some(_)), Some(node)) => {
+            identity::run(env, config, node, variant, Some(sock)).await
+        }
+        (Began::Runs(_), _) => {
+            drop(sock);
+            server::run(env, config).await
+        }
         _ => Ok(()),
     };
 }

@@ -5987,6 +5987,17 @@ async fn meta_sender<E: Environment>(
 /// replica the node holds with it and re-seeds each in a fresh engine beside the
 /// refused directory before any of them serves (D-077, `reseed`).
 pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()> {
+    run_at(env, config, None).await
+}
+
+/// [`run`] of a node whose socket is `bound` already. A node that knows who it is has had it since before it
+/// was a member, and what came there meanwhile is still in it. `None` binds the node's address here.
+// D-310
+pub(crate) async fn run_at<E: Environment>(
+    env: E,
+    config: ServerConfig,
+    bound: Option<Named<E>>,
+) -> io::Result<()> {
     let ServerConfig {
         id,
         listen,
@@ -6099,14 +6110,18 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     };
     // D-308: with an identity `listen` can be the node's name, and its place stands in the identity.
     let place = identity.as_ref().map_or(listen, |identity| identity.listen);
-    let sock = env.net().bind(place).await;
-    let no_address = |error: io::Error| {
-        let listen = place;
-        io::Error::new(error.kind(), NoAddress { listen, error })
-    };
-    let sock = Arc::new(match &identity {
-        Some(identity) => Named::node(env.clone(), sock.map_err(no_address)?, identity.clone()),
-        None => Named::plain(env.clone(), sock.map_err(no_address)?),
+    let sock = Arc::new(match bound {
+        Some(bound) => bound,
+        None => {
+            let sock = env.net().bind(place).await.map_err(|error| {
+                let listen = place;
+                io::Error::new(error.kind(), NoAddress { listen, error })
+            })?;
+            match &identity {
+                Some(identity) => Named::node(env.clone(), sock, identity.clone()),
+                None => Named::plain(env.clone(), sock),
+            }
+        }
     });
     // The run's nonce (SHARD.md §5, Q17): drawn at every start from the node's own
     // generator, as a re-seed draws a store incarnation, and carried by every refill
