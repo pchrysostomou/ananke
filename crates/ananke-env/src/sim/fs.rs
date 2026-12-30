@@ -13,7 +13,8 @@
 //! the `fs` stream, applied when the delay ends; with the default of zero it applies
 //! at the instant it was issued and nothing is drawn. A scenario can give one node
 //! another range while the run goes on ([`super::Sim::set_disk_delay`]), and can make the disk
-//! refuse one operation with an error ([`SimFs::refuse_next`]).
+//! refuse one operation with an error ([`SimFs::refuse_next`]). It can also take the disk out of a
+//! node that has lost its power, and put one in ([`super::Sim::take_disk`], [`super::Sim::put_disk`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -165,7 +166,50 @@ fn parent_of(path: &Path) -> PathBuf {
     path.parent().unwrap_or_else(|| Path::new("")).to_path_buf()
 }
 
-/// One node's disk.
+/// What a loss of power leaves of a node's disk: its directories, its files, and nothing that
+/// still waits for a sync. [`super::Sim::take_disk`] takes one out of a node and
+/// [`super::Sim::put_disk`] puts one in. A clone is a copy of it as it is now.
+///
+/// The paths on it stay those of the node that it was taken from. Another node reads what it looks
+/// for only where it has the same names for it.
+// D-305
+#[derive(Clone)]
+pub struct Disk {
+    dirs: BTreeSet<PathBuf>,
+    names: BTreeMap<PathBuf, InodeId>,
+    /// Each file's last known name and its bytes. One that has no name any more is still here: a
+    /// loss of power draws for it, so a disk that comes back whole leaves the draws as they were.
+    files: BTreeMap<InodeId, (PathBuf, Vec<u8>)>,
+    next_inode: InodeId,
+}
+
+impl Disk {
+    /// A disk with nothing on it: a new one, or what a node finds where none is mounted.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            dirs: BTreeSet::from([PathBuf::new(), PathBuf::from("/")]),
+            names: BTreeMap::new(),
+            files: BTreeMap::new(),
+            next_inode: 1,
+        }
+    }
+
+    /// How many files have a name on it.
+    pub(super) fn files(&self) -> usize {
+        self.names.len()
+    }
+}
+
+impl std::fmt::Debug for Disk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Disk")
+            .field("files", &self.files())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One node's disk, and what a scenario has set for its node.
 pub(super) struct NodeFs {
     dirs: BTreeSet<PathBuf>,
     /// The namespace the running node sees.
@@ -180,9 +224,11 @@ pub(super) struct NodeFs {
     inodes: BTreeMap<InodeId, Inode>,
     next_inode: InodeId,
     /// Moves whenever `durable_entries` may have changed: a `sync_dir` that made an
-    /// operation durable, and a crash. A harness watching the durable namespace
-    /// reads it again only when this has moved.
+    /// operation durable, a crash, and a disk that is taken out or put in. A harness
+    /// watching the durable namespace reads it again only when this has moved. So it is
+    /// the node's and not the disk's, and only ever goes up.
     // PROPOSED(D-052): the harness's watch of the durable namespace reads a version first.
+    // D-305
     durable_version: u64,
     /// The least and the most time an operation takes, once a scenario has set them for this
     /// node ([`super::Sim::set_disk_delay`]); the run's configuration says until then.
@@ -206,11 +252,8 @@ fn not_found() -> io::Error {
 
 impl NodeFs {
     pub(super) fn new() -> Self {
-        let mut dirs = BTreeSet::new();
-        dirs.insert(PathBuf::new());
-        dirs.insert(PathBuf::from("/"));
         Self {
-            dirs,
+            dirs: Disk::empty().dirs,
             entries: BTreeMap::new(),
             durable_entries: BTreeMap::new(),
             pending_dirs: BTreeMap::new(),
@@ -223,6 +266,45 @@ impl NodeFs {
             refuses_after: None,
             refused: None,
         }
+    }
+
+    /// Takes the disk out and leaves an empty one. Nothing on it may still wait for a sync.
+    // D-305
+    pub(super) fn take_disk(&mut self) -> Disk {
+        let files = std::mem::take(&mut self.inodes).into_iter();
+        let disk = Disk {
+            dirs: std::mem::take(&mut self.dirs),
+            names: std::mem::take(&mut self.durable_entries),
+            files: files.map(|(id, f)| (id, (f.path, f.durable))).collect(),
+            next_inode: self.next_inode,
+        };
+        self.put_disk(Disk::empty());
+        disk
+    }
+
+    /// Puts `disk` in, and nothing of the one before stays. What a scenario has set for the node
+    /// (a delay, a refusal that has not come yet) does.
+    // D-305
+    pub(super) fn put_disk(&mut self, disk: Disk) {
+        self.dirs = disk.dirs;
+        self.entries.clone_from(&disk.names);
+        self.durable_entries = disk.names;
+        self.pending_dirs.clear();
+        self.left_behind.clear();
+        let inode = |(id, (path, bytes)): (InodeId, (PathBuf, Vec<u8>))| {
+            let inode = Inode {
+                path,
+                visible: bytes.clone(),
+                durable: bytes,
+                pending: Vec::new(),
+                left_behind: false,
+                gave_up: false,
+            };
+            (id, inode)
+        };
+        self.inodes = disk.files.into_iter().map(inode).collect();
+        self.next_inode = disk.next_inode;
+        self.durable_version += 1;
     }
 
     fn parent_exists(&self, path: &Path) -> bool {
@@ -495,6 +577,18 @@ impl NodeFs {
 impl State {
     pub(super) fn node_fs(&mut self, node: NodeId) -> &mut NodeFs {
         self.fs.entry(node).or_insert_with(NodeFs::new)
+    }
+
+    /// The disk of a node that has lost its power and has run nothing since.
+    // D-305
+    pub(super) fn node_without_power(&mut self, node: NodeId) -> &mut NodeFs {
+        assert!(self.nodes.contains_key(&node), "unknown node {node}");
+        assert!(
+            self.without_power.contains(&node),
+            "the disk of {node} can be taken or put only after a crash and before the next start: \
+             until then something on it may wait for a sync"
+        );
+        self.node_fs(node)
     }
 
     /// The timer an operation that `node` issues now waits on, if its operations take time.

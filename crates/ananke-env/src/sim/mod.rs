@@ -40,7 +40,7 @@ use moirae_sched::Policy;
 
 pub use self::clock::{SimClock, SimSleep};
 pub use self::finished::Trace;
-pub use self::fs::{Refused, SimFile, SimFs};
+pub use self::fs::{Disk, Refused, SimFile, SimFs};
 pub use self::net::{SimNet, SimRecv, SimSocket};
 pub use self::recording::{PanicTrace, SimulationPanic, catch_sim_panic};
 pub use self::rng::SimRng;
@@ -816,6 +816,7 @@ impl Sim {
     pub fn restart(&mut self, node: NodeId) {
         let mut st = self.shared.lock();
         assert!(st.nodes.contains_key(&node), "unknown node {node}");
+        st.without_power.remove(&node);
         st.record(Some(node), TraceEvent::NodeRestarted { node });
     }
 
@@ -857,7 +858,9 @@ impl Sim {
             st.fabric.remove_node_sockets(node);
             if power {
                 st.apply_crash_faults(node);
+                st.without_power.insert(node);
             } else {
+                st.without_power.remove(&node);
                 st.node_fs(node).leave_behind();
                 st.record(Some(node), TraceEvent::NodeKilled { node });
             }
@@ -865,6 +868,47 @@ impl Sim {
             futures
         };
         drop(futures);
+    }
+
+    /// Takes the disk out of `node`, which is left with an empty one: a disk that is lost, is not
+    /// mounted at the next start, or goes into another node. A clone of it that is put back later
+    /// is an older copy.
+    ///
+    /// It draws nothing. Recorded as `DiskTaken`. What the scenario has set for the node, a
+    /// [`set_disk_delay`](Self::set_disk_delay) or a refusal that has not come yet
+    /// ([`SimFs::refuse_next`]), stays with the node.
+    ///
+    /// # Panics
+    ///
+    /// If `node` was not added to this simulation, or if the last thing that happened to it is not
+    /// a [`crash`](Self::crash). While a process runs, and after a [`kill`](Self::kill), something
+    /// on the disk may wait for a sync, and only a loss of power says how much of it stays. Call
+    /// for a crash first.
+    // D-305
+    #[must_use = "without it the disk is lost: put an empty one in where that is meant"]
+    pub fn take_disk(&mut self, node: NodeId) -> Disk {
+        let mut st = self.shared.lock();
+        let disk = st.node_without_power(node).take_disk();
+        let files = disk.files();
+        st.record(Some(node), TraceEvent::DiskTaken { node, files });
+        disk
+    }
+
+    /// Puts `disk` into `node`, in place of the one that it has. That one is gone, with everything
+    /// on it: [`take_disk`](Self::take_disk) is how to keep it. The next process finds what is on
+    /// `disk`, under the paths that it had on the node where it was taken.
+    ///
+    /// It draws nothing. Recorded as `DiskPut`. What the scenario has set for the node stays.
+    ///
+    /// # Panics
+    ///
+    /// As [`take_disk`](Self::take_disk) does: only a node that has lost its power takes one.
+    // D-305
+    pub fn put_disk(&mut self, node: NodeId, disk: Disk) {
+        let mut st = self.shared.lock();
+        let files = disk.files();
+        st.node_without_power(node).put_disk(disk);
+        st.record(Some(node), TraceEvent::DiskPut { node, files });
     }
 
     /// Ends `node`'s sockets and leaves its tasks: the next `recv` on one of them is an error, as
