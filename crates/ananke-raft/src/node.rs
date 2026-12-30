@@ -382,11 +382,11 @@ pub enum Start<E: Environment> {
 /// How a start ends at `error`, which it met while it did `what`: refused where the store or its engine
 /// says that state is lost, and failed at everything else, with nothing said of the store.
 // D-304: an error of the disk is no damage.
-fn ended_at<E: Environment>(what: &str, error: io::Error, variants: Variants) -> Start<E> {
+fn ended_at<E: Environment>(what: &'static str, error: io::Error, variants: Variants) -> Start<E> {
     if says_lost(&error) || variants.contains(Variant::FailedOpenIsLoss) {
         return Start::Refused(error);
     }
-    Start::Failed(io::Error::new(error.kind(), format!("{what}: {error}")))
+    Start::Failed(error_while(what, error))
 }
 
 /// The order a start runs its checks in: the correct one, or a known-buggy one a

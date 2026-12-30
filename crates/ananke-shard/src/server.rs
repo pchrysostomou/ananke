@@ -52,7 +52,8 @@ use ananke_env::{
     RecoveredAs,
 };
 use ananke_env::{
-    Clock, Decision, Either, Environment, Instant, Network, Rng, Socket, TraceEvent, copy_of, race,
+    Clock, Decision, Either, Environment, Instant, Network, Rng, Socket, TraceEvent, copy_of,
+    error_while, race,
 };
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
@@ -7101,8 +7102,7 @@ async fn reseed<E: Environment>(
         // A fresh directory that refuses or fails is not something a second re-seed
         // can mend: the node stops, and says which of the two it was.
         Start::Refused(error) | Start::Failed(error) => {
-            let reason = format!("the re-seed's fresh engine: {error}");
-            return Err(io::Error::new(error.kind(), reason));
+            return Err(error_while("the re-seed's fresh engine", error));
         }
     };
 
