@@ -54323,18 +54323,24 @@ it. What nodes tell each other about it, and how a cluster is founded, come afte
    engine that the next start knows for its own and makes anew. It touches no other.
 6. *`identity::State::step` decides,* and does no I/O. The table of what it does is in the head of `identity/step.rs`.
 7. *`ServerConfig::identity`* gives a server its store's number. A re-seed marks its generation with it, and an engine
-   without a first state ends the start (`NoFirstState`): this node had one before it was a member. With `None` a node
-   is what it was. Only tests set it yet.
+   without a first state at one of the three ends the start (`NoFirstState`): this node had one before it was a member.
+   With `None` a node is what it was. Only tests set it yet.
 8. *`Sim::put_disk` also mounts a disk under a process that runs.* D-305 has it only after a `crash`. Now a node takes
    one, too, whose present disk has no file, nothing that waits for a sync, and no open file: nothing of such a disk can
    reach the new one. Everywhere else the call panics as before, and says which of the three it is. `take_disk` is
    unchanged.
+9. *A store with a number has the format 3 in `RAFT-FORMAT`,* and one without keeps the 2, byte for byte. This version
+   reads both. Release 0.4.0 knows no number in a marker: it would take a healthy engine for a lost one and build
+   another beside it. But it reads the format's record before it goes by the marker, so it ends and touches nothing of
+   the engine (D-059). Only a re-seed that was cut off before its mark is not read there: 0.4.0 builds the next engine
+   without a number, which this version does not take. The one before it was lost already. A checkpoint keeps the 2.
 
 **Found while building.** What a later version wrote is looked for before what is damaged or has no name, since those
-two tell a person how to give a disk up. A removal looks at the engine once more, because it can have a mount of its
-own. Half a mark is a joining node's own only in a directory with nothing else in it. The mark of an engine that is
-being made has no sum: a changed byte there makes it nobody's, and a person looks. Nothing is lost by that, since it
-never ran.
+two tell a person how to give a disk up. A removal and a making look at the engine once more, right before they write,
+because it can have a mount of its own. An error of the system in that look is an error of the disk, never another disk.
+Half a mark is a joining node's own only in a directory with nothing else in it. The mark of an engine that is being
+made has no sum: a changed byte there makes it nobody's, and a person looks. Nothing is lost by that, since it never
+ran.
 
 **Turned down.** The number as a key in the engine: it is read only once the engine is open, and a foreign one is
 changed by then. The number without a sum: a changed digit is another store's number, so a node would end on a healthy
