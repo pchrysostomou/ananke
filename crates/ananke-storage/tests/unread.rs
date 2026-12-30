@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::sim::{Sim, SimConfig, SimEnv};
+use ananke_env::sim::{Refused, Sim, SimConfig, SimEnv};
 use ananke_env::{Clock, Environment, File, FileSystem, NodeId, OpenOptions};
 use ananke_storage::engine::Variant;
 use ananke_storage::{Engine, EngineConfig, is_damage};
@@ -216,5 +216,43 @@ fn an_operation_that_the_disk_refuses_costs_the_open_and_no_key() {
         // Whichever table it could not ask or read, and whether an older manifest took over or not.
         let harmed = if torn { &shut } else { &silent };
         assert_eq!(harmed.len(), 2 * (tables + of_tables("size of ")));
+    }
+}
+
+/// What is left to whoever still has the engine as it was. An open that names a dropped table has not
+/// lost it yet: it is back at the next open, if nothing was flushed in between. But an open flushes by
+/// itself where the log that it replays fills a memtable, and then the table is gone though nobody wrote.
+#[test]
+fn a_dropped_table_is_back_at_the_next_open_unless_something_was_flushed() {
+    let as_it_was = Variant::UnreadTableIsDropped;
+    for (memtable_bytes, gone) in [(4096, 0), (512, 25)] {
+        let (mut sim, node) = machine(false);
+        on_node(&mut sim, node, move |env| async move {
+            let (engine, _) = Engine::open(env, config(as_it_was)).await.unwrap();
+            for n in KEYS..KEYS + 10 {
+                let value = Bytes::from(vec![b'w'; 120]);
+                engine.put(key(n), value).await.unwrap();
+            }
+        });
+        sim.kill(node);
+        sim.restart(node);
+        let dropped = on_node(&mut sim, node, move |env| async move {
+            let of_a_table = |path: &Path| path.extension() == Some("sst".as_ref());
+            env.fs().refuse_next(Refused::Read, of_a_table);
+            let mut config = config(as_it_was);
+            config.memtable_bytes = memtable_bytes;
+            let (_engine, recovery) = Engine::open(env.clone(), config).await.unwrap();
+            env.clock().sleep(Duration::from_secs(1)).await;
+            recovery.dropped.len()
+        });
+        assert_eq!(dropped, 1, "the open names the table");
+        sim.kill(node);
+        sim.restart(node);
+        let (_, next) = one_open(&mut sim, node, as_it_was, None);
+        let expected = Ended::Opened {
+            missing: gone,
+            says: false,
+        };
+        assert_eq!(next, expected, "a memtable of {memtable_bytes} bytes");
     }
 }
