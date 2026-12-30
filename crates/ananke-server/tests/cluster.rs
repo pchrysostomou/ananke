@@ -285,9 +285,10 @@ fn a_key_outlives_the_node_that_leads() {
     a_cluster_loses_the_node_that_leads("", 4);
 }
 
-/// The log goes after 16 writes, so the node that comes back gets a copy of the whole range.
+/// The log goes after 16 writes, or after 64 while a node lacks them. So the one that comes back gets a
+/// copy of the whole range.
 #[test]
 fn a_node_that_was_away_for_long_gets_a_copy() {
-    let (cluster, away) = a_cluster_loses_the_node_that_leads("snapshot_threshold = 16", 40);
+    let (cluster, away) = a_cluster_loses_the_node_that_leads("snapshot_threshold = 16", 100);
     assert!(cluster.nodes[away - 1].log().contains("RaftSnapshot {"));
 }

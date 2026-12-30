@@ -3727,8 +3727,7 @@ impl Raft {
         progress.needs_snapshot || progress.next <= self.snap_index
     }
 
-    /// Whether the follower has answered this leader, and lately. A copy for one that is away would
-    /// be out of date when it comes back, and there would be one after the other.
+    /// Whether the follower has answered this leader, and lately, so that a copy can be streamed to it.
     // D-301: a copy is taken when one has to be sent.
     fn is_there(&self, progress: &Progress) -> bool {
         progress.incarnation.is_some() && progress.quiet_ticks < 2 * self.config.election_ticks.0
@@ -4260,9 +4259,12 @@ impl Raft {
             .fence
             .is_some_and(|fence| at_once || commit >= fence);
         if progress.installing || self.waits_for_a_copy(progress) {
-            // D-301: a copy is taken when one has to be sent, and to a server that is there.
+            // D-301: a copy is taken when one has to be sent. The log is cut in a tick, so an answer
+            // that came since the last one is of a follower that is there and needs the copy. One that
+            // fell silent just before the cut asks for nothing until it is back.
             let on_demand = self.config.copies_on_demand;
-            let none_to_send = on_demand && has(Variant::CutsAndHasNothingToSend);
+            let none_to_send =
+                on_demand && (progress.quiet_ticks > 0 || has(Variant::CutsAndHasNothingToSend));
             if !progress.installing && (!on_demand || self.is_there(progress)) {
                 let there = if on_demand {
                     self.copy.filter(|&(index, _)| index >= self.snap_index)

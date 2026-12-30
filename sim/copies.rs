@@ -2,7 +2,8 @@
 //! before (RAFT.md §1).
 //!
 //! Three servers of six replicas, as in [`mod@crate::reseed`], and a writer of large values for
-//! each user range. They run with [`RaftConfig::copies_on_demand`]: each cuts its logs by records.
+//! each user range. They run with [`copies_on_demand`](ananke_raft::core::RaftConfig::copies_on_demand):
+//! each cuts its logs by records.
 //! Server [`AWAY`] goes away, and the writes go on until every log is cut past what it holds. Then
 //! it comes back. In half of the runs the two others start again at that moment, so whoever leads
 //! has a record on its disk and no copy.
