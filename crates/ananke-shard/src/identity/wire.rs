@@ -180,9 +180,12 @@ impl<'a, E: Environment> Wire<'a, E> {
                 return Event::Second(self.fresh());
             }
             let due = self.second.min(self.look);
-            let packet = pin!(self.socket.next());
-            let clock = pin!(self.env.clock().sleep_until(due));
-            match race(&self.env, packet, clock).await {
+            let first = {
+                let packet = pin!(self.socket.next());
+                let clock = pin!(self.env.clock().sleep_until(due));
+                race(&self.env, packet, clock).await
+            };
+            match first {
                 Either::Left(Ok(taken)) => {
                     if let Some(event) = self.event(&taken) {
                         return event;

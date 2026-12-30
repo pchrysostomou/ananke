@@ -230,7 +230,7 @@ fn an_engine_goes_before_the_new_number_is_written() {
                 };
                 env.fs().refuse_after(skip, KIND);
                 let actions = vec![Action::RemoveEngine(STORE), Action::Write(joining(OTHER))];
-                disk.perform(Some(there), actions).await;
+                disk.perform(Some(there), actions, None).await;
                 env.fs().refused()
             });
             cut(&mut sim, node, true);
@@ -443,7 +443,9 @@ fn an_engine_that_took_the_place_since_the_look_is_left_alone() {
                 let theirs = disk(&env, Variant::Correct);
                 theirs.make_engine(Some(&mine), OTHER).await.unwrap();
                 let before = files(&env).await;
-                let next = disk(&env, variant).perform(Some(mine), vec![does]).await;
+                let next = disk(&env, variant)
+                    .perform(Some(mine), vec![does], None)
+                    .await;
                 let failed = matches!(next, Next::Event(Event::Failed(Failure::NotMine)));
                 (failed, before == files(&env).await)
             });
