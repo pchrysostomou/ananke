@@ -144,8 +144,8 @@ pub struct Book {
     places: BTreeMap<u64, SocketAddr>,
     /// The other nodes that it heard of: each one's address and store.
     beyond: BTreeMap<u64, (SocketAddr, u64)>,
-    /// When it last took a packet of each of these stores.
-    heard: BTreeMap<u64, Instant>,
+    /// When it last heard each of these stores, and the newest start of it that it heard.
+    heard: BTreeMap<u64, (Instant, u64)>,
     said: BTreeMap<(SocketAddr, Why), Instant>,
     found: BTreeMap<(SocketAddr, ()), Instant>,
     /// The questions that wait for an answer.
@@ -200,7 +200,12 @@ impl Book {
     /// Where a packet to `to` goes, and the store that it is for. `None` is a store not known.
     #[must_use]
     pub fn whither(&self, to: SocketAddr) -> (SocketAddr, Option<u64>) {
-        let by_place = || self.places.iter().find(|(_, at)| **at == to);
+        // The three have names here, so a real address is another node's, even where one of the three is
+        // now: range 0 keeps the address of a node beyond for good. The broken node knows no names.
+        let by_place = || match self.is.rules {
+            Variant::RealAddressAsFrom => self.places.iter().find(|(_, at)| **at == to),
+            _ => None,
+        };
         let node = named(to).or_else(|| by_place().map(|(id, _)| *id));
         if let Some(id) = node {
             let store = self.is.node.peers.get(&id).map(|peer| peer.store);
@@ -211,6 +216,13 @@ impl Book {
             to,
             beyond.find(|(at, _)| *at == to).map(|(_, store)| *store),
         )
+    }
+
+    /// Whether it has heard the store that sent `head`.
+    fn knows(&self, head: &Head) -> bool {
+        let beyond = self.beyond.get(&head.node);
+        self.heard.contains_key(&head.store)
+            || beyond.is_some_and(|(_, store)| *store == head.store)
     }
 
     /// This node's answer to `question`, which came with the number of the cluster `of`.
@@ -232,7 +244,7 @@ impl Book {
                 heard: self
                     .heard
                     .get(&peer.store)
-                    .map(|at| u32::try_from(ago(at)).unwrap_or(u32::MAX - 1)),
+                    .map(|(at, _)| u32::try_from(ago(at)).unwrap_or(u32::MAX - 1)),
             }
         });
         Here {
@@ -303,9 +315,11 @@ impl Book {
             && self.asked.remove(&(at, ())).is_some();
         let from = if self.is.three.contains(&head.node) {
             let peer = self.is.node.peers.get(&head.node);
-            if peer.is_some_and(|peer| peer.store == head.store) {
+            let last = self.heard.get(&head.store).map_or(0, |(_, start)| *start);
+            // An address changes only with a start, so a late packet of an earlier one moves nothing.
+            if peer.is_some_and(|peer| peer.store == head.store) && head.run.count >= last {
                 self.places.insert(head.node, at);
-                self.heard.insert(head.store, now);
+                self.heard.insert(head.store, (now, head.run.count));
             }
             match self.is.rules {
                 Variant::RealAddressAsFrom => at,
@@ -313,6 +327,8 @@ impl Book {
             }
         } else {
             if carried || answers {
+                // Whoever was at this address before is not there any more.
+                self.beyond.retain(|_, (there, _)| *there != at);
                 self.beyond.insert(head.node, (at, head.store));
             }
             at
@@ -464,7 +480,10 @@ impl<E: Environment> Named<E> {
                     let Read::Whole(head, body) = Head::read(&packet) else {
                         continue;
                     };
-                    cluster.store(head.cluster, Ordering::Relaxed);
+                    // The first answer says which cluster is asked. Another one refuses, and stays another.
+                    if cluster.load(Ordering::Relaxed) == 0 {
+                        cluster.store(head.cluster, Ordering::Relaxed);
+                    }
                     return Ok(taken(at, Some(head), body));
                 }
                 Speaks::Node(book) => book,
@@ -483,9 +502,9 @@ impl<E: Environment> Named<E> {
             let now = self.env.clock().now();
             let (verdict, first) = {
                 let mut book = lock(book);
-                let before = book.heard.len() + book.beyond.len();
+                let before = book.knows(&head);
                 let verdict = book.judge(at, &head, &body, now);
-                (verdict, book.heard.len() + book.beyond.len() > before)
+                (verdict, !before && book.knows(&head))
             };
             if first {
                 self.env.trace(TraceEvent::NodeHears {
@@ -497,13 +516,16 @@ impl<E: Environment> Named<E> {
             }
             match verdict {
                 Verdict::Take(from) => return Ok(taken(from, Some(head), body)),
-                Verdict::Answer(kind, to, body) => self.say(at, kind, to, &body).await?,
+                // What the socket does not take is as good as lost, and whoever waits for it asks again.
+                Verdict::Answer(kind, to, body) => {
+                    let _ = self.say(at, kind, to, &body).await;
+                }
                 Verdict::Drop(why) => self.drops(book, at, Some(&head), why),
                 Verdict::Found => {
                     self.drops(book, at, Some(&head), Why::ForAnother);
                     let tells = due(&mut lock(book).found, (at, ()), now, ASKED);
                     if tells {
-                        self.say(at, Kind::Found, head.store, &[]).await?;
+                        let _ = self.say(at, Kind::Found, head.store, &[]).await;
                     }
                 }
                 Verdict::Done => {}

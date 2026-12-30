@@ -5,9 +5,11 @@
 
 use std::collections::BTreeSet;
 
+use ananke_env::TraceEvent;
+use ananke_raft::store::{KeyPrefix, PURPOSE_CONFIG, PURPOSE_META};
 use ananke_shard::identity::Variant;
 use ananke_shard::invariants::all_for_moves;
-use ananke_sim::{names, seeds, sweep};
+use ananke_sim::{names, raft, seeds, sweep};
 
 /// How many of the tier's seeds fail `check`, and what the first of them says.
 fn failing(check: impl Fn(u64) -> Result<(), String> + Sync + Send) -> (usize, usize, String) {
@@ -77,11 +79,15 @@ fn a_yes_under_way_elects_nobody_else_when_two_nodes_exchange_addresses() {
 /// Range 0 begins with the same bytes at each founding and at each re-seed, whatever addresses a file has.
 #[test]
 fn the_first_state_has_no_address_of_a_file() {
-    // The keys whose values a founding by the other file has otherwise, and a re-seed by it. What a replica
-    // keeps of itself, its `incarnation` and its `config`, stands in front of every table. The right node
-    // has that otherwise at a re-seed too: each rebuilt store draws a number of its own (D-042), and a
-    // re-seed writes no configuration, since the replica's stream brings it. Neither can hold an address:
-    // the one is a number, and the other names servers by theirs.
+    // A re-seed by the right node is no founding. It draws the `incarnation` of each replica, which is a
+    // number (D-042). And it leaves out what the replica's stream brings: each range's configuration, and
+    // the descriptor of the users' range. Nothing else may differ, and what is there has to be the same.
+    let ranges = [0, 1, 2].map(KeyPrefix::group);
+    let drawn = ranges.each_ref();
+    let drawn = drawn.map(|range| range.key(PURPOSE_META, b"incarnation"));
+    let mut brought = vec![ranges[2].descriptor_key()];
+    brought.extend(ranges.map(|range| range.key(PURPOSE_CONFIG, b"config")));
+    // The keys whose values a founding by the other file has otherwise, and a re-seed by it.
     let differing = |seed, rules| {
         let ran = names::first_states(seed, rules);
         let [one, other] = &ran.founded;
@@ -93,7 +99,8 @@ fn the_first_state_has_no_address_of_a_file() {
                 .filter(|(key, value)| than.get(*key) != Some(*value));
             differs.map(|(key, _)| key.clone()).collect::<Vec<_>>()
         });
-        again.retain(|key| !key.starts_with(&[0; 8]));
+        let missing = |key| brought.contains(key) && !ran.again.contains_key(key);
+        again.retain(|key| !drawn.contains(key) && !missing(key));
         [founding, again]
     };
     let (failed, all, first) = failing(|seed| {
@@ -130,6 +137,14 @@ fn a_collection_and_a_lookup_end_where_nodes_have_names() {
             return Err(format!(
                 "seed {seed}: collected {one:?}, looked up {other:?}"
             ));
+        }
+        // The checks go by the messages too, so they have to see them behind the heads.
+        let read = ran.records.iter().any(|record| match &record.event {
+            TraceEvent::MessageDelivered { payload, .. } => !raft::messages_of(payload).is_empty(),
+            _ => false,
+        });
+        if !read {
+            return Err(format!("seed {seed}: the checks read no message"));
         }
         all_for_moves(&ran.records).map_err(|why| format!("seed {seed}: {why}"))
     });

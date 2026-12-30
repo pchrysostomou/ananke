@@ -111,6 +111,15 @@ fn a_member_goes_by_the_rules() {
             from(4, Kind::Carried, 101),
             Verdict::Take(place(9)),
         ),
+        // Nothing compares the store that sends with the one on file yet.
+        (
+            "another store of node 2",
+            Head {
+                store: 999,
+                ..from(2, Kind::Carried, 101)
+            },
+            Verdict::Take(name(ServerId(2))),
+        ),
         (
             "for another store",
             from(2, Kind::Carried, 103),
@@ -237,6 +246,14 @@ fn a_name_goes_where_the_node_was_last_heard() {
     let own = from(2, Kind::Carried, 101);
     book.judge(place(9), &own, &Bytes::new(), Instant::ZERO);
     assert_eq!(book.whither(two), (place(9), Some(102)), "its own store");
+    // A late packet of an earlier start comes from where the node was then.
+    for (count, at, there) in [(2, 7, 7), (1, 9, 7), (2, 8, 8), (3, 9, 9)] {
+        let run = Run { count, random: 0 };
+        let packet = Head { run, ..own };
+        book.judge(place(at), &packet, &Bytes::new(), Instant::ZERO);
+        let now = book.whither(two).0;
+        assert_eq!(now, place(there), "after start {count} was heard at {at}");
+    }
     assert_eq!(
         book.whither(place(5)),
         (place(5), None),
@@ -245,6 +262,74 @@ fn a_name_goes_where_the_node_was_last_heard() {
     let beyond = from(4, Kind::Carried, 101);
     book.judge(place(5), &beyond, &Bytes::new(), Instant::ZERO);
     assert_eq!(book.whither(place(5)), (place(5), Some(104)));
+}
+
+/// The three have names, so a real address is another node's, whoever of the three is there now. And of
+/// two nodes that were heard at one address the last one is there.
+#[test]
+fn a_real_address_is_the_last_other_node_that_was_heard_there() {
+    let store_at = |rules, at, heard: &[u64]| {
+        let mut book = Book::new(is(Standing::Member, rules), 5);
+        for id in heard {
+            let packet = from(*id, Kind::Carried, 101);
+            book.judge(place(at), &packet, &Bytes::new(), Instant::ZERO);
+        }
+        book.whither(place(at)).1
+    };
+    let cases: [(&str, u64, &[u64], Option<u64>); 5] = [
+        ("node 3 where range 0 has node 4", 6, &[4, 3], Some(104)),
+        ("node 3 where nobody was heard", 6, &[3], None),
+        ("node 5 where a file has node 3", 3, &[5], Some(105)),
+        ("node 5 after node 4", 6, &[4, 5], Some(105)),
+        ("node 4 after node 5", 6, &[5, 4], Some(104)),
+    ];
+    for (what, at, heard, store) in cases {
+        assert_eq!(store_at(Variant::Correct, at, heard), store, "{what}");
+    }
+    let broken = store_at(Variant::RealAddressAsFrom, 6, &[3]);
+    assert_eq!(broken, Some(103), "the broken node knows no names");
+}
+
+/// A client names the cluster that answered it first. A node of another one refuses it each time, and not
+/// the first time alone.
+#[test]
+fn a_client_keeps_to_the_cluster_that_answered_first() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let (ours, other, asks) = (sim.add_node(), sim.add_node(), sim.add_node());
+    let took = Heard::default();
+    for (node, id, cluster) in [(ours, 1, CLUSTER), (other, 2, 51)] {
+        let (env, took) = (sim.env(node), took.clone());
+        env.clone().spawn("node", async move {
+            let mut is = is(Standing::Member, Variant::Correct);
+            (is.node.cluster, is.node.node, is.node.store) = (cluster, id, 100 + id);
+            let socket = env.net().bind(place(id)).await.expect("a socket");
+            let socket = Named::node(env.clone(), socket, is);
+            while let Ok((client, body)) = socket.recv().await {
+                lock(&took).push((id, client, body));
+                let answer = Bytes::from_static(&[RANGED_RESPONSE_TAG]);
+                socket.send(client, answer).await.expect("sent");
+            }
+        });
+    }
+    let answered = Heard::default();
+    let (env, answers) = (sim.env(asks), answered.clone());
+    env.clone().spawn("client", async move {
+        let socket = env.net().bind(place(9)).await.expect("a socket");
+        let client = Named::client(env.clone(), socket);
+        for id in [1, 2, 2, 1] {
+            client.send(place(id), request(7)).await.expect("sent");
+            let (at, answer) = client.recv().await.expect("an answer");
+            lock(&answers).push((id, at, answer));
+        }
+    });
+    sim.run_for(Duration::from_secs(5));
+    assert_eq!(lock(&answered).len(), 4, "each request has its answer");
+    let took = lock(&took).iter().map(|(id, ..)| *id).collect::<Vec<_>>();
+    assert_eq!(
+        took,
+        [1, 1],
+        "the nodes that took a request, of 1, 2, 2 and 1"
+    );
 }
 
 /// The first state and the digest do not depend on the addresses of a file.

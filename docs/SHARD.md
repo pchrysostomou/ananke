@@ -221,10 +221,10 @@ yet but tests.
 **Who a packet is from, and whom it is for.** A node that knows who it is puts a head of 52
 bytes in front of each packet: the cluster, the node, its store and its start, and the store
 that the packet is for (D-308). One for another store is dropped before anything else is
-looked at, and its sender hears that it should ask who is there. So a yes to a vote that is
-still under way counts for nobody when two nodes have exchanged their addresses: without that
-rule both lead one term. A node that is no member yet neither sends nor takes a packet of the
-server, and it refuses a client in words, as every node does with a client of another cluster.
+looked at. So a yes to a vote that is still under way counts for nobody when two nodes have
+exchanged their addresses: without that rule both lead one term. A node that is no member yet
+neither sends nor takes a packet of the server, and it refuses a client in words, as every
+node does with a client of another cluster.
 
 Inside such a node the three bootstrap nodes have names in place of addresses, `0.0.0.N:0`
 for node N. Range 0's first state, its digest and the routes hold the names, so two files
@@ -232,6 +232,12 @@ that differ in an address alone found the same cluster. The socket turns a name 
 place where that node was last heard. A node beyond the three, and a client, keep their
 addresses. Where the node's identity is not set, nothing of this is there: no head, and
 addresses everywhere.
+
+Three things are missing there. Nobody compares the store that sends a packet with the one on
+file, so a second store of a node would be taken for the first; nothing makes one yet. A
+sender whose packet was for another store is told so and does nothing with it. And range 0 no
+longer refuses a new node that gives the address of one of the three, whose records hold
+names: nobody reaches that node, and it needs a new number.
 
 **A node that joins.** It starts with no ranges and knows range 0's addresses. It is
 added by an operator's `AddNode`, a write to range 0 (Q8); the rebalancer then moves
