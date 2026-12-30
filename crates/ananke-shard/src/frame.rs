@@ -43,6 +43,7 @@ use ananke_raft::message::Frame;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moirae_trace::Json;
 
+use crate::identity::head::{Head, Kind, Read};
 use crate::range::RangeId;
 
 /// The batch frame format this crate writes and reads. A frame that starts with
@@ -349,6 +350,20 @@ pub(crate) fn int(v: u64) -> Json {
 /// act on it — refuses the frame whole.
 #[must_use]
 pub fn studio(payload: &[u8]) -> Json {
+    // D-308: behind the head of a carried packet stands what it is without one.
+    if let Read::Whole(head, body) = Head::read(&Bytes::copy_from_slice(payload)) {
+        if head.kind == Kind::Carried {
+            return studio(&body);
+        }
+        return Json::obj(vec![
+            (
+                "type",
+                Json::str(format!("node.{:?}", head.kind).to_lowercase()),
+            ),
+            ("from", int(head.node)),
+            ("len", int(body.len() as u64)),
+        ]);
+    }
     // D-166
     if let Some(packet) = crate::client::studio(payload) {
         return packet;

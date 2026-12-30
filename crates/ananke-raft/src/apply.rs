@@ -409,6 +409,12 @@ pub enum SplitRefusal {
     /// proposed it, and so does every other node, so the write never takes effect.
     // D-299
     TooLarge,
+    /// The client names another cluster than the node's. The node did nothing.
+    // D-308
+    AnotherCluster,
+    /// The node has no place in a cluster yet. It did nothing.
+    // D-308
+    NoMemberYet,
 }
 
 impl SplitRefusal {
@@ -424,6 +430,8 @@ impl SplitRefusal {
             SplitRefusal::NoMergeWait => 6,
             SplitRefusal::SplitOpen => 7,
             SplitRefusal::TooLarge => 8,
+            SplitRefusal::AnotherCluster => 9,
+            SplitRefusal::NoMemberYet => 10,
         }
     }
 
@@ -439,6 +447,8 @@ impl SplitRefusal {
             6 => Some(SplitRefusal::NoMergeWait),
             7 => Some(SplitRefusal::SplitOpen),
             8 => Some(SplitRefusal::TooLarge),
+            9 => Some(SplitRefusal::AnotherCluster),
+            10 => Some(SplitRefusal::NoMemberYet),
             _ => None,
         }
     }
@@ -455,6 +465,8 @@ impl SplitRefusal {
             SplitRefusal::NoMergeWait => "no-merge-wait",
             SplitRefusal::SplitOpen => "split-open",
             SplitRefusal::TooLarge => "too-large",
+            SplitRefusal::AnotherCluster => "another-cluster",
+            SplitRefusal::NoMemberYet => "no-member-yet",
         }
     }
 }

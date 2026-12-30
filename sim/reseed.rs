@@ -89,6 +89,7 @@ use ananke_raft::message::Message;
 use ananke_raft::store::{STORE_MARKER, is_marked_lost, mark_store_lost, marker_path};
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::identity::Named;
 use ananke_shard::invariants::{Held, installs_compared};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
@@ -1249,6 +1250,32 @@ pub(crate) async fn padded_writer<E: Environment>(
     let Ok(sock) = env.net().bind(client_addr(client)).await else {
         return;
     };
+    let sock = Named::plain(env.clone(), sock);
+    write_over(env, sock, range, committed, size).await;
+}
+
+/// [`writer`] to nodes that know who they are: its packets have a client's head.
+// D-308
+pub(crate) async fn named_writer<E: Environment>(
+    env: E,
+    client: u64,
+    range: u64,
+    committed: Arc<Mutex<u64>>,
+) {
+    let Ok(sock) = env.net().bind(client_addr(client)).await else {
+        return;
+    };
+    let sock = Named::client(env.clone(), sock);
+    write_over(env, sock, range, committed, 0).await;
+}
+
+async fn write_over<E: Environment>(
+    env: E,
+    sock: Named<E>,
+    range: u64,
+    committed: Arc<Mutex<u64>>,
+    size: usize,
+) {
     let mut leaders: BTreeMap<u64, u64> = BTreeMap::new();
     let mut seq = 0u64;
     loop {

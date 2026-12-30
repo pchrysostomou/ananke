@@ -1186,7 +1186,10 @@ mod tests {
         let mut task = Rebalancer {
             env: env.clone(),
             id: ServerId(1),
-            sock: Arc::new(env.net().bind(listen).await.expect("a socket")),
+            sock: Arc::new(crate::identity::Named::plain(
+                env.clone(),
+                env.net().bind(listen).await.expect("a socket"),
+            )),
             stores: Arc::default(),
             descriptors: Arc::default(),
             office: office.clone(),

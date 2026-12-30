@@ -14,23 +14,120 @@
 //!
 //! A server goes by it only where [`ServerConfig::identity`](crate::server::ServerConfig::identity)
 //! is set, and nothing sets it yet but tests.
-// D-306
+//!
+//! On the wire [`mod@head`] stands in front of each packet and says who sends it and which store it is
+//! for, and [`mod@named`] is the socket that writes and checks it. [`run`] starts a server so.
+// D-306, D-308
 
 pub mod disk;
 pub mod file;
+pub mod head;
+pub mod named;
 pub mod step;
 
 pub use disk::{Began, Disk};
 pub use file::{NodeFile, Order, Peer, Run, Standing};
+pub use named::Named;
 pub use step::{Action, Configured, End, Event, Failure, State};
 
-use ananke_raft::store::MarkerVariant;
+use std::collections::BTreeMap;
+use std::io;
+use std::net::SocketAddr;
 
-/// Who a node is, as its server needs it: what [`Action::Run`] says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use ananke_env::Environment;
+use ananke_raft::store::MarkerVariant;
+use ananke_raft::types::ServerId;
+
+use crate::server::ServerConfig;
+
+/// Who a node is, as its server and its socket need it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
-    /// The number of its store, which its engine's marker names.
-    pub store: u64,
+    /// What `NODE` says. Its store's number is the one that the engine's marker names.
+    pub node: NodeFile,
+    /// The three nodes that founded the cluster, in the order of their numbers.
+    pub three: [u64; 3],
+    /// Where the configuration has each of them.
+    pub places: BTreeMap<u64, SocketAddr>,
+    /// The address that this node binds.
+    pub listen: SocketAddr,
+    /// The rules that it goes by.
+    pub rules: Variant,
+}
+
+impl Identity {
+    /// Who the node of `config` is, by its `NODE`.
+    ///
+    /// # Errors
+    ///
+    /// `config` does not name three nodes that found the cluster, or no address of one of them.
+    pub fn new(config: &ServerConfig, node: NodeFile, rules: Variant) -> io::Result<Self> {
+        let mut three: Vec<u64> = config.bootstrap.iter().map(|id| id.0).collect();
+        three.sort_unstable();
+        let places: BTreeMap<u64, SocketAddr> = config
+            .servers
+            .iter()
+            .filter(|(id, _)| three.contains(&id.0))
+            .map(|(id, at)| (id.0, *at))
+            .collect();
+        let three = <[u64; 3]>::try_from(three)
+            .ok()
+            .filter(|three| three.iter().all(|id| places.contains_key(id)))
+            .ok_or_else(|| {
+                let what =
+                    "a node that knows who it is needs the addresses of the three that found";
+                io::Error::new(io::ErrorKind::InvalidInput, what)
+            })?;
+        Ok(Self {
+            node,
+            three,
+            places,
+            listen: config.listen,
+            rules,
+        })
+    }
+
+    /// The three with their names in place of addresses ([`named::name`]): what range 0 has of them from
+    /// its first state on, and what the digest of the configuration covers. So the first state is the
+    /// same bytes at each node and at each re-seed, whatever address a file has.
+    #[must_use]
+    pub fn founders(&self) -> Vec<(ServerId, SocketAddr)> {
+        let at = |id: u64| match self.rules {
+            Variant::AddressInTheFirstState => self.places[&id],
+            _ => named::name(ServerId(id)),
+        };
+        self.three
+            .iter()
+            .map(|id| (ServerId(*id), at(*id)))
+            .collect()
+    }
+}
+
+/// Runs the server of a node that knows who it is: `config` has the addresses as its file has them, and
+/// `node` is what its `NODE` says. Inside the server each of the three has its name in place of its
+/// address, this node too, and its socket is a [`Named`].
+///
+/// # Errors
+///
+/// Those of [`crate::server::run`] and of [`Identity::new`].
+// D-308
+pub async fn run<E: Environment>(
+    env: E,
+    mut config: ServerConfig,
+    node: NodeFile,
+    rules: Variant,
+) -> io::Result<()> {
+    let identity = Identity::new(&config, node, rules)?;
+    let inside = |id: u64, at: SocketAddr| match identity.three.contains(&id) {
+        true => named::name(ServerId(id)),
+        false => at,
+    };
+    config.listen = inside(config.id.0, config.listen);
+    for (id, at) in &mut config.servers {
+        *at = inside(id.0, *at);
+    }
+    config.identity = Some(identity);
+    crate::server::run(env, config).await
 }
 
 /// Which rules a node goes by. The first is right. Each of the others leaves one out, for a test
@@ -62,6 +159,17 @@ pub enum Variant {
     /// Known-buggy: a re-seed that was cut off before its engine was marked counts as an engine
     /// that is gone.
     NoMarkerIsGone,
+    /// Known-buggy: a packet names no store that it is for, and nobody looks. So a yes to a vote counts
+    /// for whoever has the address by then.
+    // D-308
+    NoReceiver,
+    /// Known-buggy: what comes from one of the three has its real address as the sender. The server
+    /// knows them by their names, so it takes no answer to a lookup.
+    RealAddressAsFrom,
+    /// Known-buggy: range 0's first state has the addresses that the node's own file has.
+    AddressInTheFirstState,
+    /// Known-buggy: a node that is no member yet gives a client's request to whoever reads.
+    JoiningTakesClients,
 }
 
 impl Variant {
