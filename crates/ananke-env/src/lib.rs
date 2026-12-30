@@ -42,7 +42,7 @@ pub mod sim;
 pub use clock::Clock;
 pub use collections::{DetHashMap, DetHashSet, DetState, det_hash_map, det_hash_set};
 pub use env::Environment;
-pub use fs::{File, FileSystem, OpenOptions, copy_of};
+pub use fs::{File, FileSystem, OpenOptions, copy_of, error_while, system_number};
 pub use future::{Either, Race, race};
 pub use lean::{Payload, REFUSED, Said, Summary};
 pub use net::{MAX_FRAME_LEN, Network, Socket};

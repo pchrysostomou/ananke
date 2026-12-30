@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use ananke_env::{Environment, File, FileSystem, Lock, OpenOptions, RealEnv, Rng, Watch};
-use ananke_env::{say, start_log};
+use ananke_env::{say, start_log, system_number};
 use ananke_shard::server::{self, AnotherCluster, NoAddress};
 use bytes::Bytes;
 use tracing::Level;
@@ -147,7 +147,7 @@ fn exit_of(error: &io::Error) -> Exit {
     match error.kind() {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Exit::DiskFull,
         // The system gave it, and the server hands on no error of its connections but the one above.
-        _ if error.raw_os_error().is_some() => Exit::Disk,
+        _ if system_number(error).is_some() => Exit::Disk,
         _ => Exit::Other,
     }
 }
@@ -250,7 +250,7 @@ async fn ballast(env: &RealEnv, path: &Path, size: u64, room: u64) -> io::Result
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::copy_of;
+    use ananke_env::{copy_of, error_while};
 
     use super::*;
 
@@ -262,6 +262,13 @@ mod tests {
         let disk = io::Error::from_raw_os_error(5);
         assert_eq!(exit_of(&disk), Exit::Disk);
         assert_eq!(exit_of(&copy_of(&disk)), Exit::Disk);
+        // As the start of a store hands it on.
+        let told = error_while("reading the store's format", disk);
+        let text = "reading the store's format: Input/output error (os error 5)";
+        for error in [copy_of(&told), told] {
+            assert_eq!(exit_of(&error), Exit::Disk);
+            assert_eq!(error.to_string(), text);
+        }
         assert_eq!(exit_of(&another), Exit::AnotherCluster);
         assert_eq!(exit_of(&io::Error::other("a hole")), Exit::Other);
         let sample = include_str!("../node.toml");

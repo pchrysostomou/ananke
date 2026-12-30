@@ -299,6 +299,47 @@ fn an_error_of_the_disk_is_told_as_one() {
     assert!(said.contains("File too large"), "{said}");
 }
 
+/// What a start reads and writes before its store is open, each with an error of the disk: the file of the store's
+/// format, and the snapshot that is adopted.
+#[test]
+fn an_error_of_the_disk_while_the_store_starts_is_told_as_one() {
+    let ends = |node: &Node, first: &str, says: &str| {
+        let line = format!("{first} exec \"$0\" node --config \"$1\"");
+        let (code, said) = node.runs(&line);
+        let last = said.lines().last().unwrap_or_default();
+        assert_eq!(code, Some(21), "{last}");
+        assert!(last.contains(says), "{last}");
+    };
+    // No file of the node may have a byte.
+    let full = "trap '' XFSZ; ulimit -f 0;";
+    let mut node = Node::new();
+    ends(&node, full, "recording the store's format: File too large");
+    node.run_until(OPENED);
+    node.kill();
+    // The format stands there twice. Without its second half one of the two is left.
+    let format = node.at("data/engine/RAFT-FORMAT");
+    let half = size(&format).expect("the format") / 2;
+    RealEnv::run(|env| async move {
+        let file = env.fs().open(&format, OpenOptions::new().write(true));
+        file.await?.set_size(half).await
+    })
+    .expect("cut");
+    ends(
+        &node,
+        full,
+        "healing the store's format record: File too large",
+    );
+    // Reading a directory is an error.
+    let made = |path: std::path::PathBuf| {
+        RealEnv::run(|env| async move { env.fs().create_dir_all(&path).await }).expect("made");
+    };
+    made(node.at("data/engine/install/CURRENT"));
+    ends(&node, "", "adopting an installed snapshot: Is a directory");
+    let node = Node::new();
+    made(node.at("data/engine/RAFT-FORMAT"));
+    ends(&node, "", "reading the store's format: Is a directory");
+}
+
 /// A pipe that nobody reads from stands for a disk that hangs: opening it to write does not return.
 #[test]
 fn a_disk_that_hangs_ends_the_node() {
