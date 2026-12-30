@@ -12,8 +12,9 @@ use ananke_env::{Clock, Environment, File, FileSystem, Lock, OpenOptions, RealEn
 use ananke_raft::apply::{Command as Asked, Outcome, SplitRefusal};
 use ananke_raft::client::Reply;
 use ananke_shard::client::MAX_VALUE_LEN;
+use ananke_shard::identity::{NodeFile, Order, Standing};
 use bytes::Bytes;
-use support::{KEYS, Running, addresses, ask, end_of, read, start, wait, write};
+use support::{KEYS, Running, addresses, ask, end_of, init, member, read, start, wait, write};
 
 /// One node with a file of its own and an empty data directory.
 struct Node {
@@ -38,6 +39,55 @@ impl Node {
         };
         node.file("", &node.ports);
         node
+    }
+
+    /// [`Node::new`] with the data of a member of a cluster of three.
+    fn member() -> Self {
+        let node = Self::new();
+        node.founded(|_| ());
+        node
+    }
+
+    /// Gives the node the data of a member, whose `NODE` says what `change` makes of it.
+    fn founded(&self, change: impl FnOnce(&mut NodeFile)) {
+        member(self.dir.path(), change);
+    }
+
+    /// Everything in the data directory but the lock, with its bytes.
+    fn holds(&self) -> Vec<(std::path::PathBuf, Option<Bytes>)> {
+        let mut left = vec![self.at("data")];
+        let mut held = Vec::new();
+        RealEnv::run(|env| async move {
+            while let Some(path) = left.pop() {
+                if let Ok(names) = env.fs().read_dir(&path).await {
+                    left.extend(names.iter().map(|name| path.join(name)));
+                    held.push((path, None));
+                } else if !path.ends_with("LOCK") {
+                    let file = env.fs().open(&path, OpenOptions::new().read(true)).await?;
+                    let size = usize::try_from(file.size().await?).expect("small");
+                    held.push((path, Some(file.read_at(0, size).await?)));
+                }
+            }
+            held.sort();
+            Ok::<_, std::io::Error>(held)
+        })
+        .expect("read")
+    }
+
+    /// Moves `from` in the node's directory to `kept`, and makes an empty directory in its place if `empty`.
+    fn moves(&self, from: &str, empty: bool) {
+        let (from, kept) = (
+            self.at(from),
+            self.at(&format!("kept-{}", from.replace('/', "-"))),
+        );
+        RealEnv::run(|env| async move {
+            env.fs().rename(&from, &kept).await?;
+            match empty {
+                true => env.fs().create_dir_all(&from).await,
+                false => Ok(()),
+            }
+        })
+        .expect("moved away");
     }
 
     fn at(&self, name: &str) -> std::path::PathBuf {
@@ -113,6 +163,13 @@ impl Node {
         }
         said
     }
+
+    /// [`Node::has_to_end_with`] of an end that says that nothing was touched, and is right.
+    fn ends_untouched(&self, code: i32, says: &[&str]) {
+        let held = self.holds();
+        self.has_to_end_with(code, says);
+        assert_eq!(self.holds(), held, "code {code}");
+    }
 }
 
 /// The size of the file at `path`, if there is one.
@@ -128,6 +185,9 @@ const RUNS: &str = "node 1 starts on";
 
 /// The node traces it once at each start. By then it listens, and its store has been compared with its file.
 const OPENED: &str = "RangesRestated";
+
+/// The node says it at its start and each minute while its directory is empty.
+const WAITS: &str = "found: \"blank\", does: \"waits\"";
 
 #[test]
 fn a_file_that_is_not_right_is_named_with_its_line() {
@@ -161,35 +221,48 @@ fn a_data_directory_that_is_missing_or_taken_or_full_is_told() {
     write(&file, read(&file).replace("/data\"", "/unmounted\""));
     node.has_to_end_with(11, &["is not there. Is its disk mounted?"]);
     // The line names what in it cannot be used.
-    let node = Node::new();
+    let node = Node::member();
     let ballast = node.at("data/ballast");
     RealEnv::run(|env| async move { env.fs().create_dir_all(&ballast).await }).expect("made");
     node.file("ballast_mib = 2", &node.ports);
     node.has_to_end_with(11, &["cannot be used: ballast: Is a directory"]);
 }
 
-/// The first start founds the cluster alone. The second one has another address for node 3, and the third
-/// one has the first file again.
+/// Row 10. `NODE` has the three that founded the cluster and no address, so a node may get another one.
 #[test]
 fn a_store_that_another_cluster_founded_is_refused() {
-    let mut node = Node::new();
+    let mut node = Node::member();
     node.run_until(OPENED);
     node.kill();
+    let held = node.holds();
+    let mut four = node.ports.clone();
+    four.push("127.0.0.1:1".parse().expect("an address"));
+    node.file("", &four);
+    let file = node.at("node.toml");
+    let another = "[cluster]\nbootstrap = [1, 2, 4]\n[cluster.nodes]";
+    write(&file, read(&file).replace("[cluster.nodes]", another));
+    let says = [
+        "data/NODE was founded with another part [cluster]",
+        "nodes 1, 2, 3 found",
+        "nodes 1, 2, 4 in",
+    ];
+    let said = node.has_to_end_with(14, &says);
+    assert!(!said.contains(OPENED), "{said}");
+    assert_eq!(node.holds(), held);
     let mut moved = node.ports.clone();
     moved[2].set_port(1);
-    node.file("", &moved);
-    let said = node.has_to_end_with(14, &["founded with another configuration"]);
-    let failed = |line: &str| line.contains(" ERROR ") && line.contains("RaftServerFailed");
-    assert!(said.lines().any(failed), "{said}");
-    assert!(!said.contains(OPENED), "{said}");
-    node.file("", &node.ports);
-    node.run_until(OPENED);
+    for ports in [&moved, &node.ports] {
+        node.file("", ports);
+        node.run_until(OPENED);
+        node.kill();
+    }
 }
 
 /// Where there is no room for a ballast the node goes on with what is there.
 #[test]
 fn a_ballast_is_made_where_there_is_room_for_it() {
-    let mut node = Node::new();
+    let mut node = Node::member();
+    write(&node.at("data/ballast"), String::new());
     node.file("ballast_mib = 2", &node.ports);
     node.run_until(OPENED);
     assert_eq!(size(&node.at("data/ballast")), Some(2 << 20));
@@ -208,47 +281,98 @@ fn a_ballast_is_made_where_there_is_room_for_it() {
     assert_eq!(size(&node.at("data/ballast")), Some(2 << 20));
 }
 
-/// A disk that is not mounted leaves an empty directory where the data was, and the node cannot tell it from
-/// that of a new node. It can be the store's own directory that is empty, below that of the data.
+/// Three processes on empty disks get the order to found a cluster. Each makes its ballast then, unasked.
 #[test]
-fn a_node_warns_each_time_that_it_founds_a_store() {
-    let mut node = Node::new();
-    let mut told = |times: usize| {
-        node.run_until(OPENED);
-        node.kill();
-        let log = node.log();
-        let warns =
-            |line: &&str| line.contains(" WARN ") && line.contains("founds a new one there");
-        assert_eq!(log.lines().filter(warns).count(), times, "{log}");
-    };
-    told(1);
-    told(1);
-    let (data, kept) = (node.at("data"), node.at("kept"));
-    RealEnv::run(|env| async move {
-        env.fs().rename(&data, &kept).await?;
-        env.fs().create_dir_all(&data).await
-    })
-    .expect("moved away");
+fn three_nodes_found_a_cluster_and_each_makes_its_ballast() {
+    let first = Node::new();
+    let mut nodes = vec![first, Node::new(), Node::new()];
+    let ports = nodes[0].ports.clone();
+    for (id, node) in (1..).zip(&mut nodes) {
+        node.file("ballast_mib = 2", &ports);
+        let file = node.at("node.toml");
+        write(
+            &file,
+            read(&file).replace("id = 1\n", &format!("id = {id}\n")),
+        );
+        node.run_until(WAITS);
+        assert_eq!(size(&node.at("data/ballast")), None);
+    }
+    init(ports[0]);
+    for node in &nodes {
+        wait("a server at each node", || node.log().contains(OPENED));
+        assert_eq!(size(&node.at("data/ballast")), Some(2 << 20));
+    }
+}
+
+/// Row 3, and row 11 below it. A disk that is not mounted leaves an empty directory where the data was, and
+/// the node cannot tell it from that of a new node. It can be the store's own directory that is empty.
+#[test]
+fn a_node_on_an_empty_disk_waits_and_writes_nothing() {
+    let mut node = Node::member();
+    node.file("ballast_mib = 2", &node.ports);
     node.run_until(OPENED);
-    let log = node.log();
-    assert_eq!(log.matches("founds a new one there").count(), 2, "{log}");
     node.kill();
-    let (engine, kept) = (node.at("data/engine"), node.at("engine"));
-    RealEnv::run(|env| async move {
-        env.fs().rename(&engine, &kept).await?;
-        env.fs().create_dir_all(&engine).await
-    })
-    .expect("moved away");
-    node.run_until(OPENED);
-    let log = node.log();
-    assert_eq!(log.matches("founds a new one there").count(), 3, "{log}");
+    node.moves("data", true);
+    for _ in 0..2 {
+        node.run_until(WAITS);
+        let child = node.child.as_mut().expect("a child");
+        assert_eq!(child.0.try_wait().expect("a child"), None, "it waits");
+        assert_eq!(node.holds(), [(node.at("data"), None)]);
+        node.kill();
+    }
+    let engine = [
+        "data/NODE says that node 1 has a store",
+        "no engine of it",
+        "data/engine",
+    ];
+    for empty in [true, false] {
+        let node = Node::member();
+        node.moves("data/engine", empty);
+        node.ends_untouched(15, &engine);
+    }
+}
+
+/// Rows 4 to 6a, 8, 9 and 12: a directory that is not this node's, or not whole, is told and not touched.
+#[test]
+fn a_store_that_is_not_the_nodes_own_is_told_and_not_touched() {
+    let text = |node: &Node| read(&node.at("data/NODE"));
+    let node = Node::member();
+    let sound = text(&node);
+    node.moves("data/NODE", false);
+    node.ends_untouched(15, &["an engine in", "no file NODE", "no way back"]);
+    let node = Node::member();
+    node.moves("data/NODE", true);
+    node.ends_untouched(21, &["data cannot be used: ", "Is a directory"]);
+    let node = Node::member();
+    write(&node.at("data/NODE"), sound.replace("store", "stare"));
+    node.ends_untouched(15, &["data/NODE is damaged in both its copies"]);
+    write(
+        &node.at("data/NODE"),
+        sound.replace("ananke node 1", "ananke node 2"),
+    );
+    node.ends_untouched(17, &["a later version", "in form 2", "the disk is healthy"]);
+    let with = |change: fn(&mut NodeFile)| {
+        let node = Node::new();
+        node.founded(change);
+        node
+    };
+    let restores = with(|node| node.standing = Standing::Joining(Order::Restore));
+    restores.ends_untouched(15, &["begun to restore this node", "cannot restore"]);
+    let second = with(|node| node.node = 2);
+    second.ends_untouched(
+        15,
+        &["is the data directory of node 2", "the one of node 1"],
+    );
+    let another = with(|node| node.store += 1);
+    another.ends_untouched(15, &["data/engine is not the one of", "another store"]);
 }
 
 /// Its operator has deleted it to get the room, so the next start must not take the room again.
 #[test]
 fn a_ballast_that_was_deleted_comes_back_only_when_somebody_asks_for_it() {
-    let mut node = Node::new();
+    let mut node = Node::member();
     let ballast = node.at("data/ballast");
+    write(&ballast, String::new());
     node.file("ballast_mib = 2", &node.ports);
     node.run_until(OPENED);
     assert_eq!(size(&ballast), Some(2 << 20));
@@ -277,7 +401,7 @@ fn a_network_that_is_not_local_is_told_at_each_start() {
 
 #[test]
 fn an_address_that_is_taken_is_told() {
-    let mut first = Node::new();
+    let mut first = Node::member();
     first.run_until(OPENED);
     let second = Node::new();
     second.file("", &first.ports);
@@ -298,7 +422,7 @@ fn an_address_that_the_node_may_not_use_is_told() {
 /// No file of the node may have more than 512 bytes. The log goes to a pipe, since it would be one too.
 #[test]
 fn an_error_of_the_disk_is_told_as_one() {
-    let node = Node::new();
+    let node = Node::member();
     let line = "trap '' XFSZ; ulimit -f 1; exec \"$0\" node --config \"$1\"";
     let (code, said) = node.runs(line);
     assert_eq!(code, Some(21), "{said}");
@@ -318,8 +442,8 @@ fn an_error_of_the_disk_while_the_store_starts_is_told_as_one() {
     };
     // No file of the node may have a byte.
     let full = "trap '' XFSZ; ulimit -f 0;";
-    let mut node = Node::new();
-    ends(&node, full, "recording the store's format: File too large");
+    let mut node = Node::member();
+    ends(&node, full, "data cannot be used: File too large");
     node.run_until(OPENED);
     node.kill();
     // The format stands there twice. Without its second half one of the two is left.
@@ -330,19 +454,22 @@ fn an_error_of_the_disk_while_the_store_starts_is_told_as_one() {
         file.await?.set_size(half).await
     })
     .expect("cut");
-    ends(
-        &node,
-        full,
-        "healing the store's format record: File too large",
-    );
     // Reading a directory is an error.
     let made = |path: std::path::PathBuf| {
         RealEnv::run(|env| async move { env.fs().create_dir_all(&path).await }).expect("made");
     };
+    // `NODE` is written before the format, so a disk without room does not get that far.
+    made(node.at("data/engine/RAFT-FORMAT.tmp"));
+    ends(
+        &node,
+        "",
+        "healing the store's format record: Is a directory",
+    );
+    node.moves("data/engine/RAFT-FORMAT.tmp", false);
     made(node.at("data/engine/install/CURRENT"));
     ends(&node, "", "adopting an installed snapshot: Is a directory");
-    let node = Node::new();
-    made(node.at("data/engine/RAFT-FORMAT"));
+    let node = Node::member();
+    node.moves("data/engine/RAFT-FORMAT", true);
     ends(&node, "", "reading the store's format: Is a directory");
 }
 
@@ -359,7 +486,7 @@ fn a_disk_that_hangs_ends_the_node() {
 /// Nodes 2 and 3 are not there, and node 1 tries again and again. Then node 2 comes and goes.
 #[test]
 fn a_node_that_cannot_be_reached_is_told_once_each_time() {
-    let mut node = Node::new();
+    let mut node = Node::member();
     node.run_until(OPENED);
     let told = |what: &str, id: u64| {
         let of = format!("{what} {{ node: {id},");
@@ -374,6 +501,7 @@ fn a_node_that_cannot_be_reached_is_told_once_each_time() {
     second.file("", &node.ports);
     let file = second.at("node.toml");
     write(&file, read(&file).replace("id = 1\n", "id = 2\n"));
+    second.founded(|_| ());
     second.run_until(OPENED);
     wait("node 2 is there", || told("PeerReached", 2) == 1);
     assert_eq!(told("PeerUnreachable", 2), 1, "{}", node.log());
@@ -395,7 +523,7 @@ fn a_node_does_not_start_without_the_watch_over_its_disk() {
 /// A node alone has no leader, so a write that is not too large gets another answer.
 #[test]
 fn a_node_refuses_a_value_that_is_too_large() {
-    let mut node = Node::new();
+    let mut node = Node::member();
     node.run_until(OPENED);
     let answer = |len: usize| {
         let (key, value) = (Bytes::from_static(b"k"), Bytes::from(vec![7; len]));
