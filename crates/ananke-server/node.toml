@@ -27,7 +27,8 @@ id = 1
 # data has a disk of its own, name a directory below the place where that is mounted: /disk/ananke and not
 # /disk. While the disk is not mounted the first is missing, and the node ends with 11 and says so. The second
 # is there and empty, as that of a new node is, and nothing tells the two apart. So a node with an empty
-# directory waits until a person gives it an order: it founds nothing, votes for nobody and writes nothing.
+# directory waits until a person gives it an order: it founds nothing, votes for nobody and leaves nothing there
+# but the empty file LOCK.
 # Give each node a directory of its own, and never the one of another node. The file NODE in it says whose it
 # is, and the node ends with 15 where that is not the number above.
 data = "data-1"

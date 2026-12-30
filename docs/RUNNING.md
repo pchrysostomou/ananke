@@ -79,7 +79,7 @@ old number and does nothing, as the next part says.
 ## When a node waits
 
 A node whose directory is empty says so when it starts, and once a minute. It votes for nobody, holds nothing and tells each
-client that nothing was done. There are two reasons, and only a person can tell them apart.
+client that it has not taken the request. There are two reasons, and only a person can tell them apart.
 
 **The cluster is new.** Start its three nodes, and type `ananke-server init` with the file of the one with the smallest
 number. Where the command hears nothing new for a minute it ends with 3, and the founding goes on by itself as soon as all

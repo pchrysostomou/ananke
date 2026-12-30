@@ -7,11 +7,11 @@ mod three;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use ananke_env::{Clock, Environment, RealEnv, Rng};
+use ananke_env::{Clock, Environment, FileSystem, RealEnv, Rng};
 use ananke_raft::apply::Command as Asked;
 use support::{
-    KEYS, OPENED, Running, WAITS, ask, heard, holds, moves, read, runs, start, typed, types, wait,
-    write,
+    KEYS, OPENED, Running, WAITS, ask, end_of, heard, holds, moves, read, runs, start, typed,
+    types, wait, write,
 };
 use three::{Ground, Node, three};
 
@@ -462,6 +462,26 @@ fn a_cluster_with_a_member_is_not_given_up() {
     three.nodes[0].loses_its_disk();
     let says = "belongs to cluster {}, so no other one is founded with it";
     stays(&three, 0, 1, cluster, says);
+}
+
+/// While node 2 waits, a disk comes there with the engine of an earlier version, and `init` is typed before the
+/// node has looked again. It ends, and nothing on that disk has changed.
+#[test]
+fn a_disk_that_comes_while_a_node_waits_is_not_written_to() {
+    let mut three = Three::new(&[1, 2, 3]);
+    let data = three.nodes[1].dir.join("data");
+    let engine = data.join("engine");
+    RealEnv::run(|env| async move { env.fs().create_dir_all(&engine).await }).expect("made");
+    write(
+        &data.join("engine/CURRENT"),
+        "of an earlier version".to_owned(),
+    );
+    let before = holds(&data);
+    let _order = types(&three.nodes[0].dir, &["--patience", "50"]);
+    let mut node = three.nodes[1].running.take().expect("node 2 runs");
+    let code = end_of("node 2", &mut node);
+    assert_eq!(holds(&data), before, "node 2 has changed that disk");
+    assert_eq!(code, Some(11), "{}", three.nodes[1].says());
 }
 
 /// The disk of node 2, which has the list, is mounted at node 1. `init` there says that it belongs to that

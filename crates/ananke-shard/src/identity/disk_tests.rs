@@ -335,6 +335,27 @@ fn a_disk_that_was_mounted_over_the_directory_is_not_written_to() {
     assert_eq!(left, Some(Read::Whole(joining(STORE))));
 }
 
+/// While a node with nothing waited, a disk with an engine and no `NODE` came there, as each version up to
+/// 0.4.0 leaves it. The node's first `NODE` is not written beside that engine.
+// D-310
+#[test]
+fn a_first_file_is_not_written_beside_an_engine() {
+    let mut sim = Sim::new(SimConfig::new(30_613));
+    let node = sim.add_node();
+    let (failed, left, same) = on(&mut sim, node, |env| async move {
+        env.fs().create_dir_all(Path::new(ENGINE)).await.unwrap();
+        let disk = disk(&env, Variant::Correct);
+        disk.make_engine(None, OTHER).await.unwrap();
+        let before = files(&env).await;
+        let first = vec![Action::Write(joining(STORE))];
+        let next = disk.perform(None, first, None).await;
+        let failed = matches!(next, Next::Event(Event::Failed(Failure::NotMine)));
+        let left = disk.node().await.unwrap();
+        (failed, left, before == files(&env).await)
+    });
+    assert_eq!((failed, left, same), (true, None, true));
+}
+
 /// A new `NODE` that was reported written outlives a loss of power.
 #[test]
 fn a_written_file_outlives_a_loss_of_power() {

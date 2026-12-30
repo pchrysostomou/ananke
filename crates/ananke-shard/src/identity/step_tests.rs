@@ -626,6 +626,29 @@ fn a_refused_order_leaves_the_older_founding_as_it_was() {
     assert!(list, "both have joined: {written:?}");
 }
 
+/// The disk of node 1 is lost, node 2 has the list and node 3 is a member already. An order at node 1 hears of
+/// the member, and not that the cluster can be given up.
+// D-310
+#[test]
+fn a_member_is_named_before_a_list() {
+    let mut state = State::new(FIRST, 7, Variant::Correct);
+    state.step(Event::Start);
+    state.step(Event::Found(there(None, EngineSays::default())));
+    let asked = Asked {
+        order: Order::Init,
+        give_up: None,
+    };
+    assert_eq!(state.step(Event::Order(asked, 40)), NOTHING);
+    state.step(Event::Second(8));
+    assert_eq!(state.step(answer(says(2, true))), NOTHING);
+    let member = Here {
+        member: true,
+        ..says(3, true)
+    };
+    let refused = state.step(answer(member));
+    assert_eq!(refused, [Action::Tell(Told::Member(3, CLUSTER))]);
+}
+
 /// An order gives up the founding that this disk drew. The list on the disk of node 2 is another first
 /// node's: with that disk in the machine of node 1, only a person's word takes it out of that founding.
 /// Without that word it goes on with nothing, and says no more.

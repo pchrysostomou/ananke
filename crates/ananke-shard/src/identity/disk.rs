@@ -151,7 +151,7 @@ impl<E: Environment> Disk<E> {
                 Action::Run(store) => return Next::Began(Began::Runs(store)),
                 Action::End(why) => return Next::Began(Began::Ends(why)),
                 Action::Write(node) => {
-                    let written = self.write(last.as_ref(), &node).await;
+                    let written = self.write_beside_nothing(last.as_ref(), &node).await;
                     if let (Ok(()), Some(wire)) = (&written, &mut wire) {
                         wire.becomes(&node);
                     }
@@ -284,6 +284,20 @@ impl<E: Environment> Disk<E> {
             stores: next.peers.values().map(|peer| peer.store).collect(),
         });
         Ok(())
+    }
+
+    /// [`Disk::write`] for a node whose process saw `last` there. Where it saw nothing, an engine that
+    /// stands there by now has come with another disk, and no `NODE` is written beside it.
+    // D-310
+    async fn write_beside_nothing(
+        &self,
+        last: Option<&NodeFile>,
+        next: &NodeFile,
+    ) -> Result<(), Failure> {
+        if last.is_none() && self.there_now(None).await? != EngineSays::default() {
+            return Err(Failure::NotMine);
+        }
+        self.write(last, next).await
     }
 
     async fn put(&self, bytes: Vec<u8>) -> io::Result<()> {

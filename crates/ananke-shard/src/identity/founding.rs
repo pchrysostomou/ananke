@@ -335,8 +335,10 @@ impl State {
                 held = Some(Told::Held(self.is.node, node.cluster));
             }
         }
+        // A member comes first: nobody is to be told to give up a cluster that has one.
+        let member = heard.values().find(|here| here.member);
+        let member = member.map(|here| Told::Member(here.node, here.cluster));
         let refused = heard.values().find_map(|here| match here {
-            here if here.member => Some(Told::Member(here.node, here.cluster)),
             here if here.founding != self.is.founding && here.list.is_none() => {
                 Some(Told::OtherFounding(here.node))
             }
@@ -345,7 +347,7 @@ impl State {
             }
             _ => None,
         });
-        let refused = refused.or(held);
+        let refused = member.or(refused).or(held);
         let refused = refused.or((gave_up.len() > GIVEN_UP).then_some(Told::TooMany));
         if let Some(why) = refused {
             return vec![Action::Tell(why)];
