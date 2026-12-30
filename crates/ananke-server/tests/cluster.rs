@@ -14,9 +14,10 @@ use std::sync::OnceLock;
 use ananke_env::{Environment, FileSystem, Lock, RealEnv};
 use ananke_raft::apply::{Command as Asked, Outcome};
 use ananke_raft::client::Reply;
+use ananke_raft::store::mark_store_lost;
 use ananke_shard::RangeId;
 use ananke_shard::system::META_RANGE;
-use support::{KEYS, Running, addresses, ask, read, start, wait, write};
+use support::{KEYS, Running, addresses, ask, end_of, read, start, wait, write};
 
 /// The exit codes of `ananke-client`: it is done, the key has no value, it has not happened and will not,
 /// and nobody can say.
@@ -56,6 +57,28 @@ impl Drop for Cluster {
 impl Node {
     fn log(&self) -> String {
         read(&self.dir.join("log"))
+    }
+
+    /// How often the node says `what`.
+    fn says(&self, what: &str) -> usize {
+        self.log().matches(what).count()
+    }
+
+    /// Starts the node again, which has to end as at an error of the disk: the line with the reason.
+    fn ends_at_its_disk(&self) -> String {
+        let code = end_of("the node", &mut start(&self.dir));
+        let log = self.log();
+        let last = log.lines().last().unwrap_or_default();
+        assert_eq!(code, Some(21), "{last}");
+        last.to_owned()
+    }
+
+    /// Gives `files` in the data directory the mode `mode`. Both go to the shell as they are.
+    fn chmod(&self, mode: &str, files: &str) {
+        let line = format!("cd \"$0\" && chmod {mode} {files}");
+        let data = self.dir.join("data");
+        let done = Command::new("sh").args(["-c", &line]).arg(data).status();
+        assert!(done.expect("a shell").success(), "chmod {mode} {files}");
     }
 }
 
@@ -219,18 +242,13 @@ fn begin(nodes: &str, args: &[&str]) -> Running {
 
 /// The exit code of the client, and what it wrote.
 fn end(mut client: Running) -> (i32, String) {
-    let mut code = None;
-    wait("the end of the client", || {
-        code = client.0.try_wait().expect("a child");
-        code.is_some()
-    });
+    let code = end_of("the client", &mut client).expect("an exit code");
     let mut out = String::new();
     let stdout = client.0.stdout.take();
     stdout
         .expect("piped")
         .read_to_string(&mut out)
         .expect("a text");
-    let code = code.and_then(|code| code.code()).expect("an exit code");
     (code, out)
 }
 
@@ -291,4 +309,47 @@ fn a_key_outlives_the_node_that_leads() {
 fn a_node_that_was_away_for_long_gets_a_copy() {
     let (cluster, away) = a_cluster_loses_the_node_that_leads("snapshot_threshold = 16", 100);
     assert!(cluster.nodes[away - 1].log().contains("RaftSnapshot {"));
+}
+
+/// A start that may not read a file of its store ends as at any error of the disk, and has given nothing up:
+/// once it may, the node leads and has every key. Where the store is lost and no new one can be made beside
+/// it, the start ends so too, and a later one fills the node again. Root sees this fail, since no mode of a
+/// file holds it off (D-304).
+#[test]
+fn a_node_that_may_not_read_its_store_gives_nothing_up() {
+    // The copy came in tables, so this node has files of both kinds.
+    let (mut cluster, away) = a_cluster_loses_the_node_that_leads("snapshot_threshold = 16", 40);
+    for files in ["engine/*.sst", "engine/*.wal"] {
+        let node = &mut cluster.nodes[away - 1];
+        node.running = None;
+        node.chmod("000", files);
+        let last = node.ends_at_its_disk();
+        assert!(
+            last.contains("opening the store's engine: Permission denied"),
+            "{files}: {last}"
+        );
+        node.chmod("600", files);
+        node.running = Some(start(&node.dir));
+        cluster.read_all(&[away]);
+    }
+
+    let node = &mut cluster.nodes[away - 1];
+    assert_eq!(node.says("RaftRefused {"), 0);
+    node.running = None;
+    let engine = node.dir.join("data/engine");
+    RealEnv::run(|env| async move { mark_store_lost(&env, &engine, "given up by hand").await })
+        .expect("marked");
+    node.chmod("500", ".");
+    let last = node.ends_at_its_disk();
+    assert!(last.contains("the re-seed's fresh engine: "), "{last}");
+    assert!(last.contains("Permission denied"), "{last}");
+    node.chmod("700", ".");
+    let copies = node.says("RaftSnapshot {");
+    node.running = Some(start(&node.dir));
+    let node = &cluster.nodes[away - 1];
+    wait("the node gets a copy", || {
+        node.says("RaftSnapshot {") > copies
+    });
+    assert!(node.log().contains(" WARN  RaftRefused {"), "it says why");
+    cluster.read_all(&[1, 2, 3]);
 }

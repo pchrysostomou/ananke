@@ -596,10 +596,9 @@ impl Beside {
         self.records
             .iter()
             .filter(|record| on(record, self.node))
-            .filter_map(|record| match &record.event {
-                TraceEvent::RaftServerFailed { reason, .. } => Some(reason.clone()),
-                _ => None,
-            })
+            // D-295
+            .filter_map(|record| crate::reads::failed(&record.event))
+            .map(|(_, reason)| reason)
             .collect()
     }
 }

@@ -38,3 +38,31 @@ kill $(cat node-*.pid)
 
 `client --help` lists the client's exit codes. After 4, *unknown*, a write may have happened or may still happen: read the key
 before you write again. To begin anew, delete the directory `three-nodes`.
+
+## When the log has `RaftReadsFull`
+
+A leader answers a read once a second node has confirmed that it still leads. In that range 4,096 reads wait for this, so the
+node refuses each further one and tells its client to ask again. The log has this line once, as it begins. A later line, `has
+refused no read of range`, says how many they were. The node is in order and has lost nothing. Mostly one node of the three
+was filled again after a loss (its log has `RaftRefused` at the start that found the loss, and `RaftReseeded` at each start
+since). Such a node confirms no read any more. If the other one is away or slow then, bring that one back. It can also be that
+this node is far behind with what it has to apply.
+
+## When a node ends with exit code 21
+
+**21: the disk gave an error.** The last line has the system's reason, and at most places of a start also what the node was doing.
+It names no file. The node has given nothing up: its store is as it was, and the next start opens it. Put the cause right, and
+start the node again. Mostly it is one of these: a file of the store that this user may not read, a limit of open files that is
+too low (`ulimit -n`), or a disk that has gone read-only while the node ran.
+
+**One case is different.** Where the log has the warning `RaftRefused` since the node's last start, something in the store was
+lost, and the node has given it up. The warning says why. Put the cause right and start the node again: the others fill it, so
+keep them running.
+
+**If several nodes end so at the same time,** look for one cause that they share. Nothing is lost by that, unless a log has
+`RaftRefused`. Do not empty a directory and do not start a node on a new one: put the cause right first.
+
+**If it is the same each time and the disk itself is broken,** this copy of the data does not come back by a start. As long
+as the other nodes are a majority they go on without this one. Keep the disk as it is. *Never start the node on an empty
+directory under its old number:* it would take itself for new and could vote as if it had never seen anything, and writes that
+were done can be lost ([#43](https://github.com/pchrysostomou/ananke/issues/43)).

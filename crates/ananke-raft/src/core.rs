@@ -164,7 +164,7 @@ pub enum Variant {
     /// core as built before D-129. With its followers' latest answers echoing 0 the
     /// leader commits, keeps its office under check quorum, and no election can
     /// succeed (D-035), so nothing ever answers those reads or deposes the leader
-    /// that holds them. The node's bound on a replica's registered reads
+    /// that holds them. The simulator's bound on a replica's registered reads
     /// (`READS_OUTSTANDING`) is what catches it, on the directed run that holds a
     /// leader there with clients reading (`reseed::run_unconfirmable_reads`). The
     /// leader still traces the state: only the refusal and the drop are gone.
@@ -395,6 +395,19 @@ pub enum Variant {
     /// stands still none leaves. No answer is wrong.
     // D-297: every append says what the core gave the latest read.
     ReadMissesItsOwnRound,
+    /// An install puts its store into the directory of the old one while the engine of that is at
+    /// work there: the server of one group before D-303 (#463). A flush or a compaction that was
+    /// under way goes on writing manifests, switching `CURRENT` and deleting segments of the log
+    /// by their numbers. That is the server's business (`node.rs`), and the core ignores it.
+    // D-303: the engine that an install replaces.
+    ReplacedEngineWorksOn,
+    /// A start takes its store for lost at every error of its open, also where the disk or the process
+    /// only did not do one operation at that moment: the servers before D-304 (#467). The store is
+    /// marked lost for good, and the server waits for a copy from the others. A first start that could
+    /// not write its marker to the end leaves it so, and the next one takes that for a loss too. That
+    /// is the business of the start (`node.rs`), which both servers make, and the core ignores it.
+    // D-304: an error of the disk is no damage.
+    FailedOpenIsLoss,
     /// With [`RaftConfig::copies_on_demand`], a leader cuts its log by a record and takes no copy
     /// when a follower needs one. It has nothing to send then, and the follower never comes back.
     /// Without that setting nothing differs.
@@ -460,6 +473,8 @@ impl Variant {
         Variant::ReadTakesTheRoundUnderWay,
         Variant::HeartbeatAtTheReadsReadingCounts,
         Variant::ReadMissesItsOwnRound,
+        Variant::ReplacedEngineWorksOn,
+        Variant::FailedOpenIsLoss,
         Variant::CutsAndHasNothingToSend,
     ];
 
@@ -522,7 +537,9 @@ impl Variant {
             Variant::ReadTakesTheRoundUnderWay => 1 << 49,
             Variant::HeartbeatAtTheReadsReadingCounts => 1 << 50,
             Variant::ReadMissesItsOwnRound => 1 << 51,
-            Variant::CutsAndHasNothingToSend => 1 << 52,
+            Variant::ReplacedEngineWorksOn => 1 << 52,
+            Variant::FailedOpenIsLoss => 1 << 53,
+            Variant::CutsAndHasNothingToSend => 1 << 54,
         }
     }
 }

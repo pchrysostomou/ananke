@@ -57,7 +57,7 @@ use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::{READS_OUTSTANDING, Range, ServerConfig};
+use ananke_shard::server::{Range, ServerConfig};
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
@@ -768,7 +768,8 @@ pub fn server_config_of(
         refill_at: REFILL_AT,
         merge_wait: None,
         merge_without: None,
-        reads_outstanding: READS_OUTSTANDING,
+        // D-295: the number is the scenario's to judge.
+        reads_outstanding: crate::reads::NO_BOUND,
         lease_reads: true,
         node,
         // D-105: the range layer's set beside the node's.
@@ -1177,7 +1178,11 @@ pub fn refusal(records: &[TraceRecord]) -> Refusal {
             } => {
                 read.incarnations.insert(*range, *incarnation);
             }
-            TraceEvent::RaftServerFailed { reason, .. } => read.failures.push(reason.clone()),
+            // D-295
+            event if crate::reads::failed(event).is_some() => {
+                let failed = crate::reads::failed(event);
+                read.failures.extend(failed.map(|(_, reason)| reason));
+            }
             // A message on the wire is the replica answering. Read off the frames
             // themselves, so what counts is what the node actually sent and not what
             // the scenario believes it sent.

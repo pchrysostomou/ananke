@@ -37,12 +37,12 @@
 //! | `SpanInstalled`                          | `log` `ananke.engine.span-installed`          |
 //! | `InstallCleanupFailed`                   | `log` `ananke.engine.install-cleanup-failed`  |
 //! | `ManifestWritten` / `CurrentSwitched` / `ManifestFallback` | `log` `ananke.manifest.written` / `.switched` / `.fallback` |
-//! | `OpenRefused` / `EngineQuiesced`         | `log` `ananke.engine.open-refused` / `.quiesced` |
+//! | `OpenRefused` / `EngineQuiesced` / `EngineRetired` | `log` `ananke.engine.open-refused` / `.quiesced` / `.retired` |
 //! | `OrphanRemoved` / `WalSegmentDeleted`    | `log` `ananke.fs.orphan-removed` / `ananke.wal.segment-deleted` |
 //! | `RaftTerm` / `RaftVote` / `RaftLeader` / `RaftAppend` / `RaftTruncate` / `RaftCommit` / `RaftApply` | `log` `ananke.raft.term` / `.vote` / `.leader` / `.append` / `.truncate` / `.commit` / `.apply` |
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
-//! | `RaftReadsOutstanding`                     | `log` `ananke.raft.reads-outstanding`           |
+//! | `RaftReadsOutstanding` / `RaftReadsFull` | `log` `ananke.raft.reads-outstanding` / `.reads-full` |
 //! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
 //! | `RaftReadRound`                          | `log` `ananke.raft.read-round`                |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
@@ -790,6 +790,14 @@ fn convert(
                 ("reason", Json::str(reason)),
             ])),
         ),
+        // D-303: the engine that an install replaces.
+        TraceEvent::EngineRetired { dir } => log(
+            "ananke.engine.retired",
+            Some(Json::obj(vec![(
+                "path",
+                Json::str(&dir.display().to_string()),
+            )])),
+        ),
         TraceEvent::ManifestFallback { from, to } => log(
             "ananke.manifest.fallback",
             Some(Json::obj(vec![("from", int(*from)), ("to", int(*to))])),
@@ -1173,6 +1181,19 @@ fn convert(
                 ("server", int(*server)),
                 ("range", int(*range)),
                 ("outstanding", int(*outstanding)),
+            ])),
+        ),
+        // D-295: a server above its setting refuses a read and goes on.
+        TraceEvent::RaftReadsFull {
+            server,
+            range,
+            waiting,
+        } => log(
+            "ananke.raft.reads-full",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("waiting", int(*waiting)),
             ])),
         ),
         // D-129: a leader refuses a read it can never confirm.

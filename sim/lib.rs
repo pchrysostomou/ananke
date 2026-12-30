@@ -56,6 +56,7 @@ mod profile;
 pub mod quorum;
 pub mod raft;
 pub mod ranges;
+pub mod reads;
 pub mod reseed;
 pub mod reseed_cut_short;
 pub mod resets;

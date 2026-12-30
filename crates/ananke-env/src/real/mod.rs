@@ -36,12 +36,12 @@ pub use self::rng::RealRng;
 pub use self::watch::Watch;
 use self::watch::{Runs, Watcher, measured, watched};
 use crate::task::TaskControl;
-use crate::{Clock, Decision, Environment, TaskHandle, TaskId, TraceEvent};
+use crate::{Clock, Decision, Environment, Instant, TaskHandle, TaskId, TraceEvent};
 
 /// `tracing` wants the level of an event when it is compiled.
 macro_rules! at_its_level {
-    ($event:ident, $($what:tt)*) => {
-        match log::level(&$event) {
+    ($level:expr, $($what:tt)*) => {
+        match $level {
             tracing::Level::ERROR => tracing::error!($($what)*),
             tracing::Level::WARN => tracing::warn!($($what)*),
             tracing::Level::INFO => tracing::info!($($what)*),
@@ -67,6 +67,8 @@ struct Inner {
     net: RealNet,
     rng: RealRng,
     next_task: AtomicU64,
+    /// The ranges whose refused reads the log has told of.
+    reads_refused: log::ReadsRefused,
 }
 
 impl RealEnv {
@@ -153,8 +155,21 @@ impl RealEnv {
                 clock: RealClock::new(),
                 rng: RealRng,
                 next_task: AtomicU64::new(1),
+                reads_refused: log::ReadsRefused::default(),
             }),
         }
+    }
+}
+
+impl RealEnv {
+    /// An event of the trace that comes at `now`, with the lines of the log that are due then.
+    // D-295
+    fn trace_at(&self, now: Instant, event: TraceEvent) {
+        let (level, due) = self.inner.reads_refused.level(now, &event);
+        for line in due {
+            tracing::info!(target: "ananke::trace", "{line}");
+        }
+        at_its_level!(level, target: "ananke::trace", ?event);
     }
 }
 
@@ -217,7 +232,7 @@ impl Environment for RealEnv {
     }
 
     fn trace(&self, event: TraceEvent) {
-        emit(event);
+        self.trace_at(self.inner.clock.now(), event);
     }
 
     // D-047: the real monotonic clock, from the environment's epoch.
@@ -228,7 +243,7 @@ impl Environment for RealEnv {
     // D-047: the log line carries the decision beside the event.
     fn trace_decided(&self, decided: Decision, event: TraceEvent) {
         let decided_ns = decided.instant().as_nanos();
-        at_its_level!(event, target: "ananke::trace", decided_ns, ?event);
+        at_its_level!(log::level(&event), target: "ananke::trace", decided_ns, ?event);
     }
 }
 
@@ -236,7 +251,7 @@ impl Environment for RealEnv {
 /// operator needs above the debug level (D-299). The moirae studio path is the simulator's; this is
 /// for logs.
 pub(super) fn emit(event: TraceEvent) {
-    at_its_level!(event, target: "ananke::trace", ?event);
+    at_its_level!(log::level(&event), target: "ananke::trace", ?event);
 }
 
 /// Tokio catches an unwind and stores it in the join handle, which may be

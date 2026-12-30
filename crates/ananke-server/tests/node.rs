@@ -13,7 +13,7 @@ use ananke_raft::apply::{Command as Asked, Outcome, SplitRefusal};
 use ananke_raft::client::Reply;
 use ananke_shard::client::MAX_VALUE_LEN;
 use bytes::Bytes;
-use support::{KEYS, Running, addresses, ask, read, start, wait, write};
+use support::{KEYS, Running, addresses, ask, end_of, read, start, wait, write};
 
 /// One node with a file of its own and an empty data directory.
 struct Node {
@@ -95,7 +95,7 @@ impl Node {
             .stderr(Stdio::piped())
             .spawn();
         let mut child = Running(child.expect("started"));
-        let code = end(&mut child);
+        let code = end_of("the node", &mut child);
         let mut said = String::new();
         let errors = child.0.stderr.as_mut().expect("a pipe");
         errors.read_to_string(&mut said).expect("a text");
@@ -113,16 +113,6 @@ impl Node {
         }
         said
     }
-}
-
-/// The exit code of a process that has to end.
-fn end(child: &mut Running) -> Option<i32> {
-    let mut code = None;
-    wait("the end of the node", || {
-        code = child.0.try_wait().expect("a child");
-        code.is_some()
-    });
-    code.and_then(|code| code.code())
 }
 
 /// The size of the file at `path`, if there is one.

@@ -53678,6 +53678,69 @@ watches for the word:* it would move every schedule. *A hand-over of what the no
 
 ---
 
+## D-295 — A read above the node's setting is refused, and the simulator holds the number of the reads that wait (amends D-076, D-129 and D-289; ananke#448)
+
+**Decided 2026-12-29.**
+
+**What was wrong.** A leader answers a read once a majority has confirmed it. Where one follower confirms nothing, since its
+store was lost once (D-129), and the other is silent, the leader stays in office and the reads wait for the silent one. It
+kept each that came, told no client, and above `ServerConfig::reads_outstanding` it traced itself as failed for each, which
+it had not (D-291). The setting bounded nothing.
+
+**Decision.**
+- While as many unconfirmed reads of a range wait as the setting allows, the node refuses each further one as it comes:
+  `NotLeader` without a hint, which a read has already that the core gives up. Nothing is new on the wire (D-059). The core
+  hears nothing of that read. The node traces `RaftReadsFull`, and takes the next read once one of those that wait has its
+  answer. A confirmed read does not count, as before (D-279). A node that asks is refused like a client, and asks again
+  (D-166).
+- An install that puts a new core in the place of one that leads refuses the reads that this one held, as at the end of an
+  office. Beside a core that does not lead it takes nothing back.
+- The number of the sweeps is the simulator's now (`sim/reads.rs`). It reads the high-water mark that the node traces,
+  `RaftReadsOutstanding`, and names a run in the node's old words: above 38, or above what the bursts of a run add (D-289).
+  Its nodes have no bound, or the mark would stop there.
+- `ReadsWaitWithoutABound` and `ReadsOutliveTheirCore` are the node as it was.
+
+**A read that stays registered for good** counts against the setting for good now, and enough of them would close a range to
+reads on that node. So each way by which a read can lose its core was read.
+- Every end of an office drops the reads that the core holds, and the host takes each back as it answers it. A split leaves
+  the core and its reads in place. A replica that is removed or merged away goes with its registrations.
+- An install left them behind where the core that it replaces leads: a replica can win an office while the last chunk of an
+  older leader's stream is written to its disk, and have applied less than the snapshot holds. **The sweeps are blind to
+  this:** of 18,376 installs in 37,000 runs none replaced a core that led (52651290851). Only the test by hand shows it.
+- The simulator names a new one by its mark once that is above 38, and not one that leaves a few.
+
+**What it does not do.**
+- A leader still counts a silent follower as one that will confirm. That stays, since to change it moves every schedule.
+- The server of one group has no such setting, and keeps each read that waits.
+
+**The program** (D-299) allows 4,096, a constant with its reason in `Settings::server_config` and no key of the file: nobody
+has measured yet where another number would be right. The trace has each refused read. The log has a warning as a range
+begins to refuse, and a line with how many they were once it has refused none for 10 s, with the node's next event
+(`ReadsRefused`). That needs no new event. The scenario of D-300 runs the program's own settings, so with this number.
+
+**How it is tested.** Each test runs the node as it was beside the right one.
+- By hand, at a setting of three: `a_read_above_the_nodes_setting_is_refused_and_the_node_goes_on` and
+  `an_install_over_a_core_that_leads_gives_its_reads_up`, where the next install finds a follower and takes nothing back.
+  The log's lines: `a_range_that_refuses_reads_is_told_as_it_begins_and_as_it_has_stopped`.
+- `a_leader_refuses_the_reads_above_its_setting_and_goes_on`: the case of the issue on 20 seeds, with a setting of ten. One
+  follower is quarantined, the other is gone for 4 s. On 200 seeds (52615769689) ten waited at the most, 418 to 565 were
+  refused, ten at the most had no answer, counted off the wire, and writes went on. The node as it was held 94 to 103, told
+  nobody, and said 82 to 91 times that it had failed.
+- *The two planted faults* give the same runs and verdicts as before (52616428842, 52649751071). Of 1,000 seeds
+  `RefusedReadLeft` is caught on 471 of the sharded sweep, 341 by the number, on 137 of the node's and on none of the
+  ranges' scenario; `UnconfirmableReadKept` on 8 of the sharded sweep, 6 by the number, on none of the node's, and on all
+  200 of its own scenario.
+- *Plants*: twenty, each red at the assertion that it is for (52643440411, 52647637975, 52649182592, 52650462438,
+  52651310185, 52651974306; the log, the number and the follower: 52694242018).
+- *No seed moves:* 185 families of sweeps at 200 seeds each have the same records (52616445428, 52649165431, 52694242018).
+
+**Rejected.** *To take back every registered read at each install:* so it was first. On a follower those are the reads that
+a fault left behind, so `RefusedReadLeft` was caught on 3 of the first 100 seeds of the node's sweep, for 11 before, and a
+test was red (52647637975). *A new answer that says "too many":* a client can do nothing else with it, and an older one
+would not read it. *To drop the read that has waited longest:* it is the one that the next confirmation answers first.
+
+---
+
 ## D-296 — The lease answers reads only where a server's configuration says so, and the simulator can stop a node's clock with its machine (RAFT.md §1; ananke#356; after D-028, D-166, D-211 and D-215)
 
 **Decided 2026-12-29** as step 2 of the program that runs real nodes (D-292).
@@ -53895,8 +53958,9 @@ and its default, and the exit codes. A test reads it.
   together, since with 128 KiB each they would be 16.3 MiB. The node refuses a larger write before any replica sees it, with
   `TooLarge`. That answer is final. Both are constants, since an append that one node sends has to fit at every other.
 - *The log,* the standard error output, has a line for each event that an operator needs. A failure of the server or of the
-  flusher is an error in it. A node that cannot be reached is told once, and once more when it is back. A line for a closed
-  output is lost, and the node goes on. With a pipe that is full the node stands until somebody reads.
+  flusher is an error in it, and a store that the node gives up is a warning, with the reason. A node that cannot be reached is
+  told once, and once more when it is back. A line for a closed output is lost, and the node goes on. With a pipe that is full
+  the node stands until somebody reads.
 - *Exit codes.* 10 to 14 need somebody: the file, no data directory, one in use, a full disk, another cluster. After 20 to 23 a
   new start can help: the address, an error of the disk, a disk that hangs, anything else. An error of the disk is told by the
   system's number. A copy keeps it (`copy_of`), and an error that gets a text has the first one as its source (`error_while`).
@@ -53907,22 +53971,21 @@ and no `serde`. `rustix`, which `tempfile` had already brought into Cargo.lock: 
 **Rejected.** *`tracing-subscriber` for the log:* it keeps a registry of spans, and the program has none. *To make the data
 directory,* or to go on without a lock. *A bound on a value as a setting,* for the reason above.
 
-**How it was tested.** `tests/node.rs` starts the program and looks at its exit code and its last line. The control passes on
-the last code ([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)), and each check, taken out or bent, makes a test fail ([52586545517](https://github.com/pchrysostomou/ananke/actions/runs/52586545517), [52587910608](https://github.com/pchrysostomou/ananke/actions/runs/52587910608)):
+**How it was tested.** `tests/node.rs` starts the program and looks at its exit code and its last line. The control passes
+([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)), and each check, taken out or bent, makes a test fail ([52586545517](https://github.com/pchrysostomou/ananke/actions/runs/52586545517), [52587910608](https://github.com/pchrysostomou/ananke/actions/runs/52587910608)):
 - *The store is not compared, or every store is refused:* the node goes on where it has to end with 14, and one with its own
   file does not open its store within a minute. *The lock is given to everybody:* the second process ends with 20, since the
   address is taken, and not with 12. *No look at the free space, no word on a key that nobody knows, any address taken:* the
   node runs where it has to end.
 - *Two exit codes exchanged,* a value that is too large let through, the two values of a compare-and-set counted apart, a short
   ballast, a line counted from 0, a flusher's failure as a detail, a sample with another default than the program's.
-- *What the review found, as it was:* an address that is not allowed ends with 21 and an error of the disk with 23, a deleted
-  ballast is back, no word of a new store, a line for each try to reach a node, port 0 taken ([52604706373](https://github.com/pchrysostomou/ananke/actions/runs/52604706373)).
-  An error of the disk ends with 23 where a start reads, records or heals the store's format or adopts a snapshot, no word of a
-  store in an empty directory `engine`, no name of a ballast that is a directory ([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)).
-- *A process's last line is read from a log that a shell writes into all the time:* all of 50 runs fail ([52612081208](https://github.com/pchrysostomou/ananke/actions/runs/52612081208)).
+- *What the reviews found, each as it was:* an error of the disk ends with 23, an address that is not allowed with 21, a deleted
+  ballast is back, no word of a new store, a line for each try to reach a node ([52604706373](https://github.com/pchrysostomou/ananke/actions/runs/52604706373), [52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)).
+- *A store that cannot be opened for once* (third test of D-302): 23 and not 21 where the words before an error cost it
+  its number, and no reason in the log where the loss of a store is a detail ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166), [52666292645](https://github.com/pchrysostomou/ananke/actions/runs/52666292645)).
 
 **No seed moves.** The digests of the sweeps' traces are the same before and after, 1,850 lines of 185 families ([52583578930](https://github.com/pchrysostomou/ananke/actions/runs/52583578930),
-[52604728494](https://github.com/pchrysostomou/ananke/actions/runs/52604728494)), and with D-293 to D-297 ([52643035879](https://github.com/pchrysostomou/ananke/actions/runs/52643035879)): no sweep writes above the bounds.
+[52604728494](https://github.com/pchrysostomou/ananke/actions/runs/52604728494)), and with D-293 to D-304 ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166)): no sweep writes above the bounds.
 
 ---
 
@@ -53987,8 +54050,7 @@ writes over it, and reads the key again once the first one has ended.
 
 **Decided 2026-12-29.**
 
-**What was missing.** No two nodes of the program had ever talked to each other. Everything that was known of three nodes came
-from the simulator.
+**What was missing.** No two nodes of the program had ever talked to each other. What was known came from the simulator.
 
 **Decision.** `tests/cluster.rs` starts three nodes with the built `ananke-server` and asks them with the built
 `ananke-client`. Keys are written. Four puts go out at once, and when the first of them has ended the node that leads the keys
@@ -54000,6 +54062,9 @@ starts again on its own disk. Then each of the three is handed the lead, and eve
 - *A second test* sets `snapshot_threshold = 16` and writes forty keys while the node is away, so that it gets a copy of the
   whole range. A line of the log says so. `RaftSnapshot` with `taken: false` is shown to the operator for it, since such a node
   is busy for a while.
+- *A third test* takes from that node, once it has ended, the right to read its tables, and then its log. Each start ends with
+  21 and gives nothing up: once it may read them, the node leads and has every key. Then the store is given up by hand, in a
+  directory that takes no new one beside it. That start ends with 21 too, and the next one fills the node again (D-304).
 - *It waits for states,* each for a minute at most, and kills its nodes also where it fails. Then it shows each node's log.
 - *Its ports* lie below those that a system gives to whoever asks for any, and a lock in the directory for temporary files
   keeps them for one run. The tests of `tests/node.rs` had ports that somebody else could get between two starts of a node.
@@ -54010,26 +54075,24 @@ starts again on its own disk. Then each of the three is handed the lead, and eve
 (D-015), and it never closed one. After 400 calls of `ananke-client` the three nodes had 343, 479 and 469 files open, all but
 20 of them such connections ([52597146421](https://github.com/pchrysostomou/ananke/actions/runs/52597146421)). Many systems give a process 1,024 files or fewer. Now the task that sends also
 reads. Nothing comes on that connection, so a read ends only when the other side is gone. Then it closes the connection, and
-makes another one when there is something to send. What stays for each client is a task and a place in a table. Where an answer
-still waits for one that is gone, the node tries every two seconds to reach it, for as long as it lives (read, not measured).
-Both end with step 5 of the plan, where an answer goes back on the client's own connection.
+makes another one when there is something to send. What stays for each client is a task and a place in a table, and where an
+answer still waits for one that is gone, a try every two seconds to reach it (read, not measured). Both end with step 5 of the
+plan, where an answer goes back on the client's own connection.
 
 **What it does not show.** A loss of power: a killed process loses nothing that the system has taken from it. A cut network, a
-node that stands still, a disk that fails. More than one kill in a run, or a history of concurrent clients that a checker
-judges. Those are step 5 of D-292.
+node that stands still, a disk that fails while a node runs. More than one kill in a run, or a history of concurrent clients
+that a checker judges. Those are step 5 of D-292.
 
 **Rejected.**
 - *Ports from the system.* The connections that a node makes take their own ports from the same ones, so a node that was killed
   can find its port taken.
 - *To ask only a node's log whether it has caught up.* A read from that node alone is what a user would see.
-- *A failure at the first unknown.* It is an answer that the client gives on purpose (D-300).
 
-**How it was tested.** Fifty runs of each test pass, four clusters at a time on a machine with four processors, and one after
-another ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889), [52604784090](https://github.com/pchrysostomou/ananke/actions/runs/52604784090); on the last code the same four at a time, and 25 of each in a row, [52613087173](https://github.com/pchrysostomou/ananke/actions/runs/52613087173)).
-- *How many writes end as unknown* depends on how long a sync of the disk takes. A put that is sent and not answered at the
-  kill ends so, three of the four at most. A hundred runs had between 0 and 163. The mend of the connections is not the reason:
-  the old network and the new one beside each other on one machine had 7 and 15 in fifty runs each, and 7 and 4 on another
-  ([52605713323](https://github.com/pchrysostomou/ananke/actions/runs/52605713323)). With each sync 25 ms longer they had 150 and 149 ([52605856791](https://github.com/pchrysostomou/ananke/actions/runs/52605856791)).
+**How it was tested.** Fifty runs of each of the first two tests pass, four clusters at a time on a machine with four processors, and
+one after another ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889), [52604784090](https://github.com/pchrysostomou/ananke/actions/runs/52604784090), [52613087173](https://github.com/pchrysostomou/ananke/actions/runs/52613087173)). Joined with D-303 and D-304, 25 runs
+of each of the three tests in a row pass ([52665721166](https://github.com/pchrysostomou/ananke/actions/runs/52665721166)).
+- *How many writes end as unknown* depends on how long a sync of the disk takes: three of the four puts at a kill at most,
+  and 0 to 163 in a hundred runs. The mend of the connections is not the reason ([52605713323](https://github.com/pchrysostomou/ananke/actions/runs/52605713323), [52605856791](https://github.com/pchrysostomou/ananke/actions/runs/52605856791)).
 
 Seven plants, each red for its own reason, read ([52597894020](https://github.com/pchrysostomou/ananke/actions/runs/52597894020)):
 - *A node is killed that does not lead:* nobody has taken its lead ([52612081208](https://github.com/pchrysostomou/ananke/actions/runs/52612081208)).
@@ -54046,4 +54109,130 @@ as the base's ([52604728494](https://github.com/pchrysostomou/ananke/actions/run
 
 ---
 
-_Next entry: D-303. Add one before implementing anything not covered above._
+## D-303 — The engine of a store that an install replaces ends its work first (ananke#463)
+
+**Decided 2026-12-30.**
+
+**What was wrong.** The server of one group adopts an install at a new start: it puts the installed files into the
+directory of the old store and switches `CURRENT` to them. Nobody had stopped the old store's engine. Its flusher went
+on there: it wrote manifests, switched `CURRENT` and deleted segments of the log by their numbers, and the new store's
+log begins at segment 1 again. In two surveys (runs 52624812221 and 52627916825) a server is fed by hand on a disk that
+refuses nothing, and then its machine loses power or its process ends; both ends gave the same numbers.
+
+| the old engine at the install | seeds | whole | lacks, silent | old store, silent | refused | `run` ended |
+|---|---|---|---|---|---|---|
+| in a flush, the sync behind its switch takes long | 300 | 32 | **63** | 0 | 196 | 9 |
+| in a flush, the creation of its table takes long | 300 | 54 | 0 | **64** | 147 | 35 |
+| in a flush | 329 | 56 | 0 | 0 | 226 | 47 |
+| in a compaction | 174 | 92 | 0 | 0 | 68 | 14 |
+| with nothing to do | 97 | 97 | 0 | 0 | 0 | 0 |
+
+- *Lacks, silent:* the old engine deletes a segment of the new log. At the next open entries are gone that the server
+  had acknowledged behind the snapshot, and nothing says so.
+- *Old store, silent:* the old engine switches `CURRENT` to its own manifest before the new store is opened. The server
+  goes on from the state before the install that it had confirmed, and nothing says so.
+- *Refused:* the manifest in force names tables that the adoption removed, or the log lacks its beginning.
+- *`run` ended:* both write `CURRENT.tmp`, one renames the other's, and the start fails on a sound disk.
+
+In the first two rows one operation lasts until 100 to 200 ms, or 4 to 32 ms, behind the install, and each other one a
+millisecond. How often a program would meet each row on a real disk is not known.
+
+**Decision.** The old engine ends its work before the adoption.
+- `Engine::retire` is for an owner that puts another store into the engine's directory. No flush and no compaction
+  begins from then on, the one that is under way goes to its end, and then the log takes no write. The server calls it
+  where an incarnation ends for an install. An engine at work says `EngineRetired`; one with nothing to do is not waited
+  for.
+- The engine of a refused store can be at work too, where the store's open writes before it refuses. By reading, that
+  takes a store that something else has written, so the test makes one by hand. `Engine::remains` is a weak handle on
+  that engine. The server retires it before the adoption, but after the mark that the store is lost, which must not
+  wait.
+- Where the disk fails under the flush that is waited for, the wait is over and the adoption goes on. A call to the disk
+  that never returns holds the server up, as anywhere else (ananke#455).
+- *What it costs.* For the rest of a flush or of one round of merging the server answers no append, no vote and no
+  client, and a leader whose majority needs it can lose its office.
+
+By reading: of the rest of the old life only the `snapshot` task can still be at work there. It deletes old checkpoints,
+which the adoption does not touch. The node with ranges replaces no engine (D-066).
+
+**Turned down.** `quiesce` (D-044) does not wait, and says that the store lost state. To drop the engine does not stop
+it. A strong handle on a refused engine moves the moments at which its tasks wake, and so the seeds.
+
+**Tested.** `ReplacedEngineWorksOn` is the server as it was. The right one has all that it acknowledged on every seed.
+- `crates/ananke-raft/tests/retaken.rs`, run 52637019808. On 100 seeds the engine is in a flush on 53 and in a
+  compaction on 31; the server as it was is refused on 51 and ends on 8. With a long operation it lacks silently on 17
+  of 40, and has the old store on 8 of 40. A refused store's engine: silently on 6 of 200, refused on 99.
+- `crates/ananke-storage/tests/engine.rs`, `retire` alone: at 60 places each it ends one flush or one round at most and
+  leaves what waits, also where the flusher waited behind a checkpoint.
+- Plants, runs 52634144460, 52635038605 and 52637019808: each wait, the flag, the end of the log, the word in the trace
+  and the looks at the flag, left out or put in the wrong place. All are caught.
+- No seed moves: 185 families of the sweeps have the same digests as before (runs 52630490072 and 52630508365).
+- **The sweeps are blind to this fault.** Those of the server of one group make 16,845 installs at 1,000 seeds each, and
+  none meets an engine at work (run 52631862819). A leader sends a follower no entries while it streams to it, and in
+  the raft and membership sweeps the engine's last work ends 18 ms or more before each install (run 52636215813).
+
+---
+
+## D-304 — A store that does not open once is not a lost store (ananke#467, ananke#468)
+
+**Decided 2026-12-30.**
+
+**What was wrong.** A start took every error of its store's open for the loss of the store. The server marked it so for
+good (D-044) and waited for a copy from the others; a node with ranges began a new engine (D-212). One read that fails
+once is enough, or a file that may not be opened at that moment. The storage engine did the same with a table: it opened
+without one that it could not read, the next flush wrote a manifest that does not list it, and the open after that
+removed its file. In the tests each operation of an open is refused once, with everything as it was before:
+
+| what opens | operations | what they cost |
+|---|---|---|
+| a server of one group | 61 | at 53 its store |
+| a node with four ranges | 84 | at 41 its engine, and both ranges that clients write to |
+| the same at its first start | 36 | at 18 the engine it had begun, and the same two ranges |
+| an engine alone, with six tables of 25 keys | 51 | at a size or a read of any table its 25 keys, and the next open says nothing |
+| the same, `CURRENT` damaged and an older manifest allowed | 56 | at the same places the store: it does not open again |
+
+Three servers of one group that each meet one refused read at their start lose all 80 acknowledged writes, on each of 20
+seeds, since nobody has a copy left to give. For nodes with ranges only the loss of a node's own engine is shown.
+
+**Decision.** Lost state is what the store or its engine recognises, and nothing else is.
+- It is told by the type of the error (`says_lost`): `LostState` of the store; `OpenRefused`, `HeadGap` and `LogDamaged`
+  of the engine; and `Malformed`, which is new, for bytes that were read and are not what was written. Every other error
+  is `Start::Failed`. The server traces it and ends, and the next start opens the store.
+- So a kind of damage that somebody adds and does not name there costs a start, and not a store.
+- The engine's open ends at an error of the disk while it reads a table, too. It drops a table only where the file is
+  not there or its bytes are wrong.
+- The engine of a start that fails at its store's open rests as after a loss (D-044). The trace does not call it one.
+- The marker of a first start is written in place. Where that fails, the file is taken away again, and the next start
+  finds none, as after a crash before the mark. A mark that was there is never removed. Where the removal fails as well,
+  the store counts as lost, and not as fresh (D-041).
+- Two things only does a start go on without, as before: the sweep of old checkpoint versions (D-043), and the removal
+  of the staged files behind an adoption (D-293).
+- The node with ranges opens its store by the same code. Nine more errors of its start are traced now; before, they
+  ended it without a word in the trace.
+
+A disk that fails at the same place each time keeps its server from starting now. `mark_store_lost` gives such a store
+up (RAFT.md §3; the program has no command for it yet). It does not help where the format record or a staged install
+cannot be read, since a start reads both before the mark. The way out there is a copy of the directory on a sound disk.
+
+**Left as it is.** A range whose store does not open after its install on a running node (ananke#466). A loss of power
+before the first marker is synced, which leaves a store that counts as lost (D-044): nothing was acknowledged by then.
+
+**Turned down.** To go by `ErrorKind::InvalidData`: a disk or a later change can give it for something else, and nobody
+would notice. The tests refuse with that kind too. A marker written beside and renamed: that is one operation more at
+each first start, and moves the seeds.
+
+**Tested.** `FailedOpenIsLoss` is both servers as they were, and `UnreadTableIsDropped` the engine.
+- `failed_open.rs` of `ananke-raft` and `failed_open_tests.rs` of `ananke-shard`, run 52658245763: at each operation the
+  right server ends with the disk's error, and the next start has all that it had. Damage of each kind is refused as
+  before. A descriptor or a list of open splits that is none ends the start, and the trace says why.
+- `unread.rs` of `ananke-storage`, run 52650206288: the next open has all 150 keys. `snapshot.rs`: after a start that
+  adopts an install, over a whole store and over a lost one, the next start has the install.
+- Each of 25 planted faults is caught by the test that is named for it (runs 52654394577, 52654513065, 52654530580,
+  52658245763, 52658263769). No test caught six of them at first; the last tests are for those.
+- The digests of the sweeps are as before (runs 52630508365, 52658294945), so no seed moves. All tests at 20 seeds: run
+  52658279491.
+- No sweep saw the fault, since none refuses an operation of a start. One that does would need an oracle too: a server
+  whose store is whole traces no `RaftRefused`. It would move schedules, and is not part of this.
+
+---
+
+_Next entry: D-305. Add one before implementing anything not covered above._

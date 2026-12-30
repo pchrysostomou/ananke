@@ -142,7 +142,7 @@ zero (below, and §3): it sets that on such an answer, clears it on an answer wi
 other echo, and forgets it at a new store incarnation (D-042), since it says something of
 the store that answered and not of the next one. A follower that has not answered that way
 counts as able to confirm, a crashed, partitioned or silent one included, since a read
-waiting on it is the transient the node's bound on registered reads was measured over
+waiting on it is the transient the simulator's bound on registered reads was measured over
 (§3, D-076). While the
 leader and the followers able to confirm form no majority of every voter set in force, of
 each set while a change is joint, a read no lease covers is refused at once with no
@@ -562,7 +562,16 @@ before the removal of that `CURRENT` was synced, so the sync that ends the sweep
 succeed. And a segment of the old log that is not removed would be replayed over the
 installed tables.
 
-**On the node, none of the two paragraphs above happens.** An install there is Stage A's
+The engine of the old store has ended its work before that start (D-303). When the install is made
+its flusher can be in a flush or a compaction, and each of these ends with a manifest, a switch
+of `CURRENT` and the removal of old files, segments of the log among them by their numbers. All of
+that would go on in the directory that now belongs to the installed store. So the server retires
+that engine as its incarnation ends: it begins nothing more, what it had begun goes to its end or
+ends at an error of the disk, and its log takes no write from then on. An engine that has nothing
+to do is not waited for. The engine of a store that was refused is retired in the same way, before
+the install that feeds the server again is adopted.
+
+**On the node, none of the three paragraphs above happens.** An install there is Stage A's
 live install into the running engine (D-066), because ending an incarnation and
 reopening the engine would restart every range on it: the completed stream's staged
 directory is opened as a span source — which is also the check that it is whole, so one
@@ -672,12 +681,15 @@ the step-down's `uncounted`; and a leader kept in office by a re-seed stream can
 commit through that follower until its install completes (D-049). A refused server
 answers nothing at all while it verifies, repairs and adopts the install it staged, so a
 leader whose majority needs it can lose its office in that silence under any counting,
-which is the re-seed's own cost (D-049). A server whose timer fires while it may not
-stand — it knows that it is out (above, D-213), or its store is re-seeded (D-035) —
-draws a new timeout and stays a follower. A server that switches to an installed store
-starts its new incarnation with a freshly drawn timeout, as a restart does (D-039). No
-timeout is shorter than the time for which a start keeps a promise, so that promise never
-delays an election of the server's own (D-215).
+which is the re-seed's own cost (D-049). Every server that gets an install is silent in
+the same way while the engine of its old store ends a flush or one round of merging
+(above, D-303): it answers no append, no vote and no client, and what its inbox cannot
+hold is dropped. A server whose timer fires while it may not stand — it knows that it is
+out (above, D-213), or its store is re-seeded (D-035) — draws a new timeout and stays a
+follower. A server that switches to an installed store starts its new incarnation with a
+freshly drawn timeout, as a restart does (D-039). No timeout is shorter than the time
+for which a start keeps a promise, so that promise never delays an election of the
+server's own (D-215).
 A leader's timer runs on in office, where nothing reads it. When a newer term makes the
 leader a follower, the timer starts from zero, with the timeout that was drawn: the server
 that sent the answer may have voted for another one, and that one gets the time that an
@@ -1079,6 +1091,21 @@ whose recovery lost writes never starts its flusher, and one the store refused i
 quiesced, so no flush, manifest switch or deleted log segment can make the lost store
 look whole to the next start (D-044).
 
+Nothing else is lost state (D-304). What the store and its engine recognise has a type of its own in the error: a
+hole as above, a file that is not there though a manifest or the marker says that it must be, bytes that are not what
+was written, a mark of a loss. Every other error of a start is one of the disk or of the process, and leaves open what
+the store holds. It ends the start: the server traces `RaftServerFailed` and stops, and the next start opens the store.
+Two things alone does a start go on without, the sweep of old checkpoint versions (D-043) and the removal of the
+staged files behind an adoption (D-293). Where a first start cannot write its marker, it takes the file away again, since
+one that is cut short would read as a loss; a mark that was there before is never removed.
+
+A disk that gives its error at the same place each time keeps the server from starting, until somebody gives the store
+up. That is `mark_store_lost`, called for the directory while the server does not run: the next start refuses the store and
+waits for a copy from the others, as after any loss. On a node with ranges the directory is the newest one of an
+engine, since a start opens no other (D-066, D-212). The mark does not help where the format record or a staged install
+cannot be read, because a start reads both before it: there the way out is a copy of the directory on a sound disk. A
+store is given up only while others hold what it acknowledged, and its server does not vote again (D-212).
+
 The start runs its checks in this order (D-059, D-060): the format record, read
 before anything writes; a fresh directory's record; the adoption, with the staged
 install's own format checked before its first write; the heal of a record with one
@@ -1204,12 +1231,14 @@ waits in the inbox for the next:
   D-076). What the node cannot serve fails it rather than being counted and dropped: a
   snapshot action a core asks for while the `snapshot` task keyed by range and follower
   is another slice's, and a client request for a range this node does not host, are each
-  traced as a failure of the server. So are more registered reads on a replica than its
-  bound, and no sweep passes where a read that the step refused left its client's address
-  behind, or where a leader holds reads that it can never confirm. The node itself goes on
-  (`READS_OUTSTANDING`; PROPOSED D-076, D-129, D-291). How many a node allows is a setting of its own,
-  since the load decides it (D-289). A read that is confirmed stays registered until
-  its turn, and does not count against the bound (D-279). The node's bound covers what it holds because
+  traced as a failure of the server. More reads of one range than the node's setting allows are no
+  failure: the node refuses the next one as it comes, and its client may ask again (D-295). How many
+  it allows is its own to say, since the load decides it (D-289). The node traces how many a
+  replica holds, and no sweep passes where that is more than its clients can have in flight
+  (`READS_OUTSTANDING`; PROPOSED D-076, D-129). That is how a read shows whose client's address
+  stayed behind when the step refused it, and a leader that holds what it can never confirm. Fewer
+  than that number pass unseen. A read that is confirmed stays registered until
+  its turn, and does not count against either (D-279). The node's bound covers what it holds because
   the task drains its queue to empty on every wake, so a bound that asked only about
   the queue would bind nothing (D-074, proposed). What the hold does *not* bind is a
   message larger than the whole bound: no emptying could ever make room for one, so it
@@ -1417,7 +1446,7 @@ no known-buggy variant: its crash test,
 | `RefusedCountsForQuorum` | §1: a refused follower's rejection counts for check quorum only in a window in which the leader's re-seed stream to it had a chunk acknowledged (D-049); the variant counts it whatever the stream does, the leader as built | the re-seed scenario's blocked half: with the leader's other follower cut off and the stream to the refused one lost to a path-MTU black hole, the leader keeps its office through the whole hold where the correct leader steps down within two windows and three ticks | a follower refused and being re-seeded while the leader's other follower is away, which `sim/quorum.rs` builds on every seed: the refusal made by the store's lost mark at a restart, the other follower cut off the moment the leader opens the stream |
 | `RefusedNeverCounts` | the same rule from the other side: nothing from a refused follower counts, the alternative D-049 rejected | the re-seed scenario's open half: the leader steps down mid-re-seed and, the re-seeded server never voting (D-035) and the other follower away, commits nothing after the install, where the correct leader keeps its office and commits | the same, with the stream open, on a disk that takes no time, since on the sweep's the refused server's silence while it repairs and adopts deposes the leader under any counting |
 | `FollowerNeverCompacts` | §1 above: a replica that is not leading compacts to its own applied index once its log is more than `snapshot_threshold` entries past its prefix (D-065); the variant is the server as it was built before that, whose follower log shrinks only by truncation or install | the follower-log bound, `raft::FOLLOWER_LOG_BOUND`, 768 entries, asked of every replica on every seed: caught on 5 of the first 1 000 seeds (116, 429, 512, 577, 757), by that bound on all five, with 878 entries — 73 × the threshold — the largest, on seed 512. The rate is half a per cent, far under the gate's twenty seeds, so the pair is pinned at seed 512 rather than swept (D-061): `a_replica_that_never_compacts_outgrows_the_follower_log_bound` | a replica that trails its leader and is never streamed a snapshot, over a run long enough for the lag to pass the bound's 768 entries |
-| `UnconfirmableReadKept` | §1: a leader refuses a read it can never confirm and drops the pending ones (the owner's ruling, D-129); the variant keeps them, the leader as built before it | the node's bound on registered reads, `READS_OUTSTANDING`, 38: a leader in the state commits, keeps its office and confirms nothing, and every fresh get adds a registration nothing will answer. Caught by the bound on every seed of the directed run, `reseed::run_unconfirmable_reads`, asserted at every tier (D-061) | a leader with both followers re-seeded and its clients reading, which the directed run builds on every seed. The one-group server holds no such bound, so the pair runs on the node. S10's sweep reaches the state on its own (seeds 128 and 643) |
+| `UnconfirmableReadKept` | §1: a leader refuses a read it can never confirm and drops the pending ones (the owner's ruling, D-129); the variant keeps them, the leader as built before it | the simulator's bound on registered reads, `READS_OUTSTANDING`, 38: a leader in the state commits, keeps its office and confirms nothing, and every fresh get adds a registration nothing will answer. Caught by the bound on every seed of the directed run, `reseed::run_unconfirmable_reads`, asserted at every tier (D-061) | a leader with both followers re-seeded and its clients reading, which the directed run builds on every seed. The one-group server holds no such bound, so the pair runs on the node. S10's sweep reaches the state on its own (seeds 128 and 643) |
 | `ReseededRootReplicaVotes` | §3: a re-seeded replica grants no vote and no pre-vote, for the rest of its life on that store (D-035); the variant grants them on the root, range 0, and on no other range (D-119) | the sharded quorum scenario's election clause: the keeper is elected on the root in the hold, where it alone is no majority and the re-seeded replica should not have made it one | a node hosting the root, with the root's leader on the far side of the cut |
 | `ReseededMetaReplicaVotes` | the same rule on the meta range, range 1, and on no other (D-119) | the same clause, on the meta range, and *no vote after a loss* (§2) on the runs where the vote elects nobody in the hold (D-212) | the same, with the meta range's leader on the far side |
 | `ReseededCountsAtOnce` | §1: a leader counts a follower that lost its store only behind a fence (D-212); the variant neither marks an answer nor raises a fence, the server as built before it (#348) | two entries committed at one index, by a directed schedule of the cores and by one random schedule of theirs in seven hundred (`sim/cores.rs`); *commit by majority* (§2) names it on one random schedule in seven. No sweep of whole servers has met the two entries. The directed re-seed scenario's early cut tells it from the correct leader on every seed: it keeps its office where the correct one steps down | two leaders in office, the older one not told of the election, and a loss of the store whose vote made the second, before the older one's append reaches it |
@@ -1453,6 +1482,8 @@ no known-buggy variant: its crash test,
 | `HeartbeatAtTheReadsReadingCounts` | §1: a read's time is more than what any append carries that left before the read came (D-297); the variant gives a read that comes while no round is under way what the clock reads, the core as a review found it | linearizability: a read misses a write on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::stood_still_after_a_heartbeat`; the random schedules of the cores (`sim/tests/cores.rs`): a stale read; and a directed schedule in `crates/ananke-raft/tests/lease.rs` | a heartbeat that a tick sends, whose answer is late, a leader whose machine and clock stand still from that moment on, and a read at the reading at which they go on, while its successor has answered a write |
 | `ReadMissesItsOwnRound` | §1: an append carries the time of the latest read (D-297); the variant's carries the clock's reading alone, as from a server that puts its clock over what the core said | the time that a read takes: the round that began for it does not confirm it, and the next heartbeat does, on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::read_by_its_round`. No answer is wrong, so no other check of a server's run names it. In a core alone the check `a confirmed read waits` of `sim/cores.rs` does, on 2 292 of 6 000 random schedules | a read that no lease answers, at a leader to which nothing happens |
 | `CutsAndHasNothingToSend` | §1, copies on demand (D-301): a leader takes a snapshot when a follower needs one; the variant cuts its log by a record and takes none | a follower that was away for longer than the log reaches never comes back: `crates/ananke-raft/tests/copies.rs` on cores, `tests/snapshot.rs` beside it on the server of one group, and `sim/tests/copies.rs` on the node | with `copies_on_demand` off, where nothing differs |
+| `ReplacedEngineWorksOn` | the engine of a store that an install replaces ends its work before the adoption (§1, D-303, #463); the variant lets it go on in the directory of the new store, as the server of one group did before. It is a rule of the loop, and the core ignores the variant. A node with ranges installs into the engine that it has, and replaces none | directed runs, `crates/ananke-raft/tests/retaken.rs`: the next open refuses the installed store, or `run` ends on a sound disk; and where one operation of the old engine takes long, the installed store lacks what was acknowledged behind it, or the store from before the install is in force, and nothing says so. The engine of a refused store does the same harm. No sweep sees the variant: in none of them is an engine at work at an install (D-303) | a follower whose engine flushes or merges tables when its install is made; for the two silent cases one operation of the disk that takes longer than the others; for a refused store one that the open has written to before it refuses |
+| `FailedOpenIsLoss` | §3: only what the store or its engine recognises is lost state, and every other error ends the start (D-304, #467); the variant takes each error of the open for the loss of the store, and leaves a first marker that is cut short, as both servers did before. It is a rule of the start, and the core ignores the variant | directed runs that refuse each operation of a start once, `crates/ananke-raft/tests/failed_open.rs` and `crates/ananke-shard/src/server/failed_open_tests.rs`: the store is marked lost and refused at the next start too, a node with ranges goes on with an empty engine, and three servers that each meet one refused read lose every write that was acknowledged. No sweep sees the variant, since none refuses an operation of a start (D-304) | a store with tables and a log, and one operation of its open that the disk refuses |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

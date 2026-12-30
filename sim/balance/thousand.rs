@@ -997,7 +997,8 @@ impl Thousand {
         ("driver", |run| run.stopped.clone().map_or(Ok(()), Err)),
         ("nothing failed", |run| {
             let failed =
-                |record: &&TraceRecord| matches!(record.event, TraceEvent::RaftServerFailed { .. });
+                // D-295
+                |record: &&TraceRecord| crate::reads::failed(&record.event).is_some();
             let mut all = run.records.iter().filter(failed);
             all.next().map_or(Ok(()), |first| {
                 Err(format!("{first:?}, and {} more", all.count()))

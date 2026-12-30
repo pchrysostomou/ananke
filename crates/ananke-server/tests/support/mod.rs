@@ -77,6 +77,16 @@ pub fn wait(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// The exit code of `child`, which is `who` and has to end.
+pub fn end_of(who: &str, child: &mut Running) -> Option<i32> {
+    let mut code = None;
+    wait(&format!("the end of {who}"), || {
+        code = child.0.try_wait().expect("a child");
+        code.is_some()
+    });
+    code.and_then(|code| code.code())
+}
+
 /// What the node at `to` answers to `command` for `range`, if it does within ten seconds.
 pub fn ask(to: SocketAddr, range: RangeId, command: Asked) -> Option<Reply> {
     RealEnv::run(|env| async move {

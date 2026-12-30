@@ -1123,7 +1123,7 @@ fn a_core_that_asks_for_a_snapshot_action_fails_the_run() {
 /// D-076 fixed that leak and pinned `Replica::refuse` in a unit case, which is not
 /// the node: D-076's review planted the leak back in `ServerHost::rejected`, left
 /// `refuse` untouched, and every test in the tree stayed green. What sees it is
-/// `READS_OUTSTANDING` — a replica's registrations bounded on the node's own path —
+/// `READS_OUTSTANDING` — a replica's registrations counted on the node's own path —
 /// and at a bound of 8 this run caught it on 535 of 1 000 seeds.
 ///
 /// **The bound is 38 since PR #109's merge with `main`** (D-076 point 12, re-measured
@@ -1416,7 +1416,7 @@ fn a_lost_voter_that_only_rejects_is_told_of_and_stays_empty() {
 }
 
 /// The pair, `PlaceholderRefusalDropped`: the leader hears nothing from the voter, counts it
-/// able, registers every read, and its node stops on `READS_OUTSTANDING`'s 38. That is seed
+/// able, registers every read, and passes the 38 of `READS_OUTSTANDING`. That is seed
 /// 833 of the ordinary sharded sweep, built on every seed.
 // D-180
 #[test]

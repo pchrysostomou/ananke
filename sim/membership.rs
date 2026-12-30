@@ -106,7 +106,7 @@ use moirae_sched::Policy;
 
 use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::{READS_OUTSTANDING, ServerConfig};
+use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 
 use crate::answers::Judge;
@@ -650,7 +650,8 @@ pub fn node_server_config(
         refill_at: crate::ranges::REFILL_AT,
         merge_wait: None,
         merge_without: None,
-        reads_outstanding: READS_OUTSTANDING,
+        // D-295: the number is the scenario's to judge.
+        reads_outstanding: crate::reads::NO_BOUND,
         lease_reads: true,
         node,
         // D-105: the range layer's set beside the node's.
@@ -1492,10 +1493,9 @@ impl Report {
         if let Err(violation) = lin::check(&self.history) {
             return fail(violation.to_string());
         }
-        if let Some(failed) = self.records.iter().find_map(|r| match &r.event {
-            TraceEvent::RaftServerFailed { server, reason } => Some((server, reason)),
-            _ => None,
-        }) {
+        // D-295
+        let judged = |r: &TraceRecord| crate::reads::failed(&r.event);
+        if let Some(failed) = self.records.iter().find_map(judged) {
             return fail(format!("server {} failed: {}", failed.0, failed.1));
         }
         // D-222: a server that is gone without a word. The clauses of liveness below see one only

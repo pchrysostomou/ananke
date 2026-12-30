@@ -1690,6 +1690,86 @@ fn a_disk_refuses_a_read_once() {
     sim.run_for(ms(1));
 }
 
+/// The disk does as many operations as it was told and refuses the next one, of whatever kind that is.
+/// Nothing of it takes place, and the same one is done when it is asked for again. So a test that goes
+/// through a course by [`SimFs::refuse_after`] passes over no operation.
+// D-304
+#[test]
+fn a_disk_refuses_the_operation_behind_so_many_others_whatever_it_is() {
+    const COURSE: [&str; 11] = [
+        "creation of /dir",
+        "opening of /dir/file",
+        "write of /dir/file",
+        "sync of /dir/file",
+        "size of /dir/file",
+        "read of /dir/file",
+        "cut of /dir/file",
+        "renaming of /dir/file",
+        "listing of /dir",
+        "sync of /dir",
+        "removal of /dir/moved",
+    ];
+    for (skip, asked) in COURSE.into_iter().enumerate() {
+        let mut sim = Sim::new(SimConfig::new(1));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("course", async move {
+            let fs = env.fs();
+            let (dir, path) = (Path::new("/dir"), Path::new("/dir/file"));
+            let moved = Path::new("/dir/moved");
+            let created = OpenOptions::new().read(true).write(true).create_new(true);
+            let held = Bytes::from_static(b"held");
+            let mut opened = None;
+            fs.refuse_after(skip as u64, std::io::ErrorKind::PermissionDenied);
+            for (at, what) in COURSE.into_iter().enumerate() {
+                for refused in [true, false] {
+                    if refused && at != skip {
+                        continue;
+                    }
+                    let file = opened.as_ref();
+                    let done = match at {
+                        0 => fs.create_dir_all(dir).await,
+                        1 => fs.open(path, created).await.map(|file| {
+                            opened = Some(file);
+                        }),
+                        2 => file.unwrap().write_at(0, held.clone()).await,
+                        3 => file.unwrap().sync().await,
+                        4 => file.unwrap().size().await.map(|size| assert_eq!(size, 4)),
+                        5 => file.unwrap().read_at(0, 9).await.map(|read| {
+                            assert_eq!(read, held);
+                        }),
+                        6 => file.unwrap().set_size(2).await,
+                        7 => fs.rename(path, moved).await,
+                        8 => fs.read_dir(dir).await.map(|names| {
+                            assert_eq!(names, [Path::new("moved")]);
+                        }),
+                        9 => fs.sync_dir(dir).await,
+                        _ => fs.remove_file(moved).await,
+                    };
+                    if !refused {
+                        done.unwrap();
+                        continue;
+                    }
+                    let error = done.expect_err(what).to_string();
+                    assert!(error.starts_with("the disk refused the "), "{error}");
+                    assert_eq!(fs.refused().as_deref(), Some(what));
+                    // What a second time does not show of the first one.
+                    match at {
+                        0 => assert!(fs.read_dir(dir).await.is_err()),
+                        2 => assert_eq!(opened.as_ref().unwrap().size().await.unwrap(), 0),
+                        6 => assert_eq!(opened.as_ref().unwrap().size().await.unwrap(), 4),
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(opened.unwrap().size().await.unwrap(), 2);
+            assert_eq!(fs.read_dir(dir).await.unwrap().len(), 0);
+        });
+        sim.run_for(ms(1));
+        assert_eq!(sim.env(node).fs().refused().as_deref(), Some(asked));
+    }
+}
+
 /// The disk refuses one operation of the kind that it was told, on a path that is meant, and does
 /// the next one. A write leaves as much in the file as it was told to, and a sync that is refused
 /// gives up the rest: that is read, no later sync covers it, and a loss of power takes it. Where a
