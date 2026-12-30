@@ -519,21 +519,26 @@ fn a_take_that_fails_is_asked_for_again() {
 }
 
 /// A take lasts long and the log grows meanwhile past its bound. The copy goes to the follower at
-/// once, before a record can cut the log past it.
+/// once, before a record can cut the log past it. The take ends at each distance from the next
+/// heartbeat, which would send the copy too, and in the tick in which it is due still before the cut.
 #[test]
 fn a_copy_that_took_long_is_sent_before_the_log_is_cut() {
-    let mut group = Group::new(&on());
-    group.silent.insert(3);
-    group.writes(1, 200, 8);
-    group.slow_takes = true;
-    group.silent.remove(&3);
-    group.ticks(4);
-    assert_eq!((group.asked, group.takes.len()), (1, 1));
-    group.writes(1, 100, 8);
-    group.end_takes();
-    group.ticks(20);
-    assert_eq!((group.asked, group.copies.len()), (1, 1));
-    assert!(group.all_have(1));
+    for later in 0..on().heartbeat_ticks {
+        let mut group = Group::new(&on());
+        group.silent.insert(3);
+        group.writes(1, 200, 8);
+        group.slow_takes = true;
+        group.silent.remove(&3);
+        group.ticks(4);
+        assert_eq!((group.asked, group.takes.len()), (1, 1));
+        group.writes(1, 100, 8);
+        group.ticks(later);
+        group.end_takes();
+        group.ticks(20);
+        let copies = (group.asked, group.copies.len());
+        assert_eq!(copies, (1, 1), "the take ends {later} ticks later");
+        assert!(group.all_have(1));
+    }
 }
 
 /// While the leader streams a copy, its log keeps what the follower needs behind that copy, up to
