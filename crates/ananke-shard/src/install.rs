@@ -62,8 +62,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ananke_env::{
-    Clock, Decision, Either, Environment, File, FileSystem, MAX_FRAME_LEN, Network, OpenOptions,
-    Socket, StartOver, TraceEvent, race,
+    Clock, Decision, Either, Environment, File, FileSystem, MAX_FRAME_LEN, OpenOptions, Socket,
+    StartOver, TraceEvent, race,
 };
 use ananke_raft::core::{RaftConfig, SnapshotAction};
 use ananke_raft::message::{Frame, Message, SnapshotStatus, take_mark};
@@ -4620,6 +4620,7 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 pub(crate) mod tests {
     use super::*;
     use crate::snapshot::ONCE;
+    use ananke_env::Network;
 
     /// A snapshot from before the last merge of its range.
     // D-272, D-208

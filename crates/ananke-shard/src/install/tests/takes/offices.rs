@@ -14,7 +14,7 @@ async fn in_office<E: Environment>(
     Task<E>,
     Offices,
     Queue<crate::server::Local>,
-    Arc<crate::identity::Named<E>>,
+    Arc<<E::Net as Network>::Socket>,
 ) {
     let (mut leader, from, raft, sent) =
         task_at(env, small_tables(LEADER_DIR), 7100, R2, &[range()]).await;
