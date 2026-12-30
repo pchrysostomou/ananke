@@ -71,11 +71,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ananke_env::{Environment, File, FileSystem, OpenOptions, WalStop, WalStopReason};
+use ananke_storage::damage::Malformed;
 use ananke_storage::manifest;
 use ananke_storage::{Engine, EngineConfig, EngineRecovery, Snapshot, WriteBatch};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::core::Persist;
+use crate::core::{Persist, Variant, Variants};
 use crate::format::{self, FormatChecked};
 use crate::message::{get_payload, put_payload};
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
@@ -269,8 +270,27 @@ impl KeyPrefix {
 // D-042: store incarnations.
 pub const FIRST_INCARNATION: u64 = 1;
 
+/// The error of a value that the store read and that is not what was written: damage, and told as the
+/// engine tells it ([`Malformed`]).
 fn bad(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
+    Malformed::error(what)
+}
+
+/// The payload at the head of a value of the store. The decoder is the one for messages, which do not
+/// say that a store is damaged.
+// D-304: an error of the disk is no damage.
+fn stored_payload(bytes: &mut Bytes) -> io::Result<Payload> {
+    get_payload(bytes).map_err(|error| bad(&error.to_string()))
+}
+
+/// Whether `error`, which ended the open of a store, says that the store lost state: the store
+/// itself refused it ([`LostState`]), or the engine recognised damage
+/// ([`is_damage`](ananke_storage::is_damage)). Every other error leaves open what the store holds. It may
+/// be whole at the next start, so nobody gives it up for that.
+// D-304: an error of the disk is no damage.
+#[must_use]
+pub fn says_lost(error: &io::Error) -> bool {
+    LostState::from_io(error).is_some() || ananke_storage::is_damage(error)
 }
 
 /// Why [`RaftStore::open`] refused an engine: its recovery lost writes in the middle
@@ -544,7 +564,7 @@ async fn read_whole<E: Environment>(env: &E, path: &Path) -> io::Result<Option<B
         Err(error) => return Err(error),
     };
     let size = file.size().await?;
-    let size = usize::try_from(size).map_err(|_| bad("file too large"))?;
+    let size = usize::try_from(size).map_err(|_| io::Error::other("file too large"))?;
     Ok(Some(file.read_at(0, size).await?))
 }
 
@@ -669,10 +689,34 @@ pub async fn refuse_lost_store<E: Environment>(env: &E, engine_dir: &Path) -> io
 /// The filesystem's.
 // D-041: the crash-safe adoption and the store identity marker.
 pub async fn mark_store<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<()> {
-    if marker(env, engine_dir).await? == Marker::Whole {
+    mark_store_under(env, engine_dir, Variants::correct()).await
+}
+
+/// [`mark_store`] under `variants`: [`Variant::FailedOpenIsLoss`] leaves the marker as a write that
+/// failed has left it.
+// D-304: what a start that failed has written does not make the next one lose the store.
+pub(crate) async fn mark_store_under<E: Environment>(
+    env: &E,
+    engine_dir: &Path,
+    variants: Variants,
+) -> io::Result<()> {
+    let before = marker(env, engine_dir).await?;
+    if before == Marker::Whole {
         return Ok(());
     }
-    write_marker(env, engine_dir, Bytes::from_static(MARKER_WHOLE)).await
+    let marked = write_marker(env, engine_dir, Bytes::from_static(MARKER_WHOLE)).await;
+    // A marker that is cut short says of its store that it is lost. This directory had none when the
+    // call began, so it is to have none again: the next start then finds what this one found, and
+    // marks it anew. A mark that was there stays, whatever has become of it, since it can be one of
+    // a loss. If the file cannot be removed either, the store counts as lost.
+    if marked.is_err()
+        && before == Marker::Absent
+        && !variants.contains(Variant::FailedOpenIsLoss)
+        && env.fs().remove_file(&marker_path(engine_dir)).await.is_ok()
+    {
+        let _ = env.fs().sync_dir(engine_dir).await;
+    }
+    marked
 }
 
 /// Records in `engine_dir`'s marker that this store lost state, with `reason`,
@@ -826,7 +870,7 @@ pub(crate) fn decode_snapshot_record(mut bytes: Bytes) -> io::Result<SnapshotRec
         return Err(bad("snapshot record torn"));
     }
     let dir = String::from_utf8(bytes.split_to(len).to_vec()).map_err(|_| bad("directory"))?;
-    let Payload::Config(config) = get_payload(&mut bytes)? else {
+    let Payload::Config(config) = stored_payload(&mut bytes)? else {
         return Err(bad("snapshot record configuration"));
     };
     if !bytes.is_empty() {
@@ -1633,7 +1677,7 @@ fn decode_config(mut bytes: Bytes) -> io::Result<(Index, Configuration)> {
         return Err(bad("config value"));
     }
     let index = bytes.get_u64_le();
-    match get_payload(&mut bytes)? {
+    match stored_payload(&mut bytes)? {
         Payload::Config(config) if bytes.is_empty() => Ok((index, config)),
         _ => Err(bad("config value")),
     }
@@ -1644,7 +1688,7 @@ fn decode_entry(index: Index, mut bytes: Bytes) -> io::Result<Entry> {
         return Err(bad("log value"));
     }
     let term = bytes.get_u64_le();
-    let payload = get_payload(&mut bytes)?;
+    let payload = stored_payload(&mut bytes)?;
     if !bytes.is_empty() {
         return Err(bad("log value has trailing bytes"));
     }

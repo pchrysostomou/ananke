@@ -53867,4 +53867,67 @@ it. A strong handle on a refused engine moves the moments at which its tasks wak
 
 ---
 
-_Next entry: D-304. Add one before implementing anything not covered above._
+## D-304 — A store that does not open once is not a lost store (ananke#467, ananke#468)
+
+**Decided 2026-12-30.**
+
+**What was wrong.** A start took every error of its store's open for the loss of the store. The server marked it so for
+good (D-044) and waited for a copy from the others; a node with ranges began a new engine (D-212). One read that fails
+once is enough, or a file that may not be opened at that moment. The storage engine did the same with a table: it opened
+without one that it could not read, the next flush wrote a manifest that does not list it, and the open after that
+removed its file. In the tests each operation of an open is refused once, with everything as it was before:
+
+| what opens | operations | what they cost |
+|---|---|---|
+| a server of one group | 61 | at 53 its store |
+| a node with four ranges | 84 | at 41 its engine, and both ranges that clients write to |
+| the same at its first start | 36 | at 18 the engine it had begun, and the same two ranges |
+| an engine alone, with six tables of 25 keys | 51 | at a size or a read of any table its 25 keys, and the next open says nothing |
+| the same, `CURRENT` damaged and an older manifest allowed | 56 | at the same places the store: it does not open again |
+
+Three servers of one group that each meet one refused read at their start lose all 80 acknowledged writes, on each of 20
+seeds, since nobody has a copy left to give. For nodes with ranges only the loss of a node's own engine is shown.
+
+**Decision.** Lost state is what the store or its engine recognises, and nothing else is.
+- It is told by the type of the error (`says_lost`): `LostState` of the store; `OpenRefused`, `HeadGap` and `LogDamaged`
+  of the engine; and `Malformed`, which is new, for bytes that were read and are not what was written. Every other error
+  is `Start::Failed`. The server traces it and ends, and the next start opens the store.
+- So a kind of damage that somebody adds and does not name there costs a start, and not a store.
+- The engine's open ends at an error of the disk while it reads a table, too. It drops a table only where the file is
+  not there or its bytes are wrong.
+- The engine of a start that fails at its store's open rests as after a loss (D-044). The trace does not call it one.
+- The marker of a first start is written in place. Where that fails, the file is taken away again, and the next start
+  finds none, as after a crash before the mark. A mark that was there is never removed. Where the removal fails as well,
+  the store counts as lost, and not as fresh (D-041).
+- Two things only does a start go on without, as before: the sweep of old checkpoint versions (D-043), and the removal
+  of the staged files behind an adoption (D-293).
+- The node with ranges opens its store by the same code. Nine more errors of its start are traced now; before, they
+  ended it without a word in the trace.
+
+A disk that fails at the same place each time keeps its server from starting now. `mark_store_lost` gives such a store
+up (RAFT.md §3; the program has no command for it yet). It does not help where the format record or a staged install
+cannot be read, since a start reads both before the mark. The way out there is a copy of the directory on a sound disk.
+
+**Left as it is.** A range whose store does not open after its install on a running node (ananke#466). A loss of power
+before the first marker is synced, which leaves a store that counts as lost (D-044): nothing was acknowledged by then.
+
+**Turned down.** To go by `ErrorKind::InvalidData`: a disk or a later change can give it for something else, and nobody
+would notice. The tests refuse with that kind too. A marker written beside and renamed: that is one operation more at
+each first start, and moves the seeds.
+
+**Tested.** `FailedOpenIsLoss` is both servers as they were, and `UnreadTableIsDropped` the engine.
+- `failed_open.rs` of `ananke-raft` and `failed_open_tests.rs` of `ananke-shard`, run 52658245763: at each operation the
+  right server ends with the disk's error, and the next start has all that it had. Damage of each kind is refused as
+  before. A descriptor or a list of open splits that is none ends the start, and the trace says why.
+- `unread.rs` of `ananke-storage`, run 52650206288: the next open has all 150 keys. `snapshot.rs`: after a start that
+  adopts an install, over a whole store and over a lost one, the next start has the install.
+- Each of 25 planted faults is caught by the test that is named for it (runs 52654394577, 52654513065, 52654530580,
+  52658245763, 52658263769). No test caught six of them at first; the last tests are for those.
+- The digests of the sweeps are as before (runs 52630508365, 52658294945), so no seed moves. All tests at 20 seeds: run
+  52658279491.
+- No sweep saw the fault, since none refuses an operation of a start. One that does would need an oracle too: a server
+  whose store is whole traces no `RaftRefused`. It would move schedules, and is not part of this.
+
+---
+
+_Next entry: D-305. Add one before implementing anything not covered above._

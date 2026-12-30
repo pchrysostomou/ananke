@@ -1737,8 +1737,8 @@ fn a_replaced_stores_flusher_fails(
 /// Under `ReplacedEngineWorksOn`, the server before D-303 (#463), the old flusher goes on from flush to
 /// flush and meets the refusal in every run. The right server waits for the one flush that is under
 /// way. Where that has no operation of the refused kind left, the disk refuses it to the start: the
-/// adoption's error ends that (D-293), and the next start brings the snapshot in. A read is refused to
-/// the open of the installed store, which then takes a table for unreadable, as any open does.
+/// error of the adoption (D-293), or for a read the one of the installed store's open (D-304), ends
+/// that. Nothing says that a store is lost, and the next start serves the snapshot.
 // D-294: an error of the flusher or of an apply ends the server.
 #[test]
 fn a_flusher_that_fails_once_its_store_is_replaced_does_not_end_the_server() {
@@ -1756,15 +1756,16 @@ fn a_flusher_that_fails_once_its_store_is_replaced_does_not_end_the_server() {
                     failed += 1;
                     assert_eq!(after.ended, None, "{of}: the store before ended it");
                     assert!(after.follows && !after.refused, "{of}: it takes no entry");
-                } else if matches!(refused, Refused::Read) {
-                    late += 1;
-                    assert_eq!(after.ended, None, "{of}");
-                    assert!(after.refused, "{of}: nothing met the refusal");
                 } else {
                     late += 1;
                     let error = after.ended.unwrap_or_default();
-                    let of_the_start = "adopting an installed snapshot: the disk refused";
+                    let of_the_start = if matches!(refused, Refused::Read) {
+                        "opening the store's engine: the disk refused"
+                    } else {
+                        "adopting an installed snapshot: the disk refused"
+                    };
                     assert!(error.starts_with(of_the_start), "{of}: {error:?}");
+                    assert!(!after.refused, "{of}: its store is not lost");
                 }
             }
         }

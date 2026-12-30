@@ -191,6 +191,13 @@ pub(super) struct NodeFs {
     /// The operation that the disk refuses next, and which paths it means.
     // D-275
     refuses: Option<(Refused, Means)>,
+    /// How many operations the disk still does before it refuses one, whatever that is, and with
+    /// an error of which kind.
+    // D-304
+    refuses_after: Option<(u64, io::ErrorKind)>,
+    /// What it refused then.
+    // D-304
+    refused: Option<String>,
 }
 
 fn not_found() -> io::Error {
@@ -213,6 +220,8 @@ impl NodeFs {
             durable_version: 0,
             delay: None,
             refuses: None,
+            refuses_after: None,
+            refused: None,
         }
     }
 
@@ -397,6 +406,34 @@ impl NodeFs {
         let id = *self.entries.get(path).ok_or_else(not_found)?;
         let left = self.inode(id)?.left_behind;
         Ok(left.then_some(LeftBehind::InTheFile(id)))
+    }
+
+    /// Counts one operation, and refuses it where [`SimFs::refuse_after`] asked for that. Nothing of
+    /// it has taken place then.
+    // D-304
+    fn count(&mut self, what: &str, path: &Path) -> io::Result<()> {
+        let Some((skip, kind)) = self.refuses_after else {
+            return Ok(());
+        };
+        if skip > 0 {
+            self.refuses_after = Some((skip - 1, kind));
+            return Ok(());
+        }
+        self.refuses_after = None;
+        let refused = format!("{what} of {}", path.display());
+        let error = io::Error::new(kind, format!("the disk refused the {refused}"));
+        self.refused = Some(refused);
+        Err(error)
+    }
+
+    /// [`count`](Self::count) for an operation on an open file.
+    // D-304
+    fn count_on(&mut self, what: &str, inode: InodeId) -> io::Result<()> {
+        if self.refuses_after.is_none() {
+            return Ok(());
+        }
+        let path = self.inode(inode)?.path.clone();
+        self.count(what, &path)
     }
 
     /// Whether the disk refuses `asked` at `path`. It does so once.
@@ -602,19 +639,49 @@ impl SimFs {
         self.shared.lock().node_fs(self.node).refuses.is_some()
     }
 
-    /// Runs `f` on the node's disk after the operation's delay, if any.
+    /// The disk does `skip` more operations and refuses the next one, once, whatever it is and
+    /// whichever file it is on, with an error of `kind`: an opening, the question for a size, a read,
+    /// a write, a sync, a cut, a listing, a rename, a removal. Nothing of it takes place, and a
+    /// refused sync gives up what it was to cover, as [`Refused::Sync`] has it, with that one's
+    /// error. So a test can refuse each operation of a course in turn without a list of them. The
+    /// run draws nothing for it.
+    // D-304
+    pub fn refuse_after(&self, skip: u64, kind: io::ErrorKind) {
+        let mut st = self.shared.lock();
+        let fs = st.node_fs(self.node);
+        fs.refuses_after = Some((skip, kind));
+        fs.refused = None;
+    }
+
+    /// What the disk refused for [`refuse_after`](Self::refuse_after): the operation and its path.
+    /// None while it has not come to it. It refuses nothing for that call any more afterwards.
+    // D-304
+    #[must_use]
+    pub fn refused(&self) -> Option<String> {
+        let mut st = self.shared.lock();
+        let fs = st.node_fs(self.node);
+        fs.refuses_after = None;
+        fs.refused.clone()
+    }
+
+    /// Runs `f`, which is the operation `what` on `path`, on the node's disk after the operation's
+    /// delay, if any.
     fn with<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut NodeFs) -> T + Send + 'static,
-    ) -> impl Future<Output = T> + Send {
+        what: &'static str,
+        path: &Path,
+        f: impl FnOnce(&mut NodeFs, &Path) -> io::Result<T> + Send + 'static,
+    ) -> impl Future<Output = io::Result<T>> + Send {
         let delay = self.shared.lock().io_delay(self.node, &self.shared);
-        let (shared, node) = (self.shared.clone(), self.node);
+        let (shared, node, path) = (self.shared.clone(), self.node, path.to_path_buf());
         async move {
             if let Some(sleep) = delay {
                 sleep.await;
             }
             let mut st = shared.lock();
-            f(st.node_fs(node))
+            let fs = st.node_fs(node);
+            fs.count(what, &path)?;
+            f(fs, &path)
         }
     }
 }
@@ -627,9 +694,8 @@ impl FileSystem for SimFs {
         path: &Path,
         options: OpenOptions,
     ) -> impl Future<Output = io::Result<SimFile>> + Send {
-        let path = path.to_path_buf();
         let (shared, node) = (self.shared.clone(), self.node);
-        let opened = self.with(move |fs| fs.open(&path, options));
+        let opened = self.with("opening", path, move |fs, path| fs.open(path, options));
         async move {
             opened.await.map(|inode| SimFile {
                 shared,
@@ -642,28 +708,24 @@ impl FileSystem for SimFs {
     }
 
     fn create_dir_all(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
-        let path = path.to_path_buf();
-        self.with(move |fs| fs.create_dir_all(&path))
+        self.with("creation", path, |fs, path| fs.create_dir_all(path))
     }
 
     fn read_dir(&self, path: &Path) -> impl Future<Output = io::Result<Vec<PathBuf>>> + Send {
-        let path = path.to_path_buf();
-        self.with(move |fs| fs.read_dir(&path))
+        self.with("listing", path, |fs, path| fs.read_dir(path))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> impl Future<Output = io::Result<()>> + Send {
-        let (from, to) = (from.to_path_buf(), to.to_path_buf());
-        self.with(move |fs| fs.rename(&from, &to))
+        let to = to.to_path_buf();
+        self.with("renaming", from, move |fs, from| fs.rename(from, &to))
     }
 
     fn remove_file(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
-        let path = path.to_path_buf();
-        self.with(move |fs| fs.remove_file(&path))
+        self.with("removal", path, |fs, path| fs.remove_file(path))
     }
 
     fn sync_dir(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
-        let path = path.to_path_buf();
-        self.with(move |fs| fs.sync_dir(&path))
+        self.with("sync", path, |fs, path| fs.sync_dir(path))
     }
 
     /// A look, which is no operation of the disk, and a sync only where a killed process left
@@ -721,29 +783,34 @@ fn denied(what: &str) -> io::Error {
 }
 
 impl SimFile {
-    /// Runs `f` on the node's disk after the operation's delay, if any.
+    /// Runs `f`, which is the operation `what` on this file, on the node's disk after the
+    /// operation's delay, if any.
     fn with_disk<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut NodeFs) -> T + Send + 'static,
-    ) -> impl Future<Output = T> + Send {
+        what: &'static str,
+        f: impl FnOnce(&mut NodeFs) -> io::Result<T> + Send + 'static,
+    ) -> impl Future<Output = io::Result<T>> + Send {
         let delay = self.shared.lock().io_delay(self.node, &self.shared);
-        let (shared, node) = (self.shared.clone(), self.node);
+        let (shared, node, inode) = (self.shared.clone(), self.node, self.inode);
         async move {
             if let Some(sleep) = delay {
                 sleep.await;
             }
             let mut st = shared.lock();
-            f(st.node_fs(node))
+            let fs = st.node_fs(node);
+            fs.count_on(what, inode)?;
+            f(fs)
         }
     }
 
     /// Runs `f` on the inode after the operation's delay, if any.
     fn with<T: Send + 'static>(
         &self,
+        what: &'static str,
         f: impl FnOnce(&mut Inode) -> T + Send + 'static,
     ) -> impl Future<Output = io::Result<T>> + Send {
         let inode = self.inode;
-        self.with_disk(move |fs| fs.inode_mut(inode).map(f))
+        self.with_disk(what, move |fs| fs.inode_mut(inode).map(f))
     }
 }
 
@@ -751,7 +818,7 @@ impl File for SimFile {
     fn read_at(&self, offset: u64, len: usize) -> impl Future<Output = io::Result<Bytes>> + Send {
         let readable = self.readable;
         let inode = self.inode;
-        let read = self.with_disk(move |fs| {
+        let read = self.with_disk("read", move |fs| {
             let asked = |next| (next == Refused::Read).then_some(0);
             if fs.refused_of(inode, asked).is_some() {
                 return Err(refused("read"));
@@ -773,7 +840,7 @@ impl File for SimFile {
 
     fn write_at(&self, offset: u64, data: Bytes) -> impl Future<Output = io::Result<()>> + Send {
         let (writable, inode) = (self.writable, self.inode);
-        let write = self.with_disk(move |fs| fs.write(inode, offset, data));
+        let write = self.with_disk("write", move |fs| fs.write(inode, offset, data));
         async move {
             if !writable {
                 return Err(denied("writing"));
@@ -783,12 +850,12 @@ impl File for SimFile {
     }
 
     fn size(&self) -> impl Future<Output = io::Result<u64>> + Send {
-        self.with(|inode| inode.visible.len() as u64)
+        self.with("size", |inode| inode.visible.len() as u64)
     }
 
     fn set_size(&self, size: u64) -> impl Future<Output = io::Result<()>> + Send {
         let writable = self.writable;
-        let truncate = self.with(move |inode| {
+        let truncate = self.with("cut", move |inode| {
             let op = PendingOp::Truncate(size);
             apply(&mut inode.visible, &op, None);
             inode.pending.push(op);
@@ -808,7 +875,13 @@ impl File for SimFile {
             if let Some(sleep) = delay {
                 sleep.await;
             }
-            shared.lock().fs_sync(node, inode)
+            let mut st = shared.lock();
+            let fs = st.node_fs(node);
+            // D-304: refused like any other sync, so that what it was to cover is given up.
+            if fs.inode(inode).is_ok() && fs.count_on("sync", inode).is_err() {
+                fs.refuses = Some((Refused::Sync { kept: 0 }, |_| true));
+            }
+            st.fs_sync(node, inode)
         }
     }
 }

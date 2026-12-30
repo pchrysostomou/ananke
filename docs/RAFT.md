@@ -1065,6 +1065,21 @@ whose recovery lost writes never starts its flusher, and one the store refused i
 quiesced, so no flush, manifest switch or deleted log segment can make the lost store
 look whole to the next start (D-044).
 
+Nothing else is lost state (D-304). What the store and its engine recognise has a type of its own in the error: a
+hole as above, a file that is not there though a manifest or the marker says that it must be, bytes that are not what
+was written, a mark of a loss. Every other error of a start is one of the disk or of the process, and leaves open what
+the store holds. It ends the start: the server traces `RaftServerFailed` and stops, and the next start opens the store.
+Two things alone does a start go on without, the sweep of old checkpoint versions (D-043) and the removal of the
+staged files behind an adoption (D-293). Where a first start cannot write its marker, it takes the file away again, since
+one that is cut short would read as a loss; a mark that was there before is never removed.
+
+A disk that gives its error at the same place each time keeps the server from starting, until somebody gives the store
+up. That is `mark_store_lost`, called for the directory while the server does not run: the next start refuses the store and
+waits for a copy from the others, as after any loss. On a node with ranges the directory is the newest one of an
+engine, since a start opens no other (D-066, D-212). The mark does not help where the format record or a staged install
+cannot be read, because a start reads both before it: there the way out is a copy of the directory on a sound disk. A
+store is given up only while others hold what it acknowledged, and its server does not vote again (D-212).
+
 The start runs its checks in this order (D-059, D-060): the format record, read
 before anything writes; a fresh directory's record; the adoption, with the staged
 install's own format checked before its first write; the heal of a record with one
@@ -1439,6 +1454,7 @@ no known-buggy variant: its crash test,
 | `HeartbeatAtTheReadsReadingCounts` | §1: a read's time is more than what any append carries that left before the read came (D-297); the variant gives a read that comes while no round is under way what the clock reads, the core as a review found it | linearizability: a read misses a write on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::stood_still_after_a_heartbeat`; the random schedules of the cores (`sim/tests/cores.rs`): a stale read; and a directed schedule in `crates/ananke-raft/tests/lease.rs` | a heartbeat that a tick sends, whose answer is late, a leader whose machine and clock stand still from that moment on, and a read at the reading at which they go on, while its successor has answered a write |
 | `ReadMissesItsOwnRound` | §1: an append carries the time of the latest read (D-297); the variant's carries the clock's reading alone, as from a server that puts its clock over what the core said | the time that a read takes: the round that began for it does not confirm it, and the next heartbeat does, on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::read_by_its_round`. No answer is wrong, so no other check of a server's run names it. In a core alone the check `a confirmed read waits` of `sim/cores.rs` does, on 2 292 of 6 000 random schedules | a read that no lease answers, at a leader to which nothing happens |
 | `ReplacedEngineWorksOn` | the engine of a store that an install replaces ends its work before the adoption (§1, D-303, #463); the variant lets it go on in the directory of the new store, as the server of one group did before. It is a rule of the loop, and the core ignores the variant. A node with ranges installs into the engine that it has, and replaces none | directed runs, `crates/ananke-raft/tests/retaken.rs`: the next open refuses the installed store, or `run` ends on a sound disk; and where one operation of the old engine takes long, the installed store lacks what was acknowledged behind it, or the store from before the install is in force, and nothing says so. The engine of a refused store does the same harm. No sweep sees the variant: in none of them is an engine at work at an install (D-303) | a follower whose engine flushes or merges tables when its install is made; for the two silent cases one operation of the disk that takes longer than the others; for a refused store one that the open has written to before it refuses |
+| `FailedOpenIsLoss` | §3: only what the store or its engine recognises is lost state, and every other error ends the start (D-304, #467); the variant takes each error of the open for the loss of the store, and leaves a first marker that is cut short, as both servers did before. It is a rule of the start, and the core ignores the variant | directed runs that refuse each operation of a start once, `crates/ananke-raft/tests/failed_open.rs` and `crates/ananke-shard/src/server/failed_open_tests.rs`: the store is marked lost and refused at the next start too, a node with ranges goes on with an empty engine, and three servers that each meet one refused read lose every write that was acknowledged. No sweep sees the variant, since none refuses an operation of a start (D-304) | a store with tables and a log, and one operation of its open that the disk refuses |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's
