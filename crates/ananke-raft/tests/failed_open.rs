@@ -279,6 +279,13 @@ fn a_store_that_is_damaged_is_still_refused() {
             found.into_iter().next().expect("one at least")
         }
     };
+    // Not the first segment, whose damage is a hole at the log's head.
+    let second_log = |names: &[PathBuf]| {
+        let mut logs: Vec<PathBuf> = names.to_vec();
+        logs.retain(|name| name.extension().is_some_and(|have| have == "wal"));
+        logs.sort();
+        logs.into_iter().nth(1).expect("two at least")
+    };
     type Picks = Box<dyn Fn(&[PathBuf]) -> PathBuf + Send>;
     let in_force = |names: &[PathBuf]| {
         let number = names.iter().filter_map(|n| manifest::manifest_of(n)).max();
@@ -294,8 +301,10 @@ fn a_store_that_is_damaged_is_still_refused() {
         ("table", Harm::Gone, Box::new(numbered("sst"))),
         ("log", Harm::Flipped, Box::new(numbered("wal"))),
         ("log", Harm::Gone, Box::new(numbered("wal"))),
+        ("second log", Harm::Flipped, Box::new(second_log)),
         ("marker", Harm::Flipped, Box::new(|_| "RAFT-STORE".into())),
     ];
+    let mut reasons = Vec::new();
     for (what, harm, picks) in cases {
         let (mut sim, node, _) = machine(30_401);
         on_node(&mut sim, node, move |env| {
@@ -323,9 +332,23 @@ fn a_store_that_is_damaged_is_still_refused() {
                 "{what} {harm:?}, {time}"
             );
             assert!(matches!(says, Marker::Lost(_)), "{what} {harm:?}, {time}");
+            if let Ended::Refused(reason) = ended {
+                reasons.push(reason);
+            }
             sim.kill(node);
             sim.restart(node);
         }
+    }
+    // Each kind of damage that the engine tells has come: a manifest, a table, the log's head and the log
+    // behind it.
+    for says in [
+        "which CURRENT names, cannot be read",
+        "dropped tables",
+        "the log's head is missing",
+        "the log is damaged",
+    ] {
+        let told = reasons.iter().any(|reason: &String| reason.contains(says));
+        assert!(told, "{says}: {reasons:?}");
     }
 }
 
