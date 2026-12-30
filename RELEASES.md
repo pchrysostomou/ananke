@@ -12,6 +12,20 @@ library: no program in it starts such a node yet, and such a node has run in the
 The crates are `ananke-env`, `ananke-storage`, `ananke-raft`, `ananke-shard` (its first version) and `ananke`, which
 holds the name and has no code. They depend on each other at 0.4.
 
+### Do not use 0.3.0
+
+It has two faults that can lose a write that a client was told is done, and each server of 0.3.0 has both:
+
+- A server that gets a copy of the data from its leader goes on working in the files of its old store
+  ([#463](https://github.com/pchrysostomou/ananke/issues/463)).
+- A server whose store does not open once takes it for lost and gives it up for good, although a file that cannot be read
+  at that moment is enough for it. Where all servers start under the same condition, nobody has a copy left
+  ([#467](https://github.com/pchrysostomou/ananke/issues/467)).
+
+0.3.0 was never published on crates.io. Whoever has it took it from the tag `v0.3.0`. It is still good for one thing: to
+read what a store of 0.3.0 holds, as the next section says. The versions on crates.io before this one, 0.1.0 and 0.2.0,
+have no Raft in them and neither of these faults.
+
 ### Before you update
 
 **A Raft store of 0.3.0 does not open.** The layout of the keys has changed: a range's Raft state has a table of its own,
@@ -28,8 +42,8 @@ option. That open cuts the log where reading stops and deletes what stands behin
 
 **0.3.0 has a fault here, which this release mends** ([#445](https://github.com/pchrysostomou/ananke/issues/445)). It
 loses the log of a store that 0.2.0 wrote, and with it every write that is in no table yet, without an error. Whoever has
-such a store goes from 0.2.0 to this release, not by way of 0.3.0. Where it has to be 0.3.0, open the store with 0.2.0,
-make a checkpoint, and open that. What 0.3.0 has already cut off is gone; this release does not bring it back.
+such a store goes from 0.2.0 to this release, not by way of 0.3.0. What 0.3.0 has already cut off is gone; this release
+does not bring it back.
 
 **Do not mix builds in one cluster.** A node skips an entry of the log that its build cannot read. It reports no error, and
 its data then differs from the others' ([#409](https://github.com/pchrysostomou/ananke/issues/409); D-240, D-259, D-277).
@@ -73,8 +87,7 @@ and each time every node is back within 10 % of its share of replicas and leader
   the directory of the new store. So the server could find the new copy damaged and ask for it once more, or end
   although its disk was sound. Where one operation of the disk took long, it could also lose writes that it had
   acknowledged since, or go on with the store from before the snapshot, and nothing said so. A group can lose in that
-  way a write that a client was told is done. The old engine ends its work first now. 0.3.0 has this fault too, and
-  each server of 0.3.0 is one of these.
+  way a write that a client was told is done. The old engine ends its work first now.
 - **An old copy could come back over newer writes** ([#435](https://github.com/pchrysostomou/ananke/issues/435)). A
   server of `ananke-raft` alone passed over two errors of its disk at a start. Such a start ends with the error now.
 - **A server went on leading after an apply that failed, and answered no more**
@@ -151,4 +164,4 @@ And these are limits:
 ## Before 0.4.0
 
 There were no notes. The tags `v0.1.0`, `v0.2.0` and `v0.3.0` say what each brought: the runtime and the simulator, the
-storage engine, and Raft.
+storage engine, and Raft. 0.3.0 is not to be used any more, as the notes above say.
