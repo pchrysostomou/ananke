@@ -3395,6 +3395,9 @@ fn a_disk_that_comes_back_whole_leaves_the_run_as_it_was() {
             config.fs.block_size = 2;
             let mut sim = Sim::new(config);
             let node = sim.add_node();
+            // The one that loses its name was made between the two others, and their names are
+            // not in the order in which they were made: a loss of power draws in that order.
+            keeps(&mut sim, node, "/d/z", b"zeroth", 3);
             keeps(&mut sim, node, "/d/a", b"first", 3);
             keeps(&mut sim, node, "/d/b", b"second", 3);
             let env = sim.env(node);
