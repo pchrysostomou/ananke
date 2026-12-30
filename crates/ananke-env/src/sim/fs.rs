@@ -14,7 +14,8 @@
 //! at the instant it was issued and nothing is drawn. A scenario can give one node
 //! another range while the run goes on ([`super::Sim::set_disk_delay`]), and can make the disk
 //! refuse one operation with an error ([`SimFs::refuse_next`]). It can also take the disk out of a
-//! node that has lost its power, and put one in ([`super::Sim::take_disk`], [`super::Sim::put_disk`]).
+//! node that has lost its power, and put one in ([`super::Sim::take_disk`], [`super::Sim::put_disk`]),
+//! which is also how a disk is mounted under a process that has nothing on its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -230,6 +231,11 @@ pub(super) struct NodeFs {
     // PROPOSED(D-052): the harness's watch of the durable namespace reads a version first.
     // D-305
     durable_version: u64,
+    /// Each open file of the node holds one more of these, so their number says how many are open.
+    /// It is the node's and not the disk's: a handle knows its file by the inode's number, which on
+    /// another disk is another file.
+    // D-306
+    handles: Arc<()>,
     /// The least and the most time an operation takes, once a scenario has set them for this
     /// node ([`super::Sim::set_disk_delay`]); the run's configuration says until then.
     // D-215
@@ -260,6 +266,7 @@ impl NodeFs {
             left_behind: BTreeSet::new(),
             inodes: BTreeMap::new(),
             next_inode: 1,
+            handles: Arc::new(()),
             durable_version: 0,
             delay: None,
             refuses: None,
@@ -280,6 +287,24 @@ impl NodeFs {
         };
         self.put_disk(Disk::empty());
         disk
+    }
+
+    /// What of this disk could still reach one that took its place under a process that runs.
+    /// `None` where nothing could: it is like the empty directory that a disk is mounted over.
+    /// Directories do not count, since they hold nothing.
+    // D-306
+    fn in_use(&self) -> Option<&'static str> {
+        let names = self.pending_dirs.values().any(|ops| !ops.is_empty());
+        let bytes = self.inodes.values().any(|file| !file.pending.is_empty());
+        if !self.entries.is_empty() || !self.durable_entries.is_empty() {
+            Some("has a file")
+        } else if names || bytes {
+            Some("has a change that waits for a sync")
+        } else if Arc::strong_count(&self.handles) > 1 {
+            Some("has a file without a name that is still open")
+        } else {
+            None
+        }
     }
 
     /// Puts `disk` in, and nothing of the one before stays. What a scenario has set for the node
@@ -591,6 +616,23 @@ impl State {
         self.node_fs(node)
     }
 
+    /// The disk of a node that another one can take the place of: the node has lost its power and
+    /// has run nothing since, or nothing of what it has could reach the other one.
+    // D-306
+    pub(super) fn node_for_a_disk(&mut self, node: NodeId) -> &mut NodeFs {
+        assert!(self.nodes.contains_key(&node), "unknown node {node}");
+        let powered = !self.without_power.contains(&node);
+        let fs = self.node_fs(node);
+        let in_use = fs.in_use().filter(|_| powered);
+        assert!(
+            in_use.is_none(),
+            "a disk can be put into {node} only after a crash and before the next start, or over \
+             one that is like an empty directory: the one that it has {}",
+            in_use.unwrap_or_default()
+        );
+        fs
+    }
+
     /// The timer an operation that `node` issues now waits on, if its operations take time.
     fn io_delay(&mut self, node: NodeId, shared: &Arc<Shared>) -> Option<SimSleep> {
         let configured = (self.config.fs.latency_min, self.config.fs.latency_max);
@@ -789,12 +831,16 @@ impl FileSystem for SimFs {
         options: OpenOptions,
     ) -> impl Future<Output = io::Result<SimFile>> + Send {
         let (shared, node) = (self.shared.clone(), self.node);
-        let opened = self.with("opening", path, move |fs, path| fs.open(path, options));
+        let opened = self.with("opening", path, move |fs, path| {
+            let inode = fs.open(path, options)?;
+            Ok((inode, fs.handles.clone()))
+        });
         async move {
-            opened.await.map(|inode| SimFile {
+            opened.await.map(|(inode, handle)| SimFile {
                 shared,
                 node,
                 inode,
+                _handle: handle,
                 readable: options.is_read(),
                 writable: options.is_write(),
             })
@@ -835,11 +881,17 @@ impl FileSystem for SimFs {
                 None => Ok(()),
                 Some(LeftBehind::InTheDirectory) => fs.sync_dir(&path).await,
                 Some(LeftBehind::InTheFile(inode)) => {
-                    fs.shared.lock().node_fs(fs.node).write_again(inode)?;
+                    let handle = {
+                        let mut st = fs.shared.lock();
+                        let disk = st.node_fs(fs.node);
+                        disk.write_again(inode)?;
+                        disk.handles.clone()
+                    };
                     let file = SimFile {
                         shared: fs.shared,
                         node: fs.node,
                         inode,
+                        _handle: handle,
                         readable: false,
                         writable: false,
                     };
@@ -856,6 +908,9 @@ pub struct SimFile {
     shared: Arc<Shared>,
     node: NodeId,
     inode: InodeId,
+    /// Counts this handle among the node's (`NodeFs::handles`) for as long as it is there.
+    // D-306
+    _handle: Arc<()>,
     readable: bool,
     writable: bool,
 }

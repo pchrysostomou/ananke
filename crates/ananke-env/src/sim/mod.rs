@@ -898,16 +898,23 @@ impl Sim {
     /// on it: [`take_disk`](Self::take_disk) is how to keep it. The next process finds what is on
     /// `disk`, under the paths that it had on the node where it was taken.
     ///
+    /// The process that runs finds it from its next operation on: a disk is mounted under a node
+    /// that waits for it. For that the disk that the node has must be like the empty directory of
+    /// such a mount: no file has a name on it, nothing waits for a sync, and no file is open. So
+    /// nothing of it can reach the new one.
+    ///
     /// It draws nothing. Recorded as `DiskPut`. What the scenario has set for the node stays.
     ///
     /// # Panics
     ///
-    /// As [`take_disk`](Self::take_disk) does: only a node that has lost its power takes one.
-    // D-305
+    /// If `node` was not added to this simulation, or if the last thing that happened to it is not
+    /// a [`crash`](Self::crash) and its disk has a file, a change that waits for a sync, or a file
+    /// that is still open. The text says which.
+    // D-305, D-306
     pub fn put_disk(&mut self, node: NodeId, disk: Disk) {
         let mut st = self.shared.lock();
         let files = disk.files();
-        st.node_without_power(node).put_disk(disk);
+        st.node_for_a_disk(node).put_disk(disk);
         st.record(Some(node), TraceEvent::DiskPut { node, files });
     }
 
