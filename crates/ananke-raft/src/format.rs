@@ -14,8 +14,9 @@
 //! file, never writes, removes, renames or syncs, and traces nothing. Its verdict
 //! is one of
 //!
-//! - [`Verdict::Recorded`] — a record naming [`STORE_FORMAT`]; `whole` is false
-//!   when one copy is damaged, which [`heal_format`] repairs in place;
+//! - [`Verdict::Recorded`] — a record naming [`STORE_FORMAT`] or
+//!   [`NUMBERED_FORMAT`]; `whole` is false when one copy is damaged, which
+//!   [`heal_format`] repairs in place;
 //! - [`Verdict::Fresh`] — no record and nothing else in the directory (or no
 //!   directory at all), which [`record_format`] turns into a recorded one;
 //! - [`Verdict::Damaged`] — a record that cannot be read beside other files:
@@ -71,8 +72,9 @@ pub const FORMAT_FILE: &str = "RAFT-FORMAT";
 // PROPOSED(D-060)
 pub const FORMAT_TMP: &str = "RAFT-FORMAT.tmp";
 
-/// The Raft store format this build reads and writes: the layout of RAFT.md §3
-/// as Stage A's item 6 leaves it.
+/// The format of a store without a number: the layout of RAFT.md §3 as Stage A's
+/// item 6 leaves it. This build reads it and [`NUMBERED_FORMAT`], and writes each
+/// for the stores that it is for.
 // D-059: a store in another format is refused at open, never migrated.
 pub const STORE_FORMAT: u64 = 2;
 
@@ -242,8 +244,8 @@ pub enum Verdict {
     /// No record and nothing else, or an unreadable record and nothing else: a
     /// directory with no state to lose, whose first write is its record.
     Fresh(FreshDir),
-    /// A record naming [`STORE_FORMAT`], with the length it was read at;
-    /// `whole` is false when one copy is damaged or the length is off.
+    /// A record naming [`STORE_FORMAT`] or [`NUMBERED_FORMAT`], with the length it
+    /// was read at; `whole` is false when one copy is damaged or the length is off.
     Recorded {
         /// The proof the directory's format is this build's.
         checked: FormatChecked,
@@ -292,7 +294,8 @@ pub struct FormatRefused {
     pub subject: Subject,
     /// What was found there.
     pub found: Found,
-    /// The format this build reads: [`STORE_FORMAT`].
+    /// The format this build names beside it: [`STORE_FORMAT`]. It reads
+    /// [`NUMBERED_FORMAT`] too.
     pub expected: u64,
 }
 

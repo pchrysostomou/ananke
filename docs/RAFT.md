@@ -1006,9 +1006,11 @@ in Stage A writes; a range may span tenants.
 **The format record.** Nothing in the engine says which layout a store directory
 holds, so the store records it in a file of its own, `RAFT-FORMAT`, beside the store
 marker: two checksummed copies of the format version in one block, 37 bytes each at
-offsets 0 and 37. Format 1 is ananke-raft 0.3.0's, which records none; format 2 is
-the layout above, the only one this build reads or writes. The name, the magic, the
-copy's shape and offsets are permanent, so any build can read any build's version.
+offsets 0 and 37. Format 1 is ananke-raft 0.3.0's, which records none. Format 2 is
+the layout above. Format 3 is the same layout in a store that has a number, and its
+marker names it (D-306). This build reads both, and writes 3 for a store with a
+number and 2 for every other. The name, the magic, the copy's shape and offsets are
+permanent, so any build can read any build's version.
 
 The record is read before anything writes: a directory holding a store's files and
 no record is ananke-raft 0.3.0's and is refused unread, with nothing written to it

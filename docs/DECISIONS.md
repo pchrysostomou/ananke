@@ -54353,10 +54353,10 @@ every byte changed; a joining node's engine cut at each operation of the disk; a
 a removal or a making; each row of the table; a member's disk that is away for one start, or mounted while the node
 waits; a re-seed that was cut off, among three nodes (runs 52711562388, 52720114463, 52735686717). Each plant is red at
 the assertion that is meant for it (runs 52709706459, 52711214168, 52711562388, 52720114463, 52735686717); the control
-of the first of these was red too, at a later assertion that was mended since. Release 0.4.0's own server, on a real
-directory that this code wrote, ends and changes no file; with the 2 in the record it marks the engine lost and builds
-another (run 52737836208, a trial that is not in the tree). No seed moves: the digests of the 185 families are as before
-(runs 52658294945, 52734249041). The new row of the nightly's table is weighed as D-206 says (run 52720614442).
+of the first of these was red too, at a later assertion that was mended since. The server of 0.4.0, at 40c1a003, on a
+real directory that this code wrote, ends and changes no file; with the 2 in the record it marks the engine lost and
+builds another (run 52737836208, a trial that is not in the tree). No seed moves: the digests of the 185 families are
+as before (runs 52658294945, 52734249041). The new row of the night's table has its weight from run 52720614442 (D-206).
 
 ---
 
