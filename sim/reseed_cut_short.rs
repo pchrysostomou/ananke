@@ -110,6 +110,9 @@ pub struct CutShort {
     /// Whether the directory that the re-seed was building was marked whole on the victim's
     /// disk when the crash had taken what it takes.
     pub whole: bool,
+    /// Whether that directory had a file in it by then.
+    // D-306
+    pub begun: bool,
     /// What the marker of that directory said then, if the crash fell into the writing of it:
     /// there, and neither whole nor lost ([`Marker::of`]). The re-seed did not finish then
     /// either, and the start that finds the directory alone names the marker and not
@@ -313,6 +316,8 @@ pub fn run_as(
     sim.crash(at);
     let marker = marker_on_disk(&sim, at, 1);
     let whole = marker == marked;
+    let first_reseed = generation_dir(Path::new(DIR), 1);
+    let begun = !sim.durable_names(at, &first_reseed).is_empty();
     let torn = match marker {
         Marker::Lost(why) => Some(why),
         Marker::Whole(_) | Marker::Absent | Marker::Later(_) => None,
@@ -345,6 +350,7 @@ pub fn run_as(
         crash,
         cleared,
         whole,
+        begun,
         torn,
         refused_again,
         restated,

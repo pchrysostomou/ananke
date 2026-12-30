@@ -97,7 +97,7 @@ struct Course {
     traced: Vec<String>,
     /// Why it gave up its engine, if it did.
     gave_up: Option<String>,
-    /// Whether it wrote the first state of its cluster.
+    /// Whether it recorded what the first state of its cluster created.
     founded: bool,
     held: Held,
     /// Whether it had restated all that it holds. What it still reads then is its lease.
@@ -445,7 +445,9 @@ fn an_error_of_the_disk_at_a_nodes_first_start_costs_the_start_and_the_next_foun
 /// A node that knows who it is had its first state before it was a member (ananke#43), so an engine that
 /// has none has lost it. Its start ends, says so, and writes none, however often it is tried. The node
 /// that does not know who it is founds on the same engine, as every node did before D-306, and on what
-/// that one has written both of them run with every range.
+/// that one has written both of them run with every range. The one that knows cannot tell whether a
+/// server ran there before, so it records again what the first state created, until a replica has done
+/// something.
 // D-306
 #[test]
 fn a_node_that_knows_who_it_is_founds_nothing_where_its_first_state_is_gone() {
@@ -464,12 +466,19 @@ fn a_node_that_knows_who_it_is_founds_nothing_where_its_first_state_is_gone() {
     assert_eq!((unknown.ended, unknown.founded), (None, true));
     let ranges: Vec<u64> = unknown.held.keys().copied().collect();
     assert_eq!(ranges, [0, 1, 2, 3]);
-    for identity in [who, None] {
+    for (identity, records) in [(who, true), (None, false)] {
         stop(&mut sim, node, false);
         let next = one_start_as(&mut sim, node, Variants::correct(), None, identity);
-        assert_eq!((next.ended, next.founded), (None, false), "{identity:?}");
+        assert_eq!((next.ended, next.founded), (None, records), "{identity:?}");
         assert_eq!(next.held, unknown.held, "{identity:?}");
     }
+    // Once it has a term it has done something, and its next start restates that alone.
+    sim.run_for(Duration::from_secs(2));
+    stop(&mut sim, node, false);
+    let later = one_start_as(&mut sim, node, Variants::correct(), None, who);
+    assert_eq!((later.ended, later.founded), (None, false));
+    let terms: Vec<Term> = later.held.values().map(|(term, ..)| *term).collect();
+    assert!(terms.iter().all(|term| *term > 0), "{terms:?}");
 }
 
 /// A record of a range that is none ends the start as an error of the disk does: with its reason in the

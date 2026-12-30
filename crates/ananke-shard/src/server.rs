@@ -6552,6 +6552,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         bootstrap_meta = Some(descriptors);
     }
     let bootstrapped_before = is_bootstrap && !bootstrapped_now;
+    // The first state of a node that knows who it is was on the disk before any server ran there, and
+    // nothing in the engine says whether one has since. So its start records what that state created for
+    // each replica that has done nothing yet, as a start that founds does. Said again after a restart it
+    // is the same record. Never said, the ranges would have no first descriptor in the trace.
+    // D-306
+    let made_before = (identity.is_some() && founded_with.is_some())
+        .then(|| initial_state(&bootstrap, &servers, &bootstrap_ranges, &hosted).1);
     // The same two facts read the other way: the node runs on an engine a re-seed
     // built, this start's or an earlier one's, so a replica it held before its loss is
     // one it cannot name, and every replica a placeholder's install creates here is
@@ -6618,7 +6625,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let recovered_quarantined = recovered.quarantined;
         // A re-seeded replica is not fresh: its `RangeCreated` is the install's, with
         // `cause: snapshot`, and not a bootstrap's (§8; Q15).
-        let fresh = !bootstrapped_before
+        // D-306: of a first state that was made before, what configuration places here and no more.
+        let made = made_before.is_some() && bootstrap_ranges.iter().any(|r| r.id == id_of);
+        let fresh = (!bootstrapped_before || made)
             && recovered.log.is_empty()
             && snapshot_record.is_none()
             && store.applied() == 0
@@ -6682,6 +6691,12 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 floor_term: 0,
                 incarnation: store.incarnation(),
             });
+            // D-306
+            if id_of == META_RANGE
+                && let Some(descriptors) = &made_before
+            {
+                bootstrap_meta = Some(descriptors.clone());
+            }
         }
         restate(
             &env,
