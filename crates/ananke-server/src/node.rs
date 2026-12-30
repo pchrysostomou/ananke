@@ -169,6 +169,13 @@ async fn node(env: RealEnv, path: &Path, file: NodeFile) -> Ended {
         (Began::Runs(_), _) => return (Exit::Other, "a node without a name is to run".to_owned()),
     };
     let was_member = stands(&found).is_some_and(|node| node.standing == Standing::Member);
+    if !was_member {
+        let cluster = node.cluster;
+        say(
+            Level::INFO,
+            &format!("node {id} is a member of cluster {cluster} from now on"),
+        );
+    }
     if let Err(ended) = weigh(&env, &file, !was_member).await {
         return ended;
     }

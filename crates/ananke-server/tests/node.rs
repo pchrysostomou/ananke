@@ -337,10 +337,13 @@ fn a_person_founds_a_cluster_with_one_command() {
         said.contains(&format!("cluster {cluster} is founded")),
         "{said}"
     );
-    for node in &nodes {
+    for (at, node) in nodes.iter().enumerate() {
         wait("a server at each node", || node.log().contains(OPENED));
-        let member = format!("cluster: {cluster},");
-        assert!(node.log().contains(&member), "{cluster}: {}", node.log());
+        let member = format!(
+            "node {} is a member of cluster {cluster} from now on",
+            at + 1
+        );
+        assert!(node.log().contains(&member), "{member}: {}", node.log());
     }
     let before = format!("was a member of cluster {cluster} already, and nothing was done");
     init_ends(&nodes[0], &patient, 0, &[&before]);
