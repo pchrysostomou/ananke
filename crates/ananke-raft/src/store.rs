@@ -639,6 +639,9 @@ pub enum MarkerVariant {
     /// Known-buggy: the sum behind the store's number is written and nobody compares it. A changed
     /// byte in the number makes the engine another store's.
     SumNotCompared,
+    /// The reader of release 0.4.0, which knows neither a number nor a later form: all but the
+    /// marker of a whole store without a number is a loss.
+    KnowsNoNumber,
 }
 
 impl MarkerVariant {
@@ -730,11 +733,15 @@ impl Marker {
         if bytes == MARKER_WHOLE {
             return Marker::Whole(None);
         }
-        if let Some(store) = named_store(bytes, variant) {
+        if variant != MarkerVariant::KnowsNoNumber
+            && let Some(store) = named_store(bytes, variant)
+        {
             return Marker::Whole(Some(store));
         }
-        if variant != MarkerVariant::LaterIsLost
-            && let Some(form) = bytes.strip_prefix(MARKER_LATER).and_then(form_number)
+        if !matches!(
+            variant,
+            MarkerVariant::LaterIsLost | MarkerVariant::KnowsNoNumber
+        ) && let Some(form) = bytes.strip_prefix(MARKER_LATER).and_then(form_number)
         {
             return Marker::Later(form);
         }
@@ -800,6 +807,16 @@ impl std::fmt::Display for LaterStore {
 }
 
 impl std::error::Error for LaterStore {}
+
+/// What release 0.4.0 asks of the marker before the engine opens ([`MarkerVariant::KnowsNoNumber`]).
+// D-306
+pub(crate) async fn refuse_as_release_040<E: Environment>(env: &E, dir: &Path) -> io::Result<()> {
+    let bytes = marker_bytes(env, dir).await?;
+    match Marker::of_under(bytes.as_deref(), MarkerVariant::KnowsNoNumber) {
+        Marker::Lost(reason) => Err(LostState::from_mark(reason).into_io()),
+        _ => Ok(()),
+    }
+}
 
 /// The check before the engine opens: a directory whose store marker
 /// ([`STORE_MARKER`]) says the store lost state is refused, whatever is on disk

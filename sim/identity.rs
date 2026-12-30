@@ -69,8 +69,10 @@ fn disk<E: Environment>(env: E, config: &ServerConfig, variant: Variant) -> Disk
 pub async fn found<E: Environment>(env: E, config: &ServerConfig) -> io::Result<()> {
     let node = member(config);
     let disk = disk(env, config, Variant::Correct);
-    disk.make_engine(node.store).await?;
-    let written = disk.write(None, &node).await;
+    let written = match disk.make_engine(None, node.store).await {
+        Ok(()) => disk.write(None, &node).await,
+        Err(why) => Err(why),
+    };
     written.map_err(|why| io::Error::other(format!("{why:?}")))
 }
 

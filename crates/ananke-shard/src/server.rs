@@ -58,6 +58,7 @@ use ananke_env::{
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{RaftConfig, Role, SnapshotAction, Variant, Variants};
+use ananke_raft::format::{Verdict, check_format, record_numbered_format};
 use ananke_raft::message::NO_STORE;
 use ananke_raft::node::{Start, StartOrder, start_store};
 use ananke_raft::queue::Queue;
@@ -7192,6 +7193,13 @@ async fn reseed<E: Environment>(
         dir: fresh_dir,
         ..refused.clone()
     };
+    // D-306: the engine of a store with a number says so in its format's record, before anything
+    // else is there. So an older version refuses it and does not take its marker for a loss.
+    if store.is_some()
+        && let Verdict::Fresh(dir) = check_format(env, &fresh.dir).await?
+    {
+        record_numbered_format(env, dir).await?;
+    }
     // The fresh engine is opened through the first range's store, or, on a node that
     // hosts none, through its anchor (`ANCHOR_GROUP`), as the start opens it.
     // D-109

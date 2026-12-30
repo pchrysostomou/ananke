@@ -87,7 +87,7 @@ fn member(seed: u64) -> (Sim, NodeId) {
     let node = sim.add_node();
     on(&mut sim, node, |env| async move {
         let disk = disk(&env, Variant::Correct);
-        disk.make_engine(STORE).await.unwrap();
+        disk.make_engine(None, STORE).await.unwrap();
         let mut member = joining(STORE);
         member.standing = Standing::Member;
         disk.write(None, &member).await.unwrap();
@@ -170,8 +170,16 @@ fn an_engine_that_was_cut_at_any_step_is_made_anew_by_the_next_start() {
         for power in [true, false] {
             for variant in [Variant::Correct, Variant::CutEngineIsForeign] {
                 let (mut sim, node) = machine(306 + skip);
-                start(&mut sim, node, Variant::Correct, Some(skip));
-                ended |= sim.env(node).fs().refused().is_none();
+                let first = start(&mut sim, node, Variant::Correct, Some(skip));
+                // An error of the system is the reason that the node gives, whatever it was doing.
+                let refused = sim.env(node).fs().refused();
+                let says = matches!(first, Some(Began::Ends(End::Disk(_))));
+                assert_eq!(
+                    says,
+                    refused.is_some(),
+                    "operation {skip}, {refused:?}: {first:?}"
+                );
+                ended |= refused.is_none();
                 cut(&mut sim, node, power);
                 let next = start(&mut sim, node, variant, None);
                 if variant == Variant::Correct {
@@ -397,5 +405,71 @@ fn a_disk_that_is_mounted_while_the_node_waits_is_found_within_a_minute() {
             let next = start(&mut sim, node, variant, None);
             assert_eq!(next, Some(Began::Runs(Some(STORE))));
         }
+    }
+}
+
+/// Every file of the engine's directory with its bytes.
+async fn files(env: &SimEnv) -> Vec<(PathBuf, Bytes)> {
+    let mut files = Vec::new();
+    for name in env.fs().read_dir(Path::new(ENGINE)).await.unwrap() {
+        let path = Path::new(ENGINE).join(&name);
+        let file = env.fs().open(&path, OpenOptions::new().read(true)).await;
+        let file = file.unwrap();
+        let size = usize::try_from(file.size().await.unwrap()).unwrap();
+        files.push((name, file.read_at(0, size).await.unwrap()));
+    }
+    files
+}
+
+/// Another store's whole engine took the place of the node's own after the look of its start, and
+/// `NODE` is still its own. The engine is neither emptied nor written to.
+#[test]
+fn an_engine_that_took_the_place_since_the_look_is_left_alone() {
+    for action in [Action::RemoveEngine(STORE), Action::MakeEngine(STORE)] {
+        for variant in [Variant::Correct, Variant::RemovesByPath] {
+            let (mut sim, node) = machine(30_604);
+            let does = action.clone();
+            let (failed, same) = on(&mut sim, node, move |env| async move {
+                let mine = joining(STORE);
+                let theirs = disk(&env, Variant::Correct);
+                theirs.make_engine(Some(&mine), OTHER).await.unwrap();
+                let before = files(&env).await;
+                let next = disk(&env, variant).perform(Some(mine), vec![does]).await;
+                let failed = matches!(next, Next::Event(Event::Failed(Failure::NotMine)));
+                (failed, before == files(&env).await)
+            });
+            let right = variant == Variant::Correct;
+            assert_eq!((failed, same), (right, right), "{action:?}, {variant:?}");
+        }
+    }
+}
+
+/// Release 0.4.0 reads the format's record before it goes by the marker. It refuses a store with a
+/// number and touches nothing. With the record of a store without one it takes the healthy engine
+/// for a lost one.
+#[test]
+fn release_0_4_0_refuses_a_store_with_a_number_and_touches_nothing() {
+    use ananke_raft::format::{FORMAT_FILE, FormatRefused, Found, STORE_FORMAT, encode_record};
+    use ananke_raft::node::{Start, StartOrder, start_store};
+    use ananke_raft::store::KeyPrefix;
+    for old_record in [false, true] {
+        let (mut sim, node) = member(30_605);
+        let (found, lost, same) = on(&mut sim, node, move |env| async move {
+            if old_record {
+                put(&env, FORMAT_FILE, encode_record(STORE_FORMAT).to_vec()).await;
+            }
+            let before = files(&env).await;
+            let engine = EngineConfig::new(PathBuf::from(ENGINE));
+            let (prefix, order) = (KeyPrefix::group(0), StartOrder::AsRelease040);
+            let started = start_store(&env, 3, &engine, Default::default(), &prefix, order).await;
+            let found = match &started {
+                Start::Failed(error) => FormatRefused::from_io(error).map(|refused| refused.found),
+                _ => None,
+            };
+            let lost = matches!(started, Start::Refused(_));
+            (found, lost, before == files(&env).await)
+        });
+        let refused = (!old_record).then_some(Found::Recorded(NUMBERED_FORMAT));
+        assert_eq!((found, lost, same), (refused, old_record, true));
     }
 }

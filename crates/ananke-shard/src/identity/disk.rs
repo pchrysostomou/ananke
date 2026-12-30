@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ananke_env::{Clock, Environment, File, FileSystem, OpenOptions, TraceEvent};
-use ananke_raft::format::{Verdict, check_format, record_format};
+use ananke_raft::format::{NUMBERED_FORMAT, Verdict, check_format, record_numbered_format};
 use ananke_raft::store::{Marker, before_the_engine, mark_store, mark_store_joining, marker_bytes};
 use ananke_storage::{Engine, EngineConfig, WriteBatch};
 use bytes::Bytes;
@@ -98,7 +98,7 @@ impl<E: Environment> Disk<E> {
                     written
                 }
                 Action::RemoveEngine(store) => self.remove_engine(last.as_ref(), store).await,
-                Action::MakeEngine(store) => self.make_engine(store).await.map_err(failure),
+                Action::MakeEngine(store) => self.make_engine(last.as_ref(), store).await,
             };
             if let Err(failure) = done {
                 return Next::Event(Event::Failed(failure));
@@ -236,16 +236,23 @@ impl<E: Environment> Disk<E> {
         fs.sync_dir(data).await
     }
 
+    /// What stands under the engine's name now, at a node whose `NODE` is still the one of `last`. A
+    /// disk can have been mounted since the start's look, over the directory or the engine's own.
+    async fn there_now(&self, last: Option<&NodeFile>) -> Result<EngineSays, Failure> {
+        self.still_mine(last).await?;
+        // An error of the system is one, and says nothing of whose disk it is.
+        match self.found().await.map_err(failure)? {
+            Found::There { engine, .. } => Ok(engine),
+            _ => Err(Failure::NotMine),
+        }
+    }
+
     /// Takes everything out of the engine that the node of `last` began to make for `store`. The
     /// marker goes behind all the rest, and says until then whose engine it is and that nobody
     /// may open it. So a crash anywhere leaves an engine that the next start knows for its own.
     pub async fn remove_engine(&self, last: Option<&NodeFile>, store: u64) -> Result<(), Failure> {
         if self.variant != Variant::RemovesByPath {
-            self.still_mine(last).await?;
-            let Found::There { engine, .. } = self.look().await else {
-                return Err(Failure::NotMine);
-            };
-            match engine.own(store, self.variant) {
+            match self.there_now(last).await?.own(store, self.variant) {
                 Own::None => return Ok(()),
                 Own::Cut | Own::Whole => {}
                 Own::Foreign => return Err(Failure::NotMine),
@@ -271,21 +278,29 @@ impl<E: Environment> Disk<E> {
         fs.sync_dir(dir).await
     }
 
-    /// Makes the engine of `store` in a directory that is not there or empty: the format's record,
-    /// the mark that it is being made, what it begins with, and last the whole mark.
-    ///
-    /// # Errors
-    ///
-    /// The filesystem's and the engine's.
-    pub async fn make_engine(&self, store: u64) -> io::Result<()> {
+    /// Makes the engine of `store` for the node of `last`, where none is or a bare one of its own:
+    /// the format's record, the mark that it is being made, what it begins with, and last the whole
+    /// mark. It looks whose engine is there directly before the first of these.
+    pub async fn make_engine(&self, last: Option<&NodeFile>, store: u64) -> Result<(), Failure> {
+        if self.variant != Variant::RemovesByPath {
+            let there = self.there_now(last).await?;
+            let bare = there.first.as_ref().is_none_or(|engine| engine.bare);
+            if !bare || !matches!(there.own(store, self.variant), Own::None | Own::Cut) {
+                return Err(Failure::NotMine);
+            }
+        }
+        self.make(store).await.map_err(failure)
+    }
+
+    async fn make(&self, store: u64) -> io::Result<()> {
         let (env, dir) = (&self.env, &self.engine.dir);
         match check_format(env, dir).await? {
-            Verdict::Fresh(fresh) => {
-                record_format(env, fresh).await?;
-            }
-            Verdict::Recorded { .. } => {}
-            Verdict::Damaged => {
-                return Err(io::Error::other("the engine's format cannot be read"));
+            Verdict::Fresh(fresh) => record_numbered_format(env, fresh).await?,
+            Verdict::Recorded { checked, .. } if checked.version() == NUMBERED_FORMAT => {}
+            Verdict::Recorded { .. } | Verdict::Damaged => {
+                return Err(io::Error::other(
+                    "the engine's format is not that of a store with a number",
+                ));
             }
         }
         mark_store_joining(env, dir, store).await?;
