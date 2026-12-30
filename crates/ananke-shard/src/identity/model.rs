@@ -67,6 +67,8 @@ struct Scene {
     swaps: &'static [(usize, usize)],
     /// Whether a person corrects `[cluster]`, in one file after another.
     corrects: bool,
+    /// Which three it names then. A machine of none of the first three nodes has it from the start.
+    other: [u64; 3],
     variant: Variant,
     /// Whether an order can give up any cluster whose list somebody has, also one whose first node
     /// lives: then a person's word is wrong.
@@ -125,10 +127,24 @@ fn plain(mut node: NodeFile) -> NodeFile {
     node
 }
 
+const THREE: [u64; 3] = [1, 2, 3];
+
+impl Scene {
+    /// The three that the `[cluster]` of `machine` names.
+    fn three(&self, machine: &Machine) -> [u64; 3] {
+        if machine.is.1 == 1 { THREE } else { self.other }
+    }
+
+    /// Whether `machine` is the first of them.
+    fn first(&self, machine: &Machine) -> bool {
+        self.three(machine).iter().min() == Some(&machine.is.0)
+    }
+}
+
 impl World {
     fn new(scene: &Scene) -> Self {
         let blank = |node: &u64| Machine {
-            is: (*node, 1),
+            is: (*node, if THREE.contains(node) { 1 } else { 2 }),
             ..BLANK
         };
         let mut world = Self {
@@ -174,7 +190,7 @@ impl World {
         let is = Configured {
             node: machine.is.0,
             founding: machine.is.1,
-            three: [1, 2, 3],
+            three: scene.three(machine),
         };
         let mut world = self.clone();
         world.machines[at].up = Some(State::new(is, 1, scene.variant));
@@ -303,7 +319,8 @@ impl World {
                 continue;
             }
             let mine = store(at, machine.drawn);
-            let ordered = machine.is.0 == 1 && scene.spare != Some(at);
+            let first = scene.first(machine);
+            let ordered = first && scene.spare != Some(at);
             if ordered && machine.orders < scene.orders {
                 let mut world = self.clone();
                 world.machines[at].orders += 1;
@@ -325,7 +342,7 @@ impl World {
                             ..here.clone()
                         },
                     );
-                    let fresh = if machine.is.0 == 1 { mine + 1 } else { mine };
+                    let fresh = if first { mine + 1 } else { mine };
                     let event = Event::Packet(format!("machine {from}"), here, fresh);
                     worlds.extend(self.steps(scene, at, event));
                 }
@@ -339,7 +356,10 @@ impl World {
     fn files(&self, scene: &Scene) -> Vec<World> {
         let mut worlds = Vec::new();
         let runs = |at: usize| self.machines[at].ended.is_none();
-        let wrong = |at: &usize| scene.corrects && self.machines[*at].is.1 == 1 && runs(*at);
+        let wrong = |at: &usize| {
+            let (node, cluster) = self.machines[*at].is;
+            scene.corrects && cluster == 1 && scene.other.contains(&node) && runs(*at)
+        };
         for at in (0..self.machines.len()).filter(wrong) {
             let mut world = self.clone();
             world.machines[at].is.1 = 2;
@@ -467,7 +487,7 @@ impl World {
             }
         }
         let mut tried = vec![world.clone()];
-        let firsts = (0..scene.nodes.len()).filter(|at| self.machines[*at].is.0 == 1);
+        let firsts = (0..scene.nodes.len()).filter(|at| scene.first(&self.machines[*at]));
         for at in firsts.filter(|_| help != Help::Nobody) {
             let mine = store(at, world.machines[at].drawn);
             for give_up in world.words(help == Help::GiveUp) {
@@ -546,6 +566,7 @@ fn scene(nodes: &'static [u64], orders: u8, draws: u64, wipes: u8, variant: Vari
         wipes,
         swaps: &[],
         corrects: false,
+        other: THREE,
         variant,
         gives_up: false,
         old: true,
@@ -628,6 +649,21 @@ fn a_changed_file_moves_no_member_and_stops_no_founding() {
         assert_eq!(wrong, (None, 0, 0), "{seen:?}");
         assert!(seen.worlds > least, "{seen:?}");
     }
+}
+
+/// The `[cluster]` that a person writes names another three: nodes 2 and 3 are to found one with node 4.
+/// Where one of them has the list of the older cluster, it stays there.
+#[test]
+fn another_three_take_no_disk_from_a_cluster_that_has_a_member() {
+    let scene = Scene {
+        corrects: true,
+        other: [2, 3, 4],
+        ..scene(&[1, 2, 3, 4], 1, 2, 0, Variant::Correct)
+    };
+    let seen = explore(scene, None);
+    println!("another three: {seen:?}");
+    assert_eq!((seen.fault, seen.left), (None, 0));
+    assert!(seen.worlds > 10_000, "{seen:?}");
 }
 
 /// Once the first node has written the list, the founding ends without another word, whatever process

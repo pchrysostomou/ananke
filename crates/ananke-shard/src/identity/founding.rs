@@ -132,8 +132,13 @@ impl State {
         three.filter(|node| *node != self.is.node)
     }
 
-    /// The list in `node`.
+    /// The list in `node`. Another `[cluster]` can name another three, so there the list says itself which
+    /// they are: a node that waits knows three nodes only by a list.
     pub(super) fn list(&self, node: &NodeFile) -> Option<List> {
+        if !self.is_of(node) {
+            let known = node.peers.iter().map(|(id, peer)| (*id, peer.store));
+            return Some(known.collect()).filter(|known: &List| known.len() == 3);
+        }
         let of = |id: u64| node.peers.get(&id).map(|peer| (id, peer.store));
         self.is.three.into_iter().map(of).collect()
     }
@@ -317,12 +322,13 @@ impl State {
         let heard = std::mem::take(&mut self.heard);
         let mut gave_up = self.node.as_ref().map_or(Vec::new(), |n| n.gave_up.clone());
         gave_up.extend(give_up.filter(|cluster| !gave_up.contains(cluster)));
-        let listed = self.node.as_ref().filter(|node| self.list(node).is_some());
+        let node = self.node.as_ref();
+        let node = node.filter(|node| !gave_up.contains(&node.cluster));
         let mut held = None;
-        if let Some(node) = listed.filter(|node| !gave_up.contains(&node.cluster)) {
-            // It gives up what this disk drew, also where a crash has left no engine beside that list: the
-            // others can have it by then. The list on the disk of another node is another first's.
-            if node.node == self.is.node {
+        if let Some((node, list)) = node.and_then(|node| Some((node, self.list(node)?))) {
+            // It gives up what this disk drew, as the first node of that list. It does so also where a crash
+            // has left no engine beside it: the others can have it by then. Any other list is another first's.
+            if list.keys().next() == Some(&node.node) {
                 gave_up.push(node.cluster);
             } else if self.bound(node).is_some() {
                 held = Some(Told::Held(self.is.node, node.cluster));

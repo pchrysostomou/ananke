@@ -489,7 +489,12 @@ fn a_node_on_the_disk_of_another_one_writes_nothing() {
 #[test]
 fn a_list_binds_on_the_disk_of_another_node_too() {
     let corrected = Configured { founding: 5, ..IS };
-    for (is, began) in [(corrected, 3), (IS, 2)] {
+    // The three of the file can be others too by now.
+    let moved = Configured {
+        three: [3, 4, 5],
+        ..corrected
+    };
+    for (is, began) in [(corrected, 3), (moved, 3), (IS, 2)] {
         let stands = |listed, engine| waiting(is, joined(began, listed), engine).here(0);
         let blank = Here {
             store: 0,
@@ -566,8 +571,8 @@ fn a_refused_order_leaves_the_older_founding_as_it_was() {
 // D-309
 #[test]
 fn an_order_gives_up_what_this_disk_drew_and_nothing_else() {
-    let orders = |began: NodeFile, engine, give_up| {
-        let mut state = waiting(FIRST, began, engine);
+    let orders = |is: Configured, began: NodeFile, engine, give_up| {
+        let mut state = waiting(is, began, engine);
         let asked = Asked {
             order: Order::Init,
             give_up,
@@ -575,37 +580,56 @@ fn an_order_gives_up_what_this_disk_drew_and_nothing_else() {
         assert_eq!(state.step(Event::Order(asked, 40)), NOTHING);
         state.step(Event::Second(8));
         let blank = |id| Here {
+            node: id,
             store: 0,
             cluster: 0,
-            ..says(id, false)
+            founding: is.founding,
+            ..says(1, false)
         };
-        assert_eq!(state.step(answer(blank(2))), NOTHING);
-        let does = state.step(answer(blank(3)));
+        assert_eq!(state.step(answer(blank(is.three[1]))), NOTHING);
+        let does = state.step(answer(blank(is.three[2])));
         if matches!(does[..], [Action::Tell(_)]) {
             assert_eq!(state.step(Event::Second(8)), NOTHING);
         }
         does
     };
     let of = |node: u64| whole(list()[&node]);
-    let refused = orders(joined(2, true), of(2), None);
+    let refused = orders(FIRST, joined(2, true), of(2), None);
     assert_eq!(refused, [Action::Tell(Told::Held(1, CLUSTER))]);
+    // Node 2 has the list of node 1, and is the first of another three by now.
+    let moved = |node| Configured {
+        node,
+        founding: 5,
+        three: [node, 4, 5],
+    };
+    let refused = orders(moved(2), joined(2, true), of(2), None);
+    assert_eq!(refused, [Action::Tell(Told::Held(2, CLUSTER))]);
     // The others can have a list whose engine first has removed, and then a crash came.
     let older = NodeFile {
         founding: 5,
         ..joined(1, true)
     };
-    for (began, engine, give_up, gave_up) in [
-        (joined(2, true), of(2), Some(CLUSTER), &[CLUSTER][..]),
-        (joined(1, true), of(1), None, &[CLUSTER]),
-        (older.clone(), of(1), None, &[CLUSTER]),
-        (older, EngineSays::default(), None, &[CLUSTER]),
-        (joined(2, true), EngineSays::default(), None, &[]),
-        (joined(1, false), EngineSays::default(), None, &[]),
+    let (none, given) = (EngineSays::default, Some(CLUSTER));
+    for (is, began, engine, give_up, gave_up) in [
+        (FIRST, joined(2, true), of(2), given, &[CLUSTER][..]),
+        (FIRST, joined(1, true), of(1), None, &[CLUSTER]),
+        (FIRST, older.clone(), of(1), None, &[CLUSTER]),
+        (FIRST, older, none(), None, &[CLUSTER]),
+        (FIRST, joined(2, true), none(), None, &[]),
+        (FIRST, joined(1, false), none(), None, &[]),
+        (moved(1), joined(1, true), of(1), None, &[CLUSTER]),
+        (moved(1), joined(1, true), none(), None, &[CLUSTER]),
+        (moved(2), joined(2, true), of(2), given, &[CLUSTER]),
+        (moved(2), joined(2, true), none(), None, &[]),
     ] {
-        let does = orders(began, engine, give_up);
+        let does = orders(is, began, engine, give_up);
         let [Action::RemoveEngine(_), Action::Write(node), ..] = &does[..] else {
             panic!("{does:?}");
         };
-        assert_eq!((node.node, &node.gave_up[..]), (1, gave_up), "{does:?}");
+        assert_eq!(
+            (node.node, &node.gave_up[..]),
+            (is.node, gave_up),
+            "{does:?}"
+        );
     }
 }

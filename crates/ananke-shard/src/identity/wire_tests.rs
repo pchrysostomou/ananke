@@ -53,13 +53,13 @@ fn place(id: u8) -> SocketAddr {
 }
 
 /// Node 1, which knows the stores of all three and whose engine is whole or not, says to place 9 who it is.
-/// Then it hears what comes.
-async fn waits<E: Environment>(env: E, whole: bool) {
+/// Its file names `three` by now. Then it hears what comes.
+async fn waits<E: Environment>(env: E, whole: bool, three: [u64; 3]) {
     let mut node = Wire::<E>::blank(1, 9);
     (node.cluster, node.store) = (50, 101);
     let is = Identity {
         node,
-        three: [1, 2, 3],
+        three,
         places: BTreeMap::from([(1, place(1)), (2, place(2)), (3, place(3))]),
         listen: place(1),
         rules: Variant::Correct,
@@ -117,12 +117,12 @@ async fn asks<E: Environment>(env: E, heard: Arc<Mutex<Vec<(Kind, Bytes)>>>) {
     }
 }
 
-fn heard(whole: bool) -> Vec<(Kind, Bytes)> {
+fn heard(whole: bool, three: [u64; 3]) -> Vec<(Kind, Bytes)> {
     let mut sim = Sim::new(SimConfig::new(1));
     let (nine, one) = (sim.add_node(), sim.add_node());
     let heard = Arc::new(Mutex::new(Vec::new()));
     let (first, client) = (sim.env(one), sim.env(nine));
-    first.clone().spawn("one", waits(first, whole));
+    first.clone().spawn("one", waits(first, whole, three));
     client.clone().spawn("nine", asks(client, heard.clone()));
     sim.run_for(Duration::from_secs(3));
     heard.lock().expect("no panic").clone()
@@ -130,19 +130,27 @@ fn heard(whole: bool) -> Vec<(Kind, Bytes)> {
 
 #[test]
 fn a_list_is_shown_only_where_the_engine_is_whole() {
-    let stores = |whole| {
-        let all = heard(whole);
+    let stores = |whole, three| {
+        let all = heard(whole, three);
         let here = all.iter().find(|(kind, _)| *kind == Kind::Here);
         let here = head::Here::decode(&here.expect("a Here").1).expect("whole");
-        here.list.map(|one| one.store)
+        here.list.map(|one| (one.node, one.store))
     };
-    assert_eq!(stores(true), [101, 102, 103], "with a whole engine");
-    assert_eq!(stores(false), [101, 0, 0], "a list without a whole engine");
+    let list = [(1, 101), (2, 102), (3, 103)];
+    assert_eq!(stores(true, [1, 2, 3]), list, "with a whole engine");
+    let own = [(1, 101), (2, 0), (3, 0)];
+    assert_eq!(
+        stores(false, [1, 2, 3]),
+        own,
+        "a list without a whole engine"
+    );
+    let corrected = stores(true, [1, 4, 5]);
+    assert_eq!(corrected, list, "the file has another three by now");
 }
 
 #[test]
 fn a_client_at_a_node_that_waits_is_told_that_nothing_was_done() {
-    let all = heard(true);
+    let all = heard(true, [1, 2, 3]);
     let answer = all.iter().find(|(kind, _)| *kind == Kind::Carried);
     let (_, body) = answer.expect("the client hears nothing");
     let answer = RangedResponse::decode(body.clone()).expect("an answer");

@@ -259,7 +259,12 @@ impl<'a, E: Environment> Wire<'a, E> {
 
     fn here(&self, question: u64, here: &Here) -> head::Here {
         let whole = here.list.as_ref().filter(|_| here.has);
-        let list = self.is.three.map(|id| {
+        // The list can be that of another `[cluster]`, with another three than the file has now.
+        let mut three = self.is.three;
+        for (id, listed) in three.iter_mut().zip(whole.into_iter().flat_map(List::keys)) {
+            *id = *listed;
+        }
+        let list = three.map(|id| {
             let store = match whole {
                 Some(list) => list.get(&id).copied().unwrap_or(0),
                 None if id == here.node => here.store,
