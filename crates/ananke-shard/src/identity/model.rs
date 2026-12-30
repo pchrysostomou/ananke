@@ -427,3 +427,98 @@ fn each_rule_of_the_founding_is_needed() {
         assert_eq!(fault, Some(why), "{variant:?}");
     }
 }
+
+/// What the model leaves out: an answer counts only for the open question, nothing is said of a write
+/// before it has ended, and "I have the list" counts only for the list that the hearer has.
+#[test]
+fn an_answer_counts_for_the_open_question_and_a_list_once_it_is_on_the_disk() {
+    let waits = |node| {
+        let is = Configured {
+            node,
+            founding: 1,
+            three: [1, 2, 3],
+        };
+        let mut state = State::new(is, 1, Variant::Correct);
+        let (node, engine) = (NodeSays::Missing, EngineSays::default());
+        state.step(Event::Found(Found::There { node, engine }));
+        state
+    };
+    let quiet: [Action; 0] = [];
+    let mut first = waits(1);
+    let mut second = waits(2);
+    let hear = |state: &mut State, question, here: Here| {
+        let packet = Packet::Here(question, here);
+        state.step(Event::Packet("there".to_owned(), packet, 40 + question))
+    };
+    let order = Asked {
+        order: Order::Init,
+        give_up: None,
+    };
+    assert_eq!(first.step(Event::Order(order, 11)), quiet);
+    assert_eq!(first.step(Event::Second(7)).len(), 2);
+    assert_eq!(hear(&mut first, 7, second.here(0)), quiet);
+    // The third one's answer to a question that is not open.
+    assert_eq!(hear(&mut first, 8, waits(3).here(0)), quiet);
+    assert_ne!(hear(&mut first, 7, waits(3).here(0)), quiet);
+    assert_eq!(first.here(0).cluster, 0, "not on the disk yet");
+    first.step(Event::Done);
+    let begun = first.here(0);
+    assert_eq!((begun.cluster, begun.store, &begun.list), (47, 11, &None));
+
+    second.step(Event::Packet("there".to_owned(), Packet::Found, 9));
+    assert_ne!(hear(&mut second, 9, begun.clone()), quiet);
+    second.step(Event::Done);
+    let (mine, list) = (second.here(0).store, |third| {
+        List::from([(1, 11), (2, 49), (3, third)])
+    });
+    let told = |third| Here {
+        list: Some(list(third)),
+        has: true,
+        ..begun.clone()
+    };
+    assert_eq!(mine, 49);
+    second.step(Event::Second(9));
+    assert_eq!(hear(&mut second, 5, told(30)), quiet);
+    let actions = hear(&mut second, 9, told(30));
+    assert!(matches!(
+        actions[..],
+        [Action::MakeEngine(49), Action::Write(_)]
+    ));
+    assert!(!second.here(0).has && second.here(0).list.is_none());
+    second.step(Event::Done);
+    assert!(second.here(0).has);
+    // A member with another list founds nothing here, and one with this list does.
+    let member = |third| Here {
+        member: true,
+        ..told(third)
+    };
+    second.step(Event::Second(9));
+    assert_eq!(hear(&mut second, 9, member(31)), quiet);
+    assert!(matches!(
+        hear(&mut second, 9, member(30))[..],
+        [Action::Write(_), Action::Run(Some(_))]
+    ));
+
+    // The first of them compares the list of both others with its own.
+    let of = |node, store, third| Here {
+        node,
+        store,
+        ..told(third)
+    };
+    let both = |state: &mut State, list| {
+        state.step(Event::Second(7));
+        hear(state, 7, of(2, 49, 30));
+        hear(state, 7, of(3, 30, list))
+    };
+    assert!(matches!(
+        both(&mut first, 30)[..],
+        [Action::Write(_), Action::MakeEngine(11)]
+    ));
+    assert!(!first.here(0).has && first.here(0).list.is_none());
+    first.step(Event::Done);
+    assert_eq!(both(&mut first, 31), quiet);
+    assert!(matches!(
+        both(&mut first, 30)[..],
+        [Action::Write(_), Action::Run(Some(_))]
+    ));
+}
