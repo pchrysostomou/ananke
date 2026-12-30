@@ -73,7 +73,7 @@ pub enum Mishap {
     DiskLost,
     /// The same at the first member, once its person has heard that it is one and before another node has.
     MemberLost,
-    /// The same directly behind the first member's write, with its words still on their way.
+    /// The same within 20 ms of the first member's write, with its words still on their way.
     LostAtMember,
     /// As [`Mishap::DiskLost`], and each person gives up whatever founding a node names, also one whose first
     /// node lives.
@@ -563,6 +563,9 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
                 _ => false,
             };
             which = until(&mut sim, &machines, it).unwrap_or(which);
+            if mishap == Mishap::LostAtMember {
+                sim.run_for(Duration::from_micros(draw.below(20_000)));
+            }
             if mishap == Mishap::MemberLost {
                 let member = machines[which].node;
                 let others = machines.iter().map(|m| m.node);
