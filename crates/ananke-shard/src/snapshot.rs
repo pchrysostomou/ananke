@@ -1896,7 +1896,7 @@ mod tests {
         // an oversized chunk of length 0 would name the wrong thing entirely.
         let mut task = correct();
         task.stream(R1, S2, AT);
-        let _ = task.route(R1, S2, &[]);
+        let _ = task.route(R1, S2, &[], MAX_FRAME_LEN);
     }
 
     #[test]
@@ -1906,7 +1906,7 @@ mod tests {
         // stream, and a frame built for a follower nothing is being streamed to is the
         // two halves having come apart.
         let mut task = correct();
-        let _ = task.route(R1, S2, &[7u8; 64]);
+        let _ = task.route(R1, S2, &[7u8; 64], MAX_FRAME_LEN);
     }
 
     #[test]

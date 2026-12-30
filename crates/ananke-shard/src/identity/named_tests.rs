@@ -196,24 +196,24 @@ fn a_member_says_who_it_is() {
 #[test]
 fn a_joining_node_takes_the_identitys_own_packets_alone() {
     let joins = |rules| is(Standing::Joining(super::super::Order::Init), rules);
-    let judge = |rules, head, body| judged(joins(rules), place(9), head, body);
+    let judge = |rules, head, body: Bytes| judged(joins(rules), place(9), head, &body);
     let right = Variant::Correct;
-    let carried = judge(right, from(2, Kind::Carried, 101), &Bytes::new());
+    let carried = judge(right, from(2, Kind::Carried, 101), Bytes::new());
     assert_eq!(carried, Verdict::Drop(Why::NoMember), "a node's packet");
-    let asked = judge(right, client(0), &request(7));
+    let asked = judge(right, client(0), request(7));
     assert_eq!(
         asked,
         refused(SplitRefusal::NoMemberYet),
         "a client's request"
     );
-    let broken = judge(Variant::JoiningTakesClients, client(0), &request(7));
+    let broken = judge(Variant::JoiningTakesClients, client(0), request(7));
     assert_eq!(broken, Verdict::Take(place(9)), "the broken node takes it");
     for kind in [Kind::Here, Kind::Found] {
         let head = Head {
             cluster: 51,
             ..from(2, kind, 101)
         };
-        let taken = judge(right, head, &Bytes::new());
+        let taken = judge(right, head, Bytes::new());
         assert_eq!(
             taken,
             Verdict::Take(place(9)),
