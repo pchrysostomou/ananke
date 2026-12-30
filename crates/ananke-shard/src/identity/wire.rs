@@ -1,0 +1,303 @@
+//! What a node that waits hears and says ([`Wire`]): the founding's packets behind the head of
+//! [`super::head`], an operator's orders, and the seconds between them (ananke#43).
+//!
+//! | Kind | Its body, little-endian |
+//! |---|---|
+//! | `Ask`, `Here`, `Found` | as in [`super::head`] |
+//! | `Order` | the order (1), and the founding that it gives up (8) or 0 |
+//! | `Told` | what the order comes to (1), and two numbers (8 each) that say more, or 0 |
+//!
+//! A node shows its list only where its engine is whole too, so whoever hears a list hears that the node
+//! *has* it. Bytes behind a body are ignored, and so is an order that this version does not know.
+// D-309
+
+use std::net::SocketAddr;
+use std::pin::pin;
+use std::time::Duration;
+
+use ananke_env::{Clock, Either, Environment, Instant, Rng, TraceEvent, race};
+use bytes::{BufMut, Bytes, BytesMut};
+
+use super::founding::{Asked, Here, List, Packet, To, Told};
+use super::head::{self, Is, Kind, Listed, ask, asked};
+use super::named::Taken;
+use super::step::Event;
+use super::{Identity, Named, NodeFile, Order, Standing};
+
+/// How often a node that has something to found asks the others.
+const SECOND: Duration = Duration::from_secs(1);
+
+const ORDERS: [Order; 4] = [Order::Init, Order::Replace, Order::Restore, Order::Add];
+
+fn two(what: u8, one: u64, other: u64) -> Bytes {
+    let mut out = BytesMut::with_capacity(17);
+    out.put_u8(what);
+    out.put_u64_le(one);
+    out.put_u64_le(other);
+    out.freeze()
+}
+
+fn number(body: &[u8], at: usize) -> Option<u64> {
+    let bytes = body.get(at..at + 8)?;
+    bytes.try_into().ok().map(u64::from_le_bytes)
+}
+
+impl Asked {
+    /// The body of an `Order`.
+    #[must_use]
+    pub fn encode(&self) -> Bytes {
+        let order = ORDERS.iter().position(|order| *order == self.order);
+        let code = u8::try_from(order.unwrap_or_default()).unwrap_or_default();
+        two(code, self.give_up.unwrap_or(0), 0).slice(..9)
+    }
+
+    /// The order that `body` is, if this version knows it.
+    #[must_use]
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        Some(Self {
+            order: *ORDERS.get(usize::from(*body.first()?))?,
+            give_up: Some(number(body, 1)?).filter(|cluster| *cluster != 0),
+        })
+    }
+}
+
+impl Told {
+    /// Its name in the trace, and the two numbers that it says.
+    #[must_use]
+    pub fn parts(&self) -> (&'static str, u64, u64) {
+        match *self {
+            Told::Founds(cluster) => ("founds", 0, cluster),
+            Told::NotFirst(node) => ("not first", node, 0),
+            Told::Member(node, cluster) => ("member", node, cluster),
+            Told::OtherFounding(node) => ("another [cluster]", node, 0),
+            Told::Held(node, cluster) => ("held", node, cluster),
+            Told::TooMany => ("too many", 0, 0),
+            Told::Unknown => ("unknown", 0, 0),
+            Told::Waits(one, other) => ("waits", one, other),
+        }
+    }
+
+    /// The body of a `Told`.
+    #[must_use]
+    pub fn encode(&self) -> Bytes {
+        let code = match self {
+            Told::Founds(_) => 0,
+            Told::NotFirst(_) => 1,
+            Told::Member(..) => 2,
+            Told::OtherFounding(_) => 3,
+            Told::Held(..) => 4,
+            Told::TooMany => 5,
+            Told::Unknown => 6,
+            Told::Waits(..) => 7,
+        };
+        let (_, one, other) = self.parts();
+        two(code, one, other)
+    }
+
+    /// What `body` says, if this version knows it.
+    #[must_use]
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        let (one, other) = (number(body, 1)?, number(body, 9)?);
+        Some(match body.first()? {
+            0 => Told::Founds(other),
+            1 => Told::NotFirst(one),
+            2 => Told::Member(one, other),
+            3 => Told::OtherFounding(one),
+            4 => Told::Held(one, other),
+            5 => Told::TooMany,
+            6 => Told::Unknown,
+            7 => Told::Waits(one, other),
+            _ => return None,
+        })
+    }
+}
+
+/// The socket of a node that waits, with who the node is in its packets.
+pub struct Wire<'a, E: Environment> {
+    env: E,
+    socket: &'a Named<E>,
+    is: Identity,
+    /// Who gave the last order, and what it was told last.
+    asker: Option<SocketAddr>,
+    told: Option<Told>,
+    second: Instant,
+    look: Instant,
+}
+
+impl<'a, E: Environment> Wire<'a, E> {
+    /// How a node with a blank directory names itself in its packets: without a cluster and a store.
+    #[must_use]
+    pub fn blank(node: u64, founding: u32) -> NodeFile {
+        NodeFile {
+            node,
+            cluster: 0,
+            store: 0,
+            count: 0,
+            run: super::Run::default(),
+            standing: Standing::Joining(Order::Init),
+            rebuilt: false,
+            founding,
+            peers: std::collections::BTreeMap::new(),
+            gave_up: Vec::new(),
+        }
+    }
+
+    /// `is` is who `socket` was made for.
+    pub fn new(env: E, socket: &'a Named<E>, is: Identity) -> Self {
+        let now = env.clock().now();
+        Self {
+            env,
+            socket,
+            is,
+            asker: None,
+            told: None,
+            second: now + SECOND,
+            look: now + super::disk::LOOK,
+        }
+    }
+
+    /// `node` stands in `NODE` from here on.
+    pub(super) fn becomes(&mut self, node: &NodeFile) {
+        self.is.node = node.clone();
+        self.socket.becomes(self.is.clone());
+    }
+
+    /// A random number, never 0.
+    fn fresh(&self) -> u64 {
+        self.env.rng().next_u64().max(1)
+    }
+
+    /// The next thing that happens: a minute, a second, a packet or an order.
+    pub(super) async fn next(&mut self) -> Event {
+        loop {
+            let now = self.env.clock().now();
+            if now >= self.look {
+                self.look = now + super::disk::LOOK;
+                return Event::Minute;
+            }
+            if now >= self.second {
+                self.second = now + SECOND;
+                return Event::Second(self.fresh());
+            }
+            let due = self.second.min(self.look);
+            let packet = pin!(self.socket.next());
+            let clock = pin!(self.env.clock().sleep_until(due));
+            match race(&self.env, packet, clock).await {
+                Either::Left(Ok(taken)) => {
+                    if let Some(event) = self.event(&taken) {
+                        return event;
+                    }
+                }
+                // A socket that fails may do so again at once.
+                Either::Left(Err(_)) => self.env.clock().sleep_until(due).await,
+                Either::Right(()) => {}
+            }
+        }
+    }
+
+    fn event(&mut self, taken: &Taken) -> Option<Event> {
+        let head = taken.head.as_ref()?;
+        let packet = match head.kind {
+            Kind::Ask => Packet::Ask(asked(&taken.body)?, head.cluster),
+            Kind::Found => Packet::Found,
+            Kind::Here => {
+                let here = head::Here::decode(&taken.body)?;
+                let listed = here.list.iter().map(|one| (one.node, one.store));
+                let whole = here.list.iter().all(|one| one.store != 0);
+                let list = whole.then(|| listed.collect::<List>());
+                let says = Here {
+                    node: head.node,
+                    store: head.store,
+                    cluster: head.cluster,
+                    member: here.is == Is::Stands(Standing::Member),
+                    founding: here.founding,
+                    has: whole,
+                    list,
+                    given_up: here.given_up,
+                };
+                Packet::Here(here.question, says)
+            }
+            Kind::Order => {
+                let asked = Asked::decode(&taken.body)?;
+                self.asker = Some(taken.at);
+                self.told = None;
+                self.env.trace(TraceEvent::NodeOrdered {
+                    node: self.is.node.node,
+                    order: asked.order.as_str(),
+                    gives_up: asked.give_up.unwrap_or(0),
+                });
+                return Some(Event::Order(asked, self.fresh()));
+            }
+            _ => return None,
+        };
+        Some(Event::Packet(taken.at.to_string(), packet, self.fresh()))
+    }
+
+    /// Sends `packet`. One that is lost is asked for again a second later.
+    pub(super) async fn send(&self, to: To, packet: Packet) {
+        let at = match to {
+            To::Place(at) => at.parse().ok(),
+            To::Node(id) => {
+                let peer = self.is.node.peers.get(&id);
+                let known = peer.and_then(|peer| peer.at.parse().ok());
+                known.or_else(|| self.is.places.get(&id).copied())
+            }
+        };
+        let Some(at) = at else { return };
+        let (kind, body) = match packet {
+            Packet::Ask(question, _) => (Kind::Ask, ask(question)),
+            Packet::Here(question, here) => (Kind::Here, self.here(question, &here).encode()),
+            Packet::Found => (Kind::Found, Bytes::new()),
+        };
+        let _ = self.socket.say(at, kind, 0, &body).await;
+    }
+
+    fn here(&self, question: u64, here: &Here) -> head::Here {
+        let whole = here.list.as_ref().filter(|_| here.has);
+        let list = self.is.three.map(|id| {
+            let store = match whole {
+                Some(list) => list.get(&id).copied().unwrap_or(0),
+                None if id == here.node => here.store,
+                None => 0,
+            };
+            Listed {
+                node: id,
+                count: u16::from(store != 0),
+                store,
+                heard: None,
+            }
+        });
+        head::Here {
+            question,
+            is: match here.store {
+                0 => Is::Blank,
+                _ => Is::Stands(self.is.node.standing),
+            },
+            reads: head::FORM,
+            given_up: here.given_up,
+            founding: here.founding,
+            unsettled: None,
+            list,
+        }
+    }
+
+    /// Says `told` to who gave the last order. The trace has it once.
+    pub(super) async fn tell(&mut self, told: Told) {
+        let Some(at) = self.asker else { return };
+        if self.told.as_ref() != Some(&told) {
+            let (what, about, cluster) = told.parts();
+            self.env.trace(TraceEvent::NodeTold {
+                node: self.is.node.node,
+                told: what,
+                about,
+                cluster,
+            });
+        }
+        let _ = self.socket.say(at, Kind::Told, 0, &told.encode()).await;
+        self.told = Some(told);
+    }
+}
+
+#[cfg(test)]
+#[path = "wire_tests.rs"]
+mod tests;

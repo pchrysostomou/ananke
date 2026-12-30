@@ -25,12 +25,14 @@ pub mod founding;
 pub mod head;
 pub mod named;
 pub mod step;
+pub mod wire;
 
 pub use disk::{Began, Disk};
 pub use file::{NodeFile, Order, Peer, Run, Standing};
 pub use founding::{Asked, Here, Packet, To, Told};
 pub use named::Named;
 pub use step::{Action, Configured, End, Event, Failure, State};
+pub use wire::Wire;
 
 use std::collections::BTreeMap;
 use std::io;

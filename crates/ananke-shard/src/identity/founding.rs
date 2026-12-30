@@ -104,6 +104,9 @@ pub enum Told {
     TooMany,
     /// This version cannot do it.
     Unknown,
+    /// The founding goes on once these two of the three have done their part; 0 is nobody. It is said
+    /// each second.
+    Waits(u64, u64),
 }
 
 impl State {
@@ -166,7 +169,23 @@ impl State {
         self.silent = self.silent.saturating_add(1);
         let question = *self.question.get_or_insert(fresh);
         let ask = |node| Action::Send(To::Node(node), Packet::Ask(question, cluster));
-        self.others().map(ask).collect()
+        let mut actions: Vec<Action> = self.others().map(ask).collect();
+        if self.first() == self.is.node {
+            actions.push(Action::Tell(self.waits()));
+        }
+        actions
+    }
+
+    /// For whom first waits: for the answer of each, and once it has the list for theirs.
+    fn waits(&self) -> Told {
+        let list = self.node.as_ref().and_then(|node| self.list(node));
+        let list = list.filter(|_| self.order.is_none());
+        let done = |node: &u64| {
+            let here = self.heard.get(node);
+            here.is_some_and(|here| list.is_none() || (here.has && here.list == list))
+        };
+        let mut silent = self.others().filter(|node| !done(node));
+        Told::Waits(silent.next().unwrap_or(0), silent.next().unwrap_or(0))
     }
 
     /// A packet of `from`, which came from the place `at`.
@@ -207,7 +226,11 @@ impl State {
             return self.other(at, node, list, &here, fresh);
         }
         if here.cluster != node.cluster || node.founding != self.is.founding {
-            return Vec::new();
+            // The word that it should ask can be lost, so each answer of one that has not come yet gets
+            // it again, until the list is written.
+            let calls = list.is_none() && node.founding == self.is.founding && !here.member;
+            let found = Action::Send(To::Place(at.to_owned()), Packet::Found);
+            return Vec::from_iter(calls.then_some(found));
         }
         self.heard.insert(here.node, here);
         let others: Vec<&Here> = self.others().filter_map(|o| self.heard.get(&o)).collect();

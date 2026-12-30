@@ -38,7 +38,7 @@ use ananke_raft::types::ServerId;
 use bytes::Bytes;
 
 use super::head::{self, HEAD_LEN, Head, Here, Is, Kind, Listed, Read, ask, asked};
-use super::{Identity, Standing, Variant};
+use super::{Identity, Standing, Told, Variant};
 use crate::client::{RANGED_RESPONSE_TAG, RangedRequest, RangedResponse};
 use crate::server::lock;
 
@@ -292,6 +292,11 @@ impl Book {
         }
         match head.kind {
             Kind::Take | Kind::Refused | Kind::Gone => return Verdict::Drop(Why::NotYet),
+            // D-309: a member takes no order, and says where it stands.
+            Kind::Order if member => {
+                let told = Told::Member(self.is.node.node, cluster).encode();
+                return Verdict::Answer(Kind::Told, 0, told);
+            }
             Kind::Order | Kind::Told => return Verdict::Take(at),
             _ if head.cluster != cluster => return Verdict::Take(at),
             _ => {}

@@ -42,6 +42,7 @@
 //! | `OrphanRemoved` / `WalSegmentDeleted`    | `log` `ananke.fs.orphan-removed` / `ananke.wal.segment-deleted` |
 //! | `RaftTerm` / `RaftVote` / `RaftLeader` / `RaftAppend` / `RaftTruncate` / `RaftCommit` / `RaftApply` | `log` `ananke.raft.term` / `.vote` / `.leader` / `.append` / `.truncate` / `.commit` / `.apply` |
 //! | `NodeIs` / `NodeWritten` | `log` `ananke.node.is` / `.written` |
+//! | `NodeOrdered` / `NodeTold` | `log` `ananke.node.ordered` / `.told` |
 //! | `NodeHears` / `NodeDrops` | `log` `ananke.node.hears` / `.drops` |
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
@@ -1183,6 +1184,32 @@ fn convert(
                 ("store", drawn(*store)),
                 ("cluster", drawn(*cluster)),
                 ("run", int(*run)),
+            ])),
+        ),
+        TraceEvent::NodeOrdered {
+            node,
+            order,
+            gives_up,
+        } => log(
+            "ananke.node.ordered",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("order", Json::str(order)),
+                ("gives_up", drawn(*gives_up)),
+            ])),
+        ),
+        TraceEvent::NodeTold {
+            node,
+            told,
+            about,
+            cluster,
+        } => log(
+            "ananke.node.told",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("told", Json::str(told)),
+                ("about", int(*about)),
+                ("cluster", drawn(*cluster)),
             ])),
         ),
         TraceEvent::NodeHears {
