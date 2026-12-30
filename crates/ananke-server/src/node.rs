@@ -129,8 +129,9 @@ async fn node(env: RealEnv, file: NodeFile) -> Ended {
     env.net()
         .name(nodes.map(|(id, addr)| (*addr, id.0)).collect());
     match server::run(env, config).await {
-        Ok(()) => (Exit::Other, "its socket was closed".to_owned()),
         Err(error) => (exit_of(&error), error.to_string()),
+        // The server gives an error for each of its ends (D-294), so nobody is meant to read this.
+        Ok(()) => (Exit::Other, "the server ended without an error".to_owned()),
     }
 }
 

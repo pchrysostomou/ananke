@@ -448,9 +448,10 @@ pub enum TraceEvent {
         /// Its address.
         addr: SocketAddr,
     },
-    /// The engine's flusher task stopped on an I/O error: nothing is flushed from
-    /// here on, and the log grows until the engine is reopened. Never expected of a
-    /// correct engine in the simulator, where the only I/O errors are its own.
+    /// The engine's flusher task stopped on an I/O error. The engine takes no write
+    /// from here on, and the server on it ends with that error (D-294). In the
+    /// simulator a correct engine has one only where a run refuses it a call to the
+    /// disk.
     FlusherFailed {
         /// The error's text.
         error: String,

@@ -407,6 +407,8 @@ mod tests {
         assert_eq!(config.engine.dir, PathBuf::from("data/engine"));
         assert_eq!(config.engine.memtable_bytes, 4 << 20);
         assert_eq!((config.inbox_bytes, config.snapshot_cap), (16 << 20, 2));
+        // The sample promises that no read depends on the time of an election (D-296).
+        assert!(!config.lease_reads);
         assert!(config.raft.variants == RaftConfig::default().variants);
         assert!(config.node == NodeVariants::correct());
         assert!(config.range_variants == RangeVariants::correct());
