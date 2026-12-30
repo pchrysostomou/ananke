@@ -7,15 +7,19 @@
 //! leader. The watch never writes itself ([`Watch`](super::Watch)), so it still ends the process where a call
 //! to the disk hangs.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt::{self, Write as _};
 use std::io::Write as _;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::{Event, Level, Metadata, Subscriber, span};
 
 use super::RealClock;
-use crate::{Clock, TraceEvent, WallTime};
+use crate::{Clock, Instant, TraceEvent, WallTime};
 
 /// The level of a trace event in the log. An operator needs what is above [`Level::DEBUG`].
 pub(super) fn level(event: &TraceEvent) -> Level {
@@ -24,6 +28,8 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         TraceEvent::LongStep { .. }
         | TraceEvent::PeerUnreachable { .. }
         | TraceEvent::RaftQuorumLost { .. }
+        // Only the first of a range, by `ReadsRefused`.
+        | TraceEvent::RaftReadsFull { .. }
         | TraceEvent::RaftRefused { .. }
         | TraceEvent::RaftReplicaRefused { .. }
         | TraceEvent::RaftReseeded { .. }
@@ -49,11 +55,70 @@ pub(super) fn level(event: &TraceEvent) -> Level {
     }
 }
 
+/// How long a range has to refuse no read before the log says that it has stopped. A range that gets more
+/// reads than it can hold refuses some in each round and takes others, which is no new beginning.
+const QUIET: Duration = Duration::from_secs(10);
+
+/// The ranges that refuse reads just now, since too many wait there (`RaftReadsFull`).
+///
+/// The trace has an event for each refused read, and there can be thousands in a second. A line for each
+/// would bury the log and hold up the node, which writes them itself. So the first of a range is a warning,
+/// the ones after it are details, and one line more says how many they were once there has been none for
+/// [`QUIET`]. That line comes with one of the node's next events, though not with those of the network, so
+/// it can come late. Its seconds are right then too.
+// D-295
+#[derive(Default)]
+pub(super) struct ReadsRefused(Mutex<BTreeMap<(u64, u64), Refused>>);
+
+struct Refused {
+    first: Instant,
+    last: Instant,
+    reads: u64,
+}
+
+impl ReadsRefused {
+    /// The level of `event`, which comes at `now`, and the lines that come before it.
+    pub(super) fn level(&self, now: Instant, event: &TraceEvent) -> (Level, Vec<String>) {
+        let mut ranges = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ended = Vec::new();
+        ranges.retain(|(server, range), refused| {
+            let Refused { first, last, reads } = *refused;
+            let quiet = now.checked_duration_since(last).unwrap_or_default();
+            if quiet < QUIET {
+                return true;
+            }
+            ended.push(format!(
+                "server {server} has refused no read of range {range} for {} s: they were {reads} in {:.1} s",
+                quiet.as_secs(),
+                (last - first).as_secs_f64()
+            ));
+            false
+        });
+        let mut level = level(event);
+        if let TraceEvent::RaftReadsFull { server, range, .. } = event {
+            match ranges.entry((*server, *range)) {
+                Entry::Vacant(begins) => {
+                    let (first, last) = (now, now);
+                    let reads = 1;
+                    begins.insert(Refused { first, last, reads });
+                }
+                Entry::Occupied(mut goes_on) => {
+                    let refused = goes_on.get_mut();
+                    refused.last = refused.last.max(now);
+                    refused.reads += 1;
+                    level = Level::DEBUG;
+                }
+            }
+        }
+        (level, ended)
+    }
+}
+
 /// Writes the events of `ananke`'s crates to the standard error output from now on, those at `most` and
 /// the graver ones. It holds for the whole process, and only the first call counts.
 pub fn start_log(most: Level) {
     // An error says that there is one already.
-    let _ = tracing::subscriber::set_global_default(Log { most });
+    let _ = tracing::subscriber::set_global_default(Log { most, say });
 }
 
 /// Writes one line of the log. `text` is one line: a line break in it becomes a space.
@@ -63,12 +128,14 @@ pub fn say(level: Level, text: &str) {
     let _ = std::io::stderr().lock().write_all(line.as_bytes());
 }
 
-struct Log {
+struct Log<S> {
     most: Level,
+    /// Where a line goes: [`say`].
+    say: S,
 }
 
 /// The program has no spans, so there is nothing to keep of one.
-impl Subscriber for Log {
+impl<S: Fn(Level, &str) + Send + Sync + 'static> Subscriber for Log<S> {
     fn enabled(&self, of: &Metadata<'_>) -> bool {
         of.is_event() && *of.level() <= self.most && of.target().starts_with("ananke")
     }
@@ -80,7 +147,7 @@ impl Subscriber for Log {
     fn event(&self, event: &Event<'_>) {
         let mut text = Text(String::new());
         event.record(&mut text);
-        say(*event.metadata().level(), &text.0);
+        (self.say)(*event.metadata().level(), &text.0);
     }
 
     fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
@@ -140,7 +207,71 @@ fn date(days: u64) -> (u64, u64, u64) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use super::super::RealEnv;
     use super::*;
+
+    /// Range 7 refuses 1,000 reads in a second, and range 8 one in between. Range 7 refuses one more later, and
+    /// so does range 8 after it has been quiet for long. What the log has is the first of each beginning, and
+    /// a line for each range once it has refused none for ten seconds, with the next event that comes.
+    // D-295
+    #[test]
+    fn a_range_that_refuses_reads_is_told_as_it_begins_and_as_it_has_stopped() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&lines);
+        let say = move |level: Level, text: &str| {
+            let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.push(format!("{level} {text}"));
+        };
+        let log = Log {
+            most: Level::INFO,
+            say,
+        };
+        tracing::subscriber::with_default(log, || {
+            RealEnv::run(|env| async move {
+                let at = |ms: u64| Instant::from_nanos((5_000 + ms) * 1_000_000);
+                let (server, waiting) = (1, 4_096);
+                let full = |ms, range| {
+                    let event = TraceEvent::RaftReadsFull {
+                        server,
+                        range,
+                        waiting,
+                    };
+                    env.trace_at(at(ms), event);
+                };
+                let other = |ms| env.trace_at(at(ms), TraceEvent::RangeReplicaCreated { range: 7 });
+                for ms in 0..1_000 {
+                    full(ms, 7);
+                    if ms == 500 {
+                        full(ms, 8);
+                    }
+                }
+                full(9_500, 7);
+                other(10_499);
+                other(12_000);
+                other(19_499);
+                full(20_000, 8);
+                other(30_000);
+            });
+        });
+        let begins =
+            |range| format!("WARN RaftReadsFull {{ server: 1, range: {range}, waiting: 4096 }}");
+        let stopped = |range, quiet, reads, time| {
+            format!(
+                "INFO server 1 has refused no read of range {range} for {quiet} s: they were {reads} in {time} s"
+            )
+        };
+        let expected = [
+            begins(7),
+            begins(8),
+            stopped(8, 11, 1, "0.0"),
+            stopped(7, 10, 1_001, "9.5"),
+            begins(8),
+            stopped(8, 10, 1, "0.0"),
+        ];
+        assert_eq!(*lines.lock().expect("the lines"), expected);
+    }
 
     #[test]
     fn a_failure_is_an_error_and_what_a_node_holds_is_told() {

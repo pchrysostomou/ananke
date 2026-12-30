@@ -668,7 +668,7 @@
 26	node	0.4	seed_358_takes_a_term_received_before_its_isolation_and_stepped_inside_it_and_is_not_flagged	5
 26	shard	0.4	seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it	5
 26	steps	0.2	a_record_costs_the_checks_the_same_after_a_thousand_starts_as_after_none	2
-# shard 27: 6788.0 cpu s
+# shard 27: 6809.7 cpu s
 27	thousand	3818.4	a_node_joins_a_thousand_ranges_and_one_goes_under_faults	1
 27	lease	963.5	a_leader_that_reads_by_its_lease_after_its_clock_stood_still_is_caught_on_the_node	6
 27	lease	673.3	a_read_confirmed_by_a_heartbeat_from_before_a_standstill_is_caught_on_the_node	5
@@ -679,3 +679,4 @@
 27	lease	108.7	a_read_confirmed_by_a_heartbeat_from_before_a_standstill_is_caught	6
 27	lease	102.5	a_read_that_misses_its_own_round_is_caught	6
 27	thousand	32.8	a_thousand_ranges_made_by_splits_come_to_rest_on_ten_nodes	1
+27	reseed	21.7	a_leader_refuses_the_reads_above_its_setting_and_goes_on	5

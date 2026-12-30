@@ -37,7 +37,7 @@ use crate::split::watch;
 /// No log comes to so many entries in a run.
 const NEVER: u64 = 1 << 40;
 /// How long the merged range is without its leader: five elections' time at the least. A replica that stood
-/// still and led all the same would collect the clients' reads, and its node stops itself at too many.
+/// still and led all the same would collect the clients' reads, and the run would fail at too many.
 const LEADERLESS: Duration = Duration::from_secs(1);
 
 /// What a run left.

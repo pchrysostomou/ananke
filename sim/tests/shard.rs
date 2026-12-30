@@ -2964,7 +2964,8 @@ fn a_server_that_sends_before_it_persists_is_caught_on_the_sharded_sweep() {
 /// The pair of the check on the reads that wait (`sim/shard/waiting.rs`): a server that leaves the registration
 /// of each read behind that it refuses (`RefusedReadLeft`, D-076). A run lets its servers hold the reads of its
 /// bursts beside the 38 of the clients, and still each server that comes to more than 38 is named: on 471 of
-/// seeds 0 to 999, and on 341 of them by its own bound. The others hold reads of a range that they do not lead.
+/// seeds 0 to 999, and on 341 of them by the number of its run. The others hold reads of a range that they do not
+/// lead.
 // D-289
 #[test]
 fn a_server_that_leaves_refused_reads_behind_is_caught_on_the_sharded_sweep() {
@@ -2986,7 +2987,7 @@ fn a_server_that_leaves_refused_reads_behind_is_caught_on_the_sharded_sweep() {
     let (own, beside) = (by("registered reads"), by("does not lead range"));
     println!(
         "shard: RefusedReadLeft: more than {READS_OUTSTANDING} reads on {} of {run} seeds, up to {:?}; named by the \
-         server's own bound on {own}, and beside it on {beside}",
+         run's own number on {own}, and beside it on {beside}",
         over.len(),
         over.iter().map(|(_, held, _)| held).max()
     );
@@ -4209,7 +4210,7 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
 /// Seed 657, D-113's (b) where it stands since a re-seed makes no user range (D-225): two stores
 /// refused and a leader left unable to confirm a read, which it refuses at the step and drops
 /// (D-129). Under `UnconfirmableReadKept` nothing answers them, the clients' retries pile up and
-/// the node fails itself at `READS_OUTSTANDING`. Seed 657 is the lowest of the plain schedules with
+/// the run fails at `READS_OUTSTANDING`. Seed 657 is the lowest of the plain schedules with
 /// two stores refused and the variant caught there, and it runs on the correct node.
 ///
 /// Seeds 128, 643, 986, 463 and 1068 were it before. D-195 had moved the last one off the shape,
@@ -7498,7 +7499,7 @@ fn seed_8180_the_reads_of_two_bursts_outlast_a_cut_link_and_each_is_answered() {
 
 /// Seed 386: a leader that keeps the reads which no majority can confirm (`UnconfirmableReadKept`, D-129) comes to
 /// more than the 38 of the clients and stays below what its run allows, for a burst of reads has gone to another
-/// range. So its own bound says nothing, and the check beside it names the reads that it did not answer
+/// range. So the run's number says nothing, and the check beside it names the reads that it did not answer
 /// (`sim/shard/waiting.rs`). The leader as it ships refuses them. 386 is the lowest of two such seeds of the first
 /// thousand. The other is 640.
 // D-289

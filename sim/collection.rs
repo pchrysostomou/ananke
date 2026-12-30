@@ -1033,10 +1033,11 @@ impl Report {
         let seed = self.seed;
         let fail = |what: String| Err(format!("seed {seed}: {what}"));
         for record in &self.records {
+            // D-295
+            if let Some((server, reason)) = crate::reads::failed(&record.event) {
+                return fail(format!("server {server} failed: {reason}"));
+            }
             match &record.event {
-                TraceEvent::RaftServerFailed { server, reason } => {
-                    return fail(format!("server {server} failed: {reason}"));
-                }
                 TraceEvent::RaftRefused { server, reason }
                     if *server != self.asker || !self.shape.loses_the_store() =>
                 {

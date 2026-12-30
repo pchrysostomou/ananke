@@ -884,11 +884,12 @@ pub enum TraceEvent {
     /// The most reads a replica has held registered at once so far, traced each time
     /// that high-water mark rises: at the registration, where the map is at its
     /// largest, and at a refusal, where a registration left behind first shows. A
-    /// handful of records a run, and the number `READS_OUTSTANDING` is checked
-    /// against, so a tier reads its worst instead of learning it from the failure
-    /// string of the first seed over the bound (PROPOSED D-076; the node's bound was
-    /// sized at a thousand seeds and main's nightly found nine against eight). A read
-    /// that is confirmed and waits for its turn in the loop does not count (D-279).
+    /// handful of records a run. The simulator holds it to `READS_OUTSTANDING`, the
+    /// most that its clients can have in flight, so it names a server that leaves a
+    /// read behind and a leader that keeps what it can never confirm (D-076, D-295).
+    /// The server itself refuses by its own setting ([`TraceEvent::RaftReadsFull`]).
+    /// A read that is confirmed and waits for its turn in the loop does not count
+    /// (D-279).
     // PROPOSED(D-086): a replica's registered reads' high-water mark is traced.
     RaftReadsOutstanding {
         /// The server.
@@ -897,6 +898,18 @@ pub enum TraceEvent {
         range: u64,
         /// The reads it holds registered now, more than it ever held before.
         outstanding: u64,
+    },
+    /// A replica refused a read as it came, since as many as its node's setting allows wait
+    /// there for their confirmation. The client is told that it may ask again. The server is
+    /// in order, and takes the next read once one of those has its answer.
+    // D-295
+    RaftReadsFull {
+        /// The server.
+        server: u64,
+        /// The range the replica is of.
+        range: u64,
+        /// The reads that wait there, without the one that was refused.
+        waiting: u64,
     },
     /// A leader's reads changed sides, at an answer that showed it (RAFT.md §1): it and
     /// the followers able to confirm a read stopped, or started again, to form a majority
@@ -974,11 +987,10 @@ pub enum TraceEvent {
     },
     /// A Raft server says that it has failed. In a start that means that the start has ended. After
     /// that it means that the server stops: at an error of an append, of a read, of an apply, of
-    /// its engine's flusher or of its socket (D-294). In three cases it goes on: above its bound on
-    /// the reads that wait (D-291), where it finds that it has left confirmed reads behind, and
-    /// where the store of one range does not open after its install, which a node with ranges then
-    /// serves no more until its next start. The simulator raises an I/O error only where a test
-    /// asks its disk to refuse an operation, or ends a socket.
+    /// its engine's flusher or of its socket (D-294). In two cases it goes on: where it finds that it
+    /// has left confirmed reads behind, and where the store of one range does not open after its
+    /// install, which a node with ranges then serves no more until its next start. The simulator
+    /// raises an I/O error only where a test asks its disk to refuse an operation, or ends a socket.
     RaftServerFailed {
         /// The server.
         server: u64,

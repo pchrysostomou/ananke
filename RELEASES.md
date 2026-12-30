@@ -13,6 +13,15 @@ story of each phase in its [devlog](docs/devlog).
 - **A node refuses a key above 4 KiB and a value above 128 KiB,** with the new answer `SplitRefusal::TooLarge`. That holds for
   each program that runs `ananke_shard::server::run`
   ([#454](https://github.com/pchrysostomou/ananke/issues/454)).
+- **A node with ranges refuses a read while as many of that range wait as its setting `reads_outstanding` allows.** The
+  answer is `NotLeader` without a hint: ask again later. Up to 0.4.0 it kept each of them, however many they were, and
+  said in its trace that it had failed ([#448](https://github.com/pchrysostomou/ananke/issues/448), D-295). So look at your
+  number again: it has to be more than the reads of one range that your clients have in flight at once. Where a snapshot
+  replaces a replica that leads its range, the reads that wait on it get the same answer. Before, they got none.
+  `ananke-server node` allows 4,096, and its log says when a range begins to refuse and when it has stopped. Two things
+  stay as they were. A leader whose only follower that could confirm a read is down answers none until that one is back,
+  but for those that it refuses. And a server of `ananke-raft` alone has no such setting: it refuses none and keeps each
+  read that waits, however many they are.
 
 ## 0.4.0: many ranges on one cluster
 

@@ -1,8 +1,8 @@
 //! More reads than the clients have in flight wait on a server only for a while, and each gets its answer.
 //!
 //! A run allows its servers the reads of its bursts beside those of the clients
-//! ([`Schedule::reads_outstanding`]). So a server that leaves reads behind, or keeps reads that it can never
-//! confirm, fails itself later there than by the clients' number, or not at all. This check keeps what that
+//! ([`Schedule::reads_outstanding`]). So that number names a server that leaves reads behind, or keeps reads that
+//! it can never confirm, later than the clients' number would, or not at all. This check keeps what the clients'
 //! number says of such a server:
 //!
 //! - only the leader of a range holds more reads of it. Any other server refuses a read as it comes;
