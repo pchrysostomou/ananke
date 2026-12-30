@@ -1591,6 +1591,14 @@ impl<E: Environment> Engine<E> {
         self.shared.quiesce("the store was refused for lost state");
     }
 
+    /// [`quiesce`](Self::quiesce) for the engine of a store that did not open and that nobody gives up:
+    /// its start met an error of the disk. What the engine recovered is left to the next start, and the
+    /// trace says nothing of a loss.
+    // D-304: an error of the disk is no damage.
+    pub fn quiesce_unopened(&self) {
+        self.shared.quiesce("the store did not open");
+    }
+
     /// Has `tell` called once, with the error, when this engine cannot go on: its one flusher has
     /// met an error of the disk, in a flush or in a compaction, and has ended, or the manifest of
     /// an install or the switch to it has failed ([`install_span`](Self::install_span)). The engine

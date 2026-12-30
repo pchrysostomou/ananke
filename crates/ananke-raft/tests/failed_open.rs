@@ -25,8 +25,8 @@ use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::node::{SINGLE_GROUP, Start, StartOrder, start_store};
 use ananke_raft::store::{
-    KeyPrefix, LostState, Marker, PURPOSE_LOG, RaftStore, mark_store, mark_store_lost, marker,
-    marker_path,
+    KeyPrefix, LostState, Marker, PURPOSE_CONFIG, PURPOSE_LOG, PURPOSE_SNAPSHOT, RaftStore,
+    mark_store, mark_store_lost, marker, marker_path,
 };
 use ananke_raft::types::{Entry, Payload, ServerId};
 use ananke_raft::{NodeConfig, RaftConfig, run};
@@ -184,18 +184,34 @@ fn one_start(
     })
 }
 
+/// What the trace says, from the record `from` on, of an engine that was put to rest.
+fn put_to_rest(sim: &Sim, from: usize) -> Vec<&'static str> {
+    let trace = sim.trace_from(from);
+    let of = |event: &TraceEvent| match event {
+        TraceEvent::EngineQuiesced { reason, .. } => Some(*reason),
+        _ => None,
+    };
+    trace
+        .iter()
+        .filter_map(|record| of(&record.event))
+        .collect()
+}
+
 /// Each operation of a start, refused once. The right server ends with the disk's error, its marker still
 /// says that the store is whole, and the next start has everything, also where the machine lost power
-/// in between. The server as it was gives up the whole store.
+/// in between. An engine that was open by then does no more work. The server as it was gives up the
+/// whole store.
 #[test]
 fn an_error_of_the_disk_at_a_start_costs_the_start_and_not_the_store() {
     let mut refused = BTreeSet::new();
     let mut given_up: BTreeMap<String, String> = BTreeMap::new();
     let mut failed_as_it_was = BTreeSet::new();
+    let mut open_engines = 0;
     let mut skip = 0;
     loop {
         let refuse = Some((skip, KINDS[skip as usize % KINDS.len()]));
         let (mut sim, node, whole) = machine(30_400);
+        let begin = sim.trace_len();
         let (what, ended, says) = one_start(&mut sim, node, Variants::correct(), refuse);
         let Some(what) = what else {
             assert_eq!(ended, Ended::Opened(whole), "a start without a refusal");
@@ -206,6 +222,13 @@ fn an_error_of_the_disk_at_a_start_costs_the_start_and_not_the_store() {
         };
         assert!(reason.contains("the disk refused the"), "{what}: {reason}");
         assert_eq!(says, Marker::Whole, "operation {skip}, the {what}");
+        let rests = put_to_rest(&sim, begin);
+        if reason.starts_with("opening the store: ") {
+            assert_eq!(rests, ["the store did not open"], "{skip}, the {what}");
+            open_engines += 1;
+        } else {
+            assert!(rests.is_empty(), "{skip}, the {what}: {rests:?}");
+        }
         if skip % 2 == 0 {
             sim.kill(node);
         } else {
@@ -238,7 +261,8 @@ fn an_error_of_the_disk_at_a_start_costs_the_start_and_not_the_store() {
         refused.insert(what);
         skip += 1;
     }
-    println!("{skip} operations of a start, each refused once");
+    println!("{skip} operations of a start, each refused once, {open_engines} with an open engine");
+    assert!(open_engines > 0, "the store reads its keys from tables");
     for (what, reason) in &given_up {
         println!("gave up its store as it was: the {what}: {reason}");
     }
@@ -352,26 +376,51 @@ fn a_store_that_is_damaged_is_still_refused() {
     }
 }
 
-/// A value of the store that is not one is damage that the store itself recognises.
+/// A value of the store that is not one is damage that the store itself recognises, also where only the
+/// payload in it is none: an entry's, and those of the two records of a configuration.
 #[test]
 fn a_value_that_is_none_is_lost_state() {
-    let (mut sim, node, _) = machine(30_402);
-    on_node(&mut sim, node, |env| {
-        Box::pin(async move {
-            let Start::Opened { store, .. } = start(&env, Variants::correct()).await else {
-                panic!("opens");
-            };
-            let prefix = KeyPrefix::group(SINGLE_GROUP);
-            let seventh = prefix.key(PURPOSE_LOG, &7u64.to_be_bytes());
-            let none = Bytes::from_static(b"none");
-            store.engine().put(seventh, none).await.unwrap();
-        })
-    });
-    sim.kill(node);
-    sim.restart(node);
-    let (_, ended, says) = one_start(&mut sim, node, Variants::correct(), None);
-    assert!(matches!(&ended, Ended::Refused(_)), "{ended:?}");
-    assert!(matches!(says, Marker::Lost(_)), "{says:?}");
+    let prefix = KeyPrefix::group(SINGLE_GROUP);
+    let seventh = prefix.key(PURPOSE_LOG, &7u64.to_be_bytes());
+    let (seven, term) = (7u64.to_le_bytes(), 3u64.to_le_bytes());
+    let no_payload = b"\xffnone";
+    let entry = [&term[..], no_payload].concat();
+    let config = [&seven[..], no_payload].concat();
+    // Not taken, of take 0, and without a directory.
+    let snapshot = [&seven[..], &term, &[0u8; 13], no_payload].concat();
+    for (says, key, none) in [
+        ("log value", seventh.clone(), b"none".to_vec()),
+        ("payload malformed", seventh, entry),
+        (
+            "payload malformed",
+            prefix.key(PURPOSE_CONFIG, b"config"),
+            config,
+        ),
+        (
+            "payload malformed",
+            prefix.key(PURPOSE_SNAPSHOT, b"snapshot"),
+            snapshot,
+        ),
+    ] {
+        let what = format!("{none:?} under {key:?}");
+        let (mut sim, node, _) = machine(30_402);
+        on_node(&mut sim, node, |env| {
+            Box::pin(async move {
+                let Start::Opened { store, .. } = start(&env, Variants::correct()).await else {
+                    panic!("opens");
+                };
+                store.engine().put(key, Bytes::from(none)).await.unwrap();
+            })
+        });
+        sim.kill(node);
+        sim.restart(node);
+        let (_, ended, mark) = one_start(&mut sim, node, Variants::correct(), None);
+        let Ended::Refused(reason) = &ended else {
+            panic!("{what}: {ended:?}");
+        };
+        assert!(reason.contains(says), "{what}: {reason}");
+        assert!(matches!(mark, Marker::Lost(_)), "{what}: {mark:?}");
+    }
 }
 
 /// The mark by which somebody gives a store up that does not open: what `mark_store_lost` is for beside

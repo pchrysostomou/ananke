@@ -606,12 +606,17 @@ async fn open_engine_and_store<E: Environment>(
                 // D-044: the engine that recovered the hole does no more work. It
                 // started quiesced when the recovery itself reported the loss; this
                 // is the refusal the store alone can see. Nor does one whose start
-                // failed: that start writes nothing more (D-304).
+                // failed: that start writes nothing more, and says nothing of a loss (D-304).
+                let ended = ended_at("opening the store", error, variants);
                 if !variants.contains(Variant::RefusalNotDurable) {
-                    opened.quiesce();
+                    if matches!(ended, Start::Failed(_)) {
+                        opened.quiesce_unopened();
+                    } else {
+                        opened.quiesce();
+                    }
                 }
                 *left = Some(opened.remains());
-                return ended_at("opening the store", error, variants);
+                return ended;
             }
         };
     if let Some(fresh) = late
