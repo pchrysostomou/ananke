@@ -1,5 +1,7 @@
 //! `ananke-server node` as a process of its own: how it ends, by its exit code and its last line (D-299).
 
+#[path = "support/found.rs"]
+mod found;
 mod support;
 
 use std::io::Read;
@@ -14,7 +16,8 @@ use ananke_raft::client::Reply;
 use ananke_shard::client::MAX_VALUE_LEN;
 use ananke_shard::identity::{NodeFile, Order, Standing};
 use bytes::Bytes;
-use support::{KEYS, Running, addresses, ask, end_of, init, member, read, start, wait, write};
+use found::{init, member};
+use support::{KEYS, Running, addresses, ask, end_of, read, start, wait, write};
 
 /// One node with a file of its own and an empty data directory.
 struct Node {
