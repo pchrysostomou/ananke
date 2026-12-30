@@ -70,6 +70,7 @@ fn starts_under(
             merge_wait: None,
             merge_without: None,
             reads_outstanding: READS_OUTSTANDING,
+            lease_reads: true,
             node: NodeVariants::correct(),
             range_variants,
             rebalance: None,

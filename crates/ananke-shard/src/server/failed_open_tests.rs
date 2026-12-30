@@ -52,6 +52,7 @@ fn starts(sim: &Sim, node: NodeId, variants: Variants) -> Arc<Mutex<Option<Strin
             variants,
             ..RaftConfig::default()
         },
+        lease_reads: true,
         engine: engine(),
         inbox_bytes: 1 << 20,
         snapshot_cap: 4,

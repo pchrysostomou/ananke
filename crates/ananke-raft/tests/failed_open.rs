@@ -458,6 +458,7 @@ fn serve(sim: &Sim, node: NodeId, id: u64, servers: &[u64], variants: Variants) 
             variants,
             ..RaftConfig::default()
         },
+        lease_reads: true,
         engine: config(),
         inbox_capacity: 64,
     };

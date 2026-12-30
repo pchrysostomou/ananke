@@ -152,6 +152,20 @@ pub struct NodeConfig {
     pub engine: EngineConfig,
     /// How many messages the inbox holds before it drops.
     pub inbox_capacity: usize,
+    /// Whether a leader's lease may answer a client's read (RAFT.md §1). It governs reads alone. A
+    /// server keeps its promise to its leader either way (D-215), since the leader may be one that
+    /// reads by a lease that counts on it.
+    ///
+    /// The lease runs by the leader's clock. Where the machine stands still and its clock with it,
+    /// the lease outlasts the promise behind it, and a read misses what the others have answered
+    /// since. So it has to stay off on every machine that can be put to sleep, paused, moved to
+    /// another host or restored: on a laptop, and on a virtual machine unless its host does none of
+    /// these. No clock inside a paused virtual machine can notice the pause. With it off a read waits
+    /// until a majority has answered a heartbeat that was sent after the read came.
+    ///
+    /// There is no default, since a wrong one would be invisible.
+    // D-296
+    pub lease_reads: bool,
 }
 
 /// The server's clock in nanoseconds: what the core's lease arithmetic runs on.
@@ -304,7 +318,8 @@ async fn send_message<E: Environment>(
     incarnation: u64,
 ) {
     match &mut message {
-        Message::AppendEntries { sent, .. } => *sent = now_nanos(env),
+        // D-297: the core has put there what it gave the latest read, which can be ahead.
+        Message::AppendEntries { sent, .. } => *sent = now_nanos(env).max(*sent),
         Message::AppendEntriesResponse {
             local,
             incarnation: mine,
@@ -722,10 +737,13 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
         listen,
         servers,
         initial_voters,
-        raft,
+        mut raft,
         engine,
         inbox_capacity,
+        lease_reads,
     } = config;
+    // D-297: where no lease answers a read, each one needs a round, and they share them.
+    raft.reads_share_rounds = !lease_reads;
     let server = id.0;
     // D-041: the as-built adoption is the server before the store
     // marker existed: it neither checks nor writes one, lost mark included, so
@@ -920,6 +938,7 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
             Arc::new(store),
             recovered,
             prefix.clone(),
+            lease_reads,
         )
         .await?;
         match next {
@@ -976,6 +995,7 @@ async fn incarnation<E: Environment>(
     store: Arc<RaftStore<E>>,
     recovered: Recovered,
     prefix: KeyPrefix,
+    lease_reads: bool,
 ) -> io::Result<Next> {
     let server = id.0;
     let tick = Duration::from_nanos(raft.tick_nanos);
@@ -1385,8 +1405,8 @@ async fn incarnation<E: Environment>(
                     let _ = node.sock.send(from, response.encode()).await;
                     continue;
                 } else if matches!(request.command, Command::Get { .. }) {
-                    // A read: served by the lease or after a heartbeat round, never
-                    // through the log.
+                    // A read: served by the lease, where that is on, or after a heartbeat
+                    // round, never through the log.
                     let id = node.next_read;
                     node.next_read += 1;
                     node.reads.insert(id, (from, request));
@@ -1394,7 +1414,7 @@ async fn incarnation<E: Environment>(
                         Input::Read {
                             id,
                             now: now_nanos(env),
-                            by_lease: true,
+                            by_lease: lease_reads,
                         },
                         None,
                         Some(id),

@@ -12,13 +12,36 @@ library: no program in it starts such a node yet, and such a node has run in the
 The crates are `ananke-env`, `ananke-storage`, `ananke-raft`, `ananke-shard` (its first version) and `ananke`, which
 holds the name and has no code. They depend on each other at 0.4.
 
+### Do not use 0.3.0
+
+Each server of 0.3.0 has these two faults, and each of them can lose a write that a client was told is done:
+
+- A server that gets a copy of the data from its leader goes on working in the files of its old store
+  ([#463](https://github.com/pchrysostomou/ananke/issues/463)).
+- A server whose store does not open once takes it for lost and gives it up for good, although a file that cannot be read
+  at that moment is enough for it. Where all servers start under the same condition, nobody has a copy left
+  ([#467](https://github.com/pchrysostomou/ananke/issues/467)).
+
+0.3.0 was never published on crates.io. Whoever has it took it from the tag `v0.3.0`. It is still good for one thing: to
+read what a store of 0.3.0 holds, as the next section says. The versions on crates.io before this one, 0.1.0 and 0.2.0,
+have no Raft in them and neither of these faults. But 0.2.0 has one of its own that can lose data, and 0.3.0 has it too: an
+open that cannot read a table once goes on without it, and the next flush loses it for good
+([#468](https://github.com/pchrysostomou/ananke/issues/468)). The issue says what to do with a store of 0.2.0 until you
+change to this release.
+
 ### Before you update
 
-**A Raft store of 0.3.0 does not open.** The layout of the keys has changed: a range's Raft state has a table of its own,
-and user data has moved from tenant 1 to tenant 2. The format has the number 2 now, in a file `RAFT-FORMAT`, which 0.3.0
-did not write. A server of this release that finds a store without it refuses to open it, names both formats, and changes
-nothing in it (D-059). There is no migration, and an older server must not be started on a new store. What is in a 0.3.0
-store can be read with 0.3.0 only: read it there, and write it to a new cluster.
+**A Raft store of 0.3.0 does not open.** The layout of the keys has changed: a range's Raft state has a table of its
+own, and user data has moved from tenant 1 to tenant 2. The format has the number 2 now, in a file `RAFT-FORMAT`, which
+0.3.0 did not write. A server of this release that finds a store without it refuses to open it, names both formats, and
+changes nothing in it (D-059). There is no migration, and an older server must not be started on a new store.
+
+What is in a 0.3.0 store can be read with 0.3.0 only, and a server of 0.3.0 gives up a store that does not open once
+(above). So stop all servers, and copy the directory of each of them before you start 0.3.0 again. Then read what is
+there, and write it to a new cluster. Write nothing to the old one. If a server says at its start that it refuses its
+store, or that its store lost state, stop all servers. Remove the cause that it names, for example a file that it may
+not read or a limit of open files that is too low. Put a copy of each directory back, keep the first copies, and start
+again. If the same server says so again and names damage, its store is damaged: read from the other two.
 
 **A store of `ananke-storage` alone**, from 0.2.0 or 0.3.0, opens as it is. Copy it before this release opens it for the
 first time, since there is no way back: 0.2.0 loses the log of any later release without an error. If your program sets
@@ -28,8 +51,8 @@ option. That open cuts the log where reading stops and deletes what stands behin
 
 **0.3.0 has a fault here, which this release mends** ([#445](https://github.com/pchrysostomou/ananke/issues/445)). It
 loses the log of a store that 0.2.0 wrote, and with it every write that is in no table yet, without an error. Whoever has
-such a store goes from 0.2.0 to this release, not by way of 0.3.0. Where it has to be 0.3.0, open the store with 0.2.0,
-make a checkpoint, and open that. What 0.3.0 has already cut off is gone; this release does not bring it back.
+such a store goes from 0.2.0 to this release, not by way of 0.3.0. What 0.3.0 has already cut off is gone; this release
+does not bring it back.
 
 **Do not mix builds in one cluster.** A node skips an entry of the log that its build cannot read. It reports no error, and
 its data then differs from the others' ([#409](https://github.com/pchrysostomou/ananke/issues/409); D-240, D-259, D-277).
@@ -73,8 +96,7 @@ and each time every node is back within 10 % of its share of replicas and leader
   the directory of the new store. So the server could find the new copy damaged and ask for it once more, or end
   although its disk was sound. Where one operation of the disk took long, it could also lose writes that it had
   acknowledged since, or go on with the store from before the snapshot, and nothing said so. A group can lose in that
-  way a write that a client was told is done. The old engine ends its work first now. 0.3.0 has this fault too, and
-  each server of 0.3.0 is one of these.
+  way a write that a client was told is done. The old engine ends its work first now.
 - **A server whose store did not open once gave it up for good**
   ([#467](https://github.com/pchrysostomou/ananke/issues/467)). One file that could not be read at that moment was
   enough, or too low a limit of open files. Where all servers of a group started so, nobody had a copy left, and writes
@@ -82,7 +104,8 @@ and each time every node is back within 10 % of its share of replicas and leader
 - **The storage engine went on without a table that it could not read once**
   ([#468](https://github.com/pchrysostomou/ananke/issues/468)). The next flush lost the table for good, and no later open
   said so. `Engine::open` returns the error of the disk now, and drops a table only where the table itself is damaged or
-  not there.
+  not there. Where a table can never be read, copy the directory and move that file away: the open then drops the table
+  and says so.
 - **An old copy could come back over newer writes** ([#435](https://github.com/pchrysostomou/ananke/issues/435)). A
   server of `ananke-raft` alone passed over two errors of its disk at a start. Such a start ends with the error now.
 - **A server went on leading after an apply that failed, and answered no more**
@@ -102,7 +125,7 @@ These can give wrong data, each in a rare case:
   starts. Give a server whose disk is gone a new id, and take the old one out. One of the first three nodes cannot be
   taken out yet, since the cluster's own two ranges stay on those three. If its disk is gone, the cluster goes on without
   it, but not without a second of the three (#426, below).
-- An older copy of a server's disk does the same harm ([#43](https://github.com/pchrysostomou/ananke/issues/43)), be it a
+- An older copy of a server's disk does the same harm ([#460](https://github.com/pchrysostomou/ananke/issues/460)), be it a
   backup or an earlier snapshot of a virtual machine. The server has forgotten what it acknowledged since, and nothing
   notices. Never let it go on from such a copy, and treat it as one whose disk is gone. Copies of all servers fit together
   only if none of them ran while the copies were made.
@@ -110,9 +133,15 @@ These can give wrong data, each in a rare case:
   memory alone which writes it has taken. So a copy that comes late, after a restart or at another server, can be taken for
   a new write, or be refused although the write was done. A client that hears nothing of a write must not send it again,
   under any number: it may have taken effect, or may do so yet.
+- A server whose disk says that it has synced and has not can forget its vote, or an entry that it acknowledged, in a loss
+  of power, and nothing notices ([#23](https://github.com/pchrysostomou/ananke/issues/23)). A cluster can lose an
+  acknowledged write by it. Use disks that keep what they have synced, without a write cache that a loss of power empties.
+- With `lease_reads` on, a node whose machine was suspended can tell another one that it has left a range when it has not,
+  and that one deletes a replica that counts ([#470](https://github.com/pchrysostomou/ananke/issues/470)). It was found by
+  reading and never seen. Leave `lease_reads` off wherever a machine can be suspended or paused.
 - `ananke-storage`, on a disk that says that it has synced and has not: a loss of power can take an acknowledged write, and
   the open does not report it ([#61](https://github.com/pchrysostomou/ananke/issues/61)). It was seen once, in 30,000 runs
-  of September.
+  of September. Use the disks that the line on #23 asks for.
 
 These can keep a range, or a server, from answering. None of them deletes what was written. But where two of three stores
 are lost, a write that only those two had is gone with them, so keep the damaged disks:
@@ -142,6 +171,9 @@ are lost, a write that only those two had is gone with them, so keep the damaged
 - `ananke-storage`: a memtable that is full waits in a queue until it is written to the disk, and the queue has no bound.
   Where writes come faster than the disk takes them, for long enough, memory grows until the process ends
   ([#456](https://github.com/pchrysostomou/ananke/issues/456)). The log has what was acknowledged.
+- `ananke-storage`: a copy of the data for another server waits until the flusher has nothing to do, and a node applies no
+  entry while one waits. Where the disk has work without a pause, its clients get no answers until that ends
+  ([#471](https://github.com/pchrysostomou/ananke/issues/471)). It was seen in the simulator only, with a memtable of 16 KiB.
 - Where 64 entries of one range that follow each other are larger than 16 MiB together, their leader cannot send them, and
   the range can stand still until another server leads, as after a stop of that one
   ([#454](https://github.com/pchrysostomou/ananke/issues/454)). Keep each write under 250 KiB: its key and its value
@@ -159,4 +191,4 @@ And these are limits:
 ## Before 0.4.0
 
 There were no notes. The tags `v0.1.0`, `v0.2.0` and `v0.3.0` say what each brought: the runtime and the simulator, the
-storage engine, and Raft.
+storage engine, and Raft. 0.3.0 is not to be used any more, as the notes above say.
