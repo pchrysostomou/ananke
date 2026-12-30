@@ -1196,7 +1196,7 @@ fn convert(
                 ("node", int(*node)),
                 ("from", int(*from)),
                 ("store", drawn(*store)),
-                ("at", Json::str(at.to_string())),
+                ("at", Json::str(&at.to_string())),
             ])),
         ),
         TraceEvent::NodeDrops {
@@ -1210,7 +1210,7 @@ fn convert(
             "ananke.node.drops",
             Some(Json::obj(vec![
                 ("node", int(*node)),
-                ("at", Json::str(at.to_string())),
+                ("at", Json::str(&at.to_string())),
                 ("from", int(*from)),
                 ("store", drawn(*store)),
                 ("cluster", drawn(*cluster)),

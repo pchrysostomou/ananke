@@ -358,7 +358,7 @@ pub fn studio(payload: &[u8]) -> Json {
         return Json::obj(vec![
             (
                 "type",
-                Json::str(format!("node.{:?}", head.kind).to_lowercase()),
+                Json::str(&format!("node.{:?}", head.kind).to_lowercase()),
             ),
             ("from", int(head.node)),
             ("len", int(body.len() as u64)),

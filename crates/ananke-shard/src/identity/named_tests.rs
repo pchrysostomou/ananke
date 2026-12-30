@@ -1,3 +1,4 @@
+use ananke_env::sim::{Sim, SimConfig};
 use ananke_raft::apply::Command;
 use ananke_raft::client::Request;
 
@@ -259,4 +260,131 @@ fn the_founders_have_no_address() {
     assert_eq!(founders(Variant::Correct, 2), names);
     let broken = Variant::AddressInTheFirstState;
     assert_ne!(founders(broken, 1), founders(broken, 2), "the broken one");
+}
+
+/// What each of the three has taken: the node, the sender, and the packet.
+type Heard = std::sync::Arc<Mutex<Vec<(u64, SocketAddr, Bytes)>>>;
+
+/// Node `id` with its socket at `at`. It sends `says` to the node named there every 100 milliseconds,
+/// and writes down what it takes.
+async fn speaks<E: Environment>(
+    env: E,
+    (id, at): (u64, SocketAddr),
+    rules: Variant,
+    says: Option<(u64, &'static [u8])>,
+    heard: Heard,
+) {
+    let mut is = is(Standing::Member, rules);
+    (is.node.node, is.node.store) = (id, 100 + id);
+    let socket = env.net().bind(at).await.expect("a socket");
+    let socket = std::sync::Arc::new(Named::node(env.clone(), socket, is));
+    if let Some((to, what)) = says {
+        let (socket, clock) = (socket.clone(), env.clone());
+        env.spawn("says", async move {
+            loop {
+                let (to, what) = (name(ServerId(to)), Bytes::from_static(what));
+                socket.send(to, what).await.expect("sent");
+                clock.clock().sleep(Duration::from_millis(100)).await;
+            }
+        });
+    }
+    while let Ok((from, body)) = socket.recv().await {
+        lock(&heard).push((id, from, body));
+    }
+}
+
+/// Node 1 says yes to node 2. While that is under way, nodes 2 and 3 exchange their addresses. What is
+/// taken before node 2 has said anything from its new place, and what is taken afterwards.
+fn exchanged(rules: Variant) -> [Vec<(u64, SocketAddr, Bytes)>; 2] {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let nodes = [1, 2, 3].map(|_| sim.add_node());
+    let heard = Heard::default();
+    let start = |sim: &Sim, id: u64, at, says| {
+        let env = sim.env(nodes[id as usize - 1]);
+        let node = speaks(env.clone(), (id, place(at)), rules, says, heard.clone());
+        env.spawn("node", node);
+    };
+    start(&sim, 2, 2, None);
+    start(&sim, 3, 3, None);
+    start(&sim, 1, 1, Some((2, b"yes")));
+    sim.run_for(Duration::from_nanos(1));
+    let under_way = sim.hold_frames(nodes[0], nodes[1]);
+    assert_eq!(under_way, 1, "the yes is under way");
+    for node in [nodes[1], nodes[2]] {
+        sim.crash(node);
+        sim.restart(node);
+    }
+    start(&sim, 3, 2, None);
+    sim.run_for(Duration::from_millis(1));
+    sim.release_frames(nodes[0], nodes[1]);
+    sim.run_for(Duration::from_secs(3));
+    let before = std::mem::take(&mut *lock(&heard));
+    start(&sim, 2, 3, Some((1, b"here I am")));
+    sim.run_for(Duration::from_secs(3));
+    let after = std::mem::take(&mut *lock(&heard));
+    [before, after]
+}
+
+#[test]
+fn a_yes_under_way_counts_for_nobody_else_when_two_nodes_exchange_addresses() {
+    let [before, after] = exchanged(Variant::Correct);
+    assert_eq!(
+        before,
+        [],
+        "node 3 has the address, and the yes is not for it"
+    );
+    let yes = (2, name(ServerId(1)), Bytes::from_static(b"yes"));
+    assert!(
+        after.contains(&yes),
+        "node 2 is heard and found at its place"
+    );
+    assert!(after.iter().all(|(id, ..)| *id != 3), "nothing for node 3");
+    let [before, _] = exchanged(Variant::NoReceiver);
+    let yes = (3, name(ServerId(1)), Bytes::from_static(b"yes"));
+    assert!(
+        before.contains(&yes),
+        "the broken node takes the yes to another"
+    );
+}
+
+/// The plain socket gives and takes the bytes as they are, and a client reads what a node answers.
+#[test]
+fn a_plain_socket_adds_nothing() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    let longest = std::sync::Arc::new(AtomicU64::new(0));
+    let found = longest.clone();
+    env.clone().spawn("plain", async move {
+        let bare = env.net().bind(place(1)).await.expect("a socket");
+        let plain = env.net().bind(place(2)).await.expect("a socket");
+        let plain = Named::plain(env.clone(), plain);
+        assert_eq!(
+            (plain.local_addr(), plain.largest()),
+            (place(2), MAX_FRAME_LEN)
+        );
+        let packet = Bytes::from(vec![0x60; MAX_FRAME_LEN]);
+        plain.send(place(1), packet.clone()).await.expect("sent");
+        assert_eq!(
+            bare.recv().await.expect("a packet"),
+            (place(2), packet.clone())
+        );
+        bare.send(place(2), packet.clone()).await.expect("sent");
+        assert_eq!(plain.recv().await.expect("a packet"), (place(1), packet));
+        // The longest packet of a node that knows who it is fits the wire with its head, and no longer.
+        let socket = env.net().bind(place(3)).await.expect("a socket");
+        let named = Named::node(env.clone(), socket, is(Standing::Member, Variant::Correct));
+        let most = named.largest();
+        let two = name(ServerId(2));
+        named
+            .send(two, Bytes::from(vec![1; most]))
+            .await
+            .expect("it fits");
+        let over = named.send(two, Bytes::from(vec![1; most + 1])).await;
+        assert!(over.is_err(), "one byte more does not");
+        found.store(most as u64, Ordering::Relaxed);
+    });
+    sim.run_for(Duration::from_secs(60));
+    let most = longest.load(Ordering::Relaxed);
+    assert_eq!(most, (MAX_FRAME_LEN - HEAD_LEN) as u64, "all of it ran");
 }
