@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{Environment, Instant, NodeId, RangeRemovedCause, TraceEvent};
-use ananke_raft::apply::{Command, Outcome, user_key_of};
+use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::core::Variants;
 use ananke_raft::invariants::election_safety;
@@ -180,7 +180,7 @@ pub fn exchanged(seed: u64, rules: Variant) -> Exchanged {
     }
 }
 
-/// The state of every range in an engine: its keys and values.
+/// What an engine holds: its keys and values.
 pub type State = BTreeMap<Bytes, Bytes>;
 
 /// What node 1 has of the cluster's first state, by two files that differ in addresses alone.
@@ -188,7 +188,8 @@ pub type State = BTreeMap<Bytes, Bytes>;
 pub struct FirstStates {
     /// At a founding by each of the two.
     pub founded: [State; 2],
-    /// By the second one at a re-seed of the node that the first one founded.
+    /// Of the same keys, by the second one at a re-seed of the node that the first one founded. A re-seed
+    /// writes marks of its own beside them.
     pub again: State,
 }
 
@@ -214,11 +215,12 @@ pub fn first_states(seed: u64, rules: Variant) -> FirstStates {
         process(env, moved, rules).await;
     });
     sim.run_for(FOUNDED);
-    let again = on_disk(&mut sim, machines[0], &generation_dir(&dir, 1));
+    let mut again = on_disk(&mut sim, machines[0], &generation_dir(&dir, 1));
+    again.retain(|key, _| founded[0].contains_key(key));
     FirstStates { founded, again }
 }
 
-/// The state in the engine at `dir`, read after a loss of power. The node is up again and does nothing.
+/// What the engine at `dir` holds, read after a loss of power. The node is up again and does nothing.
 fn on_disk(sim: &mut Sim, at: NodeId, dir: &Path) -> State {
     let found: Arc<Mutex<Option<State>>> = Arc::default();
     sim.crash(at);
@@ -230,9 +232,7 @@ fn on_disk(sim: &mut Sim, at: NodeId, dir: &Path) -> State {
         let (version, last) = (engine.snapshot(), [0xff; 16]);
         let scanned = engine.scan(&[][..]..&last[..], &version).await;
         let scanned = scanned.expect("it reads");
-        let state = scanned.into_iter();
-        let state = state.filter(|(key, _)| user_key_of(key).is_some());
-        *out.lock().expect("the read") = Some(state.collect());
+        *out.lock().expect("the read") = Some(scanned.into_iter().collect());
     });
     sim.run_for(FOUNDED);
     sim.crash(at);
