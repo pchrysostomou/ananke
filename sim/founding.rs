@@ -41,6 +41,8 @@ use crate::ranges;
 /// How long a run goes on at most, and after its end.
 const LONGEST: u64 = 300;
 const AFTER: Duration = Duration::from_secs(5);
+/// How soon a node that founds has to say again for whom it waits. It does so each second.
+const SAYS: Duration = Duration::from_secs(10);
 /// Within how many milliseconds of the order the mishap comes.
 const MOMENTS: u64 = 9_000;
 /// How long a person who hears nothing waits before asking, and how long before typing again.
@@ -180,6 +182,21 @@ impl Report {
         (!self.given_up.is_empty()).then(|| self.given_up.is_subset(&self.gone))
     }
 
+    /// Whether at each first node somebody has heard last for whom it waits, or that it is a member.
+    fn waits(&self) -> bool {
+        let says = |told: &Option<Told>| match told {
+            Some(Told::Waits(one, _)) => *one != 0,
+            Some(Told::Held(..) | Told::Member(..)) => true,
+            _ => false,
+        };
+        let firsts: BTreeSet<usize> = self.told.iter().map(|(at, _)| *at).collect();
+        let said = |first: usize| {
+            let mut words = self.told.iter().filter(|(at, _)| *at == first);
+            words.any(|(_, told)| says(told))
+        };
+        firsts.into_iter().all(said)
+    }
+
     /// Whether this run needs nothing more.
     fn ended(&self) -> bool {
         let all = if self.mishap.loses_a_disk() { 2 } else { 3 };
@@ -232,20 +249,7 @@ impl Report {
         if !six && clusters.values().filter(|living| **living >= 2).count() > 1 {
             return Err(format!("two clusters with two members each: {clusters:x?}"));
         }
-        let says = |told: &Option<Told>| match told {
-            Some(Told::Waits(one, _)) => *one != 0,
-            Some(Told::Held(..) | Told::Member(..)) => true,
-            _ => false,
-        };
-        let waits = self.shape != Shape::Three && {
-            let firsts: BTreeSet<usize> = self.told.iter().map(|(at, _)| *at).collect();
-            let said = |first: usize| {
-                let mut words = self.told.iter().filter(|(at, _)| *at == first);
-                words.any(|(_, told)| says(told))
-            };
-            firsts.into_iter().all(said)
-        };
-        if !self.ended() && !waits {
+        if !self.ended() && (self.shape == Shape::Three || !self.waits()) {
             let what = format!("clusters {clusters:x?}, told {:?}", self.told);
             return Err(format!(
                 "no cluster, and nobody says for whom it waits: {what}"
@@ -665,6 +669,13 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         if report.ended() || long {
             sim.run_for(AFTER);
             look(&sim, &mut report);
+            // An order can be taken at this very end, and `Founds` be overtaken by the word that follows it.
+            // So a node has a moment to say again for whom it waits.
+            let until = sim.now() + SAYS;
+            while shape != Shape::Three && !report.ended() && !report.waits() && sim.now() < until {
+                sim.run_for(Duration::from_secs(1));
+                look(&sim, &mut report);
+            }
             return report;
         }
     }
