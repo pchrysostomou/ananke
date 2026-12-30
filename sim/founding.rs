@@ -125,6 +125,8 @@ const WRITES: u64 = 12;
 const MAKING: u64 = 14_000;
 /// The digest of `[cluster]` once a person has corrected it.
 const CORRECTED: u32 = 0x5c6d_7e8f;
+/// The longest that a packet is under way.
+const LATEST: Duration = Duration::from_millis(1_500);
 /// How long a person needs to see that the numbers were right before.
 const WRONG: Duration = Duration::from_secs(10);
 
@@ -502,7 +504,7 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         p_drop: 0.1,
         p_duplicate: 0.1,
         delay_min: Duration::from_millis(1),
-        delay_max: Duration::from_millis(1_500),
+        delay_max: LATEST,
         ..config.net
     };
     // Each call of the disk takes its time, so a loss of power can come between any two of them.
@@ -548,6 +550,7 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
     let within = draw.below(MAKING);
     let mut old = BTreeSet::new();
     let since = sim.now();
+    let mut cut = None;
     match (mishap, mishap.behind(seed)) {
         (
             Mishap::AfterTheList | Mishap::AfterMember | Mishap::MemberLost | Mishap::LostAtMember,
@@ -572,6 +575,7 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
                 let others: Vec<NodeId> = others.filter(|node| *node != member).collect();
                 sim.partition(&[member], &others);
                 let written = sim.now();
+                cut = Some(written);
                 while !is_silent(&told, which)
                     && sim.now().duration_since(written) < Duration::from_secs(LONGEST)
                 {
@@ -632,7 +636,9 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
                 }
             }
             sim.run_for(down);
-            if mishap == Mishap::MemberLost {
+            if let Some(cut) = cut {
+                // A word of that member from before the cut must not come after it.
+                sim.run_for(LATEST.saturating_sub(sim.now().duration_since(cut)));
                 sim.heal();
             }
             start(&sim, &machines[which], rules);
