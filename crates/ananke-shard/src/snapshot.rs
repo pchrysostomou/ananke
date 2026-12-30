@@ -56,7 +56,7 @@ use std::ops::Range as KeyRange;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ananke_env::{Environment, FileSystem, Instant, MAX_FRAME_LEN};
+use ananke_env::{Environment, FileSystem, Instant};
 use ananke_raft::types::{Index, ServerId, Term};
 use bytes::Bytes;
 
@@ -1388,6 +1388,7 @@ pub(crate) const ONCE: Moment<'static> = Moment {
 
 #[cfg(test)]
 mod tests {
+    use ananke_env::MAX_FRAME_LEN;
     use std::path::Path;
 
     use super::*;

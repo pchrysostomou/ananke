@@ -84,7 +84,7 @@ use crate::collection::{
 };
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::frame::decode;
-use crate::identity::{Identity, Named};
+use crate::identity::Named;
 use crate::ids::{self, IdBlocks};
 use crate::inbox::{Inbox, Received};
 use crate::install::{self, SnapAnswer, SnapJob};
@@ -294,7 +294,7 @@ pub struct ServerConfig {
     /// `None` is a node that takes an empty engine for a new one, as every node did before D-306
     /// (ananke#43).
     // D-306
-    pub identity: Option<Identity>,
+    pub identity: Option<crate::identity::Identity>,
 }
 
 /// How many bootstrap nodes a cluster has: exactly as many as the replication factor,
@@ -6042,7 +6042,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // who it is has the names of the three there, and no address.
     let founders = identity
         .as_ref()
-        .map_or_else(|| servers.clone(), Identity::founders);
+        .map_or_else(|| servers.clone(), crate::identity::Identity::founders);
     // `AnyFreshNodeBootstraps`: a node not named takes a fresh store for a bootstrap
     // anyway, with the address book for the voters it was not given (D-096).
     // PROPOSED(D-108): the instrument read from the range layer's set.
