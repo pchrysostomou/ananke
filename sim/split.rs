@@ -321,6 +321,7 @@ pub fn server_config_with(
         range_variants,
         rebalance: None,
         trace_rounds: false,
+        identity: None,
     }
 }
 

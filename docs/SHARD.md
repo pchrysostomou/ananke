@@ -214,7 +214,9 @@ it is issue #43, which asks for a rule that tells such a node from one bootstrap
 new cluster (Q7). The scenarios of `sim/disks.rs` show it on this node and on one that
 bootstraps nothing: there the placeholder of a range that the node held votes with an
 empty log. On both, two servers lead one term, and a write is gone although a client was
-told that it is done (D-305).
+told that it is done (D-305). What stands on a node's disk can now say who the node is, and
+a start that goes by it founds nothing on an empty one: it waits (D-306). Nothing sets that
+yet but tests.
 
 **A node that joins.** It starts with no ranges and knows range 0's addresses. It is
 added by an operator's `AddNode`, a write to range 0 (Q8); the rebalancer then moves

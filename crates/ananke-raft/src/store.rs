@@ -71,6 +71,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ananke_env::{Environment, File, FileSystem, OpenOptions, WalStop, WalStopReason};
+use ananke_storage::crc32c::crc32c;
 use ananke_storage::damage::Malformed;
 use ananke_storage::manifest;
 use ananke_storage::{Engine, EngineConfig, EngineRecovery, Snapshot, WriteBatch};
@@ -556,6 +557,15 @@ pub fn marker_path(engine_dir: &Path) -> PathBuf {
     engine_dir.join(STORE_MARKER)
 }
 
+/// Whether `name` stands in an engine's directory before the engine is opened: the format's record,
+/// the marker, or the unfinished one of either.
+// D-306
+#[must_use]
+pub fn before_the_engine(name: &str) -> bool {
+    use crate::format::{FORMAT_FILE, FORMAT_TMP};
+    [FORMAT_FILE, FORMAT_TMP, STORE_MARKER, MARKER_TMP].contains(&name)
+}
+
 /// Reads a whole file, or `None` if it does not exist.
 async fn read_whole<E: Environment>(env: &E, path: &Path) -> io::Result<Option<Bytes>> {
     let file = match env.fs().open(path, OpenOptions::new().read(true)).await {
@@ -568,9 +578,27 @@ async fn read_whole<E: Environment>(env: &E, path: &Path) -> io::Result<Option<B
     Ok(Some(file.read_at(0, size).await?))
 }
 
-/// What a whole store's marker holds.
+/// What a whole store's marker holds, where nobody has given the store a number.
 // D-044: a durable refusal, and a refused engine that does no work.
 const MARKER_WHOLE: &[u8] = b"ananke raft store\n";
+
+/// How the one line of a marker begins that names its store. The number follows, in sixteen
+/// digits, then ` crc ` with the CRC-32C of all before it, and the end of the line. So a marker that
+/// is cut anywhere is none of the forms, and never one of a store without a number. And one with a
+/// changed byte names no other store: it says nothing that a start can go by, which is a loss.
+// D-306
+const MARKER_NAMED: &[u8] = b"ananke raft store ";
+
+/// How many digits a store's number has there.
+const MARKER_DIGITS: usize = 16;
+
+/// How many bytes stand at the end behind ` crc `: the sum's digits and the end of the line.
+const MARKER_SUM: usize = 9;
+
+/// How a marker begins that a later version of this program has written. The number of its form
+/// follows.
+// D-306
+const MARKER_LATER: &[u8] = b"ananke raft store form ";
 
 /// What a lost store's marker starts with; the refusal's reason follows, on one
 /// line of its own.
@@ -585,25 +613,137 @@ pub enum Marker {
     /// of many ranges, which marks its configured directory only when it loses state, or
     /// a re-seed was building it when the process ended (D-212).
     Absent,
-    /// A store, whole as far as the marker knows.
-    Whole,
+    /// A store, whole as far as the marker knows, with the number of the store where its node
+    /// knows who it is (D-306).
+    Whole(Option<u64>),
     /// A store that lost state, with the reason the refusal recorded.
     Lost(String),
+    /// A store that a later version of this program has marked, in the form of this number.
+    /// It is neither whole nor lost for this version, which writes nothing there.
+    // D-306
+    Later(u32),
+}
+
+/// How a marker is written and read. The first is right, and the others show what its form is for.
+// D-306
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MarkerVariant {
+    /// One line, and a later form is told from a loss.
+    #[default]
+    Correct,
+    /// Known-buggy: the store's number has a line of its own behind the line of a store without
+    /// one. A write that is cut between the two leaves a whole store without a number.
+    NumberInTheSecondLine,
+    /// Known-buggy: what a later version has written counts as a loss, as it did before D-306.
+    LaterIsLost,
+    /// Known-buggy: the sum behind the store's number is written and nobody compares it. A changed
+    /// byte in the number makes the engine another store's.
+    SumNotCompared,
+    /// The reader of release 0.4.0, which knows neither a number nor a later form: all but the
+    /// marker of a whole store without a number is a loss.
+    KnowsNoNumber,
+}
+
+impl MarkerVariant {
+    /// What stands before a store's number.
+    fn named(self) -> &'static [u8] {
+        match self {
+            MarkerVariant::NumberInTheSecondLine => MARKER_WHOLE,
+            _ => MARKER_NAMED,
+        }
+    }
+}
+
+/// The marker of a whole store, with its number where it has one.
+// D-306
+#[must_use]
+pub fn whole_mark(store: Option<u64>, variant: MarkerVariant) -> Vec<u8> {
+    let Some(store) = store else {
+        return MARKER_WHOLE.to_vec();
+    };
+    let mut mark = [variant.named(), format!("{store:016x}").as_bytes()].concat();
+    let sum = crc32c(&mark);
+    mark.extend_from_slice(format!(" crc {sum:08x}\n").as_bytes());
+    mark
+}
+
+/// The marker of the engine that a joining node is making for the store of this number, until
+/// all is in it. It says lost, so nobody opens such an engine.
+// D-306
+#[must_use]
+pub fn joining_mark(store: u64) -> Vec<u8> {
+    lost_mark(&joining(store))
+}
+
+/// The reason in a [`joining_mark`].
+fn joining(store: u64) -> String {
+    format!("joining {store:016x}")
+}
+
+/// The number of the store that `bytes` name, if they are what [`whole_mark`] writes for it, to the
+/// last byte.
+fn named_store(bytes: &[u8], variant: MarkerVariant) -> Option<u64> {
+    let digits = bytes.strip_prefix(variant.named())?.get(..MARKER_DIGITS)?;
+    let store = u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+    let mark = whole_mark(Some(store), variant);
+    let compared = match variant {
+        MarkerVariant::SumNotCompared => mark.len() - MARKER_SUM,
+        _ => mark.len(),
+    };
+    let same = bytes.len() == mark.len() && bytes[..compared] == mark[..compared];
+    (store != 0 && same).then_some(store)
+}
+
+/// The number at the beginning of `text`, the highest one where it is higher still, or `None`
+/// where no digit stands there. Forms are told apart by it, so a number that is too long to
+/// be read is a later form like any other.
+// D-306
+#[must_use]
+pub fn form_number(text: &[u8]) -> Option<u32> {
+    let digits = text.iter().take_while(|byte| byte.is_ascii_digit());
+    digits.fold(None, |number, digit| {
+        let number: u32 = number.unwrap_or(0);
+        Some(
+            number
+                .saturating_mul(10)
+                .saturating_add(u32::from(digit - b'0')),
+        )
+    })
 }
 
 impl Marker {
     /// What a marker file that holds `bytes` says, or its absence for `None`. Any content
-    /// that is not exactly a whole store's is a lost one: the marker is written in place,
+    /// that is not exactly a whole store's, nor begins as a later version's, is a lost one: a
+    /// marker without a number is written in place,
     /// so a write that a crash cut short leaves a file that is neither. The store it stands
     /// for is then the one that a refusal was writing about (RAFT.md §3, D-022), or one
     /// that a re-seed had not finished (D-212).
     #[must_use]
     pub fn of(bytes: Option<&[u8]>) -> Self {
+        Self::of_under(bytes, MarkerVariant::Correct)
+    }
+
+    /// [`of`](Self::of) under `variant`.
+    // D-306
+    #[must_use]
+    pub fn of_under(bytes: Option<&[u8]>, variant: MarkerVariant) -> Self {
         let Some(bytes) = bytes else {
             return Marker::Absent;
         };
         if bytes == MARKER_WHOLE {
-            return Marker::Whole;
+            return Marker::Whole(None);
+        }
+        if variant != MarkerVariant::KnowsNoNumber
+            && let Some(store) = named_store(bytes, variant)
+        {
+            return Marker::Whole(Some(store));
+        }
+        if !matches!(
+            variant,
+            MarkerVariant::LaterIsLost | MarkerVariant::KnowsNoNumber
+        ) && let Some(form) = bytes.strip_prefix(MARKER_LATER).and_then(form_number)
+        {
+            return Marker::Later(form);
         }
         Marker::Lost(match bytes.strip_prefix(MARKER_LOST) {
             Some(rest) => String::from_utf8_lossy(rest).trim().to_owned(),
@@ -624,6 +764,18 @@ impl Marker {
 /// The filesystem's.
 // D-044: a durable refusal, and a refused engine that does no work.
 pub async fn marker<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<Marker> {
+    let bytes = marker_bytes(env, engine_dir).await?;
+    Ok(Marker::of(bytes.as_deref()))
+}
+
+/// What `engine_dir`'s marker holds, byte for byte: whoever asks whether a mark is the beginning
+/// of one of his own needs more than what it says.
+///
+/// # Errors
+///
+/// The filesystem's.
+// D-306
+pub async fn marker_bytes<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<Option<Bytes>> {
     let path = marker_path(engine_dir);
     let bytes = read_whole(env, &path).await?;
     // The marker is written in place. A process that was killed before its sync leaves one that
@@ -633,7 +785,37 @@ pub async fn marker<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<Ma
         env.fs().sync_left_behind(&path).await?;
         env.fs().sync_left_behind(engine_dir).await?;
     }
-    Ok(Marker::of(bytes.as_deref()))
+    Ok(bytes)
+}
+
+/// Why a start leaves a store alone that a later version of this program has marked, as the
+/// `InvalidData` error that it ends with. It is no [`LostState`]: nothing is lost there, so
+/// nobody marks the store lost or builds another one in its place.
+// D-306
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaterStore(pub u32);
+
+impl std::fmt::Display for LaterStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a later version of this program has written the store, in form {}: start that \
+             version, the store is healthy",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for LaterStore {}
+
+/// What release 0.4.0 asks of the marker before the engine opens ([`MarkerVariant::KnowsNoNumber`]).
+// D-306
+pub(crate) async fn refuse_as_release_040<E: Environment>(env: &E, dir: &Path) -> io::Result<()> {
+    let bytes = marker_bytes(env, dir).await?;
+    match Marker::of_under(bytes.as_deref(), MarkerVariant::KnowsNoNumber) {
+        Marker::Lost(reason) => Err(LostState::from_mark(reason).into_io()),
+        _ => Ok(()),
+    }
 }
 
 /// The check before the engine opens: a directory whose store marker
@@ -653,7 +835,7 @@ pub async fn marker<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<Ma
 /// # Errors
 ///
 /// `InvalidData` carrying a [`LostState`] with [`Damage::MarkedLost`],
-/// [`Damage::MarkedCurrentMissing`] or [`Damage::MarkedCurrentUnreadable`];
+/// [`Damage::MarkedCurrentMissing`] or [`Damage::MarkedCurrentUnreadable`], or a [`LaterStore`];
 /// otherwise the filesystem's.
 // D-041: the crash-safe adoption and the store identity marker.
 // D-044: a durable refusal, and a refused engine that does no work.
@@ -661,7 +843,10 @@ pub async fn refuse_lost_store<E: Environment>(env: &E, engine_dir: &Path) -> io
     match marker(env, engine_dir).await? {
         Marker::Absent => return Ok(()),
         Marker::Lost(reason) => return Err(LostState::from_mark(reason).into_io()),
-        Marker::Whole => {}
+        Marker::Later(form) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, LaterStore(form)));
+        }
+        Marker::Whole(_) => {}
     }
     match read_whole(env, &manifest::current_path(engine_dir)).await? {
         None => Err(LostState::from_damage(Damage::MarkedCurrentMissing).into_io()),
@@ -684,12 +869,59 @@ pub async fn refuse_lost_store<E: Environment>(env: &E, engine_dir: &Path) -> io
 /// directory the re-seed built, once the refused mark of the last replica in it is
 /// durable. There it says that the directory may be opened at all (D-212).
 ///
+/// `store` is the number of the store, where its node knows who it is (D-306). Such a mark is
+/// written beside and renamed, so a crash leaves the one that was there or the whole new one. It
+/// is written over nothing but the mark of an engine that is being made for this very store
+/// ([`joining_mark`]), or where none is. `None` writes the mark of a store without a number, in
+/// place, and leaves one with a number as it is.
+///
+/// # Errors
+///
+/// `InvalidData` where the directory is marked as another store's, as a lost one or by a later
+/// version; otherwise the filesystem's.
+// D-041: the crash-safe adoption and the store identity marker.
+// D-306
+pub async fn mark_store<E: Environment>(
+    env: &E,
+    engine_dir: &Path,
+    store: Option<u64>,
+) -> io::Result<()> {
+    let Some(store) = store else {
+        return mark_store_under(env, engine_dir, Variants::correct()).await;
+    };
+    let says = match marker(env, engine_dir).await? {
+        Marker::Whole(Some(there)) if there == store => return Ok(()),
+        Marker::Absent => None,
+        Marker::Lost(reason) if reason == joining(store) => None,
+        Marker::Whole(Some(there)) => Some(format!("of store {there:016x}")),
+        Marker::Whole(None) => Some("of a store without a number".to_owned()),
+        Marker::Lost(reason) => Some(format!("of a lost store: {reason}")),
+        Marker::Later(form) => Some(LaterStore(form).to_string()),
+    };
+    if let Some(says) = says {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the engine is not marked for store {store:016x}, since its mark is {says}"),
+        ));
+    }
+    let mark = whole_mark(Some(store), MarkerVariant::Correct);
+    write_marker_beside(env, engine_dir, Bytes::from(mark)).await
+}
+
+/// Marks the engine in `engine_dir` as one that a joining node is making for `store`
+/// ([`joining_mark`]), beside and renamed. Its node writes it before anything but the format's
+/// record is in the directory, and again before it takes the first file out.
+///
 /// # Errors
 ///
 /// The filesystem's.
-// D-041: the crash-safe adoption and the store identity marker.
-pub async fn mark_store<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<()> {
-    mark_store_under(env, engine_dir, Variants::correct()).await
+// D-306
+pub async fn mark_store_joining<E: Environment>(
+    env: &E,
+    engine_dir: &Path,
+    store: u64,
+) -> io::Result<()> {
+    write_marker_beside(env, engine_dir, Bytes::from(joining_mark(store))).await
 }
 
 /// [`mark_store`] under `variants`: [`Variant::FailedOpenIsLoss`] leaves the marker as a write that
@@ -701,8 +933,12 @@ pub(crate) async fn mark_store_under<E: Environment>(
     variants: Variants,
 ) -> io::Result<()> {
     let before = marker(env, engine_dir).await?;
-    if before == Marker::Whole {
-        return Ok(());
+    match before {
+        Marker::Whole(_) => return Ok(()),
+        Marker::Later(form) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, LaterStore(form)));
+        }
+        Marker::Absent | Marker::Lost(_) => {}
     }
     let marked = write_marker(env, engine_dir, Bytes::from_static(MARKER_WHOLE)).await;
     // A marker that is cut short says of its store that it is lost. This directory had none when the
@@ -734,11 +970,16 @@ pub async fn mark_store_lost<E: Environment>(
     engine_dir: &Path,
     reason: &str,
 ) -> io::Result<()> {
+    write_marker(env, engine_dir, Bytes::from(lost_mark(reason))).await
+}
+
+/// The marker of a store that lost state, with the reason on one line.
+fn lost_mark(reason: &str) -> Vec<u8> {
     let mut content = Vec::with_capacity(MARKER_LOST.len() + reason.len() + 1);
     content.extend_from_slice(MARKER_LOST);
     content.extend(reason.bytes().map(|b| if b == b'\n' { b' ' } else { b }));
     content.push(b'\n');
-    write_marker(env, engine_dir, Bytes::from(content)).await
+    content
 }
 
 /// Whether `engine_dir`'s marker says the store there lost state.
@@ -775,6 +1016,28 @@ async fn write_marker<E: Environment>(
         .await?;
     file.write_at(0, content).await?;
     file.sync().await?;
+    fs.sync_dir(engine_dir).await
+}
+
+/// The name that a marker has until it is whole on the disk and takes its own.
+// D-306
+pub(crate) const MARKER_TMP: &str = "RAFT-STORE.tmp";
+
+/// Writes the marker's content beside, synced, and renames it to the marker, with the directory
+/// synced after. A crash leaves the marker that was there, or this one.
+// D-306
+async fn write_marker_beside<E: Environment>(
+    env: &E,
+    engine_dir: &Path,
+    content: Bytes,
+) -> io::Result<()> {
+    let fs = env.fs();
+    let tmp = engine_dir.join(MARKER_TMP);
+    let options = OpenOptions::new().write(true).create(true).truncate(true);
+    let file = fs.open(&tmp, options).await?;
+    file.write_at(0, content).await?;
+    file.sync().await?;
+    fs.rename(&tmp, &marker_path(engine_dir)).await?;
     fs.sync_dir(engine_dir).await
 }
 

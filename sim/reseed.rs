@@ -1223,6 +1223,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         range_variants: RangeVariants::correct(),
         rebalance: None,
         trace_rounds: false,
+        identity: None,
     }
 }
 

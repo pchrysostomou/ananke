@@ -189,6 +189,7 @@ fn met(seed: u64, place: Place, old: bool) -> Met {
             range_variants: RangeVariants::correct(),
             rebalance: None,
             trace_rounds: false,
+            identity: None,
         };
         let (env, errors, unsaid) = (sim.env(node), errors.clone(), unsaid.clone());
         env.clone().spawn("node", async move {

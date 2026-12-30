@@ -75,6 +75,7 @@ fn starts_under(
             range_variants,
             rebalance: None,
             trace_rounds: false,
+            identity: None,
         };
         run(env, config).await.expect("the node runs");
     });

@@ -590,7 +590,7 @@
 23	shard	0.4	seed_411_a_run_goes_on_for_a_freeze_whatever_its_policy_is	3
 23	steps	0.2	a_record_costs_the_balance_check_the_same_at_three_thousand_ranges_as_at_thirty	2
 23	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 24: 15046.6 cpu s
+# shard 24: 15069.8 cpu s
 24	split	3202.1	a_leader_that_never_retakes_after_an_overlap_refusal_leaves_x_without_its_right_half	3
 24	balance	2771.0	what_was_on_a_lost_store_is_replaced_before_anything_is_evened_out	1
 24	raft	2048.5	a_leader_that_ignores_incarnations_never_forgets	4
@@ -607,6 +607,7 @@
 24	collection	70.9	a_leader_that_never_gives_a_change_up_refuses_the_silent_node_every_time	6
 24	ranges	62.7	a_voter_that_was_fed_while_it_ran_starts_again_with_what_the_install_wrote	5
 24	collection	45.0	a_move_whose_joint_entry_the_next_leader_holds_refuses_node_4_and_ends	3
+24	reseed	23.2	a_reseed_that_was_cut_off_is_no_engine_that_is_gone	2
 24	merge_folds	13.8	check_12_reads_alike_where_a_right_range_is_freed_before_the_abort	5
 24	cores	12.9	a_leader_whose_joint_entry_goes_in_beside_an_open_fence_is_caught	2
 24	node	4.9	seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse	5

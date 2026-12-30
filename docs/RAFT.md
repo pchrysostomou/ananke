@@ -1006,9 +1006,11 @@ in Stage A writes; a range may span tenants.
 **The format record.** Nothing in the engine says which layout a store directory
 holds, so the store records it in a file of its own, `RAFT-FORMAT`, beside the store
 marker: two checksummed copies of the format version in one block, 37 bytes each at
-offsets 0 and 37. Format 1 is ananke-raft 0.3.0's, which records none; format 2 is
-the layout above, the only one this build reads or writes. The name, the magic, the
-copy's shape and offsets are permanent, so any build can read any build's version.
+offsets 0 and 37. Format 1 is ananke-raft 0.3.0's, which records none. Format 2 is
+the layout above. Format 3 is the same layout in a store that has a number, and its
+marker names it (D-306). This build reads both, and writes 3 for a store with a
+number and 2 for every other. The name, the magic, the copy's shape and offsets are
+permanent, so any build can read any build's version.
 
 The record is read before anything writes: a directory holding a store's files and
 no record is ananke-raft 0.3.0's and is refused unread, with nothing written to it
@@ -1059,8 +1061,10 @@ says it was a store and holds no `CURRENT` that parses (D-041, D-044). The marke
 through the engine. It is written whole once the engine and the store have opened; at
 every refusal, before the refusal is traced, it is rewritten in place to say the store
 lost state and why, synced with its directory, so a refusal outlives the process that
-made it; anything but the whole store's line reads as lost; and once it says lost, only
-an adoption writes it whole again (§1, D-044). A refused engine does no more work: one
+made it; the whole store's line may name the store's number, with a sum behind it;
+anything else reads as lost, but for a marker that a later version wrote, which ends the
+start and stays as it is (D-306); and once it says lost, only an adoption writes it
+whole again (§1, D-044). A refused engine does no more work: one
 whose recovery lost writes never starts its flusher, and one the store refused is
 quiesced, so no flush, manifest switch or deleted log segment can make the lost store
 look whole to the next start (D-044).
