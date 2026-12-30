@@ -243,7 +243,7 @@ mod tests {
     }
 
     fn whole(generation: u64) -> Candidate {
-        candidate(generation, Marker::Whole)
+        candidate(generation, Marker::Whole(None))
     }
 
     fn unmarked(generation: u64) -> Candidate {
@@ -432,7 +432,7 @@ mod tests {
             present.push(Candidate {
                 generation: next_generation(&present, correct()),
                 path: next,
-                marker: Marker::Whole,
+                marker: Marker::Whole(None),
             });
         }
         assert_eq!(taken.len(), 4);

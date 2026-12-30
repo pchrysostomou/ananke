@@ -16,6 +16,7 @@
 //! | `NodePaused` / `NodeResumed`             | `log` `ananke.node.paused` / `.resumed`       |
 //! | `NodeKilled`                             | `log` `ananke.node.killed`                    |
 //! | `DiskDelaySet`                           | `log` `ananke.fs.delay-set`                   |
+//! | `DiskTaken` / `DiskPut`                  | `log` `ananke.fs.disk-taken` / `.disk-put`    |
 //! | `ClockStarted` / `ClockStopped`          | `log` `ananke.clock.started` / `.stopped`     |
 //! | `FramesHeld` / `FramesReleased`          | `log` `ananke.link.held` / `.released`        |
 //! | `TaskSpawned` / `TaskPolled` / `TaskCompleted` | `log` `ananke.task.*`; polls are optional |
@@ -40,6 +41,7 @@
 //! | `OpenRefused` / `EngineQuiesced` / `EngineRetired` | `log` `ananke.engine.open-refused` / `.quiesced` / `.retired` |
 //! | `OrphanRemoved` / `WalSegmentDeleted`    | `log` `ananke.fs.orphan-removed` / `ananke.wal.segment-deleted` |
 //! | `RaftTerm` / `RaftVote` / `RaftLeader` / `RaftAppend` / `RaftTruncate` / `RaftCommit` / `RaftApply` | `log` `ananke.raft.term` / `.vote` / `.leader` / `.append` / `.truncate` / `.commit` / `.apply` |
+//! | `NodeIs` / `NodeWritten` | `log` `ananke.node.is` / `.written` |
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
 //! | `RaftReadsOutstanding` / `RaftReadsFull` | `log` `ananke.raft.reads-outstanding` / `.reads-full` |
@@ -348,6 +350,12 @@ fn hex(bytes: &[u8]) -> String {
 
 fn int(v: u64) -> Json {
     i64::try_from(v).map_or_else(|_| Json::Str(v.to_string()), Json::Int)
+}
+
+/// A number that a node has drawn, as its files write it.
+// D-306
+fn drawn(number: u64) -> Json {
+    Json::Str(format!("{number:016x}"))
 }
 
 /// Key or value bytes as text, as the client events have always written them: a
@@ -1154,6 +1162,51 @@ fn convert(
                 ("seq", int(*seq)),
                 ("index", int(*index)),
                 ("term", int(*term)),
+            ])),
+        ),
+        // D-306: the numbers of a cluster and of a store are random and use all 64 bits, which a
+        // number in JSON does not hold, so they are texts.
+        TraceEvent::NodeIs {
+            node,
+            found,
+            does,
+            store,
+            cluster,
+            run,
+        } => log(
+            "ananke.node.is",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("found", Json::str(found)),
+                ("does", Json::str(does)),
+                ("store", drawn(*store)),
+                ("cluster", drawn(*cluster)),
+                ("run", int(*run)),
+            ])),
+        ),
+        TraceEvent::NodeWritten {
+            node,
+            cluster,
+            store,
+            run,
+            state,
+            known,
+            counts,
+            stores,
+        } => log(
+            "ananke.node.written",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("cluster", drawn(*cluster)),
+                ("store", drawn(*store)),
+                ("run", int(*run)),
+                ("state", Json::str(state)),
+                ("known", ids(known)),
+                ("counts", ids(counts)),
+                (
+                    "stores",
+                    Json::Array(stores.iter().map(|store| drawn(*store)).collect()),
+                ),
             ])),
         ),
         TraceEvent::RaftRefused { server, reason } => log(
@@ -2281,6 +2334,12 @@ fn convert(
                 ),
             ])),
         }),
+        TraceEvent::DiskTaken { node, files } => {
+            Some(disk_of("ananke.fs.disk-taken", t, *node, *files))
+        }
+        TraceEvent::DiskPut { node, files } => {
+            Some(disk_of("ananke.fs.disk-put", t, *node, *files))
+        }
         TraceEvent::ClockStarted { node } => Some(Event::Log {
             t,
             node: node.get(),
@@ -2344,6 +2403,20 @@ fn convert(
                 ("to", node_json(*to)),
             ])),
         }),
+    }
+}
+
+/// A disk with `files` files, taken out of `node` or put into it.
+// D-305
+fn disk_of(event: &str, t: u64, node: NodeId, files: usize) -> Event {
+    Event::Log {
+        t,
+        node: node.get(),
+        event: event.to_owned(),
+        data: Some(Json::obj(vec![(
+            "files",
+            int(u64::try_from(files).unwrap_or(u64::MAX)),
+        )])),
     }
 }
 

@@ -40,6 +40,8 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         TraceEvent::RaftSnapshot { taken: false, .. }
         // The server answers nobody until its old engine has ended what it was at (D-303).
         | TraceEvent::EngineRetired { .. }
+        // Who the node is, or what it waits for (D-306).
+        | TraceEvent::NodeIs { .. }
         | TraceEvent::PeerReached { .. }
         | TraceEvent::RaftLeader { .. }
         | TraceEvent::RaftReseedSettled { .. }

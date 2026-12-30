@@ -14,8 +14,9 @@
 //! file, never writes, removes, renames or syncs, and traces nothing. Its verdict
 //! is one of
 //!
-//! - [`Verdict::Recorded`] — a record naming [`STORE_FORMAT`]; `whole` is false
-//!   when one copy is damaged, which [`heal_format`] repairs in place;
+//! - [`Verdict::Recorded`] — a record naming [`STORE_FORMAT`] or
+//!   [`NUMBERED_FORMAT`]; `whole` is false when one copy is damaged, which
+//!   [`heal_format`] repairs in place;
 //! - [`Verdict::Fresh`] — no record and nothing else in the directory (or no
 //!   directory at all), which [`record_format`] turns into a recorded one;
 //! - [`Verdict::Damaged`] — a record that cannot be read beside other files:
@@ -71,10 +72,20 @@ pub const FORMAT_FILE: &str = "RAFT-FORMAT";
 // PROPOSED(D-060)
 pub const FORMAT_TMP: &str = "RAFT-FORMAT.tmp";
 
-/// The Raft store format this build reads and writes: the layout of RAFT.md §3
-/// as Stage A's item 6 leaves it.
+/// The format of a store without a number: the layout of RAFT.md §3 as Stage A's
+/// item 6 leaves it. This build reads it and [`NUMBERED_FORMAT`], and writes each
+/// for the stores that it is for.
 // D-059: a store in another format is refused at open, never migrated.
 pub const STORE_FORMAT: u64 = 2;
+
+/// The format of a store that has a number: the same files, and a store marker that names the store.
+/// A version that knows no such marker takes it for one of a loss, and would build another engine
+/// beside a healthy one. It reads this record first, and refuses the store with nothing written.
+// D-306
+pub const NUMBERED_FORMAT: u64 = 3;
+
+/// The formats of a store that this build reads. A staged install and a checkpoint have no number.
+pub(crate) const KNOWN: [u64; 2] = [STORE_FORMAT, NUMBERED_FORMAT];
 
 /// The format of a store that records none: ananke-raft 0.3.0's.
 // D-059: a store in another format is refused at open, never migrated.
@@ -199,6 +210,7 @@ impl FreshDir {
 // PROPOSED(D-060)
 pub struct FormatChecked {
     dir: PathBuf,
+    version: u64,
 }
 
 impl FormatChecked {
@@ -213,7 +225,15 @@ impl FormatChecked {
     pub(crate) fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
+            version: STORE_FORMAT,
         }
+    }
+
+    /// The format that its record names.
+    // D-306
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version
     }
 }
 
@@ -224,8 +244,8 @@ pub enum Verdict {
     /// No record and nothing else, or an unreadable record and nothing else: a
     /// directory with no state to lose, whose first write is its record.
     Fresh(FreshDir),
-    /// A record naming [`STORE_FORMAT`], with the length it was read at;
-    /// `whole` is false when one copy is damaged or the length is off.
+    /// A record naming [`STORE_FORMAT`] or [`NUMBERED_FORMAT`], with the length it
+    /// was read at; `whole` is false when one copy is damaged or the length is off.
     Recorded {
         /// The proof the directory's format is this build's.
         checked: FormatChecked,
@@ -274,7 +294,8 @@ pub struct FormatRefused {
     pub subject: Subject,
     /// What was found there.
     pub found: Found,
-    /// The format this build reads: [`STORE_FORMAT`].
+    /// The format this build names beside it: [`STORE_FORMAT`]. It reads
+    /// [`NUMBERED_FORMAT`] too.
     pub expected: u64,
 }
 
@@ -316,9 +337,9 @@ impl FormatRefused {
 
 /// The version a decoded record is refused for: the one that is not this
 /// build's, and the higher of two when neither is.
-fn refused_version(decoded: Decoded) -> Option<u64> {
+fn refused_version(decoded: Decoded, known: &[u64]) -> Option<u64> {
     match decoded {
-        Decoded::Valid { version, .. } if version != STORE_FORMAT => Some(version),
+        Decoded::Valid { version, .. } if !known.contains(&version) => Some(version),
         Decoded::Conflicting { versions: [a, b] } => match (a == STORE_FORMAT, b == STORE_FORMAT) {
             (true, false) => Some(b),
             (false, true) => Some(a),
@@ -364,7 +385,8 @@ impl std::fmt::Display for FormatRefused {
             Found::Recorded(version) if *version > expected => write!(
                 f,
                 "{what} {dir} records Raft store format {version}, newer than format {expected}, \
-                 the only one this build reads; it is refused unread"
+                 the only one this build reads beside format {NUMBERED_FORMAT} of a store with a \
+                 number; it is refused unread"
             ),
             Found::Recorded(version) => write!(
                 f,
@@ -403,6 +425,7 @@ fn is_store_family(name: &str) -> bool {
     name == "CURRENT"
         || name == "CURRENT.tmp"
         || name == crate::store::STORE_MARKER
+        || name == crate::store::MARKER_TMP
         || name == "install"
         || name.starts_with("MANIFEST-")
         || name.starts_with("snap-")
@@ -439,21 +462,31 @@ async fn read_record<E: Environment>(env: &E, dir: &Path) -> io::Result<Option<B
 /// guessed from a failed read.
 // D-059: the format is read before anything writes, and before lost state.
 pub async fn check_format<E: Environment>(env: &E, dir: &Path) -> io::Result<Verdict> {
+    check_format_knowing(env, dir, &KNOWN).await
+}
+
+/// [`check_format`] of a version that reads the formats `known` and no other.
+// D-306
+pub(crate) async fn check_format_knowing<E: Environment>(
+    env: &E,
+    dir: &Path,
+    known: &[u64],
+) -> io::Result<Verdict> {
     let record = read_record(env, dir).await?;
     let unreadable = match &record {
         Some(bytes) => match decode_record(bytes) {
-            Decoded::Valid {
-                version: STORE_FORMAT,
-                whole,
-            } => {
+            Decoded::Valid { version, whole } if known.contains(&version) => {
                 return Ok(Verdict::Recorded {
-                    checked: FormatChecked::new(dir),
+                    checked: FormatChecked {
+                        version,
+                        ..FormatChecked::new(dir)
+                    },
                     whole,
                     len: bytes.len() as u64,
                 });
             }
             decoded @ (Decoded::Valid { .. } | Decoded::Conflicting { .. }) => {
-                let version = refused_version(decoded).expect("another version");
+                let version = refused_version(decoded, known).expect("another version");
                 return Err(FormatRefused::recorded(dir, Subject::Store, version));
             }
             Decoded::Unreadable => true,
@@ -516,8 +549,19 @@ pub async fn check_format<E: Environment>(env: &E, dir: &Path) -> io::Result<Ver
 // PROPOSED(D-060)
 pub async fn record_format<E: Environment>(env: &E, fresh: FreshDir) -> io::Result<FormatChecked> {
     env.fs().create_dir_all(&fresh.dir).await?;
-    write_record_through_tmp(env, &fresh.dir).await?;
+    write_record_through_tmp(env, &fresh.dir, STORE_FORMAT).await?;
     Ok(FormatChecked::new(&fresh.dir))
+}
+
+/// [`record_format`] of a store that has a number ([`NUMBERED_FORMAT`]).
+///
+/// # Errors
+///
+/// The filesystem's.
+// D-306
+pub async fn record_numbered_format<E: Environment>(env: &E, fresh: FreshDir) -> io::Result<()> {
+    env.fs().create_dir_all(&fresh.dir).await?;
+    write_record_through_tmp(env, &fresh.dir, NUMBERED_FORMAT).await
 }
 
 /// Rewrites a record that has no valid copy: the adoption's, after the installed
@@ -527,12 +571,16 @@ pub(crate) async fn rewrite_format<E: Environment>(
     env: &E,
     dir: &Path,
 ) -> io::Result<FormatChecked> {
-    write_record_through_tmp(env, dir).await?;
+    write_record_through_tmp(env, dir, STORE_FORMAT).await?;
     Ok(FormatChecked::new(dir))
 }
 
 /// Tmp, sync, rename, directory sync.
-async fn write_record_through_tmp<E: Environment>(env: &E, dir: &Path) -> io::Result<()> {
+async fn write_record_through_tmp<E: Environment>(
+    env: &E,
+    dir: &Path,
+    version: u64,
+) -> io::Result<()> {
     let fs = env.fs();
     let tmp = format_tmp_path(dir);
     let file = fs
@@ -541,7 +589,7 @@ async fn write_record_through_tmp<E: Environment>(env: &E, dir: &Path) -> io::Re
             OpenOptions::new().write(true).create(true).truncate(true),
         )
         .await?;
-    file.write_at(0, encode_record(STORE_FORMAT)).await?;
+    file.write_at(0, encode_record(version)).await?;
     file.sync().await?;
     fs.rename(&tmp, &format_path(dir)).await?;
     fs.sync_dir(dir).await
@@ -566,7 +614,7 @@ pub async fn heal_format<E: Environment>(
         .fs()
         .open(&format_path(&checked.dir), OpenOptions::new().write(true))
         .await?;
-    file.write_at(0, encode_record(STORE_FORMAT)).await?;
+    file.write_at(0, encode_record(checked.version)).await?;
     if len > RECORD_LEN as u64 {
         file.set_size(RECORD_LEN as u64).await?;
     }
@@ -650,7 +698,7 @@ pub(crate) async fn check_staged_record<E: Environment>(env: &E, staging: &Path)
         decoded => Err(FormatRefused::recorded(
             staging,
             Subject::StagedInstall,
-            refused_version(decoded).expect("another version"),
+            refused_version(decoded, &[STORE_FORMAT]).expect("another version"),
         )),
     }
 }

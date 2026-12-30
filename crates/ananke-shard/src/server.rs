@@ -58,6 +58,7 @@ use ananke_env::{
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{RaftConfig, Role, SnapshotAction, Variant, Variants};
+use ananke_raft::format::{Verdict, check_format, record_numbered_format};
 use ananke_raft::message::NO_STORE;
 use ananke_raft::node::{Start, StartOrder, start_store};
 use ananke_raft::queue::Queue;
@@ -284,6 +285,13 @@ pub struct ServerConfig {
     /// hundred rounds a second with nothing to do, so a run asks for them only to read them.
     // D-274
     pub trace_rounds: bool,
+    /// Who the node is, where whoever starts it has read that from the node's disk ([`crate::identity`]).
+    /// Such a node founds nothing: its first state was on the disk before it was a member, and an engine
+    /// without one ends the start. Each engine that a re-seed makes is marked with the store's number.
+    /// `None` is a node that takes an empty engine for a new one, as every node did before D-306
+    /// (ananke#43).
+    // D-306
+    pub identity: Option<crate::identity::Identity>,
 }
 
 /// How many bootstrap nodes a cluster has: exactly as many as the replication factor,
@@ -448,6 +456,23 @@ impl std::fmt::Display for AnotherCluster {
 }
 
 impl std::error::Error for AnotherCluster {}
+
+/// Why a node that knows who it is does not start on an engine without the first state of its
+/// cluster: [`run`]'s error holds it.
+// D-306
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoFirstState;
+
+impl std::fmt::Display for NoFirstState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the engine has no first state, and this node had one before it was a member: what \
+             the engine held is gone",
+        )
+    }
+}
+
+impl std::error::Error for NoFirstState {}
 
 /// The address that a node cannot listen on, with the reason: [`run`]'s error holds it.
 // D-299
@@ -2586,6 +2611,9 @@ impl<E: Environment> Host for ServerHost<E> {
                     SnapAnswer::Taken { index, term, .. } => {
                         Some(Input::SnapshotTaken { index, term })
                     }
+                    SnapAnswer::Recorded { index, term, .. } => {
+                        Some(Input::SnapshotRecorded { index, term })
+                    }
                     SnapAnswer::Installed {
                         to,
                         index,
@@ -3143,6 +3171,10 @@ impl<E: Environment> Host for ServerHost<E> {
         }
     }
 
+    fn local_records(&self, local: &Self::Local) -> bool {
+        matches!(local, Local::Snapshot(SnapAnswer::Recorded { .. }))
+    }
+
     fn local_releases(&self, local: &Self::Local) -> bool {
         matches!(
             local,
@@ -3368,6 +3400,7 @@ impl<E: Environment> Host for ServerHost<E> {
             }
             SnapAnswer::Abandoned { range, decided } => self.released(*range, *decided),
             SnapAnswer::Taken { .. }
+            | SnapAnswer::Recorded { .. }
             | SnapAnswer::Installed { .. }
             | SnapAnswer::Failed { .. }
             | SnapAnswer::Acked { .. } => CoreWork::Step,
@@ -4690,10 +4723,12 @@ impl<E: Environment> ServerApplier<E> {
         // installed, and a compaction point is neither. Tracing it moved the one-group
         // sweep's count of installs by a factor of four, which is how it was found
         // (node.rs, `Job::Record`).
-        self.local.push(Local::Snapshot(SnapAnswer::Taken {
-            range,
-            index: state.index,
-            term: state.term,
+        // The core has to know the two apart, for a leader streams from a copy alone (D-301).
+        let (index, term) = (state.index, state.term);
+        self.local.push(Local::Snapshot(if checkpoint {
+            SnapAnswer::Taken { range, index, term }
+        } else {
+            SnapAnswer::Recorded { range, index, term }
         }));
     }
 
@@ -5968,6 +6003,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         range_variants,
         rebalance,
         trace_rounds,
+        identity,
     } = config;
     // D-169: every core of this server is built from this configuration, at a start, at an
     // install and at a split.
@@ -6382,6 +6418,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 node_variants,
                 range_variants,
                 &error,
+                identity.map(|identity| identity.store),
             )
             .await
             .map_err(failed)?;
@@ -6503,6 +6540,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         return Err(io::Error::new(io::ErrorKind::InvalidInput, AnotherCluster));
     }
     let bootstrapped_now = founds && founded_with.is_none();
+    // A node that knows who it is had its first state before it was a member. So an engine that has
+    // none has lost it, and a first state written now would be the one of a node that has never voted.
+    // D-306
+    if bootstrapped_now && identity.is_some() {
+        env.trace(TraceEvent::RaftServerFailed {
+            server,
+            reason: NoFirstState.to_string(),
+        });
+        return Err(io::Error::new(io::ErrorKind::InvalidData, NoFirstState));
+    }
     // Its `MetaApplied { index: 0 }` is traced after the replicas' creations below,
     // so that check 16 finds every descriptor it names already in check 7's map
     // (SHARD.md §8; D-098).
@@ -6516,6 +6563,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         bootstrap_meta = Some(descriptors);
     }
     let bootstrapped_before = is_bootstrap && !bootstrapped_now;
+    // The first state of a node that knows who it is was on the disk before any server ran there, and
+    // nothing in the engine says whether one has since. So its start records what that state created for
+    // each replica that has done nothing yet, as a start that founds does. Said again after a restart it
+    // is the same record. Never said, the ranges would have no first descriptor in the trace.
+    // D-306
+    let made_before = (identity.is_some() && founded_with.is_some())
+        .then(|| initial_state(&bootstrap, &servers, &bootstrap_ranges, &hosted).1);
     // The same two facts read the other way: the node runs on an engine a re-seed
     // built, this start's or an earlier one's, so a replica it held before its loss is
     // one it cannot name, and every replica a placeholder's install creates here is
@@ -6582,7 +6636,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let recovered_quarantined = recovered.quarantined;
         // A re-seeded replica is not fresh: its `RangeCreated` is the install's, with
         // `cause: snapshot`, and not a bootstrap's (§8; Q15).
-        let fresh = !bootstrapped_before
+        // D-306: of a first state that was made before, what configuration places here and no more.
+        let made = made_before.is_some() && bootstrap_ranges.iter().any(|r| r.id == id_of);
+        let fresh = (!bootstrapped_before || made)
             && recovered.log.is_empty()
             && snapshot_record.is_none()
             && store.applied() == 0
@@ -6646,6 +6702,12 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 floor_term: 0,
                 incarnation: store.incarnation(),
             });
+            // D-306
+            if id_of == META_RANGE
+                && let Some(descriptors) = &made_before
+            {
+                bootstrap_meta = Some(descriptors.clone());
+            }
         }
         restate(
             &env,
@@ -7092,6 +7154,8 @@ async fn reseed<E: Environment>(
     // PROPOSED(D-108): the range layer's set, for `IncarnationPerRangeStream`.
     range_variants: RangeVariants,
     error: &io::Error,
+    // D-306: the number that the fresh engine's marker gets, where the node knows who it is.
+    store: Option<u64>,
 ) -> io::Result<Reseeded<E>> {
     // What `MetaApplied { index: 0 }` names for a re-seeded replica of the meta range.
     let mut reseeded_meta: Option<Vec<MetaDescriptor>> = None;
@@ -7139,6 +7203,13 @@ async fn reseed<E: Environment>(
         dir: fresh_dir,
         ..refused.clone()
     };
+    // D-306: the engine of a store with a number says so in its format's record, before anything
+    // else is there. So an older version refuses it and does not take its marker for a loss.
+    if store.is_some()
+        && let Verdict::Fresh(dir) = check_format(env, &fresh.dir).await?
+    {
+        record_numbered_format(env, dir).await?;
+    }
     // The fresh engine is opened through the first range's store, or, on a node that
     // hosts none, through its anchor (`ANCHOR_GROUP`), as the start opens it.
     // D-109
@@ -7236,7 +7307,7 @@ async fn reseed<E: Environment>(
     // 5. The re-seed is whole: from here on a start may open this directory.
     // D-212
     if !node_variants.contains(NodeVariant::UnfinishedReseedOpened) {
-        mark_store(env, &fresh.dir).await?;
+        mark_store(env, &fresh.dir, store).await?;
     }
     let anchor = match anchor {
         Some(anchor) => anchor,
@@ -10214,6 +10285,7 @@ mod tests {
                         range_variants: RangeVariants::correct(),
                         rebalance: None,
                         trace_rounds: false,
+                        identity: None,
                     };
                     let (env, stopped) = (sim.env(node), stopped.clone());
                     env.clone().spawn("node", async move {
@@ -10351,6 +10423,7 @@ mod tests {
                 range_variants: RangeVariants::correct(),
                 rebalance: None,
                 trace_rounds: false,
+                identity: None,
             };
             let mut sim = Sim::new(SimConfig::new(7));
             let (node, other) = (sim.add_node(), sim.add_node());

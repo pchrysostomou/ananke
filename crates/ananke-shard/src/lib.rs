@@ -80,6 +80,7 @@ pub mod client;
 pub mod collection;
 pub mod descriptor;
 pub mod frame;
+pub mod identity;
 pub mod ids;
 pub mod inbox;
 pub mod install;

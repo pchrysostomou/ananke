@@ -98,6 +98,10 @@ pub(super) struct State {
     /// runnable ones are.
     // D-215
     paused: BTreeMap<NodeId, Vec<TaskId>>,
+    /// The nodes that lost their power and have run nothing since: those whose disk can be taken
+    /// out ([`super::Sim::take_disk`]). Nothing on it waits for a sync.
+    // D-305
+    pub(super) without_power: BTreeSet<NodeId>,
     timers: BTreeMap<(Instant, u64), Waker>,
     pub(super) nodes: BTreeMap<NodeId, Node>,
     pub(super) fabric: Fabric,
@@ -130,6 +134,7 @@ impl State {
             runnable: Vec::new(),
             queued: BTreeSet::new(),
             paused: BTreeMap::new(),
+            without_power: BTreeSet::new(),
             timers: BTreeMap::new(),
             nodes: BTreeMap::new(),
             fabric: Fabric::default(),
@@ -233,6 +238,7 @@ impl State {
         name: &'static str,
         future: BoxFuture,
     ) -> TaskId {
+        self.without_power.remove(&node);
         let id = TaskId::new(self.next_task);
         self.next_task += 1;
         let waker = Waker::from(Arc::new(SimWaker {

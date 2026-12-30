@@ -9,8 +9,9 @@ the ananke `Environment`. The simulator partitions, delays, duplicates and crash
 server. It has pre-vote, check quorum, read-index and lease reads, leadership transfer,
 changes of voters by joint consensus, and snapshots.
 
-**No program runs it on real sockets yet.** It has run in the simulator only, and some faults
-are known and open. A store of 0.3.0 does not open with 0.4.0.
+**No program runs this server on real sockets.** It runs in the simulator only. The core and the
+state on disk are used on real machines too, by the node of `ananke-shard`. Some faults are known
+and open. A store of 0.3.0 does not open with 0.4.0.
 [RELEASES.md](https://github.com/pchrysostomou/ananke/blob/main/RELEASES.md) has both.
 
 The design is [RAFT.md](https://github.com/pchrysostomou/ananke/blob/main/docs/RAFT.md) in the

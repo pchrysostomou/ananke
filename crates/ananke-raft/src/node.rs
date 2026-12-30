@@ -420,6 +420,10 @@ pub enum StartOrder {
     /// The adoption without its staged-record check: an install of another
     /// format is adopted over the store.
     StagedFormatUnchecked,
+    /// The server's order in release 0.4.0, which reads [`format::STORE_FORMAT`] alone and takes a
+    /// marker with a number for one of a loss.
+    // D-306
+    AsRelease040,
 }
 
 /// The server's start, in the order of D-059 and PROPOSED D-060: the format
@@ -468,7 +472,12 @@ async fn start_leaving<E: Environment>(
     // 1. The format (D-059). A refusal or a read error stops the server with
     //    nothing written: a store in another format lost nothing and is not this
     //    server's to replace.
-    let verdict = match format::check_format(env, &dir).await {
+    let known: &[u64] = if order == StartOrder::AsRelease040 {
+        &[format::STORE_FORMAT]
+    } else {
+        &format::KNOWN
+    };
+    let verdict = match format::check_format_knowing(env, &dir, known).await {
         Ok(verdict) => verdict,
         Err(error) if FormatRefused::from_io(&error).is_some() => return Start::Failed(error),
         Err(error) => {
@@ -570,6 +579,11 @@ async fn start_leaving<E: Environment>(
         return Start::Refused(LostState::from_damage(Damage::FormatUnreadable).into_io());
     }
     // 6. The marker (D-041, D-044).
+    if order == StartOrder::AsRelease040
+        && let Err(error) = crate::store::refuse_as_release_040(env, &dir).await
+    {
+        return ended_at("reading the store's marker", error, variants);
+    }
     if !variants.contains(Variant::AdoptionAsBuilt)
         && let Err(error) = refuse_lost_store(env, &dir).await
     {
@@ -1291,7 +1305,8 @@ async fn incarnation<E: Environment>(
                 // PROPOSED(D-078): a follower compacts its log to its own applied
                 // index.
                 node.take_in_flight = false;
-                (Input::SnapshotTaken { index, term }, None, None, None)
+                // D-301: the core hears that no copy is under it.
+                (Input::SnapshotRecorded { index, term }, None, None, None)
             }
             Some(Event::TakeFailed) => {
                 node.take_in_flight = false;

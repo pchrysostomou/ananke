@@ -872,6 +872,43 @@ pub enum TraceEvent {
         /// The entry's term.
         term: u64,
     },
+    /// What a node found on its disk at a start, or at the look of a minute while it waits, and
+    /// what it does about it (ananke#43).
+    // D-306
+    NodeIs {
+        /// The node, as the program's configuration has it.
+        node: u64,
+        /// What was found, or why the node ends.
+        found: String,
+        /// Whether it runs, waits, goes on with what it had begun, or ends.
+        does: &'static str,
+        /// The number of its store, 0 where its disk has none.
+        store: u64,
+        /// The number of its cluster, 0 where it knows none.
+        cluster: u64,
+        /// How often the store was started, with this start.
+        run: u64,
+    },
+    /// A node has written the file that says who it is, and the file is on its disk (ananke#43).
+    // D-306
+    NodeWritten {
+        /// The node.
+        node: u64,
+        /// Its cluster's number.
+        cluster: u64,
+        /// Its store's.
+        store: u64,
+        /// How often the store was started.
+        run: u64,
+        /// Whether it is a member, or what order it is carrying out.
+        state: &'static str,
+        /// The nodes that it knows, itself too, in order.
+        known: Vec<u64>,
+        /// For each of them, how many stores its number has had.
+        counts: Vec<u64>,
+        /// For each of them, the last of those stores.
+        stores: Vec<u64>,
+    },
     /// A Raft server refused to start because its store's recovery lost state
     /// (RAFT.md §3): it takes part in nothing, no votes and no responses, until a
     /// snapshot re-seeds it.
@@ -1989,6 +2026,22 @@ pub enum TraceEvent {
         min: Duration,
         /// The most time an operation takes.
         max: Duration,
+    },
+    /// The disk of a node without power was taken out. The node has an empty one now.
+    // D-305
+    DiskTaken {
+        /// The node.
+        node: NodeId,
+        /// How many files the disk has.
+        files: usize,
+    },
+    /// A disk was put into a node without power, in place of the one that it had.
+    // D-305
+    DiskPut {
+        /// The node.
+        node: NodeId,
+        /// How many files the disk has. None: it is empty.
+        files: usize,
     },
     /// A node's clock starts again from zero, as the clock of a process that starts does
     /// (D-013). Its wall clock runs on.

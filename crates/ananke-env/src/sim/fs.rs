@@ -13,7 +13,9 @@
 //! the `fs` stream, applied when the delay ends; with the default of zero it applies
 //! at the instant it was issued and nothing is drawn. A scenario can give one node
 //! another range while the run goes on ([`super::Sim::set_disk_delay`]), and can make the disk
-//! refuse one operation with an error ([`SimFs::refuse_next`]).
+//! refuse one operation with an error ([`SimFs::refuse_next`]). It can also take the disk out of a
+//! node that has lost its power, and put one in ([`super::Sim::take_disk`], [`super::Sim::put_disk`]),
+//! which is also how a disk is mounted under a process that has nothing on its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -165,7 +167,49 @@ fn parent_of(path: &Path) -> PathBuf {
     path.parent().unwrap_or_else(|| Path::new("")).to_path_buf()
 }
 
-/// One node's disk.
+/// What a loss of power leaves of a node's disk: its directories, its files, and nothing that
+/// still waits for a sync. [`super::Sim::take_disk`] takes one out of a node and
+/// [`super::Sim::put_disk`] puts one in. A clone is a copy of it as it is now.
+///
+/// The paths on it stay those of the node that it was taken from. Another node reads what it looks
+/// for only where it has the same names for it.
+// D-305
+#[derive(Clone)]
+pub struct Disk {
+    dirs: BTreeSet<PathBuf>,
+    names: BTreeMap<PathBuf, InodeId>,
+    /// Each file's last known name and its bytes, in the order in which the files were made. One
+    /// that has no name any more is still here: a loss of power draws for it, so a disk that comes
+    /// back whole leaves the draws as they were.
+    files: BTreeMap<InodeId, (PathBuf, Vec<u8>)>,
+}
+
+impl Disk {
+    /// A disk with nothing on it: a new one, or what a node finds where none is mounted.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            dirs: BTreeSet::from([PathBuf::new(), PathBuf::from("/")]),
+            names: BTreeMap::new(),
+            files: BTreeMap::new(),
+        }
+    }
+
+    /// How many files have a name on it.
+    pub(super) fn files(&self) -> usize {
+        self.names.len()
+    }
+}
+
+impl std::fmt::Debug for Disk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Disk")
+            .field("files", &self.files())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One node's disk, and what a scenario has set for its node.
 pub(super) struct NodeFs {
     dirs: BTreeSet<PathBuf>,
     /// The namespace the running node sees.
@@ -180,10 +224,17 @@ pub(super) struct NodeFs {
     inodes: BTreeMap<InodeId, Inode>,
     next_inode: InodeId,
     /// Moves whenever `durable_entries` may have changed: a `sync_dir` that made an
-    /// operation durable, and a crash. A harness watching the durable namespace
-    /// reads it again only when this has moved.
+    /// operation durable, a crash, and a disk that is taken out or put in. A harness
+    /// watching the durable namespace reads it again only when this has moved. So it is
+    /// the node's and not the disk's, and only ever goes up.
     // PROPOSED(D-052): the harness's watch of the durable namespace reads a version first.
+    // D-305
     durable_version: u64,
+    /// Each open file of the node holds one more of these, so their number says how many are open.
+    /// It is the node's and not the disk's. A process goes on with a file that it has open also
+    /// under a mount, and here the old disk is gone then: so none may be open.
+    // D-306
+    handles: Arc<()>,
     /// The least and the most time an operation takes, once a scenario has set them for this
     /// node ([`super::Sim::set_disk_delay`]); the run's configuration says until then.
     // D-215
@@ -206,23 +257,85 @@ fn not_found() -> io::Error {
 
 impl NodeFs {
     pub(super) fn new() -> Self {
-        let mut dirs = BTreeSet::new();
-        dirs.insert(PathBuf::new());
-        dirs.insert(PathBuf::from("/"));
         Self {
-            dirs,
+            dirs: Disk::empty().dirs,
             entries: BTreeMap::new(),
             durable_entries: BTreeMap::new(),
             pending_dirs: BTreeMap::new(),
             left_behind: BTreeSet::new(),
             inodes: BTreeMap::new(),
             next_inode: 1,
+            handles: Arc::new(()),
             durable_version: 0,
             delay: None,
             refuses: None,
             refuses_after: None,
             refused: None,
         }
+    }
+
+    /// Takes the disk out and leaves an empty one. Nothing on it may still wait for a sync.
+    // D-305
+    pub(super) fn take_disk(&mut self) -> Disk {
+        let files = std::mem::take(&mut self.inodes).into_iter();
+        let disk = Disk {
+            dirs: std::mem::take(&mut self.dirs),
+            names: std::mem::take(&mut self.durable_entries),
+            files: files.map(|(id, f)| (id, (f.path, f.durable))).collect(),
+        };
+        self.put_disk(Disk::empty());
+        disk
+    }
+
+    /// What of this disk could still reach one that took its place under a process that runs.
+    /// `None` where nothing could: it is like the empty directory that a disk is mounted over.
+    /// Directories do not count, since they hold nothing.
+    // D-306
+    fn in_use(&self) -> Option<&'static str> {
+        let names = self.pending_dirs.values().any(|ops| !ops.is_empty());
+        let bytes = self.inodes.values().any(|file| !file.pending.is_empty());
+        if !self.entries.is_empty() || !self.durable_entries.is_empty() {
+            Some("has a file")
+        } else if names || bytes {
+            Some("has a change that waits for a sync")
+        } else if Arc::strong_count(&self.handles) > 1 {
+            Some("has a file without a name that is still open")
+        } else {
+            None
+        }
+    }
+
+    /// Puts `disk` in, and nothing of the one before stays. What a scenario has set for the node
+    /// (a delay, a refusal that has not come yet) does.
+    ///
+    /// Each file on it gets a new number, in the order of the old ones, which is the order that a
+    /// loss of power draws in. A node's numbers only rise. So a file that is made later takes the
+    /// place of none that came with the disk, and one that is still open from before, whose number
+    /// was given long ago, names none on it.
+    // D-305
+    pub(super) fn put_disk(&mut self, disk: Disk) {
+        self.dirs = disk.dirs;
+        self.pending_dirs.clear();
+        self.left_behind.clear();
+        self.inodes.clear();
+        let mut numbers = BTreeMap::new();
+        for (old, (path, bytes)) in disk.files {
+            let inode = Inode {
+                path,
+                visible: bytes.clone(),
+                durable: bytes,
+                pending: Vec::new(),
+                left_behind: false,
+                gave_up: false,
+            };
+            numbers.insert(old, self.next_inode);
+            self.inodes.insert(self.next_inode, inode);
+            self.next_inode += 1;
+        }
+        let names = disk.names.into_iter();
+        self.durable_entries = names.map(|(path, old)| (path, numbers[&old])).collect();
+        self.entries.clone_from(&self.durable_entries);
+        self.durable_version += 1;
     }
 
     fn parent_exists(&self, path: &Path) -> bool {
@@ -497,6 +610,35 @@ impl State {
         self.fs.entry(node).or_insert_with(NodeFs::new)
     }
 
+    /// The disk of a node that has lost its power and has run nothing since.
+    // D-305
+    pub(super) fn node_without_power(&mut self, node: NodeId) -> &mut NodeFs {
+        assert!(self.nodes.contains_key(&node), "unknown node {node}");
+        assert!(
+            self.without_power.contains(&node),
+            "the disk of {node} can be taken or put only after a crash and before the next start: \
+             until then something on it may wait for a sync"
+        );
+        self.node_fs(node)
+    }
+
+    /// The disk of a node that another one can take the place of: the node has lost its power and
+    /// has run nothing since, or nothing of what it has could reach the other one.
+    // D-306
+    pub(super) fn node_for_a_disk(&mut self, node: NodeId) -> &mut NodeFs {
+        assert!(self.nodes.contains_key(&node), "unknown node {node}");
+        let powered = !self.without_power.contains(&node);
+        let fs = self.node_fs(node);
+        let in_use = fs.in_use().filter(|_| powered);
+        assert!(
+            in_use.is_none(),
+            "a disk can be put into {node} only after a crash and before the next start, or over \
+             one that is like an empty directory: the one that it has {}",
+            in_use.unwrap_or_default()
+        );
+        fs
+    }
+
     /// The timer an operation that `node` issues now waits on, if its operations take time.
     fn io_delay(&mut self, node: NodeId, shared: &Arc<Shared>) -> Option<SimSleep> {
         let configured = (self.config.fs.latency_min, self.config.fs.latency_max);
@@ -695,12 +837,16 @@ impl FileSystem for SimFs {
         options: OpenOptions,
     ) -> impl Future<Output = io::Result<SimFile>> + Send {
         let (shared, node) = (self.shared.clone(), self.node);
-        let opened = self.with("opening", path, move |fs, path| fs.open(path, options));
+        let opened = self.with("opening", path, move |fs, path| {
+            let inode = fs.open(path, options)?;
+            Ok((inode, fs.handles.clone()))
+        });
         async move {
-            opened.await.map(|inode| SimFile {
+            opened.await.map(|(inode, handle)| SimFile {
                 shared,
                 node,
                 inode,
+                _handle: handle,
                 readable: options.is_read(),
                 writable: options.is_write(),
             })
@@ -741,11 +887,17 @@ impl FileSystem for SimFs {
                 None => Ok(()),
                 Some(LeftBehind::InTheDirectory) => fs.sync_dir(&path).await,
                 Some(LeftBehind::InTheFile(inode)) => {
-                    fs.shared.lock().node_fs(fs.node).write_again(inode)?;
+                    let handle = {
+                        let mut st = fs.shared.lock();
+                        let disk = st.node_fs(fs.node);
+                        disk.write_again(inode)?;
+                        disk.handles.clone()
+                    };
                     let file = SimFile {
                         shared: fs.shared,
                         node: fs.node,
                         inode,
+                        _handle: handle,
                         readable: false,
                         writable: false,
                     };
@@ -762,6 +914,9 @@ pub struct SimFile {
     shared: Arc<Shared>,
     node: NodeId,
     inode: InodeId,
+    /// Counts this handle among the node's (`NodeFs::handles`) for as long as it is there.
+    // D-306
+    _handle: Arc<()>,
     readable: bool,
     writable: bool,
 }

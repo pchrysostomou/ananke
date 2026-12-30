@@ -15,6 +15,7 @@ use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 use ananke_sim::balance::{self, cluster, five, grown, thousand};
+use ananke_sim::copies;
 use ananke_sim::cores::schedules;
 use ananke_sim::far_behind::{self, Order};
 use ananke_sim::lean::{Caps, lean};
@@ -571,6 +572,10 @@ fn a_seed_of_a_directed_run_of_the_node_inside_the_driver_gives_the_sequential_t
             far_behind::run(seed, order).records
         });
     }
+    // D-301
+    same_records_inside_the_driver("a server that comes back to its copies", |seed| {
+        copies::run(seed, copies::Setup::correct(), seed % 2 == 1).records
+    });
 }
 
 /// The runs of the rebalancer, one shape for each case, and the one whose leaders go to nodes

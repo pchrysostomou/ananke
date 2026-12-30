@@ -778,6 +778,7 @@ pub fn server_config_of(
         range_variants: range,
         rebalance: None,
         trace_rounds: false,
+        identity: None,
     }
 }
 

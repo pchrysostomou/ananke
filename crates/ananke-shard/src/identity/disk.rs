@@ -1,0 +1,329 @@
+//! What [`State::step`] asks for, done on a disk.
+// D-306
+
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use ananke_env::{Clock, Environment, File, FileSystem, OpenOptions, TraceEvent};
+use ananke_raft::format::{NUMBERED_FORMAT, Verdict, check_format, record_numbered_format};
+use ananke_raft::store::{Marker, before_the_engine, mark_store, mark_store_joining, marker_bytes};
+use ananke_storage::{Engine, EngineConfig, WriteBatch};
+use bytes::Bytes;
+
+use super::file::{self, FILE, FILE_NEW, Read};
+use super::step::{
+    Action, End, EngineDir, EngineSays, Event, Failure, Found, NodeSays, Own, State,
+};
+use super::{NodeFile, Standing, Variant};
+use crate::collection::inventory_dir;
+use crate::reseed::{FIRST_GENERATION, generation_dir, generation_of};
+
+/// How often a node that waits looks at its disk.
+const LOOK: Duration = Duration::from_secs(60);
+
+/// How a node's start has ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Began {
+    /// A server is to run on the store of this number ([`Action::Run`]).
+    Runs(Option<u64>),
+    /// The process ends.
+    Ends(End),
+}
+
+/// The disk of a node: `NODE`, and the engine beside it.
+pub struct Disk<E: Environment> {
+    env: E,
+    engine: EngineConfig,
+    first: Option<WriteBatch>,
+    variant: Variant,
+}
+
+/// What comes behind the actions of a step.
+enum Next {
+    Event(Event),
+    Waits,
+    Began(Began),
+}
+
+impl<E: Environment> Disk<E> {
+    /// The disk whose engine `engine` names; `NODE` stands beside that directory. An engine that a
+    /// joining node makes begins with `first`: the first state of a cluster, or nothing.
+    pub fn new(env: E, engine: EngineConfig, first: Option<WriteBatch>, variant: Variant) -> Self {
+        Self {
+            env,
+            engine,
+            first,
+            variant,
+        }
+    }
+
+    /// A start, up to where a server runs or the process ends. A node that waits stays here.
+    pub async fn begin(&self, state: &mut State) -> Began {
+        let mut event = Event::Start;
+        loop {
+            let actions = state.step(event);
+            // What the step has read counts for its own writes. What it writes counts once it is done.
+            let last = state.node().cloned();
+            event = match self.perform(last, actions).await {
+                Next::Event(event) => event,
+                Next::Waits => {
+                    self.env.clock().sleep(LOOK).await;
+                    Event::Minute
+                }
+                Next::Began(began) => {
+                    state.step(Event::Done);
+                    return began;
+                }
+            };
+        }
+    }
+
+    /// Does `actions` in their order, up to the first that fails. `last` is what `NODE` held when
+    /// this process last read or wrote it.
+    async fn perform(&self, mut last: Option<NodeFile>, actions: Vec<Action>) -> Next {
+        let mut did = false;
+        for action in actions {
+            let done = match action {
+                Action::Say(event) => {
+                    self.env.trace(event);
+                    continue;
+                }
+                Action::Look => return Next::Event(Event::Found(self.look().await)),
+                Action::Run(store) => return Next::Began(Began::Runs(store)),
+                Action::End(why) => return Next::Began(Began::Ends(why)),
+                Action::Write(node) => {
+                    let written = self.write(last.as_ref(), &node).await;
+                    last = Some(node);
+                    written
+                }
+                Action::RemoveEngine(store) => self.remove_engine(last.as_ref(), store).await,
+                Action::MakeEngine(store) => self.make_engine(last.as_ref(), store).await,
+            };
+            if let Err(failure) = done {
+                return Next::Event(Event::Failed(failure));
+            }
+            did = true;
+        }
+        if did {
+            Next::Event(Event::Done)
+        } else {
+            Next::Waits
+        }
+    }
+
+    /// What stands on the disk now.
+    pub async fn look(&self) -> Found {
+        let found = self.found().await;
+        found.unwrap_or_else(|error| Found::Unreadable(error.to_string()))
+    }
+
+    async fn found(&self) -> io::Result<Found> {
+        let data = inventory_dir(&self.engine.dir);
+        let fs = self.env.fs();
+        let listed = match fs.sync_left_behind(data).await {
+            Ok(()) => fs.read_dir(data).await,
+            Err(error) => Err(error),
+        };
+        let names = match listed {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Found::NoDirectory),
+            listed => listed?,
+        };
+        let node = self.node().await?;
+        Ok(Found::There {
+            node: node.map_or(NodeSays::Missing, NodeSays::Read),
+            engine: self.engines(&names).await?,
+        })
+    }
+
+    /// What `NODE` says, or `None` where there is none.
+    async fn node(&self) -> io::Result<Option<Read>> {
+        let path = inventory_dir(&self.engine.dir).join(FILE);
+        let options = OpenOptions::new().read(true);
+        let file = match self.env.fs().open(&path, options).await {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            file => file?,
+        };
+        let size = usize::try_from(file.size().await?).map_err(io::Error::other)?;
+        let bytes = file.read_at(0, size).await?;
+        Ok(Some(file::read(&bytes, self.variant)))
+    }
+
+    /// What stands under the engine's name among `names`.
+    async fn engines(&self, names: &[std::path::PathBuf]) -> io::Result<EngineSays> {
+        let base = &self.engine.dir;
+        let engine = base.file_name().unwrap_or_default().to_string_lossy();
+        let mut says = EngineSays::default();
+        for name in names {
+            let name = name.file_name().unwrap_or_default().to_string_lossy();
+            if !name.starts_with(&*engine) {
+                continue;
+            }
+            let Some(generation) = generation_of(base, &name) else {
+                says.others = true;
+                continue;
+            };
+            let dir = generation_dir(base, generation);
+            let marker = marker_bytes(&self.env, &dir).await?;
+            let newest = Marker::of_under(marker.as_deref(), self.variant.marker());
+            if generation == FIRST_GENERATION {
+                says.first = Some(EngineDir {
+                    marker: marker.map(|bytes| bytes.to_vec()),
+                    bare: self.contents(&dir).await?.is_empty(),
+                });
+            } else {
+                says.others = true;
+            }
+            if says.newest.as_ref().is_none_or(|(of, _)| *of < generation) {
+                says.newest = Some((generation, newest));
+            }
+        }
+        Ok(says)
+    }
+
+    /// The names in an engine's directory, less those that stand there before the engine is opened.
+    async fn contents(&self, dir: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+        let mut names = self.env.fs().read_dir(dir).await?;
+        names.retain(|name| !name.to_str().is_some_and(before_the_engine));
+        Ok(names)
+    }
+
+    /// Whether `NODE` is still what this process last saw there. If not, a disk was mounted over
+    /// it or taken away, and nothing may be touched.
+    async fn still_mine(&self, last: Option<&NodeFile>) -> Result<(), Failure> {
+        let there = self.node().await.map_err(failure)?;
+        if there == last.cloned().map(Read::Whole) {
+            Ok(())
+        } else {
+            Err(Failure::NotMine)
+        }
+    }
+
+    /// Writes `next` into `NODE`, where `last` stands: beside it, synced, then renamed, with the
+    /// directory synced after. This alone writes the file.
+    pub async fn write(&self, last: Option<&NodeFile>, next: &NodeFile) -> Result<(), Failure> {
+        self.still_mine(last).await?;
+        let bytes = next.encode();
+        if file::read(&bytes, Variant::Correct) != Read::Whole(next.clone()) {
+            return Err(Failure::Disk(format!("NODE has no way to say {next:?}")));
+        }
+        self.put(bytes).await.map_err(failure)?;
+        self.env.trace(TraceEvent::NodeWritten {
+            node: next.node,
+            cluster: next.cluster,
+            store: next.store,
+            run: next.run.count,
+            state: match next.standing {
+                Standing::Member => "member",
+                Standing::Joining(order) => order.as_str(),
+            },
+            known: next.peers.keys().copied().collect(),
+            counts: next.peers.values().map(|peer| peer.count).collect(),
+            stores: next.peers.values().map(|peer| peer.store).collect(),
+        });
+        Ok(())
+    }
+
+    async fn put(&self, bytes: Vec<u8>) -> io::Result<()> {
+        let data = inventory_dir(&self.engine.dir);
+        let fs = self.env.fs();
+        let new = data.join(FILE_NEW);
+        let options = OpenOptions::new().write(true).create(true).truncate(true);
+        let file = fs.open(&new, options).await?;
+        file.write_at(0, Bytes::from(bytes)).await?;
+        file.sync().await?;
+        fs.rename(&new, &data.join(FILE)).await?;
+        fs.sync_dir(data).await
+    }
+
+    /// What stands under the engine's name now, at a node whose `NODE` is still the one of `last`. A
+    /// disk can have been mounted since the start's look, over the directory or the engine's own.
+    async fn there_now(&self, last: Option<&NodeFile>) -> Result<EngineSays, Failure> {
+        self.still_mine(last).await?;
+        // An error of the system is one, and says nothing of whose disk it is.
+        match self.found().await.map_err(failure)? {
+            Found::There { engine, .. } => Ok(engine),
+            _ => Err(Failure::NotMine),
+        }
+    }
+
+    /// Takes everything out of the engine that the node of `last` began to make for `store`. The
+    /// marker goes behind all the rest, and says until then whose engine it is and that nobody
+    /// may open it. So a crash anywhere leaves an engine that the next start knows for its own.
+    pub async fn remove_engine(&self, last: Option<&NodeFile>, store: u64) -> Result<(), Failure> {
+        if self.variant != Variant::RemovesByPath {
+            match self.there_now(last).await?.own(store, self.variant) {
+                Own::None => return Ok(()),
+                Own::Cut | Own::Whole => {}
+                Own::Foreign => return Err(Failure::NotMine),
+            }
+        }
+        self.empty(store).await.map_err(failure)
+    }
+
+    async fn empty(&self, store: u64) -> io::Result<()> {
+        let (fs, dir) = (self.env.fs(), &self.engine.dir);
+        let contents = self.contents(dir).await?;
+        if !contents.is_empty() {
+            mark_store_joining(&self.env, dir, store).await?;
+            for name in contents {
+                fs.remove_file(&dir.join(name)).await?;
+            }
+            fs.sync_dir(dir).await?;
+        }
+        // The names in their order backwards: the marker before the format's record.
+        for name in fs.read_dir(dir).await?.into_iter().rev() {
+            fs.remove_file(&dir.join(name)).await?;
+        }
+        fs.sync_dir(dir).await
+    }
+
+    /// Makes the engine of `store` for the node of `last`, where none is or a bare one of its own:
+    /// the format's record, the mark that it is being made, what it begins with, and last the whole
+    /// mark. It looks whose engine is there directly before the first of these.
+    pub async fn make_engine(&self, last: Option<&NodeFile>, store: u64) -> Result<(), Failure> {
+        if self.variant != Variant::RemovesByPath {
+            let there = self.there_now(last).await?;
+            let bare = there.first.as_ref().is_none_or(|engine| engine.bare);
+            if !bare || !matches!(there.own(store, self.variant), Own::None | Own::Cut) {
+                return Err(Failure::NotMine);
+            }
+        }
+        self.make(store).await.map_err(failure)
+    }
+
+    async fn make(&self, store: u64) -> io::Result<()> {
+        let (env, dir) = (&self.env, &self.engine.dir);
+        match check_format(env, dir).await? {
+            Verdict::Fresh(fresh) => record_numbered_format(env, fresh).await?,
+            Verdict::Recorded { checked, .. } if checked.version() == NUMBERED_FORMAT => {}
+            Verdict::Recorded { .. } | Verdict::Damaged => {
+                return Err(io::Error::other(
+                    "the engine's format is not that of a store with a number",
+                ));
+            }
+        }
+        mark_store_joining(env, dir, store).await?;
+        let (engine, _) = Engine::open(env.clone(), self.engine.clone()).await?;
+        if let Some(first) = self.first.clone() {
+            engine.write(first, true).await?;
+        }
+        engine.retire().await;
+        drop(engine);
+        mark_store(env, dir, Some(store)).await
+    }
+}
+
+/// What an error of the system is to a start.
+fn failure(error: io::Error) -> Failure {
+    match error.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            Failure::NoRoom(error.to_string())
+        }
+        _ => Failure::Disk(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+#[path = "disk_tests.rs"]
+mod tests;

@@ -54046,6 +54046,68 @@ writes over it, and reads the key again once the first one has ended.
 
 ---
 
+## D-301 — A leader copies its range only when it has to send the copy, every server cuts its log by a record, and a log has a bound on its bytes (RAFT.md §1; ananke#461; after D-036, D-065 and D-250)
+
+**Decided 2026-12-30.**
+
+**What was wrong.** At each `snapshot_threshold` entries a leader copied its whole range, whether anybody needed the
+copy or not. While it copies, no range of that node applies anything, and the engine neither flushes nor compacts. The
+threshold counted entries alone, so 1,024 values of 128 KiB were 128 MiB in the memory of one range. A follower that was
+always more than one threshold behind kept its leader's log for ever. And a follower kept nothing that it had applied,
+so when it led next, a server that lagged a little needed a whole copy.
+
+**Decision.** `RaftConfig::copies_on_demand` and `RaftConfig::log_bytes`, off by default and on in `ananke-server`.
+- *Every server cuts its log by records.* The log is due at `snapshot_threshold` entries or `log_bytes`, whichever comes
+  first. An entry counts its command and 128 bytes.
+- *A leader waits for its followers,* and for a copy that it streams, up to four times the bounds. Past that it cuts. *A
+  follower keeps the newest half of the bounds,* for the one that lags when it leads next.
+- *A copy is taken at an answer of a follower that needs it,* when the answer came after the cut, and goes to every
+  follower that waits. A take that fails is asked for again at the next answer.
+- *A follower is first asked for the entry at the log's start,* for it may lack no more than its last one: a server that
+  led and started again got a whole copy for one entry in 17 of 1,000 runs ([52695503343](https://github.com/pchrysostomou/ananke/actions/runs/52695503343)). Until it has answered, each
+  heartbeat names that entry too, since one that names the log's end is taken for the probe that is out.
+- *For one interval between heartbeats after an install the refusals of that follower count for nothing.* It refuses at
+  once all heartbeats that came while it installed, and a leader took that for the need of a second copy
+  ([52712105695](https://github.com/pchrysostomou/ananke/actions/runs/52712105695)). The interval ends by the ticks alone, so nobody waits for ever.
+- *The word that a record is on the disk goes before all that a persist held back* (SHARD.md §4). Behind it that word
+  waited for as long as a stream kept the disk busy, and the log of such a follower had no bound. An append from before
+  the log's new start is answered for what it carries up to there. The core asks for a record by what is committed,
+  since the word of what is applied waits too, as the other words of a node do (an issue).
+- *The program keeps* 4,096 entries instead of 1,024, and 8 MiB (`log_mib`), which are 64 values of 128 KiB. Four times
+  as many are 16 seconds at 1,000 writes a second to one range, so a restart costs no copy. For values above 8 KiB the
+  room is smaller than it was. More was turned down: a range that is written no more keeps its entries.
+- *Left open, each with an issue.* Copies go on without an end where a stream takes longer than the writes need to fill
+  that room; it is so without the setting too, and ends when the writes slow down. An emptied replica counts for check
+  quorum while it holds nothing, for a heartbeat to it names index 0. And a node has no bound for all its logs: 1,000
+  ranges of large values may hold 8 GiB, and 32 if it leads them all while another is away.
+
+**Turned down.** A copy for a follower that was there lately: one for nobody each time a node went away ([52656084572](https://github.com/pchrysostomou/ananke/actions/runs/52656084572)).
+A copy at the first answer alone: after a take that failed none was asked for again ([52658125837](https://github.com/pchrysostomou/ananke/actions/runs/52658125837)). A record at the
+index of the cut: only at the applied one are the last term and the configuration exact (D-036).
+
+**How it is tested,** each beside what it has to catch, on the same seeds
+- Cores alone (`crates/ananke-raft/tests/copies.rs`), 18 tests ([52739017269](https://github.com/pchrysostomou/ananke/actions/runs/52739017269)). With a follower that is always 33
+  entries behind the log held 57 at most and no copy was made. Without the setting it held 1,001, with 47 copies. One
+  group with two of five servers away (`tests/snapshot.rs`): one copy for both, and five without the setting.
+- The node (`sim/copies.rs`), three servers with values of 4 KiB, one away for six seconds, 1,000 seeds ([52723187808](https://github.com/pchrysostomou/ananke/actions/runs/52723187808)).
+  It had everything within 3.9 seconds, after 2,857 copies in all, each for a server that lacked the range. While a
+  leader made a copy, one log held 267 entries. A log that is due has 50 ms for the asking, and is cut no later than the
+  end of the one persist that is out when the first entry committed after that begins to be applied. The check counts
+  values: a term's first entry has none. Caught on each of 20 seeds: `CutsAndHasNothingToSend`, the setting off, no
+  bound on bytes.
+- One node under a leader that always has eight appends on their way to it (`node/tests/stream.rs`), 20 seeds: its log
+  held 39 entries at most where it is due at 32, and all 800 when the word waited behind the messages.
+- 26 planted faults, each red at the assertion that is meant for it (from [52723187808](https://github.com/pchrysostomou/ananke/actions/runs/52723187808) to [52739017269](https://github.com/pchrysostomou/ananke/actions/runs/52739017269)). *Not seen by
+  any test:* a record's word that leaves before the record is written. `Engine::write` gives the record its place in the
+  log in that same step, and the cut comes behind it. 487 runs with a crash at a cut showed nothing ([52736438372](https://github.com/pchrysostomou/ananke/actions/runs/52736438372)).
+
+**No seed moves.** The setting is off in every sweep, and the digests of the 185 families are those of the base
+([52653627129](https://github.com/pchrysostomou/ananke/actions/runs/52653627129), [52725871980](https://github.com/pchrysostomou/ananke/actions/runs/52725871980)). With it on everywhere 104 of 369 tests are red ([52734877240](https://github.com/pchrysostomou/ananke/actions/runs/52734877240), 100 seeds a case):
+schedules that move and checks that do not fit it, most of them told by the line of their failure alone, and one for the
+emptied replica above. No write was lost. The new rows weigh a tenth: their seeds have a cap ([52726665357](https://github.com/pchrysostomou/ananke/actions/runs/52726665357)).
+
+---
+
 ## D-302 — Three nodes as processes: a key outlives the node that leads, and a node closes the connection of a client that is gone (`crates/ananke-server/tests/cluster.rs`; follows D-292, D-299 and D-300)
 
 **Decided 2026-12-29.**
@@ -54235,4 +54297,160 @@ each first start, and moves the seeds.
 
 ---
 
-_Next entry: D-305. Add one before implementing anything not covered above._
+## D-305 — The simulator can take a node's disk out and put one in, and shows what a node on an empty disk does today: two servers lead one term, and a write that a client was told is done is gone (RAFT.md §3, SHARD.md §8; ananke#43; after D-035, D-042, D-212 and D-251)
+
+**Decided 2026-12-30** as the first half of step 9 of the program that runs real nodes (D-292).
+
+**What was missing.** A node that starts on an empty disk takes itself for a new one (#43). No run showed it, because in
+the simulator a node always came back on its own disk.
+
+**Decision.**
+- *A disk.* `Disk` is what a loss of power leaves: directories, names and files, and nothing that waits for a sync.
+  `Sim::take_disk` takes a node's disk out and leaves an empty one, and `Sim::put_disk` puts one in place of the one
+  before. `Disk::empty()` is a new disk, or one that is not mounted, and a clone is an older copy.
+- *When.* Only for a node whose last end was a `crash` and that has run nothing since, else the call panics and says so.
+  After a `kill` something may wait for a sync, and only a loss of power says how much of it stays.
+- *What it moves.* Neither call draws. The trace has `DiskTaken` and `DiskPut` with the number of files. A disk that
+  comes back whole leaves the run as it was. So it keeps a nameless file too: the next loss of power draws for it.
+- *File numbers.* Each file of a disk that is put in gets a new number of the node, in the old order, and these only
+  rise. So a new file takes the place of none that came with the disk, and a `SimFile` that is still open from before
+  names no file any more, also where its own disk comes back.
+- *What stays with the node.* How long its operations take, a refusal that has not come yet, and the number by which a
+  harness sees that the names on the disk may have changed. Each call moves that one up.
+
+**The shape** (`sim/disks.rs`). Three nodes hold the ranges, and clients read and write throughout. The leader of one
+user range is cut off, and the two others go on with a new one. One of these two loses its power and comes back on the
+disk of the arm, the other one goes away, and the one that was cut off is back. It lacks the last writes, and beside it
+is only the node in question: one of the three founding nodes, which founds again, or a fourth one, to which an operator
+has moved the range, and whose placeholder of it votes with an empty log.
+
+**What today's node does**, on 1,000 seeds each (run 52711201431). On its own disk every check holds. On an empty one:
+
+| the node | an election after the loss | two servers lead one term | a client was told of a write that is gone |
+|---|---|---|---|
+| one of the three | 1,000 | 956 | 986 |
+| the fourth | 1,000 | 750 | 544 |
+
+On seed 0 of the three the node votes twice in term 2. On seed 3 of the fourth it led term 2, then votes in it for
+another. It goes without two leaders too: on seed 11 of the three the node had voted in term 4, then votes in term 2 and
+helps its leader commit others at the same places. With the third back these are cut off, with what clients were told.
+
+**How a lost write is counted.** Where no order of the operations explains the answers. An operation without an answer
+may have taken effect, but not where the trace shows that no server ever proposed it. With those open too the last
+column has 983 and 494 (run 52718745970). The sweeps also close an open operation at the apply of its entry, found by
+range, index and term, and read a loss on 995 and 703 seeds. Where two servers led one term these name two entries, and
+on 273 and 270 seeds one is closed before it was asked for (run 52707575725). No other test met that at 100 seeds, but
+the three of a thousand ranges had not ended. Seed 0 of the fourth, which only the sweeps' reading claims, has a test.
+
+**No seed moves.** The digests of the 185 families of sweeps are the same (runs 52658294945 and 52703937438). The new
+file numbers came later, and only in the two calls, which none of these families makes.
+
+**Turned down.** A disk that moves after a `kill`: somebody would have to say what becomes of the pending writes. New
+names for the paths on it: each scenario gives its nodes the same directory. Numbers from the higher of the two disks
+on: an open file would still name one that came with the other disk.
+
+**Not done here.** A node behaves as before: that it knows its own disk is the other half of step 9. Of an older copy
+the test shows only that the node starts from what it held at the copy.
+
+**Tested.** Seven unit tests of the simulator and twelve plants (runs 52694588748, 52699957087 and 52723757973). The
+scenarios with their controls, two named seeds of each place and an older copy, and six plants (run 52711201431): the
+node finds its own disk after all, the control finds an empty one, the copy is not put back, nobody can elect, the
+search runs out of its budget, the applies count. Each plant is red at the assertion that is meant for it. With the new
+file numbers the table is the same (run 52723757973). The rows are weighed as D-206 says (run 52713048573).
+
+---
+
+## D-306 — What stands on a node's disk says who it is: a number in the engine's marker, the file `NODE`, and a function that decides what a start does (SPEC §8; RAFT.md §3; SHARD.md §2, §13 Q7; ananke#43)
+
+**Decided 2026-12-30** as the first part of the second half of step 9 of the program that runs real nodes (D-292).
+
+**Question.** A node takes an empty engine for a new one. One of the three founding nodes then writes the first state
+again, and any other makes placeholders that vote. So a node whose disk was lost, or is not mounted, votes as if it had
+never seen anything, and an acknowledged write can be lost. The marker of D-041 is on the lost disk, and the number of
+D-042 is 1 for every fresh store. This is the first part of the answer: what is on the disk, and what a start does with
+it. What nodes tell each other about it, and how a cluster is founded, come after it.
+
+**Decision.**
+1. *A store has a number, and its engine's marker names it* in the one line that `RAFT-STORE` has, with a sum behind it:
+   `ananke raft store 91ab03c2d4e5f607 crc 0a1b2c3d`. A line whose sum is wrong is a loss, like every other text
+   (D-041). Without a number the marker is byte for byte what it was.
+2. *A marker of a later form is no loss.* `ananke raft store form 2` ends the start with "a later version has written
+   the store". Until now it counted as lost, and the node built another engine beside a healthy one.
+3. *`NODE`* stands beside the engine and says the node, the cluster, the store, how often it was started, the digest of
+   the founding, and what this node knows of each other one. It has two copies with a sum each, and is written beside,
+   synced and renamed. One function writes it, and looks first whether the file is still the one this process last saw.
+4. *`member` is written last,* once the engine is whole. So where `NODE` says `member` and no engine was ever marked,
+   the engine is gone: the node ends and founds nothing. With neither it waits, and says so each minute.
+5. *What a joining node makes is marked with its number* before anything else is in it. So a crash at any step leaves an
+   engine that the next start knows for its own and makes anew. It touches no other.
+6. *`identity::State::step` decides,* and does no I/O. The table of what it does is in the head of `identity/step.rs`.
+7. *`ServerConfig::identity`* gives a server its store's number. A re-seed marks its generation with it, and an engine
+   without a first state at one of the three ends the start (`NoFirstState`): this node had one before it was a member.
+   With `None` a node is what it was. Only tests set it yet.
+8. *`Sim::put_disk` also mounts a disk under a process that runs.* D-305 has it only after a `crash`. Now a node takes
+   one, too, whose present disk has no file, nothing that waits for a sync, and no open file: nothing of such a disk can
+   reach the new one. Everywhere else the call panics as before, and says which of the three it is. `take_disk` is
+   unchanged.
+9. *A store with a number has the format 3 in `RAFT-FORMAT`,* and one without keeps the 2, byte for byte. This version
+   reads both. Release 0.4.0 knows no number in a marker: it would take a healthy engine for a lost one and build
+   another beside it. But it reads the format's record before it goes by the marker, so it ends and touches nothing of
+   the engine (D-059). Only a re-seed that was cut off before its mark is not read there: 0.4.0 builds the next engine
+   without a number, which this version does not take. The one before it was lost already. A checkpoint keeps the 2.
+
+**Found while building.** What a later version wrote is looked for before what is damaged or has no name, since those
+two tell a person how to give a disk up. A removal and a making look at the engine once more, right before they write,
+because it can have a mount of its own. An error of the system in that look is an error of the disk, never another disk.
+Half a mark is a joining node's own only in a directory with nothing else in it. The mark of an engine that is being
+made has no sum: a changed byte there makes it nobody's, and a person looks. Nothing is lost by that, since it never
+ran.
+
+**Turned down.** The number as a key in the engine: it is read only once the engine is open, and a foreign one is
+changed by then. The number without a sum: a changed digit is another store's number, so a node would end on a healthy
+engine, and a sum that came later would be a new form. A second line for the number: a cut behind the first one is a
+whole store without a number. An engine that counts as lost by itself where it is gone: safe, but a forgotten mount
+would cost a full copy.
+
+**Tested,** with the broken node beside the right one on the same seeds. `NODE` and the marker cut at every byte, and
+every byte changed; a joining node's engine cut at each operation of the disk; another store's engine there right before
+a removal or a making; each row of the table; a member's disk that is away for one start, or mounted while the node
+waits; a re-seed that was cut off, among three nodes (runs 52711562388, 52720114463, 52735686717). Each plant is red at
+the assertion that is meant for it (runs 52709706459, 52711214168, 52711562388, 52720114463, 52735686717); the control
+of the first of these was red too, at a later assertion that was mended since. The server of 0.4.0, at 40c1a003, on a
+real directory that this code wrote, ends and changes no file; with the 2 in the record it marks the engine lost and
+builds another (run 52737836208, a trial that is not in the tree). No seed moves: the digests of the 185 families are
+as before (runs 52658294945, 52734249041). The new row of the night's table has its weight from run 52720614442 (D-206).
+
+---
+
+## D-307 — A frame that is still queued when its connection ends goes out on the next one, and the test of a killed connection no longer asks for its loss (`crates/ananke-env/tests/real_env.rs`; ananke#498; follows D-015 and D-302)
+
+**Decided 2026-12-30.**
+
+**What was wrong.** `killed_connection_recovers_without_duplicates` drops the socket that receives, sends frames 10 to
+19 at once, binds the address again, and asked that frame 10 never arrives. That held for as long as a sender noticed
+the end of a connection only by a write that fails: the first frame after the end went into the dead connection. Since
+D-302 the task that sends also reads, so it may see the end before it writes. Then frame 10 is still in the queue and
+arrives. The test was red for that in the gate of a change that does not touch the network ([52743995000](https://github.com/pchrysostomou/ananke/actions/runs/52743995000)). Of 1,000
+rounds in a row frame 10 arrived in two ([52747208236](https://github.com/pchrysostomou/ananke/actions/runs/52747208236)).
+
+**Decision.** The code stays. D-015 loses the frames in flight on a broken connection and never sends them again. A
+frame that is still queued is not in flight: it goes out once, in order, on the next connection. The test now asks that
+nothing that the first socket had comes again, and that what arrives is one run of numbers without a gap or a repeat. It
+still allows the loss, for a frame that was written is gone.
+
+**What holds a sender to D-015** are two tests beside the code.
+`a_connection_that_the_other_side_has_closed_is_closed_here_too` (D-302) reads a frame, ends the connection, and asks
+that the next one begins with the next frame: what was written does not come again.
+`a_frame_whose_write_fails_is_not_sent_again` is new. It breaks the connection while a frame of `MAX_FRAME_LEN` is on
+its way, which is more than the two sides hold, so that write fails for certain, and asks the same. In the test of a
+killed connection it was chance which of the two happened to frame 10.
+
+**How it is tested.** Three planted faults, each a sender that puts frames back into its queue when a connection ends.
+Where it puts back all that it wrote, the changed test is red ("b1 had frame 0 already"), and where it puts back the
+last frame alone, the first test beside the code ([52746704015](https://github.com/pchrysostomou/ananke/actions/runs/52746704015)). Where it puts back the frame whose write failed, only
+the new test is red ([52749308653](https://github.com/pchrysostomou/ananke/actions/runs/52749308653)). That one held in 100 rounds in a row. No other bound and no number of seeds
+changes.
+
+---
+
+_Next entry: D-308. Add one before implementing anything not covered above._

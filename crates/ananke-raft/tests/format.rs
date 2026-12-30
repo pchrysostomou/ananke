@@ -21,9 +21,9 @@ use ananke_env::{Environment, File, FileSystem, NodeId, OpenOptions};
 use ananke_raft::apply::{Command, apply_command};
 use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::format::{
-    COPY_LEN, Decoded, FORMAT_FILE, FORMAT_TMP, FormatRefused, Found, RECORD_LEN, STORE_FORMAT,
-    Subject, UNRECORDED_FORMAT, Verdict, check_format, decode_record, encode_record, format_path,
-    record_format,
+    COPY_LEN, Decoded, FORMAT_FILE, FORMAT_TMP, FormatRefused, Found, NUMBERED_FORMAT, RECORD_LEN,
+    STORE_FORMAT, Subject, UNRECORDED_FORMAT, Verdict, check_format, decode_record, encode_record,
+    format_path, record_format,
 };
 use ananke_raft::node::{SINGLE_GROUP, Start, StartOrder, start_store};
 use ananke_raft::snapshot::{
@@ -184,7 +184,7 @@ async fn build_store(env: &SimEnv, dir: &str) -> Arc<RaftStore<SimEnv>> {
         .await
         .unwrap();
     }
-    mark_store(env, Path::new(dir)).await.unwrap();
+    mark_store(env, Path::new(dir), None).await.unwrap();
     Arc::new(store)
 }
 
@@ -299,11 +299,11 @@ fn the_format_record_survives_one_flip_and_never_reads_as_another_version() {
     // Two valid copies naming different versions: refused, naming the one that
     // is not this build's.
     let mut mixed = encode_record(STORE_FORMAT).to_vec();
-    mixed[COPY_LEN..].copy_from_slice(&encode_record(STORE_FORMAT + 1)[..COPY_LEN]);
+    mixed[COPY_LEN..].copy_from_slice(&encode_record(NUMBERED_FORMAT + 1)[..COPY_LEN]);
     assert_eq!(
         decode_record(&mixed),
         Decoded::Conflicting {
-            versions: [STORE_FORMAT, STORE_FORMAT + 1]
+            versions: [STORE_FORMAT, NUMBERED_FORMAT + 1]
         }
     );
 
@@ -403,7 +403,7 @@ fn hex(bytes: &[u8]) -> String {
 /// as it was: no log segment, no marker, no record of its own (D-059).
 #[test]
 fn a_store_recording_format_1_or_3_is_refused_naming_both_and_left_untouched() {
-    for found in [UNRECORDED_FORMAT, STORE_FORMAT + 1] {
+    for found in [UNRECORDED_FORMAT, NUMBERED_FORMAT + 1] {
         let mut sim = Sim::new(SimConfig::new(61 + found));
         let node = sim.add_node();
         let (words, before, after) = on_node(&mut sim, node, |env| {
@@ -456,7 +456,7 @@ fn a_store_recording_format_1_or_3_is_refused_naming_both_and_left_untouched() {
     let after = on_node(&mut sim, node, |env| {
         Box::pin(async move {
             env.fs().create_dir_all(Path::new(DIR)).await.unwrap();
-            put_record(&env, DIR, encode_record(STORE_FORMAT + 1)).await;
+            put_record(&env, DIR, encode_record(NUMBERED_FORMAT + 1)).await;
             let started = start(&env, DIR, StartOrder::Correct).await;
             assert_eq!(outcome(&started).0, "failed", "{}", outcome(&started).1);
             read_tree(&env, DIR).await
@@ -464,7 +464,7 @@ fn a_store_recording_format_1_or_3_is_refused_naming_both_and_left_untouched() {
     });
     assert_eq!(
         after,
-        vec![(FORMAT_FILE.to_owned(), encode_record(STORE_FORMAT + 1))],
+        vec![(FORMAT_FILE.to_owned(), encode_record(NUMBERED_FORMAT + 1))],
         "the newer record was overwritten or something was added"
     );
 }
@@ -654,7 +654,7 @@ fn first_start_span() -> Duration {
         Box::pin(async move {
             let started = start(&env, DIR, StartOrder::Correct).await;
             assert!(matches!(started, Start::Opened { .. }), "the start opened");
-            mark_store(&env, Path::new(DIR)).await.unwrap();
+            mark_store(&env, Path::new(DIR), None).await.unwrap();
             env.fs()
                 .read_dir(Path::new(DIR))
                 .await
@@ -690,7 +690,7 @@ fn crash_in_first_start(
     let env = sim.env(node);
     env.clone().spawn("first start", async move {
         if let Start::Opened { .. } = start(&env, DIR, order).await {
-            mark_store(&env, Path::new(DIR)).await.unwrap();
+            mark_store(&env, Path::new(DIR), None).await.unwrap();
         }
     });
     sim.run_for(at);
@@ -1030,7 +1030,7 @@ fn heal_under_crash(order: StartOrder, targeted: bool, seeds: u64) -> (usize, us
                         .await
                         .is_ok()
                     {
-                        mark_store(&env, Path::new(DIR)).await.unwrap();
+                        mark_store(&env, Path::new(DIR), None).await.unwrap();
                     }
                     put_record(&env, DIR, bytes).await;
                 })
@@ -1486,7 +1486,7 @@ fn the_format_record_survives_the_engine_the_adoptions_and_the_sweeps() {
                 );
             }
             // The marker's writes.
-            mark_store(&env, Path::new(DIR)).await.unwrap();
+            mark_store(&env, Path::new(DIR), None).await.unwrap();
             ananke_raft::store::mark_store_lost(&env, Path::new(DIR), "a reason")
                 .await
                 .unwrap();
@@ -1542,7 +1542,12 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
             );
             // And the third clause: a readable record naming another version is
             // not this build's checkpoint either, so it is never streamed.
-            put_record(&env, dir.to_str().unwrap(), encode_record(STORE_FORMAT + 1)).await;
+            put_record(
+                &env,
+                dir.to_str().unwrap(),
+                encode_record(NUMBERED_FORMAT + 1),
+            )
+            .await;
             assert!(
                 !ananke_raft::snapshot::checkpoint_complete(&env, &dir)
                     .await
@@ -1627,7 +1632,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
             // fails on the record, and only with a good record on the table.
             for (name, record, expect_format) in [
                 ("none", None, true),
-                ("three", Some(encode_record(STORE_FORMAT + 1)), true),
+                ("three", Some(encode_record(NUMBERED_FORMAT + 1)), true),
                 ("two", Some(encode_record(STORE_FORMAT)), false),
             ] {
                 let follower = format!("/f-{name}");
@@ -1782,7 +1787,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                 put_record(
                     &env,
                     staging_dir(Path::new(&follower)).to_str().unwrap(),
-                    encode_record(STORE_FORMAT + 1),
+                    encode_record(NUMBERED_FORMAT + 1),
                 )
                 .await;
                 // And the store's own record has one damaged copy, so the start

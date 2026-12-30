@@ -10976,6 +10976,7 @@ pub fn node_server_config(
         range_variants,
         rebalance: None,
         trace_rounds: false,
+        identity: None,
     }
 }
 

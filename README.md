@@ -22,13 +22,14 @@ partition, a crash between two writes, a message delivered after a leader steppe
 ananke is built so that every such failure can be replayed, understood and kept as a
 test.
 
-> **Not ready for real data.** ananke is still being built. The database runs in the
-> simulator only: no program runs it on real machines yet, and transactions, SQL and
+> **Not ready for real data.** ananke is still being built. A program runs it on real
+> machines since the end of December 2026, as an alpha to try on one machine or in a
+> network that is trusted ([docs/RUNNING.md](docs/RUNNING.md)). Transactions, SQL and
 > security are still to come. [Status](#status) says what is there, and
 > [RELEASES.md](RELEASES.md) which faults are known.
 
 Every source of non-determinism the code touches goes through one `Environment` trait:
-disk, network, clock, randomness and task scheduling. The same code that is to run on
+disk, network, clock, randomness and task scheduling. The same code that runs on
 real machines runs inside a deterministic simulator, which injects the faults under a seed.
 
 - **One seam for all I/O.** Every crate is generic over `E: Environment`. Direct calls
@@ -237,10 +238,11 @@ flowchart LR
 |---|---|---|
 | `ananke-env` | **Released.** The `Environment` trait (`Clock`, `FileSystem` with explicit `sync` and `sync_dir`, a message-oriented `Network`, `Rng`, `spawn`); `RealEnv` on tokio; `Sim` / `SimEnv` with the disk and network fault models, per-node clock skew and drift, and a poll budget; the moirae format v2 export | 0.4.0 |
 | `ananke-storage` | **Released.** WAL, memtable, SSTables under a manifest, log truncation, versions, snapshots, scans, leveled compaction, write batches and checkpoints (D-018 to D-024, D-027, D-044) | 0.4.0 |
-| `ananke-raft` | **Done.** A pure protocol core with pre-vote, read-index and lease reads with a drift guard, check quorum, leadership transfer, joint-consensus membership with learners, and snapshots streamed as resumable chunks of an engine checkpoint; its state in the storage engine; the server as `raft`, `net`, `apply` and `snapshot` tasks; lost-state refusal and re-seeding (D-025 to D-049). It runs under the simulator; no binary runs it on real sockets yet | 0.4.0 |
-| `ananke-shard` | **Phase 3, done.** Many Raft groups per node over one socket, one ticker and one engine: range-tagged batch frames, the per-peer outbox, a bounded inbox; descriptors, the root and meta ranges, routing with a client cache; splits, with placeholders for right halves a replica has not made yet and range ids leased in blocks from the root; per-range snapshot streams and installs; lost-state refusal, re-seeding and quarantine across splits; moves of a replica by joint consensus, and the collection of a replica that its range has left out, on the random sharded sweep and in directed scenarios; merges of two neighbouring ranges that an operator asks for; and a rebalancer that spreads replicas and leaders, empties a node that is to go and replaces what a lost store held. Such a node has run in the simulator only: no program starts one yet | 0.4.0, its first |
-| `ananke-server` | The node binary, Phase 0 protocol only: `ananke-server echo` runs the echo protocol on `RealEnv`, the same code the simulator runs | not published |
-| `ananke-sim` (`sim/`) | The scenarios (`echo`, `wal`, `engine`, `raft`, `membership`, `install`, `ranges`, `reseed`, `split`, `quorum`, `shard`, `move`, `left_out`, `cores`, `far_behind`, `reseed_cut_short`, `lease`, `collection`, `returning`, `balance`, `merge`, `scale`), the linearizability checker `lin.rs`, the trace folds and the parallel sweep driver | not published |
+| `ananke-raft` | **Done.** A pure protocol core with pre-vote, read-index and lease reads with a drift guard, check quorum, leadership transfer, joint-consensus membership with learners, and snapshots streamed as resumable chunks of an engine checkpoint; its state in the storage engine; the server as `raft`, `net`, `apply` and `snapshot` tasks; lost-state refusal and re-seeding (D-025 to D-049). The node that `ananke-server` starts runs the core; the server of one group runs under the simulator alone | 0.4.0 |
+| `ananke-shard` | **Phase 3, done.** Many Raft groups per node over one socket, one ticker and one engine: range-tagged batch frames, the per-peer outbox, a bounded inbox; descriptors, the root and meta ranges, routing with a client cache; splits, with placeholders for right halves a replica has not made yet and range ids leased in blocks from the root; per-range snapshot streams and installs; lost-state refusal, re-seeding and quarantine across splits; moves of a replica by joint consensus, and the collection of a replica that its range has left out, on the random sharded sweep and in directed scenarios; merges of two neighbouring ranges that an operator asks for; and a rebalancer that spreads replicas and leaders, empties a node that is to go and replaces what a lost store held. `ananke-server` starts such a node | 0.4.0, its first |
+| `ananke-server` | **An alpha.** The node binary, on `RealEnv` with the code that the simulator runs. `ananke-server node --config FILE` runs a node with ranges from a file ([docs/RUNNING.md](docs/RUNNING.md)), without encryption or logins. `ananke-server echo` runs the echo protocol of Phase 0 | not published |
+| `ananke-client` | **An alpha.** A client for the shell: `put`, `get` and `delete` of one key. After a silence it never sends a write again by itself, and says *unknown* | not published |
+| `ananke-sim` (`sim/`) | The scenarios (`echo`, `wal`, `engine`, `raft`, `membership`, `install`, `ranges`, `reseed`, `split`, `quorum`, `shard`, `move`, `left_out`, `cores`, `far_behind`, `copies`, `reseed_cut_short`, `lease`, `collection`, `returning`, `balance`, `merge`, `scale`), the linearizability checker `lin.rs`, the trace folds and the parallel sweep driver | not published |
 | `ananke` | A placeholder reserving the name | 0.4.0 |
 | `ananke-txn`, `ananke-sql` | Planned for Phases 4 and 5. No code yet | None |
 
@@ -415,7 +417,8 @@ crates/
   ananke-storage/    WAL and LSM engine: memtable, SSTables, manifest, compaction, checkpoints
   ananke-raft/       pure Raft core, its store, the server tasks, the trace invariants
   ananke-shard/      the range layer: frames, inbox and outbox, descriptors, meta, splits, installs
-  ananke-server/     the node binary (the echo protocol today)
+  ananke-server/     the node binary: a node with ranges from a file, and the echo protocol
+  ananke-client/     the client for the shell
   ananke/            a placeholder reserving the name
 sim/                 scenarios, sweeps, the linearizability checker, trace folds
   tests/             the tiered sweeps, variant pairs and pinned seeds

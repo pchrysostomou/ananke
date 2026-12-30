@@ -3154,3 +3154,463 @@ fn the_hint_for_a_runs_length_counts_its_ranges() {
     let endless = SimConfig::run_length_hint_with(5, u64::MAX, minute);
     assert_eq!(endless, u64::MAX);
 }
+
+/// A file with these bytes at `path` on `node`'s disk, synced with its name, and after it as many
+/// writes of one byte to it as `more` says, which nobody syncs.
+fn keeps(sim: &mut Sim, node: NodeId, path: &'static str, bytes: &'static [u8], more: u64) {
+    let env = sim.env(node);
+    env.clone().spawn("writer", async move {
+        let (path, fs) = (Path::new(path), env.fs());
+        let dir = path.parent().unwrap();
+        fs.create_dir_all(dir).await.unwrap();
+        let create = OpenOptions::new().write(true).create(true);
+        let file = fs.open(path, create).await.unwrap();
+        file.write_at(0, Bytes::from_static(bytes)).await.unwrap();
+        file.sync().await.unwrap();
+        fs.sync_dir(dir).await.unwrap();
+        for i in 0..more {
+            let at = bytes.len() as u64 + i;
+            file.write_at(at, Bytes::from_static(b"?")).await.unwrap();
+        }
+    });
+    sim.run_for(ms(1));
+}
+
+/// The names in `/d` on `node`'s disk that its next process finds, each with the file's bytes, and
+/// none where it finds no `/d`.
+fn finds(sim: &mut Sim, node: NodeId) -> Option<Vec<(String, Bytes)>> {
+    let found: Log<Option<Vec<(String, Bytes)>>> = log();
+    let (env, log) = (sim.env(node), found.clone());
+    env.clone().spawn("next", async move {
+        let mut files = None;
+        if let Ok(names) = env.fs().read_dir(Path::new("/d")).await {
+            let files = files.insert(Vec::new());
+            for name in names {
+                let (path, read) = (Path::new("/d").join(&name), OpenOptions::new().read(true));
+                let file = env.fs().open(&path, read).await.unwrap();
+                let bytes = file.read_at(0, 64).await.unwrap();
+                files.push((name.display().to_string(), bytes));
+            }
+        }
+        log.lock().unwrap().push(files);
+    });
+    sim.run_for(ms(1));
+    let found = found.lock().unwrap().pop();
+    found.expect("the next process ran")
+}
+
+/// Two nodes without power: the first with `/d/a` on its disk, the second with `/d/b`, and the first
+/// disk has had more changes of its names.
+fn two_disks() -> (Sim, NodeId, NodeId) {
+    let mut sim = Sim::new(SimConfig::new(4));
+    let (one, two) = (sim.add_node(), sim.add_node());
+    for path in ["/d/x", "/d/y"] {
+        keeps(&mut sim, one, path, b"gone", 0);
+        let env = sim.env(one);
+        env.clone().spawn("remover", async move {
+            env.fs().remove_file(Path::new(path)).await.unwrap();
+            env.fs().sync_dir(Path::new("/d")).await.unwrap();
+        });
+        sim.run_for(ms(1));
+    }
+    keeps(&mut sim, one, "/d/a", b"one", 0);
+    keeps(&mut sim, two, "/d/b", b"two", 0);
+    sim.crash(one);
+    sim.crash(two);
+    (sim, one, two)
+}
+
+/// A disk that goes into a node is all that the node has: nothing of the one before is left, and
+/// what is on it is there under its old path, in a clone too. The node that it came from has an
+/// empty one, on which the next process finds no directory.
+// D-305
+#[test]
+fn a_disk_that_is_put_into_a_node_is_all_that_the_node_has() {
+    let (mut sim, one, two) = two_disks();
+    let file = |name: &str, bytes: &'static [u8]| (name.to_owned(), Bytes::from_static(bytes));
+    let copy = {
+        let disk = sim.take_disk(two);
+        let copy = disk.clone();
+        sim.put_disk(one, disk);
+        copy
+    };
+    let moved = [
+        TraceEvent::DiskTaken {
+            node: two,
+            files: 1,
+        },
+        TraceEvent::DiskPut {
+            node: one,
+            files: 1,
+        },
+    ];
+    assert!(events(&sim).ends_with(&moved));
+    let left = sim.durable_contents(two, Path::new("/d/b"));
+    assert_eq!(left, None, "the file stayed behind without its directory");
+    assert_eq!(sim.durable_contents(one, Path::new("/d/a")), None);
+    assert_eq!(sim.durable_names(one, Path::new("/d")), [Path::new("b")]);
+    assert_eq!(finds(&mut sim, one), Some(vec![file("b", b"two")]));
+    assert_eq!(finds(&mut sim, two), None, "nothing is mounted there");
+
+    // The older copy goes back after the node went on and wrote more.
+    keeps(&mut sim, one, "/d/c", b"new", 0);
+    let both = vec![file("b", b"two"), file("c", b"new")];
+    assert_eq!(finds(&mut sim, one), Some(both));
+    sim.crash(one);
+    sim.put_disk(one, copy);
+    assert_eq!(finds(&mut sim, one), Some(vec![file("b", b"two")]));
+    sim.crash(one);
+    sim.put_disk(one, Disk::empty());
+    assert!(events(&sim).ends_with(&[TraceEvent::DiskPut {
+        node: one,
+        files: 0
+    }]));
+    assert_eq!(finds(&mut sim, one), None);
+}
+
+/// A harness reads the names on a disk again only when their number has moved. So each disk that is
+/// taken out or put in moves the node's number up, whatever happened to that disk elsewhere.
+// D-305
+#[test]
+fn a_disk_that_is_taken_or_put_moves_the_number_of_the_names_up() {
+    let (mut sim, one, two) = two_disks();
+    let (high, low) = (sim.durable_version(one), sim.durable_version(two));
+    assert!(low < high, "the second disk's number is the lower one");
+    let disk = sim.take_disk(two);
+    let taken = sim.durable_version(two);
+    assert!(taken > low, "taken: {low}, then {taken}");
+    sim.put_disk(one, disk);
+    let put = sim.durable_version(one);
+    assert!(put > high, "put: {high}, then {put}");
+}
+
+/// A file that is made on a disk that was put in takes the place of none that came with it, also
+/// where more files were made on that disk than its new node has ever made.
+// D-305
+#[test]
+fn a_new_file_takes_the_place_of_none_on_a_disk_that_was_put_in() {
+    let (mut sim, one, two) = two_disks();
+    let disk = sim.take_disk(one);
+    sim.put_disk(two, disk);
+    let mut files = vec![("a".to_owned(), Bytes::from_static(b"one"))];
+    for (path, name) in [("/d/e", "e"), ("/d/f", "f"), ("/d/g", "g")] {
+        keeps(&mut sim, two, path, name.as_bytes(), 0);
+        files.push((name.to_owned(), Bytes::from_static(name.as_bytes())));
+        let found = finds(&mut sim, two);
+        assert_eq!(found.as_ref(), Some(&files), "after {path} was made");
+    }
+}
+
+/// A file that is still open from before its node's disk changed names none afterwards: not one
+/// that came with the new disk, not one that is made on it later, and not itself once its own disk
+/// is back.
+// D-305
+#[test]
+fn a_file_that_is_open_from_before_names_none_on_the_next_disk() {
+    let mut sim = Sim::new(SimConfig::new(5));
+    let (one, two) = (sim.add_node(), sim.add_node());
+    keeps(&mut sim, one, "/d/a", b"one", 0);
+    keeps(&mut sim, two, "/d/b", b"two", 0);
+    let (env, opened) = (sim.env(one), log());
+    let out: Log<SimFile> = opened.clone();
+    env.clone().spawn("opener", async move {
+        let write = OpenOptions::new().write(true);
+        let file = env.fs().open(Path::new("/d/a"), write).await.unwrap();
+        out.lock().unwrap().push(file);
+    });
+    sim.run_for(ms(1));
+    let open = opened.lock().unwrap().pop().unwrap();
+    sim.crash(one);
+    sim.crash(two);
+    let (own, other) = (sim.take_disk(one), sim.take_disk(two));
+    let file = |name: &str, bytes: &'static [u8]| (name.to_owned(), Bytes::from_static(bytes));
+    let disks = [
+        (Disk::empty(), None),
+        (other, Some(file("b", b"two"))),
+        (own, Some(file("a", b"one"))),
+    ];
+    for (disk, came) in disks {
+        sim.put_disk(one, disk);
+        keeps(&mut sim, one, "/d/new", b"new", 0);
+        let (file_before, wrote) = (open.clone(), log());
+        let done: Log<Option<std::io::ErrorKind>> = wrote.clone();
+        sim.env(one).spawn("holder", async move {
+            let written = file_before.write_at(0, Bytes::from_static(b"XX")).await;
+            done.lock().unwrap().push(written.err().map(|e| e.kind()));
+        });
+        sim.run_for(ms(1));
+        let wrote = wrote.lock().unwrap().pop().unwrap();
+        let files: Vec<_> = came.into_iter().chain([file("new", b"new")]).collect();
+        let found = (finds(&mut sim, one), wrote);
+        assert_eq!(found, (Some(files), Some(std::io::ErrorKind::NotFound)));
+        sim.crash(one);
+    }
+}
+
+/// What a scenario has set for a node stays with the node when its disk goes: how long its
+/// operations take, and what it refuses next, by the kind of the operation or by their count.
+// D-305
+#[test]
+fn a_nodes_delay_and_its_refusals_do_not_go_with_its_disk() {
+    let (mut sim, one, two) = two_disks();
+    sim.set_disk_delay(one, ms(3), ms(3));
+    let fs = sim.env(one).fs().clone();
+    fs.refuse_next(Refused::SyncDir, |_| true);
+    fs.refuse_after(3, std::io::ErrorKind::Other);
+    let disk = sim.take_disk(one);
+    sim.put_disk(two, disk);
+    sim.put_disk(one, Disk::empty());
+    assert!(fs.refusal_is_due());
+    assert!(!sim.env(two).fs().refusal_is_due());
+    let made = |sim: &mut Sim, node: NodeId| {
+        let (env, times) = (sim.env(node), log());
+        let done: Log<(Duration, bool)> = times.clone();
+        env.clone().spawn("maker", async move {
+            let began = env.clock().now();
+            env.fs().create_dir_all(Path::new("/d")).await.unwrap();
+            let refused = env.fs().sync_dir(Path::new("/d")).await.is_err();
+            let took = env.clock().now().duration_since(began);
+            done.lock().unwrap().push((took, refused));
+        });
+        sim.run_for(ms(20));
+        times.lock().unwrap().pop().unwrap()
+    };
+    let (took, refused) = made(&mut sim, one);
+    assert!(refused && ms(5) < took && took < ms(7), "{took:?}");
+    let (_, refused) = made(&mut sim, one);
+    assert!(refused, "the refusal of the fourth operation is gone");
+    assert_eq!(made(&mut sim, two), (Duration::ZERO, false));
+}
+
+/// A disk that is taken out and put back leaves the run as it was, but for the two events: nothing
+/// is drawn for it, and the next loss of power draws for each file what it would have drawn, also
+/// for one that has lost its name.
+// D-305
+#[test]
+fn a_disk_that_comes_back_whole_leaves_the_run_as_it_was() {
+    for seed in 0..20 {
+        let run = |away: bool| {
+            let mut config = SimConfig::new(seed);
+            config.fs.p_bitrot = 0.3;
+            config.fs.block_size = 2;
+            let mut sim = Sim::new(config);
+            let node = sim.add_node();
+            // The one that loses its name was made between the two others, and their names are
+            // not in the order in which they were made: a loss of power draws in that order.
+            keeps(&mut sim, node, "/d/z", b"zeroth", 3);
+            keeps(&mut sim, node, "/d/a", b"first", 3);
+            keeps(&mut sim, node, "/d/b", b"second", 3);
+            let env = sim.env(node);
+            env.clone().spawn("remover", async move {
+                env.fs().remove_file(Path::new("/d/a")).await.unwrap();
+                env.fs().sync_dir(Path::new("/d")).await.unwrap();
+            });
+            sim.run_for(ms(1));
+            sim.crash(node);
+            if away {
+                let drawn = sim.shared.lock().fs_stream.clone();
+                let disk = sim.take_disk(node);
+                sim.put_disk(node, disk);
+                assert_eq!(sim.shared.lock().fs_stream, drawn, "seed {seed}: drawn");
+            }
+            sim.restart(node);
+            keeps(&mut sim, node, "/d/c", b"third", 3);
+            sim.crash(node);
+            let found = finds(&mut sim, node);
+            let mut trace = sim.trace();
+            let whole = trace.len();
+            trace.retain(|r| {
+                !matches!(
+                    r.event,
+                    TraceEvent::DiskTaken { .. } | TraceEvent::DiskPut { .. }
+                )
+            });
+            (whole - trace.len(), found, trace)
+        };
+        let (taken, stayed) = (run(true), run(false));
+        assert_eq!((taken.0, stayed.0), (2, 0), "seed {seed}");
+        assert_eq!(taken.1, stayed.1, "seed {seed}: what the node finds");
+        assert!(taken.2 == stayed.2, "seed {seed}: the traces differ");
+    }
+}
+
+const TAKES: fn(&mut Sim, NodeId) = |sim, node| drop(sim.take_disk(node));
+const PUTS: fn(&mut Sim, NodeId) = |sim, node| sim.put_disk(node, Disk::empty());
+
+/// What `call` on the disk of `node` says, which has to refuse.
+fn refused(sim: &mut Sim, node: NodeId, call: fn(&mut Sim, NodeId)) -> String {
+    let tried = std::panic::AssertUnwindSafe(|| call(sim, node));
+    let refused = std::panic::catch_unwind(tried).expect_err("the disk moved");
+    let said = refused.downcast_ref::<String>().expect("a text");
+    assert!(said.contains("only after a crash"), "{said}");
+    said.clone()
+}
+
+/// Only a node that has lost its power gives its disk or takes one in place of one with files.
+/// While a process runs, after a kill, and once the node starts again, what waits for a sync has no
+/// place in a [`Disk`], and the call says to crash the node first. After the crash a disk holds what
+/// is durable and no more.
+// D-305, D-306
+#[test]
+fn a_disk_moves_only_while_its_node_is_without_power() {
+    let refusal = |sim: &mut Sim, node: NodeId| {
+        for call in [TAKES, PUTS] {
+            refused(sim, node, call);
+        }
+    };
+    let path = Path::new("/d/a");
+    let mut sim = Sim::new(SimConfig::new(6));
+    let node = sim.add_node();
+    // Nothing is on this one yet, so another could be mounted there.
+    refused(&mut sim, node, TAKES);
+    keeps(&mut sim, node, "/d/a", b"safe", 2);
+    refusal(&mut sim, node);
+    sim.kill(node);
+    assert_eq!(sim.unsynced(node, path), 2, "the kill left them");
+    refusal(&mut sim, node);
+    sim.crash(node);
+    let kept = sim
+        .durable_contents(node, path)
+        .expect("its name is durable");
+    let disk = sim.take_disk(node);
+    sim.put_disk(node, disk);
+    assert_eq!(
+        finds(&mut sim, node),
+        Some(vec![("a".to_owned(), kept.into())])
+    );
+    refusal(&mut sim, node);
+    sim.crash(node);
+    sim.restart(node);
+    refusal(&mut sim, node);
+    sim.crash(node);
+    sim.kill(node);
+    refusal(&mut sim, node);
+}
+
+/// A disk is mounted under a process that runs and has nothing on its own: the process finds what
+/// is on it at its next look, nothing is drawn for that, and from then on it is the node's disk.
+// D-306
+#[test]
+fn a_disk_can_be_mounted_under_a_process_that_has_nothing_on_its_own() {
+    let (mut sim, _, node) = two_disks();
+    let own = sim.take_disk(node);
+    sim.restart(node);
+    let looks: Log<usize> = log();
+    let (env, seen) = (sim.env(node), looks.clone());
+    env.clone().spawn("waits", async move {
+        // The directory that the disk is mounted over.
+        env.fs().create_dir_all(Path::new("/d")).await.unwrap();
+        loop {
+            let names = env.fs().read_dir(Path::new("/d")).await.unwrap();
+            seen.lock().unwrap().push(names.len());
+            env.clock().sleep(ms(10)).await;
+        }
+    });
+    sim.run_for(ms(15));
+    let drawn = sim.shared.lock().fs_stream.clone();
+    sim.put_disk(node, own);
+    assert_eq!(sim.shared.lock().fs_stream, drawn, "drawn");
+    let put = TraceEvent::DiskPut { node, files: 1 };
+    assert_eq!(events(&sim).last(), Some(&put));
+    sim.run_for(ms(10));
+    assert_eq!(*looks.lock().unwrap(), [0, 0, 1]);
+    refused(&mut sim, node, PUTS);
+    sim.crash(node);
+    let kept = ("b".to_owned(), Bytes::from_static(b"two"));
+    assert_eq!(finds(&mut sim, node), Some(vec![kept]));
+}
+
+/// A node with `/d` on its disk, whose process does `uses` and then runs on for as long as the
+/// test does.
+fn runs<F>(uses: impl FnOnce(SimEnv) -> F) -> (Sim, NodeId)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mut sim = Sim::new(SimConfig::new(7));
+    let node = sim.add_node();
+    let (env, uses) = (sim.env(node), uses(sim.env(node)));
+    env.clone().spawn("runs", async move {
+        env.fs().create_dir_all(Path::new("/d")).await.unwrap();
+        uses.await;
+        std::future::pending::<()>().await;
+    });
+    sim.run_for(ms(1));
+    (sim, node)
+}
+
+/// `/d/a`, new and with one byte in it.
+async fn makes(env: &SimEnv) -> SimFile {
+    let create = OpenOptions::new().write(true).create_new(true);
+    let file = env.fs().open(Path::new("/d/a"), create).await.unwrap();
+    file.write_at(0, Bytes::from_static(b"a")).await.unwrap();
+    file
+}
+
+/// No disk is mounted over one with a file on it, also where everything on that is synced.
+// D-306
+#[test]
+fn no_disk_is_mounted_over_a_file() {
+    let (mut sim, node) = runs(|env| async move {
+        makes(&env).await.sync().await.unwrap();
+        env.fs().sync_dir(Path::new("/d")).await.unwrap();
+        env.clock().sleep(ms(5)).await;
+        env.fs().remove_file(Path::new("/d/a")).await.unwrap();
+        env.fs().sync_dir(Path::new("/d")).await.unwrap();
+    });
+    let said = refused(&mut sim, node, PUTS);
+    assert!(said.ends_with("has a file"), "{said}");
+    // Once the file is gone, one is.
+    sim.run_for(ms(10));
+    PUTS(&mut sim, node);
+}
+
+/// No disk is mounted over one on which something waits for a sync, though no file has a name
+/// there: the changes of the names, or the bytes of the file that had one.
+// D-306
+#[test]
+fn no_disk_is_mounted_over_what_waits_for_a_sync() {
+    let (mut sim, node) = runs(|env| async move {
+        makes(&env).await.sync().await.unwrap();
+        env.fs().remove_file(Path::new("/d/a")).await.unwrap();
+        env.clock().sleep(ms(5)).await;
+        env.fs().sync_dir(Path::new("/d")).await.unwrap();
+    });
+    let said = refused(&mut sim, node, PUTS);
+    assert!(said.ends_with("waits for a sync"), "the names: {said}");
+    sim.run_for(ms(10));
+    PUTS(&mut sim, node);
+
+    let (mut sim, node) = runs(|env| async move {
+        drop(makes(&env).await);
+        env.fs().remove_file(Path::new("/d/a")).await.unwrap();
+        env.fs().sync_dir(Path::new("/d")).await.unwrap();
+    });
+    let said = refused(&mut sim, node, PUTS);
+    assert!(said.ends_with("waits for a sync"), "the bytes: {said}");
+}
+
+/// No disk is mounted over one of which the process has a file open, though that has no name and
+/// nothing waits for a sync: the process would go on with it, or with a clone, under a real mount,
+/// and here each use of it would be an error.
+// D-306
+#[test]
+fn no_disk_is_mounted_under_an_open_file() {
+    let (mut sim, node) = runs(|env| async move {
+        let file = makes(&env).await;
+        file.sync().await.unwrap();
+        env.fs().remove_file(Path::new("/d/a")).await.unwrap();
+        env.fs().sync_dir(Path::new("/d")).await.unwrap();
+        let clone = file.clone();
+        env.clock().sleep(ms(5)).await;
+        drop(file);
+        env.clock().sleep(ms(5)).await;
+        drop(clone);
+    });
+    let said = refused(&mut sim, node, PUTS);
+    assert!(said.ends_with("still open"), "{said}");
+    sim.run_for(ms(6));
+    let said = refused(&mut sim, node, PUTS);
+    assert!(said.ends_with("still open"), "its clone: {said}");
+    sim.run_for(ms(5));
+    PUTS(&mut sim, node);
+}
