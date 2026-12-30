@@ -1,0 +1,78 @@
+//! Three nodes found a cluster over the wire, once (ananke#43, D-309).
+
+use ananke_shard::identity::Variant;
+use ananke_sim::founding::{Mishap, Report, Shape, run};
+use ananke_sim::{seeds, sweep};
+
+fn right(shape: Shape, mishap: Mishap) -> Vec<Report> {
+    let reports = sweep(seeds(), |seed| run(seed, shape, mishap, Variant::Correct));
+    let wrong = reports
+        .iter()
+        .filter_map(|r| Some((r.seed, r.check().err()?)));
+    let wrong: Vec<(u64, String)> = wrong.collect();
+    let (of, first) = (wrong.len(), wrong.first());
+    assert!(
+        of == 0,
+        "{shape:?}, {mishap:?}: {of} seeds are wrong, the first is {first:?}"
+    );
+    reports
+}
+
+/// How many seeds catch `rules`, and what the first of them says.
+fn broken(shape: Shape, mishap: Mishap, rules: Variant) -> (u64, Option<String>) {
+    let reports = sweep(seeds(), |seed| run(seed, shape, mishap, rules));
+    let why: Vec<String> = reports.iter().filter_map(|r| r.check().err()).collect();
+    println!(
+        "{shape:?}, {mishap:?}, {rules:?}: {} caught, {:?}",
+        why.len(),
+        why.first()
+    );
+    (why.len() as u64, why.into_iter().next())
+}
+
+#[test]
+fn three_nodes_found_one_cluster_whatever_is_lost_or_late() {
+    for mishap in [
+        Mishap::None,
+        Mishap::SecondInit,
+        Mishap::Crash,
+        Mishap::DiskLost,
+    ] {
+        let orders: usize = right(Shape::Three, mishap).iter().map(|r| r.orders).sum();
+        println!("{mishap:?}: {orders} orders taken");
+    }
+}
+
+#[test]
+fn more_machines_than_numbers_found_no_two_clusters() {
+    for shape in [Shape::TwoFirsts, Shape::TwoOfTwo] {
+        for mishap in [Mishap::None, Mishap::DiskLost, Mishap::SecondInit] {
+            let reports = right(shape, mishap);
+            let founded = reports.iter().filter(|r| !r.clusters().is_empty()).count();
+            println!(
+                "{shape:?}, {mishap:?}: {founded} of {} founded",
+                reports.len()
+            );
+        }
+    }
+    let (caught, why) = broken(
+        Shape::TwoFirsts,
+        Mishap::SecondInit,
+        Variant::LeavesWithTheList,
+    );
+    assert!(caught > 0, "LeavesWithTheList is caught");
+    assert!(why.is_some_and(|why| why.contains("a disk has left a cluster that has a member")));
+}
+
+#[test]
+fn a_crash_behind_the_list_or_behind_member_stops_no_founding() {
+    let _ = right(Shape::Three, Mishap::AfterTheList);
+    let _ = right(Shape::Three, Mishap::AfterMember);
+    let all = seeds();
+    let (caught, why) = broken(Shape::Three, Mishap::AfterTheList, Variant::ListAlone);
+    assert_eq!(caught, all, "ListAlone is caught on every seed");
+    assert!(why.is_some_and(|why| why.contains("nobody says for whom it waits")));
+    let (caught, why) = broken(Shape::Three, Mishap::AfterMember, Variant::MemberFirst);
+    assert_eq!(caught, all, "MemberFirst is caught on every seed");
+    assert!(why.is_some_and(|why| why.contains("a node ends on its own disk")));
+}

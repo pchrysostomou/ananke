@@ -42,6 +42,7 @@ pub mod echo;
 pub mod engine;
 pub mod far_behind;
 pub mod folds;
+pub mod founding;
 pub mod identity;
 pub mod install;
 pub mod lean;
