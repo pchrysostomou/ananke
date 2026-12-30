@@ -247,7 +247,7 @@ a whole engine. Only then is it a member, and the others become members by a mem
 node votes, holds a range or answers a client, and each second first says for whom it waits. A crash of any
 of them delays that and changes nothing. After a lost disk, and once a wrong file is corrected, `init` is
 typed again. The three files need the same `[cluster]` for it. A disk that has the list stays with the three
-of that list, whatever its file names later.
+of that list until that founding is given up, whatever its file names later.
 
 `--give-up C` with an `init` says that the first node of the founding C is gone *for good*: its disk is
 lost, and no machine will start with it again. First asks for that word where its own disk, or that of one
@@ -258,10 +258,12 @@ nodes, and once one of these loses its disk, the data of C has no majority any m
 stands beside it. And if two machines run as node 1 and two as node 2, by copied files with wrong
 addresses, such a word can make two clusters that both serve, each with its own data.
 
-Two rare states need more than an order. An order gives up one founding, so where two disks have the lists
-of two of them, and neither first node is there any more, one disk has to be emptied by hand. The same
-holds for a node that became a member of C after its answer to the order that gave C up, if the third node
-has left C. In both states no client has been served.
+Two rare states need more than an order. In the first, two disks have the lists of two foundings whose
+first nodes are both gone, and an order gives up one. In the second, a node became a member of C after it
+had answered the order that gave C up, and the third node has left C. **Look at the other two nodes of
+each list before you touch a disk.** As long as one of them still has that list, the disk stays where it
+is: with the file that it had then it goes on in that cluster, which can have served clients. Only where
+no other node has the list any more is the disk's data directory moved away. Delete nothing.
 
 **A node that joins.** It starts with no ranges and knows range 0's addresses. It is
 added by an operator's `AddNode`, a write to range 0 (Q8); the rebalancer then moves

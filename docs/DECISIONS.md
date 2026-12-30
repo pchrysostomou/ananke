@@ -54532,7 +54532,7 @@ the three disks have to agree on it once, whatever is lost, late or doubled, how
   of a first node that the cluster is given up. First says that of what its own disk drew, and of any other cluster only
   once a person has said it (`--give-up`). A member never leaves.
 - A `NODE` of another node, or of another `[cluster]` than the file has, is written by a new founding alone. With the
-  list it stays with the three of that list, whichever the file names now. Without one it is as good as blank to the
+  list it is held like any other, also where the file names another three now. Without one it is as good as blank to the
   others, so an order is taken once the files are right.
 - A node that waits hears an operator, and the identity's own packets. A client is told that nothing was done. A node
   beyond the three founds with nobody, whatever a wrong address brings it.
@@ -54549,8 +54549,8 @@ the three disks have to agree on it once, whatever is lost, late or doubled, how
 - *The model,* each scene tried whole, up to 174,746 worlds: a lost disk, late and old answers, a second `init`, five
   machines for the three numbers, a corrected `[cluster]`, also with another three, two machines with each other's
   number, and two such things at once. No two clusters with two living members, no disk of a cluster that has a member
-  in another one, and a way on from each state. Tried once besides, up to 843,261 worlds and without a fault: files put
-  back, two machines for a number beside a corrected file or a lost disk, and right words (run 52807715580).
+  in another one, and a way on from each state. Tried once besides, up to 1,710,151 worlds and without a fault: files
+  put back, two machines for a number beside a corrected file or a lost disk, and right words (run 52807715580).
 - *Over the wire* (`sim/founding.rs`), with a tenth of the packets lost, a tenth doubled and each up to 1.5 s late: a
   second `init`, a crash, one behind each of the twelve writes, a lost disk, a corrected `[cluster]`, corrected numbers,
   and a second machine as node 1, or as node 1 and as node 2. Green on every seed, also at 1,000 (run 52805981468).
@@ -54569,8 +54569,8 @@ the three disks have to agree on it once, whatever is lost, late or doubled, how
   clusters with two living members each. With two doubled the rules allow it, though 130 seeds did not show it (run
   52782715642).
 - *Two rare states have no way on by an order.* Two disks hold the lists of two foundings of other first nodes, and an
-  order gives up one. Or one of the others became a member by a packet that was on its way when first's disk was lost.
-  Neither founding has served anybody, and one disk has to be emptied by hand (13 worlds of run 52807715580).
+  order gives up one. Or a node became a member after its answer to the order (7 and 6 worlds of run 52807715580). Such
+  a cluster can have served, so a person looks at its other nodes first, as SHARD.md §2 says.
 - Nothing sets an identity yet but tests. The program, and `replace` for a lost disk, come with later pieces.
 
 **Turned down.** A founding at the first start, without a word: no disk says whether it is new or not mounted.
