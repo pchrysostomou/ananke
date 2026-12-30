@@ -1233,7 +1233,6 @@ fn an_engine_built_after_a_loss_is_one_in_the_configured_directory_too() {
             if let Some(why) = &report.unbuilt {
                 return Err(format!("seed {seed}: the shape was not reached: {why}"));
             }
-            report.sound()?;
             // The start on what was moved finds an engine in the configured directory, whole and with
             // its own number, and the newest: it is no re-seed. The one before it was.
             let records = report.records.iter().enumerate();
@@ -1264,7 +1263,7 @@ fn an_engine_built_after_a_loss_is_one_in_the_configured_directory_too() {
                     report.x
                 ));
             }
-            Ok(())
+            report.sound()
         })
     });
     let right: Vec<Result<(), String>> = runs.iter().map(|[right, _]| right.clone()).collect();

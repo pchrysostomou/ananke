@@ -6347,13 +6347,17 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         path: dir,
         unfinished,
     } = start_dir(&base_dir, &present, node_variants);
+    // Whether the re-seed of an earlier start built the engine that is opened. A node that knows who
+    // it is has that written down. For any other the name of the engine's directory says it.
+    // D-309
+    let rebuilt_before = identity.map_or(dir != base_dir, |is| is.rebuilt);
     // D-225: on an engine that a re-seed built, configuration makes the system ranges alone. A
     // user range is there once an install has made it, and `discover_ranges` finds its keys. Made
     // from configuration here it would open as a first start, with no refused mark, and vote on
     // the store that the node lost. A refusal of this start still names every range that
     // configuration places here.
     let placed = hosted.clone();
-    if dir != base_dir
+    if rebuilt_before
         && !node_variants.contains(NodeVariant::LaterStartMakesUserRanges)
         && !node_variants.contains(NodeVariant::ReseedMakesUserRanges)
     {
@@ -6502,10 +6506,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // The node runs on an engine that a re-seed built, this start's or an earlier one's. So a
     // replica it held before its loss is one it cannot name, and every replica a placeholder's
     // install creates here is quarantined (D-035; SHARD.md §5's Q26 reason holds only on a node
-    // that lost no engine). A node that knows who it is has that written down. For any other the
-    // name of the engine's directory says it.
+    // that lost no engine).
     // D-109, D-309
-    let rebuilt_before = identity.map_or(engine.dir != base_dir, |is| is.rebuilt);
     let on_a_reseed = reseeded_now || rebuilt_before;
 
     // §2: a fresh bootstrap node writes the initial state, computed from configuration
