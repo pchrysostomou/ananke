@@ -84,7 +84,7 @@ use crate::collection::{
 };
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::frame::decode;
-use crate::identity::Named;
+use crate::identity::{Named, named};
 use crate::ids::{self, IdBlocks};
 use crate::inbox::{Inbox, Received};
 use crate::install::{self, SnapAnswer, SnapJob};
@@ -434,6 +434,10 @@ fn digest_of(
     servers: &[(ServerId, SocketAddr)],
     configured: &[Range],
 ) -> Bytes {
+    system::encode_digest(digest(bootstrap, servers, configured))
+}
+
+fn digest(bootstrap: &[ServerId], servers: &[(ServerId, SocketAddr)], configured: &[Range]) -> u32 {
     let spans: Vec<(RangeId, Bytes, Bytes)> = configured
         .iter()
         .map(|range| {
@@ -441,7 +445,27 @@ fn digest_of(
             (range.id, span.start, span.end)
         })
         .collect();
-    system::encode_digest(system::digest(bootstrap, servers, &spans))
+    system::digest(bootstrap, servers, &spans)
+}
+
+/// The digest of what a cluster is founded with, as `NODE` keeps it
+/// ([`Configured::founding`](crate::identity::Configured::founding)): the three nodes that found it and
+/// its ranges, 0 and 1 among them. It is the number that range 0 has of a cluster whose nodes know who
+/// they are. No address is in it, since a node may get another one (ananke#43).
+// D-310
+#[must_use]
+pub fn founding(config: &ServerConfig) -> u32 {
+    let mut three = config.bootstrap.clone();
+    three.sort_unstable();
+    let names: Vec<_> = three.iter().map(|id| (*id, named::name(*id))).collect();
+    digest(&three, &names, &every_range(config))
+}
+
+/// Ranges 0 and 1, and those that `config` names: all that a cluster has when it is founded.
+#[must_use]
+pub fn every_range(config: &ServerConfig) -> Vec<Range> {
+    let system = [Range::root(), Range::meta()].into_iter();
+    system.chain(config.ranges.iter().cloned()).collect()
 }
 
 /// Why a node does not start on a store that another configuration has founded: [`run`]'s error holds
@@ -494,6 +518,20 @@ impl std::fmt::Display for NoAddress {
 }
 
 impl std::error::Error for NoAddress {}
+
+/// The socket of a node that listens on `listen`.
+///
+/// # Errors
+///
+/// The system's, as a [`NoAddress`].
+// D-310: the program binds before it knows whether its node has a server to run.
+pub async fn bind<E: Environment>(
+    env: &E,
+    listen: SocketAddr,
+) -> io::Result<<E::Net as Network>::Socket> {
+    let bound = env.net().bind(listen).await;
+    bound.map_err(|error| io::Error::new(error.kind(), NoAddress { listen, error }))
+}
 
 /// Range 1's state at index 0 (SHARD.md §1, §2): a record per user range keyed by its
 /// end key. Returns what `MetaApplied { index: 0 }` names.
@@ -6113,10 +6151,7 @@ pub(crate) async fn run_at<E: Environment>(
     let sock = Arc::new(match bound {
         Some(bound) => bound,
         None => {
-            let sock = env.net().bind(place).await.map_err(|error| {
-                let listen = place;
-                io::Error::new(error.kind(), NoAddress { listen, error })
-            })?;
+            let sock = bind(&env, place).await?;
             match &identity {
                 Some(identity) => Named::node(env.clone(), sock, identity.clone()),
                 None => Named::plain(env.clone(), sock),

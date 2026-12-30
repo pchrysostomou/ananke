@@ -41,8 +41,9 @@ use std::net::SocketAddr;
 use ananke_env::Environment;
 use ananke_raft::store::MarkerVariant;
 use ananke_raft::types::ServerId;
+use ananke_storage::WriteBatch;
 
-use crate::server::ServerConfig;
+use crate::server::{ServerConfig, every_range, initial_state};
 
 /// Who a node is, as its server and its socket need it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +105,16 @@ impl Identity {
             .iter()
             .map(|id| (ServerId(*id), at(*id)))
             .collect()
+    }
+
+    /// What the engine of this node begins with: the first state of the cluster that `config` founds where
+    /// the node is one of the three, and nothing elsewhere.
+    #[must_use]
+    pub fn first_state(&self, config: &ServerConfig) -> Option<WriteBatch> {
+        let ranges = every_range(config);
+        self.three
+            .contains(&self.node.node)
+            .then(|| initial_state(&config.bootstrap, &self.founders(), &ranges, &ranges).0)
     }
 }
 

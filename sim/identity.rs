@@ -9,12 +9,13 @@ use ananke_shard::identity::{
     self, Began, Configured, Disk, Identity, Named, NodeFile, Peer, Run, Standing, State, Variant,
     Wire,
 };
-use ananke_shard::server::{self, Range, ServerConfig, initial_state};
+use ananke_shard::server::{self, ServerConfig};
 
 /// The number of the cluster in these runs.
 pub const CLUSTER: u64 = 0x5f3a_9c0d_11e2_b7a4;
 
-/// The digest of the configuration that founded it. Nothing computes one yet.
+/// The digest of the configuration that founded it. It is another number than [`server::founding`] gives,
+/// and nothing in these runs asks for more than that each node has the same.
 pub const FOUNDING: u32 = 0x1a2b_3c4d;
 
 /// The number of node `id`'s first store.
@@ -54,13 +55,8 @@ pub fn member(config: &ServerConfig) -> NodeFile {
 /// The disk of the node of `config`. Its engine begins with the first state of the cluster where the
 /// node is one of the three, and with nothing elsewhere.
 fn disk<E: Environment>(env: E, config: &ServerConfig, variant: Variant) -> Disk<E> {
-    let system = [Range::root(), Range::meta()].into_iter();
-    let ranges: Vec<Range> = system.chain(config.ranges.iter().cloned()).collect();
     let is = Identity::new(config, member(config), variant).expect("three nodes with addresses");
-    let first = config
-        .bootstrap
-        .contains(&config.id)
-        .then(|| initial_state(&config.bootstrap, &is.founders(), &ranges, &ranges).0);
+    let first = is.first_state(config);
     Disk::new(env, config.engine.clone(), first, variant)
 }
 
