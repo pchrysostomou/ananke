@@ -248,7 +248,7 @@ impl Disturbed {
     }
 
     /// The founding has ended with one cluster, and it is the one that the command has named.
-    fn is_founded(self) -> usize {
+    fn ends(self) -> usize {
         let name = format!("{} after {:?}", self.name, self.kills);
         let cluster = self.three.is_one_cluster(&name, None);
         let said = self.said.expect("a command that ended");
@@ -289,7 +289,7 @@ fn a_cluster_is_founded_whatever_is_killed() {
             ended.by_ref().fold(true, |all, one| all & one)
         });
         for founding in foundings {
-            again += usize::from(founding.is_founded() == 2);
+            again += usize::from(founding.ends() == 2);
         }
     }
     println!("{again} of {FOUNDINGS} foundings of {SEED}={seed} needed a second command");
