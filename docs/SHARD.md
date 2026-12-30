@@ -258,6 +258,11 @@ nodes, and once one of these loses its disk, the data of C has no majority any m
 stands beside it. And if two machines run as node 1 and two as node 2, by copied files with wrong
 addresses, such a word can make two clusters that both serve, each with its own data.
 
+Two rare states need more than an order. An order gives up one founding, so where two disks have the lists
+of two of them, and neither first node is there any more, one disk has to be emptied by hand. The same
+holds for a node that became a member of C after its answer to the order that gave C up, if the third node
+has left C. In both states no client has been served.
+
 **A node that joins.** It starts with no ranges and knows range 0's addresses. It is
 added by an operator's `AddNode`, a write to range 0 (Q8); the rebalancer then moves
 replicas to it (§7). It creates a replica when a leader's message first names a range it

@@ -54526,14 +54526,14 @@ the three disks have to agree on it once, whatever is lost, late or doubled, how
 - An operator's `init` goes to first alone. First asks the two others, and takes the order only where both answer and
   neither is a member. It draws the cluster's number and its own store. Each other one joins with its own store.
 - First writes *the list*, the stores of all three, once for each cluster, and tells nobody before. The others make
-  their engines and write the list after it. First is a member only when both have said that they have this same list.
-  The others are members when one that is a member has this same list. That is the moment from which a node votes, holds
-  ranges and answers clients.
+  their engines and write the list after it. First is a member only when both have said that they have this same list,
+  and the others when a member has it. From then on a node votes, holds ranges and answers clients.
 - Without the list one of the others may go to another founding, with a new store. With it, it leaves only on the word
   of a first node that the cluster is given up. First says that of what its own disk drew, and of any other cluster only
   once a person has said it (`--give-up`). A member never leaves.
-- A `NODE` of another node, or of another `[cluster]` than the file has, is written by a new founding alone. Without a
-  list it is as good as blank to the others, so an order is taken once the files are right.
+- A `NODE` of another node, or of another `[cluster]` than the file has, is written by a new founding alone. With the
+  list it stays with the three of that list, whichever the file names now. Without one it is as good as blank to the
+  others, so an order is taken once the files are right.
 - A node that waits hears an operator, and the identity's own packets. A client is told that nothing was done. A node
   beyond the three founds with nobody, whatever a wrong address brings it.
 
@@ -54543,37 +54543,37 @@ the three disks have to agree on it once, whatever is lost, late or doubled, how
 - *The list goes over the wire only where the engine is whole too*, so a node that tells its list has both.
 - *First makes its engine at the start that finds the list and none*, since it writes the list first. Without this the
   founding stops there on every seed (`ListAlone`).
-- *One of the others that was cut off behind its engine makes no second one.* `Disk::make_engine` refuses that, so the
-  node would have ended at each start. The model has the refusal now.
+- *A node that was cut off behind its engine makes no second one.* `Disk::make_engine` refuses that at each start.
 
 **Shown.**
-- *The model* of the six writes, each scene tried whole: a disk lost at any moment, late and old answers, a second
-  `init`, five machines for the three numbers, corrected files, and two machines with each other's number. No two
-  clusters with two living members, no disk of a cluster that has a member in another one, and a way on from each state.
-  The largest scene has 63,848 worlds. Tried once with one more order it had 337,519, and no fault (run 52791411269).
+- *The model,* each scene tried whole, up to 174,746 worlds: a lost disk, late and old answers, a second `init`, five
+  machines for the three numbers, a corrected `[cluster]`, also with another three, two machines with each other's
+  number, and two such things at once. No two clusters with two living members, no disk of a cluster that has a member
+  in another one, and a way on from each state. Tried once besides, up to 843,261 worlds and without a fault: files put
+  back, two machines for a number beside a corrected file or a lost disk, and right words (run 52807715580).
 - *Over the wire* (`sim/founding.rs`), with a tenth of the packets lost, a tenth doubled and each up to 1.5 s late: a
   second `init`, a crash, one behind each of the twelve writes, a lost disk, a corrected `[cluster]`, corrected numbers,
-  and a second machine as node 1, or as node 1 and as node 2. Green on every seed, also at 1,000 (run 52796908566).
+  and a second machine as node 1, or as node 1 and as node 2. Green on every seed, also at 1,000 (run 52805981468).
 - *Broken nodes.* On 200 seeds each, `ListAlone` and `MemberFirst` are caught on all, `LeavesWithTheList` on 81 and
   `MemberBeforeAllHaveTheList` on 20. Each rule has a planted fault that is red at its own words (runs 52765882382,
-  52772148251, 52793466042, 52794771195, 52794895791).
-- *An empty disk* (`sim/disks.rs`, the shape of D-305), at a node of the three and at one beyond them, while the cluster
-  runs, at 1,000 seeds (run 52794442588). The right node waits, takes no step in any range, no range elects on its word,
-  and every check of the sweep holds. Today's node loses an acknowledged write on 199 and on 93 of 200 seeds, and a node
-  that takes a blank disk for a new node's (`BlankFounds`) is caught on all.
-- The digests of the 185 families are what they were (run 52790426308). Each broken node runs on 200 seeds at most. So
-  the seven rows of the night's table are weighed at 1,000 seeds with those nodes on all and on 200 (runs 52794613650,
-  52794636816, 52796930214, 52796956448).
+  52772148251, 52806003240, 52810780910).
+- *An empty disk* at a node of the three and at one beyond them, while the cluster runs (`sim/disks.rs`, same run). The
+  right node waits and takes no step in any range, and the sweep's checks hold. Today's node loses an acknowledged write
+  on 199 and on 93 of 200 seeds. `BlankFounds`, for which a blank disk is a new node's, is caught on all.
+- The digests of the 185 families are what they were (run 52790426308). The night's seven rows are weighed at 1,000
+  seeds, with the broken nodes on all and on 200 (runs 52794613650, 52794636816, 52796930214, 52796956448).
 
 **Not shown, and not so.**
 - *A wrong word.* `--give-up` says that the disk of a first node is gone for good. If that node lives, the others leave
-  it, but for its members. With one number doubled 176 of 1,000 seeds had such a word, and no two clusters with two
-  living members each. With two doubled the rules allow it, though 130 such seeds did not show it (run 52782715642).
-  SHARD.md §2 says what a wrong word does, and #502 asks for a node that knows better.
+  it, but for its members (SHARD.md §2, #502). With one number doubled, on 176 of 1,000 seeds, there were no two
+  clusters with two living members each. With two doubled the rules allow it, though 130 seeds did not show it (run
+  52782715642).
+- *Two rare states have no way on by an order.* Two disks hold the lists of two foundings of other first nodes, and an
+  order gives up one. Or one of the others became a member by a packet that was on its way when first's disk was lost.
+  Neither founding has served anybody, and one disk has to be emptied by hand (13 worlds of run 52807715580).
 - Nothing sets an identity yet but tests. The program, and `replace` for a lost disk, come with later pieces.
 
-**Turned down.** That the three found by themselves at their first start: no disk says whether it is new or not mounted,
-so a person has to.
+**Turned down.** A founding at the first start, without a word: no disk says whether it is new or not mounted.
 
 ---
 
