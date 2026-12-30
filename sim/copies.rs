@@ -13,8 +13,8 @@
 //! log held at most.
 // D-301: a copy is taken when one has to be sent.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ pub const VALUE: usize = 4 << 10;
 /// How many bytes a log may hold. The entries of these values reach it long before their number
 /// reaches [`crate::reseed::SNAPSHOT_THRESHOLD`].
 pub const LOG_BYTES: u64 = 64 << 10;
-/// How many entries of these values are the bound on the bytes.
+/// How many of these values are the bound on the bytes.
 pub const BOUND: u64 = LOG_BYTES / (VALUE as u64 + ENTRY_COST);
 /// How much the engine of a server collects before it writes a table, and how long a segment of its
 /// log is. In [`mod@crate::reseed`] that is 16 KiB, which four of these values fill. The flusher would
@@ -316,6 +316,11 @@ struct Logs {
     of: BTreeMap<(u64, u64), (u64, u64)>,
     /// The highest index that was committed in each range.
     committed: BTreeMap<u64, u64>,
+    /// Of each log the entries that hold no value: the first one of each term, which its leader
+    /// appends as it takes office. The bound on the bytes counts it as [`ENTRY_COST`] alone.
+    bare: BTreeMap<(u64, u64), BTreeSet<u64>>,
+    /// By range and term: the index at which the term begins.
+    terms: BTreeMap<(u64, u64), u64>,
     /// The most entries that one of them held.
     most: u64,
     /// See [`Copies::for_nobody`].
@@ -397,8 +402,18 @@ impl Logs {
                     server,
                     range,
                     index,
+                    entry_term,
                     ..
-                } => (server, range, 0, Some(index)),
+                } => {
+                    let begins = *logs.terms.entry((range, entry_term)).or_insert(index);
+                    let bare = logs.bare.entry((server, range)).or_default();
+                    if begins == index {
+                        bare.insert(index);
+                    } else {
+                        bare.remove(&index);
+                    }
+                    (server, range, 0, Some(index))
+                }
                 TraceEvent::RaftTruncate {
                     server,
                     range,
@@ -463,8 +478,8 @@ impl Logs {
         logs
     }
 
-    /// Looks which logs of `range` are due to be cut at `now`: those that hold more than [`BOUND`] and
-    /// of which every server has applied something, for nobody needs that any more. While a server
+    /// Looks which logs of `range` are due to be cut at `now`: those that hold more than [`BOUND`] values
+    /// and of which every server has applied something, for nobody needs that any more. While a server
     /// is away they are those that hold more than [`BOUND_FOR_ONE_AWAY`].
     fn look(&mut self, range: u64, now: Instant) {
         let applied = |server| self.applied.get(&(server, range)).copied().unwrap_or(0);
@@ -472,12 +487,15 @@ impl Logs {
         for server in 1..=SERVERS {
             let key = (server, range);
             let (cut, last) = self.of.get(&key).copied().unwrap_or_default();
+            let held = |&&at: &&u64| cut < at && at <= last;
+            let bare = self.bare.get(&key).into_iter().flatten();
+            let values = last - cut - bare.filter(held).count() as u64;
             let (bound, passed) = if self.one_is_away {
                 (BOUND_FOR_ONE_AWAY, applied(server))
             } else {
                 (BOUND, by_all)
             };
-            if last - cut <= bound {
+            if values <= bound {
                 self.due.remove(&key);
             } else if passed > cut
                 && let Entry::Vacant(free) = self.due.entry(key)
