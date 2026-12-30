@@ -1059,8 +1059,10 @@ says it was a store and holds no `CURRENT` that parses (D-041, D-044). The marke
 through the engine. It is written whole once the engine and the store have opened; at
 every refusal, before the refusal is traced, it is rewritten in place to say the store
 lost state and why, synced with its directory, so a refusal outlives the process that
-made it; anything but the whole store's line reads as lost; and once it says lost, only
-an adoption writes it whole again (§1, D-044). A refused engine does no more work: one
+made it; the whole store's line may name the store's number, with a sum behind it;
+anything else reads as lost, but for a marker that a later version wrote, which ends the
+start and stays as it is (D-306); and once it says lost, only an adoption writes it
+whole again (§1, D-044). A refused engine does no more work: one
 whose recovery lost writes never starts its flusher, and one the store refused is
 quiesced, so no flush, manifest switch or deleted log segment can make the lost store
 look whole to the next start (D-044).

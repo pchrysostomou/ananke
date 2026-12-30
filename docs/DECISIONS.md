@@ -54298,4 +54298,57 @@ rows are weighed as D-206 says (run 52713048573).
 
 ---
 
-_Next entry: D-306. Add one before implementing anything not covered above._
+## D-306 — What stands on a node's disk says who it is: a number in the engine's marker, the file `NODE`, and a function that decides what a start does (SPEC §8; RAFT.md §3; SHARD.md §2, §13 Q7; ananke#43)
+
+**Decided 2026-12-30** as the first part of the second half of step 9 of the program that runs real nodes (D-292).
+
+**Question.** A node takes an empty engine for a new one. One of the three founding nodes then writes the first state
+again, and any other makes placeholders that vote. So a node whose disk was lost, or is not mounted, votes as if it had
+never seen anything, and an acknowledged write can be lost. The marker of D-041 is on the lost disk, and the number of
+D-042 is 1 for every fresh store. This is the first part of the answer: what is on the disk, and what a start does with
+it. What nodes tell each other about it, and how a cluster is founded, come after it.
+
+**Decision.**
+1. *A store has a number, and its engine's marker names it* in the one line that `RAFT-STORE` has, with a sum behind it:
+   `ananke raft store 91ab03c2d4e5f607 crc 0a1b2c3d`. A line whose sum is wrong is a loss, like every other text
+   (D-041). Without a number the marker is byte for byte what it was.
+2. *A marker of a later form is no loss.* `ananke raft store form 2` ends the start with "a later version has written
+   the store". Until now it counted as lost, and the node built another engine beside a healthy one.
+3. *`NODE`* stands beside the engine and says the node, the cluster, the store, how often it was started, the digest of
+   the founding, and what this node knows of each other one. It has two copies with a sum each, and is written beside,
+   synced and renamed. One function writes it, and looks first whether the file is still the one this process last saw.
+4. *`member` is written last,* once the engine is whole. So where `NODE` says `member` and no engine was ever marked,
+   the engine is gone: the node ends and founds nothing. With neither it waits, and says so each minute.
+5. *What a joining node makes is marked with its number* before anything else is in it. So a crash at any step leaves an
+   engine that the next start knows for its own and makes anew. It touches no other.
+6. *`identity::State::step` decides,* and does no I/O. The table of what it does is in the head of `identity/step.rs`.
+7. *`ServerConfig::identity`* gives a server its store's number. A re-seed marks its generation with it, and an engine
+   without a first state ends the start (`NoFirstState`): this node had one before it was a member. With `None` a node
+   is what it was. Only tests set it yet.
+8. *`Sim::put_disk` also mounts a disk under a process that runs.* D-305 has it only after a `crash`. Now a node takes
+   one, too, whose present disk has no file, nothing that waits for a sync, and no open file: nothing of such a disk can
+   reach the new one. Everywhere else the call panics as before, and says which of the three it is. `take_disk` is
+   unchanged.
+
+**Found while building.** What a later version wrote is looked for before what is damaged or has no name, since those
+two tell a person how to give a disk up. A removal looks at the engine once more, because it can have a mount of its
+own. Half a mark is a joining node's own only in a directory with nothing else in it. The mark of an engine that is
+being made has no sum: a changed byte there makes it nobody's, and a person looks. Nothing is lost by that, since it
+never ran.
+
+**Turned down.** The number as a key in the engine: it is read only once the engine is open, and a foreign one is
+changed by then. The number without a sum: a changed digit is another store's number, so a node would end on a healthy
+engine, and a sum that came later would be a new form. A second line for the number: a cut behind the first one is a
+whole store without a number. An engine that counts as lost by itself where it is gone: safe, but a forgotten mount
+would cost a full copy.
+
+**Tested,** with the broken node beside the right one on the same seeds. `NODE` and the marker cut at every byte, and
+every byte changed; a joining node's engine cut at each operation of the disk; each row of the table; a member's disk
+that is away for one start, or mounted while the node waits; a re-seed that was cut off, among three nodes (runs
+52708265555, 52711562388, 52720114463). Each plant is red at the assertion that is meant for it (runs 52709706459,
+52711214168, 52711562388, 52720114463). No seed moves: the digests of the 185 families are as before (runs 52658294945,
+52720114463). The new row of the nightly's table is weighed as D-206 says (run 52720614442).
+
+---
+
+_Next entry: D-307. Add one before implementing anything not covered above._
