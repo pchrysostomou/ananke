@@ -317,8 +317,9 @@ fn a_node_that_was_away_for_long_gets_a_copy() {
 /// file holds it off (D-304).
 #[test]
 fn a_node_that_may_not_read_its_store_gives_nothing_up() {
-    // The copy came in tables, so this node has files of both kinds.
-    let (mut cluster, away) = a_cluster_loses_the_node_that_leads("snapshot_threshold = 16", 40);
+    // The copy came in tables, so this node has files of both kinds. The others keep 64 writes for it, and
+    // it gets a copy for the rest (D-301).
+    let (mut cluster, away) = a_cluster_loses_the_node_that_leads("snapshot_threshold = 16", 100);
     for files in ["engine/*.sst", "engine/*.wal"] {
         let node = &mut cluster.nodes[away - 1];
         node.running = None;

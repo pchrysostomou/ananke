@@ -28,7 +28,9 @@ client get greeting
 client put greeting "hello again"
 ```
 
-Start it again, and it catches up. A node that ends by itself says why in its last line, and its exit code says it too.
+Start it again, and it catches up. If it was away for longer than the logs of the others reach, it gets a copy of each such
+range, and the node that makes the copy applies nothing meanwhile (`snapshot_threshold` in the sample file). A node that ends
+by itself says why in its last line, and its exit code says it too.
 
 ```sh
 ../target/release/ananke-server node --config node-$leader.toml 2>> node-$leader.log & echo $! > node-$leader.pid
