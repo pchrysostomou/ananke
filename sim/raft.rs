@@ -554,8 +554,14 @@ impl Cluster {
     pub(crate) fn decode_ranged(self, bytes: Bytes) -> Option<(Option<u64>, Response)> {
         match self {
             Self::OneGroup => Response::decode(bytes).ok().map(|r| (None, r)),
+            // D-309: a node without a place in a cluster has done nothing, and that is no result. The client
+            // waits as for a lost packet, and asks another node.
             Self::Node => RangedResponse::decode(bytes)
                 .ok()
+                .filter(|r| {
+                    let nowhere = Outcome::Refused(SplitRefusal::NoMemberYet);
+                    r.response.reply != Reply::Outcome(nowhere)
+                })
                 .map(|r| (Some(r.range.get()), r.response)),
         }
     }
