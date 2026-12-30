@@ -18,6 +18,7 @@ use std::io;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::Seq;
+use crate::damage::Malformed;
 
 /// The sequence number a lookup passes to see every write.
 pub const LATEST: Seq = u64::MAX;
@@ -50,7 +51,7 @@ pub fn lower_bound(user: &[u8]) -> Bytes {
 ///
 /// `InvalidData` for bytes no [`encode`] produced.
 pub fn decode(ikey: &[u8]) -> io::Result<(Bytes, Seq)> {
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed internal key");
+    let bad = || Malformed::error("malformed internal key");
     let (user, seq) = split(ikey).ok_or_else(bad)?;
     let mut out = BytesMut::with_capacity(user.len());
     let mut bytes = user.iter();

@@ -381,6 +381,12 @@ pub enum Variant {
     /// by their numbers. That is the server's business (`node.rs`), and the core ignores it.
     // D-303: the engine that an install replaces.
     ReplacedEngineWorksOn,
+    /// A start takes its store for lost at every error of its open, also where the disk or the process
+    /// only did not do one operation at that moment: the servers before D-304 (#467). The store is
+    /// marked lost for good, and the server waits for a copy from the others. That is the business
+    /// of the start (`node.rs`), which both servers make, and the core ignores it.
+    // D-304: an error of the disk is no damage.
+    FailedOpenIsLoss,
 }
 
 impl Variant {
@@ -439,6 +445,7 @@ impl Variant {
         Variant::ApplyFailsAlone,
         Variant::SocketEndsUnsaid,
         Variant::ReplacedEngineWorksOn,
+        Variant::FailedOpenIsLoss,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -498,6 +505,7 @@ impl Variant {
             Variant::ApplyFailsAlone => 1 << 47,
             Variant::SocketEndsUnsaid => 1 << 48,
             Variant::ReplacedEngineWorksOn => 1 << 49,
+            Variant::FailedOpenIsLoss => 1 << 50,
         }
     }
 }

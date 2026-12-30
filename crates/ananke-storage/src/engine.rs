@@ -102,6 +102,7 @@ use ananke_env::{Environment, File, FileSystem, OpenOptions, TraceEvent, WalStop
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 pub use crate::compaction::Compaction;
+use crate::damage::{Malformed, is_damage};
 use crate::ikey;
 use crate::manifest::{
     self, LEVELS, Manifest, SstMeta, current_path, current_tmp_path, manifest_path, sst_path,
@@ -203,6 +204,12 @@ pub enum Variant {
     /// whoever asked for it, and leaves the same behind.
     // D-294: an error of the flusher ends the engine.
     FlusherEndsAlone,
+    /// An open takes a table that it could not read for a damaged one: the engine before D-304. One
+    /// read that the disk refuses drops the table. The next manifest is written without it, and the
+    /// open after that removes its file. With a fallback allowed, an older manifest takes the place
+    /// of the whole one that lists it.
+    // D-304: an error of the disk is no damage.
+    UnreadTableIsDropped,
 }
 
 /// Which tables a read enters: a walk over a range of keys, which is [`Engine::scan`],
@@ -404,7 +411,7 @@ pub fn encode_batch(ops: &[(Bytes, Value)]) -> Bytes {
 ///
 /// `InvalidData` for anything else.
 pub fn decode_record(mut record: Bytes) -> io::Result<Vec<(Bytes, Value)>> {
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed engine record");
+    let bad = || Malformed::error("malformed engine record");
     if record.first() != Some(&2) {
         return decode_op(record).map(|op| vec![op]);
     }
@@ -625,7 +632,7 @@ impl std::error::Error for InstallRefused {}
 ///
 /// `InvalidData` for anything else.
 pub fn decode_op(mut record: Bytes) -> io::Result<(Bytes, Value)> {
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed engine record");
+    let bad = || Malformed::error("malformed engine record");
     if record.len() < 5 {
         return Err(bad());
     }
@@ -1050,6 +1057,8 @@ async fn never_open<E: Environment>(env: &E, dir: &Path, names: &[PathBuf]) -> i
 ///
 /// Every manifest whose tables a store takes into service or installs from goes through
 /// here: the one in force, one a fallback considers and a span's source.
+///
+/// A read that fails says nothing of the table, so it is the error of the whole call (D-304).
 async fn open_tables<E: Environment>(
     env: &E,
     dir: &Path,
@@ -1058,6 +1067,8 @@ async fn open_tables<E: Environment>(
     report: bool,
 ) -> io::Result<(Vec<(SstMeta, Arc<SstReader<FileOf<E>>>)>, Vec<SstMeta>)> {
     let fs = env.fs();
+    // D-304: an error of the disk is no damage.
+    let unread = |e: &io::Error| variant != Variant::UnreadTableIsDropped && !is_damage(e);
     let mut ssts = Vec::new();
     let mut dropped = Vec::new();
     for meta in &manifest.ssts {
@@ -1070,8 +1081,10 @@ async fn open_tables<E: Environment>(
         let reader = match file {
             None => Err("missing"),
             Some(file) => match SstReader::open(file).await {
+                Err(e) if unread(&e) => return Err(e),
                 Err(_) => Err("unreadable"),
                 Ok(reader) => match reader.verify().await {
+                    Err(e) if unread(&e) => return Err(e),
                     Err(_) => Err("corrupt"),
                     // The bug: an intact table is taken for the one listed.
                     Ok(_) if variant == Variant::OpenIgnoresEntry => Ok(reader),

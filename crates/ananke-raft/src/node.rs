@@ -124,7 +124,7 @@ use crate::queue::Queue;
 use crate::snapshot::{self, Assembler, Feed, Repair, Sender, Staged};
 use crate::store::{
     Damage, FIRST_INCARNATION, KeyPrefix, LostState, RaftStore, Recovered, SnapshotRecord,
-    mark_store, mark_store_lost, refuse_lost_store,
+    mark_store, mark_store_lost, refuse_lost_store, says_lost,
 };
 use crate::ticker::Ticker;
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
@@ -355,13 +355,23 @@ pub enum Start<E: Environment> {
         /// Whether a completed install was adopted first.
         adopted: bool,
     },
-    /// Lost state or damage (D-022, D-041, D-044): the caller marks the loss and
-    /// re-seeds.
+    /// Lost state or damage (D-022, D-041, D-044), recognised by the store or by its engine
+    /// ([`says_lost`]): the caller marks the loss and re-seeds.
     Refused(io::Error),
-    /// A format refusal (D-059) or an I/O error that is not a refusal: nothing
-    /// was written after the failure, and the caller traces `RaftServerFailed`
-    /// and stops.
+    /// A format refusal (D-059) or any other error: nothing was written after the
+    /// failure, and the caller traces `RaftServerFailed` and stops. The store may be whole, and
+    /// the next start opens it (D-304).
     Failed(io::Error),
+}
+
+/// How a start ends at `error`, which it met while it did `what`: refused where the store or its engine
+/// says that state is lost, and failed at everything else, with nothing said of the store.
+// D-304: an error of the disk is no damage.
+fn ended_at<E: Environment>(what: &str, error: io::Error, variants: Variants) -> Start<E> {
+    if says_lost(&error) || variants.contains(Variant::FailedOpenIsLoss) {
+        return Start::Refused(error);
+    }
+    Start::Failed(io::Error::new(error.kind(), format!("{what}: {error}")))
 }
 
 /// The order a start runs its checks in: the correct one, or a known-buggy one a
@@ -560,7 +570,7 @@ async fn start_leaving<E: Environment>(
     if !variants.contains(Variant::AdoptionAsBuilt)
         && let Err(error) = refuse_lost_store(env, &dir).await
     {
-        return Start::Refused(error);
+        return ended_at("reading the store's marker", error, variants);
     }
     // 7. The engine, then the store.
     open_engine_and_store(env, engine, variants, prefix, checked, adopted, late, left).await
@@ -580,9 +590,13 @@ async fn open_engine_and_store<E: Environment>(
     late: Option<format::FreshDir>,
     left: &mut Option<Remains<E>>,
 ) -> Start<E> {
-    let (opened, recovery) = match Engine::open(env.clone(), engine.clone()).await {
+    let mut engine = engine.clone();
+    if variants.contains(Variant::FailedOpenIsLoss) {
+        engine.variant = ananke_storage::engine::Variant::UnreadTableIsDropped;
+    }
+    let (opened, recovery) = match Engine::open(env.clone(), engine).await {
         Ok(opened) => opened,
-        Err(error) => return Start::Refused(error),
+        Err(error) => return ended_at("opening the store's engine", error, variants),
     };
     let opened = Arc::new(opened);
     let (store, recovered) =
@@ -591,12 +605,13 @@ async fn open_engine_and_store<E: Environment>(
             Err(error) => {
                 // D-044: the engine that recovered the hole does no more work. It
                 // started quiesced when the recovery itself reported the loss; this
-                // is the refusal the store alone can see.
+                // is the refusal the store alone can see. Nor does one whose start
+                // failed: that start writes nothing more (D-304).
                 if !variants.contains(Variant::RefusalNotDurable) {
                     opened.quiesce();
                 }
                 *left = Some(opened.remains());
-                return Start::Refused(error);
+                return ended_at("opening the store", error, variants);
             }
         };
     if let Some(fresh) = late
@@ -644,7 +659,7 @@ async fn start_lost_state_first<E: Environment>(
     if !variants.contains(Variant::AdoptionAsBuilt)
         && let Err(error) = refuse_lost_store(env, &dir).await
     {
-        return Start::Refused(error);
+        return ended_at("reading the store's marker", error, variants);
     }
     let started = open_engine_and_store(
         env,
