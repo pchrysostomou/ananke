@@ -6180,6 +6180,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             return Err(error);
         }
     };
+    // An error of the disk ends the start wherever it comes from, and the trace has it as the reason.
+    // The store is as it was, and the next start opens it.
+    // D-304
+    let failed = |error: io::Error| {
+        env.trace(TraceEvent::RaftServerFailed {
+            server,
+            reason: error.to_string(),
+        });
+        error
+    };
     let bootstrap_ranges = hosted.clone();
     hosted.retain(|range| marks.of(range.id).is_none());
     let StartDir {
@@ -6260,7 +6270,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 range_variants,
                 &error,
             )
-            .await?;
+            .await
+            .map_err(failed)?;
             reseeded_meta = reseeded.meta;
             // The node hosts what the re-seed made, and no more (D-225). It would do the same with
             // the longer list: whoever reads it below asks a range's mark or its descriptor first.
@@ -6306,14 +6317,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             let discovered = if drops {
                 Vec::new()
             } else {
-                let found = discover_ranges(anchor.engine(), &hosted).await?;
+                let found = discover_ranges(anchor.engine(), &hosted).await;
+                let found = found.map_err(failed)?;
                 (promises, unread) = (found.promises, found.unread);
                 found.ranges
             };
             for range in hosted.iter().skip(1).cloned().chain(discovered) {
                 let (store, recovered) = anchor
                     .open_sibling(KeyPrefix::group(range.id.get()))
-                    .await?;
+                    .await
+                    .map_err(failed)?;
                 opened.push((range, Arc::new(store), recovered));
             }
             (anchor, opened)
@@ -6357,7 +6370,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let bootstrapped_now = is_bootstrap
         && !reseeded_now
         && engine.dir == base_dir
-        && engine_of_node.get(&system::digest_key()).await?.is_none();
+        && engine_of_node
+            .get(&system::digest_key())
+            .await
+            .map_err(failed)?
+            .is_none();
     // Its `MetaApplied { index: 0 }` is traced after the replicas' creations below,
     // so that check 16 finds every descriptor it names already in check 7's map
     // (SHARD.md §8; D-098).
@@ -6366,7 +6383,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         // D-211: no replica of a range that the node has left. An empty store discovers none, so
         // `hosted` is what configuration places here less those.
         let (batch, descriptors) = initial_state(&bootstrap, &servers, &bootstrap_ranges, &hosted);
-        engine_of_node.write(batch, true).await?;
+        let written = engine_of_node.write(batch, true).await;
+        written.map_err(failed)?;
         bootstrap_meta = Some(descriptors);
     }
     let bootstrapped_before = is_bootstrap && !bootstrapped_now;
@@ -6405,12 +6423,15 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         if let Some(bytes) = store
             .engine()
             .get(&KeyPrefix::group(id_of.get()).descriptor_key())
-            .await?
+            .await
+            .map_err(failed)?
         {
-            lock(&descriptors).insert(id_of, RangeDescriptor::decode(bytes)?);
+            let descriptor = RangeDescriptor::decode(bytes).map_err(failed)?;
+            lock(&descriptors).insert(id_of, descriptor);
         }
         if !range_variants.contains(RangeVariant::OpenSplitsUnnamed) {
-            open.push((id_of, open_splits::recorded(&store).await?));
+            let recorded = open_splits::recorded(&store).await;
+            open.push((id_of, recorded.map_err(failed)?));
         }
         // Q13, D-057: each core seeded from `n{id}/r{range}/protocol`, so two ranges
         // on one node draw different election timeouts — and so that range r's
@@ -6627,7 +6648,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // D-099
     let root_store = lock(&stores).get(&ROOT_RANGE).cloned();
     if let Some(store) = &root_store
-        && let Some(bytes) = store.engine().get(&system::lease_key(id)).await?
+        && let Some(bytes) = store
+            .engine()
+            .get(&system::lease_key(id))
+            .await
+            .map_err(failed)?
         && let Ok(record) = LeaseRecord::decode(bytes)
     {
         // D-105: `IdBlockResumed` read from the range layer's set.
@@ -7009,11 +7034,8 @@ async fn reseed<E: Environment>(
         // A fresh directory that refuses or fails is not something a second re-seed
         // can mend: the node stops, and says which of the two it was.
         Start::Refused(error) | Start::Failed(error) => {
-            env.trace(TraceEvent::RaftServerFailed {
-                server,
-                reason: format!("the re-seed's fresh engine: {error}"),
-            });
-            return Err(error);
+            let reason = format!("the re-seed's fresh engine: {error}");
+            return Err(io::Error::new(error.kind(), reason));
         }
     };
 
@@ -7545,6 +7567,9 @@ mod votes;
 
 #[cfg(test)]
 mod collection_tests;
+
+#[cfg(test)]
+mod failed_open_tests;
 
 #[cfg(test)]
 mod fence_tests;

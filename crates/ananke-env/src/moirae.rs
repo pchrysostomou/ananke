@@ -35,7 +35,7 @@
 //! | `SpanInstalled`                          | `log` `ananke.engine.span-installed`          |
 //! | `InstallCleanupFailed`                   | `log` `ananke.engine.install-cleanup-failed`  |
 //! | `ManifestWritten` / `CurrentSwitched` / `ManifestFallback` | `log` `ananke.manifest.written` / `.switched` / `.fallback` |
-//! | `OpenRefused` / `EngineQuiesced`         | `log` `ananke.engine.open-refused` / `.quiesced` |
+//! | `OpenRefused` / `EngineQuiesced` / `EngineRetired` | `log` `ananke.engine.open-refused` / `.quiesced` / `.retired` |
 //! | `OrphanRemoved` / `WalSegmentDeleted`    | `log` `ananke.fs.orphan-removed` / `ananke.wal.segment-deleted` |
 //! | `RaftTerm` / `RaftVote` / `RaftLeader` / `RaftAppend` / `RaftTruncate` / `RaftCommit` / `RaftApply` | `log` `ananke.raft.term` / `.vote` / `.leader` / `.append` / `.truncate` / `.commit` / `.apply` |
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
@@ -787,6 +787,14 @@ fn convert(
                 ("path", Json::str(&dir.display().to_string())),
                 ("reason", Json::str(reason)),
             ])),
+        ),
+        // D-303: the engine that an install replaces.
+        TraceEvent::EngineRetired { dir } => log(
+            "ananke.engine.retired",
+            Some(Json::obj(vec![(
+                "path",
+                Json::str(&dir.display().to_string()),
+            )])),
         ),
         TraceEvent::ManifestFallback { from, to } => log(
             "ananke.manifest.fallback",
