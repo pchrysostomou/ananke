@@ -81,6 +81,9 @@ pub enum Variant {
     /// Known-buggy: `NODE` says `member` before the engine is there.
     // D-309
     MemberFirst,
+    /// Known-buggy: a start that finds the list and no engine makes none, and the founding stops.
+    // D-309
+    ListAlone,
 }
 
 impl Variant {

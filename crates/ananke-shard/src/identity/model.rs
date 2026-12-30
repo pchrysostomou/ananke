@@ -49,6 +49,27 @@ struct Scene {
     draws: u64,
     wipes: u8,
     variant: Variant,
+    /// Whether an order can give up any cluster whose list somebody has, also one whose first node
+    /// lives: then a person's word is wrong.
+    gives_up: bool,
+}
+
+/// Who helps a founding that has stopped: nobody, an order, or one that can also give a cluster up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Help {
+    Nobody,
+    Init,
+    GiveUp,
+}
+
+/// What [`explore`] has seen: how many worlds, the first fault, in how many a disk has left a cluster
+/// that has a member, and how many have no way on.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Seen {
+    worlds: usize,
+    fault: Option<&'static str>,
+    left: usize,
+    stuck: usize,
 }
 
 const BLANK: Machine = Machine {
@@ -210,11 +231,11 @@ impl World {
             if scene.nodes[at] == 1 && machine.orders < scene.orders {
                 let mut world = self.clone();
                 world.machines[at].orders += 1;
-                let asked = Asked {
-                    order: Order::Init,
-                    give_up: None,
-                };
-                worlds.extend(world.steps(scene, at, Event::Order(asked, mine)));
+                for give_up in self.words(scene.gives_up) {
+                    let order = Order::Init;
+                    let asked = Asked { order, give_up };
+                    worlds.extend(world.steps(scene, at, Event::Order(asked, mine)));
+                }
             }
             let asker = state.node.as_ref().map_or(0, |node| node.cluster);
             for (from, here, gave_up) in &self.said {
@@ -236,6 +257,24 @@ impl World {
         worlds
     }
 
+    /// What an order can say: nothing more, or which cluster is given up, of those with a list.
+    fn words(&self, gives_up: bool) -> BTreeSet<Option<u64>> {
+        let lists = self.said.iter().filter(|(_, h, _)| h.list.is_some());
+        let held = lists.map(|(_, here, _)| Some(here.cluster));
+        held.filter(|_| gives_up).chain([None]).collect()
+    }
+
+    /// Whether a disk that is not lost has left a cluster that has a member.
+    fn left(&self) -> bool {
+        let left = |s: &u64| {
+            let there = self.machines[(s / 1000) as usize].disk.as_ref();
+            !self.lost.contains(s) && there.is_none_or(|node| node.store != *s)
+        };
+        let members = self.said.iter().filter(|(_, here, _)| here.member);
+        let mut lists = members.filter_map(|(_, here, _)| here.list.as_ref());
+        lists.any(|list| list.values().any(left))
+    }
+
     fn fault(&self, scene: &Scene) -> Option<&'static str> {
         let is = |m: &Machine| {
             m.disk
@@ -243,6 +282,11 @@ impl World {
                 .is_some_and(|n| n.standing == Standing::Member)
         };
         for machine in &self.machines {
+            let says =
+                |up: &State| up.here(0).has && machine.engine != Engine::Whole(up.here(0).store);
+            if scene.variant != Variant::MemberFirst && machine.up.as_ref().is_some_and(says) {
+                return Some("a node says that it has the list, and its engine is not whole");
+            }
             let node = machine.disk.as_ref().filter(|_| is(machine));
             if node.is_some_and(|n| machine.engine != Engine::Whole(n.store))
                 && machine.up.is_none()
@@ -278,20 +322,14 @@ impl World {
             {
                 return Some("one cluster has two lists");
             }
-            let left = |s: &u64| {
-                let there = self.machines[(s / 1000) as usize].disk.as_ref();
-                !self.lost.contains(s) && there.is_none_or(|node| node.store != *s)
-            };
-            if of.iter().any(|(_, list)| list.values().any(left)) {
-                return Some("a disk has left a cluster that has a member");
-            }
         }
-        None
+        let wrong = !scene.gives_up && self.left();
+        wrong.then_some("a disk has left a cluster that has a member")
     }
 
-    /// Whether two living members of one cluster can come of this, with what the disks say now and one
-    /// more order, which gives up what the others hold.
-    fn has_a_way_on(&self, scene: &Scene) -> bool {
+    /// Whether two living members of one cluster can come of this, with what the disks say now and
+    /// this help.
+    fn has_a_way_on(&self, scene: &Scene, help: Help) -> bool {
         let mut world = self.clone();
         (world.wipes, world.said) = (0, BTreeSet::new());
         let scene = Scene {
@@ -306,24 +344,12 @@ impl World {
             }
         }
         let mut tried = vec![world.clone()];
-        for (at, _) in scene
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| **node == 1)
-        {
+        let firsts = (0..scene.nodes.len()).filter(|at| scene.nodes[*at] == 1);
+        for at in firsts.filter(|_| help != Help::Nobody) {
             let mine = store(at, world.machines[at].drawn);
-            for give_up in world
-                .said
-                .iter()
-                .filter(|(_, h, _)| h.list.is_some())
-                .map(|(_, h, _)| Some(h.cluster))
-                .chain([None])
-            {
-                let asked = Asked {
-                    order: Order::Init,
-                    give_up,
-                };
+            for give_up in world.words(help == Help::GiveUp) {
+                let order = Order::Init;
+                let asked = Asked { order, give_up };
                 tried.extend(world.steps(&scene, at, Event::Order(asked, mine)).pop());
             }
         }
@@ -350,29 +376,39 @@ impl World {
     }
 }
 
-/// Every world of `scene`, the first fault, and how many worlds have no way on, where that is asked.
-fn explore(scene: Scene, ways: bool) -> (usize, Option<&'static str>, usize) {
+/// Every world of `scene`, up to the first fault, and with `help` also whether each has a way on. With
+/// nobody's help only a founding whose first node has written the list has to have one.
+fn explore(scene: Scene, help: Option<Help>) -> Seen {
     let start = World::new(&scene);
-    let (mut seen, mut layer) = (BTreeSet::from([start.key()]), vec![start]);
-    let (mut stuck, mut disks) = (0, BTreeSet::new());
+    let (mut known, mut layer) = (BTreeSet::from([start.key()]), vec![start]);
+    let (mut seen, mut disks) = (Seen::default(), BTreeSet::new());
     while !layer.is_empty() {
         let mut next = Vec::new();
         for world in layer.iter().flat_map(|world| world.next(&scene)) {
-            if !seen.insert(world.key()) {
+            if !known.insert(world.key()) {
                 continue;
             }
-            if let Some(fault) = world.fault(&scene) {
-                return (seen.len(), Some(fault), stuck);
+            seen.worlds = known.len();
+            seen.fault = world.fault(&scene);
+            if seen.fault.is_some() {
+                return seen;
             }
+            seen.left += usize::from(world.left());
             let there: Vec<_> = world.machines.iter().map(|m| (&m.disk, m.engine)).collect();
-            if ways && disks.insert(format!("{there:?}")) && !world.has_a_way_on(&scene) {
-                stuck += 1;
+            let listed = (scene.nodes.iter().zip(&world.machines))
+                .any(|(node, m)| *node == 1 && m.disk.as_ref().is_some_and(|n| n.peers.len() == 3));
+            if let Some(help) = help
+                && (listed || help != Help::Nobody)
+                && disks.insert(format!("{there:?}"))
+                && !world.has_a_way_on(&scene, help)
+            {
+                seen.stuck += 1;
             }
             next.push(world);
         }
         layer = next;
     }
-    (seen.len(), None, stuck)
+    seen
 }
 
 fn scene(nodes: &'static [u64], orders: u8, draws: u64, wipes: u8, variant: Variant) -> Scene {
@@ -382,34 +418,69 @@ fn scene(nodes: &'static [u64], orders: u8, draws: u64, wipes: u8, variant: Vari
         draws,
         wipes,
         variant,
+        gives_up: false,
     }
 }
 
-/// The right rules, tried whole: three machines, and one or two numbers with two machines each.
+/// The right rules, tried whole: three machines, and one or two numbers with two machines each. A
+/// model that stops at its first world would find no fault either, so each scene has a least number.
 #[test]
 fn no_order_of_events_founds_two_clusters() {
-    for (nodes, orders, draws, wipes) in [
-        (&[1, 2, 3][..], 1, 2, 1),
-        (&[1, 2, 3], 2, 2, 0),
-        (&[1, 1, 2, 3], 1, 2, 0),
-        (&[1, 2, 2, 3], 1, 1, 0),
-        (&[1, 1, 2, 2, 3], 1, 1, 0),
+    for (nodes, orders, draws, wipes, least) in [
+        (&[1, 2, 3][..], 1, 2, 1, 2_300),
+        (&[1, 2, 3], 2, 2, 0, 3_700),
+        (&[1, 1, 2, 3], 1, 2, 0, 15_000),
+        (&[1, 2, 2, 3], 1, 1, 0, 1_600),
+        (&[1, 1, 2, 2, 3], 1, 1, 0, 36_000),
     ] {
-        let (worlds, fault, _) =
-            explore(scene(nodes, orders, draws, wipes, Variant::Correct), false);
-        println!(
-            "{nodes:?}, {orders} orders, {draws} stores, {wipes} disks lost: {worlds} worlds, whole"
-        );
-        assert_eq!(fault, None, "{nodes:?}");
+        let seen = explore(scene(nodes, orders, draws, wipes, Variant::Correct), None);
+        println!("{nodes:?}, {orders} orders, {draws} stores, {wipes} disks lost, whole: {seen:?}");
+        assert_eq!((seen.fault, seen.left), (None, 0), "{nodes:?}");
+        assert!(seen.worlds >= least, "{nodes:?}: {} worlds", seen.worlds);
     }
 }
 
-/// From every pair of disks there is a way to two members, with one more order.
+/// A person gives a cluster up whose first node lives. Then a member can be left alone, and still no
+/// two clusters have two members each, since the new founding needs both others of the old one.
+#[test]
+fn a_wrong_word_leaves_a_member_alone_and_founds_no_two_clusters() {
+    let wrong = Scene {
+        gives_up: true,
+        ..scene(&[1, 1, 2, 3], 1, 2, 0, Variant::Correct)
+    };
+    let seen = explore(wrong, None);
+    println!("a wrong word, whole: {seen:?}");
+    assert_eq!(seen.fault, None);
+    assert!(seen.left > 0 && seen.worlds > 15_000, "{seen:?}");
+}
+
+/// From every state of the disks there is a way to two members: with one more order, and after a lost
+/// disk with one that gives a cluster up. Without that word some have none.
 #[test]
 fn every_founding_has_a_way_on() {
-    let (worlds, fault, stuck) = explore(scene(&[1, 2, 3], 2, 2, 0, Variant::Correct), true);
-    println!("{worlds} worlds, {stuck} without a way on");
-    assert_eq!((fault, stuck), (None, 0));
+    for (orders, wipes, help, stops) in [
+        (2, 0, Help::GiveUp, false),
+        (1, 1, Help::GiveUp, false),
+        (1, 1, Help::Init, true),
+    ] {
+        let scene = scene(&[1, 2, 3], orders, 2, wipes, Variant::Correct);
+        let seen = explore(scene, Some(help));
+        println!("{orders} orders, {wipes} disks lost, {help:?}: {seen:?}");
+        assert_eq!((seen.fault, seen.stuck > 0), (None, stops), "{help:?}");
+        assert!(seen.worlds > 2_300, "{seen:?}");
+    }
+}
+
+/// Once the first node has written the list, the founding ends without another word, whatever process
+/// ends in the middle of it. The pair makes no engine at a start that finds the list and none.
+#[test]
+fn a_founding_with_a_list_ends_by_itself() {
+    for (variant, stops) in [(Variant::Correct, false), (Variant::ListAlone, true)] {
+        let seen = explore(scene(&[1, 2, 3], 2, 2, 0, variant), Some(Help::Nobody));
+        println!("{variant:?}, by itself: {seen:?}");
+        assert_eq!((seen.fault, seen.stuck > 0), (None, stops), "{variant:?}");
+        assert!(seen.worlds > 3_000, "{seen:?}");
+    }
 }
 
 /// Each rule left out makes a fault of its own.
@@ -425,9 +496,9 @@ fn each_rule_of_the_founding_is_needed() {
             "a member without its engine",
         ),
     ] {
-        let (worlds, fault, _) = explore(scene(nodes, 1, 2, 0, variant), false);
-        println!("{variant:?}: {fault:?} after {worlds} worlds");
-        assert_eq!(fault, Some(why), "{variant:?}");
+        let seen = explore(scene(nodes, 1, 2, 0, variant), None);
+        println!("{variant:?}: {seen:?}");
+        assert_eq!(seen.fault, Some(why), "{variant:?}");
     }
 }
 

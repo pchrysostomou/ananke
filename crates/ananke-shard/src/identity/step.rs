@@ -418,7 +418,8 @@ impl State {
         }
         // The first of the three writes the list before it makes its engine.
         let late = own == Own::None && self.list(&node).is_some();
-        let makes = own == Own::Cut || (late && self.variant != Variant::MemberFirst);
+        let pairs = [Variant::MemberFirst, Variant::ListAlone];
+        let makes = own == Own::Cut || (late && !pairs.contains(&self.variant));
         if makes {
             actions.push(Action::MakeEngine(node.store));
         }
