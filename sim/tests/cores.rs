@@ -17,6 +17,10 @@
 //! - a leader that lets a read wait which a rejection has confirmed is caught
 //!   ([`Variant::ConfirmedReadWaitsForSuccess`]), and so is one whose joint entry goes in beside
 //!   the open fence of a voter that stays ([`Variant::JointEntryBesideAnOpenFence`]);
+//! - where reads share their rounds, a leader that lets a read take the round under way is caught
+//!   ([`Variant::ReadTakesTheRoundUnderWay`]), in the world whose answers come late ([`LATE`]), and
+//!   so is one that takes a heartbeat from before the read for a round, where the clock stood still
+//!   in between ([`Variant::HeartbeatAtTheReadsReadingCounts`]);
 //! - a group that lost a minority of its stores commits again once its servers hear each
 //!   other: the fence leaves no group stuck. The changes of voters here keep their number. One
 //!   to fewer voters has a directed schedule.
@@ -25,7 +29,9 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use ananke_raft::core::{Variant, Variants};
-use ananke_sim::cores::schedules::{Ends, Runs, TWICE, WORLDS, World, ends, replay, run};
+use ananke_sim::cores::schedules::{
+    Ends, LATE, Runs, SHARED, TWICE, WORLDS, World, ends, replay, run,
+};
 use ananke_sim::{seeds, sweep, verdict};
 
 /// The schedules that one seed draws in each world.
@@ -256,4 +262,69 @@ fn a_group_that_lost_a_minority_of_its_stores_goes_on() {
         });
     }
     verdict(&verdicts).expect("a group that lost a minority of its stores goes on");
+}
+
+/// Where no lease answers a read and the reads share their rounds, no schedule serves a read that
+/// misses a commit from before it came, and none leaves a read waiting that a majority has
+/// confirmed. Servers restart here, hand over and lose their stores, and voters change. In [`LATE`]
+/// the answers to a leader's round also come after others have committed an entry without it, and a
+/// leader that lets a read take the round under way is caught there for a stale read. So is one that
+/// goes by the clock's reading alone, since the clock stands still in some steps.
+// D-297: reads share a round.
+#[test]
+fn a_read_that_takes_the_round_under_way_is_caught() {
+    let of = |world: World, variants: Variants, seeds: u64| {
+        let mut runs = Runs::default();
+        for more in sweep(seeds, |seed| run(world, variants, numbers(seed))) {
+            runs.add(more);
+        }
+        println!(
+            "{}, {variants:?}: {} broken {:?}, first {:?}; {:?}",
+            world.name,
+            runs.broken.len(),
+            runs.kinds(),
+            runs.broken.first(),
+            runs.tally
+        );
+        runs
+    };
+    let passes = |world: World| {
+        let runs = of(world, Variants::default(), seeds().min(CORES_CAP));
+        if let Some((number, why)) = runs.broken.first() {
+            println!("{}", replay(world, Variants::default(), *number));
+            panic!("{}, schedule {number}: {why}", world.name);
+        }
+        let sum = runs.tally;
+        assert!(sum.reads > sum.schedules / 20, "{}: {sum:?}", world.name);
+        sum
+    };
+    for world in SHARED {
+        passes(world);
+    }
+    // In 90,000 schedules the correct core was asked for a read behind an old answer 63,294 times,
+    // and 12,397 times that was the answer to a heartbeat which had left at the read's own reading.
+    let late = passes(LATE);
+    assert!(
+        late.overtaken > late.schedules / 2 && late.at_its_reading > late.schedules / 10,
+        "{}: {late:?}",
+        LATE.name
+    );
+    for variant in [
+        Variant::ReadTakesTheRoundUnderWay,
+        Variant::HeartbeatAtTheReadsReadingCounts,
+    ] {
+        let runs = of(LATE, Variants::of(&[variant]), HIGH_RATE_SHARE);
+        let stale = |(_, why): &&(u64, String)| why.contains("a stale read");
+        let stale = runs.broken.iter().filter(stale).count();
+        println!(
+            "{}, {variant:?}: a stale read on {stale} schedules",
+            LATE.name
+        );
+        // 1,600 of 6,000 schedules for the first of them, and 478 for the second.
+        assert!(
+            stale as u64 > runs.tally.schedules / 20,
+            "{}, {variant:?}: a read is stale on {stale} schedules only",
+            LATE.name
+        );
+    }
 }

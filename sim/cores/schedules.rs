@@ -7,7 +7,10 @@
 //! held for as long as the dice say. It is lost, it comes twice, another overtakes it, or it
 //! reaches a store that was built after it was sent. A server that is not in a step gets no
 //! tick, so its clock stands still while the others go on. Up to three stores are lost, one
-//! server's more than once, and servers that belong to no configuration lose theirs too.
+//! server's more than once, and servers that belong to no configuration lose theirs too. In one
+//! world the answers to a leader's round also stay under way until the others have gone on
+//! without it ([`LATE`]). Where no lease answers reads the clock moves with some messages and
+//! some reads and not with others, and in a third of the steps it stands still (D-297).
 //!
 //! What these schedules leave out: snapshots, splits and placeholders, which the scenarios
 //! with servers have, and a re-seed that a crash cuts short, which no core can tell from a
@@ -42,6 +45,11 @@ pub struct World {
     restarts: bool,
     transfers: bool,
     reads: bool,
+    /// Whether no lease answers a read and reads share their rounds (D-297).
+    shares: bool,
+    /// Whether the answers to a leader's round may come late (`Group::answers_come_late`).
+    // D-297
+    late: bool,
 }
 
 const THREE: World = World {
@@ -52,6 +60,8 @@ const THREE: World = World {
     restarts: true,
     transfers: true,
     reads: false,
+    shares: false,
+    late: false,
 };
 const FIVE: World = World {
     name: "five voters",
@@ -90,6 +100,46 @@ pub const WORLDS: [World; 6] = [
     },
 ];
 
+/// The worlds in which no lease answers a read, and the reads share their rounds. A round is right
+/// after a restart and after a hand-over too, so these have both. They are for the correct core
+/// alone. A leader that lets a read take the round under way is not caught in them, and neither is
+/// one that takes a heartbeat from before the read for a round ([`LATE`]).
+// D-297
+pub const SHARED: [World; 3] = [
+    World {
+        name: "three voters that share rounds",
+        reads: true,
+        shares: true,
+        ..THREE
+    },
+    World {
+        name: "three voters that change and share rounds",
+        spares: &[4, 5],
+        reads: true,
+        shares: true,
+        ..THREE
+    },
+    World {
+        name: "five voters that share rounds",
+        reads: true,
+        shares: true,
+        ..FIVE
+    },
+];
+
+/// The world that catches a leader that lets a read take the round under way. For that an answer to
+/// the round has to stay under way while the others elect a leader and commit an entry, and the read
+/// has to come before the answer. The worlds of [`SHARED`] hardly ever draw all of it. Here it is one
+/// step of a schedule.
+// D-297
+pub const LATE: World = World {
+    name: "three voters whose answers come late",
+    reads: true,
+    shares: true,
+    late: true,
+    ..THREE
+};
+
 /// What schedules did, so that a sweep which did nothing shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tally {
@@ -107,6 +157,14 @@ pub struct Tally {
     pub changes: u64,
     /// The reads that were served.
     pub reads: u64,
+    /// How often a leader was asked for reads while an answer to its last round was under way and
+    /// others had committed an entry that it did not know of.
+    // D-297
+    pub overtaken: u64,
+    /// How often that answer was to a heartbeat that a tick had sent, and the clock still read what
+    /// it had read when that left.
+    // D-297
+    pub at_its_reading: u64,
 }
 
 impl Tally {
@@ -119,6 +177,8 @@ impl Tally {
         self.committed_after_a_loss += other.committed_after_a_loss;
         self.changes += other.changes;
         self.reads += other.reads;
+        self.overtaken += other.overtaken;
+        self.at_its_reading += other.at_its_reading;
     }
 }
 
@@ -177,7 +237,7 @@ impl Group {
     /// others stay under way for any later moment.
     fn pass_at_random(&mut self, among: &[u64], ticks: u64, dice: &mut Dice) {
         for _ in 0..ticks {
-            self.clock += TICK;
+            self.time(TICK);
             for &id in among {
                 self.tick(id, 1);
             }
@@ -201,12 +261,76 @@ impl Group {
                 if dice.one_in(40) {
                     self.wire.push((from, to, message.clone()));
                 }
+                self.a_moment(dice);
                 self.deliver(from, to, message);
             }
         }
         self.wire.retain(|_| !dice.one_in(3));
         let over = self.wire.len().saturating_sub(60);
         self.wire.drain(..over);
+    }
+
+    /// Where no lease answers reads, a message or a read can come at the reading of the one before.
+    // D-297
+    fn a_moment(&mut self, dice: &mut Dice) {
+        if self.shares && dice.one_in(2) {
+            self.time(1);
+        }
+    }
+
+    /// The answers to appends of `leader`'s come late. It is asked for a read, or its ticks send a
+    /// heartbeat, and the appends reach each of the others or not. Their answers stay under way while time passes among the others,
+    /// who may elect a leader, and that one appends `write`. Then `leader` is asked for more reads,
+    /// and the answers arrive, in an order that the dice choose. True if one was under way when
+    /// `leader`, still in office, was asked, and somebody knew of a commit that it did not know of. The
+    /// second is true if that was so of a heartbeat, at the very reading at which it had left.
+    // D-297: the answer to a round says nothing of a read that came after the round had left.
+    fn answers_come_late(
+        &mut self,
+        leader: u64,
+        all: &[u64],
+        write: &str,
+        dice: &mut Dice,
+    ) -> (bool, bool) {
+        let before = std::mem::take(&mut self.wire);
+        let heartbeat = dice.one_in(2);
+        if heartbeat {
+            for _ in 0..self.core(leader).config().heartbeat_ticks {
+                self.time(TICK);
+                self.tick(leader, 1);
+            }
+        } else {
+            self.read(leader);
+        }
+        let left = self.clock;
+        for (from, to, message) in std::mem::take(&mut self.wire) {
+            if dice.one_in(2) {
+                self.a_moment(dice);
+                self.deliver(from, to, message);
+            }
+        }
+        let mut answers = std::mem::replace(&mut self.wire, before);
+        let others: Vec<u64> = all.iter().copied().filter(|&id| id != leader).collect();
+        let ticks = 1 + dice.below(CALM);
+        self.pass_at_random(&others, ticks, dice);
+        if let Some(successor) = self.newest_leader(&others) {
+            self.propose(successor, write);
+            self.pass_at_random(&others, ticks, dice);
+        }
+        let known = self.committed.keys().next_back().copied().unwrap_or(0);
+        let overtaken =
+            !answers.is_empty() && self.leads(leader) && self.core(leader).commit() < known;
+        let at_its_reading = overtaken && heartbeat && self.clock == left;
+        for _ in 0..=dice.below(3) {
+            self.read(leader);
+            self.a_moment(dice);
+        }
+        while !answers.is_empty() {
+            let (from, to, message) = answers.remove(dice.at(answers.len()));
+            self.a_moment(dice);
+            self.deliver(from, to, message);
+        }
+        (overtaken, at_its_reading)
     }
 
     /// Does this to a server, and what is under way to it reaches its new process.
@@ -220,7 +344,7 @@ impl Group {
     /// them answer each other without end.
     fn rests(&mut self, among: &[u64], ticks: u64) -> bool {
         for _ in 0..ticks {
-            self.clock += TICK;
+            self.time(TICK);
             for &id in among {
                 self.tick(id, 1);
             }
@@ -291,16 +415,20 @@ fn schedule(
     let mut dice = Dice(number);
     let all: Vec<u64> = world.voters.iter().chain(world.spares).copied().collect();
     let numbers = dice.below(1 << 40);
-    let mut group = Group::numbered(world.voters, world.spares, variants, numbers);
+    let mut group = Group::numbered(world.voters, world.spares, variants, world.shares, numbers);
     group.pass_at_random(&all, CALM, &mut dice);
     let mut losses = 0;
     let mut before = None;
     let mut writes = 0;
+    let (mut overtaken, mut at_its_reading) = (0, 0);
+    let kinds = if world.late { 24 } else { 20 };
     for _ in 0..8 + dice.below(20) {
+        // D-297: in some steps the clock stands still.
+        group.stands = world.shares && dice.one_in(3);
         let leaders: Vec<u64> = all.iter().copied().filter(|&id| group.leads(id)).collect();
         let leader = dice.one_of(&leaders);
         let any = dice.one_of(&all).expect("a server");
-        let what = match (dice.below(20), leader) {
+        let what = match (dice.below(kinds), leader) {
             (0..=9, _) => {
                 let among = dice.some(&all);
                 let most = if dice.one_in(2) { 5 } else { CALM };
@@ -337,8 +465,20 @@ fn schedule(
                 format!("server {leader} is asked to hand over to {any}")
             }
             (18..=19, Some(leader)) if world.reads => {
-                group.read(leader);
-                format!("server {leader} is asked for a read")
+                let together = if world.shares { 1 + dice.below(3) } else { 1 };
+                for _ in 0..together {
+                    group.a_moment(&mut dice);
+                    group.read(leader);
+                }
+                format!("server {leader} is asked for {together} reads")
+            }
+            (20.., Some(leader)) => {
+                writes += 1;
+                let write = format!("w{writes}");
+                let (was, still) = group.answers_come_late(leader, &all, &write, &mut dice);
+                overtaken += u64::from(was);
+                at_its_reading += u64::from(still);
+                format!("the answers to a round of server {leader} come late, overtaken: {was}")
             }
             _ => continue,
         };
@@ -355,6 +495,7 @@ fn schedule(
     let stable =
         |entry: &Payload| matches!(entry, Payload::Config(config) if config.new_voters.is_none());
     let committed = group.committed.values();
+    group.stands = false;
     let tally = Tally {
         schedules: 1,
         losses,
@@ -365,6 +506,8 @@ fn schedule(
             .filter(|(_, entry)| stable(&entry.payload))
             .count() as u64,
         reads: group.served.len() as u64,
+        overtaken,
+        at_its_reading,
     };
     let verdict = group.verdict();
     (group, tally, verdict)

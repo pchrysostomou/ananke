@@ -58,6 +58,7 @@ fn node_config(id: u64, servers: &[u64]) -> NodeConfig {
         raft: RaftConfig::default(),
         engine: engine_config(),
         inbox_capacity: 64,
+        lease_reads: true,
     }
 }
 
@@ -254,6 +255,67 @@ fn a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody() {
     );
 }
 
+/// What server 1 answers to each of `commands`, which `client` sends one after the other.
+fn ask(sim: &mut Sim, client: NodeId, commands: Vec<Command>) -> Vec<Reply> {
+    on_node(sim, client, |env| {
+        Box::pin(async move {
+            let sock = env.net().bind(addr(9)).await.unwrap();
+            let mut replies = Vec::new();
+            for (seq, command) in (0..).zip(commands) {
+                let request = Request {
+                    client: 1,
+                    seq,
+                    command,
+                };
+                sock.send(addr(1), request.encode()).await.unwrap();
+                let (_, bytes) = sock.recv().await.unwrap();
+                let response = Response::decode(bytes).unwrap();
+                assert_eq!((response.client, response.seq), (1, seq));
+                replies.push(response.reply);
+            }
+            replies
+        })
+    })
+}
+
+/// A server that is the only voter answers a read whether or not its lease may. Nobody else can
+/// lead, and a round would have nobody to ask (RAFT.md §1). The trace says what the answer rested
+/// on.
+// D-296
+#[test]
+fn a_voter_that_is_alone_answers_a_read_with_the_lease_off() {
+    let asked = |lease_reads| {
+        let mut sim = Sim::new(SimConfig::new(3));
+        let server = sim.add_node();
+        let config = NodeConfig {
+            lease_reads,
+            ..node_config(1, &[1])
+        };
+        spawn_server(&sim, server, config);
+        let client = sim.add_node();
+        sim.run_for(Duration::from_millis(500));
+        let key = Bytes::from_static(b"k");
+        let put = Command::Put {
+            key: key.clone(),
+            value: Bytes::from_static(b"v"),
+        };
+        let replies = ask(&mut sim, client, vec![put, Command::Get { key }]);
+        let leases: Vec<bool> = sim
+            .trace()
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::RaftRead { lease, .. } => Some(lease),
+                _ => None,
+            })
+            .collect();
+        (replies, leases)
+    };
+    let value = Some(Bytes::from_static(b"v"));
+    let replies = [Outcome::Done, Outcome::Value(value)].map(Reply::Outcome);
+    assert_eq!(asked(true), (replies.to_vec(), vec![true]));
+    assert_eq!(asked(false), (replies.to_vec(), vec![false]));
+}
+
 /// A server of one group hosts no range, so it has none that could merge. It refuses each
 /// command of a merge at receipt, as it does every other command about a range, and puts none
 /// of them in its log: a leader that did not would apply it as nothing and answer `Done`.
@@ -298,25 +360,7 @@ fn a_one_group_leader_refuses_every_command_of_a_merge_and_appends_none() {
             value: Bytes::from_static(b"v"),
         },
     ];
-    let replies = on_node(&mut sim, client, |env| {
-        Box::pin(async move {
-            let sock = env.net().bind(addr(9)).await.unwrap();
-            let mut replies = Vec::new();
-            for (seq, command) in (0..).zip(commands) {
-                let request = Request {
-                    client: 1,
-                    seq,
-                    command,
-                };
-                sock.send(addr(1), request.encode()).await.unwrap();
-                let (_, bytes) = sock.recv().await.unwrap();
-                let response = Response::decode(bytes).unwrap();
-                assert_eq!((response.client, response.seq), (1, seq));
-                replies.push(response.reply);
-            }
-            replies
-        })
-    });
+    let replies = ask(&mut sim, client, Vec::from(commands));
     let refused = Reply::RangeMismatch {
         descriptors: Vec::new(),
     };

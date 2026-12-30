@@ -16,7 +16,7 @@
 //! | `NodePaused` / `NodeResumed`             | `log` `ananke.node.paused` / `.resumed`       |
 //! | `NodeKilled`                             | `log` `ananke.node.killed`                    |
 //! | `DiskDelaySet`                           | `log` `ananke.fs.delay-set`                   |
-//! | `ClockStarted`                           | `log` `ananke.clock.started`                  |
+//! | `ClockStarted` / `ClockStopped`          | `log` `ananke.clock.started` / `.stopped`     |
 //! | `FramesHeld` / `FramesReleased`          | `log` `ananke.link.held` / `.released`        |
 //! | `TaskSpawned` / `TaskPolled` / `TaskCompleted` | `log` `ananke.task.*`; polls are optional |
 //! | `PollBudgetExceeded`                     | `log` `ananke.task.budget-exceeded`           |
@@ -42,6 +42,7 @@
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
 //! | `RaftReadsOutstanding`                     | `log` `ananke.raft.reads-outstanding`           |
 //! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
+//! | `RaftReadRound`                          | `log` `ananke.raft.read-round`                |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
 //! | `RaftHandOver` / `RaftHandOverEnded` | `log` `ananke.raft.hand-over` / `.hand-over-ended` |
 //! | `RaftConfig` / `RaftSnapshot`            | `log` `ananke.raft.config` / `.snapshot`      |
@@ -1191,6 +1192,21 @@ fn convert(
                 ("dropped", int(*dropped)),
             ])),
         ),
+        // D-297: reads share a round.
+        TraceEvent::RaftReadRound {
+            server,
+            range,
+            term,
+            reads,
+        } => log(
+            "ananke.raft.read-round",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("reads", int(*reads)),
+            ])),
+        ),
         // D-129: a leader refuses a read it can never confirm.
         TraceEvent::RaftReadRefused {
             server,
@@ -2217,6 +2233,12 @@ fn convert(
             event: "ananke.clock.started".to_owned(),
             data: None,
         }),
+        TraceEvent::ClockStopped { node } => Some(Event::Log {
+            t,
+            node: node.get(),
+            event: "ananke.clock.stopped".to_owned(),
+            data: None,
+        }),
         TraceEvent::FramesHeld { from, to, frames } => {
             Some(frames_of("ananke.link.held", t, *from, *to, *frames))
         }
@@ -2442,6 +2464,7 @@ mod tests {
         sim.kill(node);
         sim.crash(node);
         sim.start_clock(node);
+        sim.suspend(node);
         let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
         let has = |needle: &str| jsonl.contains(needle);
         assert!(
@@ -2468,10 +2491,10 @@ mod tests {
             );
             assert!(has(&line), "{jsonl}");
         }
-        assert!(
-            has("\"node\":2,\"event\":\"ananke.clock.started\""),
-            "{jsonl}"
-        );
+        for clock in ["ananke.clock.started", "ananke.clock.stopped"] {
+            let line = format!("\"node\":2,\"event\":\"{clock}\"");
+            assert!(has(&line), "{jsonl}");
+        }
     }
 
     #[test]

@@ -286,12 +286,16 @@ impl State {
     }
 
     /// Lets `node`'s process run again, with everything that woke meanwhile runnable, in the
-    /// order it woke. Whether it stood still until now.
-    // D-215
+    /// order it woke, and its clock, if that was stopped too. Whether it stood still until now.
+    // D-215, D-296
     pub(super) fn resume(&mut self, node: NodeId) -> bool {
         let Some(waiting) = self.paused.remove(&node) else {
             return false;
         };
+        let now = self.now;
+        if let Some(of) = self.nodes.get_mut(&node) {
+            of.clock.go_on(now);
+        }
         self.runnable.extend(waiting);
         true
     }

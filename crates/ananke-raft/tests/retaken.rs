@@ -1087,6 +1087,7 @@ fn start_with(
         raft,
         engine,
         inbox_capacity: 64,
+        lease_reads: true,
     };
     let env = sim.env(node);
     let inner = env.clone();
