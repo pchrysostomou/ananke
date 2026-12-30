@@ -53930,4 +53930,67 @@ each first start, and moves the seeds.
 
 ---
 
-_Next entry: D-305. Add one before implementing anything not covered above._
+## D-305 — The simulator can take a node's disk out and put one in, and shows what a node on an empty disk does today: two servers lead one term, and a write that a client was told is done is gone (RAFT.md §3, SHARD.md §8; ananke#43; after D-035, D-042, D-212 and D-251)
+
+**Decided 2026-12-30** as the first half of step 9 of the program that runs real nodes (D-292).
+
+**What was missing.** A node that starts on an empty disk takes itself for a new one (#43). No run showed it, because in the
+simulator a node always came back on its own disk.
+
+**Decision.**
+- *A disk.* `Disk` is what a loss of power leaves: directories, names and files, and nothing that waits for a sync.
+  `Sim::take_disk` takes a node's disk out and leaves an empty one. `Sim::put_disk` puts one in, and nothing of the one
+  before stays. `Disk::empty()` is a new disk, or one that is not mounted, and a clone is an older copy.
+- *When.* Only for a node whose last end was a `crash` and that has run nothing since. Otherwise the call panics and says so.
+  After a `kill` something may wait for a sync, and only a loss of power says how much of it stays.
+- *What it moves.* Neither call draws anything. The trace has `DiskTaken` and `DiskPut` with the number of files. A disk that
+  comes back whole leaves the rest of the run as it was. For that it keeps a file that has lost its name: the next loss of
+  power draws for it.
+- *What stays with the node.* How long its operations take, a refusal that has not come yet, and the number by which a
+  harness sees that the names on the disk may have changed. Each call moves that number up, also where the other disk's was
+  lower.
+
+**The shape** (`sim/disks.rs`). Three nodes hold the ranges, and clients read and write throughout. The leader of one user
+range is cut off, and the two others go on with a new one. One of these two loses its power and comes back on the disk of the
+arm, the other one goes away, and the one that was cut off is back. So the two that are there are the node in question and
+one that lacks the last writes. The node is one of the three founding nodes, which founds again, or a fourth one, to which an
+operator has moved the range. That one founds nothing, and its placeholder of the range votes with an empty log.
+
+**What the node of today does**, on 1,000 seeds each (run 52711201431). On its own disk every check holds on all of them. On
+an empty one:
+
+| the node | an election after the loss | two servers lead one term | a client was told of a write that is gone |
+|---|---|---|---|
+| one of the three | 1,000 | 956 | 986 |
+| the fourth | 1,000 | 750 | 544 |
+
+On seed 0 of the three the node votes a second time in term 2. On seed 3 of the fourth it led term 2 and then votes in it for
+another. Two leaders in a term are not needed. On seed 11 of the three the node had voted in term 4, votes in term 2 after
+the loss, and helps a leader of term 2 commit other entries at the same places. When the third node is back, these are cut
+off, with what clients were told.
+
+**Two readings of a lost write.** The last column counts what the answers alone show, and an operation without an answer may
+have taken effect or not. The sweeps close such an operation at the apply of its entry, which they find by range, index and
+term. By that reading 995 and 703 seeds lose a write. Where two servers led one term those three name two entries, and on 273
+and 270 seeds an operation is closed before it was asked for (run 52707575725). No other test meets that: a check that stops
+there was quiet in all of them at 100 seeds, except that the three of a thousand ranges had not ended after an hour (the same
+run). The tests here count by the answers, and seed 0 of the fourth node, where only the sweeps' reading claims a loss, is
+held by name.
+
+**No seed moves.** The digests of the 185 families of sweeps are the same (runs 52630508365 and 52703937438).
+
+**Turned down.** A disk that moves after a `kill`: `Disk` would need the pending writes, and somebody would have to say what
+becomes of them. New names for the paths on it: each scenario gives its nodes the same directory.
+
+**Not done here.** A node behaves as before. That it knows its own disk is the other half of step 9. Of an older copy the
+test shows only that the node starts from what it held at the copy.
+
+**Tested.** Five unit tests of the simulator, and seven plants that each turn one of them red (runs 52694588748 and
+52699957087). The scenarios with their controls, two named seeds of each place and an older copy, and six plants (run
+52711201431): the node finds its own disk after all, the control finds an empty one, the copy is not put back, nobody can
+elect, the search runs out of its budget, the applies count. Each is red at the assertion that is meant for it. The seven
+rows are weighed as D-206 says (run 52713048573).
+
+---
+
+_Next entry: D-306. Add one before implementing anything not covered above._
