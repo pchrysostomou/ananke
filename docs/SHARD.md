@@ -218,6 +218,21 @@ told that it is done (D-305). What stands on a node's disk can now say who the n
 a start that goes by it founds nothing on an empty one: it waits (D-306). Nothing sets that
 yet but tests.
 
+**Who a packet is from, and whom it is for.** A node that knows who it is puts a head of 52
+bytes in front of each packet: the cluster, the node, its store and its start, and the store
+that the packet is for (D-308). One for another store is dropped before anything else is
+looked at, and its sender hears that it should ask who is there. So a yes to a vote that is
+still under way counts for nobody when two nodes have exchanged their addresses: without that
+rule both lead one term. A node that is no member yet neither sends nor takes a packet of the
+server, and it refuses a client in words, as every node does with a client of another cluster.
+
+Inside such a node the three bootstrap nodes have names in place of addresses, `0.0.0.N:0`
+for node N. Range 0's first state, its digest and the routes hold the names, so two files
+that differ in an address alone found the same cluster. The socket turns a name into the
+place where that node was last heard. A node beyond the three, and a client, keep their
+addresses. Where the node's identity is not set, nothing of this is there: no head, and
+addresses everywhere.
+
 **A node that joins.** It starts with no ranges and knows range 0's addresses. It is
 added by an operator's `AddNode`, a write to range 0 (Q8); the rebalancer then moves
 replicas to it (§7). It creates a replica when a leader's message first names a range it
@@ -600,7 +615,8 @@ groups (Q2, Q14):
   leads, for want of answers, the task steps the answers to that office which wait: those in
   the round in hand first, and then those in the inbox (D-279). A range that is held keeps its
   order, and nothing is taken for it. Sends leave through a per-peer outbox, one frame
-  per peer per flush, cut under `MAX_FRAME_LEN`. Figure 2's discipline (RAFT.md §1)
+  per peer per flush, cut under `MAX_FRAME_LEN`, less the head of a node that knows who it is
+  (§2, D-308). Figure 2's discipline (RAFT.md §1)
   holds per group: no output of a core is executed before a persist that precedes it
   in that core's outputs is durable, and no step of a core runs on state its own disk
   does not yet hold. No output of a core that persisted nothing waits on a sync. Each

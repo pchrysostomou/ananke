@@ -79,7 +79,9 @@ fn a_yes_under_way_elects_nobody_else_when_two_nodes_exchange_addresses() {
 fn the_first_state_has_no_address_of_a_file() {
     // The keys whose values a founding by the other file has otherwise, and a re-seed by it. What a replica
     // keeps of itself, its `incarnation` and its `config`, stands in front of every table. The right node
-    // has that otherwise at a re-seed too, and it is no part of range 0's state.
+    // has that otherwise at a re-seed too: each rebuilt store draws a number of its own (D-042), and a
+    // re-seed writes no configuration, since the replica's stream brings it. Neither can hold an address:
+    // the one is a number, and the other names servers by theirs.
     let differing = |seed, rules| {
         let ran = names::first_states(seed, rules);
         let [one, other] = &ran.founded;
