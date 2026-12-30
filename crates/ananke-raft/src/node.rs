@@ -124,7 +124,7 @@ use crate::queue::Queue;
 use crate::snapshot::{self, Assembler, Feed, Repair, Sender, Staged};
 use crate::store::{
     Damage, FIRST_INCARNATION, KeyPrefix, LostState, RaftStore, Recovered, SnapshotRecord,
-    mark_store, mark_store_lost, refuse_lost_store, says_lost,
+    mark_store_lost, mark_store_under, refuse_lost_store, says_lost,
 };
 use crate::ticker::Ticker;
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
@@ -893,7 +893,7 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
         };
         // D-041: the marker, written once the directory has opened as a
         // store — a fresh directory at its first open — and kept for good.
-        if !as_built && let Err(error) = mark_store(&env, &engine.dir).await {
+        if !as_built && let Err(error) = mark_store_under(&env, &engine.dir, raft.variants).await {
             env.trace(TraceEvent::RaftServerFailed {
                 server,
                 reason: format!("marking the store: {error}"),

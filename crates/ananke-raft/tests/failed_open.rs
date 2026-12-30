@@ -10,11 +10,18 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use ananke_env::sim::{Sim, SimConfig, SimEnv};
-use ananke_env::{Environment, File, FileSystem, NodeId, OpenOptions};
-use ananke_raft::apply::{Command, apply_command, user_key};
+use ananke_env::sim::{Refused, Sim, SimConfig, SimEnv};
+use ananke_env::{
+    Clock, Either, Environment, File, FileSystem, Network, NodeId, OpenOptions, Socket, TraceEvent,
+    race,
+};
+use ananke_raft::apply::{Command, Outcome, apply_command, user_key};
+use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::node::{SINGLE_GROUP, Start, StartOrder, start_store};
 use ananke_raft::store::{
@@ -22,6 +29,7 @@ use ananke_raft::store::{
     marker_path,
 };
 use ananke_raft::types::{Entry, Payload, ServerId};
+use ananke_raft::{NodeConfig, RaftConfig, run};
 use ananke_storage::{EngineConfig, manifest};
 use bytes::Bytes;
 use support::on_node;
@@ -53,6 +61,11 @@ async fn start(env: &SimEnv, variants: Variants) -> Start<SimEnv> {
     let prefix = KeyPrefix::group(SINGLE_GROUP);
     let order = StartOrder::Correct;
     start_store(env, 1, &config(), variants, &prefix, order).await
+}
+
+/// The value of `k{n}`.
+fn value(n: u64) -> Bytes {
+    Bytes::from(vec![b'a' + (n % 26) as u8; 120])
 }
 
 /// All that the server has acknowledged by its store.
@@ -90,7 +103,7 @@ async fn build(env: &SimEnv) -> Held {
     for index in 1..=ENTRIES {
         let command = Command::Put {
             key: Bytes::from(format!("k{index}")),
-            value: Bytes::from(vec![b'a' + (index % 26) as u8; 120]),
+            value: value(index),
         };
         let entry = Entry {
             term: 3,
@@ -356,4 +369,391 @@ fn a_store_that_never_opens_can_be_given_up_by_hand() {
             assert_eq!(lost.lost_mark.as_deref(), Some("its disk cannot be read"));
         })
     });
+}
+
+fn addr(n: u64) -> SocketAddr {
+    SocketAddr::from(([10, 0, 0, u8::try_from(n).expect("small")], 7000))
+}
+
+/// Starts server `id` of `servers` on the store in [`DIR`], as a program does.
+fn serve(sim: &Sim, node: NodeId, id: u64, servers: &[u64], variants: Variants) {
+    let config = NodeConfig {
+        id: ServerId(id),
+        listen: addr(id),
+        servers: servers.iter().map(|&s| (ServerId(s), addr(s))).collect(),
+        initial_voters: servers.iter().map(|&s| ServerId(s)).collect(),
+        raft: RaftConfig {
+            variants,
+            ..RaftConfig::default()
+        },
+        engine: config(),
+        inbox_capacity: 64,
+    };
+    let env = sim.env(node);
+    env.clone().spawn("raft", async move {
+        let error = run(env, config).await.expect_err("its socket stays open");
+        println!("server {id} ended: {error}");
+    });
+}
+
+/// How the start of a server ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Began {
+    /// It serves its store.
+    Serves,
+    /// It refuses its store and waits for another one.
+    Refuses(String),
+    /// It ended with an error.
+    Ends(String),
+}
+
+/// Runs on until the server on `node`, which was started when the trace was `from` long, says how its
+/// start ended.
+fn began(sim: &mut Sim, node: NodeId, from: usize) -> Began {
+    let mut from = from;
+    for _ in 0..10_000_000 {
+        for record in sim.trace_from(from) {
+            from += 1;
+            if record.node != Some(node) {
+                continue;
+            }
+            match record.event {
+                TraceEvent::RaftRecovered { .. } => return Began::Serves,
+                TraceEvent::RaftRefused { reason, .. } => return Began::Refuses(reason),
+                TraceEvent::RaftServerFailed { reason, .. } => return Began::Ends(reason),
+                _ => {}
+            }
+        }
+        sim.run_steps(1);
+    }
+    panic!("the start does not end");
+}
+
+/// Ends the process on `node`, with a loss of `power` or without.
+fn end(sim: &mut Sim, node: NodeId, power: bool) {
+    if power {
+        sim.crash(node);
+    } else {
+        sim.kill(node);
+    }
+    sim.restart(node);
+}
+
+/// What the servers answer to `commands`, each by its place. A client asks all of `servers` for one
+/// command after the other, again every 50 ms until one of them has done it, for `most` at most.
+fn answers(
+    sim: &mut Sim,
+    clients: NodeId,
+    servers: &'static [u64],
+    commands: Vec<Command>,
+    most: Duration,
+) -> BTreeMap<u64, Outcome> {
+    let answers: Arc<Mutex<BTreeMap<u64, Outcome>>> = Arc::default();
+    let (env, taken, all) = (sim.env(clients), answers.clone(), commands.len());
+    env.clone().spawn("client", async move {
+        let sock = env.net().bind(addr(9)).await.unwrap();
+        for (seq, command) in (0..).zip(commands) {
+            let request = Request {
+                client: 9,
+                seq,
+                command,
+            };
+            'asked: loop {
+                for &server in servers {
+                    sock.send(addr(server), request.encode()).await.unwrap();
+                }
+                let again = env.clock().now() + Duration::from_millis(50);
+                loop {
+                    let recv = std::pin::pin!(sock.recv());
+                    let timer = std::pin::pin!(env.clock().sleep_until(again));
+                    let Either::Left(got) = race(&env, recv, timer).await else {
+                        break;
+                    };
+                    let response = Response::decode(got.unwrap().1).unwrap();
+                    if response.seq != seq {
+                        continue;
+                    }
+                    if let Reply::Outcome(outcome) = response.reply {
+                        taken.lock().unwrap().insert(seq, outcome);
+                        break 'asked;
+                    }
+                }
+            }
+        }
+    });
+    let until = sim.now() + most;
+    while answers.lock().unwrap().len() < all && sim.now() < until {
+        sim.run_for(Duration::from_millis(10));
+    }
+    sim.crash(clients);
+    sim.restart(clients);
+    let answers = answers.lock().unwrap();
+    answers.clone()
+}
+
+/// Writes of `k{n}` for each `n`. Says how many are acknowledged.
+fn put(
+    sim: &mut Sim,
+    clients: NodeId,
+    servers: &'static [u64],
+    all: impl Iterator<Item = u64> + Clone,
+    most: Duration,
+) -> usize {
+    let puts = all.map(|n| Command::Put {
+        key: Bytes::from(format!("k{n}")),
+        value: value(n),
+    });
+    let done = answers(sim, clients, servers, puts.collect(), most);
+    assert!(done.values().all(|outcome| *outcome == Outcome::Done));
+    done.len()
+}
+
+/// Reads of `k{n}` for each `n`. Says how many come back with their value.
+fn get(
+    sim: &mut Sim,
+    clients: NodeId,
+    servers: &'static [u64],
+    all: impl Iterator<Item = u64> + Clone,
+    most: Duration,
+) -> usize {
+    let gets = all.clone().map(|n| Command::Get {
+        key: Bytes::from(format!("k{n}")),
+    });
+    let read = answers(sim, clients, servers, gets.collect(), most);
+    let there = |(place, n): &(u64, u64)| read.get(place) == Some(&Outcome::Value(Some(value(*n))));
+    (0..).zip(all).filter(there).count()
+}
+
+/// What the marker says on the disk of `node`, whatever the machine's memory holds.
+fn says(sim: &Sim, node: NodeId) -> Marker {
+    let bytes = sim.durable_contents(node, &marker_path(Path::new(DIR)));
+    Marker::of(bytes.as_deref())
+}
+
+/// How long a client waits for all its answers, at most.
+const MOST: Duration = Duration::from_secs(20);
+
+/// The same where the only server began so: one that refuses its store has no answer to give.
+fn time(began: &Began) -> Duration {
+    if *began == Began::Serves {
+        MOST
+    } else {
+        MOST / 20
+    }
+}
+
+/// The first test here, on a server whole: [`run`] ends with the disk's error, whichever operation of
+/// its start that was, and says nothing of the store. The next `run` serves all of it. The server as it
+/// was refuses its store then, and at the next start too.
+#[test]
+fn a_server_whose_start_meets_an_error_of_the_disk_ends_and_serves_at_the_next() {
+    let one = |variants: Variants, skip: u64| {
+        let (mut sim, node, _) = machine(30_405);
+        let clients = sim.add_node();
+        let kind = KINDS[skip as usize % KINDS.len()];
+        sim.env(node).fs().refuse_after(skip, kind);
+        let from = sim.trace_len();
+        serve(&sim, node, 1, &[1], variants);
+        let first = began(&mut sim, node, from);
+        let refused = sim.env(node).fs().refused();
+        sim.run_for(Duration::from_millis(100));
+        let marker = says(&sim, node);
+        end(&mut sim, node, skip % 2 == 1);
+        let from = sim.trace_len();
+        serve(&sim, node, 1, &[1], variants);
+        let next = began(&mut sim, node, from);
+        let read = get(&mut sim, clients, &[1], 1..=ENTRIES, time(&next));
+        (refused, first, marker, next, read)
+    };
+    let mut given_up = 0;
+    let mut ended_as_it_was = BTreeSet::new();
+    let mut skip = 0;
+    loop {
+        let (refused, first, marker, next, read) = one(Variants::correct(), skip);
+        assert_eq!((next, read), (Began::Serves, ENTRIES as usize), "{skip}");
+        assert_eq!(marker, Marker::Whole, "operation {skip}: {refused:?}");
+        let Some(what) = refused else {
+            assert_eq!(first, Began::Serves, "a start without a refusal");
+            break;
+        };
+        let Began::Ends(reason) = &first else {
+            panic!("operation {skip}, the {what}: {first:?}");
+        };
+        assert!(reason.contains("the disk refused the"), "{what}: {reason}");
+
+        let as_it_was = Variants::of(&[Variant::FailedOpenIsLoss]);
+        let (same, first, marker, next, read) = one(as_it_was, skip);
+        assert_eq!(same.as_ref(), Some(&what), "the same operation");
+        if matches!(first, Began::Refuses(_)) {
+            assert!(matches!(marker, Marker::Lost(_)), "{what}: {marker:?}");
+            assert!(matches!(next, Began::Refuses(_)), "{what}: {next:?}");
+            assert_eq!(read, 0, "{what}");
+            given_up += 1;
+        } else {
+            assert_eq!((next, read), (Began::Serves, ENTRIES as usize), "{what}");
+            ended_as_it_was.insert(what);
+        }
+        skip += 1;
+    }
+    println!("{skip} operations of a server's start, {given_up} of them cost the server as it was");
+    println!("its store; the others ended its start: {ended_as_it_was:?}");
+    assert!(given_up >= 40, "{given_up} of {skip}");
+}
+
+/// A file that a start reads.
+type Means = fn(&Path) -> bool;
+const READ: [(&str, Means); 5] = [
+    ("the marker", |path| path.ends_with("RAFT-STORE")),
+    ("CURRENT", |path| path.ends_with("CURRENT")),
+    ("the manifest", |path| {
+        let name = path.file_name().expect("a name");
+        name.to_string_lossy().starts_with("MANIFEST-")
+    }),
+    ("a table", |path| path.extension() == Some("sst".as_ref())),
+    ("the log", |path| path.extension() == Some("wal".as_ref())),
+];
+
+/// Three servers acknowledge writes and stop together. At their start the disk of each refuses one read,
+/// each time another file's. Then all three start once more, on disks that refuse nothing.
+struct Group {
+    /// How many writes were acknowledged, and how many of them a client reads at the end.
+    written: usize,
+    read: usize,
+    /// How the start with the refused read ended on each server, how the next one ended, and what the
+    /// marker says then.
+    starts: Vec<(&'static str, Began, Began, Marker)>,
+}
+
+fn three_servers(seed: u64, variants: Variants) -> Group {
+    const ALL: [u64; 3] = [1, 2, 3];
+    const WRITES: u64 = 80;
+    let mut sim = Sim::new(SimConfig::new(seed));
+    let servers = ALL.map(|id| (id, sim.add_node()));
+    let clients = sim.add_node();
+    for (id, node) in servers {
+        serve(&sim, node, id, &ALL, variants);
+    }
+    let written = put(&mut sim, clients, &ALL, 0..WRITES, MOST);
+    for (_, node) in servers {
+        end(&mut sim, node, seed % 2 == 1);
+    }
+    let from = sim.trace_len();
+    let mut starts = Vec::new();
+    for (id, node) in servers {
+        let (file, means) = READ[(seed + id) as usize % READ.len()];
+        sim.env(node).fs().refuse_next(Refused::Read, means);
+        serve(&sim, node, id, &ALL, variants);
+        starts.push(file);
+    }
+    let first = servers.map(|(_, node)| began(&mut sim, node, from));
+    sim.run_for(Duration::from_millis(100));
+    for (_, node) in servers {
+        assert!(!sim.env(node).fs().refusal_is_due(), "seed {seed}");
+        end(&mut sim, node, false);
+    }
+    let from = sim.trace_len();
+    for (id, node) in servers {
+        serve(&sim, node, id, &ALL, variants);
+    }
+    let next = servers.map(|(_, node)| began(&mut sim, node, from));
+    let read = get(&mut sim, clients, &ALL, 0..WRITES, MOST);
+    let marks = servers.map(|(_, node)| says(&sim, node));
+    let starts = starts.into_iter().zip(first).zip(next).zip(marks);
+    Group {
+        written,
+        read,
+        starts: starts
+            .map(|(((file, first), next), mark)| (file, first, next, mark))
+            .collect(),
+    }
+}
+
+/// What it cost: three servers whose starts meet one refused read each, as after a loss of power of all
+/// three or under a limit that is too low. As they were each gives up its store, so nobody has a copy to
+/// give, and every write that was acknowledged is gone. The right ones have them all.
+#[test]
+fn three_servers_that_each_may_not_read_one_file_once_have_all_that_they_acknowledged() {
+    for seed in 0..20 {
+        let right = three_servers(seed, Variants::correct());
+        assert_eq!((right.written, right.read), (80, 80), "seed {seed}");
+        for (file, first, next, mark) in right.starts {
+            let Began::Ends(reason) = &first else {
+                panic!("seed {seed}, {file}: {first:?}");
+            };
+            assert!(reason.contains("the disk refused the read"), "{reason}");
+            assert_eq!((next, mark), (Began::Serves, Marker::Whole), "seed {seed}");
+        }
+        let as_it_was = three_servers(seed, Variants::of(&[Variant::FailedOpenIsLoss]));
+        println!(
+            "seed {seed}, as it was: {} written, {} there at the end; {:?}",
+            as_it_was.written, as_it_was.read, as_it_was.starts
+        );
+        assert_eq!((as_it_was.written, as_it_was.read), (80, 0), "seed {seed}");
+        for (file, first, next, mark) in as_it_was.starts {
+            assert!(matches!(first, Began::Refuses(_)), "{file}: {first:?}");
+            assert!(matches!(next, Began::Refuses(_)), "{file}: {next:?}");
+            assert!(matches!(mark, Marker::Lost(_)), "{file}: {mark:?}");
+        }
+    }
+}
+
+/// The first start of all, in an empty directory. Whatever the disk refuses it, the next one begins
+/// anew, and a loss of power later on takes nothing. The marker is the last that a first start writes, in
+/// place: one that is cut short reads as a lost store's. The server as it was leaves it so.
+#[test]
+fn a_first_start_that_meets_an_error_of_the_disk_leaves_no_store_that_counts_as_lost() {
+    let one = |variants: Variants, skip: u64, power: bool| {
+        let mut sim = Sim::new(SimConfig::new(30_406));
+        let (node, clients) = (sim.add_node(), sim.add_node());
+        let kind = KINDS[skip as usize % KINDS.len()];
+        sim.env(node).fs().refuse_after(skip, kind);
+        let from = sim.trace_len();
+        serve(&sim, node, 1, &[1], variants);
+        let first = began(&mut sim, node, from);
+        let refused = sim.env(node).fs().refused();
+        sim.run_for(Duration::from_millis(100));
+        end(&mut sim, node, power);
+        let from = sim.trace_len();
+        serve(&sim, node, 1, &[1], variants);
+        let next = began(&mut sim, node, from);
+        let written = put(&mut sim, clients, &[1], 0..5, time(&next));
+        end(&mut sim, node, true);
+        let from = sim.trace_len();
+        serve(&sim, node, 1, &[1], variants);
+        let last = began(&mut sim, node, from);
+        let read = get(&mut sim, clients, &[1], 0..5, time(&last));
+        (refused, first, next, written, last, read)
+    };
+    for power in [false, true] {
+        let mut lost_as_it_was = BTreeMap::new();
+        let mut skip = 0;
+        loop {
+            let (refused, first, next, written, last, read) = one(Variants::correct(), skip, power);
+            let at = format!("power {power}, operation {skip}, {refused:?}: {first:?}");
+            assert_eq!((next, written), (Began::Serves, 5), "{at}");
+            assert_eq!((last, read), (Began::Serves, 5), "{at}");
+            let Some(what) = refused else {
+                assert_eq!(first, Began::Serves, "a start without a refusal");
+                break;
+            };
+            assert!(matches!(&first, Began::Ends(_)), "{at}");
+
+            let as_it_was = Variants::of(&[Variant::FailedOpenIsLoss]);
+            let (same, first, next, written, last, read) = one(as_it_was, skip, power);
+            assert_eq!(same.as_ref(), Some(&what), "the same operation");
+            if (written, read) != (5, 5) {
+                lost_as_it_was.insert(what, (first, next, written, last, read));
+            }
+            skip += 1;
+        }
+        println!("power {power}: {skip} operations of a first start; as it was:");
+        for (what, course) in &lost_as_it_was {
+            println!("  the {what}: {course:?}");
+        }
+        // Where only the marker is at stake, for the start had ended with the error as it was too.
+        let marker =
+            |what: &str| lost_as_it_was.contains_key(&format!("{what} of {DIR}/RAFT-STORE"));
+        assert!(marker("write"), "power {power}");
+        assert!(marker("sync"), "power {power}");
+    }
 }

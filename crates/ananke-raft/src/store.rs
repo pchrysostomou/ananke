@@ -76,7 +76,7 @@ use ananke_storage::manifest;
 use ananke_storage::{Engine, EngineConfig, EngineRecovery, Snapshot, WriteBatch};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::core::Persist;
+use crate::core::{Persist, Variant, Variants};
 use crate::format::{self, FormatChecked};
 use crate::message::{get_payload, put_payload};
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
@@ -689,10 +689,34 @@ pub async fn refuse_lost_store<E: Environment>(env: &E, engine_dir: &Path) -> io
 /// The filesystem's.
 // D-041: the crash-safe adoption and the store identity marker.
 pub async fn mark_store<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<()> {
-    if marker(env, engine_dir).await? == Marker::Whole {
+    mark_store_under(env, engine_dir, Variants::correct()).await
+}
+
+/// [`mark_store`] under `variants`: [`Variant::FailedOpenIsLoss`] leaves the marker as a write that
+/// failed has left it.
+// D-304: what a start that failed has written does not make the next one lose the store.
+pub(crate) async fn mark_store_under<E: Environment>(
+    env: &E,
+    engine_dir: &Path,
+    variants: Variants,
+) -> io::Result<()> {
+    let before = marker(env, engine_dir).await?;
+    if before == Marker::Whole {
         return Ok(());
     }
-    write_marker(env, engine_dir, Bytes::from_static(MARKER_WHOLE)).await
+    let marked = write_marker(env, engine_dir, Bytes::from_static(MARKER_WHOLE)).await;
+    // A marker that is cut short says of its store that it is lost. This directory had none when the
+    // call began, so it is to have none again: the next start then finds what this one found, and
+    // marks it anew. A mark that was there stays, whatever has become of it, since it can be one of
+    // a loss. If the file cannot be removed either, the store counts as lost.
+    if marked.is_err()
+        && before == Marker::Absent
+        && !variants.contains(Variant::FailedOpenIsLoss)
+        && env.fs().remove_file(&marker_path(engine_dir)).await.is_ok()
+    {
+        let _ = env.fs().sync_dir(engine_dir).await;
+    }
+    marked
 }
 
 /// Records in `engine_dir`'s marker that this store lost state, with `reason`,

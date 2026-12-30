@@ -383,8 +383,9 @@ pub enum Variant {
     ReplacedEngineWorksOn,
     /// A start takes its store for lost at every error of its open, also where the disk or the process
     /// only did not do one operation at that moment: the servers before D-304 (#467). The store is
-    /// marked lost for good, and the server waits for a copy from the others. That is the business
-    /// of the start (`node.rs`), which both servers make, and the core ignores it.
+    /// marked lost for good, and the server waits for a copy from the others. A first start that could
+    /// not write its marker to the end leaves it so, and the next one takes that for a loss too. That
+    /// is the business of the start (`node.rs`), which both servers make, and the core ignores it.
     // D-304: an error of the disk is no damage.
     FailedOpenIsLoss,
 }

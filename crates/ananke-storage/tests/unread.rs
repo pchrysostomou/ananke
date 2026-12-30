@@ -2,7 +2,9 @@
 //! ananke#467). The open ends with the disk's error, and the next one has every key.
 //!
 //! `UnreadTableIsDropped` is the engine as it was. It takes a table that it could not read once for a
-//! damaged one, opens without it, and the next flush makes that last.
+//! damaged one and opens without it. The next flush makes that last, and the open after that says
+//! nothing. Where `CURRENT` is damaged and an older manifest may take its place, it goes back behind
+//! the whole one that lists the table, removes that one's files, and never opens again.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -89,8 +91,16 @@ fn machine(torn: bool) -> (Sim, NodeId) {
     (sim, node)
 }
 
-/// What an open says: how many keys are missing, and whether it said that it lost writes.
-type Opened = Result<(usize, bool), String>;
+/// How an open ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ended {
+    /// It opened. So many keys are missing, and it says or does not say that it lost writes.
+    Opened { missing: usize, says: bool },
+    /// It ended with an error that the engine takes for damage.
+    Damaged(String),
+    /// It ended with another error.
+    Failed(String),
+}
 
 /// One open, with the operation behind `skip` others refused; then more writes and a flush. Says which
 /// operation that was.
@@ -99,7 +109,7 @@ fn one_open(
     node: NodeId,
     variant: Variant,
     refuse: Option<(u64, io::ErrorKind)>,
-) -> (Option<String>, Opened) {
+) -> (Option<String>, Ended) {
     let ended = on_node(sim, node, move |env| async move {
         if let Some((skip, kind)) = refuse {
             env.fs().refuse_after(skip, kind);
@@ -108,10 +118,10 @@ fn one_open(
         let refused = env.fs().refused();
         let (engine, recovery) = match opened {
             Ok(opened) => opened,
-            Err(error) => {
-                assert!(!is_damage(&error), "the disk's error is no damage: {error}");
-                return (refused, Err(error.to_string()));
+            Err(error) if is_damage(&error) => {
+                return (refused, Ended::Damaged(error.to_string()));
             }
+            Err(error) => return (refused, Ended::Failed(error.to_string())),
         };
         let mut missing = 0;
         for n in 0..KEYS {
@@ -124,7 +134,8 @@ fn one_open(
                 .unwrap();
         }
         env.clock().sleep(Duration::from_secs(1)).await;
-        (refused, Ok((missing, recovery.lost_writes())))
+        let says = recovery.lost_writes();
+        (refused, Ended::Opened { missing, says })
     });
     sim.kill(node);
     sim.restart(node);
@@ -136,47 +147,74 @@ fn one_open(
 fn an_operation_that_the_disk_refuses_costs_the_open_and_no_key() {
     for torn in [false, true] {
         let mut refused = BTreeSet::new();
+        // What the engine as it was has done to the store for good, at which operations.
         let (mut silent, mut said) = (BTreeSet::new(), BTreeSet::new());
+        let mut shut = BTreeSet::new();
         let mut skip = 0;
         loop {
             let refuse = Some((skip, KINDS[skip as usize % KINDS.len()]));
             let (mut sim, node) = machine(torn);
             let (what, ended) = one_open(&mut sim, node, Variant::Correct, refuse);
             let Some(what) = what else {
-                assert_eq!(ended, Ok((0, torn)), "an open without a refusal");
+                let whole = Ended::Opened {
+                    missing: 0,
+                    says: torn,
+                };
+                assert_eq!(ended, whole, "an open without a refusal");
                 break;
             };
-            let reason = ended.expect_err("the open ends with the disk's error");
+            let Ended::Failed(reason) = &ended else {
+                panic!("torn {torn}, the {what}: {ended:?}");
+            };
             assert!(reason.contains("the disk refused the"), "{what}: {reason}");
             let (_, next) = one_open(&mut sim, node, Variant::Correct, None);
-            let (missing, _) = next.expect("the next open");
-            assert_eq!(missing, 0, "torn {torn}, after the {what}");
+            assert!(
+                matches!(next, Ended::Opened { missing: 0, .. }),
+                "torn {torn}, after the {what}: {next:?}"
+            );
 
             // The engine as it was, at the same operation of the same store.
             let as_it_was = Variant::UnreadTableIsDropped;
             let (mut sim, node) = machine(torn);
             let (same, first) = one_open(&mut sim, node, as_it_was, refuse);
             assert_eq!(same.as_ref(), Some(&what), "the same operation");
-            let (_, next) = one_open(&mut sim, node, as_it_was, None);
-            let (missing, says) = next.expect("the next open");
-            if missing > 0 {
-                assert!(first.is_ok(), "{what}: the open that lost them had gone on");
-                let kind = if says { &mut said } else { &mut silent };
-                kind.insert(format!("{what}: {missing} keys"));
+            for time in ["next", "one after that"] {
+                match one_open(&mut sim, node, as_it_was, None).1 {
+                    Ended::Opened { missing: 0, .. } => {}
+                    Ended::Opened { missing, says } => {
+                        // The open that dropped the table is the only one that says so.
+                        assert!(
+                            matches!(first, Ended::Opened { says: true, .. }),
+                            "{what}: {first:?}"
+                        );
+                        let kind = if says { &mut said } else { &mut silent };
+                        kind.insert(format!("{what}: {missing} keys, says the {time}"));
+                    }
+                    Ended::Damaged(reason) => {
+                        shut.insert(format!("{what}: {reason}, says the {time}"));
+                    }
+                    Ended::Failed(reason) => panic!("{what}, the {time}: {reason}"),
+                }
             }
             refused.insert(what);
             skip += 1;
         }
         println!("torn {torn}: {skip} operations of an open, each refused once");
-        println!("keys gone for good as it was, and the next open says nothing: {silent:#?}");
-        println!("keys gone for good as it was, and the next open says so: {said:#?}");
-        let tables = refused
-            .iter()
-            .filter(|what| what.starts_with("read of ") && what.ends_with(".sst"));
-        assert!(tables.count() >= 3, "{refused:?}");
-        assert!(
-            !silent.is_empty(),
-            "the engine as it was loses keys without a word"
-        );
+        println!("as it was, keys gone for good and nothing says so: {silent:#?}");
+        println!("as it was, keys gone for good and an open says so: {said:#?}");
+        println!("as it was, the store never opens again: {shut:#?}");
+        let of_tables = |what: &str| {
+            let mut files = BTreeSet::new();
+            files.extend(refused.iter().filter_map(|refused| {
+                let path = refused.strip_prefix(what)?;
+                path.ends_with(".sst").then_some(path)
+            }));
+            files.len()
+        };
+        let tables = of_tables("read of ");
+        assert!(tables >= 3, "{refused:?}");
+        // Whichever table it could not ask or read, and whether an older manifest took over or not.
+        let harmed = if torn { &shut } else { &silent };
+        assert_eq!(harmed.len(), 2 * (tables + of_tables("size of ")));
     }
 }
