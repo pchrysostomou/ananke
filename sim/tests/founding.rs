@@ -44,6 +44,11 @@ fn three_nodes_found_one_cluster_whatever_is_lost_or_late() {
         let orders: usize = right(Shape::Three, mishap).iter().map(|r| r.orders).sum();
         println!("{mishap:?}: {orders} orders taken");
     }
+    // Two disks have the list of a member that is gone, and nobody but its person knows of it. So they found
+    // nothing before that person has given it up.
+    let lost = right(Shape::Three, Mishap::MemberLost);
+    let gave_up = lost.iter().filter(|r| r.gave_up() == Some(true)).count();
+    assert_eq!(gave_up, lost.len(), "a cluster without a person's word");
 }
 
 #[test]

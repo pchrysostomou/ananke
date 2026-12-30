@@ -3,8 +3,9 @@
 //! some moment, and with more than one machine for a number of the three.
 //!
 //! A *person* types `init` at a first node and reads what it is told. It types again only
-//! where the node there is blank, or where a disk was lost or a file corrected and nothing comes of it. It
-//! gives a founding up only where the disk that drew it was lost, but in [`Mishap::WrongWord`].
+//! where the node there is blank, or where a disk was lost or a file corrected and nothing comes of it.
+//! Whoever puts a new disk into a first node types it there as well, also where the command before has ended.
+//! It gives a founding up only where the disk that drew it was lost, but in [`Mishap::WrongWord`].
 //!
 //! What each run has to show ([`Report::check`]):
 //! - No disk leaves a cluster that has a member and names this disk in its list, unless a person has given
@@ -19,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,6 +69,8 @@ pub enum Mishap {
     Crash,
     /// It comes back with an empty disk.
     DiskLost,
+    /// The same at the first member, once its person has heard that it is one and before another node has.
+    MemberLost,
     /// The same, and each person gives up whatever founding a node names, also one whose first node lives.
     WrongWord,
     /// Node 1 loses its power directly behind the write of the list.
@@ -86,7 +90,10 @@ pub enum Mishap {
 
 impl Mishap {
     fn loses_a_disk(self) -> bool {
-        matches!(self, Mishap::DiskLost | Mishap::WrongWord)
+        matches!(
+            self,
+            Mishap::DiskLost | Mishap::MemberLost | Mishap::WrongWord
+        )
     }
 
     /// Whether a person has a reason to type `init` again.
@@ -400,7 +407,9 @@ async fn person<E: Environment>(
 ) {
     let again = mishap.needs_another_order();
     let gives_up = |cluster: &u64| match mishap {
-        Mishap::DiskLost => gone.lock().expect("no person panics").contains(cluster),
+        Mishap::DiskLost | Mishap::MemberLost => {
+            gone.lock().expect("no person panics").contains(cluster)
+        }
         _ => mishap == Mishap::WrongWord,
     };
     let Ok(sock) = env.net().bind(from).await else {
@@ -463,6 +472,21 @@ async fn person<E: Environment>(
     }
 }
 
+/// A command that somebody has typed.
+#[derive(Default)]
+struct Typed {
+    /// The last word that it was told.
+    last: Arc<Mutex<Option<Told>>>,
+    /// Whether it has ended.
+    over: Arc<AtomicBool>,
+}
+
+impl Typed {
+    fn is_over(&self) -> bool {
+        self.over.load(Ordering::Relaxed)
+    }
+}
+
 /// The founding of `seed` with `rules` in every node.
 #[must_use]
 pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
@@ -490,13 +514,17 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
     let mut told = Vec::new();
     let gone = Gone::default();
     let types = |sim: &Sim, to: SocketAddr, from: u8| {
-        let last = Arc::new(Mutex::new(None));
+        let typed = Typed::default();
         let env = sim.env(people);
         let from = SocketAddr::from(([10, 0, 9, from], 7000));
         let knows = (mishap, gone.clone());
-        let person = person(env.clone(), from, to, knows, last.clone());
-        env.spawn("person", person);
-        last
+        let person = person(env.clone(), from, to, knows, typed.last.clone());
+        let over = typed.over.clone();
+        env.spawn("person", async move {
+            person.await;
+            over.store(true, Ordering::Relaxed);
+        });
+        typed
     };
     for (at, machine) in machines.iter().enumerate() {
         if machine.config.id == ServerId(1) {
@@ -514,15 +542,27 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
     let mut old = BTreeSet::new();
     let since = sim.now();
     match (mishap, mishap.behind(seed)) {
-        (Mishap::AfterTheList | Mishap::AfterMember, _) => {
+        (Mishap::AfterTheList | Mishap::AfterMember | Mishap::MemberLost, _) => {
             let it = |at: usize, record: &TraceRecord| match &record.event {
                 TraceEvent::NodeWritten { state, known, .. } => match mishap {
-                    Mishap::AfterMember => *state == "member",
+                    Mishap::AfterMember | Mishap::MemberLost => *state == "member",
                     _ => *state == "init" && known.len() == 3 && at == 0,
                 },
                 _ => false,
             };
             which = until(&mut sim, &machines, it).unwrap_or(which);
+            if mishap == Mishap::MemberLost {
+                let member = machines[which].node;
+                let others = machines.iter().map(|m| m.node);
+                let others: Vec<NodeId> = others.filter(|node| *node != member).collect();
+                sim.partition(&[member], &others);
+                let written = sim.now();
+                while !told[0].1.is_over()
+                    && sim.now().duration_since(written) < Duration::from_secs(LONGEST)
+                {
+                    sim.run_for(Duration::from_millis(50));
+                }
+            }
         }
         (_, Some(writes)) => {
             which = behind(&mut sim, &machines, writes, within).unwrap_or(which);
@@ -577,7 +617,18 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
                 }
             }
             sim.run_for(down);
+            if mishap == Mishap::MemberLost {
+                sim.heal();
+            }
             start(&sim, &machines[which], rules);
+            let to = &machines[which].config;
+            let mut before = told.iter().filter(|(at, _)| *at == which);
+            if mishap.loses_a_disk()
+                && to.id == ServerId(1)
+                && before.all(|(_, typed)| typed.is_over())
+            {
+                told.push((which, types(&sim, to.listen, 100)));
+            }
         }
     }
     let lost_at = sim.now();
@@ -602,8 +653,8 @@ pub fn run(seed: u64, shape: Shape, mishap: Mishap, rules: Variant) -> Report {
         let fresh = sim.trace_from(seen);
         seen += fresh.len();
         reads(report, &fresh, &machines, (which, lost_at));
-        let word = |(at, told): &(usize, Arc<Mutex<Option<Told>>>)| {
-            (*at, told.lock().expect("no person panics").clone())
+        let word = |(at, typed): &(usize, Typed)| {
+            (*at, typed.last.lock().expect("no person panics").clone())
         };
         report.told = told.iter().map(word).collect();
     };
