@@ -54552,9 +54552,11 @@ the three disks have to agree on it once, whatever is lost, late or doubled, how
   put back, two machines for a number beside a corrected file or a lost disk, and right words (run 52807715580).
 - *Over the wire* (`sim/founding.rs`), with a tenth of the packets lost, a tenth doubled and each up to 1.5 s late: a
   second `init`, a crash, one behind each of the twelve writes, a lost disk, a corrected `[cluster]`, corrected numbers,
-  and a second machine as node 1, or as node 1 and as node 2. Green on every seed, also at 1,000 (run 52828834584).
-- *A first member loses its disk before the others hear of it.* All waited so on seed 2021 of the night (run
-  52817190535): the scenario's person typed nothing at the new disk. Now they do, on each seed of a mishap of its own.
+  and a second machine as node 1, or as node 1 and as node 2. Green on every seed, also at 1,000 (run 52833251897).
+- *The night was red on nine seeds of two rows* (run 52817190535). The first of each was the scenario's fault. On 2021
+  the first member lost its disk before the others had heard of it, and nobody typed at the new one. Now a person does,
+  on each seed of a mishap of its own. On 1875 a run ended at a late `Founds`. Now the next word has ten seconds to
+  come.
 - *Broken nodes.* On 200 seeds, `ListAlone` and `MemberFirst` are caught on all, `LeavesWithTheList` on 81 and
   `MemberBeforeAllHaveTheList` on 20. Planted faults are red (runs 52765882382, 52772148251, 52806003240, 52810780910).
 - *An empty disk* at one of the three and at a fourth node, while the cluster runs (`sim/disks.rs`, run 52805981468).
@@ -54565,9 +54567,8 @@ the three disks have to agree on it once, whatever is lost, late or doubled, how
 
 **Not shown, and not so.**
 - *A wrong word.* `--give-up` says that the disk of a first node is gone for good. If that node lives, the others leave
-  it, but for its members (SHARD.md §2, #502). With one number doubled, on 176 of 1,000 seeds, there were no two
-  clusters with two living members each. With two doubled the rules allow it, though 130 seeds did not show it (run
-  52782715642).
+  it, but for its members (SHARD.md §2, #502). With one number doubled, on 176 of 1,000 seeds, no two clusters had two
+  living members each. With two doubled the rules allow it, and 130 seeds did not show it (run 52782715642).
 - *Two rare states have no way on by an order.* Two disks hold the lists of two foundings of other first nodes, and an
   order gives up one. Or a node became a member after its answer to the order (7 and 6 worlds of run 52807715580). Such
   a cluster can have served, so a person looks at its other nodes first, as SHARD.md §2 says.
