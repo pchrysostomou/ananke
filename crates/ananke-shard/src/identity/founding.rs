@@ -21,7 +21,8 @@
 //!
 //! A `NODE` that is another node's, or of another `[cluster]` than the file has, waits for a new founding,
 //! and until then its node writes nothing. Without a list it is as good as blank to the others, so once
-//! the files are right an order is taken. With the list and a whole engine it is held like any other.
+//! the files are right an order is taken. With the list and a whole engine it is held like any other, also
+//! where the file names another three by now: the list on the disk says which three it is of.
 //!
 //! What an answer says stays true, so a late or a doubled one does no harm. It counts only for the
 //! question that is open.

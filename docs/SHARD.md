@@ -246,16 +246,17 @@ down, the *list*, makes its engine, and waits until both others have said that t
 a whole engine. Only then is it a member, and the others become members by a member's word. Until then no
 node votes, holds a range or answers a client, and each second first says for whom it waits. A crash of any
 of them delays that and changes nothing. After a lost disk, and once a wrong file is corrected, `init` is
-typed again. The three files need the same `[cluster]` for it.
+typed again. The three files need the same `[cluster]` for it. A disk that has the list stays with the three
+of that list, whatever its file names later.
 
 `--give-up C` with an `init` says that the first node of the founding C is gone *for good*: its disk is
-lost, and no machine will start with it again. First asks for that word where one of the others has the list
-of C from another first node. **Look for that other machine before you say it, and stop the one that is
-wrong.** If it lives, the word is wrong. No member leaves C by it, but a node that has the list and is no
-member yet goes to the new founding. C can then be left with two of its three nodes, and once one of these
-loses its disk, the data of C has no majority any more and an empty cluster stands beside it. And if two
-machines run as node 1 and two as node 2, by copied files with wrong addresses, such a word can make two
-clusters that both serve, each with its own data.
+lost, and no machine will start with it again. First asks for that word where its own disk, or that of one
+of the others, has the list of C from another first node. **Look for that other machine before you say it,
+and stop the one that is wrong.** If it lives, the word is wrong. No member leaves C by it, but a node
+that has the list and is no member yet goes to the new founding. C can then be left with two of its three
+nodes, and once one of these loses its disk, the data of C has no majority any more and an empty cluster
+stands beside it. And if two machines run as node 1 and two as node 2, by copied files with wrong
+addresses, such a word can make two clusters that both serve, each with its own data.
 
 **A node that joins.** It starts with no ranges and knows range 0's addresses. It is
 added by an operator's `AddNode`, a write to range 0 (Q8); the rebalancer then moves

@@ -67,7 +67,10 @@ struct Scene {
     swaps: &'static [(usize, usize)],
     /// Whether a person corrects `[cluster]`, in one file after another.
     corrects: bool,
-    /// Which three it names then. A machine of none of the first three nodes has it from the start.
+    /// The three that the files name at first.
+    three: [u64; 3],
+    /// Which three `[cluster]` names once it is corrected. A machine for none of the first three has that
+    /// file from the start.
     other: [u64; 3],
     variant: Variant,
     /// Whether an order can give up any cluster whose list somebody has, also one whose first node
@@ -127,12 +130,14 @@ fn plain(mut node: NodeFile) -> NodeFile {
     node
 }
 
-const THREE: [u64; 3] = [1, 2, 3];
-
 impl Scene {
     /// The three that the `[cluster]` of `machine` names.
     fn three(&self, machine: &Machine) -> [u64; 3] {
-        if machine.is.1 == 1 { THREE } else { self.other }
+        if machine.is.1 == 1 {
+            self.three
+        } else {
+            self.other
+        }
     }
 
     /// Whether `machine` is the first of them.
@@ -144,7 +149,7 @@ impl Scene {
 impl World {
     fn new(scene: &Scene) -> Self {
         let blank = |node: &u64| Machine {
-            is: (*node, if THREE.contains(node) { 1 } else { 2 }),
+            is: (*node, if scene.three.contains(node) { 1 } else { 2 }),
             ..BLANK
         };
         let mut world = Self {
@@ -379,10 +384,12 @@ impl World {
         worlds
     }
 
-    /// Whether the files are such that a founding has to end: all have one `[cluster]`, and where a
-    /// cluster has a member, each disk is the one of its machine's node.
-    fn settled(&self) -> bool {
-        let one = |m: &Machine| m.is.1 == self.machines[0].is.1;
+    /// Whether the files are such that a founding has to end: those of its three have one `[cluster]`, and
+    /// where a cluster has a member, each disk is the one of its machine's node.
+    fn settled(&self, scene: &Scene) -> bool {
+        let three = |m: &&Machine| scene.other.contains(&m.is.0);
+        let of = self.machines.iter().find(three).map(|m| m.is.1);
+        let one = |m: &Machine| !three(&m) || Some(m.is.1) == of;
         let fits = |m: &Machine| (m.disk.iter()).all(|node| (node.node, node.founding) == m.is);
         let member = |m: &Machine| (m.disk.iter()).any(|n| n.standing == Standing::Member);
         let founded = self.machines.iter().any(member);
@@ -543,7 +550,7 @@ fn explore(scene: Scene, help: Option<Help>) -> Seen {
                 .any(|m| m.is.0 == 1 && m.disk.as_ref().is_some_and(|n| n.peers.len() == 3));
             if let Some(help) = help
                 && (listed || help != Help::Nobody)
-                && world.settled()
+                && world.settled(&scene)
                 && disks.insert(format!("{there:?}"))
                 && !world.has_a_way_on(&scene, help)
             {
@@ -566,7 +573,8 @@ fn scene(nodes: &'static [u64], orders: u8, draws: u64, wipes: u8, variant: Vari
         wipes,
         swaps: &[],
         corrects: false,
-        other: THREE,
+        three: [1, 2, 3],
+        other: [1, 2, 3],
         variant,
         gives_up: false,
         old: true,
@@ -622,48 +630,107 @@ fn every_founding_has_a_way_on() {
     }
 }
 
-/// A person corrects `[cluster]` in one file after another, or gives two machines each other's number. No
-/// node writes on the disk of another one, and no cluster with a member loses a disk. As long as there is
-/// no member, one more order founds a cluster. Where the number of the first node went to another disk, that
-/// order may have to give a cluster up.
+/// What changes in the files of a scene, and the least number of its worlds.
+struct Changes {
+    nodes: &'static [u64],
+    orders: u8,
+    wipes: u8,
+    corrects: bool,
+    swaps: &'static [(usize, usize)],
+    spare: Option<usize>,
+    help: Option<Help>,
+    least: usize,
+}
+
+/// No node writes on the disk of another one, and no cluster with a member loses a disk, but for one that
+/// is lost. As long as there is no member, one more order founds a cluster, which may have to give one up.
+fn no_member_moves(changes: &[Changes]) {
+    for of in changes {
+        let scene = Scene {
+            spare: of.spare,
+            corrects: of.corrects,
+            swaps: of.swaps,
+            ..scene(of.nodes, of.orders, 2, of.wipes, Variant::Correct)
+        };
+        let seen = explore(scene, of.help);
+        let (nodes, orders, wipes) = (of.nodes, of.orders, of.wipes);
+        println!("{nodes:?}, {orders} orders, {wipes} disks lost: {seen:?}");
+        let wrong = (seen.fault, seen.left, seen.stuck);
+        assert_eq!(wrong, (None, 0, 0), "{seen:?}");
+        assert!(seen.worlds > of.least, "{seen:?}");
+    }
+}
+
+/// A person corrects `[cluster]` in one file after another.
 #[test]
-fn a_changed_file_moves_no_member_and_stops_no_founding() {
-    let any = &[(0, 1), (0, 2), (1, 2)][..];
-    let three = &[1, 2, 3][..];
-    // The last is that of a disk of node 2 in a second machine for node 1. There the first machine for it
-    // can found its cluster meanwhile.
-    for (nodes, orders, corrects, swaps, spare, help, least) in [
-        (three, 2, true, &[][..], None, Some(Help::Init), 48_000),
-        (three, 1, false, any, None, Some(Help::GiveUp), 7_800),
-        (&[1, 1, 2, 3], 1, false, &[(1, 2)], Some(1), None, 63_000),
+fn a_corrected_file_moves_no_member_and_stops_no_founding() {
+    let of = |orders, wipes, help, least| Changes {
+        nodes: &[1, 2, 3],
+        orders,
+        wipes,
+        corrects: true,
+        swaps: &[],
+        spare: None,
+        help: Some(help),
+        least,
+    };
+    no_member_moves(&[of(2, 0, Help::Init, 48_000), of(1, 1, Help::GiveUp, 24_000)]);
+}
+
+const ANY: &[(usize, usize)] = &[(0, 1), (0, 2), (1, 2)];
+
+/// A person gives two machines each other's number, while a disk is lost, or while `[cluster]` is corrected.
+#[test]
+fn two_exchanged_files_move_no_member_and_stop_no_founding() {
+    let of = |wipes, corrects, least| Changes {
+        nodes: &[1, 2, 3],
+        orders: 1,
+        wipes,
+        corrects,
+        swaps: ANY,
+        spare: None,
+        help: Some(Help::GiveUp),
+        least,
+    };
+    no_member_moves(&[of(1, false, 69_000), of(0, true, 174_000)]);
+}
+
+/// The disk of node 2 comes into a second machine for node 1. The first machine for it can found its
+/// cluster meanwhile.
+#[test]
+fn a_disk_in_a_second_machine_moves_no_member() {
+    no_member_moves(&[Changes {
+        nodes: &[1, 1, 2, 3],
+        orders: 1,
+        wipes: 0,
+        corrects: false,
+        swaps: &[(1, 2)],
+        spare: Some(1),
+        help: None,
+        least: 63_000,
+    }]);
+}
+
+/// The `[cluster]` that a person writes names another three. A disk with the list of the older cluster stays
+/// there, whether it is that of the new first node or of one of the others.
+#[test]
+fn another_three_take_no_disk_from_a_cluster_that_has_a_member() {
+    for (three, other, wipes, least) in [
+        ([1, 2, 3], [2, 3, 4], 1, 118_000),
+        ([2, 3, 4], [1, 3, 4], 0, 10_000),
     ] {
         let scene = Scene {
-            spare,
-            corrects,
-            swaps,
-            ..scene(nodes, orders, 2, 0, Variant::Correct)
+            corrects: true,
+            three,
+            other,
+            ..scene(&[1, 2, 3, 4], 1, 2, wipes, Variant::Correct)
         };
-        let seen = explore(scene, help);
-        println!("{nodes:?}, [cluster] corrected {corrects}, exchanged {swaps:?}: {seen:?}");
+        let seen = explore(scene, Some(Help::GiveUp));
+        println!("{other:?} in place of {three:?}, {wipes} disks lost: {seen:?}");
         let wrong = (seen.fault, seen.left, seen.stuck);
         assert_eq!(wrong, (None, 0, 0), "{seen:?}");
         assert!(seen.worlds > least, "{seen:?}");
     }
-}
-
-/// The `[cluster]` that a person writes names another three: nodes 2 and 3 are to found one with node 4.
-/// Where one of them has the list of the older cluster, it stays there.
-#[test]
-fn another_three_take_no_disk_from_a_cluster_that_has_a_member() {
-    let scene = Scene {
-        corrects: true,
-        other: [2, 3, 4],
-        ..scene(&[1, 2, 3, 4], 1, 2, 0, Variant::Correct)
-    };
-    let seen = explore(scene, None);
-    println!("another three: {seen:?}");
-    assert_eq!((seen.fault, seen.left), (None, 0));
-    assert!(seen.worlds > 10_000, "{seen:?}");
 }
 
 /// Once the first node has written the list, the founding ends without another word, whatever process
