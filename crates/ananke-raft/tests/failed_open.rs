@@ -542,6 +542,25 @@ fn time(began: &Began) -> Duration {
     }
 }
 
+/// Whether the start `first` went on though the disk had refused it `what`. The sweep of old checkpoint
+/// versions alone does so. It is the last of a start, and where it fails it leaves them for the next
+/// sweep (D-043): it lists the directory and reads the store's record of its snapshot. `so_far` has what
+/// it was refused before.
+fn sweep_only(first: &Began, what: &str, so_far: &mut Vec<String>) -> bool {
+    if *first != Began::Serves {
+        assert!(so_far.is_empty(), "{first:?}: {so_far:?}, then the {what}");
+        return false;
+    }
+    let sweeps = if so_far.is_empty() {
+        what == format!("listing of {DIR}")
+    } else {
+        what.starts_with("read of") && what.ends_with(".sst")
+    };
+    assert!(sweeps, "the start went on after the {what}: {so_far:?}");
+    so_far.push(what.to_owned());
+    true
+}
+
 /// The first test here, on a server whole: [`run`] ends with the disk's error, whichever operation of
 /// its start that was, and says nothing of the store. The next `run` serves all of it. The server as it
 /// was refuses its store then, and at the next start too.
@@ -567,6 +586,7 @@ fn a_server_whose_start_meets_an_error_of_the_disk_ends_and_serves_at_the_next()
     };
     let mut given_up = 0;
     let mut ended_as_it_was = BTreeSet::new();
+    let mut swept = Vec::new();
     let mut skip = 0;
     loop {
         let (refused, first, marker, next, read) = one(Variants::correct(), skip);
@@ -576,6 +596,10 @@ fn a_server_whose_start_meets_an_error_of_the_disk_ends_and_serves_at_the_next()
             assert_eq!(first, Began::Serves, "a start without a refusal");
             break;
         };
+        if sweep_only(&first, &what, &mut swept) {
+            skip += 1;
+            continue;
+        }
         let Began::Ends(reason) = &first else {
             panic!("operation {skip}, the {what}: {first:?}");
         };
@@ -597,6 +621,8 @@ fn a_server_whose_start_meets_an_error_of_the_disk_ends_and_serves_at_the_next()
     }
     println!("{skip} operations of a server's start, {given_up} of them cost the server as it was");
     println!("its store; the others ended its start: {ended_as_it_was:?}");
+    println!("the start goes on without: {swept:?}");
+    assert!(!swept.is_empty());
     assert!(given_up >= 40, "{given_up} of {skip}");
 }
 
@@ -726,6 +752,7 @@ fn a_first_start_that_meets_an_error_of_the_disk_leaves_no_store_that_counts_as_
     };
     for power in [false, true] {
         let mut lost_as_it_was = BTreeMap::new();
+        let mut swept = Vec::new();
         let mut skip = 0;
         loop {
             let (refused, first, next, written, last, read) = one(Variants::correct(), skip, power);
@@ -736,6 +763,10 @@ fn a_first_start_that_meets_an_error_of_the_disk_leaves_no_store_that_counts_as_
                 assert_eq!(first, Began::Serves, "a start without a refusal");
                 break;
             };
+            if sweep_only(&first, &what, &mut swept) {
+                skip += 1;
+                continue;
+            }
             assert!(matches!(&first, Began::Ends(_)), "{at}");
 
             let as_it_was = Variants::of(&[Variant::FailedOpenIsLoss]);
@@ -755,5 +786,76 @@ fn a_first_start_that_meets_an_error_of_the_disk_leaves_no_store_that_counts_as_
             |what: &str| lost_as_it_was.contains_key(&format!("{what} of {DIR}/RAFT-STORE"));
         assert!(marker("write"), "power {power}");
         assert!(marker("sync"), "power {power}");
+    }
+}
+
+/// The mark of a loss is never taken away. An adoption writes the marker over it (D-044), and where the
+/// disk refuses that, the directory must not look like one that never was a store (D-041). It says that
+/// the store is lost, or that it is whole where the write itself was done.
+#[test]
+fn a_mark_of_a_loss_outlives_a_write_of_the_marker_that_fails() {
+    for power in [false, true] {
+        let mut refused = Vec::new();
+        for skip in 0.. {
+            let (mut sim, node, whole) = machine(30_407);
+            let what = on_node(&mut sim, node, move |env| {
+                Box::pin(async move {
+                    let dir = Path::new(DIR);
+                    mark_store_lost(&env, dir, "a hole").await.unwrap();
+                    env.fs()
+                        .refuse_after(skip, KINDS[skip as usize % KINDS.len()]);
+                    let marked = mark_store(&env, dir).await;
+                    let what = env.fs().refused();
+                    assert_eq!(marked.is_err(), what.is_some(), "{what:?}: {marked:?}");
+                    what
+                })
+            });
+            let Some(what) = what else { break };
+            end(&mut sim, node, power);
+            let found = on_node(&mut sim, node, |env| {
+                Box::pin(async move { marker(&env, Path::new(DIR)).await.unwrap() })
+            });
+            println!("power {power}, the {what}: {found:?}");
+            assert_ne!(found, Marker::Absent, "power {power}, the {what}");
+            let (_, next, _) = one_start(&mut sim, node, Variants::correct(), None);
+            match found {
+                Marker::Whole => assert_eq!(next, Ended::Opened(whole), "the {what}"),
+                _ => assert!(matches!(next, Ended::Refused(_)), "the {what}: {next:?}"),
+            }
+            refused.push(what);
+        }
+        for what in ["opening", "write", "sync"] {
+            let of_it = format!("{what} of {DIR}/RAFT-STORE");
+            assert!(refused.contains(&of_it), "{refused:?}");
+        }
+    }
+}
+
+/// Where the marker of a first start can neither be written nor be taken away again, its store counts as
+/// a lost one, and not as a fresh one.
+#[test]
+fn a_marker_that_can_neither_be_written_nor_removed_is_that_of_a_lost_store() {
+    let mut sim = Sim::new(SimConfig::new(30_408));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let Start::Opened { .. } = start(&env, Variants::correct()).await else {
+                panic!("the first start opens");
+            };
+            let its = |path: &Path| path.ends_with("RAFT-STORE");
+            env.fs().refuse_next(Refused::Remove, its);
+            // Behind the question whether there is one, and its creation.
+            env.fs().refuse_after(2, io::ErrorKind::Other);
+            mark_store(&env, Path::new(DIR)).await.unwrap_err();
+            let what = env.fs().refused();
+            assert_eq!(what.as_deref(), Some("write of /server/RAFT-STORE"));
+            assert!(!env.fs().refusal_is_due(), "the removal is refused too");
+        })
+    });
+    for time in ["at once", "at the next start"] {
+        end(&mut sim, node, false);
+        let (_, ended, says) = one_start(&mut sim, node, Variants::correct(), None);
+        assert!(matches!(ended, Ended::Refused(_)), "{time}: {ended:?}");
+        assert!(matches!(says, Marker::Lost(_)), "{time}: {says:?}");
     }
 }
