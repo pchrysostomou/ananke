@@ -541,6 +541,33 @@ fn a_copy_that_took_long_is_sent_before_the_log_is_cut() {
     }
 }
 
+/// What is cut from a log is gone from the disk too, so a record there has to stand in for all of it.
+/// More is committed before the word comes that the record is on the disk, and the log is cut as far
+/// as the record reaches and no further, on a leader and on a follower.
+#[test]
+fn a_log_is_cut_no_further_than_its_record_reaches() {
+    for id in [1, 2] {
+        let mut group = Group::new(&on());
+        // One entry fewer than the bound and then two more, so the next tick asks for the record.
+        group.writes(1, THRESHOLD - 1, 8);
+        let more = |group: &mut Group, writes: u64| {
+            for _ in 0..writes {
+                group.step(1, Input::Propose(Bytes::from_static(b"more")));
+            }
+        };
+        more(&mut group, 2);
+        let asked = group.hears(id, Input::Tick);
+        let record = |output: &Output| matches!(output, Output::Snapshot(SnapshotAction::Record));
+        assert!(asked.iter().any(record), "server {id} asks for no record");
+        let index = group.servers[&id].applied();
+        let term = group.servers[&id].term_at(index).unwrap();
+        more(&mut group, 2 * THRESHOLD);
+        assert!(group.servers[&id].commit() > index + THRESHOLD);
+        group.hears(id, Input::SnapshotRecorded { index, term });
+        assert_eq!(group.servers[&id].first_index(), index + 1, "server {id}");
+    }
+}
+
 /// While the leader streams a copy, its log keeps what the follower needs behind that copy, up to
 /// four times the bound (D-250). Past that it is cut, and the follower gets another copy.
 #[test]
