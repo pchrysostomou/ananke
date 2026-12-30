@@ -54001,6 +54001,9 @@ starts again on its own disk. Then each of the three is handed the lead, and eve
 - *A second test* sets `snapshot_threshold = 16` and writes forty keys while the node is away, so that it gets a copy of the
   whole range. A line of the log says so. `RaftSnapshot` with `taken: false` is shown to the operator for it, since such a node
   is busy for a while.
+- *A third test* takes from that node, once it has ended, the right to read its tables, and then its log. Each start ends with
+  21 and gives nothing up: once it may read them, the node leads and has every key. Then the store is given up by hand, in a
+  directory that takes no new one beside it. That start ends with 21 too, and the next one fills the node again (D-304).
 - *It waits for states,* each for a minute at most, and kills its nodes also where it fails. Then it shows each node's log.
 - *Its ports* lie below those that a system gives to whoever asks for any, and a lock in the directory for temporary files
   keeps them for one run. The tests of `tests/node.rs` had ports that somebody else could get between two starts of a node.
@@ -54016,8 +54019,8 @@ still waits for one that is gone, the node tries every two seconds to reach it, 
 Both end with step 5 of the plan, where an answer goes back on the client's own connection.
 
 **What it does not show.** A loss of power: a killed process loses nothing that the system has taken from it. A cut network, a
-node that stands still, a disk that fails. More than one kill in a run, or a history of concurrent clients that a checker
-judges. Those are step 5 of D-292.
+node that stands still, a disk that fails while a node runs. More than one kill in a run, or a history of concurrent clients
+that a checker judges. Those are step 5 of D-292.
 
 **Rejected.**
 - *Ports from the system.* The connections that a node makes take their own ports from the same ones, so a node that was killed
@@ -54027,10 +54030,9 @@ judges. Those are step 5 of D-292.
 
 **How it was tested.** Fifty runs of each test pass, four clusters at a time on a machine with four processors, and one after
 another ([52598798889](https://github.com/pchrysostomou/ananke/actions/runs/52598798889), [52604784090](https://github.com/pchrysostomou/ananke/actions/runs/52604784090); on the last code the same four at a time, and 25 of each in a row, [52613087173](https://github.com/pchrysostomou/ananke/actions/runs/52613087173)).
-- *How many writes end as unknown* depends on how long a sync of the disk takes. A put that is sent and not answered at the
-  kill ends so, three of the four at most. A hundred runs had between 0 and 163. The mend of the connections is not the reason:
-  the old network and the new one beside each other on one machine had 7 and 15 in fifty runs each, and 7 and 4 on another
-  ([52605713323](https://github.com/pchrysostomou/ananke/actions/runs/52605713323)). With each sync 25 ms longer they had 150 and 149 ([52605856791](https://github.com/pchrysostomou/ananke/actions/runs/52605856791)).
+- *How many writes end as unknown* depends on how long a sync of the disk takes: three of the four puts at a kill at most, and
+  between 0 and 163 in a hundred runs. The mend of the connections is not the reason. The old network and the new one had 7 and
+  15 in fifty runs each on one machine, and 7 and 4 on another ([52605713323](https://github.com/pchrysostomou/ananke/actions/runs/52605713323)); with each sync 25 ms longer, 150 and 149 ([52605856791](https://github.com/pchrysostomou/ananke/actions/runs/52605856791)).
 
 Seven plants, each red for its own reason, read ([52597894020](https://github.com/pchrysostomou/ananke/actions/runs/52597894020)):
 - *A node is killed that does not lead:* nobody has taken its lead ([52612081208](https://github.com/pchrysostomou/ananke/actions/runs/52612081208)).
